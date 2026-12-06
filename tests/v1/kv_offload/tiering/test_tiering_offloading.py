@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _parse_tier_filter,
 )
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     Locality,
@@ -1410,6 +1411,39 @@ class TestTieringOffloadingManager:
         assert self.primary_tier.num_deferred_release_chunks == 2
         self._release(events)
         assert self.primary_tier.num_deferred_release_chunks == 0
+
+    def test_deferred_release_drops_leased_key_from_retained_set(
+        self, manager_setup, monkeypatch
+    ):
+        """A failed promotion of a leased key must leave the retained set, or
+        get_stats() trips `retained <= resident` once its chunk is freed."""
+        leased = to_keys([9])
+        retain = KvHintAction(
+            "a", "cpu.retain", "1.0", {"lease_id": "L1", "ttl_s": 600.0}
+        )
+        ctx = ReqContext("leaser", kv_hints=KvHintsEnvelope("0.1", "m1", [retain]))
+        ctx.set_offload_key_position(leased[0], 16)
+        self.manager.on_new_request(ctx)
+        self.manager.prepare_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.on_request_finished(ctx)
+        self._simulate_on_schedule_end()
+        assert self._reduced_stats()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] > 0
+
+        # Filling the pool evicts the leased key; the lease still names it.
+        self._start_request()
+        output = self.manager.prepare_store(
+            to_keys(range(5)), _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None and output.evicted_keys == leased
+        self.manager.complete_store(
+            to_keys(range(5)), _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        self._simulate_on_schedule_end()
+
+        self._release(self._promote_with_deferred_release(monkeypatch, leased))
+
+        assert self._reduced_stats()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0
 
     def test_deferred_release_already_set_with_result(self, manager_setup, monkeypatch):
         """An event already set when its result is reported releases in the
