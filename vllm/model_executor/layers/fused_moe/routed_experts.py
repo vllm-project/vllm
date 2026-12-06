@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -1034,6 +1034,22 @@ class RoutedExperts(PluggableLayer):
 
         return False if return_success else None
 
+    def _initial_physical_to_logical_map(
+        self, num_logical: int, num_redundant: int
+    ) -> Sequence[int]:
+        eplb_mode: EPLBMode = "periodic"
+        ep_size: int | None = None
+        if num_redundant > 0:
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None:
+                eplb_mode = vllm_config.parallel_config.eplb_config.mode
+            moe_parallel = getattr(self.moe_config, "moe_parallel_config", None)
+            if moe_parallel is not None and moe_parallel.ep_size >= 2:
+                ep_size = moe_parallel.ep_size
+        return EplbState.build_initial_global_physical_to_logical_map(
+            num_logical, num_redundant, eplb_mode, ep_size=ep_size
+        )
+
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
@@ -1231,6 +1247,7 @@ class RoutedExperts(PluggableLayer):
         lora_base_layer_prefix_on_param_name: str = "",
         include_fused: bool = False,
         is_gated: bool = True,
+        eplb_mode: EPLBMode | None = None,
     ) -> list[tuple[str, str, int, str]]:
         """Create expert parameter mapping for weight loading with redundant experts.
 
@@ -1255,6 +1272,8 @@ class RoutedExperts(PluggableLayer):
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
             routed_experts_prefix: Prefix of the routed experts submodule
+            eplb_mode: Optional EPLB mode override; inferred from the active
+                VllmConfig when omitted (defaulting to `"periodic"`).
 
         Returns:
             List of tuples (param_name, weight_name, expert_id, shard_id)
@@ -1271,11 +1290,19 @@ class RoutedExperts(PluggableLayer):
         # - `expert_id` is the physical expert id
         # - `weight_name` contains the weight name of the logical expert
         # So that we should map the expert id to logical in `weight_name`
-        eplb_mode: EPLBMode = "periodic"
-        if num_redundant_experts > 0:
-            vllm_config = get_current_vllm_config_or_none()
-            if vllm_config is not None:
-                eplb_mode = vllm_config.parallel_config.eplb_config.mode
+        if eplb_mode is None:
+            eplb_mode = "periodic"
+            if num_redundant_experts > 0:
+                vllm_config = get_current_vllm_config_or_none()
+                if vllm_config is not None:
+                    eplb_mode = vllm_config.parallel_config.eplb_config.mode
+                else:
+                    logger.debug(
+                        "build_expert_params_mapping called with %d redundant "
+                        "experts and no active VllmConfig; defaulting to "
+                        "eplb_mode='periodic'.",
+                        num_redundant_experts,
+                    )
         physical_to_logical_map = (
             EplbState.build_initial_global_physical_to_logical_map(
                 num_experts, num_redundant_experts, eplb_mode
