@@ -302,6 +302,9 @@ def split_zmq_path(path: str) -> tuple[str, str, str]:
         # port only makes sense with tcp
         raise ValueError(f"Invalid zmq path: {path}")
 
+    if scheme != "tcp" and parsed.path:
+        host = f"{host}{parsed.path}"
+
     return scheme, host, port
 
 

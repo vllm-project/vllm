@@ -158,9 +158,12 @@ def test_get_open_port_ephemeral_without_dp_master_port(
     "path,expected",
     [
         ("ipc://some_path", ("ipc", "some_path", "")),
+        ("ipc:///tmp/some_path.sock", ("ipc", "/tmp/some_path.sock", "")),
+        ("ipc://dir/some_path.sock", ("ipc", "dir/some_path.sock", "")),
         ("tcp://127.0.0.1:5555", ("tcp", "127.0.0.1", "5555")),
         ("tcp://[::1]:5555", ("tcp", "::1", "5555")),  # IPv6 address
         ("inproc://some_identifier", ("inproc", "some_identifier", "")),
+        ("inproc://ns/some_identifier", ("inproc", "ns/some_identifier", "")),
     ],
 )
 def test_split_zmq_path(path, expected):
@@ -255,6 +258,10 @@ def test_make_zmq_listener_failed_ipc_bind_keeps_existing_path(tmp_path):
 def test_make_zmq_path():
     assert make_zmq_path("tcp", "127.0.0.1", 5555) == "tcp://127.0.0.1:5555"
     assert make_zmq_path("tcp", "::1", 5555) == "tcp://[::1]:5555"
+    ipc_path = network_utils.get_open_zmq_ipc_path()
+    scheme, host, port = split_zmq_path(ipc_path)
+    assert port == ""
+    assert make_zmq_path(scheme, host) == ipc_path
 
 
 def test_get_tcp_uri():
