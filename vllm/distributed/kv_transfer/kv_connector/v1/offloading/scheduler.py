@@ -121,6 +121,7 @@ def _create_req_context(req: Request) -> ReqContext:
         kv_hints=req.kv_hints,
         session_id=req.session_id,
         load_tier_filter=parse_load_tier_filter(params),
+        abort_immediately=req.abort_immediately,
         num_computed_tokens=req.num_computed_tokens,
         num_in_flight_tokens=req.num_in_flight_tokens,
         num_prompt_tokens=req.num_prompt_tokens,

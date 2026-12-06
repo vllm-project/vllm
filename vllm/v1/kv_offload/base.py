@@ -104,6 +104,7 @@ class ReqContext:
     # only: a positional field here would shift `load_tier_filter`.
     session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
+    abort_immediately: bool = field(default=False, kw_only=True)
     # Scheduler's computed token count, including in-flight work.
     num_computed_tokens: int | None = None
     # Scheduled tokens whose output has not yet been processed.
