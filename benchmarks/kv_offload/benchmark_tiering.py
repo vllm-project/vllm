@@ -553,12 +553,25 @@ def compare(session_a: Path, session_b: Path) -> None:
             for counter in run.get("vllm_metrics", {}).get("counters", [])
         }
 
+    def format_counter(value: float | None) -> str:
+        if value is None:
+            return "n/a"
+        for scale, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+            if abs(value) >= scale:
+                return f"{value / scale:.2f}{suffix}"
+        return f"{value:.2f}"
+
     a, b = load(session_a), load(session_b)
+    names = sorted(a.keys() & b.keys())
+    run_width = max(map(len, names), default=3)
+    run_width = max(run_width, len("run"))
+    print(f"A = {session_a.name}")
+    print(f"B = {session_b.name}")
     print(
-        f"{'run':<60} {'source':<8} {'metric':<30} "
-        f"{session_a.name:>12} {session_b.name:>12}"
+        f"{'run':<{run_width}}  {'source':<8}  "
+        f"{'A':>14}  {'B':>14}  {'change':>9}  metric"
     )
-    for name in sorted(set(a) & set(b)):
+    for name in names:
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
             if va is not None and vb is not None:
@@ -566,10 +579,10 @@ def compare(session_a: Path, session_b: Path) -> None:
                 change = "n/a"
                 if baseline != 0:
                     delta = (float(vb) - baseline) / baseline * 100
-                    change = f"{delta:+.1f}%"
+                    change = f"{delta:+.2f}%"
                 print(
-                    f"{name:<60} {'GuideLLM':<8} {metric:<30} "
-                    f"{va:>12} {vb:>12}  ({change})"
+                    f"{name:<{run_width}}  {'GuideLLM':<8}  "
+                    f"{baseline:>14.2f}  {float(vb):>14.2f}  {change:>9}  {metric}"
                 )
         counters_a, counters_b = counters(a[name]), counters(b[name])
         for key in sorted(counters_a.keys() | counters_b.keys()):
@@ -577,9 +590,12 @@ def compare(session_a: Path, session_b: Path) -> None:
             if labels:
                 label_text = ",".join(f"{k}={json.dumps(v)}" for k, v in labels)
                 metric = f"{metric}{{{label_text}}}"
-            va = counters_a.get(key, "n/a")
-            vb = counters_b.get(key, "n/a")
-            print(f"{name:<60} {'vLLM':<8} {metric:<30} {va:>12} {vb:>12}")
+            va = format_counter(counters_a.get(key))
+            vb = format_counter(counters_b.get(key))
+            print(
+                f"{name:<{run_width}}  {'vLLM':<8}  "
+                f"{va:>14}  {vb:>14}  {'':>9}  {metric}"
+            )
 
 
 def preflight(port: int) -> None:
