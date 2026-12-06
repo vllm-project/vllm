@@ -264,22 +264,20 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def _take_registration(self, consumer_id: int, request: dict) -> None:
         """Load the worker from the blob its registration carries, record its
-        buckets, and answer it: whom it should meet, or why it is refused."""
+        buckets, and answer it: registered, or why it is refused."""
         assert self._agent is not None
         peer = self._agent.add_peer(text_to_blob(request["blob"]))
         buckets = [
             [(name, tuple(map(tuple, box))) for name, box in bucket]
             for bucket in request["buckets"]
         ]
-        address = request["blob"] if request["serves"] else None
         try:
-            met = self.register_consumer(consumer_id, buckets, address)
+            self.register_consumer(consumer_id, buckets)
         except ValueError as e:
             self._agent.send(peer, "refused", consumer_id, body=str(e).encode())
             return
         self._peers[consumer_id] = peer
-        answer = json.dumps(met).encode()
-        self._agent.send(peer, "registered", consumer_id, body=answer)
+        self._agent.send(peer, "registered", consumer_id)
 
     def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
         """Pack one bucket and tell its reader where it is, or why not."""
@@ -393,7 +391,6 @@ class ShardedNIXLTrainerWeightTransferEngine(
                 workers_per_replica=ii.workers_per_replica,
                 buffer_bytes=ii.buffer_bytes,
                 num_buffers=ii.num_buffers,
-                retransmit=bool(ii.retransmit),
                 stall_timeout_s=ii.stall_timeout_s,
             )
         )
@@ -438,10 +435,8 @@ class ShardedNIXLTrainerWeightTransferEngine(
             self.shutdown()
             raise
 
-    def _update_payload(self, route: list[int] | None) -> dict:
-        info = ShardedNIXLWeightTransferUpdateInfo(sync_idx=self._sync_idx, route=route)
-        # no route: every deployment pulls from the trainer, as the default
-        return {k: v for k, v in asdict(info).items() if v is not None}
+    def _update_payload(self) -> dict:
+        return asdict(ShardedNIXLWeightTransferUpdateInfo(sync_idx=self._sync_idx))
 
     def _all_gather_server_names(self, world: int, rank: int) -> list[str]:
         names = super()._all_gather_server_names(world, rank)

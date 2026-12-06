@@ -334,11 +334,7 @@ class NIXLConsumerAPI(ConsumerAPI):
             self._agent.unpin(self._pinned)
         self._pinned = None
 
-    def register(
-        self, per_producer: list[list[WireBucket]], wire: list[WireBucket] | None
-    ) -> None:
-        if wire is not None:
-            raise NotImplementedError("Sharded NIXL: no inference re-transmit yet")
+    def register(self, per_producer: list[list[WireBucket]]) -> None:
         agent = self._agent
         assert agent is not None
         while not self._answers.empty():  # left by a registration that failed
@@ -346,7 +342,7 @@ class NIXLConsumerAPI(ConsumerAPI):
         # made after `pin`, so it names the receive arena
         blob = blob_to_text(agent.blob)
         for peer, buckets in zip(self._producers, per_producer):
-            body = json.dumps({"buckets": buckets, "blob": blob, "serves": False})
+            body = json.dumps({"buckets": buckets, "blob": blob})
             agent.send(peer, "register", self._consumer_id, body=body.encode())
         waiting = set(self._producers)
         deadline = time.monotonic() + self._stall_s
@@ -365,11 +361,7 @@ class NIXLConsumerAPI(ConsumerAPI):
                 raise ValueError(body.decode())
             waiting.discard(sender)
 
-    def issue(
-        self, bucket: _Bucket, sync_idx: int, target: torch.Tensor, source: int | None
-    ) -> Any:
-        if source is not None:
-            raise NotImplementedError("Sharded NIXL: no inference re-transmit yet")
+    def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
         agent = self._agent
         assert agent is not None
         pull = _Pull(self._producers[bucket.producer], bucket.seq, sync_idx)

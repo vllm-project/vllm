@@ -359,7 +359,7 @@ def test_a_trainer_server_that_does_not_answer_fails_the_registration(
         )
         api.connect(info, 0)
         with pytest.raises(RuntimeError, match="1 trainer server.* did not answer"):
-            api.register([[]], None)
+            api.register([[]])
     finally:
         api.close()
 
@@ -378,7 +378,7 @@ def test_a_source_that_stops_answering_fails_its_reader_after_the_stall_time(
         api.connect(info, 0)
         target = torch.zeros(32, dtype=torch.uint8)
         t0 = time.monotonic()
-        pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, target, None)
+        pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, target)
         with pytest.raises(RuntimeError, match="stall.*bucket 0 in sync 0.*silent"):
             api.wait([pull])
         assert time.monotonic() - t0 >= 0.3

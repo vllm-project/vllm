@@ -193,15 +193,13 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
                 api.unpin(arena)
             arena = torch.empty(2 << 14, dtype=torch.uint8, device="cuda")
             api.pin(arena)
-            api.register([buckets], None)
+            api.register([buckets])
         slots = arena.split(1 << 14)
         with ThreadPoolExecutor(max_workers=1) as rank:
             sync = rank.submit(engine.send_weights)
             for first in range(0, 6, 2):
                 pulls = [
-                    api.issue(
-                        SimpleNamespace(producer=0, seq=first + i), 0, slots[i], None
-                    )
+                    api.issue(SimpleNamespace(producer=0, seq=first + i), 0, slots[i])
                     for i in range(2)
                 ]
                 waiting = list(pulls)
