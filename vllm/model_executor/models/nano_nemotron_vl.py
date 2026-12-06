@@ -1691,14 +1691,6 @@ class NemotronH_Nano_VL_V2(
     ) -> "SoloSpecDraft":
         """The SoloSpec draft pass of the language model (`SupportsSoloSpec`).
         Its draft blocks are text tokens only."""
-        from vllm.v1.worker.gpu.spec_decode.solospec.interface import SupportsSoloSpec
-
-        if not isinstance(self.language_model, SupportsSoloSpec):
-            raise ValueError(
-                f"SoloSpec cannot draft with {type(self).__name__}: its language "
-                f"model {type(self.language_model).__name__} has no SoloSpec draft "
-                "pass (build_solospec_draft)."
-            )
         return self.language_model.build_solospec_draft(adapter_dir, skip_layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):

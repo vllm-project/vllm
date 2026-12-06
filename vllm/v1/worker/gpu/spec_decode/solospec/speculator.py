@@ -2,49 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SoloSpec: the target model drafts for itself through a LoRA adapter.
 
-`K` is `num_speculative_tokens`. The *pending token* of a request is the last
-token that the sampler produced; it has no KV yet. One decode step:
+After each verification, the draft pass (`propose`) runs the target's own
+layers, with the adapter applied, once over a *draft block* for each request:
+the pending token and `num_speculative_tokens` draft rows, with non-causal
+attention. A draft row starts from the verifier's top-k distribution for its
+position (`carry.py`) or from the mask token. The sampler draws draft `r` from
+the output of row `r`.
 
-1. Verification runs the target on the pending token and the `K` drafts and
-   commits the accepted tokens, as with any drafter.
-2. The *draft pass* (`propose`) runs the target's own layers, with the adapter
-   applied, once over a *draft block* for each request: `1 + K` rows at
-   positions `n .. n + K`, where `n` is the position of the new pending token.
-   Row 0 is the pending token. Draft row `r >= 1` is a *carry row* if the last
-   verification predicted position `n + r` (see Carry), else a *mask row*,
-   whose input is the embedding of `mask_token_id`. Attention is non-causal:
-   each row sees the committed context and every row of its block.
-3. The sampler draws draft `r` from the output of row `r`.
-
-The draft pass leaves the *committed state*, the KV and recurrent state of
-the accepted tokens, as it was:
-- KV: the rows write into the slots of positions `n .. n + K`, the lookahead
-  slots that the scheduler reserves (`num_lookahead_tokens`). The next
-  verification runs the same positions and overwrites all of them, so no
-  draft KV is ever committed. The slots below `n` are only read.
-- Recurrent layers run a *read-only pass*: each request starts from its
-  committed state and the layer stores none (`read_only_metadata`).
-
-Carry (`carry.py`): verification also scores the drafts after the first
-rejection. If row `j` of the verification produced the pending token, its row
-`j + r` predicts position `n + r`. Draft row `r` then starts from the
-probability-weighted embedding of that row's top-k tokens, without the mask
-token. The model state's `solospec` add-on takes the top k of each logits row
-when it computes the logits (`compute_sample_logits`), before the sampler's
-token masks or a grammar change them.
-
-The target builds the draft pass (`interface.py`). When the speculative method
-is SoloSpec, the model builds layers that can run it: Mamba mixers with a
-read-only pass, and an attention backend for draft blocks. Its
-`build_solospec_draft` returns the draft model, which adds the adapter's
-low-rank products in its own forward and can leave out decoder blocks
-(`skip_layers`). Nothing in the target changes at run time. The Nemotron-H
-draft pass is in `vllm/models/nemotron_h/`.
-
-The draft model is compiled apart from the target's graph (`DraftForward`).
-Every block has `1 + K` rows, so the draft pass and its sampling replay one
-FULL CUDA graph per batch size (`cudagraph.py`). The block's inputs and
-attention metadata go to persistent buffers before the replay.
+The draft pass leaves the committed state as it was. The rows write their KV
+into the lookahead slots, which the next verification overwrites, and
+recurrent layers run a read-only pass from each request's committed state.
+The target builds the draft model (`interface.py`); it is compiled apart from
+the target's graph and replays one FULL CUDA graph per batch size
+(`cudagraph.py`). See docs/features/speculative_decoding/solospec.md.
 """
 
 from collections.abc import Callable
@@ -260,33 +230,18 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             target_attn_groups,
             kernel_block_sizes,
         )
+        # The target's model state (NemotronHModelState for Nemotron-H).
+        state: Any = model_state
         if self.settings.carry_top_k > 0:
-            self.carry = getattr(model_state, "solospec", None)
-            if self.carry is None:
-                raise ValueError(
-                    "SoloSpec carries the verifier's predictions through the model "
-                    f"state's solospec add-on, which {type(model_state).__name__} "
-                    "lacks."
-                )
+            self.carry = state.solospec
         self.kv_group_ids = []
-        has_recurrent_layers = False
         for group_id, groups in enumerate(self.attn_groups):
             if any(isinstance(group.kv_cache_spec, MambaSpec) for group in groups):
-                has_recurrent_layers = True
+                self.num_accepted_tokens = state.num_accepted_tokens_gpu
             elif groups:
                 self.kv_group_ids.append(group_id)
         if not self.kv_group_ids:
             raise ValueError("SoloSpec needs a target with attention layers.")
-        if has_recurrent_layers:
-            self.num_accepted_tokens = getattr(
-                model_state, "num_accepted_tokens_gpu", None
-            )
-            if self.num_accepted_tokens is None:
-                raise ValueError(
-                    "SoloSpec reads where each request's committed recurrent "
-                    "state is from the model state's num_accepted_tokens_gpu, "
-                    f"which {type(model_state).__name__} lacks."
-                )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         """The draft pass runs in a FULL CUDA graph whenever the target uses

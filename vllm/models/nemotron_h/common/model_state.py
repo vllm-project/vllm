@@ -58,7 +58,6 @@ class NemotronHModelState(MambaHybridModelState):
                     vllm_config.scheduler_config.max_num_seqs,
                     speculative_config.num_speculative_tokens,
                     vllm_config.scheduler_config.max_num_batched_tokens,
-                    vllm_config.model_config.get_vocab_size(),
                     device,
                 )
         if (

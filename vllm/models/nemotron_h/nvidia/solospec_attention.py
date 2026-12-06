@@ -6,28 +6,24 @@ SoloSpec drafts through the target's own layers. A draft block is the
 `1 + num_speculative_tokens` rows of one request, and its attention is
 non-causal: every row sees the request's committed context and every row of
 its block. On compute capability 10.x the stock FlashInfer backend runs such a
-batch on a prefill kernel (about 206 us per layer on GB200 for a block of 8
-rows over a long context, against 15 to 18 us on the decode kernel) and
-reports no FULL CUDA graph support for it.
+batch on a prefill kernel, which is slower than the decode kernel, and reports
+no FULL CUDA graph support for it.
 
 The trtllm-gen decode kernel takes no mask. But a row that runs as a request of
 its own, with the block table and the sequence length of its request, sees
 exactly the committed context and its whole block. So the builder here turns a
 uniform non-causal batch of draft blocks into a batch of single-token decode
 requests ("rows as requests") and lets the stock builder plan it. The repeated
-block tables and sequence lengths live in persistent buffers, which a FULL
-CUDA graph reads on replay. The in-place update hook copies them again from the
-requests' block tables and sequence lengths, so a replay that skips `build`
-reads the pages and lengths of its own step. Every other batch, and every GPU
-without the trtllm-gen decode kernel, takes the stock path unchanged.
+block tables and sequence lengths live in persistent buffers, which `build`
+fills at each step and a FULL CUDA graph reads on replay. Every other batch,
+and every GPU without the trtllm-gen decode kernel, takes the stock path
+unchanged.
 
 The Nemotron-H model selects this backend when it builds its attention layers
 for SoloSpec (`Attention(..., attn_backend=SoloSpecFlashInferBackend)`), so
 the shared FlashInfer backend and the other models that use it stay as they
 are.
 """
-
-from dataclasses import dataclass, fields
 
 import torch
 
@@ -44,36 +40,6 @@ from vllm.v1.attention.backends.flashinfer import (
     FlashInferTrtllmAPIDecode,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
-
-
-@dataclass(slots=True, kw_only=True)
-class RowsAsRequestsDecode(FlashInferTrtllmAPIDecode):
-    """trtllm-gen decode metadata of a batch of draft blocks whose rows run as
-    requests. `block_tables` and `seq_lens` hold the block table and the
-    sequence length of each row's request, in the builder's persistent
-    buffers."""
-
-    request_block_tables: torch.Tensor
-    """[num_reqs, max_num_blocks_per_seq] block table of each request."""
-
-    request_seq_lens: torch.Tensor
-    """[num_reqs] sequence length of each request, its whole block included."""
-
-    rows_per_request: int
-    """The rows of a draft block."""
-
-    def copy_rows(self) -> None:
-        """Repeats each request's block table and sequence length for each of
-        its rows. A CUDA graph that records this call copies the values the
-        request tensors hold at each replay."""
-        num_reqs, width = self.request_block_tables.shape
-        # A row reads at most the pages of max_model_len, the buffer's width.
-        width = min(width, self.block_tables.shape[1])
-        rows = self.rows_per_request
-        self.block_tables.view(num_reqs, rows, -1)[:, :, :width].copy_(
-            self.request_block_tables[:, None, :width]
-        )
-        self.seq_lens.view(num_reqs, rows).copy_(self.request_seq_lens[:, None])
 
 
 class SoloSpecFlashInferMetadataBuilder(FlashInferMetadataBuilder):
@@ -160,6 +126,17 @@ class SoloSpecFlashInferMetadataBuilder(FlashInferMetadataBuilder):
             )
         block_tables, seq_lens, query_start_loc, query_start_loc_cpu = self._rows
         num_rows = num_reqs * rows
+        # Each row reads the block table and the sequence length of its
+        # request. A row reads at most the pages of max_model_len, the
+        # buffer's width.
+        request_block_tables = common_attn_metadata.block_table_tensor[:num_reqs]
+        width = min(request_block_tables.shape[1], block_tables.shape[1])
+        block_tables[:num_rows].view(num_reqs, rows, -1)[:, :, :width].copy_(
+            request_block_tables[:, None, :width]
+        )
+        seq_lens[:num_rows].view(num_reqs, rows).copy_(
+            common_attn_metadata.seq_lens[:num_reqs, None]
+        )
         upper_bound = common_attn_metadata.seq_lens_cpu_upper_bound
         metadata = super().build(
             common_prefix_len,
@@ -182,26 +159,9 @@ class SoloSpecFlashInferMetadataBuilder(FlashInferMetadataBuilder):
             ),
             fast_build,
         )
-        stock = metadata.decode
-        assert isinstance(stock, FlashInferTrtllmAPIDecode)
+        assert isinstance(metadata.decode, FlashInferTrtllmAPIDecode)
         assert metadata.num_prefills == 0 and metadata.num_decodes == num_rows
-        decode = RowsAsRequestsDecode(
-            **{field.name: getattr(stock, field.name) for field in fields(stock)},
-            request_block_tables=common_attn_metadata.block_table_tensor[:num_reqs],
-            request_seq_lens=common_attn_metadata.seq_lens[:num_reqs],
-            rows_per_request=rows,
-        )
-        decode.copy_rows()
-        metadata.decode = decode
         return metadata
-
-    def update_draft_decode_metadata(self, metadata: FlashInferMetadata) -> None:
-        """Copies the rows of a batch of draft blocks again from their
-        requests, so that a FULL CUDA graph that records this hook and skips
-        `build` reads the block tables and sequence lengths of its step."""
-        if isinstance(metadata.decode, RowsAsRequestsDecode):
-            metadata.decode.copy_rows()
-        super().update_draft_decode_metadata(metadata)
 
 
 class SoloSpecFlashInferBackend(FlashInferBackend):
