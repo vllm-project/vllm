@@ -318,7 +318,7 @@ def test_execute_write_task_writes_every_fanout_target():
         target=None,
         tp_mapping=None,
     ):
-        return "plan"
+        return SimpleNamespace(transfer_sizes=[])
 
     def _do_layer_write(plan, sessions):
         write_sessions.append(sessions)
@@ -494,6 +494,8 @@ def _fanout_save_worker(remote_agents: set[str]) -> _FanoutSaveWorker:
     worker.moriio_config = SimpleNamespace(transfer_timeout=0.01)
     worker.handshakes = []
     worker.writes = []
+    worker.moriio_wrapper = _real_wrapper()
+    worker._writer = make_moriio_writer(worker)
     return worker
 
 
@@ -601,10 +603,14 @@ def test_deferred_write_timeout_fails_transfer_on_every_decode_rank(
     monkeypatch.setattr(
         wrapper,
         "send_notify",
-        lambda tid, ip, port, message_type: sent.append((ip, port, message_type)),
+        lambda tid, ip, port, message_type, message_fields=None: sent.append(
+            (ip, port, message_type)
+        ),
     )
     writer = make_moriio_writer(
-        SimpleNamespace(moriio_wrapper=wrapper, tp_rank=0, world_size=1)
+        SimpleNamespace(
+            moriio_wrapper=wrapper, tp_rank=0, pp_rank=0, pp_size=1, world_size=1
+        )
     )
     task = _write_task(
         "tA",
@@ -643,10 +649,14 @@ def test_deferred_write_timeout_notifies_every_fanout_target(
     monkeypatch.setattr(
         wrapper,
         "send_notify",
-        lambda tid, ip, port, message_type: sent.append((ip, port, message_type)),
+        lambda tid, ip, port, message_type, message_fields=None: sent.append(
+            (ip, port, message_type)
+        ),
     )
     writer = make_moriio_writer(
-        SimpleNamespace(moriio_wrapper=wrapper, tp_rank=0, world_size=1)
+        SimpleNamespace(
+            moriio_wrapper=wrapper, tp_rank=0, pp_rank=0, pp_size=1, world_size=1
+        )
     )
     task = _write_task(
         "tA",
@@ -901,7 +911,7 @@ def write_producer(monkeypatch, producer_role):
         _has_mamba=False,
         model_config=SimpleNamespace(get_total_num_kv_heads=lambda: 8),
         moriio_wrapper=wrapper,
-        moriio_config=SimpleNamespace(transfer_timeout=30.0),
+        moriio_config=SimpleNamespace(transfer_timeout=30.0, defer_timeout=60.0),
         kv_caches={"layer0": None, "layer1": None},
         _transfer_layer_names={"layer0", "layer1"},
         _remote_agents={f"{_DECODE_HOST}:{_DECODE_PORT}_dp0": {"agent"}},

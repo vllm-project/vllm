@@ -36,6 +36,11 @@ Availability and requirements vary by model, hardware, backend, and training fra
 | Coordinate generation with asynchronous training | [Async Reinforcement Learning](async_rl.md) for pause/resume behavior, weight versions, and the async RLHF example. |
 
 To test weight synchronization independently of a training algorithm, use the [HTTP NCCL example](../../examples/rl/rlhf_http_nccl.py). It requires three GPUs and demonstrates transferring weights and generating with them, not a complete GRPO training run.
+## Required: `VLLM_SERVER_DEV_MODE=1` for the HTTP Server
+
+`vllm serve` registers its RL control endpoints only when `VLLM_SERVER_DEV_MODE=1` is set. These include `/pause`, `/resume`, `/init_weight_transfer_engine`, `/start_weight_update`, `/update_weights`, `/finish_weight_update`, `/sleep`, `/wake_up`, and `/reset_prefix_cache`. Without it, these endpoints do not exist and return 404. RL training against a vLLM HTTP server therefore requires `VLLM_SERVER_DEV_MODE=1`. Using the `LLM` class in-process does not go through these endpoints and does not need it.
+
+These endpoints have no authentication, and `--api-key` does not protect them. Keep the server reachable only from the trainer and other trusted hosts on a private network. See [Minimize Exposed Endpoints](../usage/security.md#1-minimize-exposed-endpoints).
 
 ## Quick Routing Guide (Task → Doc)
 
