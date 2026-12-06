@@ -487,10 +487,17 @@ __global__ __launch_bounds__(NTHREADS) void prefix_attn(
         pf[2 * k + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
       }
       const h16v pb16 = __builtin_bit_cast(h16v, pf);
+    #if defined(__gfx1150__)
+      // gfx1150 has 1024 VGPRs/SIMD (160/wave at 24 waves/WGP); capping the PV
+      // LDS lookahead at 2 for block-K keeps prefix_attn at 0 scratch spills.
+      constexpr int depv = KC ? DEPV : 2;
+    #else
+      constexpr int depv = DEPV;
+    #endif
     #pragma unroll
       for (int c = 0; c < OFRAGS; ++c) {
         uint32_t voff = (uint32_t)vrow(HD * g + 16 * c + rr);
-        if (c >= DEPV) asm volatile("" : "+v"(voff) : "v"(O[c - DEPV][0]));
+        if (c >= depv) asm volatile("" : "+v"(voff) : "v"(O[c - depv][0]));
         const _Float16* vr = &sV[bf][0] + voff;
         const h8v lo = *(const h8v*)(vr + sw);
         const h8v hi = *(const h8v*)(vr + (8 ^ sw));

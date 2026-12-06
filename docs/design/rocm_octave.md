@@ -154,10 +154,12 @@ across query positions. The packed path can run with one split and no split
 scratch. The metadata builder reserves shared workspace before graph capture.
 RDNA4 also provides packed sparse attention for QSA.
 
-gfx1151 and gfx1150 run the gfx1100 WMMA kernels unchanged. gfx1151 matches
-gfx1100's register file (1536 VGPRs per SIMD); gfx1150 has 1024 VGPRs per SIMD,
-so a 24-wave prefill block fills a WGP and the block-K formats spill one VGPR
-(compact K has zero spills). gfx1152 and gfx1153 are not enabled.
+gfx1151 and gfx1150 run the gfx1100 WMMA kernels. gfx1151 matches gfx1100's
+register file (1536 VGPRs per SIMD) and compiles them unchanged; gfx1150 has
+1024 VGPRs per SIMD (160 per wave for a 24-wave prefill block), so block-K
+`prefix_attn` narrows its PV LDS lookahead (`DEPV = 2`) on `gfx1150` to keep
+zero scratch spills across all prefill formats. gfx1152 and gfx1153 are not
+enabled.
 
 The portable dot4 decode stays as the reference tier the tests compare the
 native tiers against.
