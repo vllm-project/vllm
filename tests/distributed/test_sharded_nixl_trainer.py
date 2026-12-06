@@ -267,12 +267,12 @@ def test_a_rank_gets_back_a_tensor_that_two_units_used():
     engine._spawn_server()
     engine._server_names = engine._all_gather_server_names(1, 0)
     try:
-        before = torch.cuda.memory_allocated()
+        before = torch.accelerator.memory_allocated()
         for _ in range(3):
             engine.send_weights(live_consumer_ids=[])
         gc.collect()
         torch.cuda.ipc_collect()
-        assert torch.cuda.memory_allocated() == before
+        assert torch.accelerator.memory_allocated() == before
     finally:
         engine.shutdown()
 

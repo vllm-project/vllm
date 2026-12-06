@@ -502,7 +502,8 @@ def test_shared_files_import_no_transport(name):
     names neither Ray nor RDT anywhere, comments and messages included."""
     import ast
     import importlib
-    import re
+
+    import regex as re
 
     module = importlib.import_module(f"vllm.distributed.weight_transfer.{name}")
     with open(module.__file__) as f:

@@ -167,7 +167,7 @@ def main() -> None:
         show("BEFORE sync (vLLM's own dummy init)", before)
 
         # The trainer server shares this process's device, so set it first.
-        torch.cuda.set_device(TRAINER_DEVICE)
+        torch.accelerator.set_device_index(TRAINER_DEVICE)
         torch.manual_seed(0)
         config = AutoConfig.from_pretrained(MODEL_NAME)
         with torch.device("cuda"):

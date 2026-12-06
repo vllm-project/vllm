@@ -216,7 +216,7 @@ class _NIXLTrainerServer(_TrainerServer):
         # thread of its own, off the reader thread.
         self._pulls = ThreadPoolExecutor(pull_threads, thread_name_prefix="pull")
 
-    def warmup_nixl(self) -> bytes:
+    def warmup_nixl(self) -> bytes:  # unref: ignore[unused-method]
         """Create the NIXL agent and register the arena with it, while the
         rank's GPU is idle; return the blob a worker reaches this server by."""
         device = torch.device("cuda", self._device_index)
@@ -329,7 +329,7 @@ class _NIXLTrainerServer(_TrainerServer):
         self._arena = None
 
 
-def _run_server() -> None:
+def _run_server() -> None:  # unref: ignore[unused-function]
     """The trainer server's program. Its rank starts it as a child process
     with the server's end of their socket as the argument; the rank's first
     call makes the server, on the rank's GPU."""
@@ -340,7 +340,7 @@ def _run_server() -> None:
         return
     try:
         if device_index is not None:
-            torch.cuda.set_device(device_index)
+            torch.accelerator.set_device_index(device_index)
         server = _NIXLTrainerServer(**settings)
     except BaseException as e:
         conn.send((call_id, repr(e), None))
