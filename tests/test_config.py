@@ -6113,28 +6113,33 @@ def test_layer_range_with_prefill_context_parallel(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("use_mla", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
+    ("attention", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
     [
         # dcp <= pcp: GQA/MQA imposes no restriction on tp_size or head ratio.
-        (False, 32, 8, 1, 4, 4, None),
-        (False, 32, 8, 4, 2, 2, None),
-        (False, 32, 8, 8, 2, 2, None),
-        (False, 16, 8, 2, 4, 4, None),
+        ("gqa", 32, 8, 1, 4, 4, None),
+        ("gqa", 32, 8, 4, 2, 2, None),
+        ("gqa", 32, 8, 8, 2, 2, None),
+        ("gqa", 16, 8, 2, 4, 4, None),
         # dcp > pcp with GQA/MQA: TP-side DCP constraints apply to dcp // pcp.
-        (False, 32, 8, 16, 1, 2, None),
-        (False, 32, 1, 4, 2, 8, None),
-        (False, 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
-        (False, 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
-        (False, 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
-        (False, 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
-        (False, 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        ("gqa", 32, 8, 16, 1, 2, None),
+        ("gqa", 32, 1, 4, 2, 8, None),
+        ("gqa", 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
+        ("gqa", 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
+        ("gqa", 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        ("multi_kv", 32, 8, 16, 1, 8, None),
+        ("multi_kv", 32, 8, 16, 2, 32, None),
+        ("multi_kv", 32, 8, 8, 1, 8, None),
+        ("multi_kv", 48, 8, 24, 1, 4, "multiple of"),
         # MLA is exempt from GQA/MQA head checks even when dcp > pcp.
-        (True, 16, 16, 2, 2, 4, None),
+        ("mla", 16, 16, 2, 2, 4, None),
     ],
 )
 def test_dcp_model_config_gqa_validation(
     tmp_path: Path,
-    use_mla: bool,
+    attention: str,
+    monkeypatch,
     num_q: int,
     num_kv: int,
     tp: int,
@@ -6143,6 +6148,17 @@ def test_dcp_model_config_gqa_validation(
     error: str | None,
 ):
     """GQA/MQA DCP TP/head checks apply only when DCP > PCP."""
+    if attention == "multi_kv":
+        from vllm.model_executor.models.llama import LlamaForCausalLM
+        from vllm.model_executor.models.registry import ModelRegistry
+
+        class MultiKVDCPTestModel(LlamaForCausalLM):
+            supports_multi_kv_head_dcp = True
+
+        monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
+        ModelRegistry.register_model("MultiKVDCPTestModel", MultiKVDCPTestModel)
+
+    use_mla = attention == "mla"
     if use_mla:
         hf_cfg = {
             "model_type": "deepseek_v2",
@@ -6163,7 +6179,9 @@ def test_dcp_model_config_gqa_validation(
     else:
         hf_cfg = {
             "model_type": "llama",
-            "architectures": ["LlamaForCausalLM"],
+            "architectures": [
+                "MultiKVDCPTestModel" if attention == "multi_kv" else "LlamaForCausalLM"
+            ],
             "hidden_size": num_q * 16,
             "intermediate_size": 256,
             "num_hidden_layers": 1,
