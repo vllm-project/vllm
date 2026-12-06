@@ -6,6 +6,10 @@ default, `auto`, keeps the stock decode). With it off, the model runs exactly as
 without this package. One executor runs the target model and another the
 DSpark draft model, on the target's kernels and streams.
 
+The same option turns on the A100 (SM80) and H100 (SM90) kernels of `ampere/`
+and `hopper/`, which have no executor: see [SM80 and SM90](#sm80-and-sm90).
+The sections in between describe the GB300 executor.
+
 ## Scope
 
 `specialized_decode_config` (`__init__.py`) reads the setting once, when the
@@ -134,3 +138,53 @@ ranks share (row and request counts, graph mode, the attention metadata's host
 fields); nothing is read back from the GPU. The LM head and logits gather run
 outside the CUDA graph (Model Runner V2 computes logits eagerly), gated by row
 count and by the all-gather's size limit.
+
+## SM80 and SM90
+
+On an A100 or H100 the option turns on the kernels and layers of `ampere/`
+and `hopper/` (each package's `__init__.py` describes them). They are not an
+executor: they take the place of stock layers when the model is built, and
+serve prefill as well as decode.
+
+`specialized_decode_config` checks the deployment before any layer is built
+and sets a per-process switch (`platform_decode_enabled`) once it passes.
+`is_ampere()` and `is_hopper()` hold only on their GPU with that switch on, and
+every model-level choice of the two packages goes through them. So without the
+option an H100 runs the stock path (FlashMLA decode, the platform's MXFP8
+linear kernels, the stock mHC boundaries and collectives), exactly as without
+these packages. An A100 has no stock path, and without the option the model
+refuses to start with a message that names the option. `on_sm80()` and
+`on_sm90()` are the hardware checks the kernels use for their own variants;
+they do not depend on the option.
+
+The deployment is the one the kernels were validated on. Any other raises at
+startup with the missing requirements (`_platform_requirements`):
+
+- GPU: A100 (SM80) or H100 (SM90), one node of eight.
+- Parallelism: TP=8 on one node; no pipeline, data, expert or context
+  parallelism, no micro-batching.
+- Speculative decoding: DSpark, without adaptive verification.
+- Attention: the default backend, indexer KV dtype and indexer logits dtype
+  (the layers bring their own: MXFP4 index keys on SM80, FP8 on SM90, and
+  FP32 logits, which the model's config resolves the default to).
+- CUDA graphs: FULL graphs for decode batches only.
+- No LoRA, KV transfer or batch invariance.
+- Collectives: vLLM's custom all-reduce, between fully connected GPUs on
+  SM80 and with NVLink multicast on SM90. The mHC boundaries take the TP
+  all-reduce with the kernels' own collectives over it.
+- SM80: `max_num_batched_tokens` of at most 65535 (the sparse MLA launches a
+  grid row per token, prefill included).
+
+All TP ranks share the configuration. The collectives' requirement is
+rank-local, so the ranks agree on the result before any layer is built.
+To widen the deployment, validate the new case on the hardware first, then
+relax its requirement and extend
+`tests/models/deepseek_v41/nvidia/specialized_decode/test_platform_decode.py`.
+
+One option covers the executor and these kernels. `deployments()` lists what
+it serves on the current GPU, and a GPU with more than one deployment gives
+each its own tensor parallel size, which picks: at any other size the model
+refuses to start and names the sizes. The kernels' layers are built only for
+their own deployment (`Deployment.kernels`), so an executor on SM90 at
+another tensor parallel size runs over the stock layers, as on GB300. To add
+one, add its `Deployment` to the GPU's list.

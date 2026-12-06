@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which attention layer DeepSeek-V4.1 picks on SM90, and what the SM90 layer
-changes in the FlashMLA layer: query padding and the decode tile scheduler."""
+"""Which attention layer DeepSeek-V4.1 picks on SM90, with the specialized
+decode and without it, and what the SM90 layer changes in the FlashMLA layer:
+query padding and the decode tile scheduler."""
 
 from types import SimpleNamespace
 
@@ -28,12 +29,30 @@ def _config(backend=None, pcp=1):
 
 @pytest.fixture
 def sm90(monkeypatch):
+    """An SM90 GPU with the specialized decode on."""
     monkeypatch.setattr(model, "is_ampere", lambda: False)
     monkeypatch.setattr(model, "is_hopper", lambda: True)
 
 
 def test_sm90_takes_the_hopper_layer(sm90):
     assert model._select_dsv4_attn_cls(_config()) is DeepseekV41HopperAttention
+
+
+def test_sm90_keeps_the_flashmla_layer_without_the_option(monkeypatch):
+    monkeypatch.setattr(model, "is_ampere", lambda: False)
+    monkeypatch.setattr(model, "is_hopper", lambda: False)
+    capability = SimpleNamespace(major=9, minor=0)
+    monkeypatch.setattr(
+        model,
+        "current_platform",
+        SimpleNamespace(get_device_capability=lambda: capability),
+    )
+    monkeypatch.setattr(
+        model.DeepseekV4MegaAttnAttention, "is_available_for", lambda config: False
+    )
+    config = _config()
+    config.lora_config = None
+    assert model._select_dsv4_attn_cls(config) is DeepseekV4FlashMLAAttention
 
 
 @pytest.mark.parametrize(

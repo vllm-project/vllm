@@ -385,9 +385,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 logits_processor_cls = AmpereLogitsProcessor
         self.logits_processor = logits_processor_cls(self.config.vocab_size)
         # decode_backend=latency_specialized: a decode executor over self.model, built
-        # by the target model's state on the target's executor.
+        # by the target model's state on the target's executor. On SM80 and
+        # SM90 it turns their kernels on instead, with no executor.
+        platform_decode = is_ampere() or is_hopper()
         specialized_decode_requested = (
-            decode_backend(vllm_config) == "latency_specialized"
+            decode_backend(vllm_config) == "latency_specialized" and not platform_decode
         )
         self.specialized_decode: DraftDecode | None = None
         if specialized_decode_requested:
@@ -403,7 +405,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         if (
             (
                 specialized_decode_requested
-                or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
+                or extra.get("dspark_fused_markov", platform_decode)
             )
             and spec_config.draft_sample_method == "probabilistic"
             and not spec_config.enable_adaptive_verification

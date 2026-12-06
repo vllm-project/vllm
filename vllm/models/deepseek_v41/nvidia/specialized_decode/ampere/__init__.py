@@ -37,7 +37,14 @@ Each kernel is specified by a PyTorch function of
 `tests/models/deepseek_v41/nvidia/specialized_decode/ampere/reference.py`,
 which the docstrings call `reference.<function>`.
 
-This module holds only the platform predicate, the index K cache choice and
+The package is opt-in (`--monokernel`, that is
+`additional_config={"decode_backend": "latency_specialized"}`) and serves the
+deployment it was validated on: one node of eight A100s at TP8 with DSpark.
+`specialized_decode_config` refuses any other at startup, naming what is
+missing. A100 has no stock path, so without the option the model does not
+start.
+
+This module holds only the platform predicates, the index K cache choice and
 a table helper, so that shared DeepSeek-V4.1 code can ask for the Ampere path
 without importing CuTe DSL.
 """
@@ -54,12 +61,24 @@ from vllm.platforms import current_platform
 AMPERE_CAPABILITY = 80
 
 
-def is_ampere() -> bool:
-    """Whether the current device runs DeepSeek-V4.1 through this package."""
+def on_sm80() -> bool:
+    """Whether the current device is an SM80 GPU, which this package's
+    kernels target."""
     if not current_platform.is_cuda():
         return False
     capability = current_platform.get_device_capability()
     return capability is not None and capability.to_int() == AMPERE_CAPABILITY
+
+
+def is_ampere() -> bool:
+    """Whether DeepSeek-V4.1 runs through this package: on an SM80 GPU, once
+    `specialized_decode_config` has accepted the deployment."""
+    if not on_sm80():
+        return False
+    # Imported here: the parent package may still be initializing.
+    from .. import platform_decode_enabled
+
+    return platform_decode_enabled()
 
 
 def indexer_uses_fp4(vllm_config: VllmConfig) -> bool:

@@ -127,6 +127,8 @@ def dsv41_hopper_sparse_attn_indexer(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    logits_dtype: torch.dtype = torch.float32,
+    dcp_direct_topk_max_rows: int = 0,
 ) -> torch.Tensor:
     """The stock `sparse_attn_indexer` with the same arguments, whose
     two-level calls on steps of only decode rows bound their candidate work
@@ -146,6 +148,7 @@ def dsv41_hopper_sparse_attn_indexer(
         and not use_pcp
         and dcp_world_size == 1
         and topk_backend == "auto"
+        and logits_dtype == torch.float32
         and not mqa_logits_use_mx_scales()
         and isinstance(meta, DeepseekV32IndexerMetadata)
     ):
@@ -222,6 +225,8 @@ def dsv41_hopper_sparse_attn_indexer(
             candidate_block_size=candidate_block_size,
             candidate_write=candidate_write,
             topk_backend=topk_backend,
+            logits_dtype=logits_dtype,
+            dcp_direct_topk_max_rows=dcp_direct_topk_max_rows,
         )
     finally:
         if row_shard is not None:
@@ -383,6 +388,8 @@ def _dsv41_hopper_sparse_attn_indexer_fake(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    logits_dtype: torch.dtype = torch.float32,
+    dcp_direct_topk_max_rows: int = 0,
 ) -> torch.Tensor:
     """The op's output buffer, for tracing."""
     return topk_indices_buffer
@@ -446,11 +453,13 @@ class HopperSparseAttnIndexer(SparseAttnIndexer):
             self.dcp_rank,
             self.dcp_world_size,
             self._parallel_config.cp_kv_cache_interleave_size,
-            False,
+            self.skip_topk_buffer_clear,
             candidate_blocks=self.candidate_blocks,
             candidate_block_size=self.candidate_block_size,
             candidate_write=self.candidate_write,
             topk_backend=self.topk_backend,
+            logits_dtype=self.logits_dtype,
+            dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
         )
 
 

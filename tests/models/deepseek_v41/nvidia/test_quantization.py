@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4.1 quantization choices per NVIDIA GPU: the activation and the
-padding of the MXFP4 routed experts and the kernel of the MXFP8 linear
-layers."""
+"""DeepSeek-V4.1 quantization choices with the specialized decode on SM80
+and SM90, and without it: the activation and the padding of the MXFP4 routed
+experts and the kernel of the MXFP8 linear layers."""
 
 from types import SimpleNamespace
 
@@ -16,42 +16,37 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.models.deepseek_v41.nvidia import quantization
 
 
-def _platform(capability):
-    return SimpleNamespace(
-        is_device_capability=lambda c: c == capability,
-        is_device_capability_family=lambda f: f == capability // 10 * 10,
-    )
+@pytest.fixture
+def decode_path(monkeypatch):
+    """Set which specialized decode serves the model: "sm80", "sm90", or
+    None for the stock path (any GPU without the option, an A100 or H100
+    included)."""
+
+    def set_path(path: str | None) -> None:
+        monkeypatch.setattr(quantization, "is_ampere", lambda: path == "sm80")
+        monkeypatch.setattr(quantization, "is_hopper", lambda: path == "sm90")
+
+    return set_path
 
 
 @pytest.mark.parametrize(
-    ("capability", "backend", "per_quant", "expected", "tp_size"),
+    ("path", "backend", "per_quant", "expected"),
     [
-        (80, "auto", None, True, 8),
-        (90, "auto", None, True, 8),
-        (89, "auto", None, False, 8),
-        (100, "auto", None, False, 8),
+        ("sm80", "auto", None, True),
+        ("sm90", "auto", None, True),
+        (None, "auto", None, False),
         # An explicit MXFP8 backend keeps vLLM's choice on SM90 ...
-        (90, "marlin", None, False, 8),
-        (90, "auto", {"mxfp8": "humming"}, False, 8),
-        (90, "auto", {"nvfp4_w4a16": "humming"}, True, 8),
+        ("sm90", "marlin", None, False),
+        ("sm90", "auto", {"mxfp8": "humming"}, False),
+        ("sm90", "auto", {"nvfp4_w4a16": "humming"}, True),
         # ... but not on SM80, whose attention reads the BF16 wo_a weight.
-        (80, "marlin", None, True, 8),
-        # At TP1 on SM90 every rank holds whole dense layers, and the two extra
-        # copies cost 12.4 GiB per GPU; TP2 and up keep BF16 and the GEMV.
-        (90, "auto", None, False, 1),
-        (90, "auto", None, True, 2),
-        (90, "auto", None, True, 16),
-        (80, "auto", None, True, 1),
-        (100, "auto", None, False, 1),
+        ("sm80", "marlin", None, True),
     ],
 )
 def test_mxfp8_linear_as_bf16(
-    monkeypatch, capability, backend, per_quant, expected, tp_size
+    monkeypatch, decode_path, path, backend, per_quant, expected
 ):
-    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
-    monkeypatch.setattr(
-        quantization, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
+    decode_path(path)
     kernel_config = SimpleNamespace(
         linear_backend=backend, linear_backend_per_quant=per_quant
     )
@@ -63,19 +58,10 @@ def test_mxfp8_linear_as_bf16(
     assert quantization.mxfp8_linear_as_bf16() == expected
 
 
-def test_mxfp8_linear_method_is_stock_at_sm90_tp1(monkeypatch):
+def test_mxfp8_linear_method_is_stock_without_the_specialized_decode(decode_path):
     from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 
-    monkeypatch.setattr(quantization, "current_platform", _platform(90))
-    monkeypatch.setattr(quantization, "get_tensor_model_parallel_world_size", lambda: 1)
-    kernel_config = SimpleNamespace(
-        linear_backend="auto", linear_backend_per_quant=None
-    )
-    monkeypatch.setattr(
-        quantization,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(kernel_config=kernel_config),
-    )
+    decode_path(None)
     assert quantization.mxfp8_linear_method_cls() is ModelOptLinearMethod
 
 
@@ -99,15 +85,15 @@ def test_bf16_mxfp8_linear_method_takes_emulation(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("capability", "expected"),
+    ("path", "expected"),
     [
-        (80, quantization.MarlinMxfp4MoEMethod),
-        (90, quantization.MarlinMxfp4MoEMethod),
-        (100, Mxfp4MoEMethod),
+        ("sm80", quantization.MarlinMxfp4MoEMethod),
+        ("sm90", quantization.MarlinMxfp4MoEMethod),
+        (None, Mxfp4MoEMethod),
     ],
 )
-def test_mxfp4_moe_method(monkeypatch, capability, expected):
-    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
+def test_mxfp4_moe_method(monkeypatch, decode_path, path, expected):
+    decode_path(path)
     created = {}
 
     def init(self, moe, activation_key=None):
@@ -303,21 +289,22 @@ def test_gemv_linear_reload(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("capability", "expected"),
+    ("path", "expected"),
     [
-        (90, quantization.DeferringMarlinExperts),
-        (80, quantization.DeferringMarlinExperts),
-        (100, None),
+        ("sm90", quantization.DeferringMarlinExperts),
+        ("sm80", quantization.DeferringMarlinExperts),
+        (None, None),
     ],
 )
-def test_marlin_experts_can_defer(monkeypatch, capability, expected):
-    """On SM80 and SM90 the Marlin experts are the ones that can leave the
-    top-k reduction to the boundaries' all-reduce; elsewhere vLLM's stay."""
+def test_marlin_experts_can_defer(monkeypatch, decode_path, path, expected):
+    """With the specialized decode on SM80 and SM90 the Marlin experts are
+    the ones that can leave the top-k reduction to the boundaries' all-reduce;
+    elsewhere vLLM's stay."""
     from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
         MarlinExperts,
     )
 
-    monkeypatch.setattr(quantization, "current_platform", _platform(capability))
+    decode_path(path)
 
     def init(self, moe, activation_key=None):
         self.mxfp4_backend = Mxfp4MoeBackend.MARLIN

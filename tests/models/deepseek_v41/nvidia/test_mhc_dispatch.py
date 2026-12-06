@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which DeepSeek-V4.1 mHC boundaries take the SM80 CuTe DSL kernels: all
-of them on SM80, those of up to `SM90_MHC_MAX_TOKENS` rows on SM90, none
-elsewhere; which deployments fuse the TP all-reduce into the boundaries, and
+"""Which DeepSeek-V4.1 mHC boundaries take the SM80 CuTe DSL kernels: with
+the specialized decode, all of them on SM80 and those of up to
+`SM90_MHC_MAX_TOKENS` rows on SM90, none elsewhere or without it; which
+deployments fuse the TP all-reduce into the boundaries, and
 up to how many rows on SM90; which SM80 deployments reduce at the boundaries
 with the two-shot kernel, and up to how many rows, with the MoE's top-k
 reduction where the MoE leaves it open."""
@@ -13,45 +14,41 @@ import pytest
 import torch
 
 from vllm.models.deepseek_v41.nvidia.ops import mhc
-from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere
+from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere, hopper
 
 
 @pytest.fixture
-def capability(monkeypatch):
-    def set_capability(value: int, cuda: bool = True) -> None:
-        monkeypatch.setattr(ampere, "is_ampere", lambda: cuda and value == 80)
-        monkeypatch.setattr(
-            mhc,
-            "current_platform",
-            SimpleNamespace(
-                is_cuda=lambda: cuda, is_device_capability=lambda c: c == value
-            ),
-        )
+def decode_path(monkeypatch):
+    """Set which specialized decode serves the model: "sm80", "sm90", or
+    None for the stock path (any GPU without the option, an A100 or H100
+    included)."""
+
+    def set_path(path: str | None) -> None:
+        monkeypatch.setattr(ampere, "is_ampere", lambda: path == "sm80")
+        monkeypatch.setattr(hopper, "is_hopper", lambda: path == "sm90")
         mhc.ampere_mhc_max_tokens.cache_clear()
 
-    yield set_capability
+    yield set_path
     mhc.ampere_mhc_max_tokens.cache_clear()
 
 
 @pytest.mark.parametrize(
-    ("value", "cuda", "expected"),
+    ("path", "expected"),
     [
-        (80, True, mhc.AMPERE_MHC_MAX_TOKENS),
-        (90, True, mhc.SM90_MHC_MAX_TOKENS),
-        (100, True, 0),
-        # A ROCm GPU can also report capability 9.x.
-        (90, False, 0),
+        ("sm80", mhc.AMPERE_MHC_MAX_TOKENS),
+        ("sm90", mhc.SM90_MHC_MAX_TOKENS),
+        (None, 0),
     ],
 )
-def test_ampere_mhc_max_tokens(capability, value, cuda, expected):
-    capability(value, cuda)
+def test_ampere_mhc_max_tokens(decode_path, path, expected):
+    decode_path(path)
     assert mhc.ampere_mhc_max_tokens() == expected
     assert mhc.use_ampere_mhc() == (expected > 0)
 
 
-@pytest.mark.parametrize("value", [80, 90])
-def test_boundary_rows(capability, value):
-    capability(value)
+@pytest.mark.parametrize("path", ["sm80", "sm90"])
+def test_boundary_rows(decode_path, path):
+    decode_path(path)
     norm_weight = torch.ones(4096)
 
     def takes(rows: int) -> bool:
@@ -64,26 +61,30 @@ def test_boundary_rows(capability, value):
 
 
 @pytest.mark.parametrize(
-    ("value", "tp", "multicast", "expected"),
+    ("value", "path", "tp", "multicast", "expected"),
     [
-        # H100 at TP8, with NVLink multicast.
-        (90, 8, 1, True),
-        (90, 4, 1, False),
-        (90, 8, 0, False),
+        # H100 at TP8 with the specialized decode, with NVLink multicast.
+        (90, "sm90", 8, 1, True),
+        (90, "sm90", 4, 1, False),
+        (90, "sm90", 8, 0, False),
+        # H100 without it keeps the stock boundaries.
+        (90, None, 8, 1, False),
         # GB300 keeps its TP4 overlap path.
-        (103, 4, 1, True),
-        (103, 8, 1, False),
+        (103, None, 4, 1, True),
+        (103, None, 8, 1, False),
         # A100 has no NVLink multicast.
-        (80, 8, 1, False),
+        (80, "sm80", 8, 1, False),
     ],
 )
-def test_supports_mhc_all_reduce(monkeypatch, value, tp, multicast, expected):
+def test_supports_mhc_all_reduce(
+    monkeypatch, decode_path, value, path, tp, multicast, expected
+):
     """Which TP deployments fuse the all-reduce into the mHC boundaries."""
+    decode_path(path)
     monkeypatch.setattr(
         mhc,
         "current_platform",
         SimpleNamespace(
-            is_device_capability=lambda c: c == value,
             is_device_capability_family=lambda f: f == value // 10 * 10,
         ),
     )
@@ -147,7 +148,7 @@ def test_supports_ampere_all_reduce(monkeypatch, value, tp, custom, expected):
 
 
 @pytest.mark.parametrize("over", [False, True])
-def test_sm80_boundary_all_reduce(capability, monkeypatch, over):
+def test_sm80_boundary_all_reduce(decode_path, monkeypatch, over):
     """SM80 boundaries that take the all-reduce fuse the two-shot kernel with
     the post-mix and collapse for the rows it takes, then compute the next
     coefficients; above them, the TP group's all-reduce and the SM80 mHC
@@ -156,7 +157,7 @@ def test_sm80_boundary_all_reduce(capability, monkeypatch, over):
         mhc as ampere_mhc,
     )
 
-    capability(80)
+    decode_path("sm80")
     rows = 3
     calls: list[str] = []
 
@@ -208,7 +209,7 @@ def test_sm80_boundary_all_reduce(capability, monkeypatch, over):
     assert calls == (["group", "post_pre"] if over else ["fused", "coefficients"])
 
 
-def test_sm80_boundary_finalize(capability, monkeypatch):
+def test_sm80_boundary_finalize(decode_path, monkeypatch):
     """On SM80 a MoE may leave its top-k reduction open up to the two-shot
     kernel's rows; the next boundary's kernel then finalizes it with the
     all-reduce, post-mix and collapse, and the next coefficients follow."""
@@ -220,7 +221,7 @@ def test_sm80_boundary_finalize(capability, monkeypatch):
         mhc as ampere_mhc,
     )
 
-    capability(80)
+    decode_path("sm80")
     rows, top_k = 3, 6
     calls: list[str] = []
 
@@ -267,14 +268,14 @@ def test_sm80_boundary_finalize(capability, monkeypatch):
 
 
 @pytest.mark.parametrize("over", [False, True])
-def test_sm90_fused_all_reduce_rows(capability, monkeypatch, over):
+def test_sm90_fused_all_reduce_rows(decode_path, monkeypatch, over):
     """SM90 boundaries in FULL graphs fuse the all-reduce up to its one-shot
     rows; larger boundaries of the SM80 kernels all-reduce first."""
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
         mhc as ampere_mhc,
     )
 
-    capability(90)
+    decode_path("sm90")
     limit = mhc.mhc_all_reduce_max_tokens()
     assert limit == mhc.SM90_MHC_ALL_REDUCE_MAX_TOKENS < mhc.SM90_MHC_MAX_TOKENS
     rows = limit + 1 if over else limit
