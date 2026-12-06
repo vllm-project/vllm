@@ -739,9 +739,10 @@ void static_scaled_fp8_quant(
     std::optional<torch::headeronly::IntHeaderOnlyArrayRef> group_shape =
         std::nullopt);
 
-void dynamic_scaled_fp8_quant(torch::stable::Tensor& out,
-                              torch::stable::Tensor const& input,
-                              torch::stable::Tensor& scale);
+void dynamic_scaled_fp8_quant(
+    torch::stable::Tensor& out, torch::stable::Tensor const& input,
+    torch::stable::Tensor& scale,
+    std::optional<torch::stable::Tensor> const& row_is_padding = std::nullopt);
 
 void dynamic_per_token_scaled_fp8_quant(
     torch::stable::Tensor& out, torch::stable::Tensor const& input,
