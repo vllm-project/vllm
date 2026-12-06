@@ -6,9 +6,7 @@ import io
 import tarfile
 from pathlib import Path, PurePosixPath
 
-from vllm.model_executor.model_loader.weight_cache.artifact_store import (
-    atomic_write_bytes,
-)
+from vllm.preload.artifact_store import atomic_write_bytes
 
 BUNDLE_LIMIT = 8 << 30
 

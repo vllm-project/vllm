@@ -15,13 +15,8 @@ from typing import Any
 
 import torch
 
-from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
-    StorageRecord,
-    storage_bytes,
-)
-from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils import (
-    SharedFileDescriptor,
-)
+from vllm.preload.ipc_backends.base import StorageRecord, storage_bytes
+from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
