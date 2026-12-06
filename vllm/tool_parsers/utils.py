@@ -1114,15 +1114,34 @@ def make_valid_python(text: str) -> tuple[str, str] | None:
     return candidate, added_text
 
 
-def extract_types_from_schema(schema: Any) -> list[str]:
-    """Extract all possible type strings from a JSON Schema definition.
+def _type_of_const_value(value: Any) -> str | None:
+    """The JSON Schema type of a `const` or `enum` member value."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return None
 
-    Handles `type` (string or list), `enum` value inference, and
-    recursive `anyOf`/`oneOf`/`allOf`.  Returns `["string"]`
-    when no type information can be determined.
+
+def _explicit_types_from_schema(schema: Any) -> set[str]:
+    """Explicit types from `type`, `const`, `enum`, and nested combinator
+    subschemas.
+
+    Constraint-only subschemas (e.g. `{"minLength": 1}` inside `allOf`)
+    contribute nothing: they never make a typed schema nullable.
     """
     if schema is None or not isinstance(schema, dict):
-        return ["string"]
+        return set()
 
     types: set[str] = set()
 
@@ -1135,29 +1154,36 @@ def extract_types_from_schema(schema: Any) -> list[str]:
                 if isinstance(t, str):
                     types.add(t)
 
+    if (
+        "const" in schema
+        and (const_type := _type_of_const_value(schema["const"])) is not None
+    ):
+        types.add(const_type)
+
     if "enum" in schema and isinstance(schema["enum"], list) and schema["enum"]:
         for value in schema["enum"]:
-            if value is None:
-                types.add("null")
-            elif isinstance(value, bool):
-                types.add("boolean")
-            elif isinstance(value, int):
-                types.add("integer")
-            elif isinstance(value, float):
-                types.add("number")
-            elif isinstance(value, str):
-                types.add("string")
-            elif isinstance(value, list):
-                types.add("array")
-            elif isinstance(value, dict):
-                types.add("object")
+            if (value_type := _type_of_const_value(value)) is not None:
+                types.add(value_type)
 
     for choice_field in ("anyOf", "oneOf", "allOf"):
         if choice_field in schema and isinstance(schema[choice_field], list):
             for choice in schema[choice_field]:
-                types.update(extract_types_from_schema(choice))
+                types.update(_explicit_types_from_schema(choice))
 
-    return list(types) if types else ["string"]
+    return types
+
+
+def extract_types_from_schema(schema: Any) -> list[str]:
+    """Extract all possible type strings from a JSON Schema definition.
+
+    Handles `type` (string or list), `enum` value inference, and
+    recursive `anyOf`/`oneOf`/`allOf`.  Returns `["string", "null"]`
+    when the schema itself carries no type information, so the literal
+    text `null` coerces to JSON null as the Rust frontend does.
+    Constraint-only subschemas do not make a typed schema nullable.
+    """
+    types = _explicit_types_from_schema(schema)
+    return list(types) if types else ["string", "null"]
 
 
 _TYPE_ALIASES: dict[str, str] = {
