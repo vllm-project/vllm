@@ -145,8 +145,25 @@ def bmm(
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile
     bm = min(max(tile, 16), 128)
-    bn = 128 if n % 128 == 0 else 64
+    gfx950 = on_gfx950()
+    bn = 64 if n % 128 else 128
     bk = 256 if k % 256 == 0 and bm >= 64 else 128
+    warps = 8 if bm == 128 and bk == 256 else 4
+    # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950 has
+    # 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages, but they
+    # slowed decode by 4-13% from 16 requests up on MI300X.
+    stages = 2 if gfx950 else 1
+    if gfx950 and tile <= 16 and n % 64 == 0:
+        # Decode tiles: each CTA is latency-bound on its serial K loop over
+        # cold weights, so narrower CTAs, chosen by K and weight format.
+        if k % 256:
+            bn, stages = 64, 1
+        elif fp4:
+            bn, bk, warps, stages = 32, 512 if k % 512 == 0 else 256, 2, 3
+        elif k % 512 == 0:
+            bn, bk, stages = 32, 512, 2
+        else:
+            bn, bk, warps, stages = 16, 256, 2, 2
     assert n % bn == 0 and k % bk == 0
     sub = tile // bm if tile >= bm else 1
     _mxfp8_bmm_kernel[(n // bn, plan.max_ctas * sub)](
@@ -164,10 +181,7 @@ def bmm(
         BN=bn,
         BK=bk,
         W_FMT="e2m1" if fp4 else "e4m3",
-        num_warps=8 if bm == 128 and bk == 256 else 4,
-        # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
-        # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
-        # but they slowed decode by 4-13% from 16 requests up on MI300X.
-        num_stages=2 if on_gfx950() else 1,
+        num_warps=warps,
+        num_stages=stages,
     )
     return out
