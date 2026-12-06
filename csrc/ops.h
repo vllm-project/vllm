@@ -399,7 +399,9 @@ void fused_muse_spark_qknorm_rope_kv_insert(
     std::optional<torch::stable::Tensor> k_scale,
     std::optional<torch::stable::Tensor> v_scale,
     std::optional<torch::stable::Tensor> q_fp8_out,
-    std::optional<torch::stable::Tensor> q_scale);
+    std::optional<torch::stable::Tensor> q_scale,
+    std::optional<torch::stable::Tensor> q_weight,
+    std::optional<torch::stable::Tensor> k_weight);
 
 // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE (+ optional KV /
 // index-cache insert). Dense layer: norm+RoPE only; sparse layer: also packs
@@ -514,6 +516,21 @@ void beam_allreduce(torch::stable::Tensor const& input,
                     torch::stable::Tensor& output, int64_t buffer_ptrs,
                     torch::stable::Tensor& flags, int64_t multicast_ptr,
                     int64_t world, int64_t rank);
+#endif
+
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+void ergo_allreduce_norm(torch::stable::Tensor const& branch,
+                         std::optional<torch::stable::Tensor> shared,
+                         std::optional<torch::stable::Tensor> shared_scale,
+                         torch::stable::Tensor const& post_weight,
+                         torch::stable::Tensor const& branch_coef,
+                         torch::stable::Tensor const& residual_coef,
+                         torch::stable::Tensor const& residual,
+                         torch::stable::Tensor const& next_weight, double eps,
+                         torch::stable::Tensor& residual_out,
+                         torch::stable::Tensor& next_input, int64_t buffer_ptrs,
+                         torch::stable::Tensor& flags, int64_t multicast_ptr,
+                         int64_t world, int64_t rank);
 #endif
 
 #ifdef VLLM_ENABLE_INKLING2_KERNELS

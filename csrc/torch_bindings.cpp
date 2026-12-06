@@ -542,8 +542,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, "
       "Tensor? slot_mapping, Tensor!? kv_cache, int block_size, "
       "str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, "
-      "Tensor!? q_fp8_out=None, Tensor? q_scale=None) "
-      "-> ()");
+      "Tensor!? q_fp8_out=None, Tensor? q_scale=None, "
+      "Tensor? q_weight=None, Tensor? k_weight=None) -> ()");
 
   // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE + KV-insert.
   ops.def(
@@ -623,6 +623,16 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor? permutation, float routed_scale) -> ()");
   ops.def(
       "beam_allreduce(Tensor input, Tensor! output, int buffer_ptrs, "
+      "Tensor! flags, int multicast_ptr, int world, int rank) -> ()");
+#endif
+
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+  // Ergo's MNNVL all-reduce fused with its sublayer boundary.
+  ops.def(
+      "ergo_allreduce_norm(Tensor branch, Tensor? shared, "
+      "Tensor? shared_scale, Tensor post_weight, Tensor branch_coef, "
+      "Tensor residual_coef, Tensor residual, Tensor next_weight, float eps, "
+      "Tensor! residual_out, Tensor! next_input, int buffer_ptrs, "
       "Tensor! flags, int multicast_ptr, int world, int rank) -> ()");
 #endif
 
@@ -974,6 +984,10 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 #ifdef VLLM_ENABLE_BEAM_KERNELS
   ops.impl("beam_allreduce_norm", TORCH_BOX(&beam_allreduce_norm));
   ops.impl("beam_allreduce", TORCH_BOX(&beam_allreduce));
+#endif
+
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+  ops.impl("ergo_allreduce_norm", TORCH_BOX(&ergo_allreduce_norm));
 #endif
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
   ops.impl("inkling2_allreduce_conv_mix",
