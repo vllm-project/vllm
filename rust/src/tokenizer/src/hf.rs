@@ -59,10 +59,12 @@ fn decode_fastokens_byte_level(
 ) -> Result<String> {
     let mut bytes = Vec::with_capacity(token_ids.len() * 4);
     for &id in token_ids {
-        if !(skip_special_tokens && t.is_special_token(id))
-            && let Some(token) = token_bytes.get(id as usize)
-        {
-            bytes.extend_from_slice(token);
+        if skip_special_tokens && t.is_special_token(id) {
+            continue;
+        }
+        match token_bytes.get(id as usize) {
+            Some(token) => bytes.extend_from_slice(token),
+            None => bytes.extend(decode_byte_level(t.id_to_token(id))),
         }
     }
     Ok(String::from_utf8(bytes)
@@ -204,9 +206,8 @@ impl HuggingFaceTokenizer {
                 .filter(|(token, _)| tokenizer.model().token_to_id(token).is_none())
                 .count();
         let backend = if byte_level {
-            // Model vocabularies are dense; only added tokens can have IDs past
-            // them. Match HF and fastokens: model vocabularies may contain
-            // undefined tokenizer IDs, which contribute no decoded text.
+            // fastokens rejects non-contiguous model vocabularies, so this covers
+            // every defined ID; decoding looks up any ID past it in the vocabulary.
             let id_bound = (tokenizer.model().vocab_size() as u32)
                 .max(added_vocab.last().map_or(0, |(_, id)| id + 1));
             let token_bytes = (0..id_bound)
@@ -924,6 +925,24 @@ mod tests {
                 let got = wrapper.decode(ids, skip).expect("fast-path decode");
                 assert_eq!(got, expected, "ids={ids:?} skip={skip}");
             }
+        }
+    }
+
+    #[test]
+    fn fast_byte_level_decodes_ids_past_the_byte_table() {
+        let t = tiny_byte_level_bpe();
+        let mut wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
+        let super::Backend::FastokensByteLevel(_, token_bytes) = &mut wrapper.backend else {
+            panic!("expected the byte-level backend");
+        };
+        *token_bytes = Box::default();
+        let ids = [0, 1, 2, 3, 3, 4, 10, 999];
+        for skip in [false, true] {
+            assert_eq!(
+                wrapper.decode(&ids, skip).expect("fallback decode"),
+                t.decode(&ids, skip).expect("fastokens decode"),
+                "skip={skip}"
+            );
         }
     }
 
