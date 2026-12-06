@@ -176,8 +176,11 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
         (1, {}, True, True),
         (1, {"window_size": (-1, -1)}, True, False),
         (1, {"window_aware_segments": False}, True, False),
-        # Spec-decode verify still runs split-K, but with several queries.
-        (5, {}, True, False),
+        # Multi-query spec-decode verify (<= MAX_3D_QUERY_LEN) uses window
+        # segments spanning sliding_window + max_seqlen_q - 1.
+        (5, {}, True, True),
+        (8, {}, True, True),
+        (9, {}, False, False),
         (1, {"threshold": 1}, False, False),
         (1, {"causal": False}, True, False),
         (1, {"causal": "per_sequence"}, True, False),
@@ -208,9 +211,16 @@ def test_window_aware_segments_gate(
     )
     assert kernel["IS_3D"] is expect_3d
     assert kernel["WINDOW_SEGMENTS"] is expect_window_segments
+    expected_span = 1024 + query_len - 1 if query_len > 1 else 0
+    expected_reduce_sw = (
+        (expected_span if expected_span > 0 else 1024) if expect_window_segments else 0
+    )
+    assert kernel["WINDOW_SEGM_SPAN"] == (
+        expected_span if expect_window_segments else 0
+    )
     if expect_3d:
         assert reduce["WINDOW_SEGMENTS"] is expect_window_segments
-        assert reduce["SLIDING_WINDOW"] == (1024 if expect_window_segments else 0)
+        assert reduce["SLIDING_WINDOW"] == expected_reduce_sw
     else:
         assert reduce is None
 
@@ -1421,11 +1431,13 @@ def test_softcap_does_not_overflow_on_large_scores() -> None:
 @pytest.mark.parametrize("num_heads", [(8, 1), (5, 1)])
 # 17: not a multiple of the tile; 300 and 2048: several tiles per segment.
 @pytest.mark.parametrize("sliding_window", [17, 300, 2048])
+@pytest.mark.parametrize("query_len", [1, 4, 8])
 @pytest.mark.parametrize("use_sinks", [False, True])
 @torch.inference_mode()
 def test_triton_unified_attn_window_aware_segments(
     num_heads: tuple[int, int],
     sliding_window: int,
+    query_len: int,
     use_sinks: bool,
 ) -> None:
     """Decode on the 3D path with contexts far beyond the sliding window.
@@ -1441,20 +1453,34 @@ def test_triton_unified_attn_window_aware_segments(
     dtype = torch.bfloat16
     num_par_softmax_segments = 16
 
-    # Decode only: one query token per sequence, contexts below, at and far
-    # beyond the window.
-    kv_lens_list = [1, sliding_window - 1, sliding_window, sliding_window + 1]
-    kv_lens_list += [1000, 4103]
+    # Single-token decode and multi-query spec-decode verify (including mixed
+    # query lengths within a batch), with contexts below, at and far beyond the
+    # sliding window.
+    kv_lens_list = [
+        max(query_len, 1),
+        max(query_len, sliding_window - 1),
+        max(query_len, sliding_window),
+        max(query_len, sliding_window + 1),
+        1000,
+        4103,
+    ]
     num_seqs = len(kv_lens_list)
+    query_lens_list = [
+        1 if (query_len > 1 and i == 0) else query_len for i in range(num_seqs)
+    ]
+    total_q = sum(query_lens_list)
     max_kv_len = max(kv_lens_list)
     scale = head_size**-0.5
 
-    query = torch.randn(num_seqs, num_query_heads, head_size, dtype=dtype)
+    query = torch.randn(total_q, num_query_heads, head_size, dtype=dtype)
     key_cache = torch.randn(
         num_blocks, block_size, num_kv_heads, head_size, dtype=dtype
     )
     value_cache = torch.randn_like(key_cache)
-    cu_query_lens = torch.arange(num_seqs + 1, dtype=torch.int32)
+    cu_q = [0]
+    for ql in query_lens_list:
+        cu_q.append(cu_q[-1] + ql)
+    cu_query_lens = torch.tensor(cu_q, dtype=torch.int32)
     kv_lens = torch.tensor(kv_lens_list, dtype=torch.int32)
     max_num_blocks_per_seq = (max_kv_len + block_size - 1) // block_size
     block_tables = torch.randint(
@@ -1464,7 +1490,7 @@ def test_triton_unified_attn_window_aware_segments(
 
     def run(window_aware_segments: bool) -> torch.Tensor:
         output = torch.empty_like(query)
-        segm_shape = (num_seqs, num_query_heads, num_par_softmax_segments)
+        segm_shape = (total_q, num_query_heads, num_par_softmax_segments)
         unified_attention(
             q=query,
             k=key_cache,
@@ -1472,7 +1498,7 @@ def test_triton_unified_attn_window_aware_segments(
             out=output,
             cu_seqlens_q=cu_query_lens,
             seqused_k=kv_lens,
-            max_seqlen_q=1,
+            max_seqlen_q=query_len,
             max_seqlen_k=max_kv_len,
             softmax_scale=scale,
             causal=True,
@@ -1506,7 +1532,7 @@ def test_triton_unified_attn_window_aware_segments(
             query=query.clone(),
             key_cache=key_cache,
             value_cache=value_cache,
-            query_lens=[1] * num_seqs,
+            query_lens=query_lens_list,
             kv_lens=kv_lens_list,
             block_tables=block_tables,
             scale=scale,
