@@ -11,9 +11,11 @@ from unittest import mock
 
 import pytest
 
+from tests.v1.core.utils import create_requests
+from vllm.exceptions import VLLMValidationError
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as engine_core
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
 
 ADD = EngineCoreRequestType.ADD
 ABORT = EngineCoreRequestType.ABORT
@@ -114,6 +116,44 @@ def test_executor_failure_raises_while_waiting():
     engine.input_queue.put((EXECUTOR_FAILED, b""))
     with pytest.raises(RuntimeError, match="Executor failed"):
         engine._wait_for_output(PollableFuture(ready_after=1000))
+
+
+def test_add_validation_error_is_returned_to_request():
+    class RejectingScheduler:
+        @staticmethod
+        def get_kv_connector():
+            return object()
+
+        @staticmethod
+        def get_ec_connector():
+            return None
+
+        @staticmethod
+        def add_request(request):
+            raise VLLMValidationError(
+                "conflicting transfer ID",
+                parameter="kv_transfer_params.remote_kv_source",
+            )
+
+    engine = object.__new__(EngineCoreProc)
+    engine.shutdown_state = EngineShutdownState.RUNNING
+    engine.reject_new_requests = False
+    engine.scheduler = RejectingScheduler()
+    engine.output_queue = queue.Queue()
+    request = create_requests(1, req_ids=["conflict"])[0]
+    request.kv_transfer_params = {"remote_kv_source": {"kv_request_id": "shared"}}
+
+    engine._handle_client_request(ADD, (request, 0))
+
+    client_index, outputs = engine.output_queue.get_nowait()
+    assert client_index == request.client_index
+    assert outputs.finished_requests == [request.request_id]
+    assert len(outputs.outputs) == 1
+    error = outputs.outputs[0].error
+    assert error is not None
+    assert error.code == "validation_error"
+    assert error.message == "conflicting transfer ID"
+    assert error.parameter == "kv_transfer_params.remote_kv_source"
 
 
 def test_future_without_poll_blocks_for_result():

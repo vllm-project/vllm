@@ -1926,7 +1926,11 @@ def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
             RetryableRequestError,
         ),
         (
-            RequestError(code="validation_error", message="incompatible backend"),
+            RequestError(
+                code="validation_error",
+                message="incompatible backend",
+                parameter="kv_transfer_params.remote_kv_source",
+            ),
             VLLMValidationError,
         ),
     ],
@@ -1967,8 +1971,10 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
     assert result.reqs_to_abort == ([request.request_id] if request.resumable else [])
     assert not iteration_stats.finished_requests
     assert not iteration_stats.time_to_first_tokens_iter
-    with pytest.raises(exception_type, match=error.message):
+    with pytest.raises(exception_type, match=error.message) as exc_info:
         queue.get_nowait()
+    if isinstance(exc_info.value, VLLMValidationError):
+        assert exc_info.value.parameter == error.parameter
 
 
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))

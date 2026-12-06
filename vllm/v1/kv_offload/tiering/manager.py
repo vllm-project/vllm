@@ -1563,19 +1563,34 @@ class TieringOffloadingManager(OffloadingManager):
         """
         state = RequestState(req_context=req_context)
         self._metrics.on_new_request(req_context)
-        for tier_idx, tier in enumerate(self.secondary_tiers):
-            if tier_idx == exclude_tier_idx:
-                continue
-            tier_ctx = tier.on_new_request(req_context)
-            if not tier_ctx.receives_stores:
-                if state.skip_cascade_tiers is None:
-                    state.skip_cascade_tiers = set()
-                state.skip_cascade_tiers.add(tier_idx)
-            if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
-                if state.request_level_tiers is None:
-                    state.request_level_tiers = set()
-                state.request_level_tiers.add(tier_idx)
-        self.primary_tier.on_new_request(req_context)
+        admitted_tiers: list[SecondaryTierManager] = []
+        try:
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if tier_idx == exclude_tier_idx:
+                    continue
+                tier_ctx = tier.on_new_request(req_context)
+                admitted_tiers.append(tier)
+                if not tier_ctx.receives_stores:
+                    if state.skip_cascade_tiers is None:
+                        state.skip_cascade_tiers = set()
+                    state.skip_cascade_tiers.add(tier_idx)
+                if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
+                    if state.request_level_tiers is None:
+                        state.request_level_tiers = set()
+                    state.request_level_tiers.add(tier_idx)
+            self.primary_tier.on_new_request(req_context)
+        except Exception:
+            for tier in reversed(admitted_tiers):
+                try:
+                    tier.on_request_finished(req_context)
+                except Exception:
+                    logger.exception(
+                        "Failed to roll back request %s in tier %s",
+                        req_context.req_id,
+                        tier.tier_type,
+                    )
+            self._metrics.on_request_finished(req_context)
+            raise
         self._req_state[req_context.req_id] = state
 
         policy = (

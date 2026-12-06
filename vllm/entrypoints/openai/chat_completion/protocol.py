@@ -43,7 +43,6 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
 )
-from vllm.entrypoints.openai.kv_transfer import validate_remote_kv_source_fanout
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
@@ -650,17 +649,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
             tool_calls = msg.get("tool_calls")
             if tool_calls is not None and not isinstance(tool_calls, list):
                 msg["tool_calls"] = _coerce_tool_calls_to_list(tool_calls)
-        return self
-
-    @model_validator(mode="after")
-    def check_remote_kv_source_fanout(self) -> "ChatCompletionRequest":
-        if self.use_beam_search:
-            return self
-        validate_remote_kv_source_fanout(
-            self.kv_transfer_params,
-            input_count=1,
-            n=self.n,
-        )
         return self
 
     _grammar_from_parser: bool = PrivateAttr(default=False)
@@ -1275,15 +1263,6 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 value=n,
             )
         return data
-
-    @model_validator(mode="after")
-    def check_remote_kv_source_fanout(self) -> "BatchChatCompletionRequest":
-        validate_remote_kv_source_fanout(
-            self.kv_transfer_params,
-            input_count=len(self.messages),
-            n=self.n,
-        )
-        return self
 
     def to_chat_completion_request(
         self, messages: list[ChatCompletionMessageParam]

@@ -398,12 +398,11 @@ vLLM enforces several configurable limits to prevent this:
 Connections that fail (ZMQ socket errors, handshake failures) are handled gracefully — the request falls back to local prefill instead of crashing the engine.
 
 A `remote_kv_source` transfer ID identifies one live engine request per peer.
-Within one HTTP request, `/v1/completions`, `/v1/chat/completions`, and
-`/v1/chat/completions/batch` reject prompt or sampling fan-out that would share
-it across engine requests. This validation does not detect reuse across
-separate concurrent HTTP requests. Callers, routers, and proxies must assign a
-distinct `kv_request_id` to every engine request; cross-request reuse can still
-violate the engine invariant.
+The P2P tier rejects a second live request that reuses the same
+`(peer, kv_request_id)` pair; API callers receive an HTTP 400 validation error.
+The ID may be reused after its owning request finishes or is aborted. Callers,
+routers, and proxies must assign a distinct `kv_request_id` to every concurrent
+engine request, including requests produced by prompt or sampling fan-out.
 
 **Recommendations:**
 

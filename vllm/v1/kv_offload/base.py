@@ -111,6 +111,7 @@ class ReqContext:
     # only: a positional field here would shift `load_tier_filter`.
     session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
+    abort_immediately: bool = field(default=False, kw_only=True)
     # Per-request scratch space keyed by value type, used by the offloading
     # connector. Managers and tiers keep their per-request state keyed by
     # req_id instead.

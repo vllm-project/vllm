@@ -23,6 +23,7 @@ from tests.v1.kv_offload.conftest import (
     make_offloading_config,
 )
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
+from vllm.exceptions import VLLMValidationError
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
 from vllm.v1.kv_offload.base import (
@@ -118,8 +119,16 @@ def _remote_decoder_kv_params(kv_request_id: str = "req-1") -> dict:
     return {"remote_decoder": {"kv_request_id": kv_request_id}}
 
 
-def _req_context(kv_params: dict | None = None, req_id: str = "test") -> ReqContext:
-    return ReqContext(req_id=req_id, kv_transfer_params=kv_params)
+def _req_context(
+    kv_params: dict | None = None,
+    req_id: str = "test",
+    abort_immediately: bool = False,
+) -> ReqContext:
+    return ReqContext(
+        req_id=req_id,
+        kv_transfer_params=kv_params,
+        abort_immediately=abort_immediately,
+    )
 
 
 def _open_request(
@@ -168,6 +177,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._fetching = {}
     mgr._sessions = {}
     mgr._reaped_sessions = []
+    mgr._source_owners = {}
     mgr._reconnect_backoff = {}
     mgr._data_plane_faults = {}
     mgr._kv_to_session = {}
@@ -398,6 +408,112 @@ def test_on_new_request_policy(monkeypatch, kv_params, expected):
     mgr = _make_manager()
     monkeypatch.setattr(mgr, "_get_or_create_session", lambda peer_id: None)
     assert mgr.on_new_request(_req_context(kv_params=kv_params)).policy is expected
+
+
+class TestRemoteKvSourceOwnership:
+    @staticmethod
+    def _manager_with_session() -> tuple[P2PSecondaryTierManager, _FakeSession]:
+        mgr = _make_manager()
+        session = _FakeSession(peer_id="10.0.0.1:8000")
+        mgr._sessions[session.peer_id] = session
+        return mgr, session
+
+    def test_rejects_conflicting_live_request_and_preserves_owner(self):
+        mgr, session = self._manager_with_session()
+        params = _remote_kv_source_kv_params(kv_request_id="shared")
+        owner = _req_context(params, req_id="owner")
+        conflict = _req_context(params, req_id="conflict")
+
+        mgr.on_new_request(owner)
+        with pytest.raises(
+            VLLMValidationError,
+            match="already in use by another live request",
+        ) as exc_info:
+            mgr.on_new_request(conflict)
+
+        assert exc_info.value.parameter == "kv_transfer_params.remote_kv_source"
+        assert mgr._source_owners == {("10.0.0.1:8000", "shared"): "owner"}
+
+        mgr.on_request_finished(conflict)
+        assert mgr._source_owners == {("10.0.0.1:8000", "shared"): "owner"}
+        assert session.finishes == []
+
+        mgr.on_request_finished(owner)
+        assert mgr._source_owners == {}
+        assert session.finishes == ["shared"]
+
+        successor = _req_context(params, req_id="successor")
+        mgr.on_new_request(successor)
+        assert mgr._source_owners == {("10.0.0.1:8000", "shared"): "successor"}
+        mgr.on_request_finished(successor)
+
+    def test_same_transfer_id_is_independent_across_peers(self):
+        mgr = _make_manager()
+        for peer_id in ("peer-a:1", "peer-b:2"):
+            mgr._sessions[peer_id] = _FakeSession(peer_id=peer_id)
+
+        first = _req_context(
+            _remote_kv_source_kv_params(
+                remote_host="peer-a", remote_port=1, kv_request_id="shared"
+            ),
+            req_id="first",
+        )
+        second = _req_context(
+            _remote_kv_source_kv_params(
+                remote_host="peer-b", remote_port=2, kv_request_id="shared"
+            ),
+            req_id="second",
+        )
+
+        mgr.on_new_request(first)
+        mgr.on_new_request(second)
+
+        assert mgr._source_owners == {
+            ("peer-a:1", "shared"): "first",
+            ("peer-b:2", "shared"): "second",
+        }
+
+    def test_remote_prefiller_does_not_claim_symmetric_source_id(self):
+        mgr, _ = self._manager_with_session()
+        params = _remote_prefiller_kv_params(kv_request_id="shared")
+
+        mgr.on_new_request(_req_context(params, req_id="first"))
+        mgr.on_new_request(_req_context(params, req_id="second"))
+
+        assert mgr._source_owners == {}
+
+    def test_session_admission_failure_releases_owner(self, monkeypatch):
+        monkeypatch.setenv("VLLM_P2P_MAX_PEERS", "1")
+        import vllm.envs
+
+        vllm.envs.__dict__.pop("VLLM_P2P_MAX_PEERS", None)
+        mgr = _make_manager()
+        mgr._sessions["existing:1"] = _FakeSession(peer_id="existing:1")
+        params = _remote_kv_source_kv_params(
+            remote_host="other", remote_port=2, kv_request_id="shared"
+        )
+
+        mgr.on_new_request(_req_context(params, req_id="rejected"))
+
+        assert mgr._source_owners == {}
+        assert "shared" in mgr._failed_req_ids
+
+    def test_abort_cleanup_cannot_release_live_owner(self):
+        mgr, session = self._manager_with_session()
+        params = _remote_kv_source_kv_params(kv_request_id="shared")
+        owner = _req_context(params, req_id="owner")
+        cleanup = _req_context(
+            params,
+            req_id="cleanup",
+            abort_immediately=True,
+        )
+
+        mgr.on_new_request(owner)
+        mgr.on_new_request(cleanup)
+        mgr.on_request_finished(cleanup)
+
+        assert mgr._source_owners == {("10.0.0.1:8000", "shared"): "owner"}
+        assert session.finishes == []
 
 
 @pytest.mark.parametrize(
@@ -692,8 +808,12 @@ class TestSubmitLoad:
         )
         assert mgr.lookup(OffloadKey(b"prompt"), ctx) is expected
         assert mgr.lookup(OffloadKey(b"generated"), ctx) is expected
-        # A fresh request has its own handoff, even with the same transfer ID.
-        fresh = _req_context(kv_params=params, req_id="fresh")
+        fresh_params = (
+            _remote_kv_source_kv_params(kv_request_id="fresh")
+            if symmetric
+            else params
+        )
+        fresh = _req_context(kv_params=fresh_params, req_id="fresh")
         mgr.on_new_request(fresh)
         assert mgr.lookup(OffloadKey(b"prompt"), fresh) is LookupResult.HIT
 
@@ -1046,6 +1166,7 @@ class TestOnRequestFinished:
         session = _FakeSession(peer_id=peer_id)
         mgr._sessions[peer_id] = session
         ctx = _req_context(kv_params=_remote_kv_source_kv_params(kv_request_id="req-1"))
+        mgr.on_new_request(ctx)
         mgr.on_request_finished(ctx)
         assert session.finishes == ["req-1"]
         assert not session.notify_finishes
@@ -1083,8 +1204,9 @@ class TestOnRequestFinished:
             remote_host="source", remote_port=1, kv_request_id=source_id
         )
         params["remote_decoder"] = {"kv_request_id": dest_id}
-
-        mgr.on_request_finished(_req_context(kv_params=params))
+        ctx = _req_context(kv_params=params)
+        mgr.on_new_request(ctx)
+        mgr.on_request_finished(ctx)
 
         if shared_session:
             assert source.finishes == (

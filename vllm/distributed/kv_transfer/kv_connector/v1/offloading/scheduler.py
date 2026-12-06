@@ -233,6 +233,7 @@ def _create_req_context(
         kv_hints=req.kv_hints,
         session_id=req.session_id,
         load_tier_filter=load_filter,
+        abort_immediately=req.abort_immediately,
         _scheduler=scheduler,
         _hashes=block_hashes,
     )

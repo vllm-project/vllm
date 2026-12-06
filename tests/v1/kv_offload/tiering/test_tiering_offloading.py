@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _parse_tier_filter,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -2438,6 +2439,38 @@ class TestTieringOffloadingManager:
         # Cleanup
         self.manager.on_request_finished(ctx)
         assert ctx.req_id not in self.manager._req_state
+
+    def test_on_new_request_failure_rolls_back_admitted_tiers(
+        self, manager_setup, monkeypatch
+    ):
+        ctx = ReqContext(req_id="req_admission_failure")
+        finished: list[str] = []
+        original_finish = self.secondary_tier1.on_request_finished
+
+        def finish_first_tier(req_context):
+            finished.append(req_context.req_id)
+            original_finish(req_context)
+
+        def reject_second_tier(req_context):
+            raise VLLMValidationError("request rejected by second tier")
+
+        monkeypatch.setattr(
+            self.secondary_tier1,
+            "on_request_finished",
+            finish_first_tier,
+        )
+        monkeypatch.setattr(
+            self.secondary_tier2,
+            "on_new_request",
+            reject_second_tier,
+        )
+
+        with pytest.raises(VLLMValidationError, match="second tier"):
+            self.manager.on_new_request(ctx)
+
+        assert finished == [ctx.req_id]
+        assert ctx.req_id not in self.manager._req_state
+        assert ctx.req_id not in self.manager._metrics._request_states
 
     @pytest.mark.parametrize("new_ids", [(), (3, 4)], ids=["fully_warm", "mixed"])
     def test_prepare_store_cascades_existing_chunks_to_request_level_tiers(
