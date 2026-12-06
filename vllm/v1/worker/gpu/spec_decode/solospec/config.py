@@ -100,10 +100,11 @@ def load_correlator_config(folder: Path) -> dict[str, Any]:
     return json.loads((folder / CORRELATOR_CONFIG_FILE).read_text())
 
 
-def unmet_correlator_requirements(folder: Path, hidden_size: int) -> list[str]:
+def unmet_correlator_requirements(
+    folder: Path, hidden_size: int, num_steps: int
+) -> list[str]:
     """The requirements of the correlator in `folder` that it does not meet,
-    by name, for a target with `hidden_size`. The head refuses more drafts
-    than its block has when the first draft pass runs, at startup."""
+    by name, for a target with `hidden_size` and `num_steps` drafts."""
     files = (CORRELATOR_CONFIG_FILE, CORRELATOR_WEIGHTS_FILE)
     if missing := [name for name in files if not (folder / name).is_file()]:
         return [f"the correlator files {missing} in {folder}"]
@@ -113,6 +114,10 @@ def unmet_correlator_requirements(folder: Path, hidden_size: int) -> list[str]:
         # A head for other hidden states would fail only in its first product.
         f"a correlator for hidden states of {hidden_size} values, not "
         f"{config.get('hidden_size')}": config.get("hidden_size") == hidden_size,
+        # The head would refuse the drafts only in the first draft pass, after
+        # the target has loaded.
+        "num_speculative_tokens below the correlator's block_size "
+        f"{config['block_size']}": num_steps < config["block_size"],
     }
     return [name for name, met in requirements.items() if not met]
 

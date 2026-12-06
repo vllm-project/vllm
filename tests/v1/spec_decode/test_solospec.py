@@ -17,7 +17,15 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.models.lilicorr import LiLiCorrHead
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
@@ -260,9 +268,9 @@ def _correlator(folder, device="cpu", dtype=torch.bfloat16):
 def test_correlator_folder_must_fit_the_target(correlator_folder):
     """The correlator is a folder inside the adapter folder, also after links
     are resolved. SoloSpec names every requirement that it does not meet: its
-    files and an unquantized head for the target's hidden states. Loading
-    refuses a missing or an unknown tensor, a tensor of another shape or
-    dtype, and a tensor under two names."""
+    files, an unquantized head for the target's hidden states, and a trained
+    block longer than the drafts. Loading refuses a missing or an unknown
+    tensor, a tensor of another shape or dtype, and a tensor under two names."""
     folder, weights = correlator_folder
     (folder / "head").mkdir()
     (folder / "outside").symlink_to(folder.parent, target_is_directory=True)
@@ -271,17 +279,18 @@ def test_correlator_folder_must_fit_the_target(correlator_folder):
         with pytest.raises(ValueError, match="not a folder inside it"):
             resolve_correlator_dir(str(folder), name)
     hidden_size = CORRELATOR_CONFIG["hidden_size"]
-    assert unmet_correlator_requirements(folder, hidden_size) == []
-    (unmet,) = unmet_correlator_requirements(folder / "x", hidden_size)
+    assert unmet_correlator_requirements(folder, hidden_size, NUM_STEPS) == []
+    (unmet,) = unmet_correlator_requirements(folder / "x", hidden_size, NUM_STEPS)
     assert CORRELATOR_CONFIG_FILE in unmet and CORRELATOR_WEIGHTS_FILE in unmet
 
     config_file = folder / CORRELATOR_CONFIG_FILE
     quantized = {"quantization_config": {"quant_algo": "NVFP4"}}
     config_file.write_text(json.dumps(CORRELATOR_CONFIG | quantized))
     wide = 2 * hidden_size
-    assert unmet_correlator_requirements(folder, wide) == [
+    assert unmet_correlator_requirements(folder, wide, NUM_STEPS + 1) == [
         "an unquantized correlator",
         f"a correlator for hidden states of {wide} values, not {hidden_size}",
+        f"num_speculative_tokens below the correlator's block_size {NUM_STEPS + 1}",
     ]
 
     config_file.write_text(json.dumps(CORRELATOR_CONFIG))
@@ -298,7 +307,7 @@ def test_correlator_folder_must_fit_the_target(correlator_folder):
 
 
 # The correlator reads token embeddings through the target's embedding entry
-# point only, so a small table stands for it.
+# point only, so a small vocabulary stands for the target's.
 VOCAB_SIZE = 512
 
 
@@ -343,18 +352,60 @@ def test_correlator_scores_the_candidates_from_the_anchors(correlator_folder):
     assert torch.equal(scores, expected)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def _nvfp4_embedding(dtype=torch.bfloat16):
+    """A token embedding of VOCAB_SIZE rows stored as NVFP4: its weight holds
+    packed codes, so only its forward gives embeddings."""
+    config = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": [],
+                "group_size": 16,
+                "quantized_layers": {
+                    "model.embed_tokens": {
+                        "quant_algo": "W4A16_NVFP4",
+                        "group_size": 16,
+                    }
+                },
+            }
+        }
+    )
+    layer = VocabParallelEmbedding(
+        VOCAB_SIZE,
+        CORRELATOR_CONFIG["hidden_size"],
+        params_dtype=dtype,
+        quant_config=config,
+        prefix="model.embed_tokens",
+    )
+    for name, value in (
+        ("weight", torch.randint(0, 256, layer.weight.shape, dtype=torch.uint8)),
+        ("weight_scale", torch.rand(layer.weight_scale.shape).to(torch.float8_e4m3fn)),
+        ("weight_scale_2", torch.tensor(0.03)),
+    ):
+        layer.weight_loader(getattr(layer, name), value)
+    with set_default_torch_dtype(dtype):
+        layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight.dtype == torch.uint8
+    return layer
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and hasattr(torch, "float8_e4m3fn")),
+    reason="the NVFP4 embedding requires CUDA with float8_e4m3fn",
+)
 @pytest.mark.parametrize("probabilistic", [False, True])
 @torch.no_grad()
 def test_correlator_draft_replays_in_a_cuda_graph(correlator_folder, probabilistic):
-    """The draft graph captures the candidates, their embeddings,
-    the head and the walk. A replay with new logits, draft rows and anchors
+    """The draft graph captures the candidates, their embeddings from a
+    quantized embedding layer (its lookup runs inside the graph), the head and
+    the walk. A replay with new logits, draft rows and anchors
     drafts as an eager call does."""
     folder, _ = correlator_folder
     with torch.device("cuda"):
         correlator = _correlator(folder, "cuda")
         hidden_size = CORRELATOR_CONFIG["hidden_size"]
-        embedding = torch.nn.Embedding(VOCAB_SIZE, hidden_size, dtype=torch.bfloat16)
+        embedding = _nvfp4_embedding()
         logits = torch.empty(2 * NUM_STEPS, VOCAB_SIZE)
         rows = torch.empty(2 * NUM_STEPS, hidden_size, dtype=torch.bfloat16)
         verifier_rows = torch.empty(8, hidden_size, dtype=torch.bfloat16)

@@ -98,7 +98,9 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         unmet = unmet_requirements(vllm_config, self.settings)
         if correlator_dir is not None:
             unmet += unmet_correlator_requirements(
-                correlator_dir, vllm_config.model_config.get_hidden_size()
+                correlator_dir,
+                vllm_config.model_config.get_hidden_size(),
+                config.num_speculative_tokens,
             )
         if unmet:
             raise ValueError(
