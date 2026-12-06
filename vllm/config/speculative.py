@@ -1918,6 +1918,7 @@ class SpeculativeConfig:
                 eplb_config=replace(
                     parallel_config.eplb_config,
                     num_redundant_experts=0,
+                    initial_placement=None,
                 ),
             )
         if self.resolved_draft_num_redundant_experts is None:

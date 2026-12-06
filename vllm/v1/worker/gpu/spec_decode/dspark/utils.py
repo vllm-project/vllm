@@ -70,6 +70,7 @@ def _get_dspark_parallel_config(
         eplb_config=replace(
             parallel_config.eplb_config,
             num_redundant_experts=0,
+            initial_placement=None,
         ),
         enable_elastic_ep=False,
     )

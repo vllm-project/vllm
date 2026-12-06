@@ -3366,7 +3366,7 @@ def test_dspark_draft_eplb_can_be_disabled(
         tensor_parallel_size=4,
         enable_expert_parallel=True,
         enable_eplb=True,
-        eplb_config=EPLBConfig(num_redundant_experts=4),
+        eplb_config=EPLBConfig(num_redundant_experts=4, initial_placement="p.npz"),
         distributed_executor_backend="mp",
     )
 
@@ -3413,8 +3413,11 @@ def test_dspark_draft_eplb_can_be_disabled(
 
     assert not draft_vllm_config.parallel_config.enable_eplb
     assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
+    # the target's placement plan does not apply to a draft without EPLB
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
     assert target_parallel_config.enable_eplb
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
+    assert target_parallel_config.eplb_config.initial_placement == "p.npz"
 
 
 @pytest.mark.skip_global_cleanup

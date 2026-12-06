@@ -233,6 +233,18 @@ class EPLBConfig:
       on CUDA, falls back to "torch_gloo")
     """
 
+    initial_placement: str | None = None
+    """Expert placement the MoE layers start from: a `.npz` plan holding the
+    logical expert of every physical slot per layer (`phys2log`,
+    `layer_ids`), with `num_redundant_experts` matching its slot count. A bare
+    file name also finds the plans the model ships. Only models that load their
+    weights in a given placement accept it. None: the default placement."""
+
+    rebalance: bool = True
+    """Rearrange experts from the recorded load every `step_interval` steps.
+    False keeps the initial placement for the whole run (a static placement):
+    no load is recorded and no expert moves."""
+
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
@@ -759,6 +771,11 @@ class ParallelConfig:
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
+                )
+            if self.eplb_config.initial_placement is not None:
+                raise ValueError(
+                    "EPLB initial_placement is set but EPLB is not enabled; "
+                    "enable EPLB (with rebalance=False for a static placement)."
                 )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
