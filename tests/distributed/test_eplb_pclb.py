@@ -118,6 +118,38 @@ def _pclb_state(worker) -> tuple[list[int], list[list[int]]]:
     return pclb.stats.tolist(), pclb.cur_all.tolist()
 
 
+def _pclb_full_state(worker) -> tuple[list[int], list[list[int]], list[list[float]]]:
+    [model_state] = worker.model_runner.eplb.state.model_states.values()
+    pclb = model_state.pclb
+    torch.accelerator.synchronize()
+    return pclb.stats.tolist(), pclb.cur_all.tolist(), pclb.ema.tolist()
+
+
+def _inject_one_shot_dp_timeout(worker) -> None:
+    import time
+
+    [model_state] = worker.model_runner.eplb.state.model_states.values()
+    pclb = model_state.pclb
+    orig_route = pclb.route
+    orig_timeout = pclb._dp_timeout_us
+    fired = [False]
+
+    def _wrapped_route(layer: int, topk_ids: torch.Tensor) -> torch.Tensor:
+        if not fired[0] and pclb._step_active and layer == 0:
+            fired[0] = True
+            if pclb._rank == 0:
+                pclb._dp_timeout_us = 1
+                try:
+                    return orig_route(layer, topk_ids)
+                finally:
+                    pclb._dp_timeout_us = orig_timeout
+            if pclb._rank == NUM_GPUS - 1:
+                time.sleep(0.05)
+        return orig_route(layer, topk_ids)
+
+    pclb.route = _wrapped_route  # type: ignore[method-assign]
+
+
 def _remote_replicas(cur_all: list[list[int]]) -> list[tuple[int, int, int]]:
     return [
         (layer, q, e)
@@ -264,3 +296,44 @@ async def test_pclb_data_parallel_matches_static_routing(
     assert not _remote_replicas(states["static"][0][1])
     assert _remote_replicas(states["pclb"][0][1])
     _check_matches_static(outputs)
+
+
+@pytest.mark.asyncio
+async def test_pclb_data_parallel_timeout_resync(enable_pickle, fixed_moe_tiles):
+    """Force rank 0 to time out once and verify all ranks resync cur_all and ema."""
+    prompts_1 = _prompt_token_ids(num_prompts=NUM_GPUS, num_tokens=600, seed=11)
+    prompts_2 = _prompt_token_ids(num_prompts=NUM_GPUS, num_tokens=600, seed=12)
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(
+            model=MODEL,
+            data_parallel_size=NUM_GPUS,
+            all2all_backend="allgather_reducescatter",
+            max_num_batched_tokens=512,
+            **_engine_kwargs(EPLB_CONFIGS["pclb"], k_slots=2),
+        )
+    )
+    try:
+        await engine.collective_rpc(_scale_weights)
+        await _dp_collective_rpc(engine, _inject_one_shot_dp_timeout)
+        # Round 1 triggers a one-shot timeout on rank 0 while peers commit swaps.
+        await asyncio.gather(
+            *(
+                _generate(engine, f"timeout-r1-{i}", prompt, i)
+                for i, prompt in enumerate(prompts_1)
+            )
+        )
+        # Round 2 runs with normal timeout and resyncs cur_all + EMA across ranks.
+        await asyncio.gather(
+            *(
+                _generate(engine, f"timeout-r2-{i}", prompt, i)
+                for i, prompt in enumerate(prompts_2)
+            )
+        )
+        full_states = await _dp_collective_rpc(engine, _pclb_full_state)
+    finally:
+        engine.shutdown()
+
+    assert full_states[0][0][5] >= 1, f"expected DP timeout on rank 0: {full_states}"
+    assert all(cur_all == full_states[0][1] for _, cur_all, _ in full_states)
+    assert all(ema == full_states[0][2] for _, _, ema in full_states)
+    assert _remote_replicas(full_states[0][1])

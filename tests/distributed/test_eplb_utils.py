@@ -704,3 +704,336 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+@pytest.mark.parametrize("k_slots", [1, 2])
+def test_pclb_initial_layout_all_fused_callers(monkeypatch, k_slots: int) -> None:
+    """Verify fused RoutedExperts, MuseSpark, and Ergo follow PCLB layout."""
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed.eplb.pclb.layout import pclb_initial_physical_to_logical_map
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        determine_expert_map,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.models.ergo.nvidia import moe as ergo_moe_mod
+    from vllm.models.muse_spark.common.moe import MuseSparkConsolidatedRoutedExperts
+
+    ep_size, num_logical = 4, 8
+    num_redundant = ep_size * k_slots
+    num_physical = num_logical + num_redundant
+    expected_p2l = pclb_initial_physical_to_logical_map(
+        num_logical, num_redundant, ep_size=ep_size
+    )
+    assert expected_p2l != list(
+        EplbState.build_initial_global_physical_to_logical_map(
+            num_logical, num_redundant, "periodic"
+        )
+    )
+
+    fake_vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=ep_size,
+            prefill_context_parallel_size=1,
+            data_parallel_size=1,
+            enable_eplb=True,
+            enable_elastic_ep=False,
+            use_sequence_parallel_moe=False,
+            eplb_config=SimpleNamespace(
+                mode="pclb", num_redundant_experts=num_redundant
+            ),
+        ),
+        quant_config=None,
+    )
+
+    with set_current_vllm_config(fake_vllm_cfg):  # type: ignore[arg-type]
+        # 1. RoutedExperts.load_weights fused-3D path
+        re_calls: list[tuple[int, int]] = []
+
+        def _re_loader(*, param, loaded_weight, expert_id, return_success, **kw):
+            re_calls.append((expert_id, int(loaded_weight.item())))
+            return True
+
+        re_mod = RoutedExperts.__new__(RoutedExperts)
+        object.__setattr__(re_mod, "layer_name", "experts")
+        object.__setattr__(re_mod, "ckpt_gate_proj_name", "gate_proj")
+        object.__setattr__(re_mod, "ckpt_down_proj_name", "down_proj")
+        object.__setattr__(re_mod, "ckpt_up_proj_name", "up_proj")
+        object.__setattr__(re_mod, "is_fused_checkpoint_transposed", False)
+        object.__setattr__(re_mod, "shared_expert_online_loader", None)
+        object.__setattr__(
+            re_mod,
+            "expert_map_manager",
+            SimpleNamespace(num_fused_shared_experts=0),
+        )
+        object.__setattr__(re_mod, "quant_method", None)
+        object.__setattr__(re_mod, "_parameters", {})
+        object.__setattr__(re_mod, "_buffers", {})
+        object.__setattr__(re_mod, "_modules", {})
+        object.__setattr__(
+            re_mod,
+            "moe_config",
+            SimpleNamespace(
+                num_experts=num_physical,
+                num_logical_experts=num_logical,
+                is_act_and_mul=True,
+                moe_parallel_config=SimpleNamespace(ep_size=ep_size),
+            ),
+        )
+        object.__setattr__(
+            re_mod, "w2_weight", SimpleNamespace(weight_loader=_re_loader)
+        )
+        w2_fused = torch.arange(num_logical, dtype=torch.float32).view(
+            num_logical, 1, 1
+        )
+        list(re_mod.load_weights([("down_proj", w2_fused)]))
+        assert [logical for _, logical in sorted(re_calls)] == expected_p2l
+
+        # 2. MuseSparkConsolidatedRoutedExperts._physical_slots
+        ms_mod = MuseSparkConsolidatedRoutedExperts.__new__(
+            MuseSparkConsolidatedRoutedExperts
+        )
+        object.__setattr__(
+            ms_mod,
+            "moe_config",
+            SimpleNamespace(
+                num_experts=num_physical,
+                num_logical_experts=num_logical,
+                moe_parallel_config=SimpleNamespace(ep_size=ep_size),
+            ),
+        )
+        slots = ms_mod._physical_slots()
+        reconstructed = [-1] * num_physical
+        for logical, phys_list in enumerate(slots):
+            for phys in phys_list:
+                reconstructed[phys] = logical
+        assert reconstructed == expected_p2l
+
+    # 3. ErgoMoE initial norm-scale logical mapping (on ep_rank=2)
+    ep_rank = 2
+    local_num, expert_map, _ = determine_expert_map(ep_size, ep_rank, num_physical)
+    fake_routed = torch.nn.Module()
+    fake_routed.local_num_experts = local_num
+    fake_routed.expert_map = expert_map
+    fake_routed.moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(tp_size=1, dp_size=1, ep_size=ep_size)
+    )
+    monkeypatch.setattr(ergo_moe_mod, "GateLinear", lambda *a, **kw: torch.nn.Module())
+    monkeypatch.setattr(
+        ergo_moe_mod,
+        "FusedMoEFactory",
+        lambda *a, **kw: SimpleNamespace(routed_experts=fake_routed),
+    )
+    monkeypatch.setattr(
+        ergo_moe_mod, "ColumnParallelLinear", lambda *a, **kw: torch.nn.Module()
+    )
+    monkeypatch.setattr(
+        ergo_moe_mod, "RowParallelLinear", lambda *a, **kw: torch.nn.Module()
+    )
+    monkeypatch.setattr(ergo_moe_mod, "non_expert_linear_quant_config", lambda qc: qc)
+    monkeypatch.setattr(
+        ergo_moe_mod, "ReLUSquaredActivation", lambda *a, **kw: torch.nn.Module()
+    )
+    ergo_cfg = SimpleNamespace(
+        hidden_size=4,
+        num_experts=num_logical,
+        moe_intermediate_size=8,
+        shared_intermediate_size=8,
+        moe_expert_output_rms_norm=True,
+        rms_norm_eps=1e-6,
+        num_experts_per_tok=2,
+        moe_routed_scaling_factor=1.0,
+    )
+    ergo_moe = ergo_moe_mod.ErgoMoE(
+        vllm_config=fake_vllm_cfg,  # type: ignore[arg-type]
+        config=ergo_cfg,  # type: ignore[arg-type]
+        prefix="model.layers.0.mlp",
+    )
+    assert isinstance(ergo_moe, ergo_moe_mod.ErgoMoE)
+    norm_scale = fake_routed.expert_output_norm_scale
+    ckpt_scale = torch.arange(num_logical, dtype=torch.float32)[:, None].expand(-1, 4)
+    norm_scale.weight_loader(norm_scale, ckpt_scale)
+    rank_start = ep_rank * (num_logical // ep_size + k_slots)
+    expected_local_logical = expected_p2l[rank_start : rank_start + local_num]
+    assert torch.equal(
+        norm_scale[:, 0].to(torch.int64), torch.tensor(expected_local_logical)
+    )
+
+
+def test_pclb_check_layers_rejects_nvfp4_megamoe() -> None:
+    """_check_layers accepts MXFP4 MegaMoE and rejects NVFP4 MegaMoE."""
+    from vllm.distributed.eplb.pclb.runtime import _check_layers
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_MXFP4,
+        MEGA_MOE_NVFP4,
+        DeepGemmMegaMoEExperts,
+    )
+
+    mxfp4 = DeepGemmMegaMoEExperts.__new__(DeepGemmMegaMoEExperts)
+    object.__setattr__(mxfp4, "prefix", "layer0.experts")
+    object.__setattr__(mxfp4, "top_k", 8)
+    object.__setattr__(mxfp4, "weight_format", MEGA_MOE_MXFP4)
+    assert _check_layers([mxfp4]) == 8
+
+    nvfp4 = DeepGemmMegaMoEExperts.__new__(DeepGemmMegaMoEExperts)
+    object.__setattr__(nvfp4, "prefix", "layer0.experts")
+    object.__setattr__(nvfp4, "top_k", 8)
+    object.__setattr__(nvfp4, "weight_format", MEGA_MOE_NVFP4)
+    with pytest.raises(ValueError, match="NVFP4"):
+        _check_layers([nvfp4])
+
+
+def test_pclb_migrate_expert_weights_mxfp4_and_nvfp4_cpu(monkeypatch) -> None:
+    """Test collect_storage_aliases & migrate_expert_weights on MXFP4 & NVFP4."""
+    import torch.distributed._symmetric_memory as symm_mem
+
+    from vllm.distributed.eplb.pclb import peer_memory as pm
+
+    ep_size, eh, k_slots = 4, 4, 2
+    routed_slots = eh + k_slots
+    device = torch.device("cpu")
+
+    def _fake_empty(numel: int, *, dtype: torch.dtype, device: torch.device):
+        return torch.empty(numel, dtype=dtype, device=device)
+
+    def _fake_rendezvous(buf: torch.Tensor, group: object):
+        base = buf.data_ptr()
+        return SimpleNamespace(
+            buffer_ptrs=[base + r * 4096 for r in range(ep_size)],
+            _buf=buf,
+        )
+
+    monkeypatch.setattr(symm_mem, "empty", _fake_empty)
+    monkeypatch.setattr(symm_mem, "rendezvous", _fake_rendezvous)
+    monkeypatch.setattr(pm, "_check_nvlink_domain", lambda group, idx: None)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda dev=None: 0)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda dev=None: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+
+    fake_group = SimpleNamespace(
+        world_size=ep_size, rank_in_group=1, cpu_group=None, device_group=None
+    )
+
+    # 1. MXFP4 MegaMoE layout: 4 slot-major tensors + cached views/aliases.
+    class _FakeMxfp4Layer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w13_weight = torch.nn.Parameter(
+                torch.randint(0, 255, (routed_slots, 16, 8), dtype=torch.uint8),
+                requires_grad=False,
+            )
+            self.w13_weight_scale = torch.nn.Parameter(
+                torch.randint(0, 255, (routed_slots, 16, 2), dtype=torch.uint8),
+                requires_grad=False,
+            )
+            self.w2_weight = torch.nn.Parameter(
+                torch.randint(0, 255, (routed_slots, 8, 8), dtype=torch.uint8),
+                requires_grad=False,
+            )
+            self.w2_weight_scale = torch.nn.Parameter(
+                torch.randint(0, 255, (routed_slots, 8, 2), dtype=torch.uint8),
+                requires_grad=False,
+            )
+            # Simulate alias views held on the layer (e.g. reshaped kernel views).
+            self.cached_views = [
+                self.w13_weight.view(routed_slots, -1),
+                self.w2_weight.view(routed_slots, -1),
+            ]
+
+    layer = _FakeMxfp4Layer()
+    weights = [
+        [
+            layer.w13_weight.view(routed_slots, -1),
+            layer.w13_weight_scale.view(routed_slots, -1),
+            layer.w2_weight.view(routed_slots, -1),
+            layer.w2_weight_scale.view(routed_slots, -1),
+        ]
+    ]
+    orig_data = [w.clone() for w in weights[0]]
+    orig_ptrs = [w.data_ptr() for w in weights[0]]
+    aliases = pm.collect_storage_aliases(weights, [layer])
+    # Each weight has at least its underlying nn.Parameter as an alias.
+    assert all(len(a) >= 1 for a in aliases[0])
+    assert len(aliases[0][0]) == 2  # w13_weight param + cached_views[0]
+    assert len(aliases[0][2]) == 2  # w2_weight param + cached_views[1]
+
+    peer_w = pm.migrate_expert_weights(
+        weights,
+        aliases,
+        routed_slots=routed_slots,
+        experts_per_rank=eh,
+        group=fake_group,  # type: ignore[arg-type]
+        device=device,
+        num_table_rows=2,
+    )
+    assert peer_w.mirror_ptrs.shape == (2, ep_size, 4)
+    assert peer_w.dst_ptrs.shape == (2, k_slots, 4)
+    assert peer_w.slot_nbytes.tolist() == [128, 32, 64, 16]
+    # Data preserved bit-identically and parameters/views rebound to the new slab.
+    for w, orig, old_ptr in zip(weights[0], orig_data, orig_ptrs):
+        assert torch.equal(w, orig)
+        assert w.data_ptr() != old_ptr
+    assert layer.w13_weight.data_ptr() == weights[0][0].data_ptr()
+    assert layer.cached_views[0].data_ptr() == weights[0][0].data_ptr()
+    assert layer.w2_weight.data_ptr() == weights[0][2].data_ptr()
+    assert layer.cached_views[1].data_ptr() == weights[0][2].data_ptr()
+
+    # 2. NVFP4 MegaMoE layout: (2, e) w13_weight_scale_2 partially aliases row views.
+    class _FakeNvfp4Layer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w13_weight_scale_2 = torch.nn.Parameter(
+                torch.ones((2, routed_slots), dtype=torch.float32),
+                requires_grad=False,
+            )
+
+    nv_layer = _FakeNvfp4Layer()
+    row0, row1 = nv_layer.w13_weight_scale_2.unbind(0)
+    nv_weights = [[row0.view(routed_slots, 1), row1.view(routed_slots, 1)]]
+    nv_aliases = pm.collect_storage_aliases(nv_weights, [nv_layer])
+    with pytest.raises(ValueError, match="partially aliases expert weight storage"):
+        pm.migrate_expert_weights(
+            nv_weights,
+            nv_aliases,
+            routed_slots=routed_slots,
+            experts_per_rank=eh,
+            group=fake_group,  # type: ignore[arg-type]
+            device=device,
+        )
+
+
+def test_pclb_poll_stats_logs_counters_and_dp_timeouts(caplog) -> None:
+    """Verify non-blocking PCLB stats polling logs counters and DP timeouts."""
+    import logging
+
+    from vllm.distributed.eplb.pclb.runtime import PclbRuntime
+
+    rt = PclbRuntime.__new__(PclbRuntime)
+    rt._tp = False
+    rt._rank = 0
+    rt._dp_timeout_us = 500_000
+    rt._stats_event = SimpleNamespace(query=lambda: True)
+    rt._stats_host = torch.tensor([20, 12, 8, 40, 32, 2, 0, 0], dtype=torch.int32)
+    rt._stats_pending = True
+    rt._prefill_steps = 1
+    rt._logged_dp_timeouts = 0
+    rt._last_timeout_warn_time = 0.0
+    rt._log_balancedness = False
+    rt._logged_plans = 0
+    rt._last_stats_log_time = 0.0
+
+    with caplog.at_level(logging.INFO):
+        rt.poll_stats()
+
+    assert not rt._stats_pending
+    assert rt._logged_plans == 20
+    assert rt._logged_dp_timeouts == 2
+    assert any(
+        "PCLB stats:" in r.message and "swapped=8" in r.message for r in caplog.records
+    )
+    assert any("DP peer-sync timeout" in r.message for r in caplog.records)
