@@ -144,18 +144,14 @@ def test_adapter_settings_load_with_unknown_keys(tmp_path):
         load_settings(str(tmp_path / "missing"))
     # A row weight and the weight power must be finite, a row weight
     # nonnegative.
-    bad_settings: list[dict[str, object]] = [
+    for bad in (
         {"moe_shared_row_weights": [1.0, -1.0]},
         {"moe_shared_row_weights": [1.0, float("nan")]},
         {"moe_shared_weight_power": float("inf")},
-    ]
-    for i, bad in enumerate(bad_settings):
-        # A folder's settings are read once, so each file has its own folder.
-        folder = tmp_path / str(i)
-        folder.mkdir()
-        (folder / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": 18, **bad}))
+    ):
+        (tmp_path / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": 18, **bad}))
         with pytest.raises(ValueError, match=next(iter(bad))):
-            load_settings(str(folder))
+            load_settings(str(tmp_path))
 
 
 # The shared routing of the Nemotron-3.5-Lightning adapter.

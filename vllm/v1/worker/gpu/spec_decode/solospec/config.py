@@ -83,10 +83,8 @@ def adapter_dir(adapter_path: str) -> str:
     return get_adapter_absolute_path(adapter_path)
 
 
-@cache
 def load_settings(folder: str) -> SoloSpecSettings:
-    """The settings file of the adapter in `folder`. Read once for each
-    process: every MoE layer of the model asks for the settings."""
+    """The settings file of the adapter in `folder`."""
     path = Path(folder) / SETTINGS_FILE
     if not path.is_file():
         raise ValueError(
