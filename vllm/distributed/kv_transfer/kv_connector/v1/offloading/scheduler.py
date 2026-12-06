@@ -365,7 +365,7 @@ class OffloadingConnectorScheduler:
         self._job_statuses: dict[int, TransferJobStatus] = {}
         # Whether a transfer completed while a drain was pending, so one more
         # idle step may advance it.
-        self._retry_drains: bool = False
+        self._retry_drains = False
         # The finished requests a handler still offers each step, refreshed
         # after every store pass. Zeroing reads the previous step's set, since
         # it runs before the pass that refreshes it.
@@ -395,6 +395,10 @@ class OffloadingConnectorScheduler:
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
+
+    # Read by has_pending_push_work(). Declared on the class so an instance
+    # built without __init__ still reads False rather than raising.
+    _retry_drains = False
 
     # Holds the manager lock for the current schedule(), or None between steps.
     # Read and written only by the scheduler thread, so it needs no
