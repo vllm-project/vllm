@@ -80,6 +80,8 @@ for output in outputs:
     print(f"Generated text: {generated_text!r}")
 ```
 
+Set `BeamSearchParams(beam_width=5, max_tokens=50, early_stopping=True)` to enable the heuristic Transformers uses by default (`early_stopping=False` in Transformers). The heuristic compares length-normalized scores and can change the returned beams. On the OpenAI-compatible chat completions, completions, audio transcriptions, and audio translations endpoints, set both `use_beam_search` and `early_stopping` to `true`.
+
 ### `LLM.chat`
 
 The [chat][vllm.LLM.chat] method implements chat functionality on top of [generate][vllm.LLM.generate].

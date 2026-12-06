@@ -89,6 +89,41 @@ def test_beam_search_stops_at_context_limit_per_prompt(vllm_runner, model: str) 
                 )
 
 
+@pytest.mark.parametrize("model", MODELS)
+def test_beam_search_early_stopping_with_eos(vllm_runner, model: str) -> None:
+    """Return an EOS-terminated beam before reaching the token cap."""
+    max_tokens = 8
+    with vllm_runner(
+        model,
+        dtype="half",
+        max_model_len=128,
+        **(dict(enforce_eager=True) | EXTRA_ENGINE_KWARGS),
+    ) as vllm_model:
+        llm = vllm_model.llm
+        tokenizer = llm.get_tokenizer()
+        eos = tokenizer.eos_token_id
+        continuation = tokenizer.encode(" aardvark", add_special_tokens=False)[-1]
+        prompts = [{"prompt": "<|user|>\nWhat is 2 + 2?</s>\n<|assistant|>\n4"}]
+        settings = dict(
+            beam_width=1,
+            max_tokens=max_tokens,
+            length_penalty=0.0,
+            allowed_token_ids=[eos, continuation],
+        )
+        (early,) = llm.beam_search(
+            prompts, BeamSearchParams(early_stopping=True, **settings)
+        )
+        (baseline,) = llm.beam_search(
+            prompts, BeamSearchParams(early_stopping=False, **settings)
+        )
+
+    (winner,) = early.sequences
+    (reference,) = baseline.sequences
+    assert winner.tokens[-1] == eos
+    assert len(winner.logprobs) < max_tokens
+    assert len(winner.logprobs) <= len(reference.logprobs)
+
+
 @pytest.mark.parametrize(("abort_after", "prompt_token"), [(0, 1), (1, 1), (0, 0)])
 @pytest.mark.parametrize("terminal_logprobs", [None, [], [{11: Logprob(-0.1)}]])
 def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(

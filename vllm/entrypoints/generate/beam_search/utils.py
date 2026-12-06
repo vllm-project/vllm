@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import heapq
 import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -170,6 +172,18 @@ def create_sort_beams_key_function(length_penalty: float):
         return get_beam_search_score(len(x.logprobs), x.cum_logprob, length_penalty)
 
     return sort_beams_key
+
+
+def should_stop_beam_search(
+    live: Sequence[BeamSearchSequence],
+    completed: Sequence[BeamSearchSequence],
+    beam_width: int,
+    score: Callable[[BeamSearchSequence], float],
+) -> bool:
+    if not live or len(completed) < beam_width:
+        return False
+    best_completed = heapq.nlargest(beam_width, map(score, completed))
+    return max(map(score, live)) <= best_completed[-1]
 
 
 def get_beam_search_eos_token_ids(
