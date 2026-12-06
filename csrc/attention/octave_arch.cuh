@@ -36,7 +36,7 @@ inline bool is_wmma_arch(const std::string& arch) {
 __device__ __forceinline__ int dot4_i8(int a, int b, int c) {
 #if defined(__GFX11__) || defined(__GFX12__)
   return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif defined(__gfx942__)
+#elif defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
   return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
   #pragma unroll
