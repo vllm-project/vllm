@@ -629,8 +629,11 @@ class KVCacheManager:
             {} if self.block_pool.slab_sharing == "prefer-exclusive" else None
         )
 
-        def count_blocks() -> int:
-            return self.coordinator.get_num_blocks_to_allocate(
+        # Keep reserved blocks and the watermark free for other requests.
+        headroom = reserved_blocks + watermark_blocks
+        reclaim_blocks = self.reclaim_blocks
+        while True:
+            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
                 num_tokens=num_tokens_need_slot,
                 new_computed_blocks=new_computed_block_list,
@@ -643,29 +646,25 @@ class KVCacheManager:
                 num_prompt_tokens=request.num_prompt_tokens,
                 slab_reservations=slab_reservations,
             )
-
-        num_blocks_to_allocate = count_blocks()
-
-        # Keep reserved blocks and the watermark free for other requests.
-        headroom = reserved_blocks + watermark_blocks
-        available_blocks = self.block_pool.get_num_free_blocks() - headroom
-        deficit = max(
-            num_blocks_to_allocate - available_blocks, full_sequence_shortfall
-        )
-        # Blocks taken by the hook could evict this request's untouched hits.
-        if deficit > 0 and (
-            self.reclaim_blocks is None
-            or any(new_computed_block_list)
-            or not self.reclaim_blocks(request.request_id, deficit, available_blocks)
-        ):
-            return None
-
-        if slab_reservations is not None and deficit > 0:
-            # Reclaim may have changed which slabs are open.
-            num_blocks_to_allocate = count_blocks()
             available_blocks = self.block_pool.get_num_free_blocks() - headroom
-            if num_blocks_to_allocate > available_blocks:
+            deficit = max(
+                num_blocks_to_allocate - available_blocks, full_sequence_shortfall
+            )
+            if deficit <= 0:
+                break
+            # Blocks taken by the hook could evict this request's untouched hits.
+            if (
+                reclaim_blocks is None
+                or any(new_computed_block_list)
+                or not reclaim_blocks(request.request_id, deficit, available_blocks)
+            ):
                 return None
+            if slab_reservations is None:
+                break
+
+            # Recount once with the updated open slabs and full sequence funded.
+            reclaim_blocks = None
+            full_sequence_shortfall = 0
 
         budget = (
             self.block_pool.slab_pool.limit_allocations(
