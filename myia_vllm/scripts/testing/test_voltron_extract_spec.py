@@ -236,6 +236,52 @@ def test_nombre_absent_de_la_source_rejete_meme_dans_enum():
     assert g_libre('{"montant": 999}')[0] is True, g_libre('{"montant": 999}')
 
 
+def test_bornes_numeriques_et_milliers_705():
+    """#705 : trois défauts mesurés du verbatim numérique, corrigés le 06/12.
+
+    Mesuré 05/12 sur le service :5029 (`main` 33cb5abb51) :
+      1. « 1 250 » (séparateur de milliers par espace) pour 1250 → REFUSÉ
+         (aucune forme concaténée dans la source) : faux refus, corrigé ;
+      2. « 12 » sur une source qui dit 12.5 → ACCEPTÉ : le préfixe entier
+         d'un décimal passait, corrigé (refusé) ;
+      3. « 5 » sur la même source → ACCEPTÉ : la partie décimale servie seule
+         passait, corrigé (refusé).
+    Ce qui reste volontairement hors périmètre, et pourquoi : la virgule et
+    le point comme séparateurs de MILLIERS (« 1,250 » vaut 1.25 en français —
+    l'accepter comme 1250 laisserait passer une valeur fausse) et les nombres
+    à zéro de tête (« 03/2026 » : identifiant ou nombre ? décision de
+    sémantique, consignée sur #705).
+    """
+    scratch = tempfile.mkdtemp(prefix="vhs_")
+    mod = load_module(scratch)
+
+    def g(data):
+        _c, gate, _p = gate_of(mod, data=data, fields=["valeur"], verbatim=True)
+        return gate
+
+    # 1. séparateurs de milliers par espace (y compris insécables)
+    assert g("La facture s'eleve a 1 250 euros.")('{"valeur": 1250}')[0] is True
+    assert g("La facture s'eleve a 1 250 euros.")('{"valeur": 1250}')[0] is True
+    assert g("Total : 1 250 euros.")('{"valeur": 1250}')[0] is True
+    assert g("Total : 1 234 567 euros.")('{"valeur": 1234567}')[0] is True
+    assert g("Total : 1 250,5 euros.")('{"valeur": 1250.5}')[0] is True
+    assert g("Total : 1 250.5 euros.")('{"valeur": 1250.5}')[0] is True
+    # la concaténation ne traverse pas des nombres séparés
+    assert g("Deux lignes : 1 et 250.")('{"valeur": 1250}')[0] is False
+    assert g("Colonne 1 2500")('{"valeur": 1250}')[0] is False
+    # la virgule de milliers reste refusée (1,250 = 1.25 en fr)
+    assert g("Montant : 1,250 euros.")('{"valeur": 1250}')[0] is False
+
+    # 2. et 3. bornes décimales : ni préfixe entier, ni partie décimale seule
+    gdec = g("Temperature 12.5 degres.")
+    assert gdec('{"valeur": 12}')[0] is False, gdec('{"valeur": 12}')
+    assert gdec('{"valeur": 5}')[0] is False, gdec('{"valeur": 5}')
+    assert gdec('{"valeur": 12.5}')[0] is True, gdec('{"valeur": 12.5}')
+    # un entier légitime reste accepté, et un décimal d'une autre source aussi
+    assert g("Temperature 12 degres.")('{"valeur": 12}')[0] is True
+    assert g("Prix 1,500 kg")('{"valeur": 500}')[0] is False
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted(globals().items()):
