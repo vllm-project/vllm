@@ -32,6 +32,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     _resolve_activation_key,
     _resolve_humming_activation_key,
     _user_moe_activation_override_is_set,
+    aiter_mxfp4_bf16_activations,
     backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
@@ -553,6 +554,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             _log_bf16_fallback(self.mxfp4_backend, self.activation_key)
             self.activation_key = None
+        # Decided here: weight post-processing may run without the current vLLM
+        # config that holds the user's activation override.
+        self.aiter_bf16_activations = (
+            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
+            and aiter_mxfp4_bf16_activations(moe, self.activation_key)
+        )
 
         self.max_capture_size = moe.max_capture_size
 
@@ -842,6 +849,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 activation=self.moe.activation,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
                 activation_quant_key=self.activation_key,
+                aiter_bf16_activations=self.aiter_bf16_activations,
             )
         )
 
@@ -955,6 +963,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer=layer,
             moe_config=self.moe,
             activation_key=self.activation_key,
+            aiter_bf16_activations=self.aiter_bf16_activations,
         )
 
     def apply(

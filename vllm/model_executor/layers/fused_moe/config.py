@@ -294,6 +294,10 @@ class FusedMoEQuantConfig:
     # before dispatch instead, which the experts then consume as is.
     deferred_activation_key: QuantKey | None = None
 
+    # AITER's MXFP4 w4a16 kernels on SiLU experts: compute with the BF16
+    # activations (a16w4) instead of quantizing them to MXFP8.
+    aiter_bf16_activations: bool = False
+
     def __post_init__(self):
         assert not self.per_act_token_quant or self.block_shape is None, (
             "illegal quantization"

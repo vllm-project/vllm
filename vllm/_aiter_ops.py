@@ -3336,6 +3336,42 @@ class rocm_aiter_ops:
 
         return "quant_dtype_a" in inspect.signature(fused_moe).parameters
 
+    @classmethod
+    @if_aiter_supported
+    def supports_silu_a16w4_moe(
+        cls,
+        *,
+        model_dim: int,
+        inter_dim: int,
+        dtype: torch.dtype,
+        has_bias: bool,
+        has_expert_mask: bool,
+    ) -> bool:
+        """Whether aiter's fused_moe runs a SiLU MoE with MXFP4 weights and
+        gate/up-interleaved W1 on BF16 activations (a16w4) on this GPU.
+
+        Asks `aiter.fused_moe.supports_a16w4_moe` (ROCm/aiter#9336); an aiter
+        without that query is taken not to.
+        """
+        import aiter.fused_moe as aiter_fused_moe
+
+        supports_a16w4_moe = getattr(aiter_fused_moe, "supports_a16w4_moe", None)
+        if supports_a16w4_moe is None:
+            return False
+
+        from aiter import ActivationType
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        return supports_a16w4_moe(
+            activation=ActivationType.Silu,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            gate_mode=GateMode.INTERLEAVE,
+            dtype=dtype,
+            has_bias=has_bias,
+            has_expert_mask=has_expert_mask,
+        )
+
     @staticmethod
     def _probe_dsv4_i384_fhmoe_capability(num_tokens: int) -> bool:
         """Probe AITER's CSV-backed DSV4 native-I384 FHMoE contract."""

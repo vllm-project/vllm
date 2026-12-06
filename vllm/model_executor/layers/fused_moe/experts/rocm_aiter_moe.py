@@ -361,6 +361,10 @@ def mxfp4_w4a16_extra_kwargs(
         from aiter import dtypes
 
         kwargs["q_dtype_a"] = dtypes.fp8
+    elif quant_config.aiter_bf16_activations:
+        from aiter import dtypes
+
+        kwargs["q_dtype_a"] = dtypes.bf16
     return kwargs
 
 
