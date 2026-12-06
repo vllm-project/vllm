@@ -5226,15 +5226,20 @@ def test_pclb_config_and_redundant_slots(pclb_cuda_platform):
 
     cfg = EPLBConfig(
         **json.loads(
-            '{"mode":"pclb","pclb":{"min_move_tokens":32,"swap_cost":48,'
-            '"swap_cost_floor":24,"max_balanced_layers":20}}'
+            '{"mode":"pclb","pclb":{"min_move_tokens":32,"swap_cost":64,'
+            '"max_balanced_layers":20}}'
         )
     )
     assert cfg.mode == "pclb"
     assert cfg.pclb == PCLBConfig(
-        min_move_tokens=32, swap_cost=48, swap_cost_floor=24, max_balanced_layers=20
+        min_move_tokens=32, swap_cost=64, max_balanced_layers=20
     )
-    for bad in ({"min_move_tokens": 0}, {"swap_cost": -1}, {"forecast_decay": 0.8}):
+    for bad in (
+        {"min_move_tokens": 0},
+        {"swap_cost": -1},
+        {"forecast_decay": 0.8},
+        {"swap_cost_floor": 24},
+    ):
         with pytest.raises(ValidationError):
             EPLBConfig(mode="pclb", pclb=bad)
 
@@ -5258,11 +5263,7 @@ def test_pclb_config_and_redundant_slots(pclb_cuda_platform):
         replica_slots_per_rank=2,
     )
     assert dp_minimal == dp_explicit
-    assert (
-        dp_minimal.min_move_tokens,
-        dp_minimal.swap_cost,
-        dp_minimal.swap_cost_floor,
-    ) == (32, 48, 24)
+    assert (dp_minimal.min_move_tokens, dp_minimal.swap_cost) == (32, 64)
     tp_default = resolve_pclb_settings(
         PCLBConfig(),
         ep_size=8,
@@ -5271,11 +5272,7 @@ def test_pclb_config_and_redundant_slots(pclb_cuda_platform):
         num_layers=63,
         replica_slots_per_rank=2,
     )
-    assert (
-        tp_default.min_move_tokens,
-        tp_default.swap_cost,
-        tp_default.swap_cost_floor,
-    ) == (128, 320, 128)
+    assert (tp_default.min_move_tokens, tp_default.swap_cost) == (128, 256)
 
     for tp, dp in ((8, 1), (1, 8)):
         pc = _pclb_parallel_config(tensor_parallel_size=tp, data_parallel_size=dp)
