@@ -13,7 +13,7 @@ enabling prefix caching via hash-based deduplication.
 
 import os
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -62,15 +62,19 @@ class MooncakeStoreKVEvents(KVConnectorKVEvents):
     def __init__(
         self,
         num_workers: int,
-        group_tp_replication_factors: Sequence[int] = (1,),
+        group_tp_replication_factors: Sequence[int] | Mapping[int, int] = (1,),
     ) -> None:
         if num_workers <= 0:
             raise ValueError("num_workers must be greater than zero.")
-        if any(factor <= 0 for factor in group_tp_replication_factors):
+        self._group_tp_replication_factors = (
+            dict(group_tp_replication_factors)
+            if isinstance(group_tp_replication_factors, Mapping)
+            else dict(enumerate(group_tp_replication_factors))
+        )
+        if any(factor <= 0 for factor in self._group_tp_replication_factors.values()):
             raise ValueError("TP replication factors must be greater than zero.")
         self._event_counter: Counter[KVCacheEvent] = Counter()
         self._num_workers = num_workers
-        self._group_tp_replication_factors = tuple(group_tp_replication_factors)
 
     def add_events(self, events: list[KVCacheEvent]) -> None:
         if not isinstance(events, list):
@@ -80,7 +84,7 @@ class MooncakeStoreKVEvents(KVConnectorKVEvents):
     def _replication_factor(self, event: KVCacheEvent) -> int:
         if not isinstance(event, BlockStored) or event.group_idx is None:
             return 1
-        return self._group_tp_replication_factors[event.group_idx]
+        return self._group_tp_replication_factors.get(event.group_idx, 1)
 
     def _is_common_event(self, event: KVCacheEvent, count: int) -> bool:
         return count * self._replication_factor(event) >= self._num_workers

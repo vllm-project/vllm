@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 import torch
 import zmq
@@ -38,7 +38,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.distributed.kv_events import BlockStored
+from vllm.distributed.kv_events import MEDIUM_CPU, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
@@ -103,6 +103,7 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -118,6 +119,16 @@ from .metrics import MooncakeStoreConnectorStats
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+
+
+class _StoreEventGroup(NamedTuple):
+    core_group_idx: int
+    kv_cache_spec_kind: str | None = None
+    kv_cache_spec_sliding_window: int | None = None
+
+
+_StoreEventSpec = tuple[int, int, int, BlockHash]
+_BoundaryPut = tuple[str, list[int], list[int], KeyMetadata, _StoreEventSpec]
 _T = TypeVar("_T")
 
 
@@ -647,6 +658,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        event_groups: Sequence[_StoreEventGroup] | None = None,
     ):
         super().__init__(
             store_service.store,
@@ -668,6 +680,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if group_participates is not None
             else [True] * len(token_databases)
         )
+        self._event_groups = (
+            tuple(event_groups)
+            if event_groups is not None
+            else tuple(_StoreEventGroup(i) for i in range(len(token_databases)))
+        )
+        assert len(self._event_groups) == len(token_databases)
         # req_id -> ids of its store jobs that are still queued or running.
         # Keying by store_job_id, which never repeats for the engine's lifetime,
         # rather than counting jobs per request id makes the ledger immune to id
@@ -805,16 +823,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._skip_store_requests.clear()
         return True
 
-    def _boundary_puts(
-        self, req_meta: ReqMeta
-    ) -> list[tuple[str, list[int], list[int], KeyMetadata]]:
+    def _boundary_puts(self, req_meta: ReqMeta) -> list[_BoundaryPut]:
         """Build Store chunks from scheduler-resolved, pinned blocks.
 
         Attention pages may contain several chunks. Mamba entries retain the
         exact handed-off state block under its checkpoint hash.
         """
         hash_block_size = self.coord.hash_block_size
-        puts: list[tuple[str, list[int], list[int], KeyMetadata]] = []
+        puts: list[_BoundaryPut] = []
         for group_id, block_id, num_tokens in req_meta.boundary_puts or []:
             if (
                 not self.group_participates[group_id]
@@ -853,9 +869,79 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             addr,
                             size,
                             db.metadata,
+                            (start, end, group_id, key_hash),
                         )
                     )
         return puts
+
+    def _collect_stored_events(
+        self,
+        event_specs: Sequence[_StoreEventSpec],
+        failed_indices: set[int],
+        req_meta: ReqMeta,
+        token_ids_start: int,
+        event_token_ids: list[int] | None,
+        seen: set[tuple[int, BlockHash]],
+    ) -> list[BlockStored]:
+        """Announce every fully committed logical block of a write."""
+        indices_by_event: dict[_StoreEventSpec, list[int]] = {}
+        for index, event_spec in enumerate(event_specs):
+            indices_by_event.setdefault(event_spec, []).append(index)
+
+        token_ids_end = token_ids_start + len(event_token_ids or ())
+        events: list[BlockStored] = []
+        for (s, end, g_idx, block_hash), event_indices in indices_by_event.items():
+            if any(index in failed_indices for index in event_indices):
+                continue
+            db = self.token_databases[g_idx]
+            event_group = self._event_groups[g_idx]
+            dedup_key = (event_group.core_group_idx, block_hash)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            token_ids = (
+                event_token_ids[s - token_ids_start : end - token_ids_start]
+                if event_token_ids is not None
+                and token_ids_start <= s
+                and end + req_meta.num_hash_lookahead_tokens <= token_ids_end
+                else []
+            )
+            lookahead_token_ids = None
+            if (
+                token_ids
+                and req_meta.num_hash_lookahead_tokens
+                and event_token_ids is not None
+            ):
+                offset = end - token_ids_start
+                lookahead_token_ids = [
+                    event_token_ids[
+                        offset : offset + req_meta.num_hash_lookahead_tokens
+                    ]
+                ]
+            events.append(
+                BlockStored(
+                    block_hashes=[maybe_convert_block_hash(block_hash)],
+                    parent_block_hash=(
+                        maybe_convert_block_hash(
+                            req_meta.block_hashes[s // db.hash_block_size - 1]
+                        )
+                        if s > 0
+                        else None
+                    ),
+                    token_ids=token_ids,
+                    lookahead_token_ids=lookahead_token_ids,
+                    block_size=end - s,
+                    lora_id=None,
+                    medium=MEDIUM_CPU,
+                    lora_name=None,
+                    group_idx=event_group.core_group_idx,
+                    kv_cache_spec_kind=event_group.kv_cache_spec_kind,
+                    kv_cache_spec_sliding_window=(
+                        event_group.kv_cache_spec_sliding_window
+                    ),
+                )
+            )
+        return events
 
     def _check_keys_exist(self, req_id: str, keys: list[str]) -> list[int] | None:
         start = time.perf_counter()
@@ -893,7 +979,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return None
         return results
 
-    def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
+    def _maybe_offload_boundary_states(
+        self,
+        req_meta: ReqMeta,
+        *,
+        token_ids_start: int | None = None,
+        event_token_ids: list[int] | None = None,
+        events_out: list[BlockStored] | None = None,
+        seen_events: set[tuple[int, BlockHash]] | None = None,
+    ) -> bool:
         """Persist this job's boundary puts, deduped against the store.
 
         These are every mamba key the connector writes (`store_mask` excludes
@@ -910,13 +1004,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
         if not puts:
             return True
-        keys = [key for key, _, _, _ in puts]
-        addrs = [addr for _, addr, _, _ in puts]
-        sizes = [size for _, _, size, _ in puts]
+        keys = [put[0] for put in puts]
+        addrs = [put[1] for put in puts]
+        sizes = [put[2] for put in puts]
+        event_specs = [put[4] for put in puts]
         group_ids: list[str] | None = (
             [
                 _make_mooncake_group_id(metadata, key.rsplit("@", 1)[-1])
-                for key, _, _, metadata in puts
+                for key, _, _, metadata, _ in puts
             ]
             if self.enable_group_semantics and self.supports_group_ids
             else None
@@ -930,6 +1025,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         keys = [keys[i] for i in missing]
         addrs = [addrs[i] for i in missing]
         sizes = [sizes[i] for i in missing]
+        event_specs = [event_specs[i] for i in missing]
         if group_ids is not None:
             group_ids = [group_ids[i] for i in missing]
         if req_meta.current_event is not None:
@@ -967,6 +1063,23 @@ class KVCacheStoreSendingThread(KVTransferThread):
             status="partial_failure" if failed else "ok",
             num_failed_keys=len(failed),
         )
+        if self.enable_kv_event:
+            emitted = self._collect_stored_events(
+                event_specs,
+                set(failed),
+                req_meta,
+                (
+                    req_meta.token_ids_start
+                    if token_ids_start is None
+                    else token_ids_start
+                ),
+                (req_meta.token_ids if event_token_ids is None else event_token_ids),
+                seen_events if seen_events is not None else set(),
+            )
+            if events_out is not None:
+                events_out.extend(emitted)
+            elif emitted:
+                self.update_kv_event(emitted)
         if failed:
             failed_codes = {res[i] for i in failed}
             logger.warning(
@@ -997,6 +1110,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         req_id = req_meta.req_id
         event_token_ids = req_meta.token_ids
         token_ids_start = req_meta.token_ids_start
+        job_events: list[BlockStored] = []
+        seen_events: set[tuple[int, BlockHash]] = set()
         try:
             lcm_block_size = self.coord.lcm_block_size
             available_token_len = req_meta.token_len_chunk
@@ -1027,7 +1142,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             # Offload the handed-off mamba boundary states (independent of the
             # normal positional save, which may be skipped this step).
-            if not self._maybe_offload_boundary_states(req_meta):
+            if not self._maybe_offload_boundary_states(
+                req_meta,
+                token_ids_start=token_ids_start,
+                event_token_ids=event_token_ids,
+                events_out=job_events,
+                seen_events=seen_events,
+            ):
                 return
 
             save_start = self._saved_offset.get(req_id, 0)
@@ -1053,7 +1174,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             starts: list[int] = []
             ends: list[int] = []
             keys: list[str] = []
-            event_specs: list[tuple[int, int, int, BlockHash]] | None = (
+            event_specs: list[_StoreEventSpec] | None = (
                 [] if self.enable_kv_event else None
             )
             group_indices: list[int] = []
@@ -1252,70 +1373,18 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         "after a successful store batch"
                     )
 
-            stored_events: list[BlockStored] = []
             if self.enable_kv_event and not put_had_exception:
                 assert event_specs is not None
-                # BlockStored is a logical-block event, while one block may map
-                # to several Store shards. Emit once only after every missing
-                # shard for that block succeeded. Shards that already existed
-                # were removed before this mapping and are already satisfied.
-                indices_by_event: dict[tuple[int, int, int, BlockHash], list[int]] = {}
-                for index, event_spec in enumerate(event_specs):
-                    indices_by_event.setdefault(event_spec, []).append(index)
-
-                token_ids_end = token_ids_start + len(event_token_ids or ())
-                for (
-                    s,
-                    end,
-                    g_idx,
-                    block_hash,
-                ), event_indices in indices_by_event.items():
-                    if any(index in failed_indices for index in event_indices):
-                        continue
-                    db = self.token_databases[g_idx]
-                    token_ids = (
-                        event_token_ids[s - token_ids_start : end - token_ids_start]
-                        if event_token_ids is not None
-                        and token_ids_start <= s
-                        and end + req_meta.num_hash_lookahead_tokens <= token_ids_end
-                        else []
+                job_events.extend(
+                    self._collect_stored_events(
+                        event_specs,
+                        failed_indices,
+                        req_meta,
+                        token_ids_start,
+                        event_token_ids,
+                        seen_events,
                     )
-                    lookahead_token_ids = None
-                    if (
-                        token_ids
-                        and req_meta.num_hash_lookahead_tokens
-                        and event_token_ids is not None
-                    ):
-                        offset = end - token_ids_start
-                        lookahead_token_ids = [
-                            event_token_ids[
-                                offset : offset + req_meta.num_hash_lookahead_tokens
-                            ]
-                        ]
-                    stored_events.append(
-                        BlockStored(
-                            block_hashes=[maybe_convert_block_hash(block_hash)],
-                            # Store filtering can separate adjacent request
-                            # blocks, so derive the predecessor from the request.
-                            parent_block_hash=(
-                                maybe_convert_block_hash(
-                                    req_meta.block_hashes[s // db.hash_block_size - 1]
-                                )
-                                if s > 0
-                                else None
-                            ),
-                            token_ids=token_ids,
-                            lookahead_token_ids=lookahead_token_ids,
-                            block_size=db.chunk_size,
-                            lora_id=None,
-                            medium="cpu",
-                            lora_name=None,
-                            group_idx=g_idx,
-                        )
-                    )
-
-            if self.enable_kv_event and stored_events:
-                self.update_kv_event(stored_events)
+                )
         finally:
             if save_completed:
                 self._record_saved_offset(req_meta, checkpoint_len)
@@ -1326,6 +1395,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     token_ids_start,
                     event_token_ids,
                 )
+            if self.enable_kv_event and job_events:
+                self.update_kv_event(job_events)
             self.finish_store_job(req_meta)
             self.request_queue.task_done()
 
@@ -2307,6 +2378,22 @@ class MooncakeStoreWorker:
             self._group_tp_replication_factor(group) for group in self._kv_cache_groups
         )
 
+    @functools.cached_property
+    def _event_groups(self) -> tuple[_StoreEventGroup, ...]:
+        """Map each Store group to the core cache group it belongs to."""
+        return tuple(
+            _StoreEventGroup(
+                group_id,
+                get_kv_cache_kind(group.manager_config, group.distinct_specs).value,
+                getattr(group.manager_config.params, "sliding_window", None),
+            )
+            for group_id, group in zip(
+                self._kv_cache_config.prefix_cacheable_group_ids,
+                self._kv_cache_config.prefix_cacheable_groups,
+                strict=True,
+            )
+        )
+
     def _init_lookup_key_prefixes(self) -> None:
         def rank_namespaces(factor: int) -> tuple[tuple[int, int, int], ...]:
             if self.dcp_size > 1:
@@ -2555,6 +2642,7 @@ class MooncakeStoreWorker:
                 group_participates=[
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
+                event_groups=self._event_groups,
             )
             self.kv_send_thread.start()
 
@@ -2976,8 +3064,13 @@ class MooncakeStoreWorker:
         return []
 
     @property
-    def group_tp_replication_factors(self) -> tuple[int, ...]:
-        return self._group_tp_replication_factors
+    def group_tp_replication_factors(self) -> dict[int, int]:
+        return {
+            event_group.core_group_idx: factor
+            for event_group, factor in zip(
+                self._event_groups, self._group_tp_replication_factors, strict=True
+            )
+        }
 
     def close(self) -> None:
         """Release the MooncakeDistributedStore handle on teardown.

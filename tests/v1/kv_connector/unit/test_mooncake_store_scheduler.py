@@ -1421,6 +1421,74 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
     assert tracker.has_pending_offload is True
 
 
+@pytest.mark.parametrize("lookahead", [0, 3])
+def test_offload_only_boundary_handoff_attaches_event_token_ids(lookahead):
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler.enable_kv_events = True
+    scheduler._store_coord.num_hash_lookahead_tokens = lookahead
+    out = _add_pending_partial_tail_request(
+        scheduler,
+        num_tokens=16,
+        block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+        block_ids=([0],),
+    )
+
+    meta = scheduler.build_connector_meta(out)
+
+    [req_meta] = meta.requests
+    assert req_meta.boundary_puts == [(1, 7, 12)]
+    assert req_meta.token_ids_start == 0
+    assert req_meta.num_hash_lookahead_tokens == lookahead
+    assert req_meta.token_ids == list(range(12 + lookahead))
+
+
+@pytest.mark.parametrize("lookahead", [0, 2])
+def test_finished_partial_tail_attaches_event_token_ids(lookahead):
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler._store_group_ids = (0, 1)
+    scheduler.enable_kv_events = True
+    groups = list(scheduler._store_coord.kv_cache_groups)
+    groups[0] = make_kv_cache_group(
+        ["attention"],
+        AttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        ),
+    )
+    scheduler._store_coord = MooncakeStoreCoordinator(
+        groups, 16, 4, enable_partial_hash_hits=True
+    )
+    scheduler._store_coord.num_hash_lookahead_tokens = lookahead
+    prompt_tokens = 45
+    attention_ids = list(range(1, (prompt_tokens + 7) // 8 + 1))
+    block_ids = (attention_ids, [50])
+    request = SimpleNamespace(
+        request_id="req-0",
+        all_token_ids=list(range(48)),
+        block_hashes=[bytes([index]) for index in range(prompt_tokens // 4)],
+        num_computed_tokens=prompt_tokens,
+        num_prompt_tokens=prompt_tokens,
+    )
+    scheduler._request_trackers["req-0"] = RequestTracker(
+        req_id="req-0",
+        token_len=prompt_tokens,
+        allocated_block_ids=block_ids,
+        token_ids=list(range(prompt_tokens)),
+        prefill_end_tokens=prompt_tokens,
+    )
+    pool = scheduler._gpu_block_pool
+    pool.touch([pool.blocks[block_id] for block_id in attention_ids + [50]])
+
+    scheduler.register_finished_partial_tail(request, block_ids, [(1, 50, 44)])
+
+    req_meta = scheduler._finished_partial_tail_metas["req-0"]
+    assert req_meta.token_ids_start == 32
+    assert req_meta.num_hash_lookahead_tokens == lookahead
+    assert req_meta.token_ids == list(range(32, 44 + lookahead))
+
+
 @pytest.mark.parametrize("attention_block_size", [4, 8, 16])
 @pytest.mark.parametrize("num_workers", [1, 2])
 def test_finished_partial_tail_is_pre_pinned_as_store_job(
