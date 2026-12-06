@@ -19,6 +19,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import SingletonPrompt, TokensPrompt
+from vllm.multimodal.processing import BaseProcessingInfo, InputProcessingContext
 from vllm.renderers import TokenizeParams
 from vllm.renderers.cohere import CohereRenderer
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
@@ -44,7 +45,7 @@ class MockHFConfig:
 
 @dataclass(slots=True)
 class MockModelConfig:
-    runner_type = "generate"
+    runner_type: str = "generate"
     model: str = MODEL_NAME
     tokenizer: str = MODEL_NAME
     trust_remote_code: bool = False
@@ -874,6 +875,41 @@ class TestMaxTokensNotReservation:
             prompts, request.build_tok_params(model_config)
         )
         assert len(results[0]["prompt_token_ids"]) == 99
+
+    @pytest.mark.parametrize(
+        "get_default_tok_params",
+        [
+            lambda renderer: renderer.default_cmpl_tok_params,
+            lambda renderer: renderer.default_chat_tok_params,
+            lambda renderer: (
+                BaseProcessingInfo(
+                    InputProcessingContext(renderer.model_config, renderer.tokenizer)
+                ).default_tok_params
+            ),
+        ],
+        ids=["cmpl", "chat", "multimodal"],
+    )
+    @pytest.mark.parametrize(
+        "runner_type,tokenization_kwargs,expected_length",
+        [
+            ("generate", {"truncate_prompt_tokens": -1}, 99),
+            ("generate", {"truncation": True}, 99),
+            ("generate", {"truncation": True, "max_length": 50}, 50),
+            ("pooling", {"truncate_prompt_tokens": -1}, 100),
+            ("pooling", {"truncation": True}, 100),
+        ],
+    )
+    def test_default_auto_truncation_reserves_space_only_for_generation(
+        self, get_default_tok_params, runner_type, tokenization_kwargs, expected_length
+    ):
+        """Offline `tokenization_kwargs` leave a generate runner one output token."""
+        model_config = MockModelConfig(runner_type=runner_type)
+        renderer = _build_renderer(model_config)
+        tok_params = get_default_tok_params(renderer).with_kwargs(**tokenization_kwargs)
+
+        prompts = renderer.render_prompts(_preprocess_prompt(model_config, "x" * 200))
+        results = renderer.tokenize_prompts(prompts, tok_params)
+        assert len(results[0]["prompt_token_ids"]) == expected_length
 
     def test_negative_pad_uses_max_total(self):
         """pad_prompt_tokens=-1 pads to max_total_tokens, not max_input."""

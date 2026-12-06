@@ -374,7 +374,7 @@ class TokenizeParams:
 
         if truncation := tokenization_kwargs.pop("truncation", None):
             if truncation in (True, "longest_first"):
-                truncate_prompt_tokens = max_length
+                truncate_prompt_tokens = max_length if has_max_length else -1
             elif truncation in (False, "do_not_truncate"):
                 truncate_prompt_tokens = None
             else:
