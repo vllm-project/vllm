@@ -12,6 +12,7 @@ from tests.tool_parsers.utils import (
     run_tool_extraction_streaming,
 )
 from vllm.entrypoints.generate.base.protocol import FunctionCall, ToolCall
+from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers import ToolParser, ToolParserManager
 
 
@@ -177,6 +178,51 @@ def test_hunyuan_a13b_tool_parser_streaming(model_deltas, expected_tool_calls):
         reconstructor.tool_calls[idx].id = expected_tool_calls[idx].id
 
     assert reconstructor.tool_calls == expected_tool_calls
+
+
+# A delta can hold many tokens (speculative decoding, --stream-interval), so
+# one delta may carry a tool name and its arguments, or the whole reply.
+@pytest.mark.parametrize(
+    "model_deltas",
+    [
+        pytest.param(
+            [
+                '<tool_calls>[{"name": "get_weather", "arguments": {"city": "Tokyo"}}]</tool_calls>'
+            ],
+            id="whole_reply",
+        ),
+        pytest.param(
+            [
+                '<tool_calls>[{"name": "get_weather", "arguments": {"city": ',
+                '"Tokyo"}}]</tool_calls>',
+            ],
+            id="name_and_partial_args",
+        ),
+        # e.g. stop=["</tool_calls>"]
+        pytest.param(
+            ['<tool_calls>[{"name": "get_weather", "arguments": {"city": "Tokyo"}}]'],
+            id="reply_ends_at_array",
+        ),
+        pytest.param(
+            ['[{"name": "get_weather", ', '"arguments": {"city": "Tokyo"}}]'],
+            id="bare_array",
+        ),
+    ],
+)
+def test_hunyuan_a13b_tool_parser_streaming_multi_token_deltas(model_deltas):
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("hunyuan_a13b")(
+        get_tokenizer("tencent/Hunyuan-A13B-Instruct")
+    )
+    reconstructor = run_tool_extraction_streaming(
+        tool_parser, model_deltas, assert_one_tool_per_delta=False
+    )
+
+    assert [
+        (call.function.name, call.function.arguments)
+        for call in reconstructor.tool_calls
+    ] == [("get_weather", '{"city": "Tokyo"}')]
+    # Serving appends these to the last delta, so nothing sent may be left.
+    assert tool_parser.get_remaining_unstreamed_args() == ""
 
 
 def test_hunyuan_a13b_tool_parser_non_ascii():
