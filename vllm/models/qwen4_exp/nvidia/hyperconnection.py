@@ -26,10 +26,13 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
+    UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
 
@@ -56,6 +59,46 @@ from .ops.hc import (
     hc_up_gate_mix_triton_supported,
 )
 
+logger = init_logger(__name__)
+
+
+def _channel_fp8_weight(layer: nn.Module) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """`(weight [N, K], per-row FP32 scale [N])` if the quant method left `layer`
+    with a channel-wise FP8 weight, stored as [N, K] or as a [K, N] view."""
+    weight = getattr(layer, "weight", None)
+    scale = getattr(layer, "weight_scale", None)
+    rows = sum(getattr(layer, "output_partition_sizes", ()))
+    if (
+        not isinstance(weight, torch.Tensor)
+        or not isinstance(scale, torch.Tensor)
+        or weight.dtype != torch.float8_e4m3fn
+        or scale.dtype != torch.float32
+        or weight.dim() != 2
+        or scale.numel() != rows
+    ):
+        return None
+    if weight.shape[0] != rows:
+        weight = weight.t()
+    if weight.shape[0] != rows:
+        return None
+    return weight, scale.reshape(rows)
+
+
+def _replace_with_unquantized(
+    layer: nn.Module, weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype
+) -> None:
+    """Swap `layer`'s FP8 weight for its dequantized `dtype` copy."""
+    dequantized = (weight.float() * scale[:, None]).to(dtype).contiguous()
+    padding = getattr(layer, "padding_size", 0)
+    if padding:
+        # Padding rows have no checkpoint scale; keep them zero as at load.
+        dequantized[-padding:].zero_()
+    for name in ("weight_scale", "input_scale", "input_scale_ub"):
+        if hasattr(layer, name):
+            delattr(layer, name)
+    layer.weight = nn.Parameter(dequantized, requires_grad=False)
+    layer.quant_method = UnquantizedLinearMethod()
+
 
 # ---------------------------------------------------------------------------
 # Gated-residual variant
@@ -80,6 +123,7 @@ class GatedResidual(nn.Module):
         self,
         config: HyperConnectionConfig,
         use_combine: bool = True,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -113,29 +157,18 @@ class GatedResidual(nn.Module):
                 padding_size=self.pad_size,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=None,
+                quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
                 return_bias=False,
                 disable_tp=True,
             )
-            weight = self.input_mix_weight_down_block_inject.weight
-            self._use_hc_down_silu = (
-                weight.shape[1] % 8 == 0
-                and weight.dtype == torch.bfloat16
-                and current_platform.has_device_capability(90)
-            )
-            self._use_hc_down_silu_sm100 = (
-                not envs.VLLM_BATCH_INVARIANT
-                and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
-            )
         else:
-            self._use_hc_down_silu_sm100 = False
             self.input_mix_weight_down = ReplicatedLinear(
                 self.hyper_hidden_size,
                 self.hc_lowrank,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=None,
+                quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "input_mix_weight_down"),
                 return_bias=False,
             )
@@ -144,12 +177,30 @@ class GatedResidual(nn.Module):
             self.hyper_hidden_size,
             bias=False,
             params_dtype=config.params_dtype,
-            quant_config=None,
+            quant_config=quant_config,
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
-        w_up = self.input_mix_weight_up.weight
+        self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
+            (self.hidden_size, self.hc_lowrank), 9
+        )
+        self._select_bf16_kernels()
+
+    def _select_bf16_kernels(self) -> None:
+        """Enable the fused HC kernels that support the current weights."""
         batch_invariant = envs.VLLM_BATCH_INVARIANT
+        self._use_hc_down_silu_sm100 = False
+        if self.use_combine:
+            weight = self.input_mix_weight_down_block_inject.weight
+            self._use_hc_down_silu = (
+                weight.shape[1] % 8 == 0
+                and weight.dtype == torch.bfloat16
+                and current_platform.has_device_capability(90)
+            )
+            self._use_hc_down_silu_sm100 = not batch_invariant and (
+                hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
+            )
+        w_up = self.input_mix_weight_up.weight
         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
         )
@@ -158,9 +209,6 @@ class GatedResidual(nn.Module):
         )
         self._use_hc_up_gate_mix_triton = not batch_invariant and (
             hc_up_gate_mix_triton_supported(w_up, self.hc_count)
-        )
-        self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
-            (self.hidden_size, self.hc_lowrank), 9
         )
         if self._use_hc_up_gate_mix_small_m and (
             current_platform.is_device_capability_family(100)
@@ -249,6 +297,39 @@ class GatedResidual(nn.Module):
 
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
+
+    def process_weights_after_loading(self) -> None:
+        """Runs after the projections' own quant methods. The fused HC kernels
+        read BF16 weights. Channel-wise FP8 projections are dequantized back to
+        BF16, so they keep the fused kernels: at these sizes they are faster
+        than the FP8 linear kernels. Other quantized projections use their
+        Linear modules' quant methods."""
+        up = self.input_mix_weight_up
+        down = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        dtype = self.config.params_dtype
+        if all(
+            getattr(proj, "weight", None) is not None and proj.weight.dtype == dtype
+            for proj in (up, down)
+        ):
+            return
+        linears = (MergedColumnParallelLinear, ReplicatedLinear)
+        up_fp8 = _channel_fp8_weight(up) if isinstance(up, linears) else None
+        down_fp8 = _channel_fp8_weight(down) if isinstance(down, linears) else None
+        if up_fp8 is not None and down_fp8 is not None:
+            _replace_with_unquantized(up, *up_fp8, dtype)
+            _replace_with_unquantized(down, *down_fp8, dtype)
+            logger.info_once("Dequantized FP8 HyperConnection weights to %s.", dtype)
+            self._select_bf16_kernels()
+            return
+        self._use_hc_down_silu = False
+        self._use_hc_down_silu_sm100 = False
+        self._use_hc_up_gate_mix_small_m = False
+        self._use_hc_up_gate_mix_tcgen05 = False
+        self._use_hc_up_gate_mix_triton = False
 
     def mix(
         self, hidden_states: torch.Tensor

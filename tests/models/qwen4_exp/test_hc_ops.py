@@ -321,3 +321,87 @@ def test_hc_padding_shard_is_not_expected_from_checkpoints(dist_init) -> None:
     assert (linear.weight[: hc.hc_lowrank + hc.hc_count] == 2).all()
     assert not linear.weight[hc.hc_lowrank + hc.hc_count :].any()
     assert linear.pop_missing_shards() == []
+
+
+def test_hc_quantized_projections_skip_bf16_fused_kernels(dist_init) -> None:
+    """Fused HC kernels read raw BF16 weights; quantized ones must not reach them."""
+    from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    flags = (
+        "_use_hc_down_silu",
+        "_use_hc_down_silu_sm100",
+        "_use_hc_up_gate_mix_small_m",
+        "_use_hc_up_gate_mix_tcgen05",
+        "_use_hc_up_gate_mix_triton",
+    )
+    hc = GatedResidual(HyperConnectionConfig())
+    for flag in flags:
+        setattr(hc, flag, True)
+    hc.process_weights_after_loading()
+    assert all(getattr(hc, flag) for flag in flags)  # BF16 weights: unchanged
+
+    up = hc.input_mix_weight_up
+    up.weight = torch.nn.Parameter(
+        up.weight.data.to(torch.float8_e4m3fn), requires_grad=False
+    )
+    hc.process_weights_after_loading()
+    assert not any(getattr(hc, flag) for flag in flags)
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_hc_channel_fp8_projections_dequantize_to_bf16(dist_init, transposed) -> None:
+    """Channel-wise FP8 HC projections are dequantized back to BF16 at load and
+    keep the fused HC kernels; padding rows stay zero."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    torch.manual_seed(0)
+    config = HyperConnectionConfig()
+    hc = GatedResidual(config).cuda()
+    expected = GatedResidual(config).cuda()
+    flags = (
+        "_use_hc_down_silu",
+        "_use_hc_down_silu_sm100",
+        "_use_hc_up_gate_mix_small_m",
+        "_use_hc_up_gate_mix_tcgen05",
+        "_use_hc_up_gate_mix_triton",
+    )
+    down, expected_down = (m.input_mix_weight_down_block_inject for m in (hc, expected))
+    projections = (
+        (hc.input_mix_weight_up, expected.input_mix_weight_up),
+        (down, expected_down),
+    )
+    for linear, reference in projections:
+        rows, cols = linear.weight.shape
+        w = torch.randn(rows, cols, device="cuda") * cols**-0.5
+        scale = w.abs().amax(dim=1) / torch.finfo(torch.float8_e4m3fn).max
+        q = (w / scale[:, None]).to(torch.float8_e4m3fn)
+        padding = getattr(linear, "padding_size", 0)
+        if padding:
+            q[-padding:] = 0
+            scale[-padding:] = float("nan")  # no checkpoint scale for padding
+        dq = q.float() * scale[:, None]
+        if padding:
+            dq[-padding:] = 0
+        with torch.no_grad():
+            reference.weight.copy_(dq.to(torch.bfloat16))
+        linear.weight = torch.nn.Parameter(
+            q.t().contiguous().t() if transposed else q, requires_grad=False
+        )
+        linear.weight_scale = torch.nn.Parameter(scale[:, None], requires_grad=False)
+
+    hc.process_weights_after_loading()
+
+    for linear, reference in projections:
+        assert linear.weight.dtype == torch.bfloat16
+        assert not hasattr(linear, "weight_scale")
+        assert isinstance(linear.quant_method, UnquantizedLinearMethod)
+        torch.testing.assert_close(linear.weight, reference.weight, atol=0, rtol=0)
+    assert all(getattr(hc, f) == getattr(expected, f) for f in flags)
+
+    hidden = torch.randn(17, hc.hyper_hidden_size, dtype=torch.bfloat16, device="cuda")
+    for got, want in zip(hc.mix(hidden), expected.mix(hidden)):
+        if want is not None:
+            torch.testing.assert_close(got, want, atol=0, rtol=0)

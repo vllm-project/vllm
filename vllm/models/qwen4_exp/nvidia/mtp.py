@@ -285,6 +285,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.hyper_connection_mixer = GatedResidual(
             hc_config,
             use_combine=False,
+            quant_config=draft_vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
