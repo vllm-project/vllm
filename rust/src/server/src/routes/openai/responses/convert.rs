@@ -30,13 +30,15 @@ use super::types::{
     ServiceTier,
 };
 use super::validate;
-use crate::error::{ApiError, bail_invalid_request, chat_submit_error};
+use crate::error::{ApiError, bail_invalid_request, chat_request_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::resolve_generation_prompt_truncation;
 use crate::routes::openai::utils::structured_outputs::{
     JsonSchemaFormat, ResponseFormat, convert_from_response_format,
 };
-use crate::routes::openai::utils::types::{FunctionChoice, ToolChoiceValue, ToolReference};
+use crate::routes::openai::utils::types::{
+    FunctionChoice, ToolChoiceValue, ToolReference, VllmXargs,
+};
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
     resolve_session_id,
@@ -84,7 +86,7 @@ pub(crate) fn prepare_responses_request(
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request)?;
 
-    let request_id = format!("resp_{}", ctx.request_id);
+    let request_id = ctx.request_id.clone();
 
     let ResponsesRequest {
         model: _,
@@ -159,7 +161,7 @@ pub(crate) fn prepare_responses_request(
         requested_tool_choice,
         parallel_tool_calls.unwrap_or(true),
     )
-    .map_err(|error| chat_submit_error("failed to resolve request tools", error))?;
+    .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
     let tool_choice_echo = echo_tool_choice(&tool_context);
 
@@ -204,7 +206,11 @@ pub(crate) fn prepare_responses_request(
             )
         })?;
 
-    let session_id = resolve_session_id(&ctx, session_id.as_deref(), vllm_xargs.as_ref());
+    let session_id = resolve_session_id(
+        &ctx,
+        session_id.as_deref(),
+        vllm_xargs.as_ref().map(VllmXargs::as_map),
+    );
     let truncation = truncation.unwrap_or_default();
     let prompt_truncation = response_prompt_truncation(truncation)?;
 
@@ -238,7 +244,10 @@ pub(crate) fn prepare_responses_request(
             structured_outputs,
             skip_reading_prefix_cache: None,
             vllm_xargs: merge_kv_transfer_params(
-                merge_ec_transfer_params(vllm_xargs, ec_transfer_params.as_ref()),
+                merge_ec_transfer_params(
+                    vllm_xargs.map(VllmXargs::into_inner),
+                    ec_transfer_params.as_ref(),
+                ),
                 kv_transfer_params.as_ref(),
             ),
             ..SamplingParams::default()
@@ -530,20 +539,14 @@ fn convert_content_parts(content: ResponseMessageContent) -> Result<ChatContent,
                         };
                         converted.push(ChatContentPart::ImageUrl {
                             image_url,
-                            detail,
+                            detail: detail.map(Into::into),
                             uuid: None,
                         });
                     }
                     ResponseInputContentPart::InputAudio { input_audio } => {
-                        let Some(format) = input_audio.format else {
-                            bail_invalid_request!(
-                                param = "input",
-                                "input_audio parts require 'input_audio.format'."
-                            );
-                        };
                         converted.push(ChatContentPart::InputAudio {
                             data: input_audio.data,
-                            format: Some(format),
+                            format: Some(input_audio.format),
                             uuid: None,
                         });
                     }
@@ -807,7 +810,7 @@ fn should_continue_final_message(items: &[ResponseInputItem]) -> bool {
 mod tests {
     use expect_test::expect;
     use serde_json::{Value, json};
-    use vllm_chat::{AllowedToolsMode, ChatTokenUsage, ChatTool};
+    use vllm_chat::{AllowedToolsMode, ChatTokenUsage, ChatTool, InputAudioFormat};
     use vllm_llm::TokenUsage;
 
     use super::*;
@@ -1102,6 +1105,21 @@ mod tests {
     }
 
     #[test]
+    fn input_audio_requires_an_openai_format_name() {
+        for input_audio in [
+            json!({"data": "dGVzdA=="}),
+            json!({"data": "dGVzdA==", "format": "WAV"}),
+            json!({"data": "dGVzdA==", "format": "flac"}),
+        ] {
+            let content = json!([{"type": "input_audio", "input_audio": input_audio}]);
+            assert!(
+                serde_json::from_value::<Vec<ResponseInputContentPart>>(content).is_err(),
+                "{input_audio} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn input_audio_uses_the_nested_responses_wire_shape() {
         let content = serde_json::from_value(json!([
             {
@@ -1119,9 +1137,34 @@ mod tests {
             converted,
             ChatContent::Parts(vec![ChatContentPart::InputAudio {
                 data: "dGVzdA==".to_string(),
-                format: Some("wav".to_string()),
+                format: Some(InputAudioFormat::Wav),
                 uuid: None,
             }])
+        );
+    }
+
+    #[test]
+    fn input_image_detail_reads_null_as_omitted_and_original_as_high() {
+        let content = serde_json::from_value(json!([
+            {"type": "input_image", "image_url": "u"},
+            {"type": "input_image", "image_url": "u", "detail": null},
+            {"type": "input_image", "image_url": "u", "detail": "original"}
+        ]))
+        .expect("deserialize Responses image content");
+
+        let converted = convert_content_parts(content).expect("convert Responses image content");
+        let image = |detail| ChatContentPart::ImageUrl {
+            image_url: "u".to_string(),
+            detail,
+            uuid: None,
+        };
+        assert_eq!(
+            converted,
+            ChatContent::Parts(vec![
+                image(None),
+                image(None),
+                image(Some(llm_multimodal::ImageDetail::High))
+            ])
         );
     }
 }
