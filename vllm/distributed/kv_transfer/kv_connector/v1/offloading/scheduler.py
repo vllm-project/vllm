@@ -174,6 +174,7 @@ def _create_req_context(
         req_id=req.request_id,
         kv_transfer_params=params,
         kv_hints=req.kv_hints,
+        session_id=req.session_id,
         load_tier_filter=load_filter,
         _scheduler=scheduler,
     )
@@ -1439,7 +1440,9 @@ class OffloadingConnectorScheduler:
         # [first pending chunk * bsf, end) need checking, where the first
         # pending chunk is the lowest over the handlers and end is the
         # pre-extend length: earlier positions were already offloaded, later
-        # ones are fresh allocations from this step.
+        # ones are fresh allocations from this step. Positions past the
+        # request's offload token limit are never stored, unless a streaming
+        # update raises the limit of a resumable request.
         if (
             self._sliding_window_groups
             and self._current_batch_write_candidate_block_ids
@@ -1447,6 +1450,9 @@ class OffloadingConnectorScheduler:
             blocks_per_chunk = self.config.blocks_per_chunk
             for req_id, req_status in self._req_status.items():
                 ends = new_block_ids_end.get(req_id)
+                limit = (
+                    None if req_status.req.resumable else req_status.offload_token_limit
+                )
                 for i, config_group_idx in enumerate(self._sliding_window_groups):
                     group_state = req_status.group_states[config_group_idx]
                     first_live_idxs = (
@@ -1461,6 +1467,10 @@ class OffloadingConnectorScheduler:
                         * blocks_per_chunk
                     )
                     end = ends[i] if ends is not None else len(group_state.block_ids)
+                    if limit is not None:
+                        group_config = self.config.kv_group_configs[config_group_idx]
+                        limit_chunks = limit // group_config.tokens_per_chunk
+                        end = min(end, limit_chunks * blocks_per_chunk)
                     for j in range(start, end):
                         if (
                             group_state.block_ids[j]
@@ -1665,6 +1675,7 @@ class OffloadingConnectorScheduler:
             self._ready_ranks |= meta.ready_ranks
             if len(self._ready_ranks) >= self.config.num_workers:
                 self._offloading_enabled = True
+                self.manager.on_workers_ready()
                 logger.info(
                     "KV offloading enabled: all %d workers ready",
                     self.config.num_workers,

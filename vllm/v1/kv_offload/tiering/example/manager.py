@@ -57,6 +57,7 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
     - Completes transfers immediately (synchronous)
     """
 
+    allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.CPU
 
     def __init__(
