@@ -242,6 +242,12 @@ GPU-to-NUMA detection is currently implemented for CUDA/NVML-based as well as
 ROCM-based platforms; other GPU backends must provide explicit binding lists if
 they use these options.
 
+`--renderer-numa-node N` independently binds the API renderer's tokenization
+threads to CPUs on node `N` and prefers that node for their memory allocations.
+It also creates the tokenizer's pooled copies on a bound thread. This requires
+Linux with `libnuma` and is disabled by default. Choose a node near the API
+process and compare tokenization latency and TTFT with the option unset.
+
 `--numa-bind-nodes` takes one non-negative NUMA node index per visible GPU, in
 the same order as the GPU indices.
 `--numa-bind-cpus` takes one `numactl` CPU list per visible GPU, in the same
@@ -274,7 +280,7 @@ Notes:
 - Automatic memory preference permits allocations on other NUMA nodes when local memory is unavailable. Explicit `--numa-bind` still uses `--membind`, which restricts host allocations to the selected nodes; for host-memory-heavy setups (e.g. large CPU KV offload), avoid explicit strict binding if workers need memory from other nodes. The policy probes do not check allocation capacity or container memory limits.
 - Automatic detection relies on NVML (CUDA) or amdsmi (ROCm) and NUMA support from the host. If it cannot determine the mapping reliably, default mode starts unbound; pass `--numa-bind-nodes` to provide a mapping explicitly.
 - Explicit `--numa-bind-nodes` and `--numa-bind-cpus` values must be valid `numactl` inputs. vLLM does a small amount of validation, but the effective binding semantics are still determined by `numactl`.
-- The current implementation binds GPU execution processes such as `EngineCore` and multiprocessing workers. It does not apply NUMA binding to frontend API server processes or the DP coordinator.
+- The `--numa-bind*` options bind GPU execution processes such as `EngineCore` and multiprocessing workers. They do not bind frontend API server processes or the DP coordinator; `--renderer-numa-node` only binds the renderer's tokenization threads.
 - Ray actors are not bound by the multiprocessing executable wrapper. Enabling automatic NUMA binding for Ray requires a separate actor-launch implementation.
 - In containerized environments, NUMA policy syscalls may require extra permissions, such as `--cap-add SYS_NICE` when running via `docker run`.
 

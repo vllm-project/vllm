@@ -456,6 +456,10 @@ class ModelConfig:
     The offline `LLM` entrypoint uses the synchronous renderer path and
     processes prompts (including multimodal preprocessing) serially, so
     this setting has no effect there (the offline default is 1)."""
+    renderer_numa_node: int | None = Field(default=None, ge=0)
+    """NUMA node for API renderer tokenization threads and their memory.
+    Requires Linux libnuma. Unset by default; choose a node local to the API
+    process and measure the effect on your workload."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None

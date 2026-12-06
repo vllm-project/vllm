@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
-from functools import cached_property
+from functools import cached_property, partial
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
@@ -100,10 +100,21 @@ class _SwappableExecutor(Executor):
     wrappers (tokenize, decode, pooling, derender) bound to a shutdown pool.
     """
 
-    def __init__(self, max_workers: int) -> None:
+    def __init__(self, max_workers: int, numa_node: int | None = None) -> None:
         super().__init__()
         self._max_workers = max_workers
-        self._inner = ThreadPoolExecutor(max_workers=max_workers)
+        self._numa_node = numa_node
+        self._inner = self._make_inner()
+
+    def _make_inner(self) -> ThreadPoolExecutor:
+        initializer = None
+        if self._numa_node is not None:
+            from vllm.utils.numa_utils import bind_current_thread_to_numa_node
+
+            initializer = partial(bind_current_thread_to_numa_node, self._numa_node)
+        return ThreadPoolExecutor(
+            max_workers=self._max_workers, initializer=initializer
+        )
 
     def submit(self, fn, /, *args, **kwargs):
         return self._inner.submit(fn, *args, **kwargs)
@@ -114,7 +125,7 @@ class _SwappableExecutor(Executor):
     def replace_inner(self) -> None:
         old = self._inner
         old.shutdown(wait=False)
-        self._inner = ThreadPoolExecutor(max_workers=self._max_workers)
+        self._inner = self._make_inner()
 
 
 class BaseRenderer(ABC, Generic[_T]):
@@ -165,8 +176,13 @@ class BaseRenderer(ABC, Generic[_T]):
         pool_workers = config.model_config.renderer_num_workers
         # Always resolved by `ModelConfig.__post_init__` (None means "auto" there).
         assert pool_workers is not None
-        self._executor = _SwappableExecutor(max_workers=pool_workers)
+        numa_node = getattr(config.model_config, "renderer_numa_node", None)
+        self._executor = _SwappableExecutor(
+            max_workers=pool_workers, numa_node=numa_node
+        )
         self._resources.callback(self._executor.shutdown, wait=False)
+        if numa_node is not None:
+            self._executor.submit(lambda: None).result()
 
         # Separate single-worker executor so tokenization never queues behind
         # MM preprocessing; must stay single-worker per #38418 (P0/P1 order).
@@ -243,7 +259,12 @@ class BaseRenderer(ABC, Generic[_T]):
         # Pool last: multimodal processors may add tokens while they are
         # created, and the pooled copies only see tokens added before this.
         if isinstance(self.tokenizer, HfTokenizer):
-            maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
+            if numa_node is None:
+                maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
+            else:
+                self._executor.submit(
+                    maybe_make_thread_pool, self.tokenizer, pool_workers + 1
+                ).result()
 
     def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
         """Replace startup template defaults, or clear them with None."""
