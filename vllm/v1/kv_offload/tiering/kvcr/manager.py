@@ -7,7 +7,7 @@ import mmap
 import socket
 import time
 import uuid
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -638,10 +638,18 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
         for contexts, end_token in completed_prefixes:
             # Include earlier resident keys, even when only the tail transferred.
-            positions = contexts[0].get_offload_key_positions(end_token)
-            for ctx in contexts[1:]:
-                positions.update(ctx.get_offload_key_positions(end_token))
-            self._align_sequence(positions)
+            if len(contexts) == 1:
+                keys = contexts[0].get_prefix_keys(end_token)
+            else:
+                # Distinct contexts for one request can cover overlapping prefixes.
+                positions = {
+                    key: pos
+                    for ctx in contexts
+                    for key in ctx.get_prefix_keys(end_token)
+                    if (pos := ctx.get_offload_key_position(key)) is not None
+                }
+                keys = sorted(positions, key=positions.__getitem__)
+            self._align_sequence(keys)
         results.extend(self._framework_pin_adapter.take_pin_job_results())
         return results
 
@@ -667,14 +675,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _align_sequence(
         self,
-        positions: Mapping[OffloadKey, int],
+        keys: Sequence[OffloadKey],
         use_current_time: bool = False,
     ) -> None:
-        if not positions:
+        if not keys:
             return
-        ordered_keys = sorted(positions, key=positions.__getitem__)
         self._kvcr.align_sequence(
-            [self._key_adapter.decode_from_framework(key) for key in ordered_keys],
+            [self._key_adapter.decode_from_framework(key) for key in keys],
             use_current_time=use_current_time,
         )
 
@@ -698,7 +705,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 max(prompt_tokens, num_tokens - 1),
             )
         self._align_sequence(
-            req_context.get_offload_key_positions(processed_tokens),
+            req_context.get_prefix_keys(processed_tokens),
             use_current_time=True,
         )
         self._kvcr.discard_hint(req_context.req_id)

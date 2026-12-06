@@ -186,6 +186,16 @@ def test_admission_builds_only_requested_offload_keys():
         )
 
 
+def test_unregistered_request_finishes_without_prefix_keys():
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=128, block_size=4)
+    assert request.block_hashes
+    request.num_computed_tokens = request.num_prompt_tokens
+    scheduler.request_finished(request)
+    ctx = _as_mock(scheduler.manager.on_request_finished).call_args.args[0]
+    assert not ctx.get_prefix_keys(ctx.num_computed_tokens)
+
+
 def test_prefix_refresh_builds_each_offload_key_once():
     scheduler = _make_partial_tail_scheduler()
     request = _make_real_partial_tail_request(scheduler, "refresh", 48)
@@ -203,8 +213,10 @@ def test_prefix_refresh_builds_each_offload_key_once():
     ) as build:
         built = 0
         for end_token in (0, 17, 32, 16, 48, 48):
-            prefix = {key: pos for key, pos in expected.items() if pos <= end_token}
-            assert ctx.get_offload_key_positions(end_token) == prefix
+            prefix = [key for key, pos in expected.items() if pos <= end_token]
+            assert list(ctx.get_prefix_keys(end_token)) == sorted(
+                prefix, key=expected.__getitem__
+            )
             built = max(built, len(prefix))
             assert build.call_count == built
 
@@ -222,7 +234,7 @@ def test_streaming_resume_refreshes_recomputed_offload_keys(monkeypatch, lookahe
     key = make_offload_key(hashes[first.hashes_per_chunk - 1], first.group_idx)
     assert state.req_context.get_offload_key_position(key) == first.tokens_per_chunk
     old_keys = [list(group.offload_keys) for group in state.group_states]
-    old_positions = state.req_context.get_offload_key_positions(None)
+    old_prefix = state.req_context.get_prefix_keys(None)
 
     # A new streaming turn can replace the last hash and append more. With
     # lookahead, preemption can rewrite an entire suffix before the next lookup.
@@ -244,17 +256,16 @@ def test_streaming_resume_refreshes_recomputed_offload_keys(monkeypatch, lookahe
                 state.req_context.get_offload_key_position(key)
                 == chunk * config.tokens_per_chunk
             )
-        assert (
-            state.req_context.get_offload_key_position(old[-1])
-            == len(old) * config.tokens_per_chunk
-        )
+        for chunk, key in enumerate(old, 1):
+            assert (
+                state.req_context.get_offload_key_position(key)
+                == chunk * config.tokens_per_chunk
+            )
         assert list(group.offload_keys) == expected
 
-    positions = state.req_context.get_offload_key_positions(None)
-    assert old_positions.items() <= positions.items()
-    for config, group in zip(configs, state.group_states):
-        for chunk, key in enumerate(group.offload_keys, 1):
-            assert positions[key] == chunk * config.tokens_per_chunk
+    prefix = state.req_context.get_prefix_keys(None)
+    assert set(old_prefix).issubset(prefix)
+    assert all(set(group.offload_keys).issubset(prefix) for group in state.group_states)
 
 
 @pytest.mark.parametrize(

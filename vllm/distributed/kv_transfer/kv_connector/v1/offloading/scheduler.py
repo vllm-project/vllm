@@ -173,7 +173,7 @@ class _VllmReqContext(ReqContext):
                 return (idx + 1) * self._scheduler.config.tokens_per_hash
         return None
 
-    def get_offload_key_positions(self, end_token: int | None) -> dict[OffloadKey, int]:
+    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
         # KVCR needs earlier resident keys even when only the tail transferred.
         self._update_hash_index()
         start = self._enumerated_hash_count
@@ -189,7 +189,7 @@ class _VllmReqContext(ReqContext):
                     key = make_offload_key(self._hashes[i], group.group_idx)
                     self.set_offload_key_position(key, (i + 1) * config.tokens_per_hash)
             self._enumerated_hash_count = stop
-        return ReqContext.get_offload_key_positions(self, end_token)
+        return ReqContext.get_prefix_keys(self, end_token)
 
     @property
     def _request_tokens(self) -> Request | _RequestTokens:
@@ -216,7 +216,10 @@ class _VllmReqContext(ReqContext):
 
 
 def _create_req_context(
-    req: Request, scheduler: "OffloadingConnectorScheduler"
+    req: Request,
+    scheduler: "OffloadingConnectorScheduler",
+    *,
+    block_hashes: Sequence[bytes] = (),
 ) -> ReqContext:
     params = req.kv_transfer_params
     load_filter = TierFilter.ALL
@@ -231,7 +234,7 @@ def _create_req_context(
         session_id=req.session_id,
         load_tier_filter=load_filter,
         _scheduler=scheduler,
-        _hashes=req.block_hashes,
+        _hashes=block_hashes,
     )
 
 
@@ -1006,7 +1009,9 @@ class OffloadingConnectorScheduler:
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
-        req_context = _create_req_context(request, self)
+        req_context = _create_req_context(
+            request, self, block_hashes=request.block_hashes
+        )
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
