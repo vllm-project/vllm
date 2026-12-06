@@ -552,6 +552,7 @@ def test_scans_waiting_queues_in_admission_order(policy):
     for i, (req, priority) in enumerate(zip(reqs, (2, 0, 1, 0, 2, 1))):
         req.arrival_time, req.priority = float(i), priority
         scheduler.add_request(req)
+    scheduler._enqueue_added_requests()
     assert len(scheduler.async_kv_waiting) == len(scheduler.waiting) == 3
 
     scanned = [r.request_id for r in hold._startable_waiting()]
