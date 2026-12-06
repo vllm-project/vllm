@@ -83,6 +83,7 @@ from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+from .specialized_decode.runtime import build_specialized_decode
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
@@ -259,7 +260,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
             hidden_size=config.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=torch.get_default_dtype(),
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -461,7 +462,7 @@ class Qwen4ExpModel(nn.Module):
             hc_config = HyperConnectionConfig(
                 hc_count=config.hc_count,
                 hidden_size=config.hidden_size,
-                params_dtype=torch.bfloat16,
+                params_dtype=torch.get_default_dtype(),
                 hc_lowrank=config.hc_lowrank,
                 rms_norm_eps=config.rms_norm_eps,
                 hc_per_branch_norm=True,
@@ -493,6 +494,9 @@ class Qwen4ExpModel(nn.Module):
             )
         else:
             self._mtp_hidden_buffer = None
+        # --monokernel: the GDN layers of decode / MTP verify steps as persistent
+        # launches (specialized_decode); None runs the stock forward only
+        self.mono = build_specialized_decode(self, vllm_config)
 
     def process_weights_after_loading(self) -> None:
         buffer = self._mtp_hidden_buffer
@@ -500,6 +504,36 @@ class Qwen4ExpModel(nn.Module):
             assert self.hyper_connection_mixer is not None
             device = self.hyper_connection_mixer.hc_norm.weight.device
             torch.utils.swap_tensors(buffer, torch.empty_like(buffer, device=device))
+        if self.mono is not None:
+            self.mono.build()
+
+    def mono_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        ngram_context: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """A --monokernel step's forward, or None for the stock (compiled) one.
+
+        The launches embed `input_ids` themselves. With the vision encoder loaded
+        the runner also passes `inputs_embeds`, but a step the launches take has
+        no prefill, so it has no image rows and `inputs_embeds` is the plain token
+        embedding of `input_ids`.
+        """
+        if self.mono is None or intermediate_tensors is not None or input_ids is None:
+            return None
+        step = self.mono.plan(positions, input_ids, ngram_context)
+        if step is None:
+            return None
+        hidden_states = self.mono.forward(
+            step, input_ids, positions, query_start_loc, ngram_context
+        )
+        if self.mono.capture_warmup():
+            return None  # and the stock forward, for the size's PIECEWISE graph
+        return hidden_states
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -731,6 +765,16 @@ class Qwen4ExpForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
+        hidden_states = self.model.mono_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            kwargs.get("query_start_loc"),
+            kwargs.get("ngram_context"),
+        )
+        if hidden_states is not None:
+            return hidden_states
         return self.model(
             input_ids,
             positions,
@@ -1068,6 +1112,16 @@ class Qwen4ExpForConditionalGeneration(
     ) -> torch.Tensor | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
+        hidden_states = self.language_model.model.mono_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            kwargs.get("query_start_loc"),
+            kwargs.get("ngram_context"),
+        )
+        if hidden_states is not None:
+            return hidden_states
         if inputs_embeds is not None and get_pp_group().is_first_rank:
             deepstack_input_embeds = self._get_deepstack_input_embeds(
                 inputs_embeds.size(0)
