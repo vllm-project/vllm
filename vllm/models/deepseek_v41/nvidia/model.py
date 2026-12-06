@@ -11,7 +11,11 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
+from vllm.config.kernel import (
+    FLASHINFER_MOE_EP_NVLINK_ONE_SIDED,
+    MEGA_MOE_BACKENDS,
+    NATIVE_MEGA_MOE_BACKENDS,
+)
 from vllm.distributed import (
     get_pcp_group,
     get_pp_group,
@@ -133,7 +137,6 @@ from .ops.mhc import (
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
 from .quantization import DeferringMarlinExperts
 from .specialized_decode import (
-    decode_backend,
     records_decode_metadata,
     specialized_decode_config,
 )
@@ -180,20 +183,24 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
 
+    @classmethod
     def _mega_moe_experts_class(
-        self, vllm_config: VllmConfig, prefix: str
+        cls, vllm_config: VllmConfig, prefix: str
     ) -> type["DeepGemmMegaMoEExperts"]:
-        if decode_backend(vllm_config) != "joint":
+        if vllm_config.kernel_config.moe_backend != FLASHINFER_MOE_EP_NVLINK_ONE_SIDED:
             return super()._mega_moe_experts_class(vllm_config, prefix)
 
-        from .joint import JointDSparkMegaMoEExperts, JointMegaMoEExperts
+        from .nvlink_one_sided import (
+            NVLinkOneSidedDSparkMegaMoEExperts,
+            NVLinkOneSidedMegaMoEExperts,
+        )
 
         if (
             extract_layer_index(prefix)
             >= vllm_config.model_config.hf_config.num_hidden_layers
         ):
-            return JointDSparkMegaMoEExperts
-        return JointMegaMoEExperts
+            return NVLinkOneSidedDSparkMegaMoEExperts
+        return NVLinkOneSidedMegaMoEExperts
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.

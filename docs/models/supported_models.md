@@ -523,21 +523,27 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 !!! note
     LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
 
-#### DeepSeek-V4.1-Flash Joint MoE
+#### DeepSeek-V4.1-Flash NVLinkOneSided MoE
 
-On one NVLink-connected B300 node with TP1 and DP=EP, a deployment using
-`moe_backend=deep_gemm_mega_moe` can select FlashInfer's NVLinkOneSided (Joint)
-experts with `--additional-config '{"decode_backend":"joint"}'`. Leave it at
-`auto` for native DeepGEMM MegaMoE. The attention backend, mHC, router and CUDA
-graph dispatch are unchanged. This requires the API from
-[FlashInfer #10057](https://github.com/flashinfer-ai/flashinfer/pull/10057).
+Use `--moe-backend flashinfer_moe_ep_nvlink_one_sided` to select FlashInfer's
+NVLinkOneSided experts on one NVLink-connected B300 node with TP1 and DP=EP. No
+`decode_backend` setting is needed. To compare with native DeepGEMM MegaMoE,
+change only this option to `--moe-backend deep_gemm_mega_moe`. The default
+backend selection, attention, mHC and router are unchanged. NVLinkOneSided requires
+the API from [FlashInfer #10057](https://github.com/flashinfer-ai/flashinfer/pull/10057).
 
 Each target and bundled DSpark layer keeps one transformed set of expert
 weights shared by prefill and decode. An EP call uses the largest token count
 across ranks to select its tactic. Batches beyond the 8,192-row workspace run
 in synchronized waves, without reducing the scheduler's token budget. The
 initial implementation is for MXFP4 routed and fused MXFP8 shared expert
-weights, DP=EP 2/4/8, without LoRA, KV transfer, expert rebalancing or offload.
+weights, DP=EP 2/4/8, without LoRA, KV transfer, expert rebalancing or
+expert-weight offload. Disable `torch.compile`, not CUDA graphs: for full decode
+and breakable piecewise graphs, use
+`--compilation-config '{"mode":0,"cudagraph_mode":"FULL_AND_PIECEWISE"}'`.
+
+NVLinkOneSided keeps the gate and up projections in FP32 before SwiGLU; native DeepGEMM
+rounds them to BF16 at that point. Greedy outputs can therefore differ.
 
 ## List of Multimodal Language Models
 

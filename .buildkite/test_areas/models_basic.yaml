@@ -79,6 +79,7 @@ steps:
   - tests/models/test_terratorch.py
   - tests/models/transformers/test_backend.py
   - tests/models/test_registry.py
+  - tests/models/test_deepseek_v4_fi_moe_ep.py
   - tests/models/test_deepseek_v4_vl_rocm.py
   - tests/models/test_deepseek_v4_vl.py
   - tests/models/test_deepseek_v41_decoder_replay_layers.py
@@ -106,6 +107,7 @@ steps:
       tests/models/test_terratorch.py
       tests/models/transformers/test_backend.py
       tests/models/test_registry.py
+      tests/models/test_deepseek_v4_fi_moe_ep.py::test_v41_nvlink_one_sided_target_and_bundled_draft_selection
       tests/models/test_deepseek_v4_vl_rocm.py
       tests/models/test_deepseek_v4_vl.py
       tests/models/transformers/test_layer_registry_e2e.py

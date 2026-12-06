@@ -9,10 +9,12 @@ import regex as re
 import torch
 
 from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.config import KernelConfig, SpeculativeConfig, VllmConfig
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_BACKENDS,
     FLASHINFER_MOE_EP_CUTEDSL,
     FLASHINFER_MOE_EP_DEEP_GEMM,
+    FLASHINFER_MOE_EP_NVLINK_ONE_SIDED,
     MEGA_MOE_BACKENDS,
     NATIVE_MEGA_MOE_BACKENDS,
     PASSTHROUGH_ALL2ALL_BACKEND,
@@ -79,6 +81,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
     kNvfp4Static,
 )
+from vllm.models.deepseek_v41.nvidia.nvlink_one_sided import (
+    NVLinkOneSidedDSparkMegaMoEExperts,
+    NVLinkOneSidedMegaMoEExperts,
+    ep_slices,
+    runtime_max_tokens,
+)
+from vllm.models.deepseek_v41.nvidia.specialized_decode import specialized_decode_config
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -115,6 +124,199 @@ def test_native_deep_gemm_mega_moe_not_arch_gated(architectures):
 
 def test_non_fi_backend_ignores_architectures():
     validate_flashinfer_moe_ep_model("auto", ["MixtralForCausalLM"])
+
+
+def test_nvlink_one_sided_rejects_other_models(tmp_path):
+    from transformers import LlamaConfig
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            str(tmp_path),
+            "--moe-backend",
+            "flashinfer-moe-ep-nvlink-one-sided",
+        ]
+    )
+    assert args.moe_backend == FLASHINFER_MOE_EP_NVLINK_ONE_SIDED
+    with pytest.raises(ValueError, match="requires the native DeepSeek-V4.1-Flash"):
+        EngineArgs.from_cli_args(args).create_engine_config()
+
+
+@pytest.mark.parametrize(
+    ("backend", "use_nvlink"),
+    [
+        (FLASHINFER_MOE_EP_NVLINK_ONE_SIDED, True),
+        ("deep_gemm_mega_moe", False),
+    ],
+)
+def test_v41_nvlink_one_sided_target_and_bundled_draft_selection(
+    tmp_path, backend, use_nvlink
+):
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        DeepGemmMegaMoEExperts,
+    )
+    from vllm.models.deepseek_v41.nvidia.model import DeepseekV4MoE
+    from vllm.platforms import current_platform
+    from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+
+    DeepseekV41Config(
+        architectures=["DeepseekV41ForCausalLM"],
+        text_config=dict(
+            hidden_size=768,
+            num_hidden_layers=2,
+            num_attention_heads=12,
+            head_dim=64,
+            vocab_size=256,
+            max_position_embeddings=4096,
+            n_routed_experts=384,
+            num_experts_per_tok=6,
+            moe_intermediate_size=128,
+            dspark_n_routed_experts=128,
+            dspark_num_experts_per_tok=3,
+            n_shared_experts=1,
+            dspark_block_size=5,
+        ),
+    ).save_pretrained(tmp_path)
+    args = EngineArgs(
+        model=str(tmp_path),
+        tokenizer_mode="skip",
+        max_model_len=256,
+        enforce_eager=True,
+        moe_backend=backend,
+    )
+    if backend == FLASHINFER_MOE_EP_NVLINK_ONE_SIDED and not current_platform.is_cuda():
+        with pytest.raises(ValueError, match="requires NVIDIA CUDA"):
+            args.create_engine_config()
+        return
+    cfg = args.create_engine_config()
+    draft = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=5,
+        target_model_config=cfg.model_config,
+        target_parallel_config=cfg.parallel_config,
+    ).draft_model_config
+    assert cfg.model_config.architecture == "DeepseekV41ForCausalLM"
+    assert draft.architecture == "DSparkV41DraftModel"
+    assert specialized_decode_config(cfg) is None
+    select = DeepseekV4MoE._mega_moe_experts_class
+    draft_start = cfg.model_config.hf_config.num_hidden_layers
+    assert select(cfg, "model.layers.0.ffn") is (
+        NVLinkOneSidedMegaMoEExperts if use_nvlink else DeepGemmMegaMoEExperts
+    )
+    assert select(cfg, f"model.layers.{draft_start}.ffn") is (
+        NVLinkOneSidedDSparkMegaMoEExperts if use_nvlink else DeepGemmMegaMoEExperts
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "decode", "error"),
+    [
+        ("auto", "joint", "Supported decode_backend values"),
+        (
+            FLASHINFER_MOE_EP_NVLINK_ONE_SIDED,
+            "latency_specialized",
+            "requires decode_backend=auto",
+        ),
+    ],
+)
+def test_nvlink_one_sided_rejects_conflicting_backends(backend, decode, error):
+    cfg = VllmConfig(
+        additional_config={"decode_backend": decode},
+        kernel_config=KernelConfig(moe_backend=backend),
+    )
+    with pytest.raises(ValueError, match=error):
+        specialized_decode_config(cfg)
+
+
+def test_nvlink_one_sided_only_fuses_mxfp8_shared_experts():
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_FP8_BLOCK_SM90,
+        MEGA_MOE_MXFP8,
+        MegaMoEWeightSpec,
+    )
+
+    supports = NVLinkOneSidedMegaMoEExperts._kernel_fuses_shared_experts
+    assert supports(MEGA_MOE_MXFP8.routed)
+    assert not supports(MegaMoEWeightSpec(torch.bfloat16))
+    assert not supports(MEGA_MOE_FP8_BLOCK_SM90.routed)
+
+
+@pytest.mark.parametrize("sizes", [[0, 8192], [6, 48], [128, 128], [0, 0], [1, 65536]])
+def test_nvlink_one_sided_runtime_capacity_agrees_on_uneven_and_empty_ranks(sizes):
+    counts = torch.tensor(sizes, dtype=torch.int32)
+    for rank, rows in enumerate(sizes):
+        assert runtime_max_tokens(counts, rows, rank, 2, 65536) == max(sizes)
+
+
+@pytest.mark.parametrize(
+    "counts,rows,rank,width,capacity",
+    [
+        ([6, 48], 5, 0, 2, 64),
+        ([6, 48], 6, 0, 4, 64),
+        ([-1, 48], -1, 0, 2, 64),
+        ([6, 65], 6, 0, 2, 64),
+        ([6, 48], 6, 2, 2, 64),
+    ],
+)
+def test_nvlink_one_sided_rejects_inconsistent_dp_metadata(
+    counts, rows, rank, width, capacity
+):
+    with pytest.raises(ValueError):
+        runtime_max_tokens(torch.tensor(counts), rows, rank, width, capacity)
+
+
+@pytest.mark.parametrize("shard", ["w1", "w3", "w2"])
+@pytest.mark.parametrize("is_scale", [False, True])
+def test_nvlink_one_sided_loader_preserves_checkpoint_order(shard, is_scale):
+    """NVLinkOneSided must not inherit DeepGEMM's 8-row interleave or UTCCP swizzle."""
+    rows, cols = 256, 8
+    dtype = torch.int32 if is_scale else torch.int8
+    src = torch.arange(rows * cols).reshape(rows, cols).to(dtype)
+    shape = (rows * (1 if shard == "w2" else 2), cols)
+    dst = torch.zeros(shape, dtype=dtype)
+    if is_scale:
+        dst = dst.T.contiguous().T
+    target, value = NVLinkOneSidedMegaMoEExperts._kernel_layout_shard(
+        dst, src, shard, is_scale
+    )
+    target.copy_(value)
+    if shard == "w2":
+        assert torch.equal(dst, src)
+    else:
+        written, untouched = (dst[:rows], dst[rows:])
+        if shard == "w3":
+            written, untouched = untouched, written
+        assert torch.equal(written, src)
+        assert torch.count_nonzero(untouched) == 0
+
+
+@pytest.mark.parametrize(
+    "peers",
+    [
+        (0, 8193),
+        (65536, 1),
+        (8193, 8192),
+        (0, 0),
+        (0, 8192, 1, 8193),
+        (65536, 8193, 8192, 3, 1, 0, 0, 0),
+    ],
+)
+def test_nvlink_one_sided_long_prefill_accounts_for_every_row_on_every_rank(peers):
+    counts = torch.tensor(peers, dtype=torch.int32)
+    full, tail = divmod(max(peers), 8192)
+    expected = [8192] * full + ([tail] if tail else [])
+    for rank, rows in enumerate(peers):
+        bound = runtime_max_tokens(counts, rows, rank, len(peers), 65536)
+        plan = list(ep_slices(bound, rows, 8192))
+        assert [k for _, k in plan] == (expected or [0])
+        cursor = 0
+        for part, bound in plan:
+            assert part.start == cursor <= part.stop <= rows
+            assert part.stop - cursor <= bound <= 8192
+            cursor = part.stop
+        assert cursor == rows
 
 
 @pytest.mark.parametrize("pipeline_parallel_size", [1, 2])

@@ -14,7 +14,9 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
+    MEGA_MOE_MXFP8,
     DeepGemmMegaMoEExperts,
+    MegaMoEWeightSpec,
 )
 from vllm.platforms import current_platform
 
@@ -27,14 +29,16 @@ def runtime_max_tokens(
 ) -> int:
     """Use the runner's agreed, padded CPU counts; never infer peers from local M."""
     if counts.device.type != "cpu" or counts.dtype not in (torch.int32, torch.int64):
-        raise ValueError("Joint requires CPU integer DP token counts")
+        raise ValueError("NVLinkOneSided requires CPU integer DP token counts")
     if counts.ndim != 1 or counts.numel() != world_size:
-        raise ValueError("Joint requires one token count per EP rank")
+        raise ValueError("NVLinkOneSided requires one token count per EP rank")
     sizes = counts.tolist()
     if not 0 <= rank < world_size or sizes[rank] != local_rows:
-        raise ValueError("Joint DP metadata does not describe the local input rows")
+        raise ValueError(
+            "NVLinkOneSided DP metadata does not describe the local input rows"
+        )
     if min(sizes) < 0 or max(sizes) > capacity:
-        raise ValueError("Joint DP token counts exceed the workspace capacity")
+        raise ValueError("NVLinkOneSided DP token counts exceed the workspace capacity")
     return max(sizes)
 
 
@@ -50,9 +54,14 @@ def _validate_config(config: VllmConfig) -> None:
     ep = get_ep_group()
     spec = config.speculative_config
     requirements = {
-        "no KV transfer or non-DSpark draft": (
-            config.kv_transfer_config is None
-            and (spec is None or spec.method == "dspark")
+        "no KV transfer": config.kv_transfer_config is None,
+        "no speculative draft other than the bundled DeepSeek-V4.1 DSpark": (
+            spec is None
+            or (
+                spec.method == "dspark"
+                and spec.draft_model_config is not None
+                and spec.draft_model_config.architecture == "DSparkV41DraftModel"
+            )
         ),
         "B300 (SM103)": current_platform.is_device_capability(103),
         "TP1, PP1, CP1, DP=EP=2/4/8": (
@@ -97,16 +106,13 @@ def _validate_config(config: VllmConfig) -> None:
     dist.all_reduce(supported, op=dist.ReduceOp.MIN, group=ep.cpu_group)
     if not supported.item():
         raise ValueError(
-            "Joint MoE requires "
+            "NVLinkOneSided MoE requires "
             + ("; ".join(missing) or "the same supported configuration on every rank")
         )
 
 
-class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
-    """Reuse vLLM's expert loader, then retain only Joint's transformed weights.
-
-    Joint owns dispatch, GEMMs, the shared expert and combine at every batch size.
-    """
+class NVLinkOneSidedMegaMoEExperts(DeepGemmMegaMoEExperts):
+    """Reuse the native loader with FlashInfer's prefill and decode experts."""
 
     supports_deep_gemm_warmup = False
 
@@ -119,23 +125,20 @@ class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
         _validate_config(vllm_config)
         super().__init__(vllm_config, max_num_tokens=capacity, **kwargs)
         self.workspace_rows = min(1 << (capacity - 1).bit_length(), _MAX_WORKSPACE_ROWS)
-        if (
-            self.weight_format != MEGA_MOE_MXFP4
-            or self.num_shared_experts != 1
-            or self.shared_spec is None
-            or self.shared_spec.dtype != torch.float8_e4m3fn
-            or self.shared_spec.scale_group_k != 32
-        ):
+        if self.weight_format != MEGA_MOE_MXFP4 or self.num_shared_experts != 1:
             raise ValueError(
-                "Joint requires MXFP4 experts and one fused MXFP8 shared expert"
+                "NVLinkOneSided requires MXFP4 experts and one MXFP8 shared expert"
             )
-        self.joint = None
+        self.mega_layer = None
         self._warmed = False
 
     @staticmethod
+    def _kernel_fuses_shared_experts(spec: MegaMoEWeightSpec) -> bool:
+        return spec == MEGA_MOE_MXFP8.routed
+
+    @staticmethod
     def _kernel_layout_shard(dst, src, shard_id: str, is_scale: bool):
-        # Keep checkpoint gate/up order until FlashInfer performs its one
-        # transform. DeepGEMM's 8-row interleave and UTCCP are not Joint layouts.
+        # Preserve checkpoint gate/up order; FlashInfer owns the kernel layout.
         if shard_id == "w2":
             return dst, src
         half = 0 if shard_id == "w1" else 1
@@ -144,8 +147,8 @@ class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:
-        if self.joint is not None:
-            raise RuntimeError("Joint expert weight reload is not supported")
+        if self.mega_layer is not None:
+            raise RuntimeError("NVLinkOneSided expert weight reload is not supported")
         from flashinfer.moe_ep import (
             BootstrapConfig,
             FleetParams,
@@ -171,7 +174,7 @@ class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
             shared_w2_scale=scale("shared_l2_weight_scale"),
         )
         ep = get_ep_group()
-        self.joint = MoEEpMegaLayer(
+        self.mega_layer = MoEEpMegaLayer(
             BootstrapConfig(
                 world_size=ep.world_size,
                 rank=ep.rank_in_group,
@@ -205,7 +208,7 @@ class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
             param.data = torch.empty(0, dtype=param.dtype, device=param.device)
             delattr(self, name)
         logger.info_once(
-            "Joint MoE: one transformed weight layout per layer; "
+            "NVLinkOneSided MoE: one transformed weight layout per layer; "
             "workspace capacity %d tokens per EP rank, runtime-selected tactics.",
             self.workspace_rows,
         )
@@ -219,14 +222,14 @@ class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
     ) -> torch.Tensor:
         from flashinfer.moe_ep import MoEEpTensors
 
-        if self.joint is None:
-            raise RuntimeError("Joint weights have not been processed")
+        if self.mega_layer is None:
+            raise RuntimeError("NVLinkOneSided weights have not been processed")
         if shared_experts is not None:
-            raise ValueError("Joint already includes the shared expert")
+            raise ValueError("NVLinkOneSided already includes the shared expert")
         context = get_forward_context()
         if context.dp_metadata is None:
             raise ValueError(
-                "Joint requires synchronized DP metadata, including warmup"
+                "NVLinkOneSided requires synchronized DP metadata, including warmup"
             )
         ep = get_ep_group()
         rows = hidden_states.shape[0]
@@ -252,7 +255,7 @@ class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
             )
 
         # MoE is row-local after routing. Ranks with an empty slice must
-        # still enter Joint to service remote expert routes.
+        # still enter NVLinkOneSided to service remote expert routes.
         output = torch.empty_like(hidden_states)
         for part, peer_max in ep_slices(bound, rows, self.workspace_rows):
             self._launch(
@@ -267,21 +270,20 @@ class JointMegaMoEExperts(DeepGemmMegaMoEExperts):
         return output
 
     def _launch(self, tensors):
-        assert self.joint is not None
+        assert self.mega_layer is not None
         # Empty ranks must take the same calls. Warmup also compiles the large
         # workspace's small-batch tactics before any FULL graph is captured.
         if not self._warmed:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
-                    "Joint must run eagerly on every EP rank before capture"
+                    "NVLinkOneSided must run eagerly on every EP rank before capture"
                 )
-            self.joint.warmup(tensors)
+            self.mega_layer.warmup(tensors)
             self._warmed = True
-        # Keep the result alive independently of the next pooled workspace launch.
-        return self.joint.forward(tensors)
+        return self.mega_layer.forward(tensors)
 
 
-class JointDSparkMegaMoEExperts(JointMegaMoEExperts):
+class NVLinkOneSidedDSparkMegaMoEExperts(NVLinkOneSidedMegaMoEExperts):
     def __init__(self, vllm_config: VllmConfig, **kwargs):
         from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
@@ -289,8 +291,6 @@ class JointDSparkMegaMoEExperts(JointMegaMoEExperts):
         assert spec is not None and spec.method == "dspark"
         speculator = spec.speculator_config
         assert isinstance(speculator, DFlashSpeculatorConfig)
-        # Context KV bypasses draft MoE. The FULL query graphs are capped at
-        # max_num_seqs groups, including padding. Joint uses power-of-two tactics.
         rows = vllm_config.scheduler_config.max_num_seqs * speculator.num_query_tokens
         super().__init__(
             vllm_config, max_num_tokens=1 << (rows - 1).bit_length(), **kwargs

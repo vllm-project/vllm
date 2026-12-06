@@ -22,6 +22,7 @@ from packaging.version import Version
 
 import vllm.envs as envs
 from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
+from vllm.config.kernel import FLASHINFER_MOE_EP_NVLINK_ONE_SIDED
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -137,18 +138,16 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
 
 
 def decode_backend(vllm_config: VllmConfig) -> str:
-    """Select native decode, native decode with Joint experts, or the TP executor."""
+    """Select native decode or the TP executor."""
     extra = vllm_config.additional_config
     backend = extra.get("decode_backend", "auto") if isinstance(extra, dict) else "auto"
-    if backend not in ("auto", "joint", "latency_specialized"):
-        raise ValueError(
-            "Supported decode_backend values are auto/joint/latency_specialized"
-        )
+    if backend not in ("auto", "latency_specialized"):
+        raise ValueError("Supported decode_backend values are auto/latency_specialized")
     if (
-        backend == "joint"
-        and vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe"
+        backend == "latency_specialized"
+        and vllm_config.kernel_config.moe_backend == FLASHINFER_MOE_EP_NVLINK_ONE_SIDED
     ):
-        raise ValueError("decode_backend=joint requires moe_backend=deep_gemm_mega_moe")
+        raise ValueError("NVLinkOneSided MoE requires decode_backend=auto")
     return backend
 
 

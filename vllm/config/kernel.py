@@ -136,6 +136,7 @@ InTreeMoEBackend = Literal[
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
     "flashinfer_moe_ep_cutedsl",
+    "flashinfer_moe_ep_nvlink_one_sided",
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
@@ -173,6 +174,7 @@ def validate_moe_backend(moe_backend: str) -> None:
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
+FLASHINFER_MOE_EP_NVLINK_ONE_SIDED = "flashinfer_moe_ep_nvlink_one_sided"
 
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
@@ -185,13 +187,12 @@ FLASHINFER_MOE_EP_BACKENDS = frozenset(
 # run a separate all2all around them.
 PASSTHROUGH_ALL2ALL_BACKEND: Final = "passthrough"
 
-# "Native" here meaning that the backend does not use the fused MoE path.
-# Currently only relevant for the vLLM provided DeepGEMM MegaMoE.,
-# TODO: migrate to the fused MoE path ultimately.
-NATIVE_MEGA_MOE_BACKENDS = frozenset({"deep_gemm_mega_moe"})
+# These backends construct experts in the model, outside the FusedMoE path.
+NATIVE_MEGA_MOE_BACKENDS = frozenset(
+    {"deep_gemm_mega_moe", FLASHINFER_MOE_EP_NVLINK_ONE_SIDED}
+)
 
-# Every megakernel backend. The FlashInfer variants run through the standard
-# fused-MoE model path; the quantization method binds the kernel.
+# The shared FlashInfer adapter binds its kernels through the quantization method.
 MEGA_MOE_BACKENDS = NATIVE_MEGA_MOE_BACKENDS | FLASHINFER_MOE_EP_BACKENDS
 
 SparseIndexerTopkBackend = Literal[
@@ -375,6 +376,9 @@ class KernelConfig:
       expert-parallel mega-MoE with the DeepGEMM megakernel, which consumes an
       MXFP4 checkpoint verbatim (Blackwell, requires expert parallel;
       DeepSeek-V4 only)
+    - "flashinfer_moe_ep_nvlink_one_sided": Use FlashInfer NVLinkOneSided for
+      DeepSeek-V4.1-Flash prefill and decode, including its bundled DSpark draft.
+      Requires B300, TP1 and single-node DP=EP of 2, 4 or 8.
     - "marlin": Use Marlin kernels (weight-only quantization)
     - "humming": Use Humming Mixed Precision kernels
     - "triton_unfused": Use Triton unfused MoE kernels
@@ -574,6 +578,14 @@ class KernelConfig:
         # `EngineArgs` assigns the field after construction.
         validate_moe_backend(self.moe_backend)
         if vllm_config.model_config is not None:
+            if self.moe_backend == FLASHINFER_MOE_EP_NVLINK_ONE_SIDED:
+                if vllm_config.model_config.architecture != "DeepseekV41ForCausalLM":
+                    raise ValueError(
+                        f"{self.moe_backend} requires the native "
+                        "DeepSeek-V4.1-Flash model"
+                    )
+                if not current_platform.is_cuda():
+                    raise ValueError(f"{self.moe_backend} requires NVIDIA CUDA")
             validate_flashinfer_moe_ep_model(
                 self.moe_backend, vllm_config.model_config.architectures
             )

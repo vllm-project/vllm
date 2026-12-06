@@ -346,8 +346,9 @@ class DeepseekV4MoE(nn.Module):
         else:
             self._init_fused_moe_experts(vllm_config, config, quant_config, prefix)
 
+    @classmethod
     def _mega_moe_experts_class(
-        self, vllm_config: VllmConfig, prefix: str
+        cls, vllm_config: VllmConfig, prefix: str
     ) -> type[DeepGemmMegaMoEExperts]:
         return DeepGemmMegaMoEExperts
 
