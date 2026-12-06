@@ -795,6 +795,7 @@ class DeepseekV4MoE(nn.Module):
             )
 
         assert config.n_routed_experts % self.tp_size == 0
+        self.n_local_experts = config.n_routed_experts // self.tp_size
 
         if self.use_mega_moe:
             parallel_config = vllm_config.parallel_config
