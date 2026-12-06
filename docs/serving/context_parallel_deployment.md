@@ -16,6 +16,32 @@ Depending on the use case, there are two possible strategies:
 
 Both approaches are under active development.
 
+### Attention output projection on CUDA
+
+For DeepSeek-V3.2 and GLM-MoE-DSA, compatible CUDA configurations with
+BF16 model dtype, PCP > 1 and DCP = 1 automatically split `o_proj` weights
+across PCP × TP ranks. This layout is used for prefill, decode and MTP.
+
+Supported weights are unquantized or serialized FP8 with dynamic activation
+quantization and [128, 128] blocks, including W4AFP8 dense layers. O layers
+excluded from quantization in these FP8 configurations are also supported.
+The input width must divide evenly across PCP × TP; FP8 input-feature shards
+must align to 128. Online quantization overrides and unsupported configurations
+retain the standard TP output projection.
+
+Within each PCP group, all-gather collects activation token rows. Each rank
+selects its input-feature slice, applies its local O shard, and reduce-scatters
+the partial outputs to their token owners. The existing TP reduction remains.
+
+Aggregating token rows changes the GEMM row count (`M`). FP8 continues to use
+the existing kernel-selection rules; numerical identity is not guaranteed.
+Shard-Q's existing prefill eligibility and fallback rules are unchanged.
+
+Loading with `sharded_state`, `runai_streamer_sharded` or `tensorizer` retains
+the standard TP weight layout. Models using PCP-sharded O weights cannot export
+model shards through the existing sharded-state or vLLM-tensorized save APIs,
+whose shard names do not represent PCP weight ownership.
+
 ### DeepSeek-V4.1-Flash on ROCm
 
 ROCm supports eager prefill context parallelism for the text-only

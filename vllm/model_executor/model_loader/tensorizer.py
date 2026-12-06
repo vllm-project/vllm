@@ -23,6 +23,7 @@ from transformers import PreTrainedConfig
 import vllm.envs as envs
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.utils import check_tp_rank_weight_export_support
 from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -633,6 +634,7 @@ def serialize_vllm_model(
     tensorizer_config: TensorizerConfig,
     model_config: "ModelConfig",
 ) -> nn.Module:
+    check_tp_rank_weight_export_support(model)
     model.register_parameter(
         "vllm_tensorized_marker",
         nn.Parameter(torch.tensor((1,), device="meta"), requires_grad=False),

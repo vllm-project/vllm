@@ -19,6 +19,7 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.pcp_o_proj import PCPOProj, can_use_pcp_o_proj
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -273,7 +274,22 @@ class DeepseekV32Attention(MLAAttention):
         )
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, eps=config.rms_norm_eps)
 
-        self.o_proj = RowParallelLinear(
+        o_proj_cls = (
+            PCPOProj
+            if parallel_config.prefill_context_parallel_size > 1
+            and parallel_config.decode_context_parallel_size == 1
+            and current_platform.is_cuda()
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and can_use_pcp_o_proj(
+                quant_config,
+                f"{prefix}.o_proj",
+                num_heads * v_head_dim,
+                tp_size * parallel_config.prefill_context_parallel_size,
+                load_format=vllm_config.load_config.load_format,
+            )
+            else RowParallelLinear
+        )
+        self.o_proj = o_proj_cls(
             num_heads * v_head_dim,
             hidden_size,
             bias=False,

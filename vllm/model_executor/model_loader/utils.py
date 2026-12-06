@@ -45,6 +45,16 @@ from vllm.utils.torch_utils import (
 logger = init_logger(__name__)
 
 
+def check_tp_rank_weight_export_support(model: nn.Module) -> None:
+    """Check export formats identifying shards by physical TP/PP rank."""
+    for name, module in model.named_modules():
+        if not getattr(module, "supports_tp_rank_weight_export", True):
+            raise ValueError(
+                f"{name or '<root>'} ({type(module).__name__}) cannot "
+                "be exported using TP/PP rank shard names."
+            )
+
+
 def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     """Get load config for the speculative draft model."""
     speculative_config = vllm_config.speculative_config
