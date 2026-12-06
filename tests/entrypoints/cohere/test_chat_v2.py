@@ -341,3 +341,26 @@ async def test_cohere_sdk_streaming(cohere_async_client):
     assert events, "SDK stream yielded no events"
     assert events[0] == "message-start"
     assert events[-1] == "message-end"
+
+
+@pytest.mark.asyncio
+async def test_cohere_sdk_streaming_logprobs(cohere_async_client):
+    content_deltas = []
+    stream = cohere_async_client.chat_stream(
+        model=SERVED_MODEL_NAME,
+        messages=[{"role": "user", "content": "Hi"}],
+        max_tokens=8,
+        temperature=0,
+        logprobs=True,
+    )
+    async for ev in stream:
+        if ev.type == "content-delta":
+            content_deltas.append(ev)
+
+    assert content_deltas, "SDK stream yielded no content-delta events"
+    for ev in content_deltas:
+        assert ev.logprobs is not None
+        assert ev.logprobs.text == ev.delta.message.content.text
+        assert len(ev.logprobs.token_ids) >= 1
+        assert ev.logprobs.logprobs is not None
+        assert len(ev.logprobs.logprobs) == len(ev.logprobs.token_ids)

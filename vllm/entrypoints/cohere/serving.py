@@ -35,6 +35,7 @@ from cohere.types import (
     AssistantMessageResponse,
     Citation,
     Document,
+    LogprobItem,
     SystemChatMessageV2,
     ToolCallV2,
     ToolCallV2Function,
@@ -1475,6 +1476,7 @@ class CohereServingChatV2(OpenAIServingChat):
                 if choice.finish_reason is not None:
                     state.finish_reason = choice.finish_reason
                     state.stop_reason = choice.stop_reason
+                logprobs_start = state.record_choice_logprobs(choice)
 
                 delta = choice.delta
 
@@ -1482,12 +1484,27 @@ class CohereServingChatV2(OpenAIServingChat):
                 reasoning = getattr(delta, "reasoning", None) or getattr(
                     delta, "reasoning_content", None
                 )
+                mixed_logprobs = None
                 if reasoning:
-                    for ev in self._handle_thinking_delta(state, reasoning):
+                    if delta.content and self._is_reasoning_model:
+                        mixed_logprobs = state.take_mixed_logprobs(
+                            logprobs_start, reasoning, delta.content
+                        )
+                    for ev in self._handle_thinking_delta(
+                        state,
+                        reasoning,
+                        logprobs=mixed_logprobs[0] if mixed_logprobs else None,
+                        consume_pending_logprobs=mixed_logprobs is None,
+                    ):
                         yield ev
 
                 if delta.content:
-                    for ev in self._handle_text_delta(state, delta.content):
+                    for ev in self._handle_text_delta(
+                        state,
+                        delta.content,
+                        logprobs=mixed_logprobs[1] if mixed_logprobs else None,
+                        consume_pending_logprobs=mixed_logprobs is None,
+                    ):
                         yield ev
 
                 if delta.tool_calls:
@@ -1541,11 +1558,19 @@ class CohereServingChatV2(OpenAIServingChat):
 
     # -- per-delta helpers --------------------------------------------
 
-    def _handle_thinking_delta(self, state: _StreamState, delta_text: str) -> list[str]:
+    def _handle_thinking_delta(
+        self,
+        state: _StreamState,
+        delta_text: str,
+        *,
+        logprobs: LogprobItem | None = None,
+        consume_pending_logprobs: bool = True,
+    ) -> list[str]:
         # Non-reasoning Command models: emit ``tool-plan-delta`` events
         # directly instead of opening a thinking content block. The
         # ``tool-plan-delta`` event has no start/end pair around it.
         if not self._is_reasoning_model:
+            state.clear_logprobs()
             events: list[str] = list(self._close_open_blocks(state))
             events.append(
                 _emit(
@@ -1583,12 +1608,24 @@ class CohereServingChatV2(OpenAIServingChat):
                 ContentDeltaEvent(
                     index=state.active_block_index,
                     delta={"message": {"content": {"thinking": delta_text}}},
+                    logprobs=(
+                        state.take_logprobs(delta_text)
+                        if consume_pending_logprobs
+                        else logprobs
+                    ),
                 )
             )
         )
         return events
 
-    def _handle_text_delta(self, state: _StreamState, delta_text: str) -> list[str]:
+    def _handle_text_delta(
+        self,
+        state: _StreamState,
+        delta_text: str,
+        *,
+        logprobs: LogprobItem | None = None,
+        consume_pending_logprobs: bool = True,
+    ) -> list[str]:
         events: list[str] = []
         if state.active_block != ContentBlockType.TEXT:
             events.extend(self._close_open_blocks(state))
@@ -1615,12 +1652,18 @@ class CohereServingChatV2(OpenAIServingChat):
                 ContentDeltaEvent(
                     index=state.active_block_index,
                     delta={"message": {"content": {"text": delta_text}}},
+                    logprobs=(
+                        state.take_logprobs(delta_text)
+                        if consume_pending_logprobs
+                        else logprobs
+                    ),
                 )
             )
         )
         return events
 
     def _handle_tool_call_deltas(self, state: _StreamState, deltas: list) -> list[str]:
+        state.clear_logprobs()
         events: list[str] = []
         for tc in deltas:
             tc_index = tc.index
@@ -1805,6 +1848,9 @@ class _StreamState:
         self._next_index: int = 0
         self._next_citation_index: int = 0
         self.tool_calls_seen: set[int] = set()
+        self.pending_token_ids: list[int] = []
+        self.pending_logprobs: list[float] = []
+        self.pending_token_texts: list[str] = []
 
     def next_content_index(self) -> int:
         idx = self._next_index
@@ -1815,3 +1861,66 @@ class _StreamState:
         idx = self._next_citation_index
         self._next_citation_index += 1
         return idx
+
+    def record_choice_logprobs(self, choice: Any) -> int:
+        start = len(self.pending_token_ids)
+        if (
+            choice.logprobs is None
+            or not choice.logprobs.content
+            or choice.token_ids is None
+        ):
+            return start
+        for entry, token_id in zip(
+            choice.logprobs.content, choice.token_ids, strict=True
+        ):
+            self.pending_token_ids.append(token_id)
+            self.pending_logprobs.append(entry.logprob)
+            token_text = (
+                bytes(entry.bytes).decode("utf-8", errors="replace")
+                if entry.bytes
+                else entry.token
+            )
+            self.pending_token_texts.append(token_text)
+        return start
+
+    def take_logprobs(self, text: str) -> LogprobItem | None:
+        if not self.pending_token_ids:
+            return None
+        token_ids = list(self.pending_token_ids)
+        logprobs = list(self.pending_logprobs)
+        self.clear_logprobs()
+        return LogprobItem(text=text, token_ids=token_ids, logprobs=logprobs)
+
+    def take_mixed_logprobs(
+        self, current_chunk_start: int, reasoning_text: str, content_text: str
+    ) -> tuple[LogprobItem | None, LogprobItem | None]:
+        content_start = next(
+            (
+                index
+                for index, token_text in enumerate(self.pending_token_texts)
+                if "<|END_THINKING|>" in token_text
+            ),
+            current_chunk_start,
+        )
+        reasoning = self._take_logprobs_range(0, content_start, reasoning_text)
+        content = self._take_logprobs_range(
+            content_start, len(self.pending_token_ids), content_text
+        )
+        self.clear_logprobs()
+        return reasoning, content
+
+    def _take_logprobs_range(
+        self, start: int, end: int, text: str
+    ) -> LogprobItem | None:
+        if start == end:
+            return None
+        return LogprobItem(
+            text=text,
+            token_ids=self.pending_token_ids[start:end],
+            logprobs=self.pending_logprobs[start:end],
+        )
+
+    def clear_logprobs(self) -> None:
+        self.pending_token_ids.clear()
+        self.pending_logprobs.clear()
+        self.pending_token_texts.clear()

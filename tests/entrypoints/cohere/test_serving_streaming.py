@@ -83,6 +83,8 @@ def _make_chunk(
     usage: dict[str, Any] | None = None,
     omit_choices: bool = False,
     citations: list[Any] | None = None,
+    logprobs: list[tuple[str, float]] | None = None,
+    token_ids: list[int] | None = None,
 ) -> ChatCompletionStreamResponse:
     """Build the raw chat chunk the production converter consumes."""
     delta: dict[str, Any] = {}
@@ -104,14 +106,19 @@ def _make_chunk(
         "model": "m",
     }
     if not omit_choices:
-        payload["choices"] = [
-            {
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish_reason,
-                "stop_reason": stop_reason,
+        choice: dict[str, Any] = {
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+            "stop_reason": stop_reason,
+        }
+        if logprobs is not None:
+            choice["logprobs"] = {
+                "content": [{"token": tok, "logprob": lp} for tok, lp in logprobs]
             }
-        ]
+        if token_ids is not None:
+            choice["token_ids"] = token_ids
+        payload["choices"] = [choice]
     else:
         payload["choices"] = []
     if usage is not None:
@@ -950,3 +957,130 @@ class TestChatCompletionStreamToV2:
         assert ms["type"] == "message-start"
         assert ms["id"] == "my-id"
         assert ms["delta"]["message"]["role"] == "assistant"
+
+    @pytest.mark.asyncio
+    async def test_logprobs_emitted_on_content_deltas_and_buffered_steps(self):
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            # Parser buffers `<think>` before emitting reasoning text.
+            _make_chunk(logprobs=[("<think>", -0.05)], token_ids=[10]),
+            _make_chunk(
+                reasoning="plan",
+                logprobs=[("plan", -0.25)],
+                token_ids=[11],
+            ),
+            # Parser buffers `</think>` before emitting visible text.
+            _make_chunk(logprobs=[("</think>", -0.02)], token_ids=[12]),
+            _make_chunk(
+                content="Hello",
+                logprobs=[("Hel", -0.5), ("lo", -0.125)],
+                token_ids=[101, 102],
+            ),
+            _make_chunk(finish_reason="stop", logprobs=[("", -0.01)], token_ids=[2]),
+            _make_chunk(omit_choices=True),
+        ]
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(f) for f in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+        assert len(deltas) == 2
+        assert deltas[0]["logprobs"] == {
+            "text": "plan",
+            "token_ids": [10, 11],
+            "logprobs": [-0.05, -0.25],
+        }
+        assert deltas[1]["logprobs"] == {
+            "text": "Hello",
+            "token_ids": [12, 101, 102],
+            "logprobs": [-0.02, -0.5, -0.125],
+        }
+
+    @pytest.mark.asyncio
+    async def test_logprobs_split_when_reasoning_and_content_share_a_chunk(self):
+        serving = _serving(is_reasoning_model=True)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                reasoning="thought",
+                content="answer",
+                logprobs=[
+                    ("<|START_THINKING|>", -0.01),
+                    ("thought", -0.1),
+                    ("<|END_THINKING|>", -0.02),
+                    ("answer", -0.2),
+                ],
+                token_ids=[10, 11, 12, 13],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(frame) for frame in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+
+        assert [
+            delta["delta"]["message"]["content"].get("thinking") for delta in deltas
+        ] == [
+            "thought",
+            None,
+        ]
+        assert deltas[0]["logprobs"] == {
+            "text": "thought",
+            "token_ids": [10, 11],
+            "logprobs": [-0.01, -0.1],
+        }
+        assert deltas[1]["delta"]["message"]["content"]["text"] == "answer"
+        assert deltas[1]["logprobs"] == {
+            "text": "answer",
+            "token_ids": [12, 13],
+            "logprobs": [-0.02, -0.2],
+        }
+
+    @pytest.mark.asyncio
+    async def test_logprobs_discarded_for_tool_plan_and_tool_calls(self):
+        serving = _serving(is_reasoning_model=False)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                reasoning="plan",
+                logprobs=[("plan", -0.3)],
+                token_ids=[20],
+            ),
+            _make_chunk(logprobs=[("<tool>", -0.1)], token_ids=[30]),
+            _make_chunk(
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": "{}"},
+                    }
+                ],
+                logprobs=[("f{}", -0.2)],
+                token_ids=[31],
+            ),
+            _make_chunk(
+                content="done",
+                logprobs=[("done", -0.4)],
+                token_ids=[40],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+        frames = await _drain(serving, items)
+        deltas = [
+            ev
+            for ev in (_parse_event(f) for f in frames[:-1])
+            if ev["type"] == "content-delta"
+        ]
+        assert len(deltas) == 1
+        assert deltas[0]["logprobs"] == {
+            "text": "done",
+            "token_ids": [40],
+            "logprobs": [-0.4],
+        }
