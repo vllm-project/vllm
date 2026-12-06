@@ -255,15 +255,23 @@ def test_fp8_linear_methods_expose_input_quant_key(
 
 
 def test_silu_and_mul_static_fp8_falls_back_on_cpu():
+    from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.activation import SiluAndMul
     from vllm.model_executor.layers.fusion.fused_act_quant import (
         maybe_fused_act_quant,
     )
 
-    act_fn = SiluAndMul()
+    config = VllmConfig(
+        compilation_config=CompilationConfig(custom_ops=["none"]),
+    )
+    with set_current_vllm_config(config):
+        act_fn = SiluAndMul(compile_native=False)
+
     linear = torch.nn.Module()
-    expose_input_quant_key(linear, kFp8StaticTensorSym)
-    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    linear.input_scale = torch.tensor(1.0, dtype=torch.float32, device="cpu")
+    expose_input_quant_key(linear, _probe(CutlassFP8ScaledMMLinearKernel))
+    assert get_input_quant_key(linear) == kFp8StaticTensorSym
+    x = torch.randn(4, 16, dtype=torch.bfloat16, device="cpu")
 
     out = maybe_fused_act_quant(act_fn, x, linear)  # type: ignore[arg-type]
     assert type(out) is torch.Tensor
