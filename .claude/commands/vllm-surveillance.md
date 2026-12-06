@@ -1,14 +1,14 @@
 ---
-description: Cycle surveillance vllm (6 h à :17) — la spec versionnée du cron, prod ai-01 UNIQUEMENT (tout autre siège → wrapper du siège)
+description: Cycle surveillance vllm (2 h à :17) — la spec versionnée du cron, prod ai-01 UNIQUEMENT (tout autre siège → wrapper du siège)
 ---
 
-# Cycle surveillance vLLM (6 h à :17) — spec versionnée
+# Cycle surveillance vLLM (2 h à :17) — spec versionnée
 
 **Le cron ne porte qu'une ligne : `/vllm-surveillance`** (+ fallback chemin ci-dessous). Tout changement de spec passe par un commit/PR sur ce fichier — plus de spec volumineuse inline dans le prompt cron. Convention flotte 07-08/10/2026 (« la spec vit dans le dépôt »), fermée à 3/3 sièges.
 
-Fallback si le skill ne charge pas : lire ce fichier (`d:/vllm/.claude/commands/vllm-surveillance.md`) et l'exécuter tel quel. **Fin de cycle : re-armer le cron** (`CronCreate`, **cadence 6 h à :17**, session-only) et vérifier par `CronList`.
+Fallback si le skill ne charge pas : lire ce fichier (`d:/vllm/.claude/commands/vllm-surveillance.md`) et l'exécuter tel quel. **Fin de cycle : re-armer le cron** (`CronCreate`, **cadence 2 h à :17**, session-only) et vérifier par `CronList`.
 
-**⏱ CADENCE 6 h à :17.** La cadence provisoire 2 h du pilote haiku→swift (20-26/10) est historique : le cron vivant est « Every 6 hours at :17 » (`CronList`, vérifié le 24/11 ; l'heure affichée du prochain tir comprend le décalage propre au job). À chaque cycle : watch §5quater (prefix-hit, preemptions, re-prefill) + **marge commit hôte (§3, seuil 85 %)**.
+**⏱ CADENCE 2 h à :17** (mandat user 06/12 14:53Z, « raccourci ton cron et relance tout le travail en souffrance » ; était 6 h depuis le 24/11). Expression `17 */2 * * *`, heure **locale** de l'hôte ; l'heure affichée du prochain tir comprend le décalage propre au job. À chaque cycle : watch §5quater (prefix-hit, preemptions, re-prefill) + **marge commit hôte (§3, seuil 85 %)**.
 
 ## ⚠️ Portée : à n'exécuter que sur le siège qui porte cette prod (ai-01)
 
@@ -415,6 +415,20 @@ done
 | `vllm#69181` / `#69444` | taille du KV Inkling (historique de convolution lisible seul) | merge ou mesure nouvelle en commentaire → re-mesurer le pool à MAXLEN ≥ 100 K |
 | `vllm#69715` / `#69280` | réserve des groupes conv-state, planificateur KV hybride (Inkling) | merge → la capacité Inkling peut changer d'ordre de grandeur |
 | `jsboige/vllm` PR ouvertes | review humaine | review/CI rouge → traiter |
+| `vllm-project/vllm-gguf-plugin#169` (nôtre, draft) | réponse mainteneur sur la branche d'intégration | réponse → répondre, rebaser si demandé |
+| **Hub HF : quants de Qwen4** (mandat user 06/12 : « d'autres versions AWQ et finetunes intéressants devraient sortir dans les prochains jours, surveiller HF dans la durée ») | AWQ / compressed-tensors / GGUF / finetunes de `Qwen/Qwen4-35B-A3B` (et du futur 27B) | nouvel id plausible → lire sa fiche (format, base, recette), le noter dans `project_qwen4_prep` ; banc seulement sur GPU 2 libre |
+
+**Ligne HF Qwen4 — un appel, User-Agent générique, jamais d'identité du user** (le Hub n'est pas GitHub, il ne coûte rien au seau REST) :
+
+```bash
+curl -s -A "generic-client/1.0" "https://huggingface.co/api/models?filter=base_model:quantized:Qwen/Qwen4-35B-A3B&sort=lastModified&limit=100" \
+  | python -c "import json,sys;[print(m.get('lastModified','')[:10],m['id']) for m in json.load(sys.stdin)]"
+# finetunes : même requête avec base_model:finetune:Qwen/Qwen4-35B-A3B
+```
+
+⚠️ **`filter=`, jamais `other=`** : l'API ignore `other=` en silence et rend les derniers modèles du Hub, tous sujets confondus (mesuré 06/12 : 40 ids, dont des U-Net et des checkpoints VLA). Une liste qui contient des ids sans « Qwen4 » est ce piège, pas une veille.
+
+Comparer aux ids déjà notés dans `project_qwen4_prep` ; un id nouveau se qualifie en une ligne (format, bits, auteur). Un AWQ/compressed-tensors W4A16 propre est le déclencheur d'un banc AWQ (arbitrage user du 06/12 : le GGUF d'abord sur la carte 2, l'AWQ seulement si le GGUF convainc).
 
 **Lignes Inkling (ajoutées 24/11, dossier rouvert par le user)** : les artefacts jumeaux (`#69444`, `#69280`) ne se lisent que si le représentant de leur ligne a bougé. Les mesures de référence sont dans le dépôt : `myia_vllm/_iteration_log/inkling_sm89_gpu2/NOTES.md` (SM89 le 22/11, banc apparié du 23/11, ce qui n'est pas établi). **Un résultat de banc s'écrit dans ce journal au cycle qui le produit** — celui du 23/11 est resté deux jours dans un brouillon de `.tmp/`, et la lane a cru le 24/11 que le banc n'avait jamais tourné.
 
@@ -435,7 +449,7 @@ Inbox `roosync_messages` : lire l'adressé `myia-ai-01:vllm`, répondre/ack, `ma
 1. **Commit + PR AVANT le rapport** — jamais annoncer du non-committé (`gh auth switch -u jsboige`, PR `--repo jsboige/vllm`, merge `--merge` ; si gh GraphQL limited → fallback REST).
 2. `append` **[DONE]** sur workspace-vllm (prod, condensation, G:, watchdog hôte §2bis-a, tapis §2ter, prover, sécurité, registre restitué).
 3. Ligne Active Work Log dans `MEMORY.md` (mémoire `~/.claude/projects/d--vllm/memory/`).
-4. **Re-arm le cron** (6 h à :17, session-only, prompt = `/vllm-surveillance` + fallback) + `CronList` vérifié.
-5. Zéro question bloquante au user : toute question va au registre `user-question-registry.md` (5 champs, dont l'attendu et le mécanisme de retrait), restitué en bloc au rapport.
+4. **Re-arm le cron** (2 h à :17, session-only, prompt = `/vllm-surveillance` + fallback) + `CronList` vérifié.
+5. Zéro question bloquante au user : toute question va à l'entrée `ASK-USER` de la lane sur le dashboard `global` (mandat user 05/12 ; 5 champs, dont l'attendu et le mécanisme de retrait), restituée en bloc au rapport.
 
 Règles standing : famille spec-dec CLOSE (0/4, ne pas re-tester) · jamais de valeur de clé en clair (empreintes sha256[:12] uniquement) · infra d'un autre workspace = demander, pas appliquer.
