@@ -10,6 +10,7 @@ import threading
 import time
 import weakref
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import multiprocess as mp
@@ -21,6 +22,7 @@ import torch.distributed as dist
 from vllm.distributed.device_communicators import shm_broadcast, shm_tensor_arena
 from vllm.distributed.device_communicators.shm_broadcast import (
     MessageQueue,
+    MessageQueueCancelled,
     ShmRingBuffer,
     _rebuild_tensor,
     _reduce_tensor,
@@ -133,7 +135,7 @@ def worker_fn():
     else:
         recv = [None, None]
         dist.broadcast_object_list(recv, src=0)
-        ip, port = recv  # type: ignore
+        ip, port = recv
 
     stateless_pg = StatelessProcessGroup.create(ip, port, rank, dist.get_world_size())
 
@@ -148,7 +150,7 @@ def worker_fn():
         else:
             recv = [None]
             dist.broadcast_object_list(recv, writer_rank)
-            seed = recv[0]  # type: ignore
+            seed = recv[0]
 
         if pg == dist.group.WORLD:
             dist.barrier()
@@ -211,7 +213,7 @@ def worker_fn_test_shutdown_busy():
 
         shutdown_event.set()
 
-        with pytest.raises(RuntimeError, match="cancelled"):
+        with pytest.raises(MessageQueueCancelled, match="cancelled"):
             message_queue.dequeue(timeout=1)
 
         assert message_queue.shutting_down
@@ -252,7 +254,7 @@ def worker_fn_test_shutdown_idle():
 
         shutdown_event.set()
 
-        with pytest.raises(RuntimeError, match="cancelled"):
+        with pytest.raises(MessageQueueCancelled, match="cancelled"):
             message_queue.dequeue(timeout=1)
 
         assert message_queue.shutting_down
@@ -577,7 +579,8 @@ def test_reader_timeout_caps_indefinite_waits(should_warn):
         assert timeout.timeout_ms() == 7
 
 
-def test_reader_rechecks_shm_after_idle_wait_timeout_without_notify():
+@pytest.mark.parametrize("shutdown", [False, True], ids=["running", "cancelled"])
+def test_reader_rechecks_shm_after_idle_wait_timeout_without_notify(shutdown):
     writer = MessageQueue(
         n_reader=1,
         n_local_reader=1,
@@ -630,6 +633,8 @@ def test_reader_rechecks_shm_after_idle_wait_timeout_without_notify():
             assert poll_started.wait(timeout=5)
             with writer.acquire_write(timeout=0.1) as buf:
                 buf[0] = payload
+            if shutdown:
+                reader.shutdown()
             allow_timeout.set()
             read_thread.join(timeout=5)
 
@@ -716,7 +721,7 @@ def test_socket_read_shutdown_cancels_pending(socket_queue_pair, timeout, monkey
         reader.shutdown()
         thread.join(timeout=5)
         assert not thread.is_alive(), "shutdown left a socket read blocked"
-        assert isinstance(outcome.get("error"), RuntimeError), outcome
+        assert isinstance(outcome.get("error"), MessageQueueCancelled), outcome
     finally:
         # Also unblock the unpatched implementation so a regression cannot
         # leave a thread using sockets that the fixture is about to destroy.
@@ -736,7 +741,7 @@ def test_socket_read_shutdown_preserves_queued_data(socket_queue_pair):
     assert reader_socket.poll(timeout=5000)
     reader.shutdown()
     assert reader.dequeue(timeout=1) == payload
-    with pytest.raises(RuntimeError):
+    with pytest.raises(MessageQueueCancelled, match="cancelled"):
         reader.dequeue(timeout=1)
 
 
@@ -746,6 +751,47 @@ def test_socket_read_timeout_preserves_usability(socket_queue_pair):
         reader.dequeue(timeout=0.01)
     writer.enqueue("after timeout")
     assert reader.dequeue(timeout=5) == "after timeout"
+
+
+@pytest.mark.parametrize("socket_queue_pair", [True], indirect=True)
+def test_pending_overflow_shutdown_cancels_empty_queue(socket_queue_pair):
+    writer, reader, _, _ = socket_queue_pair
+    with writer.acquire_write() as buf:
+        buf[0] = 1
+    with pytest.raises(TimeoutError):
+        reader.dequeue(timeout=0)
+    assert not reader.readable()
+
+    reader.shutdown()
+    with pytest.raises(MessageQueueCancelled, match="cancelled"):
+        reader.readable()
+    with pytest.raises(MessageQueueCancelled, match="cancelled"):
+        reader.dequeue(timeout=0)
+
+
+@pytest.mark.parametrize("socket_queue_pair", [True], indirect=True)
+def test_pending_overflow_shutdown_preserves_reply_order(socket_queue_pair):
+    writer, reader, writer_socket, reader_socket = socket_queue_pair
+    with writer.acquire_write() as buf:
+        buf[0] = 1
+    with pytest.raises(TimeoutError):
+        reader.dequeue(timeout=0)
+
+    # Socket delivery can lag behind publication of the next SHM slot.
+    writer.enqueue("following", timeout=1)
+    assert not reader.readable()
+    payload = bytes(8192)
+    writer_socket.send_multipart([pickle.dumps(payload)])
+    assert reader_socket.poll(timeout=5000)
+    reader.shutdown()
+
+    assert reader.readable()
+    assert reader.readable()
+    assert reader.dequeue(timeout=0) == payload
+    assert reader.readable()
+    assert reader.dequeue(timeout=0) == "following"
+    with pytest.raises(MessageQueueCancelled, match="cancelled"):
+        reader.readable()
 
 
 def test_busy_reader_consumes_write_notifications():
@@ -830,7 +876,7 @@ def test_readable_reports_pending_message_without_consuming():
         assert not reader.readable()
 
         reader.shutdown()
-        with pytest.raises(RuntimeError, match="cancelled"):
+        with pytest.raises(MessageQueueCancelled, match="cancelled"):
             reader.readable()
     finally:
         writer.shutdown()
@@ -865,6 +911,34 @@ def test_spin_until_readable_returns_on_each_condition():
         reader.shutdown()
 
 
+@pytest.mark.parametrize("socket_queue_pair", [True], indirect=True)
+def test_spin_until_readable_shutdown_wakes_local_reader(socket_queue_pair):
+    writer, reader, _, _ = socket_queue_pair
+    started = threading.Event()
+    returned = threading.Event()
+
+    def wait_for_reply():
+        started.set()
+        reader.spin_until_readable([], time.monotonic() + 60)
+        returned.set()
+
+    thread = threading.Thread(target=wait_for_reply, daemon=True)
+    thread.start()
+    try:
+        assert started.wait(timeout=5)
+        reader.shutdown()
+        thread.join(timeout=5)
+        assert not thread.is_alive(), "shutdown left a SHM readiness wait blocked"
+        assert returned.is_set()
+        with pytest.raises(MessageQueueCancelled, match="cancelled"):
+            reader.readable()
+    finally:
+        if thread.is_alive():
+            writer.enqueue("cleanup", timeout=1)
+            thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
 def test_spin_until_readable_sleeps_on_remote_socket():
     reader = mock.Mock(_is_local_reader=False, _is_remote_reader=True)
     MessageQueue.spin_until_readable(reader, [], time.monotonic() + 60)
@@ -893,7 +967,7 @@ def test_reader_in_reference_cycle_is_collected_without_blocking(n_local_reader)
         connect_ip="127.0.0.1",
     )
     reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    reader.cycle = reader
+    reader.cycle = reader  # type: ignore[attr-defined]
     reader_ref = weakref.ref(reader)
     del reader
 
@@ -1099,7 +1173,10 @@ def test_remote_subscribe_addr_unique_concurrent_writers(
 def _make_arena(n_reader: int = 2, slot_bytes: int = 4 << 20, n_slots: int = 3):
     """Writer arena plus attached per-reader arenas (same process)."""
     writer = ShmTensorArena(n_reader, slot_bytes, n_slots)
-    readers = [ShmTensorArena(*writer.handle(), reader_rank=i) for i in range(n_reader)]
+    readers = [
+        ShmTensorArena(*writer.handle(), reader_rank=i)  # type: ignore[misc]
+        for i in range(n_reader)
+    ]
     return writer, readers
 
 
@@ -1465,6 +1542,7 @@ def test_tensor_arena_registry_is_weak_and_survives_shutdown():
     handle = writer_mq.export_handle()
     reader_mq = MessageQueue.create_from_handle(handle, rank=0)
 
+    assert reader_mq.tensor_arena is not None
     name = reader_mq.tensor_arena.shared_memory.name
     assert shm_tensor_arena._TENSOR_ARENAS[name] is reader_mq.tensor_arena
 
@@ -1488,6 +1566,7 @@ def test_create_from_handle_tolerates_arena_attach_failure():
     as the sibling `ShmRingBuffer` path."""
     writer_mq = MessageQueue(n_reader=1, n_local_reader=1, enable_shm_tensor_arena=True)
     handle = writer_mq.export_handle()
+    assert handle.tensor_arena_handle is not None
     n_reader, slot_bytes, n_slots, _real_name = handle.tensor_arena_handle
     bogus_handle = dataclasses.replace(
         handle,
@@ -1523,7 +1602,7 @@ def worker_fn_arena_broadcast():
             max_chunk_bytes=8 * 1024 * 1024,
             enable_shm_tensor_arena=True,
         )
-        handles = [message_queue.export_handle()]
+        handles: list[Any] = [message_queue.export_handle()]
         dist.broadcast_object_list(handles, src=writer_rank)
     else:
         handles = [None]

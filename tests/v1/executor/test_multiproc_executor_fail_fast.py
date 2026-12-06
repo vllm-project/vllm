@@ -54,12 +54,15 @@ def test_rpc_failure_is_only_returned_to_caller(
     worker_proc = _make_failing_worker_proc(0, method)
     worker_proc.exit_on_fatal_failure = exit_on_fatal_failure
     outputs: list[Any] = []
-    worker_proc.handle_output = outputs.append
+    worker_proc.handle_output = lambda output, call_id: outputs.append(
+        (call_id, output)
+    )
 
-    worker_proc._execute_worker_rpc((method, (), {}, None))
+    worker_proc._execute_worker_rpc((7, method, (), {}, None))
 
-    assert len(outputs) == 1
-    assert isinstance(outputs[0], RuntimeError)
+    [(call_id, error)] = outputs
+    assert call_id == 7
+    assert isinstance(error, RuntimeError)
 
 
 def _run_failing_worker(conn, method, output_rank, async_scheduling) -> None:
@@ -88,8 +91,8 @@ def _run_failing_worker(conn, method, output_rank, async_scheduling) -> None:
         threading.Thread(target=worker_proc.async_output_busy_loop, daemon=True).start()
 
     # The reply to an earlier RPC.
-    worker_proc.handle_output(bytes(_OUTPUT_SIZE))
-    worker_proc._execute_worker_rpc((method, (), {}, output_rank))
+    worker_proc.handle_output(bytes(_OUTPUT_SIZE), 6)
+    worker_proc._execute_worker_rpc((7, method, (), {}, output_rank))
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
@@ -117,11 +120,12 @@ def test_fatal_rpc_failure_exits_worker(method, output_rank, async_scheduling):
         proc.join(timeout=30)
         assert proc.exitcode == 1
 
-        status, output = response_mq.dequeue(timeout=5)
-        assert status == WorkerProc.ResponseStatus.SUCCESS
+        call_id, status, output = response_mq.dequeue(timeout=5)
+        assert (call_id, status) == (6, WorkerProc.ResponseStatus.SUCCESS)
         assert len(output) == _OUTPUT_SIZE
         if output_rank in (None, 1):
             assert response_mq.dequeue(timeout=5) == (
+                7,
                 WorkerProc.ResponseStatus.FAILURE,
                 f"{method} failed",
             )
@@ -159,7 +163,7 @@ def _run_remote_publisher(conn):
             worker.exit_on_fatal_failure = True
             worker.use_async_scheduling = False
             worker.worker_response_mq = writer
-            worker._execute_worker_rpc(("execute_model", (), {}, 0))
+            worker._execute_worker_rpc((1, "execute_model", (), {}, 0))
         elif command == "disconnect":
             writer.remote_socket.close(linger=0)
             conn.send("disconnected")
@@ -429,13 +433,19 @@ def test_worker_death_monitor_cleans_up_headless_workers(shutdown, monitor_threa
         writer.remote_socket.context.destroy(linger=0)
 
 
-def _run_replying_worker(conn, request_handle, async_scheduling):
+def _run_replying_worker(conn, request_handle, async_scheduling, release):
     requests = MessageQueue.create_from_handle(request_handle, -1)
     replies = MessageQueue(1, 0, connect_ip="127.0.0.1")
     conn.send(replies.export_handle())
     requests.wait_until_ready()
     replies.wait_until_ready()
     worker = _make_failing_worker_proc(0, "execute_model")
+
+    def delayed_reply():
+        assert release.wait(10), "executor did not finish the timed-out RPC"
+        return "stale"
+
+    worker.worker.delayed_reply = delayed_reply
     worker.worker.check_health = lambda: "healthy"
     worker.exit_on_fatal_failure = True
     worker.use_async_scheduling = async_scheduling
@@ -443,7 +453,7 @@ def _run_replying_worker(conn, request_handle, async_scheduling):
     if async_scheduling:
         worker.async_output_queue = queue.Queue()
         threading.Thread(target=worker.async_output_busy_loop, daemon=True).start()
-    for _ in range(2):
+    for _ in range(3):
         worker._execute_worker_rpc(requests.dequeue(timeout=10))
 
 
@@ -452,9 +462,10 @@ def test_remote_failure_preserves_pending_replies(async_scheduling, monitor_thre
     ctx = multiprocessing.get_context("spawn")
     requests = MessageQueue(1, 0, connect_ip="127.0.0.1")
     conn, child_conn = ctx.Pipe()
+    release = ctx.Event()
     worker = ctx.Process(
         target=_run_replying_worker,
-        args=(child_conn, requests.export_handle(), async_scheduling),
+        args=(child_conn, requests.export_handle(), async_scheduling, release),
     )
     worker.start()
     child_conn.close()
@@ -470,6 +481,10 @@ def test_remote_failure_preserves_pending_replies(async_scheduling, monitor_thre
         requests.wait_until_ready()
         replies.wait_until_ready()
 
+        # Its reply will precede the current replies, but must not satisfy either.
+        with pytest.raises(TimeoutError):
+            executor.collective_rpc("delayed_reply", timeout=0)
+        release.set()
         healthy = executor.collective_rpc(
             "check_health", non_block=True, unique_reply_rank=0
         )

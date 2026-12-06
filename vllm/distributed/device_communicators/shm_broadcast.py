@@ -502,6 +502,10 @@ def _close_zmq(context: zmq.Context, sockets: list[zmq.Socket]) -> None:
     context.term()
 
 
+class MessageQueueCancelled(RuntimeError):
+    """A shut-down queue has no message ready to read."""
+
+
 class MessageQueue:
     # Socket receive state is initialized by the reader factory.
     _read_cancel_socket: zmq.Socket
@@ -599,6 +603,7 @@ class MessageQueue:
         self.local_reader_rank = -1
         # rank does not matter for remote readers
         self._is_remote_reader = False
+        self._pending_overflow = False
 
         self.handle = Handle(
             local_reader_ranks=local_reader_ranks,
@@ -712,6 +717,7 @@ class MessageQueue:
         )
 
         self.shutting_down = False
+        self._pending_overflow = False
         self._close_zmq_on_collect(context)
         return self
 
@@ -902,9 +908,8 @@ class MessageQueue:
         # if this block is not ready,
         # we need to wait until it is written
         self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
-
-        if self.shutting_down:
-            raise RuntimeError("cancelled")
+        if self.shutting_down and not check_readable():
+            raise MessageQueueCancelled("cancelled")
 
         # if we wait for a long time, log a message
         if read_timeout.should_warn():
@@ -922,19 +927,22 @@ class MessageQueue:
         """Non-blocking check for whether a message is ready to be dequeued.
         Raises RuntimeError if the queue is shut down and no message is ready."""
         if self._is_local_reader:
-            with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
-                ready = self._is_readable(metadata_buffer)
+            if self._pending_overflow:
+                ready = bool(self.local_socket.poll(timeout=0))
+            else:
+                with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+                    ready = self._is_readable(metadata_buffer)
         elif self._is_remote_reader:
             ready = bool(self.remote_socket.poll(timeout=0))
         else:
             raise RuntimeError("Only readers can check readability")
         if not ready and self.shutting_down:
-            raise RuntimeError("cancelled")
+            raise MessageQueueCancelled("cancelled")
         return ready
 
     def spin_until_readable(self, pending: Sized, deadline: float) -> None:
-        """Spin until a message is ready to be dequeued, `pending` is non-empty or
-        time.monotonic() reaches `deadline`. Callers must recheck readable().
+        """Spin until a message is ready, shutdown begins, `pending` is non-empty,
+        or time.monotonic() reaches `deadline`. Callers must recheck readable().
 
         Iterations are kept minimal, since each holds the GIL until it yields. A
         remote reader instead sleeps briefly on its socket, without the GIL.
@@ -942,10 +950,13 @@ class MessageQueue:
         if self._is_remote_reader:
             self.remote_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
             return
+        if self._pending_overflow:
+            self.local_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
+            return
         read_flag_idx = self.local_reader_rank + 1
         monotonic = time.monotonic
         with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
-            while not pending and monotonic() < deadline:
+            while not pending and not self.shutting_down and monotonic() < deadline:
                 memory_fence()
                 if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
                     return
@@ -1060,22 +1071,26 @@ class MessageQueue:
             # See ShmTensorArena.flush_releases for what this retires and why.
             if self.tensor_arena is not None:
                 self.tensor_arena.flush_releases()
-            with self.acquire_read(timeout, indefinite) as buf:
-                overflow = buf[0] == 1
-                if not overflow:
-                    offset = 3
-                    buf_count = from_bytes_big(buf[1:offset])
-                    all_buffers = []
-                    for i in range(buf_count):
-                        buf_offset = offset + 4
-                        buf_len = from_bytes_big(buf[offset:buf_offset])
-                        offset = buf_offset + buf_len
-                        buffer = buf[buf_offset:offset]
-                        # Out-of-band arrays may outlive this reusable ring slot.
-                        all_buffers.append(buffer if i == 0 else bytearray(buffer))
-                    obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
-            if overflow:
+            if not self._pending_overflow:
+                with self.acquire_read(timeout, indefinite) as buf:
+                    overflow = buf[0] == 1
+                    if not overflow:
+                        offset = 3
+                        buf_count = from_bytes_big(buf[1:offset])
+                        all_buffers = []
+                        for i in range(buf_count):
+                            buf_offset = offset + 4
+                            buf_len = from_bytes_big(buf[offset:buf_offset])
+                            offset = buf_offset + buf_len
+                            buffer = buf[buf_offset:offset]
+                            # Out-of-band arrays may outlive this reusable ring slot.
+                            all_buffers.append(buffer if i == 0 else bytearray(buffer))
+                        obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
+                if overflow:
+                    self._pending_overflow = True
+            if self._pending_overflow:
                 obj = self.recv(self.local_socket, timeout)
+                self._pending_overflow = False
         elif self._is_remote_reader:
             obj = self.recv(self.remote_socket, timeout)
         else:
@@ -1088,7 +1103,7 @@ class MessageQueue:
         events = dict(self._socket_poller.poll(timeout=timeout_ms))
         if socket not in events:
             if self.shutting_down or self._read_cancel_socket in events:
-                raise RuntimeError("cancelled")
+                raise MessageQueueCancelled("cancelled")
             raise TimeoutError
         # Preserve replies flushed before a worker disconnected, as SHM readers
         # do. Cancellation must unblock an empty queue, not discard its contents.
