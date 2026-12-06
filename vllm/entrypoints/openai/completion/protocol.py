@@ -81,6 +81,7 @@ class CompletionRequest(OpenAIBaseModel):
     repetition_penalty: float | None = None
     watermarking: bool | None = None
     length_penalty: float = 1.0
+    early_stopping: bool = False
     stop_token_ids: StopTokenIdsParam = []
     include_stop_str_in_output: bool = False
     ignore_eos: bool = False
@@ -349,6 +350,7 @@ class CompletionRequest(OpenAIBaseModel):
             temperature=temperature,
             watermarking=self.watermarking,
             length_penalty=self.length_penalty,
+            early_stopping=self.early_stopping,
             include_stop_str_in_output=self.include_stop_str_in_output,
             skip_special_tokens=skip_special_tokens,
         )

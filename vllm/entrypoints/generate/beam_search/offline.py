@@ -29,6 +29,7 @@ from .utils import (
     BeamSearchSequence,
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
+    should_stop_beam_search,
 )
 
 logger = init_logger(__name__)
@@ -191,6 +192,16 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                     )
                     if should_stop:
                         break
+                    if not params.early_stopping:
+                        continue
+                    for instance in instances_batch:
+                        if should_stop_beam_search(
+                            instance.beams,
+                            instance.completed,
+                            beam_width,
+                            sort_beams_key,
+                        ):
+                            instance.beams.clear()
         finally:
             if structured_output_backend is not None:
                 structured_output_backend.destroy()
@@ -259,19 +270,18 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
             active_indices = [
                 i for i, entry in enumerate(beam_entries) if entry is not None
             ]
-            for i, entry in enumerate(beam_entries):
-                if entry is None:
+            for (start, end), instance in zip(instance_start_and_end, instances_batch):
+                remaining_beams = []
+                for i in range(start, end):
                     beam = all_beams[i]
-                    assert beam.orig_prompt["type"] != "enc_dec"
-                    prompt_len = len(beam.orig_prompt["prompt_token_ids"])
-                    if len(beam.tokens) > prompt_len:
-                        for (s, e), inst in zip(
-                            instance_start_and_end,
-                            instances_batch,
-                        ):
-                            if s <= i < e:
-                                inst.completed.append(beam)
-                                break
+                    if beam_entries[i] is None:
+                        assert beam.orig_prompt["type"] != "enc_dec"
+                        prompt_len = len(beam.orig_prompt["prompt_token_ids"])
+                        if len(beam.tokens) > prompt_len:
+                            instance.completed.append(beam)
+                            continue
+                    remaining_beams.append(beam)
+                instance.beams = remaining_beams
 
             if not active_indices:
                 return True

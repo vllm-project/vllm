@@ -136,6 +136,9 @@ class TranscriptionRequest(OpenAIBaseModel):
     length_penalty: float = 1.0
     """Length penalty to be used for beam search."""
 
+    early_stopping: bool = False
+    """See `BeamSearchParams.early_stopping`."""
+
     include_stop_str_in_output: bool = False
     """Whether to include the stop strings in output text."""
 
@@ -229,6 +232,7 @@ class TranscriptionRequest(OpenAIBaseModel):
             temperature=temperature,
             watermarking=self.watermarking,
             length_penalty=self.length_penalty,
+            early_stopping=self.early_stopping,
             include_stop_str_in_output=self.include_stop_str_in_output,
         )
 

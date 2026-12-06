@@ -10,6 +10,11 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/layers
   - vllm/sampling_metadata.py
+  - vllm/sampling_params.py
+  - vllm/entrypoints/openai/chat_completion/protocol.py
+  - vllm/entrypoints/openai/completion/protocol.py
+  - vllm/entrypoints/speech_to_text/transcription/protocol.py
+  - vllm/entrypoints/speech_to_text/translation/protocol.py
   - tests/samplers
   - tests/conftest.py
   - vllm/entrypoints/generate/beam_search
@@ -31,6 +36,11 @@ steps:
       source_file_dependencies:
       - vllm/model_executor/layers
       - vllm/sampling_metadata.py
+      - vllm/sampling_params.py
+      - vllm/entrypoints/openai/chat_completion/protocol.py
+      - vllm/entrypoints/openai/completion/protocol.py
+      - vllm/entrypoints/speech_to_text/transcription/protocol.py
+      - vllm/entrypoints/speech_to_text/translation/protocol.py
       - vllm/v1/sample/
       - vllm/entrypoints/generate/beam_search/
       - tests/samplers

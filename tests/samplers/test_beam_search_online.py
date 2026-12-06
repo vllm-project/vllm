@@ -5,12 +5,14 @@ import copy
 import itertools
 import weakref
 from collections.abc import Callable, Sequence
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from fastapi import UploadFile
 
 from vllm import (
     CompletionOutput,
@@ -27,6 +29,10 @@ from vllm.entrypoints.generate.beam_search.utils import (
     BeamSearchInstance,
     BeamSearchSequence,
 )
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+from vllm.entrypoints.speech_to_text.transcription.protocol import TranscriptionRequest
+from vllm.entrypoints.speech_to_text.translation.protocol import TranslationRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput, TokensInput
 from vllm.logprobs import Logprob, SampleLogprobs
@@ -206,6 +212,259 @@ class _OfflineServing(BeamSearchOfflineMixin):
     ) -> bool:
         assert base_sampling_params.watermarking is False
         return True
+
+
+@pytest.mark.parametrize(
+    "request_cls,request_kwargs",
+    [
+        (ChatCompletionRequest, {"messages": [{"role": "user", "content": "hello"}]}),
+        (CompletionRequest, {"prompt": "hello"}),
+        (TranscriptionRequest, {"file": UploadFile(BytesIO(), filename="audio.wav")}),
+        (TranslationRequest, {"file": UploadFile(BytesIO(), filename="audio.wav")}),
+    ],
+    ids=["chat", "completion", "transcription", "translation"],
+)
+@pytest.mark.parametrize("early_stopping", [False, True], ids=["default", "enabled"])
+def test_request_preserves_beam_search_early_stopping(
+    request_cls, request_kwargs, early_stopping
+):
+    """Forward the default and opt-in settings through the request protocol."""
+    kwargs = {"early_stopping": True} if early_stopping else {}
+    request = request_cls(use_beam_search=True, **request_kwargs, **kwargs)
+
+    assert request.to_beam_search_params(1, {}).early_stopping is early_stopping
+
+
+def test_beam_search_early_stopping_defaults_to_false():
+    """Leave the heuristic disabled by default."""
+    assert BeamSearchParams(beam_width=1, max_tokens=1).early_stopping is False
+
+
+@pytest.mark.parametrize("value", ["never", 1, None], ids=["string", "integer", "none"])
+def test_beam_search_rejects_non_bool_early_stopping(value):
+    """Reject non-boolean early-stopping values at construction."""
+    with pytest.raises(VLLMValidationError, match="early_stopping must be a bool"):
+        BeamSearchParams(beam_width=1, max_tokens=1, early_stopping=value)
+
+
+async def _run_scripted_beam_search(
+    offline: bool,
+    params: BeamSearchParams,
+    scores_by_tokens: dict[tuple[int, ...], dict[int, float]],
+    prompt_ids: tuple[int, ...] = (1,),
+) -> tuple[list[list[tuple[Sequence[int], float | None]]], list[tuple[int, ...]]]:
+    prompts: list[TokensInput] = [
+        {"type": "token", "prompt_token_ids": [token]} for token in prompt_ids
+    ]
+    submitted: list[tuple[int, ...]] = []
+    template = await anext(
+        _EngineClient().generate(prompts[0], SamplingParams(watermarking=False))
+    )
+
+    def score(prompt):
+        tokens = tuple(prompt["prompt_token_ids"])
+        submitted.append(tokens)
+        result = copy.deepcopy(template)
+        result.prompt_token_ids = prompt["prompt_token_ids"]
+        result.outputs[0].logprobs = [
+            {token: Logprob(value) for token, value in scores_by_tokens[tokens].items()}
+        ]
+        return result
+
+    class Client(_EngineClient):
+        async def generate(self, prompt, *args, **kwargs):
+            yield score(prompt)
+
+    class Offline(_OfflineServing):
+        _beam_search_step = BeamSearchOfflineMixin._beam_search_step
+
+        def _render_and_run_requests(self, prompts, params, output_type, **kwargs):
+            return [score(prompt) for prompt in prompts]
+
+    if offline:
+        outputs = Offline().beam_search(
+            [cast(TokensPrompt, p) for p in prompts], params
+        )
+        return [
+            [(beam.tokens[1:], beam.cum_logprob) for beam in output.sequences]
+            for output in outputs
+        ], submitted
+
+    serving = _AsyncServing()
+    serving.engine_client = Client()
+    output = await anext(serving.beam_search(prompts[0], "request", params))
+    beams = [(beam.token_ids, beam.cumulative_logprob) for beam in output.outputs]
+    return [beams], submitted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", [False, True], ids=["online", "offline"])
+@pytest.mark.parametrize(
+    ("early_stopping", "steps"),
+    [(False, [0, 1, 1, 2, 2, 3, 3]), (True, [0, 1, 1])],
+    ids=["disabled", "enabled"],
+)
+async def test_beam_search_stops_at_finished_cutoff(offline, early_stopping, steps):
+    """Apply the cutoff only when opted in, independently for each prompt."""
+    eos = _Tokenizer.eos_token_id
+    scores: dict[tuple[int, ...], dict[int, float]] = {
+        (1,): {eos: -0.25, 11: -1.0, 12: -2.0},
+    }
+    for length in range(1, 4):
+        prefix = (1, *([11] * (length - 1)))
+        scores[prefix + (11,)] = scores[prefix + (12,)] = {
+            eos: -0.125,
+            11: -1.0,
+            12: -2.0,
+        }
+    scores.update({(2, *([11] * length)): {11: -1.0} for length in range(4)})
+    params = BeamSearchParams(
+        beam_width=2,
+        max_tokens=4,
+        include_stop_str_in_output=True,
+        watermarking=False,
+        early_stopping=early_stopping,
+    )
+    beams, submitted = await _run_scripted_beam_search(
+        offline, params, scores, prompt_ids=(1, 2) if offline else (1,)
+    )
+
+    assert [len(tokens) - 1 for tokens in submitted if tokens[0] == 1] == steps
+    assert beams[0] == [([eos], -0.25), ([11, eos], -1.125)]
+    if offline:
+        assert [len(tokens) - 1 for tokens in submitted if tokens[0] == 2] == [
+            0,
+            1,
+            2,
+            3,
+        ]
+        assert beams[1] == [([11, 11, 11, 11], -4.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", [False, True], ids=["online", "offline"])
+async def test_beam_search_continues_when_live_beam_outranks_cutoff(offline):
+    """Keep searching when a live beam beats the worst kept completion."""
+    eos = _Tokenizer.eos_token_id
+    scores = {
+        (1,): {eos: -0.25, 11: -1.0, 12: -2.0},
+        (1, 11): {eos: -0.25, 11: -0.125, 12: -2.0},
+        (1, 12): {11: -0.75, 12: -2.0},
+        (1, 11, 11): {eos: -0.125, 11: -1.0, 12: -2.0},
+        (1, 12, 11): {eos: -0.125, 11: -1.0, 12: -2.0},
+    }
+    params = BeamSearchParams(
+        beam_width=2,
+        max_tokens=4,
+        include_stop_str_in_output=True,
+        watermarking=False,
+        early_stopping=True,
+    )
+    beams, submitted = await _run_scripted_beam_search(offline, params, scores)
+
+    assert [len(tokens) - 1 for tokens in submitted] == [0, 1, 1, 2, 2]
+    assert beams == [[([eos], -0.25), ([11, 11, eos], -1.25)]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", [False, True], ids=["online", "offline"])
+async def test_beam_search_cutoff_normalizes_generated_length(offline):
+    """A longer live beam can beat a better raw cumulative score."""
+    eos = _Tokenizer.eos_token_id
+    scores = {
+        (1,): {eos: -0.3, 11: -0.25},
+        (1, 11): {11: -0.75},
+        (1, 11, 11): {11: -0.75},
+        (1, 11, 11, 11): {11: -0.75},
+    }
+    params = BeamSearchParams(
+        beam_width=1,
+        max_tokens=4,
+        length_penalty=2.0,
+        include_stop_str_in_output=True,
+        watermarking=False,
+        early_stopping=True,
+    )
+    beams, submitted = await _run_scripted_beam_search(offline, params, scores)
+
+    assert [len(tokens) - 1 for tokens in submitted] == [0, 1, 2, 3]
+    assert beams == [[([11, 11, 11, 11], -2.5)]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", [False, True], ids=["online", "offline"])
+async def test_beam_search_cutoff_stops_on_exact_tie(offline):
+    """Keep the finished beam when its score ties the best live score."""
+    eos = _Tokenizer.eos_token_id
+    scores = {(1,): {eos: -0.5, 11: -0.5}, (1, 11): {11: -1.0}}
+    params = BeamSearchParams(
+        beam_width=1,
+        max_tokens=2,
+        include_stop_str_in_output=True,
+        watermarking=False,
+        early_stopping=True,
+    )
+    beams, submitted = await _run_scripted_beam_search(offline, params, scores)
+
+    assert submitted == [(1,)]
+    assert beams == [[([eos], -0.5)]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt_ids", "options"),
+    [
+        ((2,), {}),
+        ((1, 2), {"early_stopping": True}),
+    ],
+    ids=["single-prompt-default", "batch-early-stopping"],
+)
+async def test_offline_beam_search_does_not_duplicate_grammar_beam(prompt_ids, options):
+    """Return each grammar-terminated beam once when the search ends."""
+    eos = _Tokenizer.eos_token_id
+    prompts: list[TokensInput] = [
+        {"type": "token", "prompt_token_ids": [token]} for token in prompt_ids
+    ]
+    template = await anext(
+        _EngineClient().generate(prompts[0], SamplingParams(watermarking=False))
+    )
+
+    class Offline(_OfflineServing):
+        _beam_search_step = BeamSearchOfflineMixin._beam_search_step
+
+        def _init_beam_search_structured_output(self, structured_outputs, tokenizer):
+            return MagicMock(), ("regex", ".*"), torch.zeros((1, 1))
+
+        def _build_beam_sampling_params(self, beams, base_params, *args):
+            # Token 13 ends the scripted grammar.
+            return [
+                None if beam.tokens[-1] == 13 else (base_params, [eos, 11, 13])
+                for beam in beams
+            ]
+
+        def _render_and_run_requests(self, prompts, params, output_type, **kwargs):
+            results = []
+            for prompt in prompts:
+                tokens = prompt["prompt_token_ids"]
+                result = copy.deepcopy(template)
+                result.prompt_token_ids = tokens
+                if tokens[0] == 1:
+                    scores = {eos: Logprob(-0.25), 11: Logprob(-1.0)}
+                else:
+                    scores = {11 if len(tokens) == 1 else 13: Logprob(-0.5)}
+                result.outputs[0].logprobs = [scores]
+                results.append(result)
+            return results
+
+    params = BeamSearchParams(
+        beam_width=2,
+        max_tokens=3,
+        structured_outputs=StructuredOutputsParams(regex=".*"),
+        **options,
+    )
+    outputs = Offline().beam_search([cast(TokensPrompt, p) for p in prompts], params)
+
+    assert [beam.tokens for beam in outputs[-1].sequences] == [[2, 11, 13]]
 
 
 @pytest.mark.asyncio

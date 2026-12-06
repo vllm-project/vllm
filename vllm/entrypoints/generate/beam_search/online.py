@@ -21,6 +21,7 @@ from .utils import (
     BeamSearchSequence,
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
+    should_stop_beam_search,
 )
 
 
@@ -226,6 +227,10 @@ class BeamSearchOnlineMixin(ABC):
                 ]
             all_beams = new_beams
             if not all_beams:
+                break
+            if params.early_stopping and should_stop_beam_search(
+                all_beams, completed, beam_width, sort_beams_key
+            ):
                 break
 
         completed.extend(all_beams)

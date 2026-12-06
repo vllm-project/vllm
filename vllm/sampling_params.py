@@ -1512,6 +1512,15 @@ class BeamSearchParams(
     skip_special_tokens: bool = True
     watermarking: bool | None = None
     allowed_token_ids: list[int] | None = None
+    early_stopping: bool = False
+    """Stop a prompt once at least `beam_width` beams have finished and its top
+    `beam_width` finished beams all score at least as high as every live beam
+    under the `length_penalty` score. This heuristic uses each live beam's
+    current generated length. With a positive `length_penalty`, a longer
+    continuation could still win, so enabling this can change the returned
+    beams. This is the heuristic Transformers applies by default
+    (`early_stopping=False`); Transformers' `early_stopping=True` stops as
+    soon as `beam_width` beams finish, regardless of their scores."""
 
     def __post_init__(self) -> None:
         _verify_num_sequences(self.beam_width, "beam_width")
@@ -1520,6 +1529,12 @@ class BeamSearchParams(
                 f"length_penalty must be finite, got {self.length_penalty}.",
                 parameter="length_penalty",
                 value=self.length_penalty,
+            )
+        if not isinstance(self.early_stopping, bool):
+            raise VLLMValidationError(
+                f"early_stopping must be a bool, got {self.early_stopping!r}.",
+                parameter="early_stopping",
+                value=self.early_stopping,
             )
 
     def configure_logprobs(
