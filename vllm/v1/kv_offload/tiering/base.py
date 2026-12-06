@@ -6,7 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -23,6 +23,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.tiering.backpressure import (
     BackpressureDetector,
 )
@@ -41,10 +42,20 @@ JobId = int
 TIER_LABEL = "tier"
 
 
+@dataclass(slots=True)
+class SecondaryTierRequestContext(RequestOffloadingContext):
+    """Per-request offloading preferences of a secondary tier."""
+
+    # Whether newly stored primary chunks are cascaded to this tier.
+    receives_stores: bool = True
+
+
 class TieringOffloadingMetrics:
     """Metric names for TieringOffloadingManager."""
 
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_tiering_lookup_sync_delay_seconds"
+    LOOKUP_SYNC_TIME = "vllm:kv_offload_tiering_lookup_sync_time_seconds"
+    LOOKUP_KEYS_QUERIED = "vllm:kv_offload_tiering_lookup_keys_queried"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_tiering_lookup_async_delay_seconds"
     READ_BYTES = "vllm:kv_offload_tiering_read_bytes"
     READ_TIME = "vllm:kv_offload_tiering_read_time"
@@ -71,16 +82,46 @@ class TieringOffloadingMetrics:
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
 
 
-@dataclass(slots=True)
-class TransferJob:
-    """Metadata for an in-flight async transfer job."""
+class TransferJob(ABC):
+    """Handle to an async transfer between the primary tier and a secondary
+    tier.
+    """
 
-    job_id: JobId
-    keys: Collection[OffloadKey]
-    chunk_ids: np.ndarray
-    is_promotion: bool
-    req_context: ReqContext
-    submit_time: float = field(default_factory=time.monotonic)
+    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+        self.job_id = job_id
+        self.req_context = req_context
+        self.is_promotion = is_promotion
+        self.submit_time = time.monotonic()
+
+    @abstractmethod
+    def materialize(self) -> bool:
+        """Materialize transfer keys and chunk-ids for this TransferJob.
+
+        materialize() may only be called once and only by the tiers, when
+        they wish to access the keys and chunk_ids for this TransferJob.
+
+        Callers not running under the manager lock should take the manager lock.
+        (for an example look at fs/manager.py)
+
+        Returns:
+            True if the job is materialized after the call (acquisition
+            succeeded, or the job was materialized at construction); False
+            if acquisition failed, in which case keys/chunk_ids stay
+            unavailable (they raise ValueError).
+
+        """
+
+    @property
+    @abstractmethod
+    def keys(self) -> Collection[OffloadKey]:
+        """Transfer keys. Raise ValueError if not materialized."""
+        pass
+
+    @property
+    @abstractmethod
+    def chunk_ids(self) -> np.ndarray:
+        """Transfer chunk_ids. Raise ValueError if not materialized."""
+        pass
 
 
 @dataclass(slots=True)
@@ -103,6 +144,17 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
+
+
+@dataclass(frozen=True)
+class ParentContext:
+    """Handles into the composing manager, shared by all its secondary tiers."""
+
+    # Held while calling back into the parent, e.g. when a tier worker thread
+    # materializes a promotion's deferred CPU allocation.
+    lock: threading.Lock
+    # The primary tier's KV buffer.
+    kv_view: memoryview
 
 
 class ParentManager(ABC):
@@ -140,6 +192,14 @@ class ParentManager(ABC):
 
     @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
+
+    @abstractmethod
+    def on_demand(self, keys: Collection[OffloadKey], at: float) -> None:
+        """A consumer demanded these keys at local monotonic time `at`.
+
+        Call it while the keys are pinned: when the demand arrives, or from
+        report_demand().
+        """
 
 
 class SecondaryTierManager(ABC):
@@ -184,30 +244,43 @@ class SecondaryTierManager(ABC):
     # the tier tolerates those calls off the scheduler thread.
     tolerates_off_thread_polling: ClassVar[bool] = False
 
+    # Direction(s) in which this tier may transfer data. The default keeps an
+    # instance built without __init__ (a stub, a test double) readable as
+    # readwrite instead of raising; __init__ overrides it from config.
+    access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
+
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
+        parent_ctx: "ParentContext",
         tier_type: str,
         backpressure_detector: BackpressureDetector | None = None,
+        access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
-        primary_kv_view: Memoryview of the primary tier's CPU KV cache.
+        parent_ctx: Handles into the composing TieringOffloadingManager.
         tier_type: Tier type identifier, set by SecondaryTierFactory
             from the registered tier type.
         backpressure_detector: Optional `BackpressureDetector`.
+        access_mode: Direction(s) in which this tier may transfer data. The
+            tiering manager skips stores to a tier whose access_mode cannot
+            write, and lookups of a tier whose access_mode cannot read.
 
         """
         self._offloading_spec = offloading_spec
-        self._primary_kv_view: memoryview = primary_kv_view
-        assert primary_kv_view.strides is not None, (
+        self._primary_kv_view: memoryview = parent_ctx.kv_view
+        assert self._primary_kv_view.strides is not None, (
             "primary_kv_view.strides cannot be None"
         )
-        self._block_size_bytes: int = primary_kv_view.strides[0]
+        self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
         self.locality: Locality | None = None
         self._bp_detector = backpressure_detector
+        self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
+        # Held while calling back into the manager, e.g. when a tier worker
+        # thread materializes a promotion's deferred CPU allocation.
+        self.manager_lock: threading.Lock = parent_ctx.lock
 
     @property
     def block_size_bytes(self) -> int:
@@ -243,8 +316,9 @@ class SecondaryTierManager(ABC):
         calling thread.
 
         Preconditions (guaranteed by the framework):
-          - `job_metadata.chunk_ids` are valid primary-tier slots, pinned
-            (ref-counted) for the duration of the transfer.
+          - the job's chunk_ids (see `TransferJob.materialize()`) are valid
+            primary-tier slots, pinned (ref-counted) for the duration of the
+            transfer.
 
         The implementation is responsible for:
           1. Filtering out chunks already present in this tier
@@ -271,8 +345,11 @@ class SecondaryTierManager(ABC):
         on the calling thread.
 
         Preconditions (guaranteed by the framework):
-          - `job_metadata.chunk_ids` are allocated primary-tier slots
-            ready to receive data.
+          - The job's chunk_ids are not allocated by the caller.
+            Implementations must call job_metadata.materialize() to
+            materialize the keys and chunk_ids. materialize() may fail
+            (primary allocation failure), in which case no transfer happens
+            and the tier must report success.
 
         The implementation must copy data from this tier into the
         primary-tier slots identified by `chunk_ids`.
@@ -312,18 +389,17 @@ class SecondaryTierManager(ABC):
         """Take KV events for storage state owned by this tier."""
         return ()
 
-    @abstractmethod
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         """Called when a new request is first seen by the scheduler.
 
-        Returns a RequestOffloadingContext expressing this tier's preference
+        Returns a SecondaryTierRequestContext expressing this tier's preference
         for how chunks should be offloaded for this request.
 
         Args:
             req_context: Per-request context.
 
         """
-        pass
+        return SecondaryTierRequestContext()
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
@@ -338,6 +414,14 @@ class SecondaryTierManager(ABC):
         Args:
             req_context: per-request context.
 
+        """
+        return
+
+    def report_demand(self, parent: ParentManager) -> None:
+        """Report demand seen outside serve_external_requests() to the parent.
+
+        Called after get_finished_jobs() and before the primary pins of the
+        finished jobs are released, so a demanded chunk is still cached.
         """
         return
 

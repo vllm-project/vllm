@@ -202,6 +202,59 @@ Alternatively, follow these example steps to implement your own plugin:
                 return lora_request
         ```
 
+    ??? code "Example of a simple Azure Blob Storage LoRAResolver implementation"
+
+        ```python
+        import os
+        from pathlib import Path
+        from azure.identity.aio import DefaultAzureCredential
+        from azure.storage.blob.aio import BlobServiceClient
+        from vllm.lora.request import LoRARequest
+        from vllm.lora.resolver import LoRAResolver
+
+        class AzureBlobLoRAResolver(LoRAResolver):
+            def __init__(self):
+                account = os.environ["AZURE_STORAGE_ACCOUNT_NAME"]
+                self.container_name = os.environ["AZURE_LORA_CONTAINER"]
+                self.prefix_template = os.environ["AZURE_LORA_PREFIX_TEMPLATE"]
+                self.local_path_template = os.environ["LOCAL_PATH_TEMPLATE"]
+                self.credential = DefaultAzureCredential()
+                self.client = BlobServiceClient(
+                    account_url=f"https://{account}.blob.core.windows.net",
+                    credential=self.credential,
+                )
+
+            async def resolve_lora(self, base_model_name, lora_name):
+                prefix = self.prefix_template.format(
+                    base_model_name=base_model_name, lora_name=lora_name
+                ).rstrip("/") + "/"
+                local_dir = Path(
+                    self.local_path_template.format(
+                        base_model_name=base_model_name, lora_name=lora_name
+                    )
+                )
+                local_dir.mkdir(parents=True, exist_ok=True)
+
+                container = self.client.get_container_client(self.container_name)
+                found = False
+                async for blob in container.list_blobs(name_starts_with=prefix):
+                    rel = blob.name.removeprefix(prefix)
+                    if not rel or "/" in rel:
+                        continue
+                    found = True
+                    data = await container.get_blob_client(blob.name).download_blob()
+                    (local_dir / rel).write_bytes(await data.readall())
+
+                if not found:
+                    return None
+
+                return LoRARequest(
+                    lora_name=lora_name,
+                    lora_path=str(local_dir),
+                    lora_int_id=abs(hash(lora_name)),
+                )
+        ```
+
 2. Register `LoRAResolver` plugin.
 
     ```python
@@ -247,6 +300,16 @@ Now, you can specify a base_model_name alongside the name and path using JSON fo
 ```
 
 To provide the backward compatibility support, you can still use the old key-value format (name=path), but the `base_model_name` will remain unspecified in that case.
+
+## MoE LoRA on Intel XPU
+
+The native XPU expert backends support LoRA with unquantized, per-tensor FP8,
+128-block FP8, symmetric INT4 W4A16 and MXFP4 expert weights. Enable adapters
+with `--enable-lora` and configure them as described above.
+
+This path applies routing weights to expert outputs. MXFP8 experts are not
+supported yet. Adapter checkpoint naming and 2D/3D layout requirements still
+apply.
 
 ## Mixing 2D and 3D MoE LoRA Adapters
 
@@ -468,6 +531,19 @@ vllm serve model --enable-lora --max-lora-rank 64
 vllm serve model --enable-lora --max-lora-rank 256
 ```
 
+### Configuring `max_expert_lora_rank`
+
+Use `--max-expert-lora-rank` to size the LoRA slots for routed MoE experts
+independently. It defaults to `--max-lora-rank`, which continues to size the
+slots for dense and attention layers. Set a positive integer no greater than
+`--max-lora-rank`. With `--fully-sharded-loras`, the expert slot rank must be
+divisible by the MoE tensor parallel size. vLLM rejects adapters with expert
+weights whose rank exceeds the configured expert slot rank.
+
+```bash
+vllm serve model --enable-lora --max-lora-rank 16 --max-expert-lora-rank 4
+```
+
 ### Restricting LoRA to Specific Modules
 
 The `--lora-target-modules` parameter allows you to restrict which model modules have LoRA applied at deployment time. This is useful for performance tuning when you only need LoRA on specific layers:
@@ -480,4 +556,17 @@ vllm serve model --enable-lora --lora-target-modules o_proj
 vllm serve model --enable-lora --lora-target-modules o_proj qkv_proj down_proj
 ```
 
-When `--lora-target-modules` is not specified, LoRA will be applied to all supported modules in the model. This parameter accepts module suffixes (the last component of the module name), such as `o_proj`, `qkv_proj`, `gate_proj`, etc.
+`--lora-target-modules` is an explicit allowlist for module names or suffixes such as `o_proj`, `qkv_proj`, and `gate_proj`. When set, this list takes precedence over `--enable-lora-embedding-modules`.
+
+### Embedding Modules
+
+By default, LoRA skips embedding modules (input embeddings and `lm_head`), so vLLM allocates no LoRA buffers for them.
+Use `--enable-lora-embedding-modules` to enable both alongside the default modules. The Python `LLM` argument is `enable_lora_embedding_modules=True`.
+
+```bash
+vllm serve model --enable-lora --enable-lora-embedding-modules
+```
+
+If an adapter contains weights for an embedding module excluded by default, vLLM logs a warning, skips those weights, and applies the remaining enabled weights. Use an explicit `--lora-target-modules` list for finer control, such as enabling input embedding LoRA without `lm_head`.
+
+Enabling `lm_head` LoRA through either option disables prompt scoring for the deployment. Requests using `prompt_logprobs` (including `0`) or `prompt_logprob_token_ids` receive a validation error. This restriction also applies to base-model requests because they can be batched with LoRA requests. Input embedding LoRA supports prompt scoring when `lm_head` LoRA is disabled.

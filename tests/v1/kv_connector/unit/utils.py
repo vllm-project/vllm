@@ -3,10 +3,10 @@
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import torch
@@ -24,6 +24,11 @@ from vllm.config import (
 )
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    contiguous_byte_ranges,
+    pair_shards,
+    serialize_layer_meta_tensors,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -33,6 +38,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # noqa
     ExampleConnector,
 )
+from vllm.model_executor.layers.mamba import mamba_utils
+from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -47,12 +56,14 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    ComponentSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheSpec,
     MambaSpec,
     ManagerConfig,
+    MultiComponentSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -61,9 +72,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
-        _RegionPairs,
         _RemoteStage,
     )
+    from vllm.forward_context import ForwardContext
 
 EOS_TOKEN_ID = 50256
 
@@ -209,21 +220,50 @@ def set_mtp_config(config: VllmConfig, num_lookahead: int = 1) -> None:
 
 def make_kv_cache_group(
     layer_names: list[str],
-    spec: KVCacheSpec,
+    layer: KVCacheSpec | KVCacheLayerConfig,
     manager_cls: type[SingleTypeKVCacheManager] | None = None,
     manager_config: ManagerConfig | None = None,
     **kwargs,
 ) -> KVCacheGroup:
-    """A group whose layers all share `spec`. Defaults to full attention,
-    or Mamba for a `MambaSpec`."""
+    """Group of layers sharing one spec (or layer config). Defaults to full
+    attention, or Mamba for a `MambaSpec`."""
+    if isinstance(layer, KVCacheLayerConfig):
+        assert manager_cls is None and manager_config is None
+        return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer), **kwargs)
     if manager_cls is None:
         manager_cls = (
-            MambaManager if isinstance(spec, MambaSpec) else FullAttentionManager
+            MambaManager if isinstance(layer, MambaSpec) else FullAttentionManager
         )
     if manager_config is None:
         manager_config = manager_cls.config()
-    layer = KVCacheLayerConfig(manager_config, spec)
-    return KVCacheGroup.from_layers({name: layer for name in layer_names}, **kwargs)
+    cfg = KVCacheLayerConfig(manager_config, layer)
+    return KVCacheGroup.from_layers({name: cfg for name in layer_names}, **kwargs)
+
+
+def make_kv_cache_group_from_specs(
+    specs: dict[str, KVCacheSpec],
+    manager_cls: type[SingleTypeKVCacheManager] | None = None,
+    manager_config: ManagerConfig | None = None,
+    **kwargs,
+) -> KVCacheGroup:
+    first = next(iter(specs.values()))
+    if manager_cls is None:
+        manager_cls = (
+            MambaManager if isinstance(first, MambaSpec) else FullAttentionManager
+        )
+    if manager_config is None:
+        manager_config = manager_cls.config()
+    layers = {
+        name: KVCacheLayerConfig(manager_config, spec) for name, spec in specs.items()
+    }
+    return KVCacheGroup.from_layers(layers, **kwargs)
+
+
+def KVCacheGroupSpec(layer_names, spec, **kwargs):
+    """Compat for pre-#61452 tests."""
+    if isinstance(spec, dict):
+        return make_kv_cache_group_from_specs(spec, **kwargs)
+    return make_kv_cache_group(list(layer_names), spec, **kwargs)
 
 
 def create_scheduler(
@@ -231,8 +271,13 @@ def create_scheduler(
     num_blocks: int = 10000,
     kv_cache_config: KVCacheConfig | None = None,
     hash_block_size: int | None = None,
+    scheduler_block_size: int | None = None,
 ) -> Scheduler | AsyncScheduler:
-    """Initialize Scheduler For Testing."""
+    """Initialize Scheduler For Testing.
+
+    `scheduler_block_size` defaults to `cache_config.block_size`; pass the LCM
+    of the group block sizes when they differ, as the engine does.
+    """
     block_size = vllm_config.cache_config.block_size
     if kv_cache_config is None:
         kv_cache_config = KVCacheConfig(
@@ -258,9 +303,9 @@ def create_scheduler(
     return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
-        block_size=block_size,
+        block_size=scheduler_block_size or block_size,
         hash_block_size=hash_block_size,
     )
 
@@ -400,6 +445,7 @@ class TestExampleConnector(ExampleConnector):
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
     ):
+        assert config.kv_transfer_config is not None
         self.name = config.kv_transfer_config.kv_connector_extra_config["name"]
         self._connector = ExampleConnector(config, role, kv_cache_config)
         self.call_record: dict[str, int] = defaultdict(int)
@@ -455,7 +501,7 @@ class TestExampleConnector(ExampleConnector):
         return attr
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class MockKVConfig:
     matched_tokens: int = 0
     is_async: bool = False
@@ -524,7 +570,9 @@ class MockKVConnector(KVConnectorBase_V1):
             metadata.requests.append({"req_id": req.req_id})
         return metadata
 
-    def start_load_kv(self, kv_caches, finished_req_ids):
+    def start_load_kv(
+        self, forward_context: "ForwardContext", **kwargs: object
+    ) -> None:
         pass
 
     def wait_for_layer_load(self, layer_name):
@@ -618,6 +666,10 @@ def make_nixl_scheduler(
     sched = object.__new__(NixlConnectorScheduler)
     sched._has_mamba = has_mamba
     sched._bounded_replay = bounded_replay
+    sched._mamba_checkpoint_backoff = False
+    sched._kv_cache_manager = SimpleNamespace(
+        get_state_checkpoint_tokens=lambda num_tokens: 0
+    )
     sched._is_hma_required = is_hma_required
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
@@ -642,7 +694,6 @@ def make_nixl_scheduler(
         sched._heartbeat_interval = kv_lease_duration // 6
         # Fields touched by build_connector_meta / request_finished:
         sched._reqs_need_recv = {}
-        sched._hisparse_host_blocks_to_recv = {}
         sched._reqs_need_send = {}
         sched._reqs_in_batch = set()
         sched._reqs_not_processed = set()
@@ -671,6 +722,7 @@ def make_nixl_push_scheduler(
     `NixlConnectorScheduler`) and carries push-specific state. Only the
     fields touched by the unit tests are populated.
     """
+    from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
@@ -695,6 +747,10 @@ def make_nixl_push_scheduler(
     sched.is_bidirectional_kv_xfer_enabled = is_bidirectional_kv_xfer_enabled
     sched._has_mamba = has_mamba
     sched._bounded_replay = False
+    sched._mamba_checkpoint_backoff = False
+    sched._kv_cache_manager = SimpleNamespace(
+        get_state_checkpoint_tokens=lambda num_tokens: 0
+    )
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
         mamba_enabled=has_mamba,
@@ -754,9 +810,12 @@ def make_moriio_writer(fake_worker: Any) -> Any:
     writer._scheduled_writes = defaultdict(int)
     writer._scheduled_layers = defaultdict(set)
     writer._sealed_writes = {}
+    writer._unconnected = set()
+    writer._transfer_states = {}
     writer._deferred_tasks = []
     writer._defer_timeout = 60.0
-    writer.ensure_worker_started = lambda: None
+    # Tests execute write tasks directly, without starting a background thread.
+    writer._write_worker_started = True
     return writer
 
 
@@ -775,52 +834,171 @@ def expand_strided_descs(strided_descs: np.ndarray) -> np.ndarray:
     return out
 
 
+def pair_remotes(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
+    """The remote region of each `(remote, local, group)` pair."""
+    return [remote for remote, _, _ in pairs]
+
+
+def pair_locals(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
+    """The local region of each `(remote, local, group)` pair."""
+    return [local for _, local, _ in pairs]
+
+
+def pair_groups(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
+    """The cache group of each `(remote, local, group)` pair."""
+    return [group for _, _, group in pairs]
+
+
 def region_pairs_by_index(
-    num_regions: int,
-    groups: Sequence[int] | None = None,
-    groups_match: bool = True,
-) -> "_RegionPairs":
-    """NIXL region pairs where peer region `i` pairs with local region `i`."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
-        _RegionPairs,
-    )
-
-    regions = list(range(num_regions))
-    return _RegionPairs(
-        remote=regions,
-        local=regions,
-        group=list(groups) if groups is not None else [0] * num_regions,
-        remote_regions=regions,
-        partner=regions,
-        groups_match=groups_match,
-    )
+    num_regions: int, groups: Sequence[int] | None = None
+) -> list[tuple[int, int, int]]:
+    """NIXL region pairs `(remote, local, group)` where peer region `i` pairs
+    with local region `i`."""
+    groups = list(groups) if groups is not None else [0] * num_regions
+    return [(i, i, groups[i]) for i in range(num_regions)]
 
 
-def remote_stage(
-    pairs: "_RegionPairs",
-    region_num_blocks: Sequence[int],
-    region_group_ids: Sequence[int] | None = None,
-    xfer_side_handles: dict[int, int] | None = None,
-) -> dict[int, "_RemoteStage"]:
-    """The stages of a PP=1 remote engine: one stage 0 pairing `pairs`.
-
-    `region_num_blocks` and `region_group_ids` describe the paired remote
-    regions; groups default to 0. `xfer_side_handles` maps remote TP rank to
-    its prepped dst handle."""
+def remote_stage(worker: Any, engine_id: str, pp_rank: int = 0) -> "_RemoteStage":
+    """The stage of a remote engine in `worker`, added empty if missing, for
+    fixtures to fill in what a handshake would."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         _RemoteStage,
     )
 
-    num_regions = len(pairs.remote_regions)
-    return {
-        0: _RemoteStage(
-            pp_rank=0,
-            pairs=pairs,
+    if not isinstance(getattr(worker, "_remote_stages", None), dict):
+        worker._remote_stages = {}
+    return worker._remote_stages.setdefault(engine_id, {}).setdefault(
+        pp_rank,
+        _RemoteStage(
+            pp_rank=pp_rank,
+            pairs=[],
             layers=[],
-            region_num_blocks=list(region_num_blocks),
-            region_group_ids=list(region_group_ids)
-            if region_group_ids is not None
-            else [0] * num_regions,
-            xfer_side_handles=dict(xfer_side_handles or {}),
+            region_num_blocks=[],
+        ),
+    )
+
+
+def transfer_kv(
+    src_spec: AttentionSpec,
+    src_caches: list[tuple[torch.Tensor, torch.Tensor]],
+    src_tp: int,
+    dst_spec: AttentionSpec,
+    dst_cache: tuple[torch.Tensor, torch.Tensor],
+    dst_tp: int,
+    dst_rank: int,
+) -> None:
+    """Pull one destination rank's KV from the source ranks, as a connector
+    would, through (raw bytes, logical [B, H, N, C] view) cache pairs.
+
+    Asserts both sides agree on the sources and every destination byte is
+    written exactly once."""
+    dst_raw, dst_view = dst_cache
+    written = 0
+    dst_views = dst_spec.slice_for_tp_transfer(dst_view)
+    for src_rank, (src_raw, src_view) in enumerate(src_caches):
+        src_views = src_spec.slice_for_tp_transfer(src_view)
+        ranges = contiguous_byte_ranges(
+            pair_shards(
+                dst_views, dst_tp, dst_rank, src_views, src_tp, receiving=True
+            ).get(src_rank, [])
         )
-    }
+        sent = contiguous_byte_ranges(
+            pair_shards(
+                src_views, src_tp, src_rank, dst_views, dst_tp, receiving=False
+            ).get(dst_rank, [])
+        )
+        assert sorted(ranges) == sorted((dst, src, size) for src, dst, size in sent)
+        for dst_off, src_off, size in ranges:
+            dst_raw[dst_off : dst_off + size] = src_raw[src_off : src_off + size]
+            written += size
+    assert written == dst_raw.numel()
+
+
+def rank_kv_heads(tp_rank: int, tp_size: int, total_num_kv_heads: int) -> range:
+    """KV heads vLLM places on a TP rank; ranks beyond the head count replicate."""
+    if tp_size <= total_num_kv_heads:
+        per_rank = total_num_kv_heads // tp_size
+        return range(tp_rank * per_rank, (tp_rank + 1) * per_rank)
+    head = tp_rank * total_num_kv_heads // tp_size
+    return range(head, head + 1)
+
+
+def _mamba_layer_spec(layer_cls: Any):
+    def build(*, conv_dim: int = 0, **kwargs) -> MambaSpec:
+        spec, layout = MambaSpec(**kwargs), "SD" if conv_dim else "DS"
+        with (
+            patch.object(MambaBase, "get_kv_cache_spec", return_value=spec),
+            patch.object(mamba_utils, "get_conv_state_layout", return_value=layout),
+        ):
+            return layer_cls.get_kv_cache_spec(MagicMock(spec=layer_cls), None)
+
+    return build
+
+
+# What a Mamba2 or GDN layer's `get_kv_cache_spec` makes of a
+# `MambaSpec(**kwargs)` page, with the conv state's `dim` at `conv_dim`: 0 for
+# (dim, state_len), 1 for (state_len, dim).
+mamba2_spec = _mamba_layer_spec(MambaMixer2)
+gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
+
+
+def remote_layer_spec(
+    spec: KVCacheSpec,
+    tp_size: int,
+    remote_tp_size: int,
+    remote_num_kv_heads: int | None = None,
+) -> KVCacheSpec:
+    """`spec` of a rank at `tp_size`, as a rank at `remote_tp_size` of the
+    same model holds it, with `remote_num_kv_heads` KV heads if given."""
+    if isinstance(spec, AttentionSpec):
+        heads = remote_num_kv_heads or spec.num_kv_heads
+        slots = spec.num_head_slots and spec.num_head_slots * heads // spec.num_kv_heads
+        return replace(spec, num_kv_heads=heads, num_head_slots=slots)
+    if isinstance(spec, mamba_utils.ConvComponentSpec):
+        parts = ((name, size * tp_size // remote_tp_size) for name, size in spec.parts)
+        return replace(spec, parts=tuple(parts))
+    if isinstance(spec, MultiComponentSpec) and spec.component_specs:
+        components = tuple(
+            (name, remote_layer_spec(component, tp_size, remote_tp_size))
+            for name, component in spec.component_specs
+        )
+        return replace(spec, component_specs=components, page_size_padded=None)
+    if isinstance(spec, ComponentSpec):
+        return replace(spec, num_heads=spec.num_heads * tp_size // remote_tp_size)
+    return spec
+
+
+def fake_remote_layer_meta_tensors(worker, meta, regions, remote_tp_size: int) -> None:
+    """Give `meta` the views a remote would advertise, where it has none:
+    those of the same model at `remote_tp_size` in blocks of the remote's
+    size, with `worker._fake_remote_kv_heads` KV heads if set. A worker that
+    registered no caches gets its own views too."""
+    from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        _is_ssm_spec,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+
+    tp_size = worker.transfer_tp_size
+    layout = KVCacheLayout[meta.kv_cache_layout].layer_view_order
+    # Remote blocks per block of ours.
+    ratio = 1
+    if isinstance(worker.transfer_topo, TransferTopology):
+        ratio = worker.transfer_topo.block_size_ratio(meta.block_size)
+    heads = getattr(worker, "_fake_remote_kv_heads", {}).get(meta.engine_id, {})
+    for local, group in regions:
+        name = worker.region_members[local][0]
+        own_spec = worker._layer_specs[name]
+        block_len = worker.block_len_per_layer[local]
+        if name not in worker._layer_views:
+            own = KVCacheLayout[worker.kv_cache_layout].layer_view_order
+            block = worker._transfer_block(own_spec, group, block_len, own)
+            worker._layer_views[name] = (own_spec.slice_for_tp_transfer(block), True)
+        spec = remote_layer_spec(own_spec, tp_size, remote_tp_size, heads.get(name))
+        if not _is_ssm_spec(worker._group_spec_types[group]):
+            spec = replace(spec, block_size=spec.block_size // ratio)
+            block_len //= ratio
+        block = worker._transfer_block(spec, group, block_len, layout)
+        meta.layer_meta_tensors.setdefault(
+            name, serialize_layer_meta_tensors(spec.slice_for_tp_transfer(block))
+        )
