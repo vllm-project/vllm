@@ -1138,9 +1138,13 @@ def unified_attention(
     # XPU warps are 16 lanes). XPU keeps short spec-decode verify batches on
     # the 3D split-K path, which is faster for them. SM12x uses the 4-warp launch
     # for full attention over a quantized KV cache; shorter queries and
-    # unquantized caches can be slower with it.
+    # unquantized caches can be slower with it. BLOCK_M=32 also halves the grid,
+    # so SM12x needs enough query rows (tokens x query heads on this rank) to fill
+    # the SMs: a 170-SM RTX 5090 is slower below ~12k rows (few heads per rank,
+    # e.g. under tensor parallelism) and faster from there on.
     is_xpu = current_platform.is_xpu()
     is_sm100 = current_platform.is_device_capability_family(100)
+    num_query_rows = q.shape[0] * num_query_heads
     tuned_large_head = (
         head_size == 256
         # Preserve batch invariance between single- and multi-query calls.
@@ -1155,6 +1159,7 @@ def unified_attention(
                 and kv_quant_mode != KVQuantMode.NONE
                 and max_seqlen_q >= 512
                 and window_size[0] < 0
+                and num_query_rows >= 72 * current_platform.num_compute_units()
             )
         )
     )
