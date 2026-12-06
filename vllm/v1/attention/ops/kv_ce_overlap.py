@@ -1,20 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Overlap DCP prefill KV all-gathers behind attention using zero-SM copy engines.
+"""Overlap DCP prefill KV all-gathers behind post-attention work using zero-SM
+copy engines.
 
-While layer `l` attends, an auxiliary stream (`side`) and a dedicated zero-SM
-hardware copy-engine stream (`copy_stream`) prepare layer `l + 1`'s gathered
-context in an alternating ping-pong region over peer-mapped symmetric memory:
+Right after layer `l` finishes attention, an auxiliary stream (`side`) and a
+dedicated zero-SM hardware copy-engine stream (`copy_stream`) prepare layer
+`l + 1`'s gathered context in a single reused context region over peer-mapped
+symmetric memory, overlapping with `o_proj`, MoE, and the next layer's
+projections:
 
 - **Compressed wire & local staging**: raw `fp8_ds_mla` rows (656 B) travel
   over symmetric memory and upconvert on the receiver; new chunk rows already
   held by every rank are staged locally (`stage_new_rows`) and never cross the
   wire twice.
 - **Zero-SM conflict-free ring pull & multi-stream pipeline**: peers are pulled
-  in staggered ring order (`pull_order`) on `copy_stream` immediately after
-  `HEAD_READY`, eliminating `(world - 1)`-to-1 NVLink incast while `side`
-  overlaps own-slot upconversion and pipelines per-peer upconverts behind
-  per-peer CUDA events (falling back to a batched fast path at short contexts).
+  in staggered ring order (`pull_order`) on `copy_stream` via
+  `ops.swap_blocks_batch` immediately after `HEAD_READY`, eliminating
+  `(world - 1)`-to-1 NVLink incast while `side` overlaps own-slot upconversion
+  and pipelines per-peer upconverts behind per-peer CUDA events (falling back
+  to a batched fast path at short contexts).
+- **Single context region & post-attention fence**: starting `l + 1` after
+  layer `l`'s attention (with a main->`side` event fence) lets all layers reuse
+  one gathered context region safely, halving gathered workspace memory.
 - **Deferred two-channel barriers & deterministic planning**: `HEAD_DONE` is
   deferred until the next pack (`head_done_owed`) so no SM-blocking barrier sits
   on `join()`. Every rank derives the same `KVCEOverlapPlan` from
@@ -48,7 +55,6 @@ from vllm.v1.attention.ops.cp_common import (
     symm_mem_available,
 )
 from vllm.v1.attention.ops.cuda_direct import (
-    CopyList,
     DirectKernel,
     Int32Table,
     KernelLaunch,
@@ -127,11 +133,56 @@ def chunk_copies(
     return chunks
 
 
-def head_chunks(copies: list[tuple[int, int, int]], row_bytes: int) -> list[CopyList]:
+@dataclass(frozen=True, slots=True)
+class CopyBatch:
+    """Cached CPU int64 pointer/size tensors for `ops.swap_blocks_batch`.
+
+    Constructed from `(destination, source, bytes)` tuples; empty copies are
+    dropped.
+    """
+
+    src_ptrs: torch.Tensor
+    dst_ptrs: torch.Tensor
+    sizes: torch.Tensor
+    nbytes: int
+
+    @property
+    def count(self) -> int:
+        return int(self.sizes.numel())
+
+
+def make_copy_batch(copies: list[tuple[int, int, int]]) -> CopyBatch:
+    """Build a cached CPU int64 `CopyBatch` from `(dst, src, size)` tuples."""
+    non_empty = [copy for copy in copies if copy[2] > 0]
+    if not non_empty:
+        empty = torch.empty(0, dtype=torch.int64)
+        return CopyBatch(empty, empty, empty, 0)
+    dsts, srcs, sizes = zip(*non_empty)
+    return CopyBatch(
+        src_ptrs=torch.tensor(srcs, dtype=torch.int64),
+        dst_ptrs=torch.tensor(dsts, dtype=torch.int64),
+        sizes=torch.tensor(sizes, dtype=torch.int64),
+        nbytes=sum(sizes),
+    )
+
+
+def submit_copy_batch(batch: CopyBatch) -> None:
+    """Submit a cached copy batch on the current stream via `swap_blocks_batch`."""
+    if batch.count == 0:
+        return
+    ops.swap_blocks_batch(
+        batch.src_ptrs,
+        batch.dst_ptrs,
+        batch.sizes,
+        is_src_access_order_any=False,
+    )
+
+
+def head_chunks(copies: list[tuple[int, int, int]], row_bytes: int) -> list[CopyBatch]:
     """A head's `(destination, source, bytes)` copies as the chunks it issues: of
     at most `COPY_CHUNK_BYTES`, cut at rows of `row_bytes` (`chunk_copies`)."""
     chunks = chunk_copies(copies, COPY_CHUNK_BYTES, row_bytes)
-    return [CopyList(chunk) for chunk in chunks]
+    return [make_copy_batch(chunk) for chunk in chunks]
 
 
 def dcp_min_shard_rows(seq_len: int, dcp_size: int, interleave: int) -> int:
@@ -216,8 +267,8 @@ def build_kv_ce_overlap_plan(
         return None, "no_context"
     if shard_rows > shard_capacity:
         return None, "shard_capacity"
-    if 2 * dcp_size * shard_rows > gathered_capacity:
-        return None, "two_layers_do_not_fit"
+    if dcp_size * shard_rows > gathered_capacity:
+        return None, "gathered_capacity"
     return KVCEOverlapPlan(shard_rows, head_rows, context_start), "planned"
 
 
@@ -285,20 +336,20 @@ Span = tuple[int, int, "torch.Tensor | None"]
 @dataclass
 class _WholeHead:
     """A whole head's calls for one step: the same for every layer but for its
-    cache and its region."""
+    cache."""
 
     # This rank's rows: where they go in the buffer peers read, and in its slot
-    # of either region; each with the tensor holding its first row.
+    # of the gathered region; each with the tensor holding its first row.
     wire: list[tuple[torch.Tensor, torch.Tensor | None]]
-    slot: tuple[list[torch.Tensor], list[torch.Tensor]]
+    slot: list[torch.Tensor]
     # Every peer's rows, in chunks (`head_chunks`).
-    chunks: list[CopyList]
-    # The whole-slot upconverts into either region.
-    runs: tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]
-    # Per-peer copy lists and upconvert runs in staggered `pull_order` for the
+    chunks: list[CopyBatch]
+    # The whole-slot upconverts into the gathered region.
+    runs: list[tuple[Any, ...]]
+    # Per-peer copy batches and upconvert runs in staggered `pull_order` for the
     # 2-stream (copy_stream + side) pipeline.
-    peer_copies: list[list[CopyList]]
-    peer_runs: tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]
+    peer_copies: list[list[CopyBatch]]
+    peer_runs: list[tuple[Any, ...]]
     pipelined: bool
 
 
@@ -308,7 +359,7 @@ class _Step:
     __slots__ = (
         "plan",
         "chunks",
-        "regions",
+        "region_ptr",
         "slot",
         "checked",
         "head",
@@ -319,14 +370,14 @@ class _Step:
         self,
         plan: KVCEOverlapPlan,
         chunks: list[Any],
-        regions: tuple[int, int],
+        region_ptr: int,
         slot: int = 0,
     ) -> None:
         self.plan = plan
         # Every position's chunk, checked when planned.
         self.chunks = chunks
-        # The address of either region's first row.
-        self.regions = regions
+        # Address of the reused gathered region's first row.
+        self.region_ptr = region_ptr
         # The plan word of the step, and whether the ranks' words were compared.
         self.slot = slot
         self.checked = False
@@ -680,7 +731,7 @@ class KVCEOverlap(DCPCopyEngineBase):
 
     def _allocate_wire(self) -> None:
         """Allocate symmetric `own_wire` and per-peer paged staging buffers."""
-        rows = -(-self.gathered_capacity // (2 * self.world_size))
+        rows = -(-self.gathered_capacity // self.world_size)
         rows = -(-rows // STAGE_BLOCK) * STAGE_BLOCK
         self.wire_rows = rows
         self.own_wire = symm_mem.empty(
@@ -697,19 +748,13 @@ class KVCEOverlap(DCPCopyEngineBase):
     def shard_view(self, shard_rows: int) -> torch.Tensor:
         return self.shard[:shard_rows]
 
-    def _region(self, position: int, shard_rows: int) -> torch.Tensor:
-        """Adjacent layers alternate so one can be read while the next arrives."""
-        rows = self.world_size * shard_rows
-        start = (position % 2) * rows
-        return self.gathered[start : start + rows]
+    def _region(self, shard_rows: int) -> torch.Tensor:
+        """The single gathered context region reused across layers."""
+        return self.gathered[: self.world_size * shard_rows]
 
     def serial_region(self, chunk: Any) -> torch.Tensor:
         """The gathered view of a layer that takes the serial all-gather."""
-        shard_rows = int(chunk.chunk_tot_seqlen)
-        # `join` dropped a plan that does not serve the chunk.
-        if self.plan is None or self.position is None:
-            return self.gathered[: self.world_size * shard_rows]
-        return self._region(self.position, shard_rows)
+        return self._region(int(chunk.chunk_tot_seqlen))
 
     def begin_layer(
         self,
@@ -829,15 +874,9 @@ class KVCEOverlap(DCPCopyEngineBase):
         on the current stream together with the plan word the ranks compare."""
         self.plan = plan
         world, shard_rows = self.world_size, plan.shard_rows
-        region_bytes = world * shard_rows * self.row_bytes
         self.plan_count += 1
         slot = self.plan_count % PLAN_SLOTS
-        self.step = _Step(
-            plan,
-            chunks,
-            (self.gathered_ptr, self.gathered_ptr + region_bytes),
-            slot,
-        )
+        self.step = _Step(plan, chunks, self.gathered_ptr, slot)
         values = [
             *plan_hash(plan.digest()),
             plan.head_rows,
@@ -873,11 +912,13 @@ class KVCEOverlap(DCPCopyEngineBase):
         self._pay_head_done("main", scheduled)
 
     def start_next(self) -> None:
-        """Start the next layer's head rows; call right before attention launches.
+        """Start the next layer's head rows; call right after attention launches.
 
-        The next layer is always in this forward: the learned order ends at a
-        forward's last layer, and every layer's chunk was checked against the
-        plan when the forward was planned.
+        Recording `fence` on the main stream after attention ensures the single
+        gathered context region is no longer read before the next layer writes
+        into it. The next layer is always in this forward: the learned order
+        ends at a forward's last layer, and every layer's chunk was checked
+        against the plan when the forward was planned.
         """
         step, position = self.step, self.position
         if step is None or position is None:
@@ -909,19 +950,18 @@ class KVCEOverlap(DCPCopyEngineBase):
                     channel=CHANNEL_HEAD_DONE, timeout_ms=BARRIER_TIMEOUT_MS
                 )
                 self.head_done_owed = False
-            self._fp8_head(self.layers[name].kv_cache, chunk, position, plan)
+            self._fp8_head(self.layers[name].kv_cache, chunk, plan)
         finally:
             torch.cuda.set_stream(main)
         # No barrier follows the head copies; see module doc.
         self.head_done_owed = True
         self.pending = _Pending(name, position)
 
-    def _copy(self, chunks: list[CopyList]) -> None:
+    def _copy(self, chunks: list[CopyBatch]) -> None:
         """Enqueue a head's copies on the current (auxiliary) stream, one call per
         chunk."""
-        stream = current_stream().cuda_stream
         for chunk in chunks:
-            self.driver.memcpy_list(chunk, stream)
+            submit_copy_batch(chunk)
 
     def _fp8_spans(self, plan: KVCEOverlapPlan) -> list[list[Span]]:
         """Per rank, the shard rows `(begin, end, source offset)` a whole head
@@ -1004,31 +1044,22 @@ class KVCEOverlap(DCPCopyEngineBase):
             plan = step.plan
             me, shard_rows = self.rank, plan.shard_rows
             spans = self._fp8_spans(plan)
-            regions = [self._region(parity, shard_rows) for parity in (0, 1)]
+            region = self._region(shard_rows)
             first = me * shard_rows
             own = spans[me]
             pipelined = plan.head_rows >= PIPELINE_MIN_ROWS and len(self.pull_order) > 1
             peer_copies = [
-                [CopyList(c)] if c else []
+                [make_copy_batch(c)] if c else []
                 for peer in self.pull_order
                 for c in (self._peer_span_copies(spans, peer),)
             ]
             head = step.head = _WholeHead(
                 [(self.own_wire[begin:end], starts) for begin, end, starts in own],
-                (
-                    [regions[0][first + b : first + e] for b, e, _ in own],
-                    [regions[1][first + b : first + e] for b, e, _ in own],
-                ),
+                [region[first + b : first + e] for b, e, _ in own],
                 head_chunks(self._span_copies(spans), KV_ENTRY_BYTES),
-                (
-                    self._slot_runs(regions[0], shard_rows),
-                    self._slot_runs(regions[1], shard_rows),
-                ),
+                self._slot_runs(region, shard_rows),
                 peer_copies,
-                (
-                    self._peer_runs(regions[0], shard_rows),
-                    self._peer_runs(regions[1], shard_rows),
-                ),
+                self._peer_runs(region, shard_rows),
                 pipelined,
             )
         return head
@@ -1037,7 +1068,6 @@ class KVCEOverlap(DCPCopyEngineBase):
         self,
         kv_cache: torch.Tensor,
         chunk: Any,
-        position: int,
         plan: KVCEOverlapPlan,
     ) -> None:
         """The whole head: each rank's old and padding rows. The caller owes
@@ -1058,29 +1088,30 @@ class KVCEOverlap(DCPCopyEngineBase):
         driver.record(self.copy_ready, side_h)
         driver.wait_event(copy_h, self.copy_ready)
         upconvert = ops.cp_gather_and_upconvert_fp8_kv_cache
-        parity = position % 2
+        torch.cuda.set_stream(self.copy_stream)
         if head.pipelined:
             for peer_idx, peer_chunks in enumerate(head.peer_copies):
-                for copy_list in peer_chunks:
-                    driver.memcpy_list(copy_list, copy_h)
+                for batch in peer_chunks:
+                    submit_copy_batch(batch)
                 driver.record(self.peer_events[peer_idx], copy_h)
-            for slot, (_, starts) in zip(head.slot[parity], head.wire):
-                upconvert(kv_cache, slot, table, starts_at, 1, starts)
-            for peer_idx, run in enumerate(head.peer_runs[parity]):
+        else:
+            for batch in head.chunks:
+                submit_copy_batch(batch)
+            if self.peer_events:
+                driver.record(self.peer_events[0], copy_h)
+        torch.cuda.set_stream(self.side)
+        for slot, (_, starts) in zip(head.slot, head.wire):
+            upconvert(kv_cache, slot, table, starts_at, 1, starts)
+        if head.pipelined:
+            for peer_idx, run in enumerate(head.peer_runs):
                 driver.wait_event(side_h, self.peer_events[peer_idx])
                 upconvert(*run)
         else:
-            for copy_list in head.chunks:
-                driver.memcpy_list(copy_list, copy_h)
-            if self.peer_events:
-                driver.record(self.peer_events[0], copy_h)
-            for slot, (_, starts) in zip(head.slot[parity], head.wire):
-                upconvert(kv_cache, slot, table, starts_at, 1, starts)
             if self.peer_events:
                 driver.wait_event(side_h, self.peer_events[0])
             # Every peer's whole slot: the copies miss only the rows the staging
             # writes after this head.
-            for run in head.runs[parity]:
+            for run in head.runs:
                 upconvert(*run)
 
     def stage_new_rows(
@@ -1137,7 +1168,7 @@ class KVCEOverlap(DCPCopyEngineBase):
             # Every rank's rows, upconverted straight into its slot range.
             launch, step = self.stage_launch, self.step
             assert launch is not None and step is not None
-            launch.set("region_ptr", step.regions[pending.position % 2])
+            launch.set("region_ptr", step.region_ptr)
             launch(side, self.stage_grid, self.world_size)
         finally:
             torch.cuda.set_stream(main)
@@ -1252,7 +1283,7 @@ class KVCEOverlap(DCPCopyEngineBase):
             # The new rows never reached the region: the layer gathers serially.
             self._serial(scheduled)
             return None
-        return self._region(pending.position, plan.shard_rows)
+        return self._region(plan.shard_rows)
 
 
 @functools.cache

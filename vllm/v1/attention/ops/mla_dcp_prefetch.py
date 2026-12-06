@@ -12,8 +12,9 @@ into an alternating ping-pong region over peer-mapped symmetric memory:
   `fp8_e5m2` -> BF16/FP16), saving ~43–50% NVLink traffic on quantized caches.
 - **Zero-SM conflict-free ring pull & 2-stream pipeline**: `HEAD_READY` fires
   right after packing `own_wire`; `copy_stream` pulls peers in staggered
-  `pull_order` while `side` overlaps local self-copy/own-slot dequantization and
-  pipelines per-peer dequantizations when `toks >= PIPELINE_MIN_ROWS`.
+  `pull_order` via `ops.swap_blocks_batch` while `side` overlaps local
+  self-copy/own-slot dequantization and pipelines per-peer dequantizations when
+  `toks >= PIPELINE_MIN_ROWS`.
 - **Race-free historical reads**: local cache reads stop at each request's exact
   historical row count on this rank so `update_kv_cache` on layer `l + 1` is
   never raced even for unaligned context lengths under breakable CUDA graphs.
@@ -40,7 +41,6 @@ from vllm.v1.attention.ops.cp_common import (
     symm_mem_available,
 )
 from vllm.v1.attention.ops.cuda_direct import (
-    CopyList,
     DirectKernel,
     Int32Table,
     OnStream,
@@ -52,10 +52,13 @@ from vllm.v1.attention.ops.kv_ce_overlap import (
     PIPELINE_MIN_ROWS,
     PLAN_SLOTS,
     STAGE_BLOCK,
+    CopyBatch,
     DCPCopyEngineBase,
     LayerOrder,
     head_chunks,
+    make_copy_batch,
     plan_hash,
+    submit_copy_batch,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -168,9 +171,9 @@ class _PendingItem:
 
 @dataclass(slots=True)
 class _ChunkCopyPlan:
-    peer_chunks: list[CopyList]
-    own_copy: CopyList | None
-    peer_copies: list[CopyList]
+    peer_chunks: list[CopyBatch]
+    own_copy: CopyBatch | None
+    peer_copies: list[CopyBatch]
     pipelined: bool
 
 
@@ -517,11 +520,11 @@ class ChunkedDCPKVPrefetch(DCPCopyEngineBase):
                 )
                 for peer in self.pull_order
             ]
-            own_copy = CopyList(
+            own_copy = make_copy_batch(
                 [(region_ptr + self.rank * nbytes, self.own_wire_ptr, nbytes)]
             )
             built = _ChunkCopyPlan(
-                peer_chunks=[CopyList(copies)] if copies else [],
+                peer_chunks=[make_copy_batch(copies)] if copies else [],
                 own_copy=own_copy,
                 peer_copies=[],
                 pipelined=False,
@@ -541,7 +544,7 @@ class ChunkedDCPKVPrefetch(DCPCopyEngineBase):
             built = _ChunkCopyPlan(
                 peer_chunks=head_chunks(per_peer, self.wire_row_bytes),
                 own_copy=None,
-                peer_copies=[CopyList([entry]) for entry in per_peer],
+                peer_copies=[make_copy_batch([entry]) for entry in per_peer],
                 pipelined=pipelined,
             )
         step.copy_cache[key] = built
@@ -693,24 +696,28 @@ class ChunkedDCPKVPrefetch(DCPCopyEngineBase):
             driver.record(self.copy_ready, side_h)
             driver.wait_event(copy_h, self.copy_ready)
             if self.cache_kind == "unquantized":
-                for copy_list in copy_plan.peer_chunks:
-                    driver.memcpy_list(copy_list, copy_h)
+                torch.cuda.set_stream(self.copy_stream)
+                for batch in copy_plan.peer_chunks:
+                    submit_copy_batch(batch)
                 if self.peer_events:
                     driver.record(self.peer_events[0], copy_h)
+                torch.cuda.set_stream(self.side)
                 if copy_plan.own_copy is not None:
-                    driver.memcpy_list(copy_plan.own_copy, side_h)
+                    submit_copy_batch(copy_plan.own_copy)
                 if self.peer_events:
                     driver.wait_event(side_h, self.peer_events[0])
             else:
+                torch.cuda.set_stream(self.copy_stream)
                 if copy_plan.pipelined:
-                    for peer_idx, copy_list in enumerate(copy_plan.peer_copies):
-                        driver.memcpy_list(copy_list, copy_h)
+                    for peer_idx, batch in enumerate(copy_plan.peer_copies):
+                        submit_copy_batch(batch)
                         driver.record(self.peer_events[peer_idx], copy_h)
                 else:
-                    for copy_list in copy_plan.peer_chunks:
-                        driver.memcpy_list(copy_list, copy_h)
+                    for batch in copy_plan.peer_chunks:
+                        submit_copy_batch(batch)
                     if self.peer_events:
                         driver.record(self.peer_events[0], copy_h)
+                torch.cuda.set_stream(self.side)
                 self.slot_writer.write(
                     side_h, 0, [i * toks for i in range(self.world_size + 1)]
                 )

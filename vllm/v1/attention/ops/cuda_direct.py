@@ -8,8 +8,8 @@ thread's time is the step time, and a tensor operation or a Triton launch spends
 tens of microseconds on its arguments before anything reaches the device. Here the
 same work is one driver call on addresses that were computed once:
 
-* `CudaDriver`: copies between device addresses (`CopyList`), events, stream
-  memory operations (`Int32Table`), fills and readbacks.
+* `CudaDriver`: events, stream memory operations (`Int32Table`), fills, readbacks
+  and direct kernel launches.
 * `DirectKernel`: a Triton kernel compiled and loaded once, when its owner is
   built, and then launched with `cuLaunchKernel` from a parameter block that is
   only edited in place. Where a kernel's build cannot be driven this way, the
@@ -51,37 +51,6 @@ class _MemOpParams(ctypes.Union):
     _fields_ = [("write_value", _MemOpWriteValue), ("pad", ctypes.c_uint64 * 6)]
 
 
-class _MemLocation(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
-
-
-class _MemcpyAttributes(ctypes.Structure):
-    """`CUmemcpyAttributes`."""
-
-    _fields_ = [
-        ("src_access_order", ctypes.c_int),
-        ("src_loc_hint", _MemLocation),
-        ("dst_loc_hint", _MemLocation),
-        ("flags", ctypes.c_uint),
-    ]
-
-
-class CopyList:
-    """`(destination, source, bytes)` copies of device addresses with the driver's
-    argument arrays built once; empty copies are dropped."""
-
-    __slots__ = ("copies", "count", "destinations", "sources", "sizes", "nbytes")
-
-    def __init__(self, copies: list[tuple[int, int, int]]) -> None:
-        self.copies = [copy for copy in copies if copy[2] > 0]
-        self.count = count = len(self.copies)
-        self.nbytes = sum(size for _, _, size in self.copies)
-        destinations, sources, sizes = zip(*self.copies) if count else ((), (), ())
-        self.destinations = (ctypes.c_uint64 * count)(*destinations)
-        self.sources = (ctypes.c_uint64 * count)(*sources)
-        self.sizes = (ctypes.c_size_t * count)(*sizes)
-
-
 class CudaDriver:
     """The CUDA driver calls the overlaps issue themselves on raw handles. Each is
     one driver call, with none of the per-call work of a tensor operation."""
@@ -89,14 +58,12 @@ class CudaDriver:
     NOT_READY = 600
     EVENT_DISABLE_TIMING = 0x2
     OP_WRITE_VALUE_32 = 2
-    SRC_ACCESS_ORDER_STREAM = 0x1
 
     def __init__(self) -> None:
         driver = ctypes.CDLL("libcuda.so.1")
         handle, u64, size = ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t
         uint = ctypes.c_uint
         signatures: dict[str, list[Any]] = {
-            "cuMemcpyAsync": [u64, u64, size, handle],
             "cuStreamBatchMemOp_v2": [handle, uint, handle, uint],
             "cuEventCreate": [ctypes.POINTER(handle), uint],
             "cuEventRecord": [handle, handle],
@@ -109,7 +76,6 @@ class CudaDriver:
         for name, argtypes in signatures.items():
             function = getattr(driver, name)
             function.argtypes, function.restype = argtypes, ctypes.c_int
-        self._memcpy = driver.cuMemcpyAsync
         self._batch_mem_op = driver.cuStreamBatchMemOp_v2
         self._event_create = driver.cuEventCreate
         self._record = driver.cuEventRecord
@@ -123,15 +89,6 @@ class CudaDriver:
         if self._param_info is not None:
             self._param_info.argtypes = [handle, size] + [ctypes.POINTER(size)] * 2
             self._param_info.restype = ctypes.c_int
-        # One call for several copies, where the driver has it (CUDA 13).
-        self._memcpy_batch = getattr(driver, "cuMemcpyBatchAsync_v2", None)
-        if self._memcpy_batch is not None:
-            self._memcpy_batch.argtypes = [handle] * 3 + [size] + [handle] * 2
-            self._memcpy_batch.argtypes += [size, handle]
-            self._memcpy_batch.restype = ctypes.c_int
-            self._attributes = _MemcpyAttributes(self.SRC_ACCESS_ORDER_STREAM)
-            self._attributes_ref = ctypes.byref(self._attributes)
-            self._attribute_index = (size * 1)(0)
 
     @staticmethod
     def check(result: int) -> None:
@@ -157,30 +114,6 @@ class CudaDriver:
             return False
         self.check(result)
         return True
-
-    def memcpy_list(self, copies: CopyList, stream: int) -> None:
-        """Enqueue the copies on `stream`, which access their sources in stream
-        order: one driver call where the driver takes a batch."""
-        count = copies.count
-        if count == 0:
-            return
-        if count > 1 and self._memcpy_batch is not None:
-            result = self._memcpy_batch(
-                copies.destinations,
-                copies.sources,
-                copies.sizes,
-                count,
-                self._attributes_ref,
-                self._attribute_index,
-                1,
-                stream,
-            )
-            if result == 0:
-                return
-            # A rejected batch enqueued nothing: copy one by one from now on.
-            self._memcpy_batch = None
-        for destination, source, size in copies.copies:
-            self.check(self._memcpy(destination, source, size, stream))
 
     def fill(self, address: int, byte: int, nbytes: int, stream: int) -> None:
         """Set `nbytes` of device memory to `byte` in stream order."""
