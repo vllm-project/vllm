@@ -8,7 +8,7 @@ import pytest
 import pytest_asyncio
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from transformers import LlamaConfig, TokenizersBackend
+from transformers import GptOssConfig, LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_video_url
@@ -137,6 +137,29 @@ def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat
             )
             assert response.status_code == 200, response.text
             assert response.json()["token_ids"][-1] == expected
+
+
+def test_harmony_render_rejects_input_over_pre_tokenization_limit(local_chat_model):
+    GptOssConfig(architectures=["GptOssForCausalLM"]).save_pretrained(local_chat_model)
+    max_model_len = 128
+    sentence = "Please summarize this short paragraph. "
+    content = sentence * (max_model_len * 128 // len(sentence) + 1)
+    requests = (
+        (
+            "v1/chat/completions/render",
+            {"messages": [{"role": "user", "content": content}]},
+        ),
+        ("v1/responses/render", {"input": content}),
+        ("v1/responses/render", {"input": content, "truncation": "auto"}),
+    )
+
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--max-model-len", str(max_model_len)]
+    ) as server:
+        for route, request in requests:
+            response = httpx.post(server.url_for(route), json=request, timeout=10)
+            assert response.status_code == 400, response.text
+            assert "Harmony prompt exceeds the" in response.json()["error"]["message"]
 
 
 @pytest.mark.parametrize(

@@ -707,7 +707,7 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     monkeypatch.setattr(renderer.renderer, "get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
-        lambda messages: [1],
+        lambda messages, *, budget: [1],
     )
     request = ResponsesRequest(
         input="next",
@@ -738,7 +738,7 @@ async def test_online_renderer_applies_responses_token_budget_to_harmony_prompt(
     renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
-        lambda messages: [1, 2, 3, 4, 5, 6],
+        lambda messages, *, budget: [1, 2, 3, 4, 5, 6],
     )
     request = ResponsesRequest(
         input="hello",
@@ -767,7 +767,7 @@ async def test_online_renderer_renders_harmony_continuation_with_call_linkage(
     renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
-        lambda messages: [1],
+        lambda messages, *, budget: [1],
     )
     previous_messages = [
         OpenAIHarmonyMessage.from_role_and_content(Role.USER, "first"),
@@ -856,7 +856,7 @@ async def test_online_renderer_preserves_missing_harmony_builtin_tool_behavior(
     renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
-        lambda messages: [1],
+        lambda messages, *, budget: [1],
     )
     request = ResponsesRequest(
         input="search",
@@ -1120,12 +1120,16 @@ class TestInitializeToolSessions:
 
     @pytest.mark.asyncio
     @pytest.mark.cpu_test
-    @pytest.mark.parametrize("data_parallel_rank", [None, 0, 3])
+    @pytest.mark.parametrize(
+        ("data_parallel_rank", "oversized_tool_output"),
+        [(None, False), (0, False), (3, False), (None, True)],
+    )
     async def test_harmony_tool_followup_preserves_render_params(
         self,
         serving_responses_instance,
         monkeypatch: pytest.MonkeyPatch,
         data_parallel_rank,
+        oversized_tool_output,
     ):
         class ToolCallingHarmonyContext(HarmonyContext):
             def __init__(self):
@@ -1141,6 +1145,12 @@ class TestInitializeToolSessions:
 
             async def call_tool(self):
                 self._needs_tool_call = False
+                if oversized_tool_output:
+                    return [
+                        OpenAIHarmonyMessage.from_role_and_content(
+                            Role.TOOL, "A document excerpt. " * 24
+                        )
+                    ]
                 return []
 
             def append_tool_output(self, output) -> None:
@@ -1153,10 +1163,11 @@ class TestInitializeToolSessions:
         serving_responses_instance.engine_client.generate.side_effect = (
             lambda *args, **kwargs: generate_output()
         )
-        monkeypatch.setattr(
-            "vllm.renderers.online_renderer.render_for_completion",
-            lambda messages: [1, 2, 3, 4],
-        )
+        if not oversized_tool_output:
+            monkeypatch.setattr(
+                "vllm.renderers.online_renderer.render_for_completion",
+                lambda messages, *, budget: [1, 2, 3, 4],
+            )
         online_renderer = serving_responses_instance.online_renderer
         online_renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
         serving_responses_instance.online_renderer.render_responses_harmony_messages = (
@@ -1177,6 +1188,12 @@ class TestInitializeToolSessions:
             ),
         ):
             pass
+
+        if oversized_tool_output:
+            assert context.prompt_size_limit_reached
+            assert context.messages == []
+            assert serving_responses_instance.engine_client.generate.call_count == 1
+            return
 
         assert serving_responses_instance.engine_client.generate.call_count == 2
         assert all(

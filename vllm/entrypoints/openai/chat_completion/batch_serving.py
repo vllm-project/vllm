@@ -26,6 +26,7 @@ from vllm.entrypoints.openai.chat_completion.serving import (
     _make_completion_tokens_details,
     _make_prompt_tokens_details,
 )
+from vllm.entrypoints.openai.parser.harmony_utils import HarmonyPromptBudget
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EngineInput
@@ -100,6 +101,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
 
         parser = renderer.parser
         tool_dicts: list[dict] | None = None
+        harmony_budget = (
+            HarmonyPromptBudget(self.model_config.max_model_len)
+            if renderer.use_harmony
+            else None
+        )
 
         single_requests: list[ChatCompletionRequest] = []
         all_conversations: list[list[ConversationMessage]] = []
@@ -110,7 +116,9 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             if renderer.use_harmony:
                 renderer.adjust_harmony_request(single_request)
                 conversation, engine_prompts = renderer._make_request_with_harmony(
-                    single_request, should_include_tools=tool_dicts is not None
+                    single_request,
+                    should_include_tools=tool_dicts is not None,
+                    budget=harmony_budget,
                 )
             else:
                 conversation, engine_prompts = await renderer.preprocess_chat(

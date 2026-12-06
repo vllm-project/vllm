@@ -359,6 +359,14 @@ Generation requests also enforce `VLLM_MAX_STOP_STRINGS` (4),
 `VLLM_MAX_BAD_WORDS_TOTAL_TOKENS` (1024) bounds the combined length of the
 tokenized bad-word sequences.
 
+The Python GPT-OSS renderer checks the size of the Harmony conversation
+before tokenization. The budget counts text, metadata, and structural items
+in each rendered conversation and is shared across all conversations in a
+batch. It is at most 1,048,576 units and is lower when 128 times the input
+token limit is smaller. Initial inputs exceeding the budget are rejected
+before truncation. If a built-in tool result puts a Responses conversation
+over the limit, the response ends with status `incomplete`.
+
 ### Recommendations
 
 - **Public-facing deployments:** Consider setting `VLLM_MAX_N_SEQUENCES` to a value appropriate for your workload (e.g., `64` or `128`) to limit the blast radius of a single request.

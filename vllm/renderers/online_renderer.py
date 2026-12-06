@@ -21,6 +21,7 @@ from vllm.entrypoints.openai.completion.protocol import (
 )
 from vllm.entrypoints.openai.parser.harmony_utils import (
     BUILTIN_TOOL_TO_MCP_SERVER_LABEL,
+    HarmonyPromptBudget,
     build_harmony_preamble,
     extract_instructions_from_messages,
     get_user_message,
@@ -270,12 +271,9 @@ class OnlineRenderer:
                     "--tool-call-parser to be set"
                 )
 
-        if request.tools is None or (
-            request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none
-        ):
-            tool_dicts = None
-        else:
-            tool_dicts = [tool.model_dump() for tool in request.tools]
+        tools = request.tools
+        if request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none:
+            tools = None
 
         if not self.use_harmony:
             # Common case.
@@ -286,6 +284,9 @@ class OnlineRenderer:
             if error_check_ret is not None:
                 return error_check_ret
 
+            tool_dicts = (
+                [tool.model_dump() for tool in tools] if tools is not None else None
+            )
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,
@@ -297,10 +298,9 @@ class OnlineRenderer:
         else:
             # For GPT-OSS.
             self.adjust_harmony_request(request)
-            should_include_tools = tool_dicts is not None
             conversation, engine_inputs = self._make_request_with_harmony(
                 request,
-                should_include_tools,
+                should_include_tools=tools is not None,
                 tok_params=tok_params,
             )
 
@@ -517,7 +517,16 @@ class OnlineRenderer:
         tok_params: TokenizeParams | None = None,
     ) -> EngineInput:
         arrival_time = time.time()
-        prompt = TokensPrompt(prompt_token_ids=render_for_completion(messages))
+        max_input_tokens = (
+            self.model_config.max_model_len
+            if tok_params is None
+            else tok_params.max_input_tokens
+        )
+        prompt = TokensPrompt(
+            prompt_token_ids=render_for_completion(
+                messages, budget=HarmonyPromptBudget(max_input_tokens)
+            )
+        )
         if tok_params is not None:
             tok_params.apply_post_tokenization(
                 self.renderer.tokenizer,
@@ -564,6 +573,8 @@ class OnlineRenderer:
         request: ChatCompletionRequest,
         should_include_tools: bool = True,
         tok_params: TokenizeParams | None = None,
+        *,
+        budget: HarmonyPromptBudget | None = None,
     ):
         """Build Harmony (GPT-OSS) messages and engine prompt from a chat request."""
         reuse_ids = _reused_prompt_token_ids(request, self.renderer)
@@ -609,9 +620,16 @@ class OnlineRenderer:
         # Add remaining conversation messages.
         messages.extend(parse_chat_inputs_to_harmony_messages(chat_messages))
 
-        # Render prompt token ids.
-
-        prompt = TokensPrompt(prompt_token_ids=render_for_completion(messages))
+        if budget is None:
+            max_input_tokens = (
+                self.model_config.max_model_len
+                if tok_params is None
+                else tok_params.max_input_tokens
+            )
+            budget = HarmonyPromptBudget(max_input_tokens)
+        prompt = TokensPrompt(
+            prompt_token_ids=render_for_completion(messages, budget=budget)
+        )
         if tok_params is not None:
             tok_params.apply_post_tokenization(
                 self.renderer.tokenizer,
