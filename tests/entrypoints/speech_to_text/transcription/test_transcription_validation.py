@@ -299,6 +299,7 @@ async def test_transformers_backend_diarization_spans_audio_windows():
         "mistralai/Voxtral-Mini-3B-2507",
         "Qwen/Qwen3-ASR-0.6B",
         "inclusionAI/Ming-3.0-asr-tiny",
+        "google/gemma-4-E2B-it",
     ],
 )
 async def test_basic_audio(mary_had_lamb, model_name):

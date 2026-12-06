@@ -185,10 +185,12 @@ async def test_canary_translation(mary_had_lamb):
 
 
 @pytest.mark.asyncio
-async def test_transcription_only_model_rejects_translation(mary_had_lamb):
+@pytest.mark.parametrize(
+    "model_name", ["zai-org/GLM-ASR-Nano-2512", "google/gemma-4-E2B-it"]
+)
+async def test_transcription_only_model_rejects_translation(mary_had_lamb, model_name):
     """A model that cannot translate must not return a transcript as a translation."""
     # NOTE - like the LoRA test above, run before the module scoped server.
-    model_name = "zai-org/GLM-ASR-Nano-2512"
     attention_config = _get_rocm_attention_config(model_name)
     with RemoteOpenAIServer(
         model_name, _get_server_args(attention_config)
