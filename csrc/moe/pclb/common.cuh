@@ -18,14 +18,20 @@ namespace pclb {
 
 constexpr int kHdr = 16;
 
-// Indices of the int32 [8] counters of the planner; the other slots stay 0.
+// Indices of the int32 [8] counters of the planner/router; other slots stay 0.
 enum : int {
   kStPlans = 0,
   kStKept = 1,
   kStCopies = 2,
   kStStamps = 3,
-  kStSkipped = 4
+  kStSkipped = 4,
+  kStDpTimeouts = 5
 };
+
+// Bit 63 of an int64 board directory entry signals that the publisher flushed
+// its layer EMA on the previous step (e.g. after a DP router timeout), so
+// peers unanimously resync EMA on the next synchronized step.
+constexpr uint64_t kDirFlushedBit = uint64_t{1} << 63;
 
 constexpr int kThrBits = 17;
 constexpr int kThrOne = 1 << kThrBits;

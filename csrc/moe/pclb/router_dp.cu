@@ -40,7 +40,8 @@ inline FastDivU32 make_fast_div(uint32_t d) {
 
 void pclb_route_dp(torch::stable::Tensor& topk_ids,
                    const torch::stable::Tensor& board_ptrs,
-                   torch::stable::Tensor& cnt_row,
+                   torch::stable::Tensor& cur_all_row,
+                   torch::stable::Tensor& cnt_row, torch::stable::Tensor& stats,
                    torch::stable::Tensor& workspace, int64_t rank,
                    int64_t layer, int64_t num_layers, int64_t board_epoch,
                    int64_t dir_epoch, int64_t block_m, int64_t min_quota,
@@ -65,7 +66,10 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
       "pclb_route_dp: rank ", rank, " or layer ", layer, " out of range");
   host::check_buffer(board_ptrs, "board_ptrs", ScalarType::Long, ep_size,
                      device);
+  host::check_buffer(cur_all_row, "cur_all_row", ScalarType::Int,
+                     slots_per_rank * ep_size, device);
   host::check_buffer(cnt_row, "cnt_row", ScalarType::Int, num_phys, device);
+  host::check_buffer(stats, "stats", ScalarType::Int, 8, device);
   host::check_buffer(workspace, "workspace", ScalarType::Int,
                      host::router_workspace_numel(num_experts, ep_size),
                      device);
@@ -90,12 +94,14 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
   DpQuotaParams params{};
   params.ids = ids;
   params.boards = static_cast<const int64_t*>(board_ptrs.data_ptr());
+  params.cur_all_row = static_cast<int32_t*>(cur_all_row.data_ptr());
   params.split_exact = ws;
   params.blk_hist = ws + 2 * num_experts + 4;
   params.blk_quota = ws + 34 * num_experts + 4;
   params.hist_scratch = ws + num_experts;
   params.bar_dev = ws + 2 * num_experts;
   params.cnt_out = static_cast<int32_t*>(cnt_row.data_ptr());
+  params.stats = static_cast<int32_t*>(stats.data_ptr());
   params.n_ids = n_ids;
   params.chunk_elems = chunk_elems;
   params.me = static_cast<int32_t>(rank);
@@ -103,14 +109,10 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
   params.num_layers = static_cast<int32_t>(num_layers);
   params.board_epoch = static_cast<int32_t>(board_epoch & 0x7FFFFFFF);
   params.dir_epoch = static_cast<int32_t>(dir_epoch & 0x7FFFFFFF);
-  const int32_t raw_bm = static_cast<int32_t>(block_m & 0xFFFF);
-  const int32_t fast_flag = ((block_m >> 17) & 1) ? 2 : 0;
-  const int32_t iters_ovr = static_cast<int32_t>((block_m >> 20) & 0xF);
-  params.block_m = raw_bm > 0 ? raw_bm : 1;
+  params.block_m = static_cast<int32_t>(block_m > 0 ? block_m : 1);
   params.min_quota = static_cast<int32_t>(min_quota > 0 ? min_quota : 1);
-  params.iters = iters_ovr > 0 ? iters_ovr : kWaterFillIters;
+  params.iters = kWaterFillIters;
   params.dp_spin_us = static_cast<int32_t>(timeout_us > 0 ? timeout_us : 0);
-  params.route_flags = fast_flag;
   host::dispatch_topology_k(
       ep_size, num_experts, slots_per_rank, "pclb_route_dp",
       [&]<int kR, int kE, int kK>() {
@@ -151,10 +153,10 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, pclb_router_dp_ops) {
   pclb_router_dp_ops.def(
-      "pclb_route_dp(Tensor! topk_ids, Tensor board_ptrs, Tensor! cnt_row, "
-      "Tensor! workspace, int rank, int layer, int num_layers, int "
-      "board_epoch, int dir_epoch, int block_m, int min_quota, int "
-      "timeout_us) -> ()");
+      "pclb_route_dp(Tensor! topk_ids, Tensor board_ptrs, Tensor! cur_all_row, "
+      "Tensor! cnt_row, Tensor! stats, Tensor! workspace, int rank, int layer, "
+      "int num_layers, int board_epoch, int dir_epoch, int block_m, int "
+      "min_quota, int timeout_us) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, pclb_router_dp_ops) {

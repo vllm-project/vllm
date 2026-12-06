@@ -50,7 +50,7 @@ __device__ __forceinline__ int32_t resident_expert(int32_t raw) {
   return static_cast<int32_t>(static_cast<uint32_t>(raw) & 0x7FFFFFFFu);
 }
 
-// No clamp; a must fit in uint32 when bm is not a power of 2.
+// Clamps a <= 0 to 0; a must fit in uint32 when bm is not a power of 2.
 __device__ __forceinline__ int64_t floor_to_tile_i64(int64_t a, int32_t bm) {
   if (a <= 0) return 0;
   if (bm <= 1) return a;
@@ -233,9 +233,10 @@ __global__ void __launch_bounds__(kBlock, 1)
   __shared__ int32_t sG[kE];
   __shared__ float sRed[5][kWarps];
   __shared__ float sCosMatch;
-  __shared__ float sEmaDec;
+  __shared__ float sHistWeight;
   __shared__ float sRescale;
   __shared__ int32_t sNonEmpty;
+  __shared__ int32_t sForceFlush;
 
   __shared__ int32_t sCur[kNRep];
   __shared__ int32_t sAcc[kNRep];
@@ -258,7 +259,11 @@ __global__ void __launch_bounds__(kBlock, 1)
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  // 1. Read the layer's counts and zero them for the next step.
+  // 1. Read the layer's counts (and DP EMA-resync flag) and zero them.
+  if (tid == 0) {
+    sForceFlush = cnt_row[kEH];
+    cnt_row[kEH] = 0;
+  }
   for (int e = tid; e < kE; e += kBlock) {
     const int hs = (e / kEH) * kLP + (e % kEH);
     const int32_t v = cnt_row[hs];
@@ -281,10 +286,11 @@ __global__ void __launch_bounds__(kBlock, 1)
   const int64_t whole_margin = static_cast<int64_t>(bm);
 
   {
+    const bool force_flush = (sForceFlush != 0);
     float p_dot = 0.0f, p_n1 = 0.0f, p_n2 = 0.0f, p_sc = 0.0f, p_se = 0.0f;
     for (int e = tid; e < kE; e += kBlock) {
       const float cur_f = static_cast<float>(sCurH[e]);
-      const float ema_f = ema[e];
+      const float ema_f = force_flush ? 0.0f : ema[e];
       p_dot += ema_f * cur_f;
       p_n1 += ema_f * ema_f;
       p_n2 += cur_f * cur_f;
@@ -312,26 +318,26 @@ __global__ void __launch_bounds__(kBlock, 1)
         set += sRed[4][w];
       }
       float cv = 0.0f;
-      float deff = 0.0f;
+      float hist_w = 0.0f;
       if (n1t > 1e-6f && n2t > 1e-6f) {
         cv = fminf(fmaxf(dt * rsqrtf(n1t) * rsqrtf(n2t), 0.0f), 1.0f);
         // Parameter-free linear gate: flushes stale history for cos <= 0.5 and
         // caps steady-state history weight at 0.5.
-        deff = 0.5f * fmaxf(0.0f, 2.0f * cv - 1.0f);
+        hist_w = 0.5f * fmaxf(0.0f, 2.0f * cv - 1.0f);
       }
       sCosMatch = cv;
-      sEmaDec = deff;
+      sHistWeight = hist_w;
       // Counts are integers, so any count makes the float sum at least 1.
       sNonEmpty = (sct >= 0.5f) ? 1 : 0;
-      const float new_sum = set * deff + sct;
+      const float new_sum = set * hist_w + sct;
       sRescale = (new_sum > 1e-6f && sct > 0.0f) ? (sct / new_sum) : 0.0f;
     }
     __syncthreads();
-    const float deff = sEmaDec;
+    const float hist_w = sHistWeight;
     const float rsc = sRescale;
     for (int e = tid; e < kE; e += kBlock) {
       const float cur_f = static_cast<float>(sCurH[e]);
-      const float ne = ema[e] * deff + cur_f;
+      const float ne = force_flush ? cur_f : (ema[e] * hist_w + cur_f);
       ema[e] = ne;
       // Saturating: a forecast at the int32 limit must not wrap negative.
       const int64_t gi = lrintf(ne * rsc);
@@ -648,7 +654,9 @@ __global__ void __launch_bounds__(kBlock, 1)
     p.own_cur[layer * kK + k] = want_e;
     const uint32_t dir_e =
         (fin_k >= 0 && fin_k < kE) ? static_cast<uint32_t>(fin_k) : 0xFFFFFFFFu;
+    const uint64_t flush_bit = is_empty ? kDirFlushedBit : 0ULL;
     const uint64_t entry =
+        flush_bit |
         (static_cast<uint64_t>(p.next_dir_epoch & 0x7FFFFFFF) << 32) | dir_e;
     atomicExch(reinterpret_cast<unsigned long long*>(dir_slot + k),
                static_cast<unsigned long long>(entry));
