@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp QSA sparse attention and cache updates."""
 
+import math
+
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -558,12 +560,16 @@ def _compress_qsa_groups_kernel(
     )
 
 
-# Arc Pro B60 launch config, fixed (no runtime autotuning). BLOCK_N 16 was
-# fastest in a BLOCK_N {16, 32, 64} x num_warps sweep at Qwen4-35B-A3B shapes;
-# it keeps the work per split of the split policy below, and num_warps depends
-# on the cache dtype.
-_XPU_BLOCK_N = 16
-_XPU_NUM_WARPS = {"bf16": 2, "fp8": 4, "nvfp4": 4}
+# Arc Pro B60/B70 launch config, fixed (no runtime autotuning). BLOCK_N 8 keeps
+# the kernel within the register file at Qwen4-35B-A3B shapes (BLOCK_N 16
+# spills). Per cache dtype: num_warps for BLOCK_M <= 4 and > 4, the target
+# number of query rows (rows x KV heads x BLOCK_M) times splits, max splits.
+_XPU_BLOCK_N = 8
+_XPU_LAUNCH = {
+    "bf16": (2, 2, 4096, 64),
+    "fp8": (2, 4, 4096, 64),
+    "nvfp4": (8, 8, 2048, 128),
+}
 
 
 def _cache_kind(cache_dtype: torch.dtype) -> str:
@@ -577,39 +583,21 @@ def _cache_kind(cache_dtype: torch.dtype) -> str:
 def _select_config(
     num_rows: int,
     num_kv_heads: int,
-    use_prefill_config: bool,
+    block_m: int,
     num_columns: int,
     cache_kind: str = "bf16",
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
-    Keyed on base_programs = num_rows * num_kv_heads. The bp > 2048 region splits
-    on use_prefill_config (capture-stable: at FULL-graph capture max_query_len is
-    the uniform decode/verify length). `target_splits` is set for the listed
-    `block_n`; the B60 tile scales it by `block_n / _XPU_BLOCK_N`.
+    num_splits is the power of two nearest target / (num_rows * num_kv_heads *
+    block_m), clamped to [8, max splits] and to the number of BLOCK_N tiles.
     """
-    base_programs = num_rows * num_kv_heads
-    if base_programs > 2048:
-        block_n, target_splits = (32, 1) if use_prefill_config else (64, 1)
-    elif base_programs <= 24:
-        block_n, target_splits = 32, 64
-    elif base_programs <= 32:
-        block_n, target_splits = 32, 16
-    elif base_programs <= 64:
-        block_n, target_splits = 32, 8
-    elif base_programs <= 128:
-        block_n, target_splits = 32, 4
-    elif base_programs <= 256:
-        block_n, target_splits = 32, 8
-    elif base_programs <= 512:
-        block_n, target_splits = 64, 4
-    else:
-        block_n, target_splits = 64, 1
-    target_splits = max(1, target_splits * block_n // _XPU_BLOCK_N)
+    warps_small_m, warps, target, max_splits = _XPU_LAUNCH[cache_kind]
+    splits = 2 ** round(math.log2(target / (num_rows * num_kv_heads * block_m)))
     num_tiles = triton.cdiv(num_columns, _XPU_BLOCK_N)
-    # Never more splits than tiles, never empty.
-    num_splits = min(target_splits, num_tiles)
-    return _XPU_BLOCK_N, _XPU_NUM_WARPS[cache_kind], num_tiles, num_splits
+    num_splits = min(max(splits, 8), max_splits, num_tiles)
+    num_warps = warps if block_m > 4 else warps_small_m
+    return _XPU_BLOCK_N, num_warps, num_tiles, num_splits
 
 
 def qsa_sparse_paged_attention(
@@ -722,7 +710,6 @@ def qsa_sparse_paged_attention(
         indices,
         block_table,
         token_to_req,
-        use_prefill_config,
         out,
         output_gate_view,
         softmax_scale,
@@ -740,7 +727,6 @@ def _qsa_sparse_paged_splitk(
     indices: torch.Tensor,
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
-    use_prefill_config: bool,
     out: torch.Tensor,
     output_gate_view: torch.Tensor,
     softmax_scale: float,
@@ -767,7 +753,7 @@ def _qsa_sparse_paged_splitk(
     block_n, partial_warps, num_tiles, num_splits = _select_config(
         q.shape[0],
         k_cache.shape[2],
-        use_prefill_config,
+        block_m,
         selection_width,
         _cache_kind(k_cache.dtype),
     )
@@ -890,11 +876,8 @@ def warmup_qsa_sparse_paged_attention(
 
     # Every config the dispatch can pick for this group size.
     profiles = {
-        _select_config(
-            num_rows, num_kv_heads, use_prefill_config, selection_width, cache_kind
-        )
+        _select_config(num_rows, num_kv_heads, block_m, selection_width, cache_kind)
         for num_rows in range(1, 8193)
-        for use_prefill_config in (False, True)
     }
 
     # Preserve stride specialization. Batch and cache-pool sizes are runtime

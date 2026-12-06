@@ -390,9 +390,9 @@ def _attention_metadata(
         "kv",
     ),
     [
-        # One case per `_select_config` branch (base_programs = rows x KV
-        # heads), on production page sizes (784/800 at TP4, 1568/1600 at
-        # TP1/TP2, without / with MTP) and per-rank TP1/TP2/TP4 head splits.
+        # `_select_config` split counts from the cap to the floor (rows x KV
+        # heads x BLOCK_M), on production page sizes (784/800 at TP4, 1568/1600
+        # at TP1/TP2, without / with MTP) and per-rank TP1/TP2/TP4 head splits.
         pytest.param(16, 12, 1, 1600, True, 3, "bf16", id="bp16_tp2_r16"),
         pytest.param(32, 6, 1, 800, True, 5, "bf16", id="bp32_tp4_r32"),
         pytest.param(64, 6, 1, 784, True, 5, "bf16", id="bp64_tp4_r64"),
@@ -405,6 +405,8 @@ def _attention_metadata(
         # fp8_e4m3 K/V caches (num_warps differs from bf16): decode and prefill.
         pytest.param(1, 24, 2, 1600, True, 2, "fp8", id="bp2_tp1_r1_fp8"),
         pytest.param(2048, 24, 2, 1600, True, 63, "fp8", id="bp4096_prefill_fp8"),
+        # BLOCK_M 4 (fewer warps for fp8).
+        pytest.param(1, 4, 1, 800, True, 2, "fp8", id="bp1_tp4_m4_r1_fp8"),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
         pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", id="bp32_tp4_r32_fp8_hard"),
@@ -554,6 +556,7 @@ def test_qsa_nvfp4_store_matches_reference(num_kv_heads: int) -> None:
     [
         # Shapes that fit next to a uint8 cache on a 24 GB card.
         pytest.param(1, 24, 2, 1600, True, 2, id="bp2_tp1_r1"),
+        pytest.param(1, 8, 1, 1600, True, 2, id="bp1_tp2_m8_r1"),
         pytest.param(32, 6, 1, 800, True, 5, id="bp32_tp4_r32"),
         pytest.param(128, 24, 2, 1568, True, 7, id="bp256_tp1_r128"),
         pytest.param(257, 6, 1, 800, True, 13, id="bp257_tp4_r257"),
