@@ -30,15 +30,21 @@ Replaces Inkling-2-Mini Q2_K_XL, which could not hold a conversation (served wit
 --enable-prefix-caching
 --reasoning-parser qwen3
 --enable-auto-tool-choice --tool-call-parser hermes
---chat-template /chat_template.jinja   added by the launcher (2026-12-05); see
-                                       "Tool-continuation turns". NOT yet on the
-                                       running container: it needs a recreate.
+--chat-template /chat_template.jinja   added by the launcher (2026-12-05) and served
+                                       since 2026-12-06 06:20Z; see
+                                       "Tool-continuation turns"
+--middleware mellum_tool_turn.ToolTurnThinkingOff
+                                       added 2026-12-06 (PYTHONPATH=/middleware);
+                                       same section - the template alone is not
+                                       enough, the parser has to be told too
 ```
 
 Measured at boot: **276 171 KV tokens**, `Maximum concurrency for 131,072 tokens per
 request: 2.11x`. Boot 11:55:13Z → health 200 at 11:59:50Z = **4 min 37 s**; the second
 recreate (published, 17:59:52Z) was healthy a little over 8 min later, so a cold boot
-can take twice that — the launcher's readiness default is 600 s. KV is unchanged.
+can take twice that — the launcher's readiness default is 600 s. The two 2026-12-06
+recreates were faster: **2 min 39 s** (template) and **2 min 14 s** (middleware), both
+with the embeddings stack's ~2.7 GB released. KV is unchanged at every boot.
 The Docker healthcheck (`curl /health` every 30 s) became active at the published
 recreate: it proves API-server liveness only; the vigilance cycle's real generation
 stays authoritative.
@@ -85,13 +91,37 @@ It does not depend on sampling (same result at `temperature` 0, 0.6 and 1.0, and
 the server defaults), and replaying the first turn's `reasoning_content` changes
 nothing.
 
-**Fix: one condition in the template.** `scripts/deploy/mellum/chat_template.jinja` is
-the snapshot's template with the generation prompt's condition extended to
-`… or messages[-1].role == 'tool'`. The launcher passes it with `--chat-template`;
-`-ChatTemplate ''` starts the stock template instead. The tool-turn prompt it builds is
-byte-identical to the stock prompt with `enable_thinking: false` on that turn, which is
-how it was measured without recreating the service. `test_chat_template.py` next to it
-renders the template with no GPU and pins the four prompt tails.
+**The fix has two layers, and the second is the one clients feel** (measured
+2026-12-06 on the running service).
+
+*Layer 1 — the template* (`scripts/deploy/mellum/chat_template.jinja`, served since
+06:20Z): the generation prompt's condition is extended to `… or messages[-1].role ==
+'tool'`, so the model answers plainly instead of leaving the think block open. The
+launcher passes it with `--chat-template`; `-ChatTemplate ''` starts the stock
+template. The tool-turn prompt it builds is byte-identical to the stock prompt with
+`enable_thinking: false` on that turn. `test_chat_template.py` next to it renders the
+template with no GPU and pins the four prompt tails.
+
+*Layer 2 — the middleware* (`myia_vllm/middleware/mellum_tool_turn.py`, served since
+06:30Z, `--middleware` + `PYTHONPATH`): it sets `enable_thinking: false` when the last
+message is a tool result. That is the parser's documented "everything is content"
+signal, and on a tool turn it also selects the same template branch, so the prompt
+does not change - **only the field the answer lands in**.
+
+Why layer 1 alone was not enough, read in `vllm/reasoning/qwen3_reasoning_parser.py`
+of our own v0.23.0 image: `extract_reasoning`, non-streaming, returns
+`(model_output, None)` when the output carries no `</think>` and thinking is enabled -
+"Everything generated so far is reasoning", a truncated-output assumption. The
+streaming path is not affected: the serving layer calls `prompt_is_reasoning_end` on
+the prompt's last tokens, which already say reasoning ended.
+
+The proof that this is a routing defect and not a generation defect - seed-paired A/B,
+same request twice, before the middleware: **227 prompt tokens both ways, 24 completion
+tokens both ways, the same answer text**, empty `content` with the flag on, the answer
+in `content` with it off. After the middleware, with the client still sending
+`enable_thinking: true`: `content` filled, `reasoning` empty, on four of four requests;
+a plain user turn still carries `reasoning` (283 chars) **and** `content`; a streaming
+tool turn delivers 26 content deltas and 0 reasoning deltas.
 
 | Tools section, same seeds 42-45 | per pass | mean |
 |---|---|---|
@@ -103,10 +133,30 @@ full pass rather than being one. What still fails is capability: `t05` (told not
 call the tool, calls it), `t13` (report a missing key), `t14` on two seeds (answers
 without the calculator).
 
-**Until the fix is applied to the running container**, a consumer that leaves thinking
-on gets an empty assistant message after every tool result. The consumer-side
-workaround is `chat_template_kwargs: {"enable_thinking": false}` on each request whose
-last message is a tool result.
+**Full 91-item re-pass on the running service, 2026-12-06 07:2xZ** (four seeds,
+sequential, same bench, same `sense_fleet` profile, `--max-tokens 8192`):
+
+| Seed | Score | code | tools | fr | qa | niah | truncated |
+|---|---|---|---|---|---|---|---|
+| 42 | 84/91 | 30/30 | 12/15 | 13/15 | 20/20 | 9/11 | 2 |
+| 43 | 83/91 | 30/30 | 11/15 | 12/15 | 19/20 | 11/11 | 0 |
+| 44 | 85/91 | 30/30 | 11/15 | 13/15 | 20/20 | 11/11 | 0 |
+| 45 | 82/91 | 28/30 | 12/15 | 12/15 | 20/20 | 10/11 | 1 |
+| **mean** | **83.5** | 29.5 | **11.5** | 12.5 | 19.75 | 10.25 | 0.75 |
+
+Against the 2026-12-05 baseline of the same bench (74 / 77 / 77 / 74 = **75.5**), the fix
+is worth **+8.0 points**, and **empty `content` on the tool items fell from 39 of 60 to
+0 of 60**. Every remaining tool failure carries a non-empty answer: `t05` (told not to
+call the tool, calls it), `t09` (misses one city), `t12` / `t15` (arithmetic over the
+tool output), `t13` (does not report the missing key), `t14`. po-2025's reopening bar
+("template fixed and a re-pass at >= 84.2 with tools >= 13/15") is **not met**: 83.5 and
+11.5 - short by 0.7 item overall and 1.5 on tools, with the routing defect gone. That is
+a capability ceiling, not the bug this section is about; do not read it as adoption.
+
+No consumer-side workaround is needed any more: the middleware applies to every request
+whatever the client sends. It deliberately overrules an explicit
+`enable_thinking: true` on a tool turn, because the flag cannot change generation there
+(the prompt is identical) and leaving it on costs the answer to non-streaming clients.
 
 ## Long context: served, but retrieval is not reliable
 
@@ -181,13 +231,13 @@ corpus. Mellum without thinking sits at that level; with thinking it is far abov
 - **Thinking on by default.** It is the difference between 82/120 and 120/120, and
   it costs ~5× median latency (0.17 s → 0.91 s), which is small in absolute terms.
 - **Thinking off only where measured to be required**: prompts of ~100K tokens, where
-  thinking consumed all of `max_tokens=2048` and returned no content; and, until the
-  template fix is running, every turn that follows a tool result (see
-  "Tool-continuation turns" above).
+  thinking consumed all of `max_tokens=2048` and returned no content. A turn that
+  follows a tool result no longer needs it from the client: the service applies it
+  (see "Tool-continuation turns" above).
 - Budget at least 4 096 completion tokens with thinking: one item used 3 907.
 - Do not promise reliable needle retrieval beyond ~60K, whatever the engine accepts.
-- Tool calling: the call itself is clean. The continuation is **not**, in the stock
-  configuration — see "Tool-continuation turns" above.
+- Tool calling: the call itself is clean, and since 2026-12-06 so is the continuation -
+  the answer arrives in `content`, non-streaming and streaming alike.
 
 ## Rollback to Inkling
 
