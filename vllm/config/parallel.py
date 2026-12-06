@@ -176,9 +176,7 @@ class PCLBConfig:
     min_move_tokens: int | None = Field(default=None, ge=1, le=2**31 - 1)
     """Smallest per-layer token count moved to a replica (None: 128 TP, 32 DP)."""
     swap_cost: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    """Pull cost in forecast tokens (None: 320 TP, 48 DP)."""
-    swap_cost_floor: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    """Lower bound of the swap cost (None: 128 TP, 24 DP)."""
+    """Fixed migration barrier per swap in forecast tokens (None: 256 TP, 64 DP)."""
     max_balanced_layers: int | None = Field(default=None, ge=1)
     """Balance only the first N MoE layers; None balances all."""
 
