@@ -2200,13 +2200,14 @@ class VllmConfig:
         self._set_compile_ranges()
 
         if (
-            self.parallel_config.all2all_timeout_ms is not None
+            self.parallel_config.all2all_timeout_seconds is not None
             and self.parallel_config.all2all_backend not in ALL2ALL_TIMEOUT_BACKENDS
         ):
             raise ValueError(
-                "--all2all-timeout-ms needs an all2all backend with a configurable "
-                f"GPU timeout ({', '.join(ALL2ALL_TIMEOUT_BACKENDS)}), but the "
-                f"backend in use is {self.parallel_config.all2all_backend!r}."
+                "--all2all-timeout-seconds needs an all2all backend with a "
+                "configurable GPU timeout "
+                f"({', '.join(ALL2ALL_TIMEOUT_BACKENDS)}), but the backend in use is"
+                f" {self.parallel_config.all2all_backend!r}."
             )
 
         if self.parallel_config.all2all_backend == "moonep":

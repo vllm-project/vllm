@@ -28,7 +28,7 @@ from vllm.utils.import_utils import (
     has_deep_ep_v2,
     has_mori,
 )
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import round_up
 
 from .base_device_communicator import All2AllManagerBase, Cache
 
@@ -38,13 +38,6 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
-
-
-def _all2all_timeout_secs() -> int | None:
-    """`all2all_timeout_ms` rounded up to whole seconds, or None if unset."""
-    config = get_current_vllm_config_or_none()
-    timeout_ms = config.parallel_config.all2all_timeout_ms if config else None
-    return None if timeout_ms is None else cdiv(timeout_ms, 1000)
 
 
 class PassThroughAll2AllManager(All2AllManagerBase):
@@ -496,11 +489,11 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         assert NixlEPAll2AllManager._buffer is None, (
             "NIXL EP buffer already initialized"
         )
-        timeout_ms = parallel_config.all2all_timeout_ms
+        timeout_s = parallel_config.all2all_timeout_seconds
         buffer = Buffer(
             rank=self.rank,
             tcp_store_group=self.tcp_store_group.store,
-            **({} if timeout_ms is None else {"timeout_ms": timeout_ms}),
+            **({} if timeout_s is None else {"timeout_ms": timeout_s * 1000}),
         )
         buffer.update_memory_buffers(
             num_ranks=max_num_ep_ranks,
@@ -905,12 +898,13 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
             device=torch.accelerator.current_device_index(),
             process_group=self.cpu_group,
         )
-        timeout_sec = _all2all_timeout_secs()
+        vllm_config = get_current_vllm_config_or_none()
+        timeout_s = vllm_config and vllm_config.parallel_config.all2all_timeout_seconds
         config = NVLinkOneSidedConfig(
             extra_payload_bytes_per_token=extra_payload_bytes_per_token,
             use_low_precision_combine=envs.VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE,
             comm_backend=CustomCommunicator(self.cpu_group),
-            **({} if timeout_sec is None else {"timeout_sec": timeout_sec}),
+            **({} if timeout_s is None else {"timeout_sec": timeout_s}),
         )
         if communication is not None:
             # Growth happens during model initialization, before graph capture.
@@ -1251,7 +1245,8 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         use_fp8_dispatch: bool,
     ) -> dict:
         allow_hybrid_mode = envs.VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE
-        timeout_sec = _all2all_timeout_secs()
+        vllm_config = get_current_vllm_config_or_none()
+        timeout_s = vllm_config and vllm_config.parallel_config.all2all_timeout_seconds
         return dict(
             group=self._device_group
             if self._device_group is not None
@@ -1266,7 +1261,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             prefer_overlap_with_compute=envs.VLLM_DEEPEP_V2_PREFER_OVERLAP,
             allow_multiple_reduction=(envs.VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION),
             explicitly_destroy=True,
-            **({} if timeout_sec is None else {"num_gpu_timeout_secs": timeout_sec}),
+            **({} if timeout_s is None else {"num_gpu_timeout_secs": timeout_s}),
         )
 
     def _check_gin_support(self, group) -> None:

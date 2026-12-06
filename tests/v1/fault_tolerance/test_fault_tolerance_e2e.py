@@ -25,13 +25,13 @@ MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen3-30B-A3B")
 
 # Fault-detection timeout budget:
 # - CPU: Gloo DP allreduce timeout (CPU_DISTRIBUTED_TIMEOUT_S) detects the dead peer.
-# - nixl_ep: kernel masks the dead rank after ALL2ALL_TIMEOUT_MS (default 30s).
+# - nixl_ep: kernel masks the dead rank after ALL2ALL_TIMEOUT_S (default 30s).
 # - Eager FP8 quantization can wait for the GPU timeout before the next CPU sync.
 # - Recovery can finish only after both waits end, so both are short.
 # - Deadline: both waits + 15s margin.
 CPU_DISTRIBUTED_TIMEOUT_S = 5
-ALL2ALL_TIMEOUT_MS = 5000
-FAULT_DETECTION_DEADLINE_S = ALL2ALL_TIMEOUT_MS // 1000 + CPU_DISTRIBUTED_TIMEOUT_S + 15
+ALL2ALL_TIMEOUT_S = 5
+FAULT_DETECTION_DEADLINE_S = ALL2ALL_TIMEOUT_S + CPU_DISTRIBUTED_TIMEOUT_S + 15
 
 
 NUM_REDUNDANT_EXPERTS = 64
@@ -140,8 +140,8 @@ def _ft_server_args(extra_args: list[str] | None = None) -> list[str]:
         "--enable-expert-parallel",
         "--all2all-backend",
         "nixl_ep",
-        "--all2all-timeout-ms",
-        str(ALL2ALL_TIMEOUT_MS),
+        "--all2all-timeout-seconds",
+        str(ALL2ALL_TIMEOUT_S),
         "--enable-fault-tolerance",
         "--cpu-distributed-timeout-seconds",
         str(CPU_DISTRIBUTED_TIMEOUT_S),

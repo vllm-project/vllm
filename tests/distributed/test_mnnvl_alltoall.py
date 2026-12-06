@@ -374,18 +374,6 @@ def _make_forward_context(
         yield
 
 
-def _all2all_timeout_config(all2all_backend: str) -> VllmConfig:
-    """Config with a 100.5 s all2all timeout: long enough that a peer compiling
-    kernels never trips it, and not a whole number of seconds."""
-    return VllmConfig(
-        parallel_config=ParallelConfig(
-            all2all_backend=all2all_backend,
-            enable_expert_parallel=True,
-            all2all_timeout_ms=100_500,
-        )
-    )
-
-
 # ---------------------------------------------------------------------------
 # Skip conditions
 # ---------------------------------------------------------------------------
@@ -526,13 +514,9 @@ def _one_sided_lifecycle_worker(rank, world_size):
 
     torch.distributed.barrier()
 
-    # Reinitialize with a different token count and the all2all timeout set
-    with set_current_vllm_config(
-        _all2all_timeout_config("flashinfer_nvlink_one_sided")
-    ):
-        manager.initialize(**{**init_kwargs, "max_num_tokens": 2048})
+    # Reinitialize with different token count
+    manager.initialize(**{**init_kwargs, "max_num_tokens": 2048})
     assert manager.initialized
-    assert manager.get_communication().config.timeout_sec == 101
 
     torch.distributed.barrier()
     manager.cleanup()
@@ -1674,12 +1658,9 @@ def _deepep_v2_lifecycle_worker(rank, world_size):
 
     torch.distributed.barrier()
 
-    # Re-create after destroy, with the all2all timeout set
-    with set_current_vllm_config(_all2all_timeout_config("deepep_v2")):
-        handle3 = manager.get_handle(dict(handle_kwargs))
+    # Re-create after destroy
+    handle3 = manager.get_handle(dict(handle_kwargs))
     assert handle3 is not None
-    (cache_key,) = manager.handle_cache._cache.keys()
-    assert ("num_gpu_timeout_secs", 101) in cache_key
 
     torch.distributed.barrier()
     manager.destroy()

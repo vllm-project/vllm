@@ -2182,9 +2182,9 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
 def test_all2all_timeout_rejected_by_unsupported_backend():
     """A backend without a configurable GPU timeout must reject the flag."""
     with pytest.raises(
-        ValueError, match=r"--all2all-timeout-ms.*'allgather_reducescatter'"
+        ValueError, match=r"--all2all-timeout-seconds.*'allgather_reducescatter'"
     ):
-        VllmConfig(parallel_config=ParallelConfig(all2all_timeout_ms=5000))
+        VllmConfig(parallel_config=ParallelConfig(all2all_timeout_seconds=5))
 
 
 def test_dp_group_uses_configured_timeout_without_current_config(monkeypatch):
