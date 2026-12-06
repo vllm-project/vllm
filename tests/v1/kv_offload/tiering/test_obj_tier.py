@@ -301,7 +301,7 @@ def _make_tier(
     return tier, tier._agent
 
 
-@pytest.fixture(params=["nixl-obj", "nixl-azure"])
+@pytest.fixture(params=["nixl-obj", "nixl-azure-blob"])
 def make_tier(request):
     client = request.param
     store_config = _STORE_CONFIG if client == "nixl-obj" else _AZURE_STORE_CONFIG
@@ -1165,7 +1165,7 @@ def test_obj_tier_defaults_to_obj_backend():
     ("client", "store_config", "message"),
     [
         ("nixl-obj", _STORE_CONFIG, "check bucket, endpoint_override, and scheme"),
-        ("nixl-azure", _AZURE_STORE_CONFIG, "check container_name"),
+        ("nixl-azure-blob", _AZURE_STORE_CONFIG, "check container_name"),
     ],
 )
 def test_connectivity_probe_failure_reports_backend_config(
@@ -1182,7 +1182,7 @@ def test_connectivity_probe_failure_reports_backend_config(
     ("client", "nixl_backend", "store_config", "expected_params"),
     [
         ("nixl-obj", "OBJ", _STORE_CONFIG, {**_STORE_CONFIG, "scheme": "http"}),
-        ("nixl-azure", "AZURE_BLOB", _AZURE_STORE_CONFIG, _AZURE_STORE_CONFIG),
+        ("nixl-azure-blob", "AZURE_BLOB", _AZURE_STORE_CONFIG, _AZURE_STORE_CONFIG),
     ],
 )
 def test_obj_tier_creates_selected_backend(

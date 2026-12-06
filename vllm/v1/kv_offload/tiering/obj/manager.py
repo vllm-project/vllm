@@ -64,7 +64,7 @@ _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 # Object store client -> NIXL backend and store_config schema.
 _CLIENTS: dict[str, tuple[str, type[ObjStoreConfig] | type[AzureBlobStoreConfig]]] = {
     "nixl-obj": ("OBJ", ObjStoreConfig),
-    "nixl-azure": ("AZURE_BLOB", AzureBlobStoreConfig),
+    "nixl-azure-blob": ("AZURE_BLOB", AzureBlobStoreConfig),
 }
 
 
@@ -172,7 +172,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
-        client: Object store client, either nixl-obj or nixl-azure.
+        client: Object store client, either nixl-obj or nixl-azure-blob.
 
         """
         super().__init__(
