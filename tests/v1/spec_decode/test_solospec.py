@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import safetensors.torch
 import torch
 from transformers import NemotronHConfig, Qwen3Config
 
@@ -60,6 +61,13 @@ def test_row_top_k_matches_torch_without_the_mask_token(top_k, vocab_size):
     torch.testing.assert_close(probs, ref_probs, atol=1e-5, rtol=1e-5)
     # With top_k=1, row 1 has only the mask and stays a mask row (weight 1).
     torch.testing.assert_close(probs.sum(dim=-1), torch.ones(5, device="cuda"))
+
+    # A row whose only finite logit is the mask is a mask row for every top_k.
+    logits[2] = float("-inf")
+    logits[2, MASK] = 0.0
+    carry.observe(logits)
+    assert (carry.token_ids[2] == MASK).all()
+    assert carry.probs[2].tolist() == [1.0] + [0.0] * (top_k - 1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -296,29 +304,33 @@ def test_shared_routing_kernel_matches_torch(
     torch.testing.assert_close(weights, expected_weights)
 
 
-def test_hash_factors_follow_the_adapter_ranks_and_modules(tmp_path):
-    """The compile hash changes with the adapter's rank, scale and adapted
-    modules, which change the draft model's graph, and with nothing else in
-    the PEFT config."""
-    peft = {"r": 8, "lora_alpha": 16, "target_modules": ["in_proj", "out_proj"]}
-    changes: list[dict] = [
-        {},
-        {"r": 16},
-        {"lora_alpha": 32},
-        {"target_modules": ["in_proj"]},
-        {"rank_pattern": {"in_proj": 4}},
-        {"alpha_pattern": {"in_proj": 4}},
-        {"base_model_name_or_path": "other"},
+def test_hash_factors_follow_the_adapter_factors_and_scale(tmp_path):
+    """The compile hash changes with the names and shapes of the adapter's
+    LoRA factors, which give the adapted layers and their ranks, and with the
+    scale settings of its PEFT config. It does not change with the PEFT keys
+    that the draft model does not read."""
+    peft = {"r": 8, "lora_alpha": 16, "target_modules": ".*"}
+    shapes = {"a.lora_A.weight": (8, 4), "a.lora_B.weight": (4, 8)}
+    cases: list[tuple[dict, dict]] = [
+        ({}, {}),
+        ({"lora_alpha": 32}, {}),
+        ({"alpha_pattern": {"a": 4}}, {}),
+        ({"use_rslora": True}, {}),
+        ({}, {"a.lora_A.weight": (2, 4), "a.lora_B.weight": (4, 2)}),
+        ({}, {"b.lora_A.weight": (8, 4), "b.lora_B.weight": (4, 8)}),
+        ({"target_modules": ["a"], "layers_to_transform": [0]}, {}),
     ]
     factors = []
-    for i, change in enumerate(changes):
+    for i, (peft_change, shape_change) in enumerate(cases):
         folder = tmp_path / str(i)
         folder.mkdir()
         (folder / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": MASK}))
-        (folder / "adapter_config.json").write_text(json.dumps(peft | change))
+        (folder / "adapter_config.json").write_text(json.dumps(peft | peft_change))
+        tensors = {name: torch.zeros(s) for name, s in (shapes | shape_change).items()}
+        safetensors.torch.save_file(tensors, folder / "adapter_model.safetensors")
         spec = SimpleNamespace(speculator_options={"adapter_path": str(folder)})
         factors.append(json.dumps(SoloSpecSpeculatorConfig(spec).hash_factors()))
-    assert len(set(factors[:-1])) == len(changes) - 1
+    assert len(set(factors[:-1])) == len(cases) - 1
     assert factors[-1] == factors[0]
 
 

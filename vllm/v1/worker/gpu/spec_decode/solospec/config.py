@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 # The settings file of an adapter folder: how the adapter was trained.
 SETTINGS_FILE = "solospec_config.json"
+# The keys of the adapter's PEFT config that set the scale of a LoRA product.
+# The shapes of the factors give the ranks.
+_SCALE_KEYS = ("lora_alpha", "alpha_pattern", "use_rslora")
 
 
 class SoloSpecOptions(BaseModel):
@@ -213,17 +216,29 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """What sets the draft model's graph: the adapter's skipped layers and
-        MoE routing, the ranks, scales and adapted modules in its PEFT config
+        """What sets the draft model: the adapter's skipped layers and MoE
+        routing, the names and shapes of its LoRA factors, which give the
+        adapted layers and their ranks, the scale settings of its PEFT config
         (the adapter path is in the speculator options), and whether CuTe DSL
         is installed: with it, the draft model's graph can call a fused kernel
-        in place of a layer's own (the compiler's factors have the GPU)."""
-        peft = json.loads((Path(self.adapter_dir) / "adapter_config.json").read_text())
-        keys = ("r", "lora_alpha", "target_modules", "rank_pattern", "alpha_pattern")
+        in place of a layer's own (the compiler's factors have the GPU). Reads
+        the tensor file's header only."""
+        # Imported here, as in adapter_dir: every process imports this module.
+        import safetensors
+
+        folder = Path(self.adapter_dir)
+        peft = json.loads((folder / "adapter_config.json").read_text())
+        scale = {key: peft.get(key) for key in _SCALE_KEYS}
+        with safetensors.safe_open(
+            folder / "adapter_model.safetensors", framework="pt"
+        ) as f:
+            names = sorted(f.keys())
+            factors = [(name, f.get_slice(name).get_shape()) for name in names]
         return [
             self.settings.skip_layers,
             self.settings.moe_routing,
-            {key: peft.get(key) for key in keys},
+            scale,
+            factors,
             has_cutedsl(),
         ]
 
