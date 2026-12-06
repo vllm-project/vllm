@@ -135,6 +135,7 @@ tokio-util = { version = "0.7.18", features = ["rt"] }
 tonic = "0.14.6"
 tonic-build = "0.14.6"
 tonic-health = "0.14.6"
+tonic-types = "0.14.6"
 tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
 tool-parser = "1.2.0"

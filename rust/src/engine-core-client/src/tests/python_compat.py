@@ -10,7 +10,7 @@
 # ]
 # ///
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 
 import msgpack
@@ -113,6 +113,7 @@ class RequestError:
     code: str
     message: str
     retryable: bool = False
+    reasons: list[str] = field(default_factory=list)
 
 
 class EngineCoreOutput(
@@ -298,7 +299,12 @@ outputs = EngineCoreOutputs(
             request_id="req-1",
             new_token_ids=[7, 8],
             finish_reason=FinishReason.ERROR,
-            error=RequestError("engine_paused", "Generation is paused.", True),
+            error=RequestError(
+                "cache_load_failed",
+                "Cache dependencies unavailable.",
+                True,
+                ["EC_LOAD_FAILED", "KV_LOAD_FAILED"],
+            ),
             watermarking=True,
             aux_objects=[("job/@none/ab", 0, 16)],
             routed_experts=[

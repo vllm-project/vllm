@@ -5605,8 +5605,8 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.finished_req_ids = set()
     scheduler.finished_req_ids_dict = None
     scheduler.aux_output_connector = None
-    scheduler.grammar_compile_error_reqs = {}
-    scheduler.encoder_cache_mismatch_reqs = set()
+    scheduler.pending_request_errors = {}
+    scheduler.pending_cache_error_reasons = {}
     scheduler.dropped_streaming_updates = []
     scheduler.vllm_config = Mock()
     scheduler.return_sampling_mask = False
@@ -6169,6 +6169,9 @@ def test_ec_connector_cache_miss_fails_metadata_only_item(use_kv_connector):
     (error,) = engine_core_outputs[0].outputs
     assert error.request_id == request.request_id
     assert error.finish_reason == FinishReason.ERROR
+    assert error.error is not None
+    assert error.error.reasons == ["ENCODER_INPUT_UNAVAILABLE"]
+    assert error.error.retryable
     assert request.request_id not in scheduler.requests
 
 
@@ -8105,41 +8108,64 @@ def test_free_encoder_inputs_notifies_the_ec_connector():
     scheduler.ec_connector.update_state_after_free.assert_called_once_with(request, 0)
 
 
-def test_unavailable_encoder_input_fails_the_request_as_retryable():
-    """An encoder input the connector gave up on must end the request.
-
-    `FinishReason.ERROR` is the retryable channel the KV connector already uses
-    for load failures, so the caller can re-issue; deferring instead parked the
-    request until the client timed out.
-    """
-    scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
+@pytest.mark.parametrize(
+    "kv_failure,ec_failure,cause_mismatch",
+    [
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (False, True, True),
+    ],
+)
+def test_cache_load_failures_report_all_reasons(kv_failure, ec_failure, cause_mismatch):
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        use_kv_connector=mock_kv(16, is_async=False) if kv_failure else None,
+    )
     request = create_requests(
         num_requests=1,
         num_tokens=160,
         mm_positions=[[PlaceholderRange(offset=50, length=100)]],
     )[0]
+    if cause_mismatch:
+        owner = _create_mm_request_with_embedding_positions(
+            "owner", request.mm_features[0].identifier, [True] * 99
+        )
+        scheduler.encoder_cache_manager.allocate(owner, 0)
     scheduler.add_request(request)
     scheduler.ec_connector = Mock()
-    scheduler.ec_connector.take_unavailable_requests.return_value = {request.request_id}
-    # `request_finished` reports (delay_free, params) for the request teardown.
+    scheduler.ec_connector.take_unavailable_requests.return_value = (
+        {request.request_id} if ec_failure else set()
+    )
     scheduler.ec_connector.request_finished.return_value = (False, None)
     scheduler.ec_connector.take_events.return_value = ()
 
     scheduler_output = scheduler.schedule()
+    failed_blocks = (
+        {scheduler.kv_cache_manager.get_block_ids(request.request_id)[0][0]}
+        if kv_failure
+        else set()
+    )
     outputs = scheduler.update_from_output(
         scheduler_output,
         ModelRunnerOutput(
-            req_ids=[request.request_id],
-            sampled_token_ids=[[]],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=[],
+            req_ids=[] if cause_mismatch else [request.request_id],
+            sampled_token_ids=[] if cause_mismatch else [[]],
+            kv_connector_output=KVConnectorOutput(invalid_block_ids=failed_blocks),
         ),
     )
 
     assert request.status == RequestStatus.FINISHED_ERROR
-    engine_outputs = outputs[0].outputs
-    assert [o.finish_reason for o in engine_outputs] == [FinishReason.ERROR]
+    (output,) = outputs[0].outputs
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.error is not None
+    assert output.error.retryable == (not cause_mismatch)
+    assert output.error.reasons == (
+        (["EC_LOAD_FAILED"] if ec_failure else [])
+        + (["ENCODER_CACHE_SIZE_MISMATCH"] if cause_mismatch else [])
+        + (["KV_LOAD_FAILED"] if kv_failure else [])
+    )
+    assert request.request_id not in scheduler.requests
 
 
 def _create_mm_request_with_embedding_positions(
@@ -8178,7 +8204,7 @@ def test_encoder_cache_accepts_matching_embed_count():
     scheduler_output = scheduler.schedule()
 
     assert compatible.request_id in scheduler_output.num_scheduled_tokens
-    assert compatible.request_id not in scheduler.encoder_cache_mismatch_reqs
+    assert compatible.request_id not in scheduler.pending_cache_error_reasons
     assert compatible.request_id not in scheduler_output.scheduled_encoder_inputs
 
 
@@ -8199,7 +8225,7 @@ def test_encoder_cache_rejects_mismatched_embed_count(caplog_vllm):
 
     scheduler_output = scheduler.schedule()
     assert not scheduler_output.num_scheduled_tokens
-    assert mismatched.request_id in scheduler.encoder_cache_mismatch_reqs
+    assert mismatched.request_id in scheduler.pending_cache_error_reasons
     assert (
         "multimodal identifier 'reused-client-uuid' holds 3 embeddings"
         in caplog_vllm.text
@@ -8212,7 +8238,7 @@ def test_encoder_cache_rejects_mismatched_embed_count(caplog_vllm):
     )
 
     assert mismatched.status == RequestStatus.FINISHED_ERROR
-    assert not scheduler.encoder_cache_mismatch_reqs
+    assert not scheduler.pending_cache_error_reasons
     assert mismatched.request_id not in scheduler.requests
     assert scheduler.encoder_cache_manager.cached[identifier] == set()
     assert (
@@ -8223,6 +8249,9 @@ def test_encoder_cache_rejects_mismatched_embed_count(caplog_vllm):
     output = outputs[mismatched.client_index].outputs[0]
     assert output.request_id == mismatched.request_id
     assert output.finish_reason == FinishReason.ERROR
+    assert output.error is not None
+    assert output.error.reasons == ["ENCODER_CACHE_SIZE_MISMATCH"]
+    assert not output.error.retryable
 
     healthy = create_requests(num_requests=1, req_ids=["healthy"], num_tokens=6)[0]
     scheduler.add_request(healthy)
@@ -8272,7 +8301,7 @@ def test_encoder_cache_embed_count_mismatch_restores_prior_hit_state():
 
     scheduler_output = scheduler.schedule()
     assert not scheduler_output.num_scheduled_tokens
-    assert request.request_id in scheduler.encoder_cache_mismatch_reqs
+    assert request.request_id in scheduler.pending_cache_error_reasons
     assert request.request_id in manager.cached[valid_identifier]
     assert valid_identifier not in manager.freeable
     assert manager.num_freeable_slots == freeable_slots_before - 2
@@ -8321,7 +8350,7 @@ def test_encoder_cache_rejects_mismatched_embed_count_within_request():
 
     scheduler_output = scheduler.schedule()
     assert not scheduler_output.num_scheduled_tokens
-    assert request.request_id in scheduler.encoder_cache_mismatch_reqs
+    assert request.request_id in scheduler.pending_cache_error_reasons
     assert identifier not in scheduler.encoder_cache_manager.cached
 
     outputs = scheduler.update_from_output(
@@ -8330,7 +8359,7 @@ def test_encoder_cache_rejects_mismatched_embed_count_within_request():
     )
 
     assert request.status == RequestStatus.FINISHED_ERROR
-    assert not scheduler.encoder_cache_mismatch_reqs
+    assert not scheduler.pending_cache_error_reasons
     assert request.request_id not in scheduler.requests
     output = outputs[request.client_index].outputs[0]
     assert output.request_id == request.request_id

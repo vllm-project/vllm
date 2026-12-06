@@ -102,6 +102,27 @@ When the prefill and decode stages use the [Generate API](../serving/online_serv
 
 A decode instance that returns text needs a tokenizer, so start it with `--enable-scale-out` and without `--tokens-only`. Prefill instances can keep `--tokens-only`.
 
+## Cache failure reporting over gRPC
+
+When a request fails because a cache dependency is unavailable or incompatible, `vllm.Inference.Generate` and `GenerateStream` return structured failure reasons alongside the gRPC status code.
+
+To read the reasons from a gRPC error:
+
+1. Decode `grpc-status-details-bin`, the binary error-details entry in the response's trailing metadata, as a `google.rpc.Status` message.
+2. Find its `google.rpc.ErrorInfo` detail with `domain` set to `vllm.ai` and `reason` set to `CACHE_LOAD_FAILED`.
+3. Parse that detail's `metadata["reasons"]` value as a JSON array, for example `["EC_LOAD_FAILED","KV_LOAD_FAILED"]`.
+
+| Reason | Meaning | Retryable |
+| --- | --- | --- |
+| `EC_LOAD_FAILED` | The required encoder cache (EC) data could not be obtained. | Yes |
+| `KV_LOAD_FAILED` | Key/value (KV) cache loading failed with `kv_load_failure_policy="fail"`. | Yes |
+| `ENCODER_INPUT_UNAVAILABLE` | Neither cache supplies the data needed for an input, and the original input is unavailable for local encoding. | Yes |
+| `ENCODER_CACHE_SIZE_MISMATCH` | The cached encoder output has a different number of embeddings than the request expects. | No |
+
+A request can have several failure reasons. A cache error is retryable (`UNAVAILABLE`) only if all reported failures are retryable; an encoder-cache size mismatch is non-retryable (`INTERNAL`). Retrying may require the gateway to regenerate encoder outputs or KV data and supply fresh transfer information.
+
+The list contains the failures detected before the request ended; other dependencies may not have been checked. Clients should accept missing details from older servers and additional reason names from newer servers. `UNAVAILABLE` alone does not identify a cache failure: it can also mean the engine is paused.
+
 ## Development
 
 We implement disaggregated prefilling by running 2 vLLM instances. One for prefill (we call it prefill instance) and one for decode (we call it decode instance), and then use a connector to transfer the prefill KV caches and results from prefill instance to decode instance.

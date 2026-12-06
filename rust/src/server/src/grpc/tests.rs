@@ -991,6 +991,108 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn cache_error_details_reach_unary_and_streaming_clients() {
+    use prost::Message as _;
+    use vllm_engine_core_client::protocol::output::RequestError;
+
+    let cases = [
+        (vec!["EC_LOAD_FAILED"], true),
+        (vec!["KV_LOAD_FAILED"], true),
+        (vec!["EC_LOAD_FAILED", "KV_LOAD_FAILED"], true),
+        (vec!["ENCODER_INPUT_UNAVAILABLE"], true),
+        (vec!["ENCODER_CACHE_SIZE_MISMATCH"], false),
+        (vec!["EC_LOAD_FAILED", "ENCODER_CACHE_SIZE_MISMATCH"], false),
+    ];
+
+    for (reasons, retryable) in cases {
+        for streaming in [false, true] {
+            let error = RequestError {
+                code: "cache_load_failed".into(),
+                message: "Cache dependencies unavailable.".into(),
+                retryable,
+                reasons: reasons.iter().map(|s| (*s).into()).collect(),
+            };
+            let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+                b"engine-cache-error",
+                default_ready_response(),
+                Arc::new(FakeTextBackend::default()),
+                None,
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        let request = decode_add_request(&recv_engine_message(dealer).await);
+                        let mut output = request_output(
+                            &request.request_id,
+                            vec![],
+                            Some(EngineCoreFinishReason::Error),
+                        );
+                        output.error = Some(Box::new(error));
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![output],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
+                    })
+                },
+            )
+            .await;
+            let (channel, server_task) = start_grpc_test_server(
+                inference,
+                control,
+                health,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+            let mut client = InferenceClient::new(channel);
+            let request = pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                    ids: vec![21, 43],
+                })),
+                ..Default::default()
+            };
+            let status = if streaming {
+                let mut stream = client.generate_stream(request).await.unwrap().into_inner();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(response)) => assert!(response.outputs.is_none()),
+                        Ok(None) => panic!("error became a successful stream"),
+                        Err(status) => break status,
+                    }
+                }
+            } else {
+                client.generate(request).await.expect_err("error must fail the RPC")
+            };
+            assert_eq!(
+                status.code(),
+                if retryable {
+                    Code::Unavailable
+                } else {
+                    Code::Internal
+                }
+            );
+            let details = tonic_types::pb::Status::decode(status.details()).unwrap();
+            assert_eq!(details.code, status.code() as i32);
+            assert_eq!(details.message, status.message());
+            let [detail] = details.details.as_slice() else {
+                panic!("expected one ErrorInfo")
+            };
+            assert_eq!(detail.type_url, "type.googleapis.com/google.rpc.ErrorInfo");
+            let info = tonic_types::pb::ErrorInfo::decode(detail.value.as_slice()).unwrap();
+            assert_eq!(info.domain, "vllm.ai");
+            assert_eq!(info.reason, "CACHE_LOAD_FAILED");
+            let received: Vec<String> = serde_json::from_str(&info.metadata["reasons"]).unwrap();
+            assert_eq!(received, reasons);
+            engine_task.await.unwrap();
+            server_task.abort();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn unary_generate_with_token_ids_prompt() {
     let (mut client, server_task, engine_task) =
         grpc_test_server(b"engine-grpc-token-ids", default_stream_output_specs()).await;

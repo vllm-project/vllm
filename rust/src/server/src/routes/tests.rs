@@ -8519,11 +8519,13 @@ async fn engine_request_errors_map_to_http_status() {
         code: "engine_paused".to_string(),
         message: "Generation is paused.".to_string(),
         retryable: true,
+        reasons: vec![],
     };
     let invalid = RequestError {
         code: RequestError::VALIDATION_ERROR.to_string(),
         message: "Invalid structured outputs: Grammar error: bad".to_string(),
         retryable: false,
+        reasons: vec![],
     };
     for (error, status, openai_error_type, anthropic_error_type) in [
         (

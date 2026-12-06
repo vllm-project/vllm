@@ -9,6 +9,7 @@ use std::num::NonZeroU32;
 use serde::de::DeserializeOwned;
 use thiserror_ext::AsReport;
 use tonic::Status;
+use tonic_types::{ErrorDetails, StatusExt};
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::output::StopReason;
@@ -437,13 +438,43 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(Some(error)) if error.is_validation_error() => {
-            return Err(Status::invalid_argument(error.message.clone()));
+        FinishReason::Error(Some(error)) => {
+            let code = if error.is_validation_error() {
+                tonic::Code::InvalidArgument
+            } else if error.retryable {
+                tonic::Code::Unavailable
+            } else {
+                tonic::Code::Internal
+            };
+
+            let message = if code == tonic::Code::Internal {
+                "engine failed during generation"
+            } else {
+                error.message.as_str()
+            };
+
+            let status = if error.reasons.is_empty() {
+                Status::new(code, message)
+            } else {
+                Status::with_error_details(
+                    code,
+                    message,
+                    ErrorDetails::with_error_info(
+                        "CACHE_LOAD_FAILED",
+                        "vllm.ai",
+                        [(
+                            "reasons".into(),
+                            serde_json::to_string(&error.reasons).unwrap(),
+                        )],
+                    ),
+                )
+            };
+
+            return Err(status);
         }
-        FinishReason::Error(Some(error)) if error.retryable => {
-            return Err(Status::unavailable(error.message.clone()));
+        FinishReason::Error(None) => {
+            return Err(Status::internal("engine failed during generation"));
         }
-        FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
         FinishReason::Abort => PbFinishReason::Aborted,
     };
     let stop_reason = match finished.finish_reason.as_stop_reason() {
@@ -1361,19 +1392,23 @@ mod tests {
             code: "engine_paused".to_string(),
             message: "Generation is paused.".to_string(),
             retryable: true,
+            reasons: vec![],
         };
         let fin = finished(FinishReason::Error(Some(Box::new(error))));
         let status = to_finish_info(&fin, &[]).expect_err("retryable error");
         assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.details().is_empty());
 
         let error = RequestError {
             code: RequestError::VALIDATION_ERROR.to_string(),
             message: "Invalid structured outputs: Grammar error: bad".to_string(),
             retryable: false,
+            reasons: vec![],
         };
         let fin = finished(FinishReason::Error(Some(Box::new(error))));
         let status = to_finish_info(&fin, &[]).expect_err("invalid request");
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.details().is_empty());
         assert_eq!(
             status.message(),
             "Invalid structured outputs: Grammar error: bad"

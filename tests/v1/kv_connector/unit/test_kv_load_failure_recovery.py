@@ -57,9 +57,13 @@ def test_failed_receive_completion_honors_failure_policy(policy):
     output = create_model_runner_output([], finished_recving={request.request_id})
     assert output.kv_connector_output is not None
     output.kv_connector_output.failed_recving = {request.request_id}
-    scheduler.update_from_output(scheduler_output, output)
+    outputs = scheduler.update_from_output(scheduler_output, output)
 
     if policy == "fail":
+        (terminal,) = outputs[request.client_index].outputs
+        assert terminal.error is not None
+        assert terminal.error.reasons == ["KV_LOAD_FAILED"]
+        assert terminal.error.retryable
         assert request.status == RequestStatus.FINISHED_ERROR
         assert request.request_id not in scheduler.requests
         assert block_pool.get_num_free_blocks() == free_blocks_before

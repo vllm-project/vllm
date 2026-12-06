@@ -293,10 +293,9 @@ class Scheduler(SchedulerInterface):
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
 
-        # Grammar compilation failures to finish as per-request errors in
-        # update_from_output.
-        self.grammar_compile_error_reqs: dict[str, RequestError] = {}
-        self.encoder_cache_mismatch_reqs: set[str] = set()
+        # Request errors to report in update_from_output.
+        self.pending_request_errors: dict[str, RequestError] = {}
+        self.pending_cache_error_reasons: dict[str, set[str]] = {}
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
         # Encoder-related.
@@ -2155,7 +2154,9 @@ class Scheduler(SchedulerInterface):
             input_id,
             requested_num_encoder_embeds,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        self.pending_cache_error_reasons.setdefault(request.request_id, set()).add(
+            "ENCODER_CACHE_SIZE_MISMATCH"
+        )
         return True
 
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
@@ -2188,7 +2189,9 @@ class Scheduler(SchedulerInterface):
             input_id,
             feature.identifier,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        self.pending_cache_error_reasons.setdefault(request.request_id, set()).add(
+            "ENCODER_INPUT_UNAVAILABLE"
+        )
         return True
 
     def _allocate_encoder_inputs(
@@ -2836,19 +2839,32 @@ class Scheduler(SchedulerInterface):
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
 
-        request_errors = self.grammar_compile_error_reqs
-        self.grammar_compile_error_reqs = {}
-        error_req_ids = set(request_errors)
-        error_req_ids.update(self.encoder_cache_mismatch_reqs)
-        self.encoder_cache_mismatch_reqs.clear()
+        # Collect this update's cache failures from scheduling and connectors.
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
-            error_req_ids.update(failed_kv_load_req_ids)
+            for req_id in failed_kv_load_req_ids:
+                self.pending_cache_error_reasons.setdefault(req_id, set()).add(
+                    "KV_LOAD_FAILED"
+                )
             if self.aux_output_connector is not None:
                 self.aux_output_connector.loads_failed(failed_kv_load_req_ids)
         if self.ec_connector is not None:
-            # An encoder input the connector can no longer obtain. Failing is
-            # retryable: re-issuing the request re-runs the encode.
-            error_req_ids.update(self.ec_connector.take_unavailable_requests())
+            for req_id in self.ec_connector.take_unavailable_requests():
+                self.pending_cache_error_reasons.setdefault(req_id, set()).add(
+                    "EC_LOAD_FAILED"
+                )
+
+        # Build one terminal error per request, retaining all cache failure reasons.
+        for req_id, reasons in self.pending_cache_error_reasons.items():
+            error = RequestError.from_cache_errors(reasons)
+            if existing := self.pending_request_errors.get(req_id):
+                error = replace(
+                    existing,
+                    retryable=existing.retryable and error.retryable,
+                    reasons=sorted(set(existing.reasons) | reasons),
+                )
+            self.pending_request_errors[req_id] = error
+        self.pending_cache_error_reasons.clear()
+        error_req_ids = set(self.pending_request_errors)
 
         if error_req_ids:
             error_reqs = self.finish_requests(
@@ -2862,9 +2878,10 @@ class Scheduler(SchedulerInterface):
                         finish_reason=request.get_finished_reason(),
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
-                        error=request_errors.get(request.request_id),
+                        error=self.pending_request_errors.get(request.request_id),
                     )
                 )
+        self.pending_request_errors.clear()
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
@@ -4027,7 +4044,7 @@ class Scheduler(SchedulerInterface):
             if not struct_output_req or struct_output_req.grammar is None:
                 return False
             if isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                self.pending_request_errors[request.request_id] = RequestError(
                     code="validation_error",
                     message=f"Invalid structured outputs: {struct_output_req.grammar}",
                 )

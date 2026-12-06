@@ -4129,9 +4129,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         prompt_token_id_logprobs: None,
                         error: Some(
                             RequestError {
-                                code: "engine_paused",
-                                message: "Generation is paused.",
+                                code: "cache_load_failed",
+                                message: "Cache dependencies unavailable.",
                                 retryable: true,
+                                reasons: [
+                                    "EC_LOAD_FAILED",
+                                    "KV_LOAD_FAILED",
+                                ],
                             },
                         ),
                         watermarking: Some(

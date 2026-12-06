@@ -3,7 +3,7 @@
 
 from collections.abc import MutableSequence
 from collections.abc import Sequence as GenericSequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Generic
 
 import numpy as np
@@ -26,6 +26,22 @@ class RequestError:
     code: str
     message: str
     retryable: bool = False
+    reasons: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_cache_errors(cls, reasons: set[str]) -> "RequestError":
+        retryable = bool(reasons) and reasons <= {
+            "EC_LOAD_FAILED",
+            "KV_LOAD_FAILED",
+            "ENCODER_INPUT_UNAVAILABLE",
+        }
+        ordered = sorted(reasons)
+        return cls(
+            code="cache_load_failed",
+            message="Cache dependency failed: " + ", ".join(ordered),
+            retryable=retryable,
+            reasons=ordered,
+        )
 
     def to_exception(self) -> GenerationError | VLLMValidationError:
         if self.code == "validation_error":
