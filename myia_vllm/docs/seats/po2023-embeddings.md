@@ -69,6 +69,15 @@
   Au re-créer : renommer `embedding_requests.jsonl` juste après l'arrêt, avant
   `docker rm` — le relais supprime ce fichier à chaque démarrage, y compris lors
   d'un `docker restart` par la garde.
+- **Liste blanche de routes du relais (depuis le 2026-12-06, #657 item 1)** : le relais
+  ne transmet que `/v1/*` et `/health` et répond 404 lui-même pour tout le reste
+  (`/metrics`, `/version`, `/docs`, `/openapi.json`, sondes de sondeurs) — le moteur
+  sert ces routes sans clé. Le chemin est jugé tel que le moteur le servirait : `yarl`
+  replie les segments `.` et `..` en construisant l'URL transmise, donc `/v1/../metrics`
+  est refusé comme `/metrics` (il répondait 200 sans clé avant le correctif). Réglage :
+  `ALLOWED_PATHS` (défaut `/v1/,/health` ; une règle finissant par `/` est un préfixe,
+  toute autre est un chemin exact). `/_proxy_stats`, servi par le relais, expose
+  `refused` et `allowed_paths`.
 - Gouverneur thermique : **ABSENT de ce siège** (ni schtask ni undervolt migrés ;
   runbook po-2026 = procédure prête). Vigie : alerte >85 °C (registre Q-P2023-1).
 - Qdrant prod : `https://qdrant.myia.io` + LAN `http://192.168.0.47:6333` (distant .47).
