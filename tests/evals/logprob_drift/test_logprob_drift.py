@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 import yaml
 
 from tests.utils import RemoteOpenAIServer
@@ -150,6 +151,23 @@ def test_values_above_zero_raise():
     entries = [None, {"7": {"logprob": 3.5, "rank": 1}}]
     with pytest.raises(ValueError, match="not logprobs"):
         parse_prompt_logprobs([5, 7], entries, top_k=1)
+
+
+def test_rounding_above_zero_compares_as_zero():
+    # A reference may hold rounding just above 0 where the candidate holds 0.
+    def passage(own: float) -> dict:
+        return {
+            "token_ids": [5, 7, 3],
+            "positions": [
+                {"own": own, "top": [[7, own]]},
+                {"own": -1.0, "top": [[9, -0.5], [3, -1.0]]},
+            ],
+        }
+
+    drift = compare_passages([passage(5e-5)], [passage(0.0)])
+    assert drift["identical_positions"] == 2
+    assert drift["nll_rel_change"] == 0.0
+    assert drift["mean_nll_reference"] == 0.5
 
 
 def test_non_finite_logprob_raises():
@@ -665,6 +683,7 @@ def test_record_append_and_compare_exit_codes(
 REFERENCE_SERVERS = 3
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_logprob_drift_correctness(config_filename, tmp_path):
     """Record the reference on REFERENCE_SERVERS freshly started servers, each
     with its own empty vLLM, Triton and FlashInfer-autotune cache directories.

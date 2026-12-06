@@ -222,6 +222,14 @@ def kl_estimate(ref_top: list[list], cand_top: list[list]) -> float:
     return kl
 
 
+def _at_most_zero(position: dict) -> dict:
+    """The position with each logprob above 0 (rounding) read as 0."""
+    return {
+        "own": min(position["own"], 0.0),
+        "top": [[tok, min(lp, 0.0)] for tok, lp in position["top"]],
+    }
+
+
 def compare_passages(reference: list[dict], candidate: list[dict]) -> dict:
     """Drift of `candidate` from `reference`, both from `score_passages`.
 
@@ -270,6 +278,11 @@ def compare_passages(reference: list[dict], candidate: list[dict]) -> dict:
                 raise ValueError(
                     f"position {num}: a logprob is not finite or above {MAX_LOGPROB}"
                 )
+            # Rounding can leave an almost-certain token just above 0. Read it as
+            # 0 on both sides, so an NLL is never negative and a reference
+            # recorded either way compares equal.
+            ref_pos, cand_pos = _at_most_zero(ref_pos), _at_most_zero(cand_pos)
+            ref_top, cand_top = ref_pos["top"], cand_pos["top"]
             num += 1
             identical += ref_pos == cand_pos
             ref_nll -= ref_pos["own"]
@@ -485,7 +498,8 @@ def worst_rerun_noise(
 
 def restart_states(reference: dict) -> list[list[int]]:
     """Group the reference's servers (numbered from 1) into states: servers
-    whose recordings are bit-identical at every position share a state."""
+    whose recordings are identical at every position (a logprob above 0 read
+    as 0) share a state."""
     states: list[tuple[list[dict], list[int]]] = []
     for i, recording in enumerate(server_recordings(reference), start=1):
         for first, members in states:
@@ -607,7 +621,7 @@ def compare(
             model or dataset differ from the reference's, the reference's
             rerun noise is not finite or has too few passes, or the server's
             response is not usable.
-        RestartNoiseError: if the reference's servers are not bit-identical
+        RestartNoiseError: if the reference's servers are not identical
             (checked before scoring).
         KeyError: if the reference lacks a field the comparison needs.
 
