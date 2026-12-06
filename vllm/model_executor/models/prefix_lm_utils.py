@@ -117,8 +117,8 @@ class PrefixLMMixin(DefaultModelState):
             kv_cache_config=kv_cache_config,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
-            dcp_local_seq_lens_cpu_upper_bound=(
-                None if pcp is None else pcp.dcp_local_seq_lens_cpu_upper_bound
+            request_seq_lens_cpu=(
+                None if pcp is None else pcp.global_seq_lens_cpu_upper_bound_np
             ),
             positions=input_batch.positions,
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),

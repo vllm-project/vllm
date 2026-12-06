@@ -512,7 +512,7 @@ def build_attn_metadata(
     kv_cache_config: KVCacheConfig,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     dcp_local_seq_lens: torch.Tensor | None = None,
-    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None,
+    request_seq_lens_cpu: np.ndarray | None = None,
     positions: torch.Tensor | None = None,
     is_prefilling: torch.Tensor | None = None,
     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
@@ -534,10 +534,8 @@ def build_attn_metadata(
         )
     if dcp_local_seq_lens is not None:
         dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]
-    if dcp_local_seq_lens_cpu_upper_bound is not None:
-        dcp_local_seq_lens_cpu_upper_bound = dcp_local_seq_lens_cpu_upper_bound[
-            :num_reqs
-        ]
+    if request_seq_lens_cpu is not None:
+        request_seq_lens_cpu = request_seq_lens_cpu[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
@@ -590,7 +588,7 @@ def build_attn_metadata(
             causal=group_causal,
             pcp_partitioned=pcp_partitioned,
             dcp_local_seq_lens=dcp_local_seq_lens,
-            dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+            request_seq_lens_cpu=request_seq_lens_cpu,
             positions=positions,
             is_prefilling=group_is_prefilling,
             mm_req_doc_ranges=mm_req_doc_ranges,
