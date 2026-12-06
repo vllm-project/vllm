@@ -424,9 +424,6 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts)
     ) -> None:
         quant_config = vllm_config.quant_config
         self.config = text_config
-        # Read by the MRV2 runner to publish per-request short-conv metadata.
-        # Short convolution is intrinsic to Inkling, so this is always set.
-        self.uses_sconv = True
         self.model = InklingModel(
             config=text_config,
             quant_config=quant_config,
@@ -740,6 +737,3 @@ def _load_inkling_weights(
         for rel in moe.finalize_load():
             loaded.add(f"{moe_name}.{rel}")
     return loaded
-
-
-EntryClass = [InklingForCausalLM, InklingForConditionalGeneration]
