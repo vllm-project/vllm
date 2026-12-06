@@ -734,7 +734,10 @@ class SingleTypeKVCacheManager(ABC):
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
     def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache blocks that are only retained once the request is freed."""
+        """Cache retained blocks before connector finish and again on free.
+
+        Implementations must be idempotent.
+        """
         return None
 
     def reset_prefix_cache(self) -> None:

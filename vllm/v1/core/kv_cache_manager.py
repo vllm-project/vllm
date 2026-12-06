@@ -703,6 +703,11 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Publish finish-time checkpoint keys before a connector stores them."""
+        if self.enable_caching:
+            self.coordinator.cache_blocks_on_free(request)
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted

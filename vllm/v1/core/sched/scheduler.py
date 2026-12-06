@@ -3453,7 +3453,12 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
-        connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        connector_delay_free_blocks, kv_xfer_params = self._connector_finished(
+            request,
+            cache_on_free=not delay_free_blocks
+            and request.status
+            not in (RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR),
+        )
 
         # EC Connector: mirror the KV hook. The contract requires firing
         # before the encoder cache is freed so the connector can inspect
@@ -3800,7 +3805,7 @@ class Scheduler(SchedulerInterface):
         return config
 
     def _connector_finished(
-        self, request: Request
+        self, request: Request, cache_on_free: bool = True
     ) -> tuple[bool, dict[str, Any] | None]:
         """Invoke the KV connector request_finished() method if applicable.
 
@@ -3826,6 +3831,9 @@ class Scheduler(SchedulerInterface):
             ),
             num_prompt_tokens=request.num_prompt_tokens,
         )
+
+        if cache_on_free:
+            self.kv_cache_manager.cache_blocks_on_free(request)
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
             request_id=request.request_id,
