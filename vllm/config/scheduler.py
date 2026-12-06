@@ -205,13 +205,12 @@ class SchedulerConfig:
       of arrival.
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties).
-    - "peek-lpm" means longest-prefix-match: waiting requests are reordered so
-      those with the deepest cached prefix are admitted first (ties by arrival),
-      ranking the whole queue each step from a radix tree of the waiting queue
-      (PEEK, Xie et al. 2026). The depth spans every tier -- the GPU prefix plus
-      any KV-connector / CPU-offload hit. Needs prefix caching and the optional
-      ``peek-kv`` package (``pip install vllm[peek]``); without either it runs
-      as fcfs."""
+    - "peek-lpm" means longest-prefix-match: the whole waiting queue is
+      reordered each step so requests with the deepest cached prefix are
+      admitted first (ties by arrival), with cold requests that share a head
+      deferred behind one of them (in-batch prefix caching) (PEEK, Xie et al.
+      2026). The depth spans every tier -- the GPU prefix plus any KV-connector
+      / CPU-offload hit. Needs prefix caching; without it, runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to

@@ -4,27 +4,12 @@
 
 The reorder reads cached-prefix depth from kv_cache_manager.get_num_cached_tokens;
 the tests stub it with known values so they assert ordering deterministically
-without having to populate the KV cache. Tests needing the native radix tree are
-skipped without the optional peek-kv package.
+without having to populate the KV cache.
 """
-
-import sys
-from unittest import mock
-
-import pytest
 
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 
 from .utils import create_requests, create_scheduler
-
-try:
-    import peek_kv._core  # noqa: F401
-
-    HAS_PEEK = True
-except ImportError:
-    HAS_PEEK = False
-
-requires_peek = pytest.mark.skipif(not HAS_PEEK, reason="peek-kv not installed")
 
 
 def _peek_scheduler(**kw):
@@ -59,7 +44,6 @@ def test_disabled_without_prefix_caching():
     assert scheduler.peek_lpm is False
 
 
-@requires_peek
 def test_deepest_cached_prefix_first():
     scheduler = _peek_scheduler()
     reqs = create_requests(num_requests=4, num_tokens=40)
@@ -72,7 +56,6 @@ def test_deepest_cached_prefix_first():
     assert _order(scheduler) == [ids[2], ids[0], ids[3], ids[1]]
 
 
-@requires_peek
 def test_ties_keep_arrival_order():
     scheduler = _peek_scheduler()
     reqs = create_requests(num_requests=3, num_tokens=40)
@@ -84,7 +67,6 @@ def test_ties_keep_arrival_order():
     assert _order(scheduler) == ids  # stable: unchanged
 
 
-@requires_peek
 def test_in_batch_dedup_defers_cold_siblings():
     # Three requests share a 40-token cold prefix; one distinct cold request.
     # The shared group keeps its pioneer; the two siblings defer to the tail.
@@ -105,7 +87,6 @@ def test_in_batch_dedup_defers_cold_siblings():
     assert _order(scheduler) == ["s0", "d0", "s1", "s2"]
 
 
-@requires_peek
 def test_matches_cached_prefix_sort_reference():
     # peek-lpm (no dedup case) == sorted by (-hit, arrival), vLLM's own
     # cache-aware ordering.
@@ -121,7 +102,6 @@ def test_matches_cached_prefix_sort_reference():
     assert _order(scheduler) == [ids[i] for i in ref]
 
 
-@requires_peek
 def test_multi_tier_adds_connector_hit_to_rank():
     # A KV connector (CPU offload / remote tier) contributes cache hits beyond
     # the GPU prefix; peek-lpm must rank by the combined GPU+external depth.
@@ -146,7 +126,6 @@ def test_multi_tier_adds_connector_hit_to_rank():
     assert _order(scheduler) == [ids[2], ids[0], ids[1]]
 
 
-@requires_peek
 def test_connector_none_hit_is_treated_as_zero():
     scheduler = _peek_scheduler()
     reqs = create_requests(num_requests=2, num_tokens=40)
@@ -162,18 +141,3 @@ def test_connector_none_hit_is_treated_as_zero():
     scheduler.connector = _Connector()
     scheduler._reorder_waiting_peek_lpm()
     assert _order(scheduler) == [ids[1], ids[0]]  # ranks by GPU hit alone
-
-
-def test_missing_peek_kv_falls_back_to_arrival_order():
-    # peek-kv is resolved at construction; without it, peek_lpm degrades to
-    # fcfs (no reorder) rather than failing.
-    with mock.patch.dict(sys.modules, {"peek_kv._core": None}):
-        scheduler = _peek_scheduler()
-    assert scheduler.peek_lpm is False
-    reqs = create_requests(num_requests=3, num_tokens=40)
-    for r in reqs:
-        scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    _stub_hits(scheduler, {ids[0]: 0, ids[1]: 30, ids[2]: 10})
-    scheduler._reorder_waiting_peek_lpm()  # safe no-op when peek-kv is absent
-    assert _order(scheduler) == ids  # unchanged
