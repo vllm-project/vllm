@@ -292,9 +292,9 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `mode` | `"periodic"` rearranges experts every `step_interval` steps; `"pclb"` re-places 1 or 2 redundant experts per EP rank on every prefill step | `"periodic"` |
-| `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica (planner in TP, planner and router in DP) | `128` |
-| `pclb.swap_cost` | Pull cost in forecast tokens (`null`: 320 TP, 256 DP) | `null` |
-| `pclb.swap_cost_floor` | Lower bound of the swap cost | `128` |
+| `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica (`null`: 128 TP, 32 DP) | `null` |
+| `pclb.swap_cost` | Pull cost in forecast tokens (`null`: 320 TP, 48 DP) | `null` |
+| `pclb.swap_cost_floor` | Lower bound of the swap cost (`null`: 128 TP, 24 DP) | `null` |
 | `pclb.max_balanced_layers` | Balance only the first N MoE layers (`null`: all) | `null` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 
@@ -379,14 +379,14 @@ vllm serve RedHatAI/Inkling-FP8-block \
     --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
 ```
 
-DeepSeek-V4.1-Flash (DP=8, first 20 MoE layers balanced):
+DeepSeek-V4.1-Flash (DP=8, first 20 MoE layers balanced; pass `--api-server-count 1` for a single API server frontend, as `vllm serve` with `--data-parallel-size 8` defaults to 8 API servers):
 
 ```bash
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
-    --data-parallel-size 8 --enable-expert-parallel \
+    --data-parallel-size 8 --api-server-count 1 --enable-expert-parallel \
     --moe-backend deep_gemm_mega_moe \
     --enable-eplb \
-    --eplb-config '{"mode":"pclb","pclb":{"min_move_tokens":32,"swap_cost":48,"swap_cost_floor":24,"max_balanced_layers":20}}' \
+    --eplb-config '{"mode":"pclb","pclb":{"max_balanced_layers":20}}' \
     --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
 ```
 
