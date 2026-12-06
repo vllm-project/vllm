@@ -242,7 +242,15 @@ def hc_down_silu_sm100(
     return lowrank, inj_out
 
 
-HC_DOWN_TRITON_MAX_M = 64
+def hc_down_triton_max_m(k: int) -> int:
+    """Largest M for which hc_down_silu_triton beats Linear + hc_silu.
+
+    cuBLAS is not monotonic in M (it wins at some M above these caps, loses at
+    others), so the caps are measured: RTX 3080 (SM86) and CMP 170HX (SM80).
+    """
+    if current_platform.is_device_capability(80):
+        return 32 if k > 8192 else 64
+    return 160 if k > 8192 else 1280
 
 
 def _hc_down_config(num_tokens: int, n: int, k: int, num_sms: int) -> tuple[int, ...]:
@@ -250,9 +258,14 @@ def _hc_down_config(num_tokens: int, n: int, k: int, num_sms: int) -> tuple[int,
 
     Tiles by M bucket (RTX 3080 sweep); SPLIT_K is the smallest power of two
     that gives at least 2 programs per SM, so the weight read uses every SM.
+    Large M has enough tiles for SPLIT_K=1 (SiLU fused, no reduction kernel).
     """
     block_m = min(triton.next_power_of_2(num_tokens), 32)
     block_n, block_k, warps = (16, 128, 2) if num_tokens <= 8 else (32, 64, 4)
+    if num_tokens > 64:
+        block_m, block_n, block_k, warps = (
+            (32, 64, 64, 8) if num_tokens <= 256 else (64, 32, 64, 4)
+        )
     tiles = triton.cdiv(n, block_n) * triton.cdiv(num_tokens, block_m)
     split_k = 1
     while (
@@ -269,11 +282,16 @@ def _hc_down_partial_kernel(
     x_ptr,
     w_ptr,
     ws_ptr,
+    lowrank_ptr,
+    inj_ptr,
     num_tokens,
     stride_x,
     K: tl.constexpr,
     K_SPLIT: tl.constexpr,
     N: tl.constexpr,
+    RANK: tl.constexpr,
+    HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -295,8 +313,17 @@ def _hc_down_partial_kernel(
             other=0.0,
         )
         acc = tl.dot(a, tl.trans(b), acc)
-    ws = ws_ptr + (pid_k * num_tokens + offs_m[:, None]) * N + offs_n[None, :]
-    tl.store(ws, acc, mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < N))
+    mask = (offs_m[:, None] < num_tokens) & (offs_n[None, :] < N)
+    if SPLIT_K == 1:  # no reduction kernel: run its epilogue here
+        v = acc.to(lowrank_ptr.dtype.element_ty)
+        x = v.to(tl.float32) / HC
+        lr = lowrank_ptr + offs_m[:, None] * RANK + offs_n[None, :]
+        tl.store(lr, x * tl.sigmoid(x), mask & (offs_n[None, :] < RANK))
+        inj = inj_ptr + offs_m[:, None] * HC + offs_n[None, :] - RANK
+        tl.store(inj, v, mask & (offs_n[None, :] >= RANK))
+    else:
+        ws = ws_ptr + (pid_k * num_tokens + offs_m[:, None]) * N + offs_n[None, :]
+        tl.store(ws, acc, mask=mask)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -324,7 +351,8 @@ def _hc_down_silu_epilogue_kernel(
 def hc_down_silu_triton(
     xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Split-K down+inject GEMM + SiLU for M <= HC_DOWN_TRITON_MAX_M.
+    """Down+inject GEMM + SiLU for M <= hc_down_triton_max_m(K): split-K and a
+    reduction kernel, or one kernel (SPLIT_K=1) once M fills the GPU.
 
     Same outputs as the Linear module + hc_silu (SiLU of the bf16-rounded
     accumulator) up to fp32 summation order. Pad rows of `w_down` are skipped.
@@ -334,25 +362,36 @@ def hc_down_silu_triton(
     split_k, block_m, block_n, block_k, warps, stages = _hc_down_config(
         num_tokens, n, K, num_compute_units(xn.device.index)
     )
-    ws = xn.new_empty(split_k, num_tokens, n, dtype=torch.float32)
     lowrank = xn.new_empty(num_tokens, rank)
     injection = xn.new_empty(num_tokens, hc_count)
+    ws = (
+        lowrank
+        if split_k == 1
+        else xn.new_empty(split_k, num_tokens, n, dtype=torch.float32)
+    )
     grid = (triton.cdiv(n, block_n), split_k, triton.cdiv(num_tokens, block_m))
     _hc_down_partial_kernel[grid](
         xn,
         w_down,
         ws,
+        lowrank,
+        injection,
         num_tokens,
         xn.stride(0),
         K=K,
         K_SPLIT=K // split_k,
         N=n,
+        RANK=rank,
+        HC=hc_count,
+        SPLIT_K=split_k,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=warps,
         num_stages=stages,
     )
+    if split_k == 1:
+        return lowrank, injection
     _hc_down_silu_epilogue_kernel[(num_tokens,)](
         ws,
         lowrank,

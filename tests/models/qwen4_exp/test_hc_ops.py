@@ -262,8 +262,11 @@ def test_hc_down_silu_sm100(hidden: int, rank: int, num_tokens: int) -> None:
     torch.testing.assert_close(actual_inj, expected_inj, atol=1e-2, rtol=1e-2)
 
 
-# Every tile bucket of _hc_down_config: BLOCK_M 1-8 and 16-32, one or more M tiles.
-@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5, 8, 9, 17, 33, 48, 64])
+# Every tile bucket of _hc_down_config: BLOCK_M 1-8 and 16-32, one or more M tiles,
+# and the SPLIT_K=1 buckets (fused epilogue, no reduction kernel) at prefill sizes.
+@pytest.mark.parametrize(
+    "num_tokens", [1, 2, 3, 5, 8, 9, 17, 33, 48, 64, 65, 100, 257, 1000, 4099]
+)
 def test_hc_down_silu_triton(num_tokens: int) -> None:
     gen = torch.Generator(device="cuda").manual_seed(num_tokens)
     kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
