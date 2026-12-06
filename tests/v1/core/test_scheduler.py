@@ -30,14 +30,17 @@ from vllm.distributed.aux_output_connector.connector import (
     retained_objects,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+    ECCPUConnectorMetadata,
+    ECCPUWorkerMetadata,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
-from vllm.distributed.ec_transfer.ec_events import AllECCleared, ECRemoved, ECStored
+from vllm.distributed.ec_transfer.ec_events import AllECCleared, ECStored
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
     ExampleConnectorMetadata,
 )
@@ -5587,6 +5590,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_computed_tokens = request.num_tokens
 
     scheduler.perf_metrics = None
+    scheduler.prefill_hold = None
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
@@ -6840,6 +6844,59 @@ def test_priority_scheduling_ec_connector_preemption_and_resumption(
         _assert_right_encoder_inputs(output, expected_total_reqs=0)
 
 
+@pytest.mark.parametrize("image_offset", [0, 4], ids=["waiting", "running"])
+def test_ec_cpu_load_survives_local_save(image_offset):
+    # The LLaVA CPU cache holds exactly one FP16 image embedding.
+    ec_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 4096 * 2},
+    )
+    ec_config.mm_encoder_output_widths = {"image": 4096}
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=1,
+        max_model_len=64,
+        max_num_batched_tokens=4,
+        use_ec_connector=ec_config,
+    )
+    scheduler.max_num_encoder_input_tokens = 1
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["cold", "hit"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=image_offset, length=1),
+                PlaceholderRange(offset=image_offset + 1, length=1),
+            ]
+        ],
+    )
+    try:
+        connector = scheduler.get_ec_connector()
+        assert connector is not None
+        connector.update_state_after_alloc(request, 1)
+        prime = scheduler.schedule().ec_connector_metadata
+        assert isinstance(prime, ECCPUConnectorMetadata)
+        connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=["hit"])
+            )
+        )
+        scheduler.add_request(request)
+        if image_offset:
+            assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 4
+
+        output = scheduler.schedule()
+        assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        assert meta.loads["hit"][1] == prime.saves["hit"]
+        assert not meta.saves
+    finally:
+        scheduler.shutdown()
+
+
 @pytest.mark.parametrize("use_kv_connector", [False, True])
 def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connector):
     """Scenario:
@@ -6870,6 +6927,8 @@ def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connecto
     # Create MM request1
     NUM_TOKENS_1 = 50  # NOTE: includes mm tokens
     NUM_ENCODER_TOKENS_1 = 12
+    # The first request uses the whole step's local encoder compute budget.
+    scheduler.max_num_encoder_input_tokens = NUM_ENCODER_TOKENS_1
     mm_hashes_list_1 = [["hash1_1"]]
     mm_positions_1 = [[PlaceholderRange(offset=0, length=NUM_ENCODER_TOKENS_1)]]
 
@@ -6988,6 +7047,232 @@ def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connecto
         output,
         expected_total_reqs=0,
     )
+
+
+@pytest.mark.parametrize("case", ["waiting-kv", "running-kv", "full-prefill"])
+def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
+    running = case == "running-kv"
+    full_prefill = case == "full-prefill"
+    ec_config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=2,
+        max_model_len=64,
+        max_num_batched_tokens=64 if full_prefill else 32,
+        enable_chunked_prefill=not full_prefill,
+        long_prefill_token_threshold=16,
+        num_blocks=2 if case == "waiting-kv" else 4,
+        block_size=16,
+        use_ec_connector=ec_config,
+    )
+    try:
+        scheduler.max_num_encoder_input_tokens = 1
+        manager = EncoderCacheManager(cache_size=2, enable_events=True)
+        scheduler.encoder_cache_manager = manager
+        image_offset = 16 if running else 0
+        mm_hashes = [["warm"], ["cold"], ["external"]]
+        mm_positions = [
+            [PlaceholderRange(offset=image_offset, length=1)] for _ in range(3)
+        ]
+        if full_prefill:
+            # KV has room, but a later cold input prevents full prefill.
+            mm_hashes[2].append("other-cold")
+            mm_positions[2].append(PlaceholderRange(offset=1, length=1))
+        warm, cold, external = create_requests(
+            num_requests=3,
+            num_tokens=image_offset + 4,
+            req_ids=["warm", "cold", "external"],
+            mm_hashes_list=mm_hashes,
+            mm_positions=mm_positions,
+        )
+        manager.allocate(warm, 0)
+        manager.free(warm)
+        manager.take_events()
+
+        # A file is enough for the real connector's scheduler-side hit check.
+        external_dir = tmp_path / "external"
+        external_dir.mkdir()
+        (external_dir / "encoder_cache.safetensors").touch()
+        scheduler.add_request(cold)
+        scheduler.add_request(external)
+        if running:
+            assert scheduler.schedule().num_scheduled_tokens == {
+                "cold": 16,
+                "external": 16,
+            }
+
+        output = scheduler.schedule()
+
+        assert output.num_scheduled_tokens == {"cold": 4}
+        assert output.scheduled_encoder_inputs == {"cold": [0]}
+        assert output.free_encoder_mm_hashes == []
+        assert output.encoder_cache_events == [ECStored(["cold"], "GPU")]
+        assert manager.get_cached_num_encoder_embeds(warm, 0) == 1
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("case", ["restore", "reuse-capacity", "shared-load"])
+def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
+    num_blocks = {"restore": 8, "reuse-capacity": 9, "shared-load": 10}[case]
+    ec_config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=16,
+        num_blocks=num_blocks,
+        scheduling_policy="priority",
+        use_ec_connector=ec_config,
+    )
+    try:
+        scheduler.max_num_encoder_input_tokens = 1
+        manager = EncoderCacheManager(cache_size=2, enable_events=True)
+        scheduler.encoder_cache_manager = manager
+        warm, cold, victim, urgent = create_requests(
+            4,
+            num_tokens=36,
+            req_ids=["warm", "cold", "victim", "urgent"],
+            mm_hashes_list=[["warm"], ["cold"], ["external"], []],
+            mm_positions=[[PlaceholderRange(offset=32, length=1)]] * 3 + [[]],
+        )
+        victim.priority = 10
+        manager.allocate(warm, 0)
+        manager.free(warm)
+        manager.take_events()
+        for identifier in ("external", "later"):
+            folder = tmp_path / identifier
+            folder.mkdir()
+            (folder / "encoder_cache.safetensors").touch()
+
+        scheduler.add_request(cold)
+        scheduler.add_request(victim)
+        assert scheduler.schedule().num_scheduled_tokens == {"cold": 16, "victim": 16}
+
+        next_requests = [urgent]
+        if case != "restore":
+            later_hash = "external" if case == "shared-load" else "later"
+            (later,) = create_requests(
+                1,
+                num_tokens=36,
+                req_ids=["later"],
+                mm_hashes_list=[[later_hash]],
+                mm_positions=[[PlaceholderRange(offset=16, length=1)]],
+            )
+            if case == "shared-load":
+                next_requests.insert(0, later)
+            else:
+                next_requests.append(later)
+        for request in next_requests:
+            scheduler.add_request(request)
+        assert scheduler.schedule().num_scheduled_tokens == {
+            request.request_id: 16 for request in [cold, victim, *next_requests]
+        }
+
+        output = scheduler.schedule()
+        assert output.preempted_req_ids == {"victim"}
+        assert output.num_scheduled_tokens == {
+            "cold": 4,
+            **{request.request_id: 16 for request in next_requests},
+        }
+        assert output.scheduled_encoder_inputs == {"cold": [0]}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECExampleConnectorMetadata)
+        expected_loads = {
+            "restore": [],
+            "reuse-capacity": ["later"],
+            "shared-load": ["external"],
+        }[case]
+        assert [item.mm_hash for item in meta.mm_datas] == expected_loads
+        assert output.free_encoder_mm_hashes == ([] if case == "restore" else ["warm"])
+        if case == "restore":
+            assert output.encoder_cache_events == [ECStored(["cold"], "GPU")]
+            assert manager.get_cached_num_encoder_embeds(warm, 0) == 1
+    finally:
+        scheduler.shutdown()
+
+
+def test_ec_cpu_saves_wait_for_final_priority_batch():
+    ec_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 2 * 4096 * 2},
+    )
+    ec_config.mm_encoder_output_widths = {"image": 4096}
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=20,
+        num_blocks=9,
+        block_size=16,
+        scheduling_policy="priority",
+        use_ec_connector=ec_config,
+    )
+    try:
+        scheduler.max_num_encoder_input_tokens = 1
+        (victim,) = create_requests(
+            1,
+            num_tokens=56,
+            req_ids=["victim"],
+            mm_hashes_list=[["cold", "hit"]],
+            mm_positions=[[PlaceholderRange(41, 1), PlaceholderRange(48, 1)]],
+        )
+        victim.priority = 10
+        (anchor,) = create_requests(1, num_tokens=20, req_ids=["anchor"])
+        (urgent,) = create_requests(1, num_tokens=36, req_ids=["urgent"])
+        connector = scheduler.get_ec_connector()
+        assert connector is not None
+        connector.update_state_after_alloc(victim, 1)
+        prime = scheduler.schedule().ec_connector_metadata
+        assert isinstance(prime, ECCPUConnectorMetadata)
+        assert "hit" in prime.saves
+        connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=["hit"])
+            )
+        )
+
+        scheduler.add_request(anchor)
+        scheduler.add_request(victim)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"anchor": 20, "victim": 20}
+        _model_output(scheduler, output, [[100], []])
+        scheduler.add_request(urgent)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"anchor": 1, "victim": 20, "urgent": 20}
+        _model_output(scheduler, output, [[100], [], []])
+
+        output = scheduler.schedule()
+
+        assert output.preempted_req_ids == {"victim"}
+        assert output.num_scheduled_tokens == {"anchor": 1, "urgent": 16}
+        assert not output.scheduled_encoder_inputs
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        assert not meta.saves
+        assert not meta.loads
+        assert not connector.has_pending_push_work()
+
+        _model_output(scheduler, output, [[100], [100]])
+        scheduler.finish_requests(("anchor", "urgent"), RequestStatus.FINISHED_ABORTED)
+        output = scheduler.schedule()
+
+        assert output.scheduled_encoder_inputs == {"victim": [0]}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        assert set(meta.saves) == {"cold"}
+        assert meta.loads["hit"][1] == prime.saves["hit"]
+    finally:
+        scheduler.shutdown()
 
 
 # ==============================================================================
@@ -9973,8 +10258,8 @@ def test_ec_store_events_published_with_the_step_that_creates_them():
     ]
 
 
-def test_ec_eviction_published_when_no_tokens_are_scheduled():
-    """A rejected request can evict a cached item without running a forward pass."""
+def test_ec_eviction_discarded_when_encoder_input_is_missing():
+    """Rejecting a request with missing input leaves the encoder cache intact."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=1024,
@@ -10001,9 +10286,8 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     scheduler.add_request(missing)
     output = scheduler.schedule()
     assert output.total_num_scheduled_tokens == 0
-    assert output.free_encoder_mm_hashes == ["cached"]
+    assert output.free_encoder_mm_hashes == []
+    assert manager.get_cached_num_encoder_embeds(cached, 0) == manager.cache_size
 
     scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
-    assert [call.args[0].events for call in publisher.publish.call_args_list] == [
-        [ECRemoved(mm_hashes=["cached"], medium="GPU")]
-    ]
+    publisher.publish.assert_not_called()
