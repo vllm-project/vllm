@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections import Counter
-from collections.abc import Collection, Generator, Iterable, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -1894,8 +1894,16 @@ class OffloadingConnectorScheduler:
         # seeing a non-empty object the way they do today.
         yield from self._events_tracker.take_events(manager_events)
 
-    def reset_cache(self) -> None:
-        """Reset the offloading manager cache, evicting all stored chunks."""
+    def reset_cache(
+        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]]
+    ) -> None:
+        """Reset the offloading manager cache, evicting all stored chunks.
+
+        Args:
+            core_block_ids: the scheduler's current block ids of a request,
+                one list per KV cache group.
+
+        """
         # reset_cache cannot be called in the middle of a schedule step.
         # _current_batch_jobs_to_flush may still hold a previous reset's flush
         # set if no step ran since; the new ids are merged into it.
@@ -1907,9 +1915,11 @@ class OffloadingConnectorScheduler:
         # polling them itself, so a tier-poll thread locked out here loses
         # nothing; it simply skips rounds until the reset completes.
         with self._manager_locked():
-            self._reset_cache()
+            self._reset_cache(core_block_ids)
 
-    def _reset_cache(self) -> None:
+    def _reset_cache(
+        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]]
+    ) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
 
@@ -1922,9 +1932,21 @@ class OffloadingConnectorScheduler:
         # Reset offloading manager cache
         self.manager.reset_cache()
 
-        for status in self._req_status.values():
+        for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
+            # The ON_COMPUTE store handler restarts from chunk 0 below.
+            # Sliding-window blocks before its progress may have been freed and
+            # reused without being zeroed, so take the scheduler's ids.
+            if self._sliding_window_groups:
+                core_ids = core_block_ids(req_id)
+                for config_group_idx in self._sliding_window_groups:
+                    group_config = self.config.kv_group_configs[config_group_idx]
+                    ids = core_ids[group_config.group_idx]
+                    block_ids = status.group_states[config_group_idx].block_ids
+                    block_ids[:] = [
+                        ids[j] if j < len(ids) else 0 for j in range(len(block_ids))
+                    ]
 
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
