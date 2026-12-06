@@ -214,6 +214,12 @@ class KVCacheSpec:
     page_size_padded: int | None = field(default=None, kw_only=True)
     """The page size in bytes, if larger than its content."""
 
+    needs_zeroed_blocks: bool = field(default=False, kw_only=True, compare=False)
+    """Whether newly allocated blocks of this layer must be zeroed before use.
+    A backend asks for it when its kernel reads slots that no token has been
+    written to. Not part of equality: layers that differ only here can still
+    share a KV cache group."""
+
     def __post_init__(self):
         alignment = self.block_stride_alignment
         if isinstance(alignment, int) and alignment <= 0:
@@ -994,7 +1000,9 @@ class KVCacheConfig:
 
     def __post_init__(self) -> None:
         self.needs_kv_cache_zeroing = (
-            self.has_mamba_layers or self.has_mixed_precision_kv_cache
+            self.has_mamba_layers
+            or self.has_mixed_precision_kv_cache
+            or self.has_layers_needing_zeroed_blocks
         )
 
     @cached_property
@@ -1106,3 +1114,13 @@ class KVCacheConfig:
                 if isinstance(spec, AttentionSpec)
             )
         return len(kv_cache_precisions) > 1
+
+    @property
+    def has_layers_needing_zeroed_blocks(self) -> bool:
+        """Whether any layer's kernel reads slots that no token has been written
+        to, so a reused block's stale bytes could reach the output."""
+        return any(
+            spec.needs_zeroed_blocks
+            for group in self.kv_cache_groups
+            for spec in group.kv_cache_specs.values()
+        )
