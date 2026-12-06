@@ -43,6 +43,21 @@ For reproducible measurements in your environment, use
 [`examples/features/speculative_decoding/spec_decode_offline.py`](../../../examples/features/speculative_decoding/spec_decode_offline.py)
 or the [benchmark CLI guide](../../benchmarking/cli.md).
 
+## Prefill-only instances
+
+For a hybrid Mamba model, add `"disable_draft_verification": true` to the
+prefill instance's `--speculative-config`. For example, keep
+`"method": "mtp", "num_speculative_tokens": 3` on both instances. The prefill
+instance maintains the drafter KV needed by decode, schedules a single
+remaining prompt token without draft padding, and reserves zero Mamba draft
+state blocks per request. Local generation on the prefill instance uses
+ordinary decoding.
+
+The connector must support different numbers of Mamba state blocks on P and D.
+With NIXL, set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both instances.
+Mooncake requires [#69756](https://github.com/vllm-project/vllm/pull/69756).
+DFlash's `prefill_context_kv_only` can be enabled separately to save drafter memory.
+
 ## DSpine
 
 DSpine drafts tokens in parallel with adjacent causal injection and
