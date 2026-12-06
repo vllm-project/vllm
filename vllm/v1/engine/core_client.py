@@ -2225,10 +2225,15 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             self._kv_event_sources.pop(rank, None)
         removed_dp_size = cur_data_parallel_size - new_data_parallel_size
         eep_mode = self._eep_commit_pause_mode()
-        pause_modes = [eep_mode] * new_data_parallel_size + ["abort"] * removed_dp_size
+        # Removed engines drop their KV cache, so they wait for its KV transfers.
+        pause_args = [(eep_mode, False)] * new_data_parallel_size + [
+            ("abort", True)
+        ] * removed_dp_size
         pause_futures = [
-            self._call_utility_async("pause_scheduler", mode, False, engine=engine)
-            for mode, engine in zip(pause_modes, old_core_engines)
+            self._call_utility_async(
+                "pause_scheduler", mode, clear_cache, False, engine=engine
+            )
+            for (mode, clear_cache), engine in zip(pause_args, old_core_engines)
         ]
         await asyncio.gather(*pause_futures)
         assert isinstance(self.resources.engine_manager, CoreEngineActorManager)

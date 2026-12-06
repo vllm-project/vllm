@@ -272,6 +272,7 @@ def create_scheduler(
     kv_cache_config: KVCacheConfig | None = None,
     hash_block_size: int | None = None,
     scheduler_block_size: int | None = None,
+    collect_stats: bool = True,
 ) -> Scheduler | AsyncScheduler:
     """Initialize Scheduler For Testing.
 
@@ -303,7 +304,7 @@ def create_scheduler(
     return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        collect_stats=True,
+        collect_stats=collect_stats,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=scheduler_block_size or block_size,
         hash_block_size=hash_block_size,
