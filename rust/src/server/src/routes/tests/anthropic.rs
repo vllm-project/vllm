@@ -33,7 +33,7 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
         .unwrap()
 }
 
-async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
+pub(super) async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
     fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
@@ -472,7 +472,7 @@ async fn assistant_prefix_is_counted_without_echoing_it_in_the_response() {
     );
 }
 
-const REASONING_TEMPLATE: &str = concat!(
+pub(super) const REASONING_TEMPLATE: &str = concat!(
     "{{ prompt_prefix | default('') }}",
     "{{ reasoning_effort | default('unset') }}|",
     "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
