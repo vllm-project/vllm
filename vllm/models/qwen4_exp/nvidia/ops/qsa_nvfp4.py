@@ -107,8 +107,8 @@ def qsa_nvfp4_uses_flashinfer_writer() -> bool:
     """Whether NVFP4 rows are written by FlashInfer's CUDA kernel, not Triton.
 
     The writer follows the reader: FlashInfer's default paged kernel reads the
-    cache on SM80-90, so FlashInfer writes it there. The SM100 family runs
-    PrimTS and keeps the Triton writer.
+    cache on SM80-90, so FlashInfer writes it there. The SM100 family (PrimTS)
+    and SM11x-12x (Triton split-K) keep the Triton writer.
     """
     cap = current_platform.get_device_capability()
     return cap is not None and cap.major in (8, 9)
