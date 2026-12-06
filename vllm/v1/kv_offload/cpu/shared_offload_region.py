@@ -483,6 +483,19 @@ class SharedOffloadRegion:
         self._views.append(worker_layer_view)
         return worker_layer_view
 
+    def create_group_view(self, offset: int, page_bytes: int) -> torch.Tensor:
+        """Return one group's row view; different groups may overlap."""
+        if offset < 0 or page_bytes <= 0 or offset + page_bytes > self._row_stride:
+            raise ValueError("Group view exceeds the shared CPU row")
+        view = torch.as_strided(
+            self.base_tensor,
+            size=(self.num_chunks, page_bytes),
+            stride=(self._row_stride, 1),
+            storage_offset=offset,
+        )
+        self._views.append(view)
+        return view
+
     def create_next_canonical_view(self, tensor_page_size: int) -> torch.Tensor:
         """Allocate a strided int8 view shared by all workers for one
         canonical tensor (canonical layout).

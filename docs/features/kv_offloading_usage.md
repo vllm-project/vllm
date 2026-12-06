@@ -135,6 +135,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | Key | Required | Default | Scope | Notes |
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
+| `deduplicate_replicated_groups` | no | `false` | CPU | Store KV groups that are the same on every TP rank once in shared host memory, instead of once per rank. Sharded groups keep one slice per rank. Needs single-node TP with the `mp` backend, no `canonical_layout`, no PP, PCP or DCP, and no HiSparse. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |

@@ -64,6 +64,8 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    worker_payload_bytes: int = 0
+    tp_replicated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,3 +145,5 @@ class OffloadingConfig:
     kv_cache_layout: str | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
+    # Store TP-replicated groups once in the shared CPU rows.
+    deduplicate_replicated_groups: bool = False

@@ -19,6 +19,9 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.group_layout import (
+    GroupedCPUOffloadLayout,
+)
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -181,6 +184,16 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.kv_bytes_per_chunk = 0
         self.cpu_page_size_per_worker = 0
         self.replicated_layout = config.replicated_layout and self._uses_shared_region()
+        self.group_layout: GroupedCPUOffloadLayout | None = None
+        if config.deduplicate_replicated_groups:
+            if not self._uses_shared_region():
+                raise ValueError("Per-group CPU rows require shared host memory")
+            self.group_layout = GroupedCPUOffloadLayout(
+                config.groups,
+                world_size,
+                self.blocks_per_chunk,
+                self.BLOCK_SIZE_ALIGNMENT,
+            )
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
             # Replicated workers share one row per host. The configured budget
@@ -224,6 +237,18 @@ class CPUOffloadingSpec(OffloadingSpec):
             # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
+
+        if self.group_layout is not None:
+            self.kv_bytes_per_chunk = self.group_layout.row_bytes
+            self.cpu_page_size_per_worker = self.kv_bytes_per_chunk
+            self.num_chunks = int(cpu_bytes_to_use) // self.kv_bytes_per_chunk
+            logger.info(
+                "Per-group CPU offload: num_chunks=%d kv_bytes_per_chunk=%d "
+                "group_copies=%s",
+                self.num_chunks,
+                self.kv_bytes_per_chunk,
+                [1 if group.tp_replicated else world_size for group in config.groups],
+            )
 
         self.cpu_info = CPUOffloadingInfo.from_config(
             config, self.num_chunks, self.kv_bytes_per_chunk * region_copies
@@ -279,7 +304,7 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
-        if not self.replicated_layout:
+        if not self.replicated_layout and self.group_layout is None:
             return None
         parallel = self.config.parallel
         return parallel.rank % parallel.local_world_size, parallel.local_world_size
@@ -296,7 +321,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
             prefault_shard = self._replicated_prefault_shard
-            if not self.replicated_layout:
+            shared_rows = self.replicated_layout or self.group_layout is not None
+            if not shared_rows:
                 engine_id += f"_{self.config.parallel.rank}"
                 row_bytes = round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
@@ -318,9 +344,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                 rank=0,
                 kv_bytes_per_chunk=row_bytes,
                 cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_all_workers_barrier if self.replicated_layout else None,
+                barrier=_all_workers_barrier if shared_rows else None,
                 num_segments=REGION_SEGMENTS,
-                private=not self.replicated_layout,
+                private=not shared_rows,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
@@ -335,6 +361,8 @@ class CPUOffloadingSpec(OffloadingSpec):
                 prefault_shard=prefault_shard,
                 pin_pace=self.async_init_pin_pace,
                 runtime=runtime,
+                group_layout=self.group_layout,
+                rank=self.config.parallel.rank,
             )
         except Exception:
             if mmap_region is not None:
