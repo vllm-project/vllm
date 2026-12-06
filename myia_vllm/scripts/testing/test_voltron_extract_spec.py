@@ -207,14 +207,14 @@ def test_nombre_absent_de_la_source_rejete_meme_dans_enum():
     facture = "La facture F-22 s'eleve a 1250 euros, payee le 3 mars."
     scratch = tempfile.mkdtemp(prefix="vhs_")
     mod = load_module(scratch)
-    # 1. le reproducer : 999 dans l'enum, absent de la source ⇒ refusé
-    _c, gate, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=True,
-                           spec={"montant": {"enum": [999]}})
-    ok, why = gate('{"montant": 999}')
-    assert ok is False and "999" in why, (ok, why)
-    # 1250, la vraie valeur, reste refusé par l'enum seul (inchangé)
-    ok, why = gate('{"montant": 1250}')
-    assert ok is False and "spec" in why, (ok, why)
+    # 1. le reproducer : 999 dans l'enum, absent de la source ⇒ refusé.
+    #    Depuis #705 point 4 ce refus tombe AVANT le moteur (contrat insatisfiable,
+    #    0 tour) : le gate n'a plus à le prononcer, la conclusion est la même et
+    #    plus forte. Le contrôle « nombre absent » reste couvert par le cas 2
+    #    ci-dessous (spec sans enum ⇒ le moteur rend une valeur, le gate juge).
+    built = build(mod, data=facture, fields=["montant"], verbatim=True,
+                  spec={"montant": {"enum": [999]}})
+    assert built[0] is None and "insatisfiable" in built[1], built
     # 2. sans enum non plus : un nombre inventé ne passe pas
     _c, g_int, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=True,
                             spec={"montant": {"type": "integer"}})
@@ -280,6 +280,76 @@ def test_bornes_numeriques_et_milliers_705():
     # un entier légitime reste accepté, et un décimal d'une autre source aussi
     assert g("Temperature 12 degres.")('{"valeur": 12}')[0] is True
     assert g("Prix 1,500 kg")('{"valeur": 500}')[0] is False
+
+
+def test_enum_insatisfiable_705():
+    """#705 point 4 : un `enum` dont AUCUN membre ne figure dans les Données est
+    refusé AVANT le moteur (stage `reject`, 0 tour), au lieu de payer la chaîne
+    de réparation complète pour un verdict décidable sans moteur.
+
+    Mesuré 05/12 sur `main` 33cb5abb51 : `spec {montant: {enum: [999]}}` sur une
+    source qui dit 1250 → valeur vraie rendue puis refusée, `ok=false` APRÈS
+    5 tours et ~28 s de mur (17:52:14→17:52:42Z), dont un appel d'étage `c`.
+
+    Le pré-refus est un SOUS-ENSEMBLE STRICT des refus que le gate produirait :
+    sous `verbatim`, une valeur doit figurer dans les Données (chaîne) ou y être
+    trouvée comme nombre, ET appartenir à l'`enum`. Aucun membre atteignable ⇒
+    aucune valeur ne peut passer. Il ne peut donc pas transformer un `ok=true`
+    en refus. Les interactions `type`/`pattern` ne sont pas pré-jugées.
+    """
+    scratch = tempfile.mkdtemp(prefix="vhs_")
+    mod = load_module(scratch)
+    facture = "La facture F-22 s'eleve a 1 250 euros, payee le 3 mars."
+
+    # 1. le cas mesuré : 999 absent de la source ⇒ contrat refusé, sans moteur
+    built = build(mod, data=facture, fields=["montant"], verbatim=True,
+                  spec={"montant": {"enum": [999]}})
+    assert built[0] is None, built
+    assert "insatisfiable" in built[1] and "999" in built[1], built
+
+    # 2. la vraie valeur, écrite « 1 250 », reste atteignable (#709) ⇒ servie
+    _c, gate, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=True,
+                           spec={"montant": {"enum": [1250]}})
+    assert gate('{"montant": 1250}')[0] is True, gate('{"montant": 1250}')
+
+    # 3. enum de chaînes : atteignable si un membre est sous-chaîne des Données
+    _c, g_str, _p = gate_of(mod, data="priorite P1, service facturation",
+                            fields=["priorite"], verbatim=True,
+                            spec={"priorite": {"enum": ["P1", "P2"]}})
+    assert g_str('{"priorite": "P1"}')[0] is True, g_str('{"priorite": "P1"}')
+    built = build(mod, data="priorite absolue, service facturation",
+                  fields=["priorite"], verbatim=True,
+                  spec={"priorite": {"enum": ["P1", "P2"]}})
+    assert built[0] is None and "insatisfiable" in built[1], built
+
+    # 4. un seul membre atteignable suffit
+    _c, g_mix, _p = gate_of(mod, data="statut ko, montant 1250",
+                            fields=["statut", "montant"], verbatim=True,
+                            spec={"statut": {"enum": [999, "ko"]},
+                                  "montant": {"enum": [1250]}})
+    assert g_mix('{"statut": "ko", "montant": 1250}')[0] is True
+    built = build(mod, data="statut ok, montant 1250",
+                  fields=["statut", "montant"], verbatim=True,
+                  spec={"statut": {"enum": [999, "ko"]},
+                        "montant": {"enum": [1250]}})
+    # "ok" figure dans les Données mais n'est PAS dans l'enum : le champ reste
+    # insatisfiable (999 et "ko" sont absents), et le détecteur le nomme.
+    assert built[0] is None and "statut" in built[1], built
+
+    # 5. `verbatim: false` : valeurs reconstruites ⇒ aucun pré-refus, et le gate
+    #    accepte 999 comme avant (sémantique inchangée, test #694 le prouve).
+    _c, g_libre, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=False,
+                              spec={"montant": {"enum": [999]}})
+    assert g_libre('{"montant": 999}')[0] is True, g_libre('{"montant": 999}')
+
+    # 6. membres non contrôlés par le verbatim : booléens et null restent
+    #    atteignables — jamais un pré-refus sur eux.
+    _c, g_bool, _p = gate_of(mod, data="capteur A : temp 42", fields=["actif"],
+                             verbatim=True, spec={"actif": {"enum": [True]}})
+    assert g_bool('{"actif": true}')[0] is True
+    _c, g_null, _p = gate_of(mod, data="capteur A : temp 42", fields=["actif"],
+                             verbatim=True, spec={"actif": {"enum": [None]}})
+    assert g_null('{"actif": null}')[0] is True, g_null('{"actif": null}')
 
 
 if __name__ == "__main__":

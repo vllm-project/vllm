@@ -575,6 +575,28 @@ def _number_in_data(v, data):
                for m in _motifs_milliers(v))
 
 
+def _enum_reachable(member, data):
+    """Un membre d'`enum` peut-il seulement ÊTRE RENDU sous le gate `extract` ?
+
+    Le gate contrôle deux classes de valeurs : les chaînes (`str(v) in data`,
+    verbatim par sous-chaîne) et les nombres (`_number_in_data`). Booléens,
+    `null`, objets et listes n'y sont pas soumis ⇒ toujours atteignables.
+    C'est la définition EXACTE du gate, pas une heuristique : si aucun membre
+    n'est atteignable, aucun des deux contrôles ne peut être satisfait en même
+    temps que l'`enum`, donc le spec est insatisfiable (#705 point 4).
+
+    Volontairement PAS pris en compte : les interactions `type`/`pattern`.
+    Un membre atteignable mais incompatible avec le type reste envoyé au
+    moteur (5 tours) — un raté, jamais un faux refus."""
+    if isinstance(member, bool) or member is None:
+        return True
+    if isinstance(member, str):
+        return member in data
+    if isinstance(member, (int, float)):
+        return _number_in_data(member, data)
+    return True
+
+
 def build_contract(t):
     """Valide la tâche entrante → (contract, prompt, gate_fn, feedback_fn, max_tokens)."""
     ty = t.get("type")
@@ -591,6 +613,26 @@ def build_contract(t):
             f"Extrais les champs suivants des Données : {fields}")
         contract = {"data": data, "fields": fields, "verbatim": bool(t.get("verbatim", True)),
                     "spec": spec}
+
+        # `enum` insatisfiable (#705 point 4, mesuré 05/12) : sous `verbatim`,
+        # le gate exige que la valeur figure dans les Données ; un `enum` dont
+        # AUCUN membre n'y figure est donc insatisfiable par construction. Le
+        # refus coûtait la chaîne entière — 5 tours, ~28 s de mur, dont un appel
+        # d'étage `c` sur le Swift partagé (journal 17:52:14→17:52:42Z) — pour
+        # un verdict décidable sans moteur. `verbatim: false` lève le contrôle :
+        # c'est son sens (valeurs reconstruites).
+        if contract["verbatim"] and spec:
+            dead = {k: s["enum"] for k, s in spec.items()
+                    if "enum" in s
+                    and not any(_enum_reachable(m, data) for m in s["enum"])}
+            if dead:
+                shown = json.dumps(dead, ensure_ascii=False)
+                if len(shown) > 300:
+                    shown = shown[:297] + "..."
+                return None, ("extract: spec insatisfiable — aucun membre de 'enum' "
+                              f"ne figure dans les Données pour {shown} (le gate "
+                              "verbatim l'exigerait ; 'verbatim': false si les "
+                              "valeurs sont reconstruites, pas recopiées)")
 
         def gate(out):
             objs = rb.extract_json_objs(out)
