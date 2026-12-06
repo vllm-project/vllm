@@ -55,6 +55,8 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    # Secondary tiers store raw CPU rows, so they keep the per-rank row layout.
+    GROUP_ROWS = True
 
     @classmethod
     def build_metric_definitions(
@@ -185,9 +187,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.cpu_page_size_per_worker = 0
         self.replicated_layout = config.replicated_layout and self._uses_shared_region()
         self.group_layout: GroupedCPUOffloadLayout | None = None
-        if config.deduplicate_replicated_groups:
-            if not self._uses_shared_region():
-                raise ValueError("Per-group CPU rows require shared host memory")
+        if (
+            self.GROUP_ROWS
+            and config.deduplicate_replicated_groups
+            and self._uses_shared_region()
+        ):
             self.group_layout = GroupedCPUOffloadLayout(
                 config.groups,
                 world_size,

@@ -409,12 +409,6 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path):
         region.cleanup()
 
 
-def test_per_group_layout_is_opt_in():
-    config = OffloadingGroupConfig(16, ("layer",), 0)
-    assert config.worker_payload_bytes == 0
-    assert not config.tp_replicated
-
-
 def test_single_head_attention_is_replicated_when_metadata_is_missing():
     core = AttentionSpec(
         block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16

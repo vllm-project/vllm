@@ -82,6 +82,8 @@ vllm serve <model> \
   }'
 ```
 
+With tensor parallelism on one node, KV cache groups that are the same on every rank (for example, attention with a single KV head) are stored once in host memory instead of once per rank.
+
 ## Multi-Tier Setup
 
 Set `spec_name` to `"TieringOffloadingSpec"` and supply a `secondary_tiers` list. Each entry is a dict with a required `type` key plus tier-specific fields (and an optional `module_path` for out-of-tree tiers). The list is ordered: tier 0 is consulted before tier 1, and so on. See [Secondary Tiers](#secondary-tiers) for tier-specific keys.
@@ -135,7 +137,6 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | Key | Required | Default | Scope | Notes |
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
-| `deduplicate_replicated_groups` | no | `false` | CPU | Store KV groups that are the same on every TP rank once in shared host memory, instead of once per rank. Sharded groups keep one slice per rank. Needs single-node TP with the `mp` backend, no `canonical_layout`, no PP, PCP or DCP, and no HiSparse. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |

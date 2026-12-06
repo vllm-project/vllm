@@ -75,6 +75,13 @@ def get_sliding_window_size_in_chunks(
     return None
 
 
+def _payload_bytes(spec: KVCacheSpec) -> int:
+    if isinstance(spec, AttentionSpec):
+        return spec.unpadded_page_size_bytes
+    assert isinstance(spec, MambaSpec)
+    return replace(spec, page_size_padded=None).page_size_bytes
+
+
 def build_offloading_config(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
@@ -146,49 +153,9 @@ def build_offloading_config(
                 f"'blocks_per_chunk' to express the chunk size in blocks."
             )
 
-    deduplicate_groups = bool(extra_config.get("deduplicate_replicated_groups", False))
-    if deduplicate_groups and (
-        extra_config.get("canonical_layout", False)
-        or parallel_config.pipeline_parallel_size != 1
-        or parallel_config.prefill_context_parallel_size != 1
-        or parallel_config.decode_context_parallel_size != 1
-        or parallel_config.world_size != parallel_config.tensor_parallel_size
-        or parallel_config.local_world_size != parallel_config.world_size
-        or parallel_config.distributed_executor_backend != "mp"
-        or kv_cache_config.hisparse_host_num_blocks is not None
-    ):
-        raise ValueError("Per-group CPU deduplication requires single-node MP TP")
-
-    def payload_bytes(spec: KVCacheSpec) -> int:
-        if isinstance(spec, AttentionSpec):
-            return spec.unpadded_page_size_bytes
-        if isinstance(spec, MambaSpec):
-            return replace(spec, page_size_padded=None).page_size_bytes
-        raise ValueError("Unsupported KV spec for per-group CPU deduplication")
-
-    total_kv_heads = (
-        vllm_config.model_config.get_total_num_kv_heads() if deduplicate_groups else 0
-    )
     groups = tuple(
         OffloadingGroupConfig(
             group_id=group_id,
-            worker_payload_bytes=(
-                sum(payload_bytes(spec) for spec in group.kv_cache_specs.values())
-                if deduplicate_groups
-                else 0
-            ),
-            tp_replicated=(
-                deduplicate_groups
-                and (
-                    kv_cache_groups_tp_replicas(
-                        [group], parallel_config.tensor_parallel_size
-                    )
-                    == parallel_config.tensor_parallel_size
-                    or attention_group_is_replicated(
-                        list(group.kv_cache_specs.values()), total_kv_heads
-                    )
-                )
-            ),
             tokens_per_block=tokens_per_block,
             layer_names=tuple(group.layer_names),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
@@ -314,6 +281,49 @@ def build_offloading_config(
             )
         )
 
+    # Keep KV groups that are the same on every TP rank once in the shared rows.
+    tp_size = parallel_config.tensor_parallel_size
+    group_specs = [list(group.kv_cache_specs.values()) for _, group in selected_groups]
+    deduplicate_groups = (
+        not replicated_layout
+        and not canonical_layout
+        and tp_size > 1
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.world_size == tp_size
+        and parallel_config.local_world_size == tp_size
+        and parallel_config.distributed_executor_backend == "mp"
+        and kv_cache_config.hisparse_host_num_blocks is None
+        and all(
+            not t.host_resident
+            and t.layer_stride >= kv_cache_config.num_blocks * t.block_stride
+            for t in kv_cache_config.kv_cache_tensors
+        )
+        and all(
+            isinstance(spec, (AttentionSpec, MambaSpec))
+            for specs in group_specs
+            for spec in specs
+        )
+    )
+    if deduplicate_groups:
+        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        tp_replicated = [
+            kv_cache_groups_tp_replicas([group], tp_size) == tp_size
+            or attention_group_is_replicated(specs, total_kv_heads)
+            for (_, group), specs in zip(selected_groups, group_specs)
+        ]
+        deduplicate_groups = any(tp_replicated)
+    if deduplicate_groups:
+        groups = tuple(
+            replace(
+                group,
+                worker_payload_bytes=sum(_payload_bytes(spec) for spec in specs),
+                tp_replicated=replicated,
+            )
+            for group, specs, replicated in zip(groups, group_specs, tp_replicated)
+        )
+
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
         vllm_config.model_config.dtype
@@ -351,7 +361,7 @@ def build_offloading_config(
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
         ),
-        replicated_layout=replicated_layout and not deduplicate_groups,
+        replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
         deduplicate_replicated_groups=deduplicate_groups,

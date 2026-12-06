@@ -102,6 +102,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = False
+    GROUP_ROWS = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
 

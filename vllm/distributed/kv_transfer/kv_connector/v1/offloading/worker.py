@@ -166,8 +166,6 @@ class OffloadingConnectorWorker:
             packed_layer_name is not None
             and kv_cache_config.hisparse_host_num_blocks is None
         ):
-            if self.spec.config.deduplicate_replicated_groups:
-                raise ValueError("Per-group CPU rows do not support packed KV views")
             (tensor,) = tensors_per_block[packed_layer_name]
             num_blocks = tensor.shape[0]
             block_stride = tensor.stride(0)

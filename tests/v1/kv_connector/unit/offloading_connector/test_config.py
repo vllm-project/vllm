@@ -1415,3 +1415,39 @@ def test_blocks_per_chunk_must_be_positive():
 
     with pytest.raises(ValueError, match="greater than 0"):
         build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize(
+    ("tensor_parallel_size", "backend", "expected"),
+    [(4, "mp", True), (1, "mp", False), (4, "ray", False)],
+)
+def test_replicated_groups_are_stored_once_when_supported(
+    tensor_parallel_size: int, backend: str, expected: bool
+):
+    def spec(max_tp_shards: int) -> AttentionSpec:
+        return AttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float32,
+            max_tp_shards=max_tp_shards,
+        )
+
+    config = _make_vllm_config(tensor_parallel_size=tensor_parallel_size)
+    config.parallel_config.distributed_executor_backend = backend
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["replicated"], spec(1)),
+            make_kv_cache_group(["sharded"], spec(4)),
+        ],
+    )
+
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    assert offloading_config.deduplicate_replicated_groups is expected
+    assert [group.tp_replicated for group in offloading_config.groups] == [
+        expected,
+        False,
+    ]
