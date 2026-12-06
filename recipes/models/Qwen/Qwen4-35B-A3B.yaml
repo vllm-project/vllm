@@ -22,7 +22,7 @@ meta:
     gb200: verified
     h200: verified
     h100: supported
-    rtx_pro_6000: supported
+    rtx_pro_6000: verified
     dgx_spark_gb10: verified
     mi350x: verified
     mi355x: verified
