@@ -43,6 +43,7 @@ import numpy as np
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
+from vllm.benchmarks.datasets.datasets import CHAT_TEMPLATE_BACKENDS
 from vllm.benchmarks.lib.endpoint_request_func import (
     ASYNC_REQUEST_FUNCS,
     OPENAI_COMPATIBLE_BACKENDS,
@@ -64,6 +65,38 @@ from vllm.utils.network_utils import join_host_port
 
 MILLISECONDS_TO_SECONDS_CONVERSION = 1000
 _SENSITIVE_ARG_FIELDS = ("header",)
+
+# Chat backends whose server renders the chat template and reads
+# `chat_template_kwargs` from the request body. `get_samples` skips the
+# client-side render for every chat backend, so for these the kwargs must
+# travel with each request instead.
+SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS = ("openai-chat", "openai-responses")
+
+
+def _add_chat_template_kwargs(
+    extra_body: dict, backend: str, chat_template_kwargs: dict | None
+) -> dict:
+    """Send `--chat-template-kwargs` to a server that renders the template.
+
+    Keys also set in `--extra-body`'s `chat_template_kwargs` take precedence.
+    """
+    if not chat_template_kwargs:
+        return extra_body
+    if backend not in SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS:
+        if backend in CHAT_TEMPLATE_BACKENDS:
+            warnings.warn(
+                f"--chat-template-kwargs is not applied with --backend {backend}: "
+                "the client does not render the chat template for chat backends.",
+                stacklevel=2,
+            )
+        return extra_body
+    return {
+        **extra_body,
+        "chat_template_kwargs": {
+            **chat_template_kwargs,
+            **(extra_body.get("chat_template_kwargs") or {}),
+        },
+    }
 
 
 def _merge_overrides(base: dict | None, override: dict | None) -> dict | None:
@@ -2085,9 +2118,11 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--chat-template-kwargs",
         type=json.loads,
         default=None,
-        help="A JSON string of kwargs forwarded to the tokenizer's "
-        "apply_chat_template when a dataset renders prompts client-side "
-        "(e.g. custom / speed_bench). "
+        help="A JSON string of kwargs for the chat template. With a completion "
+        "backend they are forwarded to the tokenizer's apply_chat_template when a "
+        "dataset renders prompts client-side (e.g. custom / speed_bench). With "
+        "--backend openai-chat or openai-responses, the server renders the "
+        "template, so they are sent as `chat_template_kwargs` in each request. "
         "Example: '{\"thinking\": true}' to enable reasoning models.",
     )
     parser.add_argument(
@@ -2347,6 +2382,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
 
     extra_body = args.extra_body or {}
     extra_body = {**sampling_params, **extra_body}
+    extra_body = _add_chat_template_kwargs(
+        extra_body, args.backend, args.chat_template_kwargs
+    )
 
     percentile_metrics: str = args.percentile_metrics or default_percentile_metrics
 
