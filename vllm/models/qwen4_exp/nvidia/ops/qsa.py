@@ -655,6 +655,7 @@ def _select_sm100_config(
 
 def _select_config(
     num_rows: int,
+    num_query_heads: int,
     num_kv_heads: int,
     use_prefill_config: bool,
     num_columns: int,
@@ -701,9 +702,19 @@ def _select_config(
     else:
         BLOCK_N, target_splits, num_warps = 64, 1, 2
     if is_fp8 and _is_sm80():
-        # Wider tiles measured faster for the byte-decode path on A100;
-        # unmeasured on sm_86, which keeps the table's tiles.
+        # Wider tiles measured faster for the byte-decode path on A100.
         BLOCK_N, num_warps = 128, 4
+    elif (
+        is_fp8
+        and not use_prefill_config
+        and 16 <= num_rows <= 24
+        and num_kv_heads == 1
+        and num_query_heads in (4, 8)
+        and num_columns == qsa_selection_width(512, 4)
+        and current_platform.is_device_capability((8, 6))
+    ):
+        # Qwen4-35B TP2/TP4: avoid merging 64 FP32 partials per row on SM86.
+        BLOCK_N, target_splits, num_warps = 64, 16, 2
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
@@ -882,7 +893,12 @@ def _qsa_sparse_paged_splitk(
         block_topk = 0
         selection_width = indices.shape[1]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        q.shape[0],
+        q.shape[1],
+        k_cache.shape[2],
+        use_prefill_config,
+        selection_width,
+        is_fp8,
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -1017,7 +1033,12 @@ def warmup_qsa_sparse_paged_attention(
     # Every config the dispatch can pick for this group size.
     profiles = {
         _select_config(
-            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
+            num_rows,
+            num_query_heads,
+            num_kv_heads,
+            use_prefill_config,
+            selection_width,
+            is_fp8,
         )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)

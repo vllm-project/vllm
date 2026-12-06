@@ -2054,6 +2054,9 @@ def test_qsa_block_expansion_correctness() -> None:
         pytest.param(128, 24, 2, 1568, True, 7, "fp8", id="tp1_r128_fp8"),
         pytest.param(2048, 24, 2, 1600, True, 63, "fp8", id="tp1_r2048_prefill_fp8"),
         pytest.param(2048, 24, 2, 1600, False, 63, "fp8", id="tp1_r2048_uniform_fp8"),
+        # Qwen4-35B uniform decode at the edges of the SM86 FP8 profile.
+        pytest.param(16, 8, 1, 1568, False, 4, "fp8", id="35b_tp2_r16_fp8"),
+        pytest.param(24, 4, 1, 784, False, 6, "fp8", id="35b_tp4_r24_fp8"),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
         pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", id="tp4_r32_fp8_hard"),
@@ -2169,10 +2172,13 @@ def test_qsa_sparse_paged_attention_correctness(
     actual = torch.full(q.shape, torch.nan, device="cuda", dtype=torch.bfloat16)
     # Poisoned out buffer: the assert below fails if any actual row is left
     # unwritten, which is what lets the caller skip zero-filling it.
+    # Match the raw e4m3 byte view used by the layer below SM89. Keep the
+    # typed FP8 tensors for the reference.
+    byte_kv = kv != "bf16" and not current_platform.has_device_capability(89)
     qsa_ops.qsa_sparse_paged_attention(
         q,
-        k_cache,
-        v_cache,
+        k_cache.view(torch.uint8) if byte_kv else k_cache,
+        v_cache.view(torch.uint8) if byte_kv else v_cache,
         block_indices,
         block_table,
         token_to_req,
