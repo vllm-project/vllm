@@ -428,6 +428,8 @@ Every image listed in "image_files" is added to the request in the listed order 
 
 The "image" shorthand accepts the same values as "image_files". The "image_url" field accepts either an OpenAI-style object with a "url" field or a URL string.
 
+An entry can also set "output_tokens", which is used as its output length when the benchmark runs with `--custom-output-len -1`.
+
 By default, image references are sent to the serving endpoint as provided, with local image paths converted to `file://` URLs.
 
 If the benchmark client should load local and HTTP(S) images before sending requests, pass `--custom-ensure-client-side-data` to encode them as base64 data URLs on the client side.

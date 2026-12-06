@@ -2843,6 +2843,16 @@ class CustomImageDataset(CustomDataset):
             if len(sampled_requests) >= num_requests:
                 break
 
+            if output_len is None or output_len == -1:
+                if "output_tokens" not in item:
+                    raise ValueError(
+                        "If no output length is provided the "
+                        "custom dataset must contain an 'output_tokens' field."
+                    )
+                new_output_len = int(item["output_tokens"])
+            else:
+                new_output_len = output_len
+
             if "content" in item:
                 content = self._process_interleaved_content(
                     item["content"],
@@ -2861,7 +2871,7 @@ class CustomImageDataset(CustomDataset):
                     SampleRequest(
                         prompt=prompt,
                         prompt_len=prompt_len,
-                        expected_output_len=output_len or 0,
+                        expected_output_len=new_output_len,
                         multi_modal_data=None,
                         request_id=request_id_prefix + str(i),
                     )
@@ -2887,7 +2897,7 @@ class CustomImageDataset(CustomDataset):
                 SampleRequest(
                     prompt=prompt,
                     prompt_len=prompt_len,
-                    expected_output_len=output_len or 0,
+                    expected_output_len=new_output_len,
                     multi_modal_data=mm_content,
                     request_id=request_id_prefix + str(i),
                 )
