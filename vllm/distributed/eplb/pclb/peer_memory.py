@@ -68,14 +68,15 @@ def collect_storage_aliases(
     max_depth: int = 4,
 ) -> list[list[list[torch.Tensor]]]:
     """Find tensors reachable from `roots` sharing storage with `weights_by_layer`."""
-    owners: dict[int | None, list[tuple[int, int]]] = {}
+    owners: dict[tuple[torch.device, int], list[tuple[int, int]]] = {}
     skip: set[int] = set()
     for layer, weights in enumerate(weights_by_layer):
         for idx, w in enumerate(weights):
             skip.add(id(w))
-            if w.is_cuda:
-                owners.setdefault(_storage_ptr(w), []).append((layer, idx))
-    owners.pop(None, None)
+            if w.device.type != "meta":
+                ptr = _storage_ptr(w)
+                if ptr is not None:
+                    owners.setdefault((w.device, ptr), []).append((layer, idx))
     aliases: list[list[list[torch.Tensor]]] = [
         [[] for _ in weights] for weights in weights_by_layer
     ]
@@ -85,11 +86,13 @@ def collect_storage_aliases(
         if obj is None or depth > max_depth:
             return
         if isinstance(obj, torch.Tensor):
-            if id(obj) in skip or not obj.is_cuda or obj.numel() == 0:
+            if id(obj) in skip or obj.device.type == "meta" or obj.numel() == 0:
                 return
             skip.add(id(obj))
-            for layer, idx in owners.get(_storage_ptr(obj), ()):
-                aliases[layer][idx].append(obj)
+            ptr = _storage_ptr(obj)
+            if ptr is not None:
+                for layer, idx in owners.get((obj.device, ptr), ()):
+                    aliases[layer][idx].append(obj)
             return
         if id(obj) in visited:
             return

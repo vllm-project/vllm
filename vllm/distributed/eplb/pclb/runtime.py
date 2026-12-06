@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runtime step protocol for predict-and-correct EPLB (`EPLBConfig.mode="pclb"`)."""
 
-import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +33,10 @@ logger = init_logger(__name__)
 
 _INT32 = torch.int32
 _INT64 = torch.int64
+_DIR_FLUSHED_BIT = -(1 << 63)
+_STATS_POLL_INTERVAL_STEPS = 64
+_STATS_LOG_INTERVAL_S = 60.0
+_DP_TIMEOUT_WARN_INTERVAL_S = 60.0
 
 
 def _layer_name(layer: object) -> str:
@@ -46,6 +49,7 @@ def _layer_name(layer: object) -> str:
 
 def _check_layers(layers: list[Any]) -> int:
     from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_NVFP4,
         DeepGemmMegaMoEExperts,
     )
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
@@ -53,6 +57,12 @@ def _check_layers(layers: list[Any]) -> int:
     top_ks: set[int] = set()
     for layer in layers:
         if isinstance(layer, DeepGemmMegaMoEExperts):
+            if layer.weight_format == MEGA_MOE_NVFP4:
+                raise ValueError(
+                    f"PCLB does not support NVFP4 DeepGemmMegaMoEExperts "
+                    f"({_layer_name(layer)}): w13_weight_scale_2 cannot be "
+                    "migrated in place."
+                )
             top_ks.add(layer.top_k)
             continue
         name = _layer_name(layer)
@@ -176,6 +186,20 @@ class PclbRuntime:
         self._post_event = torch.cuda.Event()
         self._plan_done = torch.cuda.Event()
         self._plan_done.record(self.copy_stream)
+        self._stats_event = torch.cuda.Event()
+        self._stats_host = torch.zeros(8, dtype=_INT32, pin_memory=True)
+        self._stats_pending = False
+        self._prefill_steps = 0
+        self._logged_dp_timeouts = 0
+        self._last_timeout_warn_time = 0.0
+        self._log_balancedness = parallel_config.eplb_config.log_balancedness
+        self._stats_poll_interval = (
+            max(1, parallel_config.eplb_config.log_balancedness_interval)
+            if self._log_balancedness
+            else _STATS_POLL_INTERVAL_STEPS
+        )
+        self._logged_plans = 0
+        self._last_stats_log_time = 0.0
 
         moe_ops = torch.ops._moe_C
         self._route_home = moe_ops.pclb_route_home.default
@@ -198,8 +222,6 @@ class PclbRuntime:
 
         self.board_epoch = 0
         self.dir_epoch = 0
-        self._prefill_fast_dp = os.environ.get("VLLM_PCLB_PREFILL_FAST_DP", "0") == "1"
-        self._prefill_dp_iters = int(os.environ.get("VLLM_PCLB_PREFILL_DP_ITERS", "0"))
         self._step_active = False
         self._prev_was_prefill = False
         self._plan_pending = False
@@ -209,7 +231,7 @@ class PclbRuntime:
         if self._rank == 0:
             logger.info(
                 "PCLB enabled: mode=%s R=%d E=%d LP=%d NL=%d active=%d top_k=%d "
-                "prefill_fast_dp=%s dp_iters=%d (%.2f s)",
+                "(%.2f s)",
                 settings.mode,
                 topology.ep_size,
                 topology.num_experts,
@@ -217,8 +239,6 @@ class PclbRuntime:
                 num_layers,
                 settings.active_layers,
                 top_k,
-                self._prefill_fast_dp,
-                self._prefill_dp_iters,
                 time.perf_counter() - start_time,
             )
 
@@ -311,9 +331,13 @@ class PclbRuntime:
         if not was_prefill:
             self.cnt.zero_()
             self._plan_pending = False
-            self._dir[self.dir_epoch & 1].copy_(
-                self.own_cur.to(_INT64) | (self.dir_epoch << 32)
+            slot_buf = self._dir[self.dir_epoch & 1]
+            same_epoch = ((slot_buf >> 32) & EPOCH_MASK) == self.dir_epoch
+            prev_flushed = torch.where(same_epoch & (slot_buf < 0), _DIR_FLUSHED_BIT, 0)
+            slot_buf.copy_(
+                self.own_cur.to(_INT64) | (self.dir_epoch << 32) | prev_flushed
             )
+        self.poll_stats()
 
     def _begin_decode(self) -> None:
         self._step_active = False
@@ -337,25 +361,19 @@ class PclbRuntime:
             self._plan_pending = False
             self.main_stream.wait_event(self._plan_done)
         if not self._tp:
-            if self._prefill_fast_dp or self._prefill_dp_iters > 0:
-                bm_arg = (
-                    (self._router_block_m & 0xFFFF)
-                    | ((1 << 17) if self._prefill_fast_dp else 0)
-                    | ((self._prefill_dp_iters & 0xF) << 20)
-                )
-            else:
-                bm_arg = self._router_block_m
             self._route_dp(
                 topk_ids,
                 self._board_ptrs,
+                self.cur_all_rows[layer],
                 self.cnt_rows[layer],
+                self.stats,
                 self.workspace,
                 self._rank,
                 layer,
                 self._num_layers,
                 self.board_epoch,
                 self.dir_epoch,
-                bm_arg,
+                self._router_block_m,
                 self._min_move_tokens,
                 self._dp_timeout_us,
             )
@@ -379,6 +397,7 @@ class PclbRuntime:
         copy.wait_event(self._post_event)
         settings = self.settings
         peer_weights = self.peer_weights
+        self._prefill_steps += 1
         with torch.cuda.stream(copy):
             self._plan_and_pull(
                 self.cnt,
@@ -401,9 +420,78 @@ class PclbRuntime:
                 settings.swap_cost,
                 settings.swap_cost_floor,
             )
+            should_poll = self._prefill_steps == 1 or (
+                self._prefill_steps % self._stats_poll_interval == 0
+            )
+            if (
+                (not self._tp or self._rank == 0)
+                and not self._stats_pending
+                and (
+                    should_poll
+                    or (
+                        not self._tp
+                        and self._prefill_steps % _STATS_POLL_INTERVAL_STEPS == 0
+                    )
+                )
+            ):
+                self._stats_host.copy_(self.stats, non_blocking=True)
+                self._stats_event.record(copy)
+                self._stats_pending = True
         self._plan_done.record(copy)
         self._plan_pending = True
         self._step_active = False
+
+    def poll_stats(self) -> None:
+        """Consume completed non-blocking stats snapshots and emit logs."""
+        if not self._stats_pending or not self._stats_event.query():
+            return
+        self._stats_pending = False
+        plans, kept, copies, _stamps, skipped, timeouts = (
+            int(v) for v in self._stats_host[:6].tolist()
+        )
+        now = time.monotonic()
+        if (
+            not self._tp
+            and timeouts > self._logged_dp_timeouts
+            and (
+                self._last_timeout_warn_time == 0.0
+                or now - self._last_timeout_warn_time >= _DP_TIMEOUT_WARN_INTERVAL_S
+            )
+        ):
+            delta = timeouts - self._logged_dp_timeouts
+            logger.warning(
+                "PCLB rank %d: %d DP peer-sync timeout(s) (%d total, "
+                "timeout=%d us); fell back to home routing and resynced "
+                "planner state.",
+                self._rank,
+                delta,
+                timeouts,
+                self._dp_timeout_us,
+            )
+            self._logged_dp_timeouts = timeouts
+            self._last_timeout_warn_time = now
+        if (
+            self._rank == 0
+            and plans > self._logged_plans
+            and (
+                self._log_balancedness
+                or self._last_stats_log_time == 0.0
+                or now - self._last_stats_log_time >= _STATS_LOG_INTERVAL_S
+            )
+        ):
+            logger.info(
+                "PCLB stats: steps=%d plans=%d swapped=%d kept=%d "
+                "copies=%d skipped=%d dp_timeouts=%d",
+                self._prefill_steps,
+                plans,
+                plans - kept,
+                kept,
+                copies,
+                skipped,
+                timeouts,
+            )
+            self._logged_plans = plans
+            self._last_stats_log_time = now
 
     def quiesce(self) -> None:
         """Order the current stream after in-flight PCLB copy-stream work."""

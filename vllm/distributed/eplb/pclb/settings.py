@@ -57,7 +57,17 @@ def resolve_pclb_settings(
             f"got {active_layers}; set eplb_config.pclb.max_balanced_layers."
         )
     tp = data_parallel_size == 1
-    swap_cost = pclb.swap_cost if pclb.swap_cost is not None else (320 if tp else 256)
+    min_move_tokens = (
+        pclb.min_move_tokens
+        if pclb.min_move_tokens is not None
+        else (128 if tp else 32)
+    )
+    swap_cost = pclb.swap_cost if pclb.swap_cost is not None else (320 if tp else 48)
+    swap_cost_floor = (
+        pclb.swap_cost_floor
+        if pclb.swap_cost_floor is not None
+        else (128 if tp else 24)
+    )
     return PclbSettings(
         mode="tp" if tp else "dp",
         ep_rank=ep_rank,
@@ -66,10 +76,10 @@ def resolve_pclb_settings(
         planner_block_m=128 if tp else 16,
         planner_mtile=tp,
         planner_whole_expert=tp,
-        min_move_tokens=pclb.min_move_tokens,
+        min_move_tokens=min_move_tokens,
         swap_cost=swap_cost,
-        swap_cost_floor=pclb.swap_cost_floor,
+        swap_cost_floor=swap_cost_floor,
         router_block_m=128 if tp else 16,
         router_mtile=tp,
-        dp_timeout_us=200_000,
+        dp_timeout_us=500_000,
     )
