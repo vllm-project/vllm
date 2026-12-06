@@ -900,9 +900,15 @@ class WhisperForConditionalGeneration(
         Used with `SamplingParams.allowed_token_ids` to constrain
         language detection to only produce valid language tokens.
         """
+        # Codes whose `<|xx|>` token is absent from this checkpoint's
+        # vocabulary resolve to the unk token (`<|endoftext|>` for
+        # Whisper), which is not a valid language detection output.
+        unk_token_id = tokenizer.unk_token_id
         token_ids = [
-            tokenizer.convert_tokens_to_ids(f"<|{lang_code}|>")
+            token_id
             for lang_code in cls.supported_languages
+            if (token_id := tokenizer.convert_tokens_to_ids(f"<|{lang_code}|>"))
+            != unk_token_id
         ]
         return token_ids
 
