@@ -394,7 +394,7 @@ print('--- statut ---'); print(collections.Counter(r.get('status') for r in rec)
 # `issues/<n>` rend AUSSI les PR (sous-objet `pull_request`, `merged_at` dedans). Un artefact
 # dont on ignore la nature se lit par `issues/`, jamais par `pulls/` : un 404 sur `pulls/` veut dire
 # « c'est une issue », pas « l'artefact a disparu » (mesuré 25/11 sur #69715 et #69280).
-for n in 63551 58813 58807 53414 69165 69141 69181 69715 69280 69444; do
+for n in 71363 71362 58813 58807 53414 69165 69141 69181 69715 69280 69444; do
   gh api "repos/vllm-project/vllm/issues/$n" --jq '"\(.number)\t\(if .pull_request then "PR" else "issue" end)\t\(.state)\tmerged=\(.pull_request.merged_at // "-")\tupdated=\(.updated_at)\tcomments=\(.comments)"' \
     || echo "ERREUR $n — artefact absent ou API en échec : re-mesurer, ne pas conclure"
 done
@@ -404,12 +404,11 @@ done
 
 | Artefact | Ce qu'on attend | Réveil |
 |---|---|---|
-| `vllm#63551` (nôtre) | review de `orozery` sur la forme révisée | review → lire le thread complet, reworker, répondre |
+| `vllm#71363` / `#71362` (série `orozery`, RFC #66782 — remplace notre `#63551`, fermée le 06/12) | merge : `#71363` épingle le plan engagé par `commit_hits` jusqu'à la lecture (notre course `Chunk … not found in cache`, chargement async différé compris) | **merge puis release qui la porte → retirer le correctif de course de l'overlay `fsadmit` ; le filtre d'admission fs reste le nôtre** |
 | `vllm#58813` | merge | **merge → planifier le retrait de l'overlay `s58813`, MTP redevient candidat** |
 | `vllm#58807` (nôtre) | réponse après notre preuve du 05/11 | réponse → répondre, jamais laisser sans suite |
 | `vllm#59040` / `#53414` | merge (contournements `mtp.fc`) | merge → comparer au #58813 pendant le retrait d'overlay |
 | `vllm#60229` | déjà mergée 29/10 — **re-test DSpark** possible | release qui la porte + GO user = fenêtre |
-| `vllm#62615` | équivalent upstream de notre correctif tiering | merge → **retirer `vllm-openai-v0320-tierpin:v1`** |
 | `vllm#53180` (nôtre, TQ×spec-dec) | toute activité | activité → relire (famille CLOSE, veille seule) |
 | `vllm#69165` / `#69141` | Inkling 2 Mini sur SM8x (noyaux) et experts INT4 — le chemin de notre image `inkling-sm89-test:v2` | **`#69165` FUSIONNÉE le 27/11 04:12:08Z** → plus de patch local dès qu'une release la porte ; re-mesurer le pool à MAXLEN ≥ 100 K quand les **4 leviers** (#69141, #69165, #69181, #69444) sont dans une même release, puis banc apparié dans un créneau GPU 2 |
 | `vllm#69181` / `#69444` | taille du KV Inkling (historique de convolution lisible seul) | merge ou mesure nouvelle en commentaire → re-mesurer le pool à MAXLEN ≥ 100 K |
