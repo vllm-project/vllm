@@ -30,6 +30,7 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    ParentContext,
     SecondaryTierManager,
     SecondaryTierRequestContext,
     TransferJob,
@@ -256,7 +257,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
     def __init__(
         self,
         offloading_spec: OffloadingSpec,
-        primary_kv_view: memoryview,
+        parent_ctx: ParentContext,
         tier_type: str = "p2p",
         host: str | None = None,
         port: int | None = None,
@@ -268,7 +269,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
     ) -> None:
         """Initialize the P2P secondary tier manager.
 
-        All keyword arguments after `primary_kv_view` come from the
+        All keyword arguments after `parent_ctx` come from the
         `secondary_tiers` entry in `kv_connector_extra_config`. See
         `docs/features/kv_offloading_usage.md` for the user-facing
         configuration reference.
@@ -276,8 +277,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Args:
             offloading_spec: Owning `OffloadingSpec` (provides normalized
                 model, parallel, and cache layout configuration).
-            primary_kv_view: Memoryview over the CPU primary tier; the
-                NIXL agent registers this region for RDMA transfers.
+            parent_ctx: Handles into the composing tiering manager; the NIXL
+                agent registers the primary tier's KV buffer for RDMA.
             tier_type: Tier identifier (defaults to `"p2p"`).
             host: Address the ZMQ control socket binds to, used verbatim
                 as both the bind address and the identity peers dial back
@@ -334,7 +335,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             )
         super().__init__(
             offloading_spec,
-            primary_kv_view,
+            parent_ctx,
             tier_type,
             access_mode=access_mode,
         )
@@ -387,7 +388,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         ).get_run_config()
         self._data: DataTransport = NixlTransport(
             self._nixl_agent_name,
-            primary_kv_view,
+            parent_ctx.kv_view,
             config_fields=config_fields,
             backends=backends,
             num_threads=int(num_threads),
@@ -514,6 +515,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         producer's address is what addresses the client-role load to
         cancel; also drops any pending symmetric-P2P lookup state via
         `session.finish_request`.
+        A PD consumer that never fetched sends a terminal empty fetch to
+        release the prefiller's unused stores.
         Prefiller side (`remote_decoder` set): looks up via kv_request_id
         because peer_id is no longer carried on store-time
         kv_transfer_params; if a session has bound the id, finish it. If
@@ -543,7 +546,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         if source is not None:
             source_session = self._sessions.get(source.peer_id)
             if source_session is not None:
-                source_session.finish_request(source.kv_request_id)
+                # A submitted PD fetch closes its own round; symmetric
+                # consumers send their terminal via ClientRole.finish.
+                source_session.finish_request(
+                    source.kv_request_id,
+                    notify_peer=not source.do_probe and not source.pd_fetch_submitted,
+                )
 
         if dest_id is not None:
             # Prefiller-side finish: identify the session via kv_request_id.
@@ -635,6 +643,10 @@ class P2PSecondaryTierManager(SecondaryTierManager):
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
+        if not job_metadata.materialize():
+            # Allocation / Materialization failed.
+            self._finished_jobs.append(JobResult(job_id=job_id, success=True))
+            return
         keys = list(job_metadata.keys)
         block_ids = job_metadata.chunk_ids
 
@@ -1226,6 +1238,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             # match that demand and submit transfers immediately.
             for kv_request_id in result.new_fetch_ids:
                 if kv_request_id in result.terminal_fetch_ids:
+                    self._reaped_stores[kv_request_id] = time.monotonic()
                     self._kv_to_session.pop(kv_request_id, None)
                     for batch in self._unbound_stores.pop(kv_request_id, ()):
                         self._finished_jobs.append(

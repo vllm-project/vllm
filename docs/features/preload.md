@@ -131,28 +131,43 @@ processed-weight contract and daemon-to-daemon copy movers.
 
 ## Qwen4Exp PLE offload
 
-To preload a private pinned PLE table, use the same Engram configuration for
-the daemon and engine.
+To preload pinned PLE tables — either private per rank or shared across
+co-located DP replicas (`dp_shared_memory=true`, the default for `DP > 1`) —
+use the same Engram configuration for the daemon and engine:
 
 ```bash
+# Single DP replica (private pinned PLE table)
 vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 \
     --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
 
 vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 --load-format ipc_cache \
     --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
+
+# Multiple co-located DP replicas (one shared pinned PLE table per TP shard per node)
+vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+
+vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 --load-format ipc_cache \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
 ```
 
 The worker receives the GPU handles and pinned CPU storage descriptors in one
-`get_state` response. It maps and registers each memfd locally, then binds the
-PLE accelerator views to the imported tables. The mapping stays registered
-until the last tensor view releases its storage. The loader's existing
+`get_state` response. It maps and registers each descriptor locally, then binds
+the PLE accelerator views to the imported tables. When `dp_shared_memory=true`,
+co-located DP daemon ranks adopt the same shared backing file descriptor without
+copying, so all co-located DP daemons and serving DP workers map a single
+physical copy of each table per TP shard per node. Each worker's mapping stays
+registered until its last tensor view releases its storage, and restarting or
+stopping one DP worker does not affect sibling DP ranks. The loader's existing
 `fallback` setting applies to the whole model.
 
-Private pinned PLE uses `ipc_cache` with either local GPU sharing backend.
-Disk-backed tables need open checkpoint files, and DP-shared tables need their
-group mappings. Both require state outside the manifest. The memfd path
-guarantees pinned memory only. Qwen4Exp HiSparse and peer seeding of
-CPU-offloaded PLE tables are outside the supported configurations.
+Private pinned PLE (CUDA and ROCm) and DP-shared pinned PLE (CUDA) use
+`ipc_cache` with either local GPU sharing backend. Disk-backed tables
+(`disk_offload=true`), non-UVA host staging, Engram peer pools
+(`peer_group_size > 0`), Qwen4Exp HiSparse, and peer seeding of CPU-offloaded
+PLE tables are outside the supported configurations.
 
 ## Preloading the FlashInfer autotune cache
 
@@ -552,6 +567,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   CUTLASS block-FP8 kernel. Online `mxfp8` linear layers can reuse weights
   with an MXFP8 kernel that supports pre-processed weights, including
   FlashInfer CUTLASS on Blackwell.
+  Serialized AutoRound MXFP8 dense linear layers can also reuse weights with
+  an MXFP8 kernel that supports pre-processed weights. Select matching kernels
+  for the daemon and engine.
   The engine reuses the quantized weights and scales without running online
   quantization again. This does not enable online MoE quantization or
   conversion from an already quantized checkpoint.

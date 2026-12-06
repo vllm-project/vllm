@@ -6,15 +6,19 @@
 
 use std::num::NonZeroU32;
 
+use serde::de::DeserializeOwned;
+use thiserror_ext::AsReport;
 use tonic::Status;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::{
     StructuredOutputConstraint, StructuredOutputsParams,
 };
+use vllm_llm::PromptCacheUsage;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
     PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
@@ -23,30 +27,25 @@ use vllm_text::{
 use super::pb;
 use crate::model_names::ServedModelNames;
 
-fn kv_hints_from_proto(hints: pb::KvHintsEnvelope) -> KvHintsEnvelope {
-    KvHintsEnvelope {
-        protocol_version: hints.protocol_version,
-        message_id: hints.message_id,
-        actions: hints
-            .actions
-            .into_iter()
-            .map(|action| KvHintAction {
+fn kv_hints_from_proto(hints: pb::KvHintsEnvelope) -> Result<KvHintsEnvelope, Status> {
+    let actions = hints
+        .actions
+        .into_iter()
+        .map(|action| {
+            let payload = json_object!(action, kv_hint_action::payload)?.unwrap_or_default();
+            Ok(KvHintAction {
                 action_id: action.action_id,
                 action_type: action.action_type,
                 action_version: action.action_version,
-                payload: action
-                    .payload
-                    .map(|payload| {
-                        payload
-                            .fields
-                            .into_iter()
-                            .map(|(key, value)| (key, proto_value_to_json(&value)))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                payload,
             })
-            .collect(),
-    }
+        })
+        .collect::<Result<_, Status>>()?;
+    Ok(KvHintsEnvelope {
+        protocol_version: hints.protocol_version,
+        message_id: hints.message_id,
+        actions,
+    })
 }
 
 // ========================================================================================
@@ -89,7 +88,7 @@ pub fn to_text_request(
         req.request_id
     };
     let session_id = req.session_id.filter(|s| !s.is_empty());
-    let kv_hints = req.kv_hints.map(kv_hints_from_proto);
+    let kv_hints = req.kv_hints.map(kv_hints_from_proto).transpose()?;
     let reasoning_gate = req.engine_reasoning_gate.unwrap_or_default();
 
     let sampling = req.sampling.as_ref();
@@ -111,15 +110,17 @@ pub fn to_text_request(
     if let Some(kv) = kv {
         // Thread kv_transfer_params through vllm_xargs, matching the HTTP route
         // convention.
-        if let Some(kv_struct) = kv.kv_transfer_params.as_ref() {
-            let kv_json = proto_struct_to_json(kv_struct);
+        let kv_json: Option<serde_json::Map<_, _>> =
+            json_object!(kv, kv_cache_parameters::kv_transfer_params)?;
+        if let Some(kv_json) = kv_json {
             let map = sampling_params.vllm_xargs.get_or_insert_with(Default::default);
-            map.insert("kv_transfer_params".to_string(), kv_json);
+            map.insert("kv_transfer_params".to_string(), kv_json.into());
         }
-        if let Some(ec_struct) = kv.ec_transfer_params.as_ref() {
-            let ec_json = proto_struct_to_json(ec_struct);
+        let ec_json: Option<serde_json::Map<_, _>> =
+            json_object!(kv, kv_cache_parameters::ec_transfer_params)?;
+        if let Some(ec_json) = ec_json {
             let map = sampling_params.vllm_xargs.get_or_insert_with(Default::default);
-            map.insert("ec_transfer_params".to_string(), ec_json);
+            map.insert("ec_transfer_params".to_string(), ec_json.into());
         }
         if kv.bypass_prefix_cache {
             sampling_params.skip_reading_prefix_cache = Some(true);
@@ -149,12 +150,11 @@ pub fn to_text_request(
         session_id,
         kv_hints,
         reasoning_parser_kwargs: ReasoningParserKwargs {
-            chat_template_kwargs: reasoning_gate
-                .chat_template_kwargs
-                .map(|kwargs| {
-                    kwargs.fields.iter().map(|(k, v)| (k.clone(), proto_value_to_json(v))).collect()
-                })
-                .unwrap_or_default(),
+            chat_template_kwargs: json_object!(
+                reasoning_gate,
+                engine_reasoning_gate::chat_template_kwargs
+            )?
+            .unwrap_or_default(),
         },
         reasoning_ended: reasoning_gate.reasoning_ended,
         lora_request: None,
@@ -192,15 +192,16 @@ fn build_sampling_params(
 
     // DecodingParameters
     if let Some(d) = decoding {
-        if d.presence_penalty != 0.0 {
-            params.presence_penalty = Some(d.presence_penalty);
-        }
-        if d.frequency_penalty != 0.0 {
-            params.frequency_penalty = Some(d.frequency_penalty);
-        }
+        params.presence_penalty = d.presence_penalty;
+        params.frequency_penalty = d.frequency_penalty;
         if d.repetition_penalty != 0.0 {
             params.repetition_penalty = Some(d.repetition_penalty);
         }
+        params.repetition_detection = d.repetition_detection.map(|r| RepetitionDetectionParams {
+            max_pattern_size: r.max_pattern_size,
+            min_pattern_size: r.min_pattern_size,
+            min_count: r.min_count,
+        });
         if !d.logit_bias.is_empty() {
             params.logit_bias = Some(d.logit_bias.clone());
         }
@@ -361,6 +362,7 @@ pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb
 pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
+    cache_usage: PromptCacheUsage,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -380,6 +382,8 @@ pub fn to_prompt_info(
         logprobs,
         ranks,
         candidate_tokens,
+        num_cached_tokens: Some(cache_usage.cached_token_count as u32),
+        num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
     }
 }
 
@@ -427,26 +431,12 @@ pub fn to_sequence_output(
 }
 
 fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishInfo, Status> {
-    use pb::finish_info::FinishReason as PbFinishReason;
+    use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
 
-    let (finish_reason, stop_reason) = match &finished.finish_reason {
-        FinishReason::Stop(reason) => {
-            let sr = match reason {
-                Some(StopReason::TokenId(id)) => {
-                    Some(pb::finish_info::StopReason::StopTokenId(*id))
-                }
-                Some(StopReason::Text(s)) => {
-                    Some(pb::finish_info::StopReason::StopString(s.clone()))
-                }
-                // EOS-driven stop: engine-core matched the primary EOS token id but did not
-                // echo it back as a `stop_reason`. The matched token is, by construction, the
-                // last token of the terminal output batch (see vllm's `check_stop` in
-                // vllm/v1/core/sched/utils.py), so we recover it from there.
-                None => token_ids.last().copied().map(pb::finish_info::StopReason::EosTokenId),
-            };
-            (PbFinishReason::Stop as i32, sr)
-        }
-        FinishReason::Length => (PbFinishReason::Length as i32, None),
+    let finish_reason = match &finished.finish_reason {
+        FinishReason::Stop(_) => PbFinishReason::Stop,
+        FinishReason::Repetition(_) => PbFinishReason::Repetition,
+        FinishReason::Length => PbFinishReason::Length,
         FinishReason::Error(Some(error)) if error.is_validation_error() => {
             return Err(Status::invalid_argument(error.message.clone()));
         }
@@ -454,15 +444,29 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
             return Err(Status::unavailable(error.message.clone()));
         }
         FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
-        FinishReason::Abort | FinishReason::Repetition(_) => (PbFinishReason::Aborted as i32, None),
+        FinishReason::Abort => PbFinishReason::Aborted,
+    };
+    let stop_reason = match finished.finish_reason.as_stop_reason() {
+        Some(StopReason::TokenId(id)) => Some(PbStopReason::StopTokenId(*id)),
+        Some(StopReason::Text(s)) => Some(PbStopReason::StopString(s.clone())),
+        // EOS-driven stop: engine-core matched the primary EOS token id but did not
+        // echo it back as a `stop_reason`. The matched token is, by construction, the
+        // last token of the terminal output batch (see vllm's `check_stop` in
+        // vllm/v1/core/sched/utils.py), so we recover it from there.
+        None if finish_reason == PbFinishReason::Stop => {
+            token_ids.last().copied().map(PbStopReason::EosTokenId)
+        }
+        None => None,
     };
 
     Ok(pb::FinishInfo {
         num_output_tokens: finished.usage.output_token_count as u32,
-        finish_reason,
+        finish_reason: finish_reason as i32,
         stop_reason,
         kv_transfer_params: finished.kv_transfer_params.as_deref().and_then(json_to_proto_struct),
         ec_transfer_params: finished.ec_transfer_params.as_deref().and_then(json_to_proto_struct),
+        kv_transfer_params_json: finished.kv_transfer_params.as_deref().and_then(json_object_text),
+        ec_transfer_params_json: finished.ec_transfer_params.as_deref().and_then(json_object_text),
         num_cached_tokens: Some(finished.usage.prompt_cache_usage.cached_token_count as u32),
         weight_versions: finished.weight_versions.as_ref().map(|spans| pb::WeightVersionSpans {
             spans: spans
@@ -538,8 +542,49 @@ fn positions_to_proto(
 }
 
 // ========================================================================================
-// KV transfer params conversion (serde_json::Value ↔ prost_types::Struct)
+// JSON object fields (serde_json::Value ↔ prost_types::Struct or JSON text)
 // ========================================================================================
+
+/// Convert the JSON object oneof `<field>_encoding` of a message, sent as the
+/// `Struct` `<field>` (to be deprecated) or as the JSON text `<field>_json`,
+/// into `Result<Option<T>, Status>`. `module` is the message's prost module.
+macro_rules! json_object {
+    ($message:expr, $module:ident :: $field:ident) => {
+        paste::paste! {
+            match $message.[<$field _encoding>].as_ref() {
+                None => Ok(None),
+                Some($crate::grpc::pb::$module::[<$field:camel Encoding>]::[<$field:camel>](s)) => {
+                    Ok(Some($crate::grpc::convert::proto_struct_entries(s)))
+                }
+                Some($crate::grpc::pb::$module::[<$field:camel Encoding>]::[<$field:camel Json>](json)) => {
+                    $crate::grpc::convert::parse_json_object(concat!(stringify!($field), "_json"), json)
+                        .map(Some)
+                }
+            }
+        }
+    };
+}
+pub(super) use json_object;
+
+/// Parse a JSON object field sent as text, such as `payload_json`.
+pub(super) fn parse_json_object<T: DeserializeOwned>(field: &str, json: &str) -> Result<T, Status> {
+    serde_json::from_str(json).map_err(|error| {
+        Status::invalid_argument(format!("invalid {field}: {}", error.as_report()))
+    })
+}
+
+/// Render a JSON object as text for a `*_json` response field. Non-objects
+/// are left out, as [`json_to_proto_struct`] does.
+pub(super) fn json_object_text(value: &serde_json::Value) -> Option<String> {
+    value.is_object().then(|| value.to_string())
+}
+
+/// Entries of a JSON object field sent as a `Struct`.
+pub(super) fn proto_struct_entries<T: FromIterator<(String, serde_json::Value)>>(
+    s: &prost_types::Struct,
+) -> T {
+    s.fields.iter().map(|(k, v)| (k.clone(), proto_value_to_json(v))).collect()
+}
 
 /// Largest integer exactly representable as `f64` (2^53 - 1). Integral
 /// numbers within this bound are emitted as JSON integers so consumers
@@ -547,9 +592,7 @@ fn positions_to_proto(
 const MAX_SAFE_INTEGER_F64: f64 = ((1u64 << 53) - 1) as f64;
 
 pub(super) fn proto_struct_to_json(s: &prost_types::Struct) -> serde_json::Value {
-    serde_json::Value::Object(
-        s.fields.iter().map(|(k, v)| (k.clone(), proto_value_to_json(v))).collect(),
-    )
+    serde_json::Value::Object(proto_struct_entries(s))
 }
 
 pub(super) fn proto_value_to_json(v: &prost_types::Value) -> serde_json::Value {
@@ -742,6 +785,46 @@ mod tests {
         assert_eq!(resolved, [Some(false), Some(true)]);
     }
 
+    /// A penalty sent as zero is the caller's value, and one left out takes the
+    /// generation-config default; the wire tells the two apart.
+    #[test]
+    fn grpc_zero_penalty_overrides_the_default_only_for_the_field_sent() {
+        let request = pb::GenerateRequest {
+            decoding: Some(pb::DecodingParameters {
+                presence_penalty: Some(0.0),
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        let text = to_text_request(decoded, false, &served()).unwrap();
+        let params = vllm_text::lower_text_request(
+            text,
+            vec![1],
+            SamplingHints {
+                default_presence_penalty: Some(1.5),
+                default_frequency_penalty: Some(0.5),
+                ..Default::default()
+            },
+            SamplingLimits {
+                max_model_len: 256,
+                max_logprobs: 20,
+                model_vocab_size: 512,
+                tokenizer_vocab_size: 512,
+            },
+            StructuredOutputBackend::Xgrammar,
+            &TestTokenizer::new(),
+        )
+        .unwrap()
+        .generate_request
+        .sampling_params;
+
+        assert_eq!(
+            (params.presence_penalty, params.frequency_penalty),
+            (0.0, 0.5)
+        );
+    }
+
     /// Clients built before `decoding.structured_output` still set the legacy
     /// inline fields, which must keep constraining generation; setting both is
     /// ambiguous and rejected.
@@ -807,6 +890,8 @@ mod tests {
 
     #[test]
     fn grpc_reasoning_controls_reach_engine_request_with_presence_intact() {
+        use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding;
+
         let chat_template_kwargs =
             serde_json::json!({"enable_thinking": false, "reasoning_effort": "high"});
         for (gate, budget) in [
@@ -814,14 +899,26 @@ mod tests {
             (
                 Some(pb::EngineReasoningGate {
                     reasoning_ended: Some(false),
-                    chat_template_kwargs: json_to_proto_struct(&chat_template_kwargs),
+                    chat_template_kwargs_encoding: json_to_proto_struct(&chat_template_kwargs)
+                        .map(ChatTemplateKwargsEncoding::ChatTemplateKwargs),
+                }),
+                Some(0),
+            ),
+            (
+                Some(pb::EngineReasoningGate {
+                    reasoning_ended: Some(false),
+                    chat_template_kwargs_encoding: Some(
+                        ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                            chat_template_kwargs.to_string(),
+                        ),
+                    ),
                 }),
                 Some(0),
             ),
             (
                 Some(pb::EngineReasoningGate {
                     reasoning_ended: Some(true),
-                    chat_template_kwargs: None,
+                    chat_template_kwargs_encoding: None,
                 }),
                 Some(128),
             ),
@@ -831,7 +928,7 @@ mod tests {
                 serde_json::json!({
                     "chat_template_kwargs": gate
                         .as_ref()
-                        .and_then(|gate| gate.chat_template_kwargs.as_ref())
+                        .and_then(|gate| gate.chat_template_kwargs_encoding.as_ref())
                         .map_or_else(|| serde_json::json!({}), |_| chat_template_kwargs.clone()),
                 }),
                 gate.as_ref().and_then(|gate| gate.reasoning_ended),
@@ -913,7 +1010,8 @@ mod tests {
                     action_id: "action-1".to_string(),
                     action_type: "example.action".to_string(),
                     action_version: "1.0".to_string(),
-                    payload: json_to_proto_struct(&serde_json::json!({"source": "g2"})),
+                    payload_encoding: json_to_proto_struct(&serde_json::json!({"source": "g2"}))
+                        .map(pb::kv_hint_action::PayloadEncoding::Payload),
                 }],
             }),
             ..base_request()
@@ -930,6 +1028,68 @@ mod tests {
             hints.actions[0].payload.get("source"),
             Some(&serde_json::json!("g2"))
         );
+    }
+
+    fn kv_hint_request(
+        payload_encoding: pb::kv_hint_action::PayloadEncoding,
+    ) -> pb::GenerateRequest {
+        pb::GenerateRequest {
+            kv_hints: Some(pb::KvHintsEnvelope {
+                protocol_version: "0.1".to_string(),
+                message_id: "msg-1".to_string(),
+                actions: vec![pb::KvHintAction {
+                    action_id: "fetch-0".to_string(),
+                    action_type: "kv.fetch".to_string(),
+                    action_version: "1.0".to_string(),
+                    payload_encoding: Some(payload_encoding),
+                }],
+            }),
+            ..base_request()
+        }
+    }
+
+    #[test]
+    fn json_object_fields_keep_exact_numbers() {
+        use pb::kv_cache_parameters::{EcTransferParamsEncoding, KvTransferParamsEncoding};
+        use pb::kv_hint_action::PayloadEncoding;
+
+        // A `Struct` would turn these into doubles: 64-bit hashes lose bits
+        // and `1.0` comes back as `1`.
+        let object = serde_json::json!({
+            "block_hashes": [0, (1u64 << 53) + 1, u64::MAX],
+            "offset": -9_007_199_254_740_993i64,
+            "scale": 1.0,
+        });
+        let req = pb::GenerateRequest {
+            kv: Some(pb::KvCacheParameters {
+                kv_transfer_params_encoding: Some(KvTransferParamsEncoding::KvTransferParamsJson(
+                    object.to_string(),
+                )),
+                ec_transfer_params_encoding: Some(EcTransferParamsEncoding::EcTransferParamsJson(
+                    object.to_string(),
+                )),
+                ..Default::default()
+            }),
+            ..kv_hint_request(PayloadEncoding::PayloadJson(object.to_string()))
+        };
+
+        let text = to_text_request(req, false, &served()).expect("convert ok");
+        let payload = &text.kv_hints.expect("kv hints").actions[0].payload;
+        assert_eq!(serde_json::json!(payload), object);
+        let xargs = text.sampling_params.vllm_xargs.expect("vllm_xargs");
+        assert_eq!(xargs["kv_transfer_params"], object);
+        assert_eq!(xargs["ec_transfer_params"], object);
+    }
+
+    #[test]
+    fn json_object_fields_reject_invalid_json_and_non_objects() {
+        use pb::kv_hint_action::PayloadEncoding;
+
+        for json in ["", "{", "[1]", "null"] {
+            let req = kv_hint_request(PayloadEncoding::PayloadJson(json.to_string()));
+            let err = to_text_request(req, false, &served()).expect_err(json);
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{json:?}");
+        }
     }
 
     #[test]
@@ -1094,6 +1254,23 @@ mod tests {
         assert_eq!(text.sampling_params.skip_reading_prefix_cache, None);
         // Prompt conversion still succeeds and reaches the expected variant.
         assert!(matches!(text.prompt, Prompt::Text(s) if s == "hi"));
+    }
+
+    #[test]
+    fn finish_info_sends_transfer_params_in_both_encodings() {
+        let params = serde_json::json!({"remote_id": u64::MAX, "remote_block_ids": [[7]]});
+        let fin = Finished {
+            kv_transfer_params: Some(Box::new(params.clone())),
+            ec_transfer_params: Some(Box::new(params.clone())),
+            ..finished(FinishReason::Length)
+        };
+
+        let info = to_finish_info(&fin, &[]).expect("finish info");
+        // Existing readers keep the lossy `Struct`; the JSON text is exact.
+        assert_eq!(info.kv_transfer_params, json_to_proto_struct(&params));
+        assert_eq!(info.ec_transfer_params, json_to_proto_struct(&params));
+        assert_eq!(info.kv_transfer_params_json, Some(params.to_string()));
+        assert_eq!(info.ec_transfer_params_json, Some(params.to_string()));
     }
 
     fn finished(reason: FinishReason) -> Finished {

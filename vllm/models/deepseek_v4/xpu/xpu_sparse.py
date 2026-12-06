@@ -241,7 +241,6 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
 
     backend_cls = DeepseekV4XPUSparseBackend
     swa_backend_cls = DeepseekV4XPUSparseSWABackend
-    use_flashmla_fp8_layout = True
 
     def __init__(self, *args, **kwargs) -> None:
         # torch.cuda.Event() raises RuntimeError on XPU ("dummy base class").
