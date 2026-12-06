@@ -1430,6 +1430,10 @@ class OffloadingConnectorScheduler:
         for copy in scheduler_output.kv_cache_block_copies or ():
             self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
 
+        for group_ckpts in (scheduler_output.mamba_prefill_checkpoints or {}).values():
+            for _, block_id in group_ckpts.values():
+                self._current_batch_write_candidate_block_ids.add(block_id)
+
         # Zero out stale block_ids in sliding window groups' pending-store
         # positions. Only sliding window groups can have stale entries (blocks
         # freed by remove_skipped_blocks then reallocated). Only positions in
