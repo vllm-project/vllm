@@ -112,6 +112,14 @@ class ARCCachePolicy(CachePolicy):
             self._running[key] = {req_context.req_id: position}
         else:
             owners[req_context.req_id] = position
+    def _reuse_t1(self, key: OffloadKey) -> None:
+        """Apply one observed reuse of a T1 chunk.
+
+        The chunk leaves its running request (T2 holds no running order)
+        and moves to the frequent list.
+        """
+        self._release_running(key)
+        self.t2[key] = self.t1.pop(key)
 
     @override
     def get(self, key: OffloadKey) -> ChunkStatus | None:
@@ -137,8 +145,7 @@ class ARCCachePolicy(CachePolicy):
             # keys come deepest first, so the prefix keeps the newest rank.
             for key in keys:
                 if key in self.t1:
-                    self._release_running(key)
-                    self.t2[key] = self.t1.pop(key)
+                    self._reuse_t1(key)
                 elif key in self.t2:
                     self.t2.move_to_end(key)
             return
@@ -204,9 +211,7 @@ class ARCCachePolicy(CachePolicy):
 
             # Ready chunks reused by this request count as one access.
             if key in reused_keys and key in self.t1:
-                self._release_running(key)
-                chunk = self.t1.pop(key)
-                self.t2[key] = chunk
+                self._reuse_t1(key)
             elif key in reused_keys and key in self.t2:
                 self.t2.move_to_end(key)
 
