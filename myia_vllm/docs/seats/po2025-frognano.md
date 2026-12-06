@@ -62,6 +62,17 @@ passent par le hub `192.168.0.50:3000`, qui route `frognano-4b → frognano@frog
 (`diagnostics.config_loaded.stale`) : une délégation qui doit prouver le câblage **courant** se
 joue depuis un **processus hôte neuf**, et la preuve se lit dans son journal
 (`Agent created: <preset> (model=frognano-4b-thinking, …)`, `12 models ready`).
+**Piste d'échantillonnage du 06/12 (mesurée sur UN item, à établir par le banc).** Même mission
+(filtrage à deux conditions sur 62 lignes du journal du hub, 6 réponses attendues), un hôte neuf
+par passe. Chaîne des presets : **1 passe exacte sur 3** — les 6 attendus sont toujours rendus,
+mais 2 puis 4 lignes **parasites**, toutes des lignes qui ne remplissent qu'une des deux
+conditions, et une passe au format ISO complet au lieu de `HH:MM:SS`. Même mission envoyée au
+moteur en direct : **3/3 sans parasite** aux réglages servis (`temp 1,0`, pas de pénalité),
+**1/4** avec `temperature 0,70` seule, 2/4 avec `presence_penalty 1,5` seule, 2/4 avec les deux.
+**SUPPOSÉ** (un item, 3-4 passes par bras) : l'échantillonnage des presets n'est pas le réglage
+sous lequel SenseNova a été adopté. Le banc 91 items doit porter un troisième bras (chaîne +
+réglages servis) pour séparer l'échantillonnage du prompt système. En pratique, la règle du
+29/11 tient toujours : **un seul critère par appel**.
 **Thinking ON par défaut — deuxième mesure du 03/12, qui corrige le réglage de 06:20Z.** C'est
 le défaut du template vendeur (`chat_template.jinja:149` ne code que la branche `false`) et le
 **seul** mode où SenseNova bat FrogNano :
@@ -121,9 +132,10 @@ tout consommateur recompte, ne fait pas confiance au compte annoncé.
 - **Cron vigie ramené à 8 h** (décision user du 30/10) : il tournait à 5 h parce que le texte de
   `.claude/commands/vigie.md` portait encore l'ancienne cadence ; les deux sont alignés.
 
-### 05-06/12 — le seul consommateur externe réel échoue à 100 % : la condensation RSM
+### 05-06/12 — deux consommateurs externes du mini : la condensation RSM (coupée) et l'étage b de la cascade (qui marche)
 
 Mesuré sur le hub `claudish-proxy` (journal + capture SSE) puis recoupé aux compteurs moteur.
+La cause que j'avais écrite le 06/12 à 01:2xZ (le thinking) est **rectifiée en fin de section**.
 
 - **Qui** : la **condensation de dashboards du RooSync** (roo-extensions). Signature au hub :
   `model=frognano-4b`, `src=direct`, `sync`, `msgs=1`, **`max_tokens=6400`**,
@@ -134,7 +146,8 @@ Mesuré sur le hub `claudish-proxy` (journal + capture SSE) puis recoupé aux co
 - **Ce qui se passe** : le client appelle en **non-stream** ; le hub interroge le moteur **en flux**
   et ne plafonne rien (aucun cap par modèle dans `customEndpoints.frognano`, et le plafond
   dynamique #441 vaut ici ≈ 64 312 ≫ 6 400 — **zéro ligne de clamp** dans le journal). Le moteur
-  génère ~1 500 tokens à ~40 tok/s ; vers **36-39 s** le client est parti ; le hub annule l'amont et
+  génère le résumé lui-même à ~43 tok/s (**pas du raisonnement : rectifié ci-dessous**) ; vers
+  **36-39 s** le client est parti ; le hub annule l'amont et
   journalise `[ClientGone] … upstream cancelled after 36 356-39 654 ms`. Côté moteur la requête est
   **abandonnée** : `request_success_total` ne bouge pas.
 - **Le libellé trompe** : `openai-sse.ts:833-853` étiquette `max_tokens` tout tour sans
@@ -142,7 +155,8 @@ Mesuré sur le hub `claudish-proxy` (journal + capture SSE) puis recoupé aux co
   `stop=max_tokens` alors qu'aucun plafond n'a coupé quoi que ce soit — cela m'a fait chasser un cap
   inexistant. Signalé à po-2025:claudish (propriétaire du hub), avec la suggestion de nommer
   distinctement `client_gone` / `truncated`.
-- **Coût mesuré** : **6/6 sans aucune sortie utilisable** pour le consommateur, ~37 s de calcul
+- **Coût mesuré** (fenêtre du 05/12 au soir → 06/12 01:19Z) : **6/6 sans aucune sortie
+  utilisable** pour le consommateur, ~37 s de calcul
   moteur par appel, ~35 s de latence ajoutée avant le repli cloud. Le 6ᵉ appel (06/12 01:19:47Z)
   est chiffré par différence de compteurs, la délégation du cycle étant comptée exactement par
   ailleurs (`usage` 1 557/447 = delta moteur) : ≈ **4 491 tokens de prompt + ≈ 1 488 générés**
@@ -153,6 +167,33 @@ Mesuré sur le hub `claudish-proxy` (journal + capture SSE) puis recoupé aux co
   `FALLBACK_LLM_MODEL_ID` (le retrait demandé le 28/11 n'a pas tenu) ou relever le délai client
   au-delà de la durée réelle de génération. **Je ne l'applique pas** : infra d'un autre workspace,
   donc demande, pas geste.
+- **06/12 08:xxZ — rectificatif mesuré (fenêtre 01:23→07:49Z, 62 requêtes sur le mini, 62 POST
+  moteur, 1:1)** :
+  - **La cause n'est pas le thinking.** La condensation du RSM envoie `enable_thinking:false`
+    (`dashboard.ts:742`, « thinking mode disabled at every call site ») alors que le défaut du
+    moteur est ON (`--default-chat-template-kwargs {"enable_thinking": true}` ; sonde directe :
+    12 tokens de raisonnement pour 18). Sur la condensation aboutie, le moteur rapporte 2 584
+    tokens de sortie et son `/tokenize` compte 2 583 pour le texte visible ⇒ **0 token de
+    raisonnement**. La cause est la **vitesse de décodage du 9B (~43 tok/s à N=1, fiche de
+    capacité du siège) multipliée par la longueur du résumé** : 2 584 tokens pour 9 messages, soit
+    60 s, dans une fenêtre client de 35-41 s. FrogNano-4B (~115 tok/s) y tenait. Ma formule de
+    01:2xZ (« thinking ON ⇒ impossible par construction ») était donc fausse, et les « ~1 500
+    tokens » étaient la part coupée, pas le résumé.
+  - **Une condensation a abouti** : 01:32:03Z, `src=37.187.180.135` (relais public ; ce n'est pas
+    l'adresse publique de ce siège, 90.65.170.144), `end_turn` en **60,4 s**, 2 818 entrée /
+    2 584 sortie. Ce client attend au moins 60 s ; les 6 coupées sont toutes `src=direct`.
+    Le dashboard résumé porte les messages de `myia-po-2025:roo-extensions` : piste d'attribution
+    pour roo-extensions, pas une identification.
+  - **Second consommateur externe, et il marche** : `ua=voltron-harness/stage-b`,
+    `max_tokens=400`, **55 appels** de 01:42Z à 07:08Z, par rafales de 9-20 : **55/55 `end_turn`,
+    55/55 JSON valides**, 11-63 tokens de sortie, 0,7-2,1 s par appel, aucun bloc de raisonnement
+    dans les captures (arithmétique de tokens sur 2 échantillons : 50/51 et 28/29). Deux
+    sous-tâches : classe thématique + ligne clé (32) et référence
+    GitHub `numero/genre/étiquette` (22), plus 1 montant. Trois rafales sont suivies d'un appel
+    `voltron-harness/stage-c` vers `swift-1.5-27b` : ce serait l'étage b d'une cascade de
+    dashboards (**SUPPOSÉ**, une occurrence recoupée dans le temps : 20 appels, puis la
+    condensation de `workspace-roo-extensions` à 07:04:45Z). Machine émettrice non identifiée
+    (`src=direct`, pas de champ `machine=`).
 
 ## Identité
 
