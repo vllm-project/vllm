@@ -95,8 +95,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         kv_cache_config: "KVCacheConfig",
     ):
         if vllm_config.cache_config.kv_cache_host_pinned:
-            # Pushes write into the decoder's recycled blocks zero-copy too, but
-            # the release guard (DeferredBlockRelease) is only wired into pull.
+            # Pushes write into the decoder's recycled blocks zero-copy too: only
+            # the pull mode has been validated with a host-pinned KV cache.
             raise ValueError(
                 "kv_cache_host_pinned is not supported with the NIXL push mode yet."
             )
