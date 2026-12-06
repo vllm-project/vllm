@@ -1704,8 +1704,8 @@ presets:
     # checkpoint, and 1017 shares its format and memory layout.
     variants: [fp8, default]
     workload: "Agentic (InferenceX AgentX)"
-    description: "Two or four DEP2 prefill workers, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE and the amd_kernels routes, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
-    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 6b9e42aab2793a29d3d10bc7346b7d0b74649041 }
+    description: "Two or three DEP2 (two DEP4 at 2048) prefill workers, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE and the amd_kernels routes, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
+    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: c3759d4a7414aed1e51088ce38cb3c80034dae17 }
     image: *mi355x_dsv41f_image
     select:
       pd_connector: mooncake
@@ -1816,8 +1816,8 @@ presets:
         # tokens. The lane keeps vLLM's default cudagraph mode.
         json_args:
           "--compilation-config": { cudagraph_mode: null, cudagraph_capture_sizes: [6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96, 102, 108, 114, 120, 126, 132, 138, 144, 150, 156, 162, 168, 174, 180, 186, 192, 198, 204, 210, 216, 222, 228, 234, 240, 246, 252, 258, 264, 270, 276, 282, 288, 294, 300, 306, 312, 318, 324, 330, 336, 342, 348, 354, 360, 366, 372, 378, 384, 390, 396, 402, 408, 414, 420, 426, 432], max_cudagraph_capture_size: 432 }
-    # Two prefill workers (12 GPUs) at 512 and 768, three (14 GPUs) from 1024.
-    # With three workers on the prefill node, each rank's host KV tier halves.
+    # Two prefill workers (12 GPUs) at 512 and 768, three (14 GPUs) at 1024 and
+    # 1280, each rank's host KV tier halved; two DEP4 workers (16 GPUs) at 2048.
     points:
       c512:
         label: "512 (2 prefill workers)"
@@ -1840,6 +1840,20 @@ presets:
           prefill:
             json_args:
               "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use: 150000000000 } } }
+      c2048:
+        label: "2048 (2 DEP4 prefill workers)"
+        concurrency: 2048
+        roles:
+          prefill:
+            # One worker is DEP4 (TP1, DP4, EP4) on four GPUs; a node holds two.
+            devices: [0, 1, 2, 3]
+            json_args:
+              "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use: 150000000000 } } }
+          decode:
+            args: ["--max-num-seqs", "128"]
+            # Graphs up to 128 requests x (1 + 5 draft tokens).
+            json_args:
+              "--compilation-config": { cudagraph_capture_sizes: [6, 12, 18, 24, 30, 36, 42, 48, 60, 72, 84, 96, 120, 144, 168, 192, 240, 288, 336, 384, 480, 576, 768], max_cudagraph_capture_size: 768 }
     runbook: |
       The MI355X disaggregated AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/)
       (`dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg`,
@@ -1849,8 +1863,8 @@ presets:
       acceptance length; the commands above keep block verification. The lane's
       results are not published yet, so this preset makes no performance claim.
 
-      **Required vLLM changes.** The preset needs two vLLM pull requests that the
-      pinned image does not carry yet:
+      **Required vLLM changes.** The preset needs vLLM pull requests that the pinned
+      image does not carry yet:
       - [vllm-project/vllm#71196](https://github.com/vllm-project/vllm/pull/71196) adds the
         opt-in `canonical_kv` to `MooncakeConnector`. Without it, vLLM rejects the
         per-tensor `fp8_e4m3` KV cache with sparse MLA behind a KV connector. Both roles.
@@ -1858,6 +1872,10 @@ presets:
         same opt-in to `SimpleCPUOffloadConnector`, so the prefill's
         `MultiConnector[Mooncake, SimpleCPUOffload]` still counts as canonical. Prefill only,
         and only with the host KV tier on.
+      - [vllm-project/vllm#72215](https://github.com/vllm-project/vllm/pull/72215) raises
+        Mooncake's ZMQ socket cap. libzmq's default of 1023 sockets per context allows at most
+        341 concurrent KV pulls per worker; beyond that, pulls fail with EMFILE. Needed at
+        2048 (both roles); the lower points stay under the cap.
 
       Not required: [vllm-project/vllm#71878](https://github.com/vllm-project/vllm/pull/71878)
       (opt-in device sync after DP dummy batches). Paired 3600 s runs with and without it
@@ -1885,6 +1903,7 @@ presets:
       | ---: | --- | --- | ---: |
       | 512, 768 | 2 DEP2 workers on one node | DEP8 on a second node | 12 |
       | 1024, 1280 | 3 DEP2 workers on one node (6 of its 8 GPUs) | DEP8 on a second node | 14 |
+      | 2048 | 2 DEP4 workers on one node | DEP8 on a second node | 16 |
 
       - **Prefill: one server per DP rank.** A DEP2 worker is two `vllm serve` processes
         with `--data-parallel-size 2 --data-parallel-rank <0|1> --data-parallel-external-lb`
@@ -1894,13 +1913,14 @@ presets:
         `VLLM_MOONCAKE_BOOTSTRAP_PORT`, so the router lists every prefill rank with its
         bootstrap port. Give each worker only its own two GPUs (for example with
         `ROCR_VISIBLE_DEVICES`) and select the rank's GPU with `--device-ids <rank>`, so
-        rank r runs on the worker's GPU r. Every prefill worker uses the same flags.
+        rank r runs on the worker's GPU r. Every prefill worker uses the same flags. At 2048
+        a worker is DEP4: four such servers with `--data-parallel-size 4` on its four GPUs.
       - **Decode: one DEP8 server** on all eight GPUs of its node, with vLLM's internal DP
         load balancing (one HTTP endpoint).
       - **Host KV tier.** The `SimpleCPUOffloadConnector` budget (`cpu_bytes_to_use`) is per
-        prefill rank and stores eagerly with LRU eviction: 300 GB per rank with two workers,
-        150 GB per rank with three. In both layouts a worker's two ranks stay within its quarter
-        of the node's host DRAM; size it to yours.
+        prefill rank and stores eagerly with LRU eviction: 300 GB per rank with two DEP2
+        workers, 150 GB per rank with three DEP2 or two DEP4 workers. In every layout a worker's
+        ranks stay within its share of the node's host DRAM; size it to yours.
 
       ### Router
 
@@ -1944,8 +1964,9 @@ presets:
         8192-token chunks.
       - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes with the S49
         placement and GPU-resident Engram tables shared across the DP ranks.
-        `--max-num-seqs` is 72 per rank. CUDA graphs cover every running-request count: one
-        graph per multiple of 6 (1 + 5 draft tokens) up to 432.
+        `--max-num-seqs` is 72 per rank (128 at 2048). CUDA graphs cover every
+        running-request count: one graph per multiple of 6 (1 + 5 draft tokens) up to 432, and
+        a coarser grid up to 768 at 2048.
       - **Decode environment.** `MORI_SHMEM_HEAP_SIZE=16G`, `VLLM_RPC_TIMEOUT=600000` and
         vLLM's default `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0` (the single-node DEP8 preset sets 1).
       - **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`) and a
