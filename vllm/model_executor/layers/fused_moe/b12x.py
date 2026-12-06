@@ -206,7 +206,9 @@ def _normalize_expert_scale(scale: torch.Tensor) -> torch.Tensor:
 
 # Expansion targets of the compressed CSF scales, shared by all layers of one
 # shape. b12x rewrites the routed experts' scales before each call, so sharing
-# is safe while layers run one at a time on one stream.
+# is safe while layers run one at a time on one stream. Like the other shared
+# b12x scratch buffers, this assumes b12x MoE layers execute serially on one
+# stream. Multi-stream MoE overlap would need separate buffers.
 _CSF_SCALE_SCRATCH: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
 
 

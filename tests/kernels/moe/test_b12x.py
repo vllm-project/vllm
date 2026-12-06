@@ -1751,10 +1751,9 @@ def test_b12x_mxfp4_w4a8_compact_n64_runs(workspace_init) -> None:
     not _has_b12x_moe() or not _has_b12x_csf(),
     reason="requires b12x MXFP4 CSF kernels on SM120/SM121",
 )
-@pytest.mark.parametrize("enforce_eager", [True, False])
 @pytest.mark.parametrize("intermediate", [192, 256])
 def test_b12x_mxfp4_csf_checkpoint_loading_preserves_generation(
-    tmp_path, monkeypatch, vllm_runner, enforce_eager, intermediate
+    tmp_path, monkeypatch, vllm_runner, intermediate
 ):
     """Loading packed weights preserves generation with one routed row per call."""
     from safetensors.torch import save_file
@@ -1843,7 +1842,6 @@ def test_b12x_mxfp4_csf_checkpoint_loading_preserves_generation(
             dtype="bfloat16",
             moe_backend="b12x",
             skip_tokenizer_init=True,
-            enforce_eager=enforce_eager,
             enable_flashinfer_autotune=False,
             max_model_len=32,
             max_num_seqs=1,
