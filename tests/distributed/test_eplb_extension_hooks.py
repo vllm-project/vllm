@@ -666,6 +666,7 @@ def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb)
     assert exc_info.value.__cause__ is failure
 
     reset_eplb_async_state(SimpleNamespace(eplb_state=state))
+    assert state.async_worker_recoverable_error is None
     _complete_rearrangement(state, model_state)
 
 
@@ -692,6 +693,7 @@ def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycl
         release.set()
 
     _complete_rearrangement(state, model_state)
+    assert state.async_worker_recoverable_error is None
 
 
 @pytest.mark.parametrize("ft_async_eplb", [True], indirect=True, ids=["policy_fails"])

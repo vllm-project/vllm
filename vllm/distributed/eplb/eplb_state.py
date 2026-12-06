@@ -436,8 +436,8 @@ class EplbState:
         self.async_worker_recoverable_error: tuple[Exception, int] | None = None
         """
         Under fault tolerance, the last exception that the async worker thread
-        survived, with the `ft_reset_epoch` of its cycle. It counts until FT
-        recovery changes the epoch.
+        survived, with the `ft_reset_epoch` of its cycle. FT recovery clears
+        it; the epoch marks one stored during the recovery as stale.
         """
         self.device_index: int | None = None
         """

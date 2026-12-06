@@ -278,6 +278,7 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
     # a result after this point sees the change and discards it. The change
     # also makes the error of a cycle that started before it stale.
     eplb_state.ft_reset_epoch += 1
+    eplb_state.async_worker_recoverable_error = None
     for ms in eplb_state.model_states.values():
         result = ms.pending_result
         ms.pending_result = None
