@@ -64,6 +64,7 @@ class InputProcessor:
         self.model_config = model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
+        self.static_language_loras: dict[int, LoRARequest] = {}
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.structured_outputs_config = vllm_config.structured_outputs_config
@@ -316,21 +317,23 @@ class InputProcessor:
         mm_hash: str,
         lora_request: LoRARequest | None,
     ) -> str:
-        """When enable_tower_connector_lora is True, multi-modal embeddings
-        vary depending on the LoRA request. Therefore, the mm_hash must be
-        generated based on the adapter name and path to prevent incorrect
-        cache hits when the same name is loaded from a different path.
-        Paths must identify immutable adapter versions for persistent cache reuse.
+        """Use the base encoder key for a verified static language-only adapter.
+
+        Other tower-enabled requests are isolated by adapter name and path.
+        Paths must identify immutable weights for persistent cache reuse.
         """
         if (
             lora_request is None
             or self.lora_config is None
             or not self.lora_config.enable_tower_connector_lora
+            or self.static_language_loras.get(lora_request.lora_int_id) is lora_request
         ):
             return mm_hash
         adapter_hash = hash_factors(
             {"lora_name": lora_request.lora_name, "lora_path": lora_request.lora_path}
         )
+        if lora_request.encoder_cache_version is not None:
+            adapter_hash = f"{adapter_hash}:{lora_request.encoder_cache_version}"
         return f"{adapter_hash}:{mm_hash}"
 
     def inject_into_mm_cache(

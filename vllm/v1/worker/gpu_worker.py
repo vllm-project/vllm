@@ -1644,6 +1644,9 @@ class Worker(WorkerBase):
     def remove_lora(self, lora_id: int) -> bool:
         return self.model_runner.remove_lora(lora_id)
 
+    def list_language_only_loras(self) -> list[int]:
+        return self.model_runner.lora_manager.list_language_only_loras()
+
     def list_loras(self) -> set[int]:
         return self.model_runner.list_loras()
 

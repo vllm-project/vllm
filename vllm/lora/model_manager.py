@@ -1491,6 +1491,26 @@ class LoRAModelManager:
     def list_adapters(self) -> dict[int, LoRAModel]:
         return dict(self._registered_adapters.cache)
 
+    def list_language_only_adapters(self) -> list[int]:
+        """Return resident adapters whose packed weights all bind to LM layers."""
+        if not self.supports_mm or not self.supports_tower_connector_lora:
+            return []
+        lm_prefix = self.mm_mapping.language_model[0]
+        lm_wrapper = self.punica_wrapper_mapping[lm_prefix]
+        lm_modules = {
+            name
+            for name, layer in self.modules.items()
+            if name.startswith(lm_prefix.rstrip(".") + ".")
+            and layer.punica_wrapper is lm_wrapper
+        }
+        return [
+            adapter.id
+            for adapter in self.list_adapters().values()
+            if adapter.loras
+            and not adapter.modules_to_save
+            and adapter.loras.keys() <= lm_modules
+        ]
+
     def get_adapter(self, adapter_id: int) -> LoRAModel | None:
         return self._registered_adapters.get(adapter_id)
 

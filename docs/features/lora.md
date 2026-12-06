@@ -418,6 +418,17 @@ Currently, vLLM experimentally supports LoRA for the Tower and Connector compone
 
 This feature does not support batch-level DP for the multi-modal encoder (`mm_encoder_tp_mode="data"`).
 
+With `--enable-tower-connector-lora`, the OpenAI-compatible server can reuse
+local encoder outputs across static `--lora-modules` that only modify the
+language model. For example, two such adapters can query the same document
+page with different prompts and encode the page once. The workers check the
+loaded weights against the model's registered LoRA layers during startup.
+
+Sharing requires a single data-parallel replica, a local encoder cache, and
+runtime LoRA updating disabled. Vision, connector, and unrecognized weights
+keep adapter-specific cache entries. An in-place reload gets a fresh local
+encoder cache key. Decoder prefix caching still uses the adapter identity.
+
 ## Default LoRA Models For Multimodal Models
 
 Some models, e.g., [Granite Speech](https://huggingface.co/ibm-granite/granite-speech-3.3-8b) and [Phi-4-multimodal-instruct](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) multimodal, contain LoRA adapter(s) that are expected to always be applied when a given modality is present. This can be a bit tedious to manage with the above approaches, as it requires the user to send the `LoRARequest` (offline) or to filter requests between the base model and LoRA model (server) depending on the content of the request's multimodal data.
