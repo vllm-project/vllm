@@ -14,7 +14,6 @@ from vllm.compilation.wrapper import remove_bytecode_hooks
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.models.lilicorr import LiLiCorrHead
-from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
@@ -35,7 +34,7 @@ class CorrelatorHead:
     pending token. A walk over the scores picks the draft tokens
     (`CandidateSampler`, as for LiLiCorr).
 
-    The folder holds `config.json` with `CORRELATOR_CONFIG_KEYS` and
+    The folder holds `config.json` with the head's shape and settings, and
     `model.safetensors` with every tensor of `LiLiCorrHead` in the model
     dtype, under the module names of the head (a `lilicorr.` prefix is
     removed). `unmet_correlator_requirements` checks the folder.
@@ -104,25 +103,20 @@ class CorrelatorHead:
                 f"The correlator in {self.folder} has a tensor under two names, "
                 "with and without the prefix lilicorr."
             )
-        # The loader would skip some unknown tensors, such as biases, cut a
-        # tensor that is too large and cast integer codes.
-        params = dict(head.named_parameters())
-        if names := sorted(params.keys() ^ weights.keys()):
+        # A strict load checks the names and shapes, but it casts integer codes.
+        floats = (torch.float32, torch.float16, torch.bfloat16)
+        if wrong := sorted(n for n, t in weights.items() if t.dtype not in floats):
             raise ValueError(
-                f"The correlator in {self.folder} lacks or does not know the "
-                f"tensors {names}."
+                f"The correlator in {self.folder} has the tensors {wrong} not in "
+                "FP32, FP16 or BF16."
             )
-        if wrong := sorted(
-            name
-            for name, tensor in weights.items()
-            if tensor.shape != params[name].shape
-            or tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16)
-        ):
+        try:
+            head.load_state_dict(weights, strict=True)
+        except RuntimeError as error:
             raise ValueError(
-                f"The correlator in {self.folder} has the tensors {wrong} in "
-                "another shape than its config gives, or not in FP32, FP16 or BF16."
-            )
-        AutoWeightsLoader(head).load_weights(weights.items())
+                f"The weights of the correlator in {self.folder} do not fit its "
+                f"config: {error}"
+            ) from error
         # From the loaded weights, before the linear layers take their
         # runtime format.
         head.materialize_inference_buffers(self.device, self.dtype)

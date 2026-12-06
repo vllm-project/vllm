@@ -242,10 +242,9 @@ def _correlator(folder, device="cpu", dtype=torch.bfloat16):
 def test_correlator_folder_must_fit_the_target(correlator_folder):
     """The correlator is a folder inside the adapter folder, also after links
     are resolved. SoloSpec names every requirement that it does not meet: its
-    files and keys, an unquantized head for the target's hidden states, and a
-    trained block longer than the drafts. Loading refuses a missing or an
-    unknown tensor (including an INT8 bias that the head does not have), a
-    tensor of another shape or dtype, and a tensor under two names."""
+    files and an unquantized head for the target's hidden states. Loading
+    refuses a missing or an unknown tensor, a tensor of another shape or
+    dtype, and a tensor under two names."""
     folder, weights = correlator_folder
     (folder / "head").mkdir()
     (folder / "outside").symlink_to(folder.parent, target_is_directory=True)
@@ -254,28 +253,23 @@ def test_correlator_folder_must_fit_the_target(correlator_folder):
         with pytest.raises(ValueError, match="not a folder inside it"):
             resolve_correlator_dir(str(folder), name)
     hidden_size = CORRELATOR_CONFIG["hidden_size"]
-    assert unmet_correlator_requirements(folder, hidden_size, NUM_STEPS) == []
-    (unmet,) = unmet_correlator_requirements(folder / "x", hidden_size, NUM_STEPS)
+    assert unmet_correlator_requirements(folder, hidden_size) == []
+    (unmet,) = unmet_correlator_requirements(folder / "x", hidden_size)
     assert CORRELATOR_CONFIG_FILE in unmet and CORRELATOR_WEIGHTS_FILE in unmet
 
     config_file = folder / CORRELATOR_CONFIG_FILE
     quantized = {"quantization_config": {"quant_algo": "NVFP4"}}
     config_file.write_text(json.dumps(CORRELATOR_CONFIG | quantized))
     wide = 2 * hidden_size
-    assert unmet_correlator_requirements(folder, wide, NUM_STEPS + 1) == [
+    assert unmet_correlator_requirements(folder, wide) == [
         "an unquantized correlator",
         f"a correlator for hidden states of {wide} values, not {hidden_size}",
-        f"num_speculative_tokens below the correlator's block_size {NUM_STEPS + 1}",
     ]
-    config = {k: v for k, v in CORRELATOR_CONFIG.items() if k != "lilicorr_num_heads"}
-    config_file.write_text(json.dumps(config))
-    (unmet,) = unmet_correlator_requirements(folder, hidden_size, NUM_STEPS)
-    assert "lilicorr_num_heads" in unmet
 
     config_file.write_text(json.dumps(CORRELATOR_CONFIG))
     for changed, match in (
         ({k: v for k, v in weights.items() if k != "slot_embedding"}, "slot_embedding"),
-        (weights | {"output_norm.bias": torch.zeros(1, dtype=torch.int8)}, "norm.bias"),
+        (weights | {"output_norm.bias": torch.zeros(1)}, "output_norm.bias"),
         (weights | {"same_slot_bias": torch.zeros(3)}, "same_slot_bias"),
         (weights | {"same_slot_bias": torch.zeros(2, dtype=torch.int8)}, "same_slot"),
         (weights | {"lilicorr.same_slot_bias": torch.zeros(2)}, "two names"),

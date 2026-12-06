@@ -178,9 +178,8 @@ The correlator folder, named by `correlator`, holds two files:
   under its module names (an optional `lilicorr.` prefix is removed).
 
 At startup, SoloSpec refuses a correlator folder outside the adapter folder,
-names a missing file or key and a mismatch with the other unmet
-requirements, and refuses missing or unknown tensors and tensors of another
-shape or dtype. The correlator must be trained on the rows of this target's
+names a missing file and a mismatch with the other unmet requirements, and
+refuses missing or unknown tensors and tensors of another shape or dtype. The correlator must be trained on the rows of this target's
 draft pass with this adapter; a LiLiCorr drafter's correlator was trained on
 other hidden states.
 

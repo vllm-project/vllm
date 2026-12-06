@@ -20,21 +20,6 @@ SETTINGS_FILE = "solospec_config.json"
 # The files of a correlator folder (see `correlator.py`).
 CORRELATOR_CONFIG_FILE = "config.json"
 CORRELATOR_WEIGHTS_FILE = "model.safetensors"
-# The keys of CORRELATOR_CONFIG_FILE: the head's shape and the keys of
-# LiLiCorrHead.
-CORRELATOR_CONFIG_KEYS = (
-    "block_size",
-    "hidden_size",
-    "rms_norm_eps",
-    "lilicorr_hidden_size",
-    "lilicorr_candidate_topk",
-    "lilicorr_num_layers",
-    "lilicorr_num_heads",
-    "lilicorr_mlp_ratio",
-    "lilicorr_factor_dim",
-    "lilicorr_vector_eps",
-    "lilicorr_logit_scale",
-)
 
 
 class SoloSpecOptions(BaseModel):
@@ -115,23 +100,19 @@ def load_correlator_config(folder: Path) -> dict[str, Any]:
     return json.loads((folder / CORRELATOR_CONFIG_FILE).read_text())
 
 
-def unmet_correlator_requirements(
-    folder: Path, hidden_size: int, num_steps: int
-) -> list[str]:
+def unmet_correlator_requirements(folder: Path, hidden_size: int) -> list[str]:
     """The requirements of the correlator in `folder` that it does not meet,
-    by name, for a target with `hidden_size` and `num_steps` drafts."""
+    by name, for a target with `hidden_size`. The head refuses more drafts
+    than its block has when the first draft pass runs, at startup."""
     files = (CORRELATOR_CONFIG_FILE, CORRELATOR_WEIGHTS_FILE)
     if missing := [name for name in files if not (folder / name).is_file()]:
         return [f"the correlator files {missing} in {folder}"]
     config = load_correlator_config(folder)
-    if missing := [key for key in CORRELATOR_CONFIG_KEYS if key not in config]:
-        return [f"the keys {missing} in {folder / CORRELATOR_CONFIG_FILE}"]
     requirements = {
         "an unquantized correlator": not config.get("quantization_config"),
+        # A head for other hidden states would fail only in its first product.
         f"a correlator for hidden states of {hidden_size} values, not "
-        f"{config['hidden_size']}": config["hidden_size"] == hidden_size,
-        "num_speculative_tokens below the correlator's block_size "
-        f"{config['block_size']}": num_steps < config["block_size"],
+        f"{config.get('hidden_size')}": config.get("hidden_size") == hidden_size,
     }
     return [name for name, met in requirements.items() if not met]
 
