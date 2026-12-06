@@ -846,6 +846,71 @@ def test_inkling2_gated_rel_attention_zeroes_padding(window_left):
 
 
 @requires_rocm
+@pytest.mark.parametrize("num_splits", [None, 2, 3, 16])
+@pytest.mark.parametrize(
+    "seqs",
+    [
+        [(1, 3000)],
+        [(106, 6000)],
+        [(300, 2100)],
+        [(17, 17), (40, 2040), (300, 3300), (1000, 1000)],
+        [(1000, 5000), (300, 300), (40, 1064), (17, 2000)],
+    ],
+    ids=["one-query", "short-chunk", "few-blocks", "short-long", "long-short"],
+)
+@torch.inference_mode()
+def test_inkling2_prefill_key_split(monkeypatch, seqs, num_splits):
+    """Full-layer prefill given the longest request splits each query tile's
+    keys into fp32 partials merged with the gate and sink: at the planned
+    count and at forced counts, with splits that get no keys (more splits
+    than key blocks, a short request of the batch) and padding that comes
+    out zero."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    if num_splits is not None:
+        monkeypatch.setattr(ops, "plan_prefill_splits", lambda *args: num_splits)
+    torch.manual_seed(0)
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=5)
+    out = torch.full_like(batch.gate, float("nan"))
+    ops.gated_rel_attention(
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, False),
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_seqlen_q=max(q_len for q_len, _ in seqs),
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        window=-1,
+        max_seqlen_k=max(kv_len for _, kv_len in seqs),
+        max_split_tokens=1 << 30,
+    )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+def test_inkling2_plan_prefill_splits():
+    """At least `_PREFILL_MIN_SPLIT_KEYS` keys per split, at most
+    `_PREFILL_MAX_SPLITS` splits and the partial-row budget."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    min_keys = ops._PREFILL_MIN_SPLIT_KEYS
+    assert ops.plan_prefill_splits(1, 106, min_keys - 1, 24, 8, 1 << 30) == 1
+    assert ops.plan_prefill_splits(1, 106, 42000, 24, 8, 1) == 1
+    assert 1 < ops.plan_prefill_splits(1, 106, 42000, 24, 8, 1 << 30) <= 16
+    assert ops.plan_prefill_splits(1, 106, 3 * min_keys, 24, 8, 1 << 30) <= 3
+    assert ops.plan_prefill_splits(1, 106, 42000, 24, 8, 2) <= 2
+
+
+@requires_rocm
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,verify_len,split",
@@ -886,10 +951,13 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
         scaling=HEAD_DIM**-0.5,
         window=-1 if window_left is None else window_left,
         max_decode_query_len=8,
+        max_num_batched_tokens=8192,
+        split_prefill=not is_local,
     )
     md = SimpleNamespace(
         seq_lens=batch.seq_lens,
         max_query_len=200,
+        max_seq_len=3000,
         block_table=batch.block_table,
         query_start_loc=batch.cu_seqlens_q,
         num_actual_tokens=batch.num_tokens,

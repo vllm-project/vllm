@@ -10,6 +10,8 @@ to its last query. Decode and verify batches split those keys over several
 programs (split-KV) and merge the partial outputs in a second launch.
 """
 
+import math
+
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
@@ -186,19 +188,40 @@ def _rel_attention_kernel(
         tl.store(Lse + head * stride_lh + out_token, lse, row_valid)
 
 
-# Prefill launches (query tiles, no split): key-block width per layer kind
-# and query rows per program, fitted on MI300X (gfx942) for 2k-16k-token
-# chunks over 5k-59k keys.
+# Prefill launches (query tiles): key-block width per layer kind and query
+# rows per program, fitted on MI300X (gfx942) for 2k-16k-token chunks over
+# 5k-59k keys.
 _PREFILL_BLOCK_N = 64
 _PREFILL_LOCAL_BLOCK_N = 32
 _PREFILL_BLOCK_M = 128
+# Full-layer prefill splits each query tile's keys into up to
+# `_PREFILL_MAX_SPLITS` chunks of at least `_PREFILL_MIN_SPLIT_KEYS` keys, so
+# that the launch fills the `_PREFILL_RESIDENT_PER_CU` programs a compute
+# unit holds (4 warps, `waves_per_eu` 2) in whole waves: a 4,096-token chunk
+# has 98 tiles x 8 KV heads, 1.3 waves unsplit on 304 compute units. Each
+# split costs about `_PREFILL_SPLIT_COST` of the launch (its partials, the
+# merge). Fitted on MI300X (gfx942) for 106-16,384-token chunks over
+# 20k-163k keys.
+_PREFILL_RESIDENT_PER_CU = 2
+_PREFILL_MAX_SPLITS = 16
+_PREFILL_MIN_SPLIT_KEYS = 1024
+_PREFILL_SPLIT_COST = 0.03
 
 
-# Not specialized: the LSE's head stride (the launch's token count) and the
-# per-request metadata (slices at the batch's decode count), or each %16
-# variant would compile its own kernel mid-serving.
+# Not specialized: the LSE's head stride (the launch's token count), the
+# per-request metadata (slices at the batch's decode count) and the split
+# count and partial row stride, or each %16 (or == 1) variant would compile
+# its own kernel mid-serving.
 @triton.jit(
-    do_not_specialize=["BlockTable", "SeqLens", "CuSeqlensQ", "num_reqs", "stride_lh"]
+    do_not_specialize=[
+        "BlockTable",
+        "SeqLens",
+        "CuSeqlensQ",
+        "num_reqs",
+        "num_splits",
+        "num_tokens",
+        "stride_lh",
+    ]
 )
 def _rel_prefill_kernel(
     Q,
@@ -212,6 +235,8 @@ def _rel_prefill_kernel(
     CuSeqlensQ,
     scale_log2,
     num_reqs,
+    num_splits,
+    num_tokens,
     stride_qt,
     stride_qh,
     stride_kb,
@@ -234,8 +259,11 @@ def _rel_prefill_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    # Query tiles of `_rel_attention_kernel` without split (its output and
-    # natural-log LSE), for prefill chunks. Rows pack the GQA group without
+    # Query tiles of `_rel_attention_kernel` for prefill chunks: the output
+    # and natural-log LSE, or with `num_splits` > 1 program `tile *
+    # num_splits + s` takes chunk `s` of the tile's key blocks and writes row
+    # `s * num_tokens + token` of the fp32 partials and their log2 LSE (-inf
+    # without keys), merged by `_split_combine_kernel`. Rows pack the GQA group without
     # padding: row `r` is query `q0 + r // GROUP` of head `r % GROUP` of the
     # KV head. The sheared table's padding is the mask: -inf right of the
     # diagonal and (window layers) past the extent. Keys before a row's
@@ -247,9 +275,10 @@ def _rel_prefill_kernel(
     PAGED_SCALAR: tl.constexpr = PAGE % BLOCK_N == 0
     kv_head = tl.program_id(1)
     req = tl.program_id(2)
+    split = tl.program_id(0) % num_splits
     q_start = tl.load(CuSeqlensQ + req)
     q_len = tl.load(CuSeqlensQ + req + 1) - q_start
-    q0 = tl.program_id(0) * BLOCK_Q
+    q0 = (tl.program_id(0) // num_splits) * BLOCK_Q
     if q0 >= q_len:
         return
     seq_len = tl.load(SeqLens + req)
@@ -296,7 +325,11 @@ def _rel_prefill_kernel(
             tl.cdiv(past + first_end, 128) * 128 - E_PAD, first_pos + 1
         )
         n_inner = tl.maximum(tl.minimum(inner_end // BLOCK_N, n_hi), n_lo)
-    for n in range(n_lo, n_inner):
+    # This program's chunk of the key blocks.
+    chunk = tl.cdiv(n_hi - n_lo, num_splits)
+    n_a = n_lo + split * chunk
+    n_b = tl.minimum(n_a + chunk, n_hi)
+    for n in range(n_a, tl.minimum(n_inner, n_b)):
         if PAGED_SCALAR:
             page = tl.load(table + (n * BLOCK_N) // PAGE).to(tl.int64)
             slot = (n * BLOCK_N) % PAGE + tl.arange(0, BLOCK_N)
@@ -328,7 +361,7 @@ def _rel_prefill_kernel(
             )
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
-    for n in range(n_inner, n_hi):
+    for n in range(tl.maximum(n_inner, n_a), n_b):
         keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
         # Unwritten or freed slots must not be read: a zero weight times a
         # NaN value is NaN.
@@ -385,18 +418,18 @@ def _rel_prefill_kernel(
 
     has_keys = l_i > 0.0
     out = acc / tl.where(has_keys, l_i, 1.0)[:, None]
+    row0 = tok0 + split * num_tokens
     tl.store(
         Out
-        + tok0 * stride_ot
+        + row0 * stride_ot
         + (r_tok * stride_ot + head * stride_oh)[:, None]
         + d[None, :],
         out.to(Out.dtype.element_ty),
         row_valid[:, None],
     )
     lse = tl.where(has_keys, m_i + tl.math.log2(l_i), float("-inf"))
-    tl.store(
-        Lse + tok0 + (head * stride_lh + r_tok), lse * 0.6931471805599453, row_valid
-    )
+    lse_scale = tl.where(num_splits > 1, 1.0, 0.6931471805599453)
+    tl.store(Lse + row0 + (head * stride_lh + r_tok), lse * lse_scale, row_valid)
 
 
 def rel_attention(
@@ -457,12 +490,65 @@ def gated_rel_attention(
     num_actual_tokens: int,
     softmax_scale: float,
     window: int,
+    max_seqlen_k: int = 0,
+    max_split_tokens: int = 0,
 ) -> None:
     """Write the gated bf16 `(T, H * D)` attention output (`gate_sink` of
     `rel_attention`) to `result`. Tokens after the last request's are
-    zeroed: `gate_sink` reads their count from `cu_seqlens_q`."""
+    zeroed: `gate_sink` reads their count from `cu_seqlens_q`.
+
+    Full layers given the longest request `max_seqlen_k` split each query
+    tile's keys (`plan_prefill_splits`) into fp32 partials of at most
+    `max_split_tokens` rows in all, merged with the gate and sink."""
     num_tokens, num_heads = q.shape[:2]
     nt = num_actual_tokens
+    num_splits = 1
+    if window < 0 and max_seqlen_k > 0 and num_tokens > 0:
+        num_splits = plan_prefill_splits(
+            cache_seqlens.shape[0],
+            max_seqlen_q,
+            max_seqlen_k,
+            num_heads,
+            key_cache.shape[2],
+            max_split_tokens // num_tokens,
+        )
+    if num_splits > 1:
+        _check_sheared_bias(sheared_bias, q)
+        o_part = q.new_empty(
+            (num_splits * num_tokens, *q.shape[1:]), dtype=torch.float32
+        )
+        lse_part = q.new_empty(
+            (num_heads, num_splits * num_tokens), dtype=torch.float32
+        )
+        if nt:
+            _launch_prefill(
+                q[:nt],
+                key_cache,
+                value_cache,
+                sheared_bias[: nt + 128],
+                o_part,
+                lse_part,
+                block_table,
+                cache_seqlens,
+                cu_seqlens_q,
+                max_seqlen_q,
+                softmax_scale,
+                window,
+                num_splits=num_splits,
+                num_tokens=num_tokens,
+            )
+        _combine(
+            o_part,
+            lse_part,
+            gate,
+            sinks,
+            result,
+            cu_seqlens_q,
+            num_splits,
+            True,
+            block_s=_PREFILL_MAX_SPLITS,
+        )
+        return
     out = q.new_empty(q.shape, dtype=torch.float32)
     lse = q.new_empty((num_heads, num_tokens), dtype=torch.float32)
     rel_attention(
@@ -480,6 +566,33 @@ def gated_rel_attention(
         lse=lse[:, :nt],
     )
     gate_sink(out, gate, lse.t(), sinks, result, cu_seqlens_q=cu_seqlens_q)
+
+
+def plan_prefill_splits(
+    num_reqs: int,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads: int,
+    num_kv_heads: int,
+    max_splits: int,
+) -> int:
+    """Return the key splits of a full-layer prefill launch (see
+    `_PREFILL_RESIDENT_PER_CU`): the count, at most `max_splits`, whose
+    programs fill the resident slots in the fewest waves for the least
+    split cost, from the batch's longest query and key lengths."""
+    group = num_heads // num_kv_heads
+    units = (
+        triton.cdiv(max_seqlen_q, _PREFILL_BLOCK_M // group) * num_kv_heads * num_reqs
+    )
+    slots = _PREFILL_RESIDENT_PER_CU * num_compute_units()
+    cap = min(_PREFILL_MAX_SPLITS, max_splits, max_seqlen_k // _PREFILL_MIN_SPLIT_KEYS)
+    best, best_cost = 1, math.inf
+    for splits in range(1, max(cap, 1) + 1):
+        waves = units * splits / slots
+        cost = math.ceil(waves) / waves * (1 + _PREFILL_SPLIT_COST * splits)
+        if cost < best_cost:
+            best, best_cost = splits, cost
+    return best
 
 
 def max_split_query_len(num_heads: int, num_kv_heads: int) -> int:
@@ -737,17 +850,21 @@ def _launch_prefill(
     max_seqlen_q: int,
     softmax_scale: float,
     window: int,
+    num_splits: int = 1,
+    num_tokens: int = 0,
 ) -> None:
     """Launch `_rel_prefill_kernel` over query tiles of `BLOCK_M // group`
-    tokens. One tile size for every query length: a shorter one for short
-    queries would be a kernel variant first compiled mid-serving."""
+    tokens, each with `num_splits` programs over chunks of its keys (the
+    partials' rows per split: `num_tokens`). One tile size for every query
+    length: a shorter one for short queries would be a kernel variant first
+    compiled mid-serving."""
     num_heads, head_dim = q.shape[1:]
     page, num_kv_heads = key_cache.shape[1:3]
     group = num_heads // num_kv_heads
     block_m = _PREFILL_BLOCK_M
     block_n = _PREFILL_LOCAL_BLOCK_N if window >= 0 else _PREFILL_BLOCK_N
     grid = (
-        triton.cdiv(max_seqlen_q, block_m // group),
+        triton.cdiv(max_seqlen_q, block_m // group) * num_splits,
         num_kv_heads,
         cache_seqlens.shape[0],
     )
@@ -763,6 +880,8 @@ def _launch_prefill(
         cu_seqlens_q,
         softmax_scale * _LOG2E,
         cache_seqlens.shape[0],
+        num_splits,
+        num_tokens,
         q.stride(0),
         q.stride(1),
         key_cache.stride(0),
@@ -790,7 +909,9 @@ def _launch_prefill(
     )
 
 
-@triton.jit(do_not_specialize=["num_reqs", "num_splits", "num_tokens"])
+# Not specialized: the partials' LSE head stride (a prefill launch's split
+# count x token count) is any number.
+@triton.jit(do_not_specialize=["num_reqs", "num_splits", "num_tokens", "stride_lh"])
 def _split_combine_kernel(
     OPart,
     LsePart,
@@ -864,6 +985,7 @@ def _combine(
     cu_seqlens_q: torch.Tensor,
     num_splits: int,
     gated: bool,
+    block_s: int = 0,
 ) -> None:
     num_heads, head_dim = o_part.shape[1:]
     num_tokens = o_part.shape[0] // num_splits
@@ -887,7 +1009,8 @@ def _combine(
         D=head_dim,
         GATED=gated,
         # Splits merged per iteration: few splits come with large batches.
-        BLOCK_S=4 if num_splits <= 4 else 64,
+        # Prefill passes its most splits: one variant for every count.
+        BLOCK_S=block_s or (4 if num_splits <= 4 else 64),
         num_warps=1,
         enable_fp_fusion=False,
     )

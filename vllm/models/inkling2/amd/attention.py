@@ -9,6 +9,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -201,6 +202,15 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if vllm_config.cache_config.cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.max_decode_query_len = max_decode_query_len(vllm_config)
+        # Full-layer prefill splits its keys into fp32 partials of at most
+        # twice the scheduler's token budget, less the batch, in all: within
+        # what the memory profile's dummy run allocates here (the sheared
+        # table and the output of a full batch). Batch-invariant runs keep one
+        # split per tile.
+        self.max_num_batched_tokens = (
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
+        self.split_prefill = not self.is_local and not envs.VLLM_BATCH_INVARIANT
         split_query_len = max_split_query_len(self.num_heads, self.num_kv_heads)
         if self.max_decode_query_len > split_query_len:
             logger.warning_once(
@@ -464,4 +474,6 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             num_actual_tokens=md.num_actual_tokens - num_decode_tokens,
             softmax_scale=self.scaling,
             window=self.window,
+            max_seqlen_k=md.max_seq_len if self.split_prefill else 0,
+            max_split_tokens=2 * self.max_num_batched_tokens - clipped_q.shape[0],
         )
