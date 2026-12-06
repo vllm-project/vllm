@@ -204,8 +204,20 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
 
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
-        self.defer_shared_add = False
-        return False
+        # TP1 only: at larger TP the MoE runner all-reduces the routed and
+        # shared partial sums together.
+        self.defer_shared_add = (
+            self.tp_size == 1
+            and self.ep_size == 1
+            and not self.is_sequence_parallel
+            and vllm_config.parallel_config.data_parallel_size == 1
+            # One event pair; the MoE runner keeps one per DBO ubatch.
+            and not vllm_config.parallel_config.use_ubatching
+            and not is_hc_sequence_parallel_enabled(vllm_config)
+            and vllm_config.model_config.hf_text_config.shared_expert_intermediate_size
+            > 0
+        )
+        return self.defer_shared_add
 
     def _ungated_shared_expert(
         self, x: torch.Tensor
@@ -294,7 +306,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
                 reduce_results=not self.use_hc_sequence_parallel,
-                overlap_ba_proj=False,
+                overlap_ba_proj=True,
             )
         elif layer_type in _QSA_LAYER_TYPES:
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
