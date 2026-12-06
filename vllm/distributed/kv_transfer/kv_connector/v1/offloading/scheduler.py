@@ -505,7 +505,8 @@ class OffloadingConnectorScheduler:
         req: Request,
         group_config: GroupOffloadConfig,
         start_chunk_idx: int,
-        probe: _LookupProbe | None = None,
+        *,
+        probe: _LookupProbe,
     ) -> int | None:
         """Return the number of consecutive offloaded chunks from the start,
         or None if the backend deferred a lookup."""
@@ -530,8 +531,7 @@ class OffloadingConnectorScheduler:
                     if result is LookupResult.HIT_PENDING:
                         in_readable_prefix = False
                     else:
-                        if probe is not None:
-                            probe.readable_keys.add(key)
+                        probe.readable_keys.add(key)
                         if in_readable_prefix:
                             num_readable_prefix += 1
                     hit_count += 1
@@ -542,8 +542,7 @@ class OffloadingConnectorScheduler:
                     defer_lookup = True
                 case LookupResult.MISS:
                     break
-        if probe is not None:
-            probe.num_readable_prefix_chunks = num_readable_prefix
+        probe.num_readable_prefix_chunks = num_readable_prefix
         return hit_count if not defer_lookup else None
 
     def _sliding_window_lookup(
@@ -552,7 +551,8 @@ class OffloadingConnectorScheduler:
         sliding_window_size: int,
         req_context: ReqContext,
         initial_window_size: int | None = None,
-        probe: _LookupProbe | None = None,
+        *,
+        probe: _LookupProbe,
     ) -> int | None:
         """Return the end index (in `keys`) of the last run of
         `sliding_window_size` consecutive hits, scanning from the end.
@@ -564,8 +564,7 @@ class OffloadingConnectorScheduler:
         for idx in range(len(keys) - 1, -1, -1):
             match self.manager.lookup(keys[idx], req_context):
                 case LookupResult.HIT:
-                    if probe is not None:
-                        probe.readable_keys.add(keys[idx])
+                    probe.readable_keys.add(keys[idx])
                     consecutive_hits += 1
                 case LookupResult.HIT_PENDING:
                     # Present, just not readable yet; it counts as a hit.
@@ -591,7 +590,8 @@ class OffloadingConnectorScheduler:
         self,
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None = None,
-        probe: _LookupProbe | None = None,
+        *,
+        probe: _LookupProbe,
     ) -> tuple[int | None, int | None]:
         """Find how many tokens beyond num_locally_computed_tokens can be loaded.
 
@@ -634,8 +634,6 @@ class OffloadingConnectorScheduler:
             state.lookup_hit_end_chunk_idx = 0
 
         full_attention_hit_boundary: int | None = None
-        # A pending chunk must not extend the shared-prefix junction.
-        readable_full_attention_boundary: int | None = None
         while lookup_groups:
             looked_up_sliding_window: bool = False
             full_attention_deferred = False
@@ -701,36 +699,27 @@ class OffloadingConnectorScheduler:
                         req_status.req,
                         group_config,
                         start_chunk_idx,
-                        probe,
+                        probe=probe,
                     )
                     full_attention_deferred |= num_hit_chunks is None
                     group_state.lookup_hit_end_chunk_idx = start_chunk_idx + (
                         num_hit_chunks or 0
                     )
-                    num_readable_prefix_chunks = (
-                        probe.num_readable_prefix_chunks
-                        if probe is not None
-                        else (num_hit_chunks or 0)
-                    )
-                    readable_end_chunk = start_chunk_idx + num_readable_prefix_chunks
                     # Set by the first pass only: a re-scan after a deferral is
                     # capped by the sparse groups' hit and would pull it down.
+                    # A pending chunk must not extend the shared-prefix junction.
                     if not full_attention_hit_boundary:
+                        readable_end_chunk = (
+                            start_chunk_idx + probe.num_readable_prefix_chunks
+                        )
                         readable_tokens = min(
                             tokens_per_chunk * readable_end_chunk,
                             max_hit_size_tokens,
                         )
-                        if readable_full_attention_boundary is None:
-                            readable_full_attention_boundary = readable_tokens
-                        else:
-                            readable_full_attention_boundary = min(
-                                readable_full_attention_boundary,
-                                readable_tokens,
-                            )
-                    if probe is not None:
-                        probe.readable_full_attention_boundary = (
-                            readable_full_attention_boundary
-                        )
+                        previous = probe.readable_full_attention_boundary
+                        if previous is not None:
+                            readable_tokens = min(previous, readable_tokens)
+                        probe.readable_full_attention_boundary = readable_tokens
                 else:
                     required_window = sliding_window_size_in_chunks
                     candidate_end = min(
@@ -746,7 +735,7 @@ class OffloadingConnectorScheduler:
                         required_window,
                         req_status.req_context,
                         initial_window,
-                        probe,
+                        probe=probe,
                     )
                 if num_hit_chunks == 0:
                     return 0, full_attention_hit_boundary
@@ -824,19 +813,18 @@ class OffloadingConnectorScheduler:
         self,
         req_status: RequestOffloadState,
         max_num_new_tokens: int | None = None,
-        probe: _LookupProbe | None = None,
+        *,
+        probe: _LookupProbe,
     ) -> int | None:
-        if probe is None:
-            probe = _LookupProbe()
         complete_hit, full_attention_hit_boundary = self._lookup_complete_chunks(
-            req_status, max_num_new_tokens, probe
+            req_status, max_num_new_tokens, probe=probe
         )
         num_hit_tokens = self._lookup_partial_tail_hit(
             req_status,
             complete_hit,
             full_attention_hit_boundary,
             max_num_new_tokens,
-            probe,
+            probe=probe,
         )
         # The tail search may look past the readable prefix; the junction may
         # not, since a pending chunk would pin state the recompute lacks.
@@ -856,7 +844,8 @@ class OffloadingConnectorScheduler:
         complete_hit: int | None,
         full_attention_hit_boundary: int | None,
         max_num_new_tokens: int | None,
-        probe: _LookupProbe | None = None,
+        *,
+        probe: _LookupProbe,
     ) -> int | None:
         """Extend a complete-chunk hit with a partial tail, if supported."""
         req_status.partial_tail_boundary = None
@@ -927,7 +916,7 @@ class OffloadingConnectorScheduler:
                 if result is LookupResult.MISS:
                     max_boundary = bridge_boundary - tokens_per_hash
                     break
-                if result is LookupResult.HIT and probe is not None:
+                if result is LookupResult.HIT:
                     probe.readable_keys.add(key)
                 pending |= result is LookupResult.RETRY
         bridge_pending = pending
@@ -939,7 +928,7 @@ class OffloadingConnectorScheduler:
                 continue
             loads_bridge = boundary >= bridge_boundary
             hit, boundary_pending = self._lookup_partial_tail(
-                req_status, boundary, loads_bridge and bridge_pending, probe
+                req_status, boundary, loads_bridge and bridge_pending, probe=probe
             )
             if hit:
                 # The complete-chunk lookup recorded the confirmed bridge keys.
@@ -961,7 +950,8 @@ class OffloadingConnectorScheduler:
         req_status: RequestOffloadState,
         boundary: int,
         bridge_pending: bool,
-        probe: _LookupProbe | None = None,
+        *,
+        probe: _LookupProbe,
     ) -> tuple[bool, bool]:
         """Look up every key a partial-tail hit at `boundary` loads.
 
@@ -988,7 +978,7 @@ class OffloadingConnectorScheduler:
             # HIT_PENDING is present and counts as a hit; only an unconverged
             # lookup or another request's in-flight load means "wait for more
             # information".
-            if result is LookupResult.HIT and probe is not None:
+            if result is LookupResult.HIT:
                 probe.readable_keys.add(key)
             pending |= result is LookupResult.RETRY
             boundary_keys.append((group_config, key))
@@ -1107,7 +1097,7 @@ class OffloadingConnectorScheduler:
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
-            num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe)
+            num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
             if num_hit_tokens:
                 num_hit_tokens = self._commit_load(req_status, num_hit_tokens, probe)
             self._connector_stats.observe_histogram(
@@ -1143,21 +1133,6 @@ class OffloadingConnectorScheduler:
             # Nothing to read from offloaded memory; prefill instead.
             return 0
 
-        # Keys the walk did not see readable: check them before committing, so
-        # an unconverged lookup defers instead of refusing the whole set. The
-        # lookup also starts the tier's async resolution.
-        rechecked: dict[OffloadKey, LookupResult] = {}
-        for key in keys:
-            if key in probe.readable_keys:
-                continue
-            result = self.manager.lookup(key, req_status.req_context)
-            if result is LookupResult.RETRY:
-                return None
-            rechecked[key] = result
-            if result is LookupResult.MISS:
-                # The set cannot all be served; look nothing else up.
-                break
-
         # Commit to the keys this load reads; None means they cannot all be served.
         sources = self.manager.commit_hits(keys, req_status.req_context)
         if sources is None:
@@ -1173,9 +1148,9 @@ class OffloadingConnectorScheduler:
             return 0
 
         req_status.load_sources = dict(sources)
-        unreadable = [
-            key for key, result in rechecked.items() if result is not LookupResult.HIT
-        ]
+        # The walk just looked up every committed key; one it saw pending is
+        # still pending, so wait and walk again next step.
+        unreadable = [key for key in keys if key not in probe.readable_keys]
         if unreadable:
             logger.debug(
                 "Offloading manager committed %d keys for %s with %d unreadable; "

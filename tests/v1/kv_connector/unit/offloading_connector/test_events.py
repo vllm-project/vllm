@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
+    _LookupProbe,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
@@ -784,7 +785,7 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
     # layer is what defers the request.
     assert (
         OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [key], ctx, req, group, 0
+            scheduler, [key], ctx, req, group, 0, probe=_LookupProbe()
         )
         == 1
     )
@@ -841,7 +842,7 @@ def test_failed_pending_chunk_does_not_remove_shared_ready_prefix():
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     assert (
         OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [failed_key], ctx, failed_req, group, 0
+            scheduler, [failed_key], ctx, failed_req, group, 0, probe=_LookupProbe()
         )
         == 1
     )
@@ -868,7 +869,7 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
 
         assert (
             OffloadingConnectorScheduler._maximal_prefix_lookup(
-                scheduler, [key], ctx, req, group, 0
+                scheduler, [key], ctx, req, group, 0, probe=_LookupProbe()
             )
             == 1
         )

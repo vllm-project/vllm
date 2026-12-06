@@ -1170,7 +1170,7 @@ def test_partial_lookup_and_load_address_each_group_block_size_under_dcp():
     req_status = scheduler._req_status["req"]
     req_status.update_offload_keys()
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    assert scheduler._lookup(req_status) == 44
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 44
     assert req_status.partial_tail_boundary == 44
 
     scheduler.update_state_after_alloc(
@@ -1244,7 +1244,7 @@ def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
     req_status.update_offload_keys()
 
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
 
     assert req_status.partial_tail_boundary == 28
 
@@ -1279,7 +1279,7 @@ def test_partial_tail_hit_still_stores_the_containing_chunk():
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
 
     scheduler.update_state_after_alloc(
         request,
@@ -1574,7 +1574,9 @@ def test_pending_attention_bounds_the_junction_not_the_tail_search():
     req_status.update_offload_keys()
 
     probe = scheduler_module._LookupProbe()
-    hit, search_boundary = scheduler._lookup_complete_chunks(req_status, None, probe)
+    hit, search_boundary = scheduler._lookup_complete_chunks(
+        req_status, None, probe=probe
+    )
     assert (hit, search_boundary) == (16, 48)
     assert probe.readable_full_attention_boundary == 32
 
@@ -1791,7 +1793,7 @@ def test_external_cache_hit_sources_preserve_partial_tail_origin(
     req_status.update_offload_keys()
 
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
 
     def source_for(key, req_context):
         if get_offload_group_idx(key) == 1:
@@ -1946,7 +1948,7 @@ def test_external_cache_hit_sources_recurrent_only_state(source):
     state = scheduler._req_status[request.request_id]
     state.update_offload_keys()
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    assert scheduler._lookup(state) == 48
+    assert scheduler._lookup(state, probe=scheduler_module._LookupProbe()) == 48
     scheduler.update_state_after_alloc(
         request,
         KVCacheBlocks(
@@ -2091,7 +2093,7 @@ def test_partial_lookup_requires_every_cache_group(missing_group):
         return LookupResult.HIT
 
     _as_mock(scheduler.manager.lookup).side_effect = lookup
-    assert scheduler._lookup(req_status) == 16
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 16
     assert req_status.partial_tail_boundary is None
 
 
@@ -2124,82 +2126,35 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 
 @pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
+    """A committed key the walk saw pending defers the request without any
+    extra lookup; the next walk that sees the set readable loads it."""
     scheduler = _make_partial_tail_scheduler()
     request, _ = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
     )
     manager = scheduler.manager
+    readable = False
 
-    def walk(req_status, max_new=None, probe=None):
+    def walk(req_status, max_new=None, *, probe):
+        if readable:
+            local = req_status.num_locally_computed_tokens
+            probe.readable_keys.update(
+                scheduler._keys_to_commit(req_status, local + 10)
+            )
         return 10
 
     scheduler._lookup = walk  # type: ignore[method-assign]
     _as_mock(manager.commit_hits).return_value = {
         make_offload_key(b"h3", 0): CacheHitSource.HOST
     }
-    _as_mock(manager.lookup).side_effect = None
-    _as_mock(manager.lookup).return_value = LookupResult.HIT_PENDING
+    _as_mock(manager.lookup).reset_mock()
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     _as_mock(manager.commit_hits).assert_called_once()
+    _as_mock(manager.lookup).assert_not_called()
 
-    _as_mock(manager.lookup).return_value = LookupResult.HIT
+    readable = True
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
-
-
-def _stub_walk_scheduler(num_hit_tokens: int = 10, readable: bool = False):
-    """A partial-tail scheduler whose walk reports `num_hit_tokens`, with
-    every committed key seen readable by the walk if `readable`."""
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
-    )
-
-    def walk(req_status, max_new=None, probe=None):
-        if readable:
-            local = req_status.num_locally_computed_tokens
-            probe.readable_keys.update(
-                scheduler._keys_to_commit(req_status, local + num_hit_tokens)
-            )
-        return num_hit_tokens
-
-    scheduler._lookup = walk  # type: ignore[method-assign]
-    _as_mock(scheduler.manager.lookup).side_effect = None
-    _as_mock(scheduler.manager.commit_hits).return_value = {
-        make_offload_key(b"h3", 0): CacheHitSource.HOST
-    }
-    return scheduler, request
-
-
-@pytest.mark.cpu_test
-def test_recheck_retry_defers_without_committing():
-    """A committed key the walk did not see readable is looked up again; an
-    unconverged answer defers the request before anything is committed."""
-    scheduler, request = _stub_walk_scheduler()
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.RETRY
-
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-    _as_mock(scheduler.manager.commit_hits).assert_not_called()
-
-
-@pytest.mark.cpu_test
-def test_recheck_miss_stops_and_a_refused_commit_prefills():
-    """A re-check that misses looks nothing else up, and the refused commit
-    sends the request to prefill."""
-    scheduler, request = _stub_walk_scheduler()
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.MISS
-    _as_mock(scheduler.manager.commit_hits).return_value = None
-
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert _as_mock(scheduler.manager.lookup).call_count == 1
-
-
-@pytest.mark.cpu_test
-def test_keys_the_walk_saw_readable_are_not_rechecked():
-    scheduler, request = _stub_walk_scheduler(readable=True)
-
-    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
-    _as_mock(scheduler.manager.lookup).assert_not_called()
 
 
 @pytest.mark.cpu_test
@@ -2235,6 +2190,20 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
+def _stub_prefix_hits(num_hits: int | None):
+    """A `_maximal_prefix_lookup` stub reporting `num_hits` readable chunks
+    (all of them if None), recorded in the probe as the real walk does."""
+
+    def lookup(keys, req_context, *_, probe):
+        keys = list(keys)
+        hits = len(keys) if num_hits is None else num_hits
+        probe.readable_keys.update(keys[:hits])
+        probe.num_readable_prefix_chunks = hits
+        return hits
+
+    return lookup
+
+
 def _make_anchored_partial_tail_request(scheduler, hits, num_tokens=30):
     """16-token chunks, hash 4: FA chunk [0,16) is h3, [16,32) is h7; a
     30-token prompt's tail at 28 is h6. `hits` holds what each group has
@@ -2256,7 +2225,7 @@ def test_partial_lookup_anchors_on_full_attention_prefix():
     _, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
     )
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
     assert req_status.partial_tail_boundary == 28
 
 
@@ -2266,7 +2235,7 @@ def test_partial_lookup_anchor_loads_only_verified_chunks():
     request, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
     )
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
     scheduler.update_state_after_alloc(
         request,
         KVCacheBlocks(
@@ -2296,7 +2265,7 @@ def test_partial_lookup_returns_zero_without_stored_tail():
     _, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3"}, 1: set()}
     )
-    assert scheduler._lookup(req_status) == 0
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 0
     assert req_status.partial_tail_boundary is None
 
 
@@ -2368,7 +2337,7 @@ def test_partial_lookup_requires_resident_full_attention_prefix():
     _, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h6"}, 1: {b"h6"}}
     )
-    assert scheduler._lookup(req_status) == 0
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 0
     assert req_status.partial_tail_boundary is None
 
 
@@ -2378,7 +2347,7 @@ def test_partial_lookup_prefers_tail_over_aligned_recurrent_state():
     _, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h6"}, 1: {b"h3", b"h6"}}
     )
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
 
 
 @pytest.mark.cpu_test
@@ -2389,7 +2358,7 @@ def test_partial_lookup_defers_while_anchor_chunk_is_loading():
     )
     assert scheduler._chunks_being_loaded is not None
     scheduler._chunks_being_loaded.add(req_status.group_states[0].offload_keys[0])
-    assert scheduler._lookup(req_status) is None
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) is None
     assert req_status.partial_tail_boundary is None
 
 
@@ -2409,7 +2378,7 @@ def test_partial_lookup_finds_a_tail_above_a_pending_anchor_chunk():
         return resident(key, req_context)
 
     _as_mock(scheduler.manager.lookup).side_effect = lookup
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
     assert req_status.partial_tail_boundary == 28
 
 
@@ -2422,7 +2391,7 @@ def test_partial_lookup_anchor_spans_multiple_complete_chunks():
     _, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h7", b"h10"}, 1: {b"h10"}}, num_tokens=46
     )
-    assert scheduler._lookup(req_status) == 44
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 44
     assert req_status.partial_tail_boundary == 44
 
 
@@ -2531,7 +2500,7 @@ def test_partial_lookup_after_recurrent_group_tightens_hit():
         return LookupResult.HIT if ready else LookupResult.MISS
 
     _as_mock(scheduler.manager.lookup).side_effect = lookup
-    assert scheduler._lookup(req_status) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
     assert req_status.partial_tail_boundary == 28
     assert lookups.count("0h7") == 1
 
@@ -3472,6 +3441,7 @@ def test_abort_before_hit_uses_placeholder_then_later_hit_heals_removal(
             req_status.req,
             group_config,
             0,
+            probe=scheduler_module._LookupProbe(),
         )
         == 1
     )
@@ -3645,7 +3615,7 @@ def test_offloading_connector(request_runner, async_scheduling: bool):
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
     )
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     # The commit's readiness re-check consults the manager; a stubbed walk
     # must also report the keys readable.
     runner.manager.lookup.return_value = LookupResult.HIT
@@ -3656,7 +3626,7 @@ def test_offloading_connector(request_runner, async_scheduling: bool):
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
     )
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=(3, 4, 5))
 
 
@@ -3679,7 +3649,7 @@ def test_small_hit_loads_synchronously(request_runner, async_scheduling: bool):
     )
 
     def store_all():
-        runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 0
+        runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(0)
         runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
             generate_store_output(keys)
         )
@@ -3709,7 +3679,7 @@ def test_small_hit_loads_synchronously(request_runner, async_scheduling: bool):
     # records the worker's wait on it as a flush.
     store_none()
     matched.clear()
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.new_request(token_ids=[0] * tokens_per_chunk + [1] * tokens_per_chunk)
     runner.run(
@@ -3728,7 +3698,7 @@ def test_small_hit_loads_synchronously(request_runner, async_scheduling: bool):
     # A two-chunk hit exceeds the budget and stays an async load.
     store_none()
     matched.clear()
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
     runner.new_request(token_ids=[2] * tokens_per_chunk * 2 + [3] * tokens_per_chunk)
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=tuple(range(6)))
     assert matched[0] == (tokens_per_chunk * 2, True)
@@ -3800,7 +3770,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     if cpu_hit:
         # request should now return from preemption
         # re-load [0, ..., 8] from the CPU and store [9, 10, 11]
-        runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 3
+        runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(3)
         runner.manager.lookup.return_value = LookupResult.HIT
         runner.run(
             decoded_tokens=[0] * block_size,
@@ -4119,7 +4089,7 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
     # start a request to load the first block, but don't complete
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[0] * tokens_per_chunk)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.run(
         decoded_tokens=[],
@@ -4132,7 +4102,7 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
 
     # start a new request to load the same first block
     runner.new_request(token_ids=[0] * tokens_per_chunk)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.run(
         decoded_tokens=[],
@@ -4185,7 +4155,7 @@ def test_abort_loading_requests(request_runner, async_scheduling: bool):
     # start a request to load the first block, but don't complete
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[0] * tokens_per_chunk)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.run(
         decoded_tokens=[],
@@ -4561,6 +4531,7 @@ def _maximal_lookup(sched, keys, start_chunk_idx: int = 0):
         _LOOKUP_REQ,
         _LOOKUP_GROUP_CONFIG,
         start_chunk_idx,
+        probe=scheduler_module._LookupProbe(),
     )
 
 
@@ -4588,7 +4559,12 @@ def test_scan_behavior_declared_for_every_lookup_result(result: LookupResult):
     keys = to_keys([1, 2, 3])
     sched = _make_scheduler_with_lookup(dict.fromkeys([1, 2, 3], result))
 
-    assert sched._sliding_window_lookup(keys, 1, _EMPTY_REQ_CTX) == expected_end
+    assert (
+        sched._sliding_window_lookup(
+            keys, 1, _EMPTY_REQ_CTX, probe=scheduler_module._LookupProbe()
+        )
+        == expected_end
+    )
     assert len(_as_mock(sched.manager.lookup).call_args_list) == expected_lookups
 
 
@@ -4608,7 +4584,11 @@ def test_sliding_window_unaligned_initial_run(middle, expected):
     # unconverged (RETRY) lookup defers.
     assert (
         sched._sliding_window_lookup(
-            to_keys([1, 2, 3, 4, 5]), 2, _EMPTY_REQ_CTX, initial_window_size=3
+            to_keys([1, 2, 3, 4, 5]),
+            2,
+            _EMPTY_REQ_CTX,
+            initial_window_size=3,
+            probe=scheduler_module._LookupProbe(),
         )
         == expected
     )
@@ -4742,34 +4722,86 @@ class TestSlidingWindowLookup:
             {1: LookupResult.HIT, 2: LookupResult.HIT, 4: LookupResult.HIT_PENDING}
         )
         assert (
-            sched._sliding_window_lookup(to_keys([1, 2, 3, 4]), 2, _EMPTY_REQ_CTX) == 2
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3, 4]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 2
         )
 
     def test_all_hit_exact_window(self):
         sched = _make_scheduler_with_lookup({1: LookupResult.HIT, 2: LookupResult.HIT})
-        assert sched._sliding_window_lookup(to_keys([1, 2]), 2, _EMPTY_REQ_CTX) == 2
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 2
+        )
 
     def test_all_miss(self):
         sched = _make_scheduler_with_lookup({})
-        assert sched._sliding_window_lookup(to_keys([1, 2, 3]), 1, _EMPTY_REQ_CTX) == 0
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3]),
+                1,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 0
+        )
 
     def test_window_at_end(self):
         sched = _make_scheduler_with_lookup({2: LookupResult.HIT, 3: LookupResult.HIT})
-        assert sched._sliding_window_lookup(to_keys([1, 2, 3]), 2, _EMPTY_REQ_CTX) == 3
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 3
+        )
 
     def test_window_in_middle(self):
         sched = _make_scheduler_with_lookup({2: LookupResult.HIT, 3: LookupResult.HIT})
         assert (
-            sched._sliding_window_lookup(to_keys([1, 2, 3, 4]), 2, _EMPTY_REQ_CTX) == 3
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3, 4]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 3
         )
 
     def test_no_full_window_falls_back_to_prefix(self):
         sched = _make_scheduler_with_lookup({1: LookupResult.HIT, 2: LookupResult.HIT})
-        assert sched._sliding_window_lookup(to_keys([1, 2, 3]), 3, _EMPTY_REQ_CTX) == 2
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3]),
+                3,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 2
+        )
 
     def test_single_block_window(self):
         sched = _make_scheduler_with_lookup({2: LookupResult.HIT, 3: LookupResult.HIT})
-        assert sched._sliding_window_lookup(to_keys([1, 2, 3]), 1, _EMPTY_REQ_CTX) == 3
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3]),
+                1,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 3
+        )
 
     def test_gap_resets_consecutive(self):
         sched = _make_scheduler_with_lookup(
@@ -4777,7 +4809,12 @@ class TestSlidingWindowLookup:
         )
         # [1, 2, 3, 0, 4] — gap at 0 resets, window of 2 found at [2,3]
         assert (
-            sched._sliding_window_lookup(to_keys([1, 2, 3, 0, 4]), 2, _EMPTY_REQ_CTX)
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3, 0, 4]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
             == 3
         )
 
@@ -4793,7 +4830,12 @@ class TestSlidingWindowLookup:
         # two valid windows: [1,2] at positions 0-1 and [4,5] at positions 3-4
         # scans right-to-left, finds [4,5] first
         assert (
-            sched._sliding_window_lookup(to_keys([1, 2, 3, 4, 5]), 2, _EMPTY_REQ_CTX)
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3, 4, 5]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
             == 5
         )
 
@@ -4808,19 +4850,37 @@ class TestSlidingWindowLookup:
         )
         # window of 4 not found contiguously (gap at 1)
         assert (
-            sched._sliding_window_lookup(to_keys([2, 1, 3, 4, 5]), 4, _EMPTY_REQ_CTX)
+            sched._sliding_window_lookup(
+                to_keys([2, 1, 3, 4, 5]),
+                4,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
             == 1
         )
 
     def test_empty(self):
         sched = _make_scheduler_with_lookup({})
-        assert sched._sliding_window_lookup([], 1, _EMPTY_REQ_CTX) == 0
+        assert (
+            sched._sliding_window_lookup(
+                [], 1, _EMPTY_REQ_CTX, probe=scheduler_module._LookupProbe()
+            )
+            == 0
+        )
 
     def test_retry_defers(self):
         sched = _make_scheduler_with_lookup(
             {1: LookupResult.HIT, 2: LookupResult.RETRY}
         )
-        assert sched._sliding_window_lookup(to_keys([1, 2]), 2, _EMPTY_REQ_CTX) is None
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            is None
+        )
 
     def test_retry_with_full_window_still_defers(self):
         """Even if a real window is found after a RETRY, result is deferred."""
@@ -4835,7 +4895,12 @@ class TestSlidingWindowLookup:
             }
         )
         assert (
-            sched._sliding_window_lookup(to_keys([1, 2, 3, 4]), 2, _EMPTY_REQ_CTX)
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3, 4]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
             is None
         )
 
@@ -4845,7 +4910,15 @@ class TestSlidingWindowLookup:
             {1: LookupResult.HIT, 2: LookupResult.HIT_PENDING}
         )
         # window=2: both count as hits; readability is deferred by commit.
-        assert sched._sliding_window_lookup(to_keys([1, 2]), 2, _EMPTY_REQ_CTX) == 2
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2]),
+                2,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 2
+        )
 
     def test_hit_pending_does_not_break_streak(self):
         """HIT_PENDING in the middle of a window doesn't reset the streak."""
@@ -4853,7 +4926,15 @@ class TestSlidingWindowLookup:
             {1: LookupResult.HIT, 2: LookupResult.HIT_PENDING, 3: LookupResult.HIT}
         )
         # window=3: right-to-left finds 3(HIT),2(HIT_PENDING),1(HIT) = 3 consecutive
-        assert sched._sliding_window_lookup(to_keys([1, 2, 3]), 3, _EMPTY_REQ_CTX) == 3
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2, 3]),
+                3,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+            )
+            == 3
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -4960,7 +5041,10 @@ def test_sliding_window_demand_is_store_reachable(
         {i: LookupResult.HIT_PENDING for i in range(storable_chunk_count)}
     )
     sched._sliding_window_lookup(
-        to_keys(range(storable_chunk_count)), required_window, _EMPTY_REQ_CTX
+        to_keys(range(storable_chunk_count)),
+        required_window,
+        _EMPTY_REQ_CTX,
+        probe=scheduler_module._LookupProbe(),
     )
 
     demanded = {
@@ -5014,7 +5098,7 @@ def test_request_level_policy_stores_all_blocks(request_runner, async_scheduling
 
     # New request with 2 offloaded chunks; first matches what's in CPU.
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output(keys)
@@ -5046,7 +5130,7 @@ def test_loads_do_not_populate_fence_index(request_runner):
         async_scheduling=False,
     )
     runner.new_request(token_ids=[0] * 12)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.run(decoded_tokens=[], complete_transfers=False)
     assert runner.connector_scheduler._block_id_to_pending_jobs == {}
@@ -5063,7 +5147,7 @@ def test_no_store_job_while_a_load_is_pending(request_runner):
     )
     sched = runner.connector_scheduler
     runner.new_request(token_ids=[0] * 24)
-    sched._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    sched._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.run(decoded_tokens=[], complete_transfers=False)
 
@@ -5118,7 +5202,7 @@ def test_fence_at_update_state_after_alloc(request_runner):
 
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[0] * 4)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
@@ -5170,7 +5254,7 @@ def test_fence_at_build_store_jobs(request_runner):
 
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[1] * 4)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 0
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(0)
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
     )
@@ -6133,7 +6217,7 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Leave the load in-flight so that reset_cache must flush it.
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[0] * tokens_per_chunk)
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 1
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
@@ -6294,7 +6378,7 @@ def test_prefix_cache_reset_preserves_same_step_offload_reload(
     assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
     assert request.status == RequestStatus.PREEMPTED
 
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
     runner.manager.lookup.return_value = LookupResult.HIT
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
@@ -6366,7 +6450,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
     free_block_queue.num_free_blocks = num_free_blocks_empty
     assert runner.scheduler.reset_prefix_cache()
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: len(keys)
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 
     readmit_output = runner.scheduler.schedule()
 
@@ -6523,7 +6607,9 @@ def _demanded_keys(runner, offload_keys_per_group: list[list], num_tokens: int) 
         if window is None:
             _maximal_lookup(scan, keys)
         else:
-            scan._sliding_window_lookup(keys, window, _EMPTY_REQ_CTX)
+            scan._sliding_window_lookup(
+                keys, window, _EMPTY_REQ_CTX, probe=scheduler_module._LookupProbe()
+            )
     return {
         lookup_call.args[0]
         for lookup_call in _as_mock(scan.manager.lookup).call_args_list
@@ -7887,7 +7973,9 @@ class TestMambaHybridOffloadServing:
         req_status = scheduler._req_status["A"]
         req_status.num_locally_computed_tokens = 0
         req_status.update_offload_keys()
-        assert scheduler._lookup(req_status) == 0  # cold
+        assert (
+            scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 0
+        )  # cold
 
         n_full = self.PROMPT_TOKENS // self.BLOCK
         n_mamba = self.PROMPT_TOKENS // self.MAMBA_BLOCK
@@ -7920,7 +8008,7 @@ class TestMambaHybridOffloadServing:
         rs2 = scheduler._req_status["A2"]
         rs2.num_locally_computed_tokens = 0
         rs2.update_offload_keys()
-        served = scheduler._lookup(rs2)
+        served = scheduler._lookup(rs2, probe=scheduler_module._LookupProbe())
         return served if served is not None else 0
 
     def test_stored_mamba_checkpoint_is_reusable(self):
