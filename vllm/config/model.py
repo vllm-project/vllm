@@ -520,6 +520,10 @@ class ModelConfig:
     the rest, with ids equal to a whole encode. The `hf` and DeepSeek-V4.1
     renderers use it for fast tokenizers whose added tokens match the raw text
     and for prompts of at least 16384 characters. 0 turns the cache off."""
+    renderer_numa_node: int | None = Field(default=None, ge=0)
+    """NUMA node for API renderer tokenization threads and their memory.
+    Requires Linux libnuma. Unset by default; choose a node local to the API
+    process and measure the effect on your workload."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None
