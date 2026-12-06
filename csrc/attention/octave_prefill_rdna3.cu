@@ -759,14 +759,16 @@ void octave_prefill(torch::stable::Tensor out, torch::stable::Tensor q,
                       cache.stride(1) % align == 0 &&
                       cache.stride(0) % align == 0,
                   "octave_prefill: misaligned slots");
-  // 0: gfx1100 or gfx1151 (WMMA), 1: gfx942 (MFMA, octave_prefill_cdna.cu).
+  // 0: gfx1100/gfx1150/gfx1151 (WMMA), 1: gfx942 (MFMA,
+  // octave_prefill_cdna.cu).
   static const int arch = [] {
     const std::string name = get_device_prop()->gcnArchName;
     if (octave::is_wmma_arch(name)) return 0;
     if (name.rfind("gfx942", 0) == 0) return 1;
     return -1;
   }();
-  STD_TORCH_CHECK(arch >= 0, "octave_prefill: gfx1100, gfx1151 or gfx942 only");
+  STD_TORCH_CHECK(arch >= 0,
+                  "octave_prefill: gfx1100, gfx1150, gfx1151 or gfx942 only");
   const int num_seqs = seq_lens.size(0);
   if (num_seqs == 0 || q.size(0) == 0) return;
   const torch::stable::accelerator::DeviceGuard guard(q.get_device_index());
