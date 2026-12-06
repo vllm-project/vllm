@@ -13,7 +13,7 @@ from vllm.config.kernel import (
     FLASHINFER_MOE_EP_DEEP_GEMM,
     MoEBackend,
 )
-from vllm.config.quantization import user_activation_override
+from vllm.config.quantization import quant_key_name, user_activation_override
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
@@ -49,6 +49,7 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
+    kFp8DynamicTensorSym,
     kFp8StaticTensorSym,
     kMxfp4Dynamic,
     kMxfp4Static,
@@ -2256,6 +2257,15 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         )
 
 
+def validate_mxfp4_emulation_activation(activation_key: QuantKey | None) -> None:
+    if activation_key not in (None, kMxfp4Dynamic, kFp8DynamicTensorSym):
+        raise NotImplementedError(
+            f"MXFP4 MoE backend 'emulation' cannot honour "
+            f"activation={quant_key_name(activation_key)}. Supported activations: "
+            "null, mxfp4, fp8_per_tensor_dynamic."
+        )
+
+
 def make_mxfp4_moe_quant_config(
     mxfp4_backend: Mxfp4MoeBackend,
     w1_scale: Union[torch.Tensor, "PrecisionConfig"],
@@ -2270,12 +2280,15 @@ def make_mxfp4_moe_quant_config(
     layer: "RoutedExperts | None" = None,
     moe_config: FusedMoEConfig | None = None,
     activation_key: QuantKey | None = None,
+    emulation_activation_key: QuantKey | None = kMxfp4Dynamic,
 ) -> FusedMoEQuantConfig | None:
     """Create a FusedMoEQuantConfig for the given MXFP4 backend.
 
     Pass `moe_config` and the `activation_key` given to backend selection to set
     the `deferred_activation_key` of AITER_MXFP4_BF16 experts; the user override
-    applies to `activation_key` here as it does there."""
+    applies to `activation_key` here as it does there. Emulation instead uses
+    `emulation_activation_key`, where explicit `None` selects weight-only mode.
+    """
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
@@ -2344,6 +2357,17 @@ def make_mxfp4_moe_quant_config(
             block_shape=None,
             gemm1_clamp_limit=swiglu_limit,
         )
+    elif (
+        mxfp4_backend == Mxfp4MoeBackend.EMULATION
+        and emulation_activation_key == kFp8DynamicTensorSym
+    ):
+        return mxfp4_w4a8_moe_quant_config(
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
+            gemm1_clamp_limit=swiglu_limit,
+        )
     elif mxfp4_backend in (
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
@@ -2371,6 +2395,8 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
+    ) or (
+        mxfp4_backend == Mxfp4MoeBackend.EMULATION and emulation_activation_key is None
     ):
         quant_config = mxfp4_w4a16_moe_quant_config(
             w1_bias=w1_bias,
