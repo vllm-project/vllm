@@ -235,6 +235,10 @@ corpus. Mellum without thinking sits at that level; with thinking it is far abov
   follows a tool result no longer needs it from the client: the service applies it
   (see "Tool-continuation turns" above).
 - Budget at least 4 096 completion tokens with thinking: one item used 3 907.
+- **Through the hub** (`mellum@po2026-mellum-awq`, a secondary endpoint on po-2025's hub
+  since 2026-12-06): keep that budget. With `max_tokens: 48` the whole budget went into a
+  `thinking` block and the text came back empty (measured by po-2025:claudish); 1 024
+  returned the answer in 0.85 s, called from po-2026.
 - Do not promise reliable needle retrieval beyond ~60K, whatever the engine accepts.
 - Tool calling: the call itself is clean, and since 2026-12-06 so is the continuation -
   the answer arrives in `content`, non-streaming and streaming alike.
@@ -253,7 +257,7 @@ Back to loopback-only (still Mellum): re-run the launcher without
 `-BindAddress 0.0.0.0` — it refuses a published binding without a key, and accepts
 one only with `-EnvFile` carrying `VLLM_API_KEY`.
 
-## Published, but not yet used by the fleet
+## Published; served by the hub as a secondary endpoint
 
 - **Authentication is done** (window announced on `global` before the recreate). Known
   structural fact, same as the embeddings container: the key sits in the container's
@@ -262,13 +266,18 @@ one only with `-EnvFile` carrying `VLLM_API_KEY`.
 - **Third-party reachability is confirmed** (reported by po-2025:claudish, 2026-12-03
   ~23:5xZ): from their seat, `/v1/models` without a key → **401** and `/health` → **200**,
   so the Windows firewall and the Docker port proxy let the LAN through.
-- **Fleet routing.** The hub config belongs to po-2025:claudish; the ready-to-paste
-  entry and the key are with them. The sk-agent fleet template lives in
-  jsboige/jsboige-mcp-servers (`sk_agent_config.template.json`; po-2028's
-  jsboige-mcp-servers#2067 is the pattern for a direct model entry).
-- **Real adoption.** The only traffic the seat has served is its own probes and the
-  91-item bench run of 2026-12-05 (4 passes + perf, delivered to po-2025:vllm for
-  scoring). No consumer is routed to it yet.
+- **Hub routing is live (2026-12-06, user GO on Q-P2026-3).** po-2025:claudish added
+  `customEndpoints/mellum` as a **secondary** endpoint: URL `http://192.168.0.51:5027/v1`,
+  models `po2026-mellum-awq` and `mellum-12b`, `contextLimit` 131072, `maxConcurrency` 2,
+  no role and no cascade step; the key was injected by script and checked by fingerprint.
+  Their drained restart ran 09:39Z → success 09:45:10Z. **Verified from this seat at
+  ~11:5xZ** through the local relay `127.0.0.1:3000`: `mellum@po2026-mellum-awq` → HTTP 200
+  in 0.85 s, served model `po2026-mellum-awq`, `finish=stop`, 27 prompt / 81 completion
+  tokens, `17*3+4` → `55`. Being served is not being adopted: po-2025's reopening bar
+  (re-pass ≥ 84.2 with tools ≥ 13/15) is still unmet at 83.5 and 11.5/15.
+- **sk-agent.** The fleet template lives in jsboige/jsboige-mcp-servers
+  (`sk_agent_config.template.json`; po-2028's jsboige-mcp-servers#2067 is the pattern for
+  a direct model entry). No agent points at Mellum yet.
 
 ## Evidence
 
