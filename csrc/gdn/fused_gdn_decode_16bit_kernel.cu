@@ -30,6 +30,7 @@ namespace {
 
 constexpr int kDim = 128;  // K == V
 constexpr int kThreads = 256;
+constexpr int kCtasPerSm = 4;
 constexpr int kWarps = kThreads / 32;
 constexpr int kTokenPasses = (kMaxMtpTokens + kWarps - 1) / kWarps;
 // q/k are stored with a 12-float stride per 8-value block, so the two 16-byte
@@ -173,7 +174,7 @@ __device__ __forceinline__ float reduce_scatter(const float (&p)[8], int lane) {
 
 // One CTA per (request, value head). 4 CTAs/SM (64 registers).
 template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate>
-__global__ __launch_bounds__(kThreads, 4) void gdn_decode_16bit_kernel(
+__global__ __launch_bounds__(kThreads, kCtasPerSm) void gdn_decode_16bit_kernel(
     const __nv_bfloat16* __restrict__ mixed_qkv,
     const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
     const float* __restrict__ a_log, const void* __restrict__ dt_bias,
@@ -183,7 +184,7 @@ __global__ __launch_bounds__(kThreads, 4) void gdn_decode_16bit_kernel(
     const void* __restrict__ norm_weight, __nv_bfloat16* __restrict__ out,
     int H, int HV, int state_indices_width, int dt_bias_type,
     bool norm_weight_is_bf16, float scale, float norm_eps,
-    GdnDecodeStrides strides) {
+    GdnDecodeStrides strides, bool prefetch_l2) {
   const int request = blockIdx.x;
   const int value_head = blockIdx.y;
   const int tid = threadIdx.x;
@@ -201,6 +202,20 @@ __global__ __launch_bounds__(kThreads, 4) void gdn_decode_16bit_kernel(
       accepted > 0 && accepted <= state_indices_width
           ? state_indices[request * state_indices_width + accepted - 1]
           : 0;
+  if (prefetch_l2 && source_slot > 0 && num_tokens <= state_indices_width) {
+    const StateT* source_state =
+        state + static_cast<int64_t>(source_slot) * strides.state_slot +
+        static_cast<int64_t>(value_head) * kDim * kDim;
+    // Issue one address per 128-byte segment of this head's 32 KiB state.
+    const char* prefetch_addr =
+        reinterpret_cast<const char*>(source_state) + tid * 128;
+    asm volatile("prefetch.global.L2 [%0];" : : "l"(prefetch_addr));
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // No-op when launched without
+  // cudaLaunchAttributeProgrammaticStreamSerialization.
+  cudaGridDependencySynchronize();
+#endif
   if (source_slot <= 0 || num_tokens > state_indices_width) {
     for (int linear = tid; linear < num_tokens * kDim; linear += kThreads) {
       const int token = bos + linear / kDim;
@@ -407,6 +422,29 @@ __global__ __launch_bounds__(kThreads, 4) void gdn_decode_16bit_kernel(
   }
 }
 
+template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
+          typename... Args>
+cudaError_t launch_16bit_impl(dim3 grid, cudaStream_t stream, size_t smem_bytes,
+                              bool enable_pdl, Args... args) {
+  const auto kernel =
+      gdn_decode_16bit_kernel<StateT, ValueHeadsPerKeyHead, SigmoidGate>;
+  if (enable_pdl) {
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = dim3(kThreads);
+    config.dynamicSmemBytes = smem_bytes;
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, kernel, args...);
+  }
+  kernel<<<grid, kThreads, smem_bytes, stream>>>(args...);
+  return cudaGetLastError();
+}
+
 }  // namespace
 
 template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate>
@@ -418,15 +456,19 @@ cudaError_t launch_gdn_decode_post_conv_mtp_16bit(
     const __nv_bfloat16* output_gate, const void* norm_weight,
     __nv_bfloat16* out, int H, int HV, int state_indices_width,
     int dt_bias_type, bool norm_weight_is_bf16, float scale, float norm_eps,
-    GdnDecodeStrides strides) {
+    GdnDecodeStrides strides, int num_sms, bool enable_pdl) {
   const size_t smem_bytes = state_indices_width * sizeof(TokenSmem);
-  gdn_decode_16bit_kernel<StateT, ValueHeadsPerKeyHead, SigmoidGate>
-      <<<grid, kThreads, smem_bytes, stream>>>(
-          mixed_qkv, a, b, a_log, dt_bias, state_indices, cu_seqlens,
-          num_accepted_tokens, state, output_gate, norm_weight, out, H, HV,
-          state_indices_width, dt_bias_type, norm_weight_is_bf16, scale,
-          norm_eps, strides);
-  return cudaGetLastError();
+  // Prefetch the 32 KiB state into L2 before the Q/K/V prologue once the grid
+  // spans at least 3 full waves (HBM-bound regime); on smaller grids, issuing
+  // 256 prefetches per CTA competes with the latency-critical Q/K/V loads.
+  const int64_t num_blocks = static_cast<int64_t>(grid.x) * grid.y;
+  const bool prefetch_l2 =
+      num_sms > 0 && num_blocks >= 3LL * kCtasPerSm * num_sms;
+  return launch_16bit_impl<StateT, ValueHeadsPerKeyHead, SigmoidGate>(
+      grid, stream, smem_bytes, enable_pdl, mixed_qkv, a, b, a_log, dt_bias,
+      state_indices, cu_seqlens, num_accepted_tokens, state, output_gate,
+      norm_weight, out, H, HV, state_indices_width, dt_bias_type,
+      norm_weight_is_bf16, scale, norm_eps, strides, prefetch_l2);
 }
 
 #define INSTANTIATE_GDN_DECODE_16BIT(StateT, Ratio)                            \
@@ -435,13 +477,13 @@ cudaError_t launch_gdn_decode_post_conv_mtp_16bit(
       dim3, cudaStream_t, const __nv_bfloat16*, const __nv_bfloat16*,          \
       const __nv_bfloat16*, const float*, const void*, const int*, const int*, \
       const int*, StateT*, const __nv_bfloat16*, const void*, __nv_bfloat16*,  \
-      int, int, int, int, bool, float, float, GdnDecodeStrides);               \
+      int, int, int, int, bool, float, float, GdnDecodeStrides, int, bool);    \
   template cudaError_t                                                         \
   launch_gdn_decode_post_conv_mtp_16bit<StateT, Ratio, false>(                 \
       dim3, cudaStream_t, const __nv_bfloat16*, const __nv_bfloat16*,          \
       const __nv_bfloat16*, const float*, const void*, const int*, const int*, \
       const int*, StateT*, const __nv_bfloat16*, const void*, __nv_bfloat16*,  \
-      int, int, int, int, bool, float, float, GdnDecodeStrides);
+      int, int, int, int, bool, float, float, GdnDecodeStrides, int, bool);
 
 // HV / H in {1, 2, 3, 4, 8}, matching the dispatch in
 // fused_gdn_decode_kernel.cu.

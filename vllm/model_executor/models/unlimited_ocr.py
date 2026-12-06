@@ -358,8 +358,13 @@ class UnlimitedOCR2Model(DeepseekV2Model):
             enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
         self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states", "residual"],
+            self.hidden_size,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
         self.aux_hidden_state_layers = tuple[int, ...]()
         self.use_mha = True

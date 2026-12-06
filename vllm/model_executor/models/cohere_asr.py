@@ -695,18 +695,14 @@ class PositionalEncoding(torch.nn.Module):
 
     Args:
         d_model (int): embedding dim
-        max_len (int): maximum input length
         xscale (bool): whether to scale the input by sqrt(d_model)
 
     """
 
-    def __init__(
-        self, d_model: int, max_len: int = 5000, xscale: float | None = None
-    ) -> None:
+    def __init__(self, d_model: int, xscale: float | None = None) -> None:
         super().__init__()
         self.d_model = d_model
         self.xscale = xscale
-        self.max_len = max_len
 
     def create_pe(self, positions: torch.Tensor, dtype: torch.dtype) -> None:
         pos_length = positions.size(0)
@@ -751,7 +747,6 @@ class RelPositionalEncoding(PositionalEncoding):
     See : Appendix B in https://arxiv.org/abs/1901.02860
     Args:
         d_model (int): embedding dim
-        max_len (int): maximum input length
         xscale (bool): whether to scale the input by sqrt(d_model)
     """
 
@@ -1465,7 +1460,6 @@ class ConformerEncoder(nn.Module):
         assert self_attention_model == "rel_pos"
         self.pos_enc = RelPositionalEncoding(
             d_model=d_model,
-            max_len=pos_emb_max_len,
             xscale=self.xscale,
         )
 
