@@ -18,7 +18,6 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
-from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     CORRELATOR_WEIGHTS_FILE,
     load_correlator_config,
@@ -159,12 +158,12 @@ class CorrelatorHead:
         logits: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The top-k candidates of each draft row and their FP32 log
-        probabilities. Apart from `draft`, so that the logits are freed before
+        probabilities. Apart from `score`, so that the logits are freed before
         the head runs."""
         candidate_ids = logits.topk(self.top_k, dim=-1).indices
         return candidate_ids, compute_token_logprobs(logits, candidate_ids)
 
-    def draft(
+    def score(
         self,
         # [num_reqs * num_steps, hidden_size]
         hidden_rows: torch.Tensor,
@@ -175,18 +174,10 @@ class CorrelatorHead:
         # The target's embedding entry point: a quantized embedding has no
         # usable weight.
         embed_tokens: Callable[[torch.Tensor], torch.Tensor],
-        # The sampling buffers of the speculator, as for DFlash2.
-        sample_pos: torch.Tensor,
-        idx_mapping: torch.Tensor,
-        temperature: torch.Tensor,
-        seeds: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        draft_logits: DraftLogitsCache | None,
-        use_fp64: bool,
-    ) -> None:
-        """Write each request's draft tokens to `draft_tokens`, and with
-        probabilistic drafts their proposal distribution to `draft_logits`."""
-        assert self.head is not None and self.sampler is not None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The candidates of each request, `[num_reqs, num_steps, top_k]`, and
+        the head's scores of their transitions, which `sampler` walks."""
+        assert self.head is not None
         shape = (num_reqs, self.num_steps, self.top_k)
         candidate_ids = candidate_ids.view(shape)
         scores = self.head(
@@ -196,15 +187,4 @@ class CorrelatorHead:
             self.anchor_hidden[:num_reqs],
             self.anchor_valid[:num_reqs],
         )
-        self.sampler.sample(
-            candidate_ids,
-            scores,
-            num_reqs,
-            sample_pos,
-            idx_mapping,
-            temperature,
-            seeds,
-            draft_tokens,
-            draft_logits,
-            use_fp64,
-        )
+        return candidate_ids, scores

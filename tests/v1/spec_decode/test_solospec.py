@@ -40,7 +40,6 @@ from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     unmet_requirements,
 )
 from vllm.v1.worker.gpu.spec_decode.solospec.correlator import CorrelatorHead
-from vllm.v1.worker.gpu.spec_decode.solospec.speculator import DraftHeadSlot
 
 MASK = 3
 
@@ -178,25 +177,6 @@ def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused)
     config.attention_config.backend_per_kind = {KVCacheSpecKind.FULL_ATTENTION: backend}
     unmet = unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
     assert ("the FlashInfer attention backend" in unmet) == refused
-
-
-def test_a_second_draft_head_is_refused():
-    """SoloSpec has one draft-head slot: it refuses a second draft head and
-    keeps the first."""
-
-    def first(hidden_rows: torch.Tensor, num_reqs: int) -> None:
-        """A draft head."""
-
-    def second(hidden_rows: torch.Tensor, num_reqs: int) -> None:
-        """Another draft head."""
-
-    slot = DraftHeadSlot()
-    slot.fill(first)
-    with pytest.raises(
-        ValueError, match="SoloSpec takes one draft head: a correlator or a tree head"
-    ):
-        slot.fill(second)
-    assert slot.head is first
 
 
 # A correlator for a Nemotron-H target that drafts 3 tokens in blocks of 4,
@@ -372,11 +352,10 @@ def test_correlator_drafts_along_the_best_transitions(correlator_folder):
         logits = torch.randn(2 * NUM_STEPS, embedding.num_embeddings)
         logits[:, MASK] = float("-inf")
         tokens = torch.full((4, NUM_STEPS), -1, dtype=torch.int64)
-        correlator.draft(
-            rows,
-            *correlator.candidates(logits),
+        assert correlator.sampler is not None
+        correlator.sampler.sample(
+            *correlator.score(rows, *correlator.candidates(logits), 2, embedding),
             2,
-            embedding,
             # sample_pos, idx_mapping, temperature, seeds
             torch.arange(2 * NUM_STEPS) + 10,
             torch.tensor([3, 1]).repeat_interleave(NUM_STEPS),
@@ -452,16 +431,22 @@ def test_correlator_draft_replays_in_a_cuda_graph(correlator_folder, probabilist
         logits[:, MASK] = float("-inf")
         correlator.prepare_anchor(verifier_rows, query_start_loc, num_rejected, 2)
 
+    sampler = correlator.sampler
+    assert sampler is not None
+
     def draft():
         candidates = correlator.candidates(logits)
-        correlator.draft(
-            rows, *candidates, 2, embedding, *buffers, tokens, cache, False
+        sampler.sample(
+            *correlator.score(rows, *candidates, 2, embedding),
+            2,
+            *buffers,
+            tokens,
+            cache,
+            False,
         )
 
     # What a draft of the 2 requests writes; the cache also keeps their last
     # candidates.
-    sampler = correlator.sampler
-    assert sampler is not None
     outputs = [tokens, sampler.scores[:2], sampler.cached_candidate_ids]
     outputs += [cache.values] if cache is not None else []
     refresh()
