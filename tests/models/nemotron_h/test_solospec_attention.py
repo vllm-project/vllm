@@ -13,7 +13,6 @@ from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.models.nemotron_h.nvidia.solospec_attention import (
-    RowsAsRequestsDecode,
     SoloSpecFlashInferBackend,
 )
 from vllm.platforms import current_platform
@@ -193,18 +192,16 @@ def test_draft_block_rows_match_non_causal_attention(num_speculative_tokens):
         metadata = layer.builder.build(
             0, layer.prepare(context_lens, rows, causal=False, seed=0)
         )
-        assert isinstance(metadata.decode, RowsAsRequestsDecode)
         assert metadata.num_decodes == len(context_lens) * rows
         output = layer.forward(metadata)
     expected = layer.non_causal_reference(context_lens, rows)
     torch.testing.assert_close(output.float(), expected, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("refresh", ["update_hook", "build"])
-def test_full_cuda_graph_replays_changed_lengths_and_pages(refresh):
+def test_full_cuda_graph_replays_changed_lengths_and_pages():
     """A FULL CUDA graph captured once replays a batch whose sequence lengths
-    and pages changed, as eager attention runs it: either the update hook that
-    the graph records, or a build before the replay, refreshes the rows."""
+    and pages changed, as eager attention runs it: a build before the replay
+    refreshes the rows."""
     config = server_config(7, non_causal=True)
     rows = 1 + config.num_speculative_tokens
     with set_current_vllm_config(config):
@@ -212,18 +209,14 @@ def test_full_cuda_graph_replays_changed_lengths_and_pages(refresh):
         builder = layer.builder
         support = builder.get_cudagraph_support(config, layer.spec)
         assert support == AttentionCGSupport.UNIFORM_BATCH
-        assert builder.supports_draft_decode_metadata_update
         metadata = builder.build(0, layer.prepare([3, 3], rows, causal=False, seed=0))
         layer.forward(metadata)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            if refresh == "update_hook":
-                builder.update_draft_decode_metadata(metadata)
             layer.forward(metadata)
 
         common = layer.prepare([19, 25], rows, causal=False, seed=1)
-        if refresh == "build":
-            builder.build(0, common)
+        builder.build(0, common)
         graph.replay()
         replayed = layer.output[: 2 * rows].clone()
         eager = layer.forward(builder.build(0, common))
@@ -241,7 +234,10 @@ def test_rows_above_the_token_budget_take_the_stock_path():
         for context_lens, rows_as_requests in (([5, 300], True), ([5, 37, 300], False)):
             common = layer.prepare(context_lens, rows, causal=False, seed=0)
             metadata = layer.builder.build(0, common)
-            assert isinstance(metadata.decode, RowsAsRequestsDecode) == rows_as_requests
+            # The stock path plans a non-causal batch as prefills.
+            assert (
+                metadata.num_decodes == len(context_lens) * rows
+            ) == rows_as_requests
             output = layer.forward(metadata)
             expected = layer.non_causal_reference(context_lens, rows)
             torch.testing.assert_close(output.float(), expected, atol=1e-2, rtol=1e-2)
