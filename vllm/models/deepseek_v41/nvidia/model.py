@@ -421,10 +421,10 @@ def _apply_engram(
     mask: torch.Tensor | None,
     shard_mhc_rows: bool,
 ) -> torch.Tensor:
+    hash_ids = hashes[:, engram.layer_hash_index]
     if shard_mhc_rows:
-        residual = sp_all_gather(residual)[: hashes.shape[0]]
-    residual = engram(residual, hashes[:, engram.layer_hash_index], mask)
-    return sp_shard(residual) if shard_mhc_rows else residual
+        return engram(residual, hash_ids, mask, row_sharded_gate=True)
+    return engram(residual, hash_ids, mask)
 
 
 class DeepseekV4DecoderLayer(nn.Module):

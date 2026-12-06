@@ -1131,6 +1131,25 @@ def test_engram_packed_weight_is_half_width_uint8(
     assert torch.all(out == 42)
 
 
+def _engram_config(quant_config=None):
+    return DeepseekV41Config(
+        text_config={
+            "hidden_size": 128,
+            "hc_mult": 4,
+            "rms_norm_eps": 1e-6,
+            "engram_layer_ids": [1, 14],
+            "engram_num_embeddings": [72, 72],
+            "engram_max_ngram_size": 2,
+            "engram_n_heads": 4,
+            "engram_head_dim": 32,
+            "engram_compressed_vocab_size": 32,
+            "engram_pad_token_id": 0,
+            "engram_vocab_size": 3,
+        },
+        quantization_config=quant_config,
+    )
+
+
 @pytest.mark.parametrize(
     "quant_config,expected",
     [
@@ -1163,19 +1182,7 @@ def test_engram_packed_weight_is_half_width_uint8(
 )
 def test_engram_embedding_format_follows_checkpoint_config(quant_config, expected):
     """Resolve storage before allocation and reject unsupported checkpoint layouts."""
-    config = DeepseekV41Config(
-        text_config={
-            "engram_layer_ids": [1, 14],
-            "engram_num_embeddings": [72, 72],
-            "engram_max_ngram_size": 2,
-            "engram_n_heads": 4,
-            "engram_head_dim": 32,
-            "engram_compressed_vocab_size": 32,
-            "engram_pad_token_id": 0,
-            "engram_vocab_size": 3,
-        },
-        quantization_config=quant_config,
-    )
+    config = _engram_config(quant_config)
     if isinstance(expected, str):
         with pytest.raises(ValueError, match=expected):
             EngramLayout(config)
@@ -1427,19 +1434,78 @@ def _run_engram_prepared_rows(
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-def _engram_tp_worker(rank, tp_size, port):
+def _check_engram_row_sharded_gate(rank, tp_size):
+    from vllm.config import EngramConfig
+    from vllm.distributed import tensor_model_parallel_all_gather
+    from vllm.models.common.ops.sequence_parallel import sp_shard
+
+    config = _engram_config()
+    engine = VllmConfig()
+    engine.engram_config = EngramConfig(cpu_offload=False)
+    with (
+        set_current_vllm_config(engine),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+        torch.inference_mode(),
+    ):
+        layout = EngramLayout(config)
+        layer = Engram(config, None, layout, 0, False, "engram")
+        torch.manual_seed(37 + rank)
+        layer.embed_tokens.weight.copy_(_checkpoint_tensor(layer.embed_tokens.weight))
+        layer.embed_tokens.weight_scale_inv.fill_(127)
+        layer.wkv.weight.copy_(_checkpoint_tensor(layer.wkv.weight))
+        layer.q_weight.fill_(1)
+        layer.k_weight.fill_(1)
+        torch.manual_seed(19)
+        hidden = torch.randn(5, config.hc_mult, config.hidden_size)
+        hashes = (torch.arange(5)[:, None] % 3 + layout.offsets[0]).int()
+        mask = torch.tensor([True, True, False, False, True])
+        for gather in (None, tensor_model_parallel_all_gather):
+            if gather is not None:
+                layer.set_column_gather(gather)
+            for rows in (1, 2 * tp_size, 2 * tp_size + 1):
+                layer.prepare_embeddings(hashes[:rows])
+                for token_mask in (None, mask[:rows]):
+                    full = layer(hidden[:rows], hashes[:rows], token_mask)
+                    assert not torch.equal(full[0], hidden[0])
+                    local = sp_shard(hidden[:rows]).clone()
+                    valid = max(0, rows - rank * local.shape[0])
+                    local[valid:].fill_(17)
+                    local_out = layer(
+                        local, hashes[:rows], token_mask, row_sharded_gate=True
+                    )
+                    torch.testing.assert_close(
+                        local_out, sp_shard(full), rtol=0, atol=0
+                    )
+
+
+def _check_engram_head_graphs(rank, tp_size):
+    for cpu_offload in (False, True):
+        for sp in (False, True):
+            for capture in ("eager", "compiled", "full", "breakable"):
+                _run_engram_prepared_rows(cpu_offload, capture, tp_size, rank, sp)
+
+
+def _engram_tp_worker(rank, tp_size, port, check):
     from tests.utils import init_test_distributed_environment
     from vllm.distributed import cleanup_dist_env_and_memory
 
     torch.accelerator.set_device_index(rank)
     init_test_distributed_environment(tp_size, 1, rank, str(port), local_rank=rank)
     try:
-        for cpu_offload in (False, True):
-            for sp in (False, True):
-                for capture in ("eager", "compiled", "full", "breakable"):
-                    _run_engram_prepared_rows(cpu_offload, capture, tp_size, rank, sp)
+        check(rank, tp_size)
     finally:
         cleanup_dist_env_and_memory()
+
+
+def _spawn_engram_tp_test(check):
+    from vllm.utils.network_utils import get_open_port
+
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Requires two GPUs")
+    torch.multiprocessing.spawn(
+        _engram_tp_worker, args=(2, get_open_port(), check), nprocs=2
+    )
 
 
 @pytest.mark.distributed(num_gpus=2)
@@ -1448,8 +1514,11 @@ def _engram_tp_worker(rank, tp_size, port):
 )
 def test_engram_head_collectives_survive_graph_breaks():
     """All-gather preserves head order and local SP tokens across graph replay."""
-    from vllm.utils.network_utils import get_open_port
+    _spawn_engram_tp_test(_check_engram_head_graphs)
 
-    if torch.accelerator.device_count() < 2:
-        pytest.skip("Requires two GPUs")
-    torch.multiprocessing.spawn(_engram_tp_worker, args=(2, get_open_port()), nprocs=2)
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA mHC path")
+def test_row_sharded_engram_matches_full_gate():
+    """Each rank reproduces its full-gate rows, including masking and padding."""
+    _spawn_engram_tp_test(_check_engram_row_sharded_gate)

@@ -1875,29 +1875,46 @@ class Engram(nn.Module):
         hidden_states: torch.Tensor,
         hash_ids: torch.Tensor,
         token_mask: torch.Tensor | None = None,
+        *,
+        row_sharded_gate: bool = False,
     ) -> torch.Tensor:
-        """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
-        tokens, pre sequence-parallel shard); token_mask: [T], False shuts
-        the gate so those positions pass through untouched."""
+        """Gate the residual using global hash IDs and an optional token mask.
+
+        With sequence parallelism or a row-sharded gate, the residual contains
+        only this rank's padded token rows. Masked tokens keep their residual.
+        """
         if self._batch is not None:
             kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
         else:
             kv = self.wkv(self.embed(hash_ids).flatten(-2))
-        if self._gather_columns is not None:
+        if self._gather_columns is not None and not row_sharded_gate:
             kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel or row_sharded_gate:
             tp_size = get_tensor_model_parallel_world_size()
             tp_rank = get_tensor_model_parallel_rank()
             shard_size = (num_kv_tokens + tp_size - 1) // tp_size
             assert hidden_states.shape[0] == shard_size
             start = min(tp_rank * shard_size, num_kv_tokens)
             num_kv_tokens = min(shard_size, num_kv_tokens - start)
+            if row_sharded_gate and self._gather_columns is not None:
+                # Select our rows before repacking the rank-major columns.
+                cols = kv.shape[-1]
+                packed = tensor_model_parallel_all_gather(kv, dim=0)
+                packed = packed.view(tp_size, hash_ids.shape[0], cols)
+                owned = packed[:, start : start + num_kv_tokens]
+                kv = owned.transpose(0, 1).reshape(num_kv_tokens, tp_size * cols)
+            elif not self.use_sequence_parallel:
+                kv = kv[start : start + num_kv_tokens]
             if token_mask is not None:
                 token_mask = token_mask[start : start + num_kv_tokens]
 
-        return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+        output = self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+        if row_sharded_gate and num_kv_tokens < hidden_states.shape[0]:
+            # Match the zero rows introduced by sp_shard after the original gate.
+            output[num_kv_tokens:].zero_()
+        return output
 
     def _post_wkv(
         self,

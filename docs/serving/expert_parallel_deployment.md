@@ -120,7 +120,7 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
 
 On one eight-GPU H20 node, use `--tensor-parallel-size 8 --enable-expert-parallel --additional-config '{"shard_mhc_prefill": true}'` to distribute the model's mHC residual rows during large prefill steps. The option applies to the default Hopper attention backend with DP, PP and context parallel sizes of one, using ordinary TP without LoRA, microbatching, batch invariance or fused mHC all-reduce. It supports speculation off and DSpark with fixed or adaptive verification.
 
-The decision uses the total scheduled token rows in a model step. Steps below 4,096 rows keep the standard execution path. Measure prompt latency and output throughput at the deployment's concurrency before enabling this option.
+The decision uses the total scheduled token rows in a model step. At 4,096 rows or more, each rank also applies the Engram gate to its own residual rows. Smaller steps keep the standard execution path. Compare prompt latency, output throughput and available GPU KV-cache capacity at the deployment's concurrency before enabling this option.
 
 ### MoRI EP (ROCm)
 
