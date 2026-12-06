@@ -400,6 +400,75 @@ def test_qsa_selection_uses_portable_topk_on_rocm(
     assert topk_call["topk_tokens"] == block_topk
 
 
+@pytest.mark.parametrize(
+    ("cdna_version", "rows", "columns", "prefill"),
+    [
+        (4, 385, 12288, True),
+        (3, 385, 12288, True),
+        (4, 384, 12288, False),
+        (4, 385, 12287, False),
+        (5, 385, 12288, False),
+    ],
+    ids=["cdna4_wide", "cdna3_wide", "decode_rows", "narrow", "cdna5"],
+)
+def test_qsa_selection_uses_prefill_topk_for_wide_cdna_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    cdna_version: int,
+    rows: int,
+    columns: int,
+    prefill: bool,
+) -> None:
+    token_topk, compress_ratio = 8, 4
+    logits = torch.empty((rows, columns), dtype=torch.float32)
+    visible_blocks = torch.full((rows,), 4, dtype=torch.int32)
+    calls: dict[str, tuple] = {}
+    monkeypatch.setattr(
+        qsa_ops,
+        "qsa_mqa_paged",
+        lambda *args, **kwargs: (logits, visible_blocks),
+    )
+    monkeypatch.setattr(qsa_ops.current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(qsa_ops, "get_cdna_version", lambda: cdna_version)
+    monkeypatch.setattr(
+        qsa_ops.ops, "top_k_per_row_decode", lambda *a: calls.update(decode=a)
+    )
+    monkeypatch.setattr(
+        qsa_ops.ops, "top_k_per_row_prefill", lambda *a: calls.update(prefill=a)
+    )
+    monkeypatch.setattr(qsa_ops, "expand_qsa_block_indices_cuda", lambda *a: None)
+
+    qsa_ops.qsa_select_paged_tokens(
+        torch.empty((rows, 1, 1)),
+        torch.empty((1, columns, 1, 1)),
+        torch.empty((1, 1), dtype=torch.int32),
+        torch.zeros(rows, dtype=torch.int32),
+        torch.arange(rows, dtype=torch.int32),
+        torch.tensor([4 * columns], dtype=torch.int32),
+        token_topk,
+        compress_ratio,
+    )
+
+    assert set(calls) == {"prefill" if prefill else "decode"}
+    if prefill:
+        (
+            topk_logits,
+            row_starts,
+            row_ends,
+            blocks,
+            num_rows,
+            stride0,
+            stride1,
+            topk,
+        ) = calls["prefill"]
+        assert topk_logits is logits
+        assert row_starts.dtype == torch.int32
+        assert torch.equal(row_starts, torch.zeros_like(visible_blocks))
+        assert row_ends is visible_blocks
+        assert blocks.shape == (rows, token_topk // compress_ratio)
+        assert (num_rows, stride0, stride1) == (rows, columns, 1)
+        assert topk == token_topk // compress_ratio
+
+
 def _qsa_mqa_paged_reference(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -422,6 +491,58 @@ def _indexer_tensor(shape: tuple[int, ...], dtype: str) -> torch.Tensor:
         "fp8": current_platform.fp8_dtype(),
     }[dtype]
     return torch.randn(shape, device="cuda").to(torch_dtype)
+
+
+def _check_mqa_paged_against_reference(
+    positions: list,
+    lengths: list[int],
+    num_heads: int,
+    dtype: str,
+    single_row_decode: bool = False,
+) -> None:
+    """Score queries at `positions` (one sequence per request) against the
+    reference, with 16-token pages, compress ratio 4 and 24-page tables."""
+    page_size, compress_ratio, table_width = 16, 4, 24
+    lengths_t = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    token_to_req = torch.tensor(
+        [r for r, p in enumerate(positions) for _ in p],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    query_positions = torch.tensor(
+        [i for p in positions for i in p], device="cuda", dtype=torch.int64
+    )
+    num_requests = len(lengths)
+    num_pages = num_requests * table_width + 8
+    q = _indexer_tensor((token_to_req.numel(), num_heads, 32), dtype)
+    k_cache = _indexer_tensor((num_pages, page_size, 1, 32), dtype)
+    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32)[
+        : num_requests * table_width
+    ].view(num_requests, table_width)
+
+    logits, visible_blocks = qsa_ops.qsa_mqa_paged(
+        q,
+        k_cache,
+        page_table,
+        token_to_req,
+        query_positions,
+        lengths_t,
+        compress_ratio,
+        single_row_decode=single_row_decode,
+    )
+
+    expected_visible = torch.minimum(
+        (query_positions + 1) // compress_ratio,
+        lengths_t[token_to_req.long()] // compress_ratio,
+    ).to(torch.int32)
+    torch.testing.assert_close(visible_blocks, expected_visible, rtol=0, atol=0)
+    # Logits at or past visible_blocks are undefined.
+    columns = torch.arange(logits.shape[1], device="cuda")
+    logits = logits.masked_fill(columns >= expected_visible[:, None], -torch.inf)
+    expected = _qsa_mqa_paged_reference(
+        q, k_cache, page_table, token_to_req, expected_visible
+    )
+    torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
 
 
 class _KernelSpy:
@@ -458,61 +579,43 @@ def test_qsa_mqa_paged_matches_reference(
     spy = _KernelSpy(qsa_ops._qsa_mqa_paged_rows_kernel)
     monkeypatch.setattr(qsa_ops, "_qsa_mqa_paged_rows_kernel", spy)
     set_random_seed(0)
-    page_size, compress_ratio, table_width = 16, 4, 24
     if case == "mixed":
         positions = [range(986, 1029), range(159, 162), range(3)]
-        lengths = torch.tensor([1029, 162, 3], device="cuda", dtype=torch.int32)
-        token_to_req = torch.tensor(
-            [r for r, p in enumerate(positions) for _ in p],
-            device="cuda",
-            dtype=torch.int32,
-        )
-        query_positions = torch.tensor(
-            [i for p in positions for i in p], device="cuda", dtype=torch.int64
-        )
+        lengths = [1029, 162, 3]
     else:
         num_requests = {"decode1": 1, "decode_max": max_rows}.get(case, max_rows + 1)
-        lengths = torch.randint(
-            1,
-            1500,
-            (num_requests,),
-            device="cuda",
-            dtype=torch.int32,
-        )
-        token_to_req = torch.arange(num_requests, device="cuda", dtype=torch.int32)
-        query_positions = (lengths - 1).to(torch.int64)
-    num_requests = lengths.numel()
-    num_pages = num_requests * table_width + 8
-    q = _indexer_tensor((token_to_req.numel(), 2, 32), dtype)
-    k_cache = _indexer_tensor((num_pages, page_size, 1, 32), dtype)
-    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32)[
-        : num_requests * table_width
-    ].view(num_requests, table_width)
+        lengths = torch.randint(1, 1500, (num_requests,)).tolist()
+        positions = [range(n - 1, n) for n in lengths]
 
-    logits, visible_blocks = qsa_ops.qsa_mqa_paged(
-        q,
-        k_cache,
-        page_table,
-        token_to_req,
-        query_positions,
-        lengths,
-        compress_ratio,
-        single_row_decode=case != "mixed",
+    _check_mqa_paged_against_reference(
+        positions, lengths, 2, dtype, single_row_decode=case != "mixed"
     )
-
     assert spy.launches == (case in ("decode1", "decode_max"))
-    expected_visible = torch.minimum(
-        (query_positions + 1) // compress_ratio,
-        lengths[token_to_req.long()] // compress_ratio,
-    ).to(torch.int32)
-    torch.testing.assert_close(visible_blocks, expected_visible, rtol=0, atol=0)
-    # Logits at or past visible_blocks are undefined.
-    columns = torch.arange(logits.shape[1], device="cuda")
-    logits = logits.masked_fill(columns >= expected_visible[:, None], -torch.inf)
-    expected = _qsa_mqa_paged_reference(
-        q, k_cache, page_table, token_to_req, expected_visible
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize(
+    "profile_rows", [127, 128, 2048], ids=["one_tile", "decode", "prefill"]
+)
+@pytest.mark.parametrize("num_heads", [2, 4, 6])
+@pytest.mark.parametrize("dtype", ["bf16", "fp8"])
+def test_qsa_mqa_paged_column_tiles_match_reference(
+    monkeypatch: pytest.MonkeyPatch, profile_rows: int, num_heads: int, dtype: str
+) -> None:
+    # Runs the tuned profile _mqa_profile picks at profile_rows on any GPU. A
+    # prefill chunk, MTP-style 4-row decodes and an empty row share 16-row
+    # blocks; the longest row sees 300 columns, so a program's last column tile
+    # is partly or wholly past every row. Fewer than four heads leave held
+    # query tiles zero; more than four reload the rest per tile.
+    with monkeypatch.context() as m:
+        m.setattr(qsa_ops, "get_cdna_version", lambda: 4)
+        profile = qsa_ops._mqa_profile(profile_rows)
+    monkeypatch.setattr(qsa_ops, "_mqa_profile", lambda rows: profile)
+    set_random_seed(0)
+    positions = [range(1100, 1203), *(range(n - 4, n) for n in (37, 590, 1001)), [2]]
+    _check_mqa_paged_against_reference(
+        positions, [1203, 37, 590, 1001, 3], num_heads, dtype
     )
-    torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
 
 
 def _flydsl_scorer_unavailable() -> bool:
