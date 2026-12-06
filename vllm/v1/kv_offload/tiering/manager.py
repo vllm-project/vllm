@@ -377,6 +377,11 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_poll_thread: threading.Thread | None = None
         self._start_tier_poll_thread()
 
+    @override
+    def on_workers_ready(self) -> None:
+        for tier in self.secondary_tiers:
+            tier.start_background_init()
+
     @property
     @override
     def lock(self) -> threading.Lock:

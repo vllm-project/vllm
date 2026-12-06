@@ -75,6 +75,7 @@ class FileSystemTierManager(SecondaryTierManager):
         prefix-caching hash algorithm, which seeds `NONE_HASH` randomly.
     """
 
+    allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
 
     def __init__(
