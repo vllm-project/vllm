@@ -61,11 +61,11 @@ NEVER_SWAP = 2**31 - 1
 EPLB_CONFIGS = {
     "static": {
         "mode": "pclb",
-        "pclb": {"swap_cost": NEVER_SWAP, "swap_cost_floor": NEVER_SWAP},
+        "pclb": {"swap_cost": NEVER_SWAP},
     },
     "pclb": {
         "mode": "pclb",
-        "pclb": {"min_move_tokens": 1, "swap_cost": 0, "swap_cost_floor": 0},
+        "pclb": {"min_move_tokens": 1, "swap_cost": 0},
     },
 }
 NUM_MOE_LAYERS = SMALL_MOE_CONFIG["num_hidden_layers"]
