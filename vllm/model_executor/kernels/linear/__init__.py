@@ -399,6 +399,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "aiter": {
         AiterInt8LinearKernel,
         AiterFp8BlockLinearKernel,
+        AiterHipbMMPerTokenFp8LinearKernel,
         AiterPerTokenFp8LinearKernel,
         AiterPreshuffledPerTokenFp8LinearKernel,
         AiterTritonPerTensorFp8LinearKernel,
@@ -427,6 +428,10 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "xpu": {
         XPUW8A8Fp8LinearKernel,
         XPUFp8BlockLinearKernel,
+        XPUMxFp4LinearKernel,
+        XPUMxFp8LinearKernel,
+        XPUW4A8IntLinearKernel,
+        XPUwNa16LinearKernel,
     },
     "xpu_woq": {
         XPUW8A16Fp8LinearKernel,
@@ -435,30 +440,25 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
 }
 
 
+_KernelTypeT = TypeVar("_KernelTypeT", bound=type)
+
+
 def _filter_kernels_by_backend(
     backend: str,
-    kernels: list[type],
-) -> list[type]:
-    """Prefer matching kernels, falling back to auto by layer type."""
+    kernels: list[_KernelTypeT],
+) -> list[_KernelTypeT]:
+    """Filter a kernel list to those belonging to `backend`."""
     backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
-    filtered = [kernel for kernel in kernels if kernel in backend_kernels]
-    if not filtered:
-        logger.warning_once(
-            "--linear-backend=%s has no kernel for this linear layer type; "
-            "using automatic selection for that layer type.",
-            backend,
-        )
-        return kernels
-    return filtered
+    return [kernel for kernel in kernels if kernel in backend_kernels]
 
 
 def _resolve_backend_kernels(
-    kernels: list[type],
+    kernels: list[_KernelTypeT],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[type]:
+) -> list[_KernelTypeT]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -1272,20 +1272,15 @@ def init_mxfp6_linear_kernel(
         activation_quant_key=activation_quant_key,
     )
 
-    linear_backend = _get_linear_backend(quantization="mxfp6")
-
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP6_KERNELS.get(platform, []))
 
     # Apply --linear-backend filtering when set.
-    if linear_backend != "auto":
-        filtered = _filter_kernels_by_backend(linear_backend, possible)
-        if not filtered:
-            raise ValueError(
-                f"--linear-backend={linear_backend} was requested but no "
-                f"'{linear_backend}' kernel exists for MXFP6 layers."
-            )
-        possible = filtered
+    possible = _resolve_backend_kernels(
+        possible,
+        "MXFP6",
+        quantization="mxfp6",
+    )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
         possible, config, activation_quant_key
