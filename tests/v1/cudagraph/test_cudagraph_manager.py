@@ -624,6 +624,7 @@ def _make_spec_decode_manager(
     max_num_seqs: int = 8,
     use_kda_recoverssm: bool = False,
     varlen_decode: bool = False,
+    decode_sizes: list[int] | None = None,
 ) -> gpu_cudagraph_utils.CudaGraphManager:
     if num_speculative_tokens is None:
         num_speculative_tokens = decode_query_len - 1
@@ -643,6 +644,7 @@ def _make_spec_decode_manager(
         dynamic_spec_schedule=dynamic_spec_schedule,
         max_num_seqs=max_num_seqs,
         use_kda_recoverssm=use_kda_recoverssm,
+        decode_sizes=decode_sizes,
     )
     manager = gpu_cudagraph_utils.CudaGraphManager(
         vllm_config=vllm_config,
@@ -847,6 +849,76 @@ def test_decode_graph_must_hold_every_request(monkeypatch):
     )
     assert (rank_a.cg_mode, rank_a.num_tokens) == (CUDAGraphMode.PIECEWISE, 8)
     assert (rank_b.cg_mode, rank_b.num_tokens) == (CUDAGraphMode.FULL, 8)
+
+
+def _dispatch_dp_pair(manager, batches):
+    votes = []
+    for num_reqs, num_tokens, query_len in batches:
+        desc = manager.dispatch(num_reqs, num_tokens, query_len, num_active_loras=0)
+        # Tokens, mode, uniform length, max query length, ubatching, requests, drafts.
+        votes.append(
+            torch.tensor(
+                [num_tokens, desc.cg_mode.value, query_len, -1, 0, num_reqs, 0],
+                dtype=torch.int32,
+            )
+        )
+
+    results = []
+    with patch.object(dp_utils, "get_dp_group") as group:
+        for rank, (num_reqs, num_tokens, query_len) in enumerate(batches):
+            peer = 1 - rank
+
+            def all_reduce(tensor, peer=peer):
+                tensor[:, peer] += votes[peer]
+
+            group.return_value.cpu_all_reduce_ = all_reduce
+            results.append(
+                dispatch_cg_and_sync_dp(
+                    manager, num_reqs, num_tokens, query_len, dp_size=2, dp_rank=rank
+                )
+            )
+    return results
+
+
+@pytest.mark.parametrize(
+    "batches",
+    [
+        [(2, 1, 1), (3, 2, 1)],  # Padding could let both ranks upgrade to FULL.
+        [(10, 5, 1), (4, 2, 1)],  # Local request counts could split the modes.
+    ],
+)
+def test_dp_redispatch_keeps_agreed_piecewise_mode(monkeypatch, batches):
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=1,
+        capture_sizes=[16],
+        decode_sizes=[1, 4, 8],
+        max_num_seqs=16,
+    )
+    for desc, sync in _dispatch_dp_pair(manager, batches):
+        assert desc == BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 16, None)
+        assert sync is not None and not sync.eager
+        assert sync.num_tokens_across_dp.tolist() == [16, 16]
+
+
+def test_dp_redispatch_without_a_shared_graph_keeps_local_eager_sizes(monkeypatch):
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        capture_sizes=[1],
+        decode_sizes=[1, 2],
+        max_num_seqs=2,
+        dynamic_spec_schedule=[(1, 1, 2), (2, 2, 0)],
+    )
+    # Both ranks have FULL graphs for their own query length, but no shared graph.
+    batches = [(1, 3, 3), (2, 2, 1)]
+    for (desc, sync), (num_reqs, num_tokens, _) in zip(
+        _dispatch_dp_pair(manager, batches), batches, strict=True
+    ):
+        assert desc == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, num_tokens, num_reqs
+        )
+        assert sync is not None and sync.eager
+        assert sync.num_tokens_across_dp.tolist() == [3, 2]
 
 
 def test_uniform_decode_pads_up_to_full_graph(monkeypatch):
