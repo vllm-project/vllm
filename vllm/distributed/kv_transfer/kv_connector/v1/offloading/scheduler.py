@@ -174,6 +174,7 @@ def _create_req_context(
         req_id=req.request_id,
         kv_transfer_params=params,
         kv_hints=req.kv_hints,
+        session_id=req.session_id,
         load_tier_filter=load_filter,
         _scheduler=scheduler,
     )
@@ -1446,6 +1447,10 @@ class OffloadingConnectorScheduler:
         for copy in scheduler_output.kv_cache_block_copies or ():
             self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
 
+        for group_ckpts in (scheduler_output.mamba_prefill_checkpoints or {}).values():
+            for _, block_id in group_ckpts.values():
+                self._current_batch_write_candidate_block_ids.add(block_id)
+
         # Zero out stale block_ids in pending-store positions.
         # A running request keeps its blocks, so only sliding window groups
         # can have stale entries (blocks freed by remove_skipped_blocks then
@@ -1453,7 +1458,9 @@ class OffloadingConnectorScheduler:
         # can hold stale entries. A request that finished this step is already
         # draining in effect: its blocks were freed after the previous step,
         # so this step's allocations can reuse them. Only positions from the
-        # first live block on need checking: earlier ones were offloaded.
+        # first live block on need checking: earlier ones were offloaded, and
+        # positions past the request's offload token limit are never stored,
+        # unless a streaming update raises the limit of a resumable request.
         if self._current_batch_write_candidate_block_ids:
             write_candidates = self._current_batch_write_candidate_block_ids
             blocks_per_chunk = self.config.blocks_per_chunk
@@ -1464,15 +1471,25 @@ class OffloadingConnectorScheduler:
                 drain_status = self._req_status.get(req_id)
                 if drain_status is None:
                     continue
+                limit = (
+                    None
+                    if drain_status.req.resumable
+                    else drain_status.offload_token_limit
+                )
                 for config_group_idx, group_state in enumerate(
                     drain_status.group_states
                 ):
+                    end = len(group_state.block_ids)
+                    if limit is not None:
+                        group_config = self.config.kv_group_configs[config_group_idx]
+                        limit_chunks = limit // group_config.tokens_per_chunk
+                        end = min(end, limit_chunks * blocks_per_chunk)
                     block_ids = group_state.block_ids
                     start = self._first_live_block_idx(drain_status, config_group_idx)
                     # A drained chunk is copied whole, null pages included as
                     # placeholders, so one reused block must drop the chunk.
-                    for chunk_start in range(start, len(block_ids), blocks_per_chunk):
-                        chunk_end = min(chunk_start + blocks_per_chunk, len(block_ids))
+                    for chunk_start in range(start, end, blocks_per_chunk):
+                        chunk_end = min(chunk_start + blocks_per_chunk, end)
                         if any(
                             bid in write_candidates
                             for bid in block_ids[chunk_start:chunk_end]
@@ -1487,6 +1504,11 @@ class OffloadingConnectorScheduler:
                     # ends is the pre-extend length: later positions are fresh
                     # allocations from this step.
                     ends = new_block_ids_end.get(req_id)
+                    limit = (
+                        None
+                        if req_status.req.resumable
+                        else req_status.offload_token_limit
+                    )
                     for group_pos, config_group_idx in enumerate(
                         self._sliding_window_groups
                     ):
@@ -1497,6 +1519,12 @@ class OffloadingConnectorScheduler:
                             if ends is None
                             else ends[group_pos]
                         )
+                        if limit is not None:
+                            group_config = self.config.kv_group_configs[
+                                config_group_idx
+                            ]
+                            limit_chunks = limit // group_config.tokens_per_chunk
+                            end = min(end, limit_chunks * blocks_per_chunk)
                         for j in range(start, end):
                             if group_state.block_ids[j] in write_candidates:
                                 group_state.block_ids[j] = 0
@@ -1719,6 +1747,7 @@ class OffloadingConnectorScheduler:
             self._ready_ranks |= meta.ready_ranks
             if len(self._ready_ranks) >= self.config.num_workers:
                 self._offloading_enabled = True
+                self.manager.on_workers_ready()
                 logger.info(
                     "KV offloading enabled: all %d workers ready",
                     self.config.num_workers,
