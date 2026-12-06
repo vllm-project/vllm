@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton QSA attention over the NVFP4 KV cache, used on SM11x-12x. Reads the
-cache rows `qsa_nvfp4._store_qat_row` writes: packed E2M1, then one E4M3
-scale per 16 values."""
+"""Triton QSA attention with the NVFP4 KV cache, used on SM11x-12x. The cache
+layout is from `qsa_nvfp4._store_qat_row`: packed E2M1, then one E4M3 scale
+per 16 values."""
 
 import functools
 
