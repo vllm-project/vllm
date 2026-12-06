@@ -1603,6 +1603,20 @@ class TieringOffloadingManager(OffloadingManager):
         # lookup() calls within it skip redundant _process_finished_jobs().
         self._processed_jobs_this_step = False
 
+        # A plan whose request was not scheduled this step must not hold pins
+        # while it waits for device blocks. A plan still waiting for one of its
+        # chunks to land (its own promotion, or another request's promotion or
+        # store) keeps them: it waits on data, and dropping the pins only
+        # invites evictions that the next commit would have to repair.
+        # Release before the flush, so a promotion that claims its slot as it is
+        # submitted finds the space these pins held.
+        live = context.live_plan_req_ids
+        for req_id, req_state in self._req_state.items():
+            if req_id in live or not req_state.commit_pins:
+                continue
+            if self._plan_has_pending_key(req_state):
+                continue
+            self._unpin(req_state, list(req_state.commit_pins))
         self._flush_pending_promotions()
         self._promotion_failed_requests.difference_update(context.preempted_req_ids)
         # The demand budget is per step: a request's next lookup walk starts
@@ -1615,18 +1629,6 @@ class TieringOffloadingManager(OffloadingManager):
         # safe: _maybe_finalize_request() holds off while pending_cascade_keys is
         # non-empty, so nothing finalizes early and the list still drains.
         self._flush_pending_cascades()
-        # A plan whose request was not scheduled this step must not hold pins
-        # while it waits for device blocks. A plan still waiting for one of its
-        # chunks to land (its own promotion, or another request's promotion or
-        # store) keeps them: it waits on data, and dropping the pins only
-        # invites evictions that the next commit would have to repair.
-        live = context.live_plan_req_ids
-        for req_id, req_state in self._req_state.items():
-            if req_id in live or not req_state.commit_pins:
-                continue
-            if self._plan_has_pending_key(req_state):
-                continue
-            self._unpin(req_state, list(req_state.commit_pins))
         self.primary_tier.on_schedule_end(context)
         for tier in self.secondary_tiers:
             tier.on_schedule_end(context)
