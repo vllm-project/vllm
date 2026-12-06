@@ -1383,6 +1383,12 @@ class NixlBaseConnectorWorker:
             fut = self._handshake_futures.get(engine_id)
             if fut is not None:
                 return fut
+            if self._kv_unregistered:
+                # Preparing descriptors needs the local KV cache, and a failed
+                # handshake leaves the remote agent loaded in NIXL.
+                fut = Future()
+                fut.set_exception(RuntimeError("Local KV cache is unregistered"))
+                return fut
             fut = self._handshake_initiation_executor.submit(
                 self._nixl_handshake,
                 host,
