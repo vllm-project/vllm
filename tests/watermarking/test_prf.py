@@ -11,12 +11,13 @@ from vllm.v1.watermarking.prfs import PhiloxPRF
 def test_philox_compatibility_vector():
     contexts = torch.tensor([[1, 2, 3, 4], [4, 5, 6, 7]])
     token_ids = torch.tensor([7, 8])
-    expected_mantissas = [[1661833, 10571167], [9742331, 13375724]]
-    expected = (
-        (torch.tensor(expected_mantissas, dtype=torch.float64) + 1) / (2**24 + 1)
-    ).to(torch.float32)
+    words = torch.tensor([[425429266, 2706218805], [2494036831, 3424185538]])
+    expected = (((words >> 8).double() + 1) / (2**24 + 1)).float()
 
-    assert torch.equal(PhiloxPRF(42).uniform(contexts, token_ids), expected)
+    prf = PhiloxPRF(42)
+
+    assert torch.equal(prf.uniform(contexts, token_ids), expected)
+    assert torch.equal(prf.words(contexts, token_ids), words)
 
 
 def test_prf_pairs_contexts_with_target_tokens():
@@ -39,6 +40,11 @@ def test_philox_accelerator_matches_cpu(key: int, context_width: int):
     prf = PhiloxPRF(key)
 
     expected = prf.uniform(contexts, token_ids)
-    actual = prf.uniform(contexts.cuda(), token_ids.cuda()).cpu()
+    device_contexts, device_token_ids = contexts.cuda(), token_ids.cuda()
+    actual = prf.uniform(device_contexts, device_token_ids).cpu()
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(
+        prf.words(device_contexts, device_token_ids).cpu(),
+        prf.words(contexts, token_ids),
+    )

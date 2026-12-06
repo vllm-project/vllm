@@ -3,7 +3,7 @@
 
 import hashlib
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, assert_never
 
 import regex as re
 from pydantic import ConfigDict, Field, model_validator
@@ -14,9 +14,10 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-WatermarkingAlgorithm = Literal["gumbel", "dual_key_gumbel"]
+WatermarkingAlgorithm = Literal["gumbel", "dual_key_gumbel", "synthid_text"]
 WatermarkPRFName = Literal["philox"]
 WatermarkContextScope = Literal["none", "single_turn", "all"]
+WatermarkSpeculativeDecodingMode = Literal["forbidden", "target_only_opt_in", "native"]
 
 _MIN_RECOMMENDED_DEDUP_HISTORY = 1024
 
@@ -83,13 +84,27 @@ class WatermarkConfig:
     prf: WatermarkPRFName = "philox"
     """Pseudorandom function used by the watermarking algorithm."""
     allow_target_only_watermarking: bool = False
-    """Allow speculative decoding without watermarking draft tokens."""
+    """Allow target-only speculative decoding for algorithms that support it."""
     enforce: bool = False
     """Override request-level opt-outs; unsupported decoding remains unwatermarked."""
+    depth: int = Field(default=30, ge=1, le=32)
+    """Number of tournament layers for SynthID-Text."""
+
+    @property
+    def speculative_decoding_mode(self) -> WatermarkSpeculativeDecodingMode:
+        match self.algorithm:
+            case "gumbel":
+                return "target_only_opt_in"
+            case "dual_key_gumbel":
+                return "native"
+            case "synthid_text":
+                return "forbidden"
+            case unreachable:
+                assert_never(unreachable)
 
     @property
     def supports_speculative_decoding(self) -> bool:
-        return self.algorithm == "dual_key_gumbel"
+        return self.speculative_decoding_mode == "native"
 
     @model_validator(mode="before")
     @classmethod
@@ -111,11 +126,9 @@ class WatermarkConfig:
             self.deduplicate_contexts_max_history is not None
             and self.deduplicate_contexts_max_history < _MIN_RECOMMENDED_DEDUP_HISTORY
         )
-        if self.algorithm in ("gumbel", "dual_key_gumbel") and (
-            self.deduplicate_contexts == "none" or history_is_too_short
-        ):
+        if self.deduplicate_contexts == "none" or history_is_too_short:
             logger.warning_once(
-                "Gumbel-max watermarking with context deduplication "
+                "Watermarking with context deduplication "
                 "disabled or limited to fewer than "
                 f"{_MIN_RECOMMENDED_DEDUP_HISTORY} positions may increase the "
                 "frequency of degenerate generations, including repetition loops. "

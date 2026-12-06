@@ -65,10 +65,8 @@ Watermark contexts use generated tokens only. The first `context_width` tokens
 use ordinary sampling, independently of context deduplication. Prompt tokens
 are not needed for detection.
 
-`allow_target_only_watermarking` defaults to false and only has an effect when
-speculative decoding is enabled. It permits speculative decoding with a
-watermarking algorithm that does not support it natively, at the cost of
-weaker detectability. See
+`allow_target_only_watermarking` defaults to false. Enable it to use `gumbel`
+with speculative decoding. See
 [Speculative decoding](#speculative-decoding).
 
 ## Monitoring
@@ -147,13 +145,11 @@ standard rejection sampling, and a model-based method (`dflash`, `dspark`,
 and `dspark`. DFlash drafters with a candidate head (`DFlash2DraftModel`,
 `LiLiCorrDraftModel`) are not supported.
 
-A watermarking algorithm without native speculative-decoding support is
-rejected before model loading. Set
-`"allow_target_only_watermarking": true` to allow it: accepted draft tokens are
-not watermarked, while target-side rejection recovery and bonus sampling remain
-watermarked. The watermark signal is diluted in proportion to the share of
-output tokens supplied by accepted drafts; rejected drafts do not dilute it
-because their recovery tokens are watermarked.
+`dual_key_gumbel` supports speculative decoding natively. `gumbel` requires
+`"allow_target_only_watermarking": true`. In that mode, target-side rejection
+recovery and bonus tokens carry the watermark. Accepted draft tokens use
+ordinary sampling, so a larger share of accepted drafts weakens detection.
+`synthid_text` rejects speculative decoding regardless of this setting.
 
 For `dual_key_gumbel`, `alpha` has no effect under speculative decoding. The
 speculative protocol selects the key for each token instead.
@@ -245,8 +241,20 @@ vllm serve MODEL \
 
 ### SynthID-Text
 
-[SynthID-Text](https://www.nature.com/articles/s41586-024-08025-4) is planned but
-not currently implemented.
+[SynthID-Text](https://www.nature.com/articles/s41586-024-08025-4) reweights the
+processed distribution with `depth` two-candidate tournament layers (default 30,
+at most 32) and then samples from it with the request's random sampler. The
+g-value of layer `l` is bit `l` of one Philox word for the context and candidate
+token, under a key derived from the configured key, so the g-values differ from
+those of the Hugging Face and DeepMind implementations. Detection counts how many
+of these bits are set across all scored tokens and reports a binomial p-value with
+`SynthIDTextWatermarkDetector(key=42, depth=30)`. SynthID-Text does not support
+speculative decoding, even with `allow_target_only_watermarking`.
+
+```bash
+vllm serve MODEL \
+  --watermark-config '{"algorithm":"synthid_text","key":42,"depth":30}'
+```
 
 ## Pseudorandom functions
 
