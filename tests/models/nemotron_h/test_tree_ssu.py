@@ -26,6 +26,7 @@ from tests.models.nemotron_h.utils import (
     SKIP_REASON,
     SLOTS,
     STAR,
+    XQA_DECODE,
     assert_within_bf16_rounding,
     full_carry_tree,
     prepare_step,
@@ -59,11 +60,12 @@ STATE_SIZE = HF_CONFIG.ssm_state_size
 NUM_GROUPS = HF_CONFIG.n_groups
 OUTPUT_MAX_DIFFERING = 2e-3
 # Shared memory per block of the largest tree's state update (31 nodes, 15
-# carry slots), and what a block of this GPU can have: the kernel refuses a
-# tree that does not fit (e.g. on compute capability 12.x, 101,376 bytes).
+# carry slots), and what a block of this GPU can have. The tree must run on
+# compute capability 10.x, whatever the kernel computes as its size; on 12.x
+# (101,376 bytes per block) the kernel refuses it.
 LARGEST_TREE_SMEM_BYTES = _smem_bytes(STATE_SIZE, MAX_NUM_NODES, MAX_NUM_NODES // 2)
 SMEM_BYTES_PER_BLOCK = cutlass.memory.get_smem_capacity_in_bytes()
-LARGEST_TREE_FITS = SMEM_BYTES_PER_BLOCK >= LARGEST_TREE_SMEM_BYTES
+LARGEST_TREE_FITS = not XQA_DECODE
 STATE_MAX_DIFFERING = 1e-3
 # Bounds of an fp32 state against the stock kernel's: of the value, and of the
 # rms of the state.
@@ -270,8 +272,8 @@ def _assert_state_matches(actual: torch.Tensor, expected: torch.Tensor) -> None:
             id="31_nodes-largest",
             marks=pytest.mark.skipif(
                 not LARGEST_TREE_FITS,
-                reason=f"needs {LARGEST_TREE_SMEM_BYTES} bytes of shared memory "
-                f"per block, this GPU has {SMEM_BYTES_PER_BLOCK}",
+                reason="compute capability 12.x: the kernel refuses the tree "
+                "(test_tree_beyond_the_shared_memory_is_refused)",
             ),
         ),
     ],
@@ -304,7 +306,7 @@ def test_fp32_state_matches_chain_on_every_root_path(parent: tuple[int, ...]):
     _assert_matches_chain(step, [parent])
 
 
-@pytest.mark.skipif(LARGEST_TREE_FITS, reason="the largest tree fits this GPU")
+@pytest.mark.skipif(LARGEST_TREE_FITS, reason="compute capability 12.x only")
 def test_tree_beyond_the_shared_memory_is_refused():
     """A tree whose saved states do not fit the shared memory of a block is
     refused when its kernel is built, with both sizes in the error."""
