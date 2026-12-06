@@ -521,6 +521,7 @@ def _make_capture_runner(
     runner.kv_cache_config = object()
     runner.use_aux_hidden_state_outputs = False
     runner.kv_connector = model_runner_module.NO_OP_KV_CONNECTOR
+    runner.extensible_kv_cache = None
     return runner
 
 
