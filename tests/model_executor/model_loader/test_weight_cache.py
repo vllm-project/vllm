@@ -787,8 +787,8 @@ QWEN_MTP_CASE = ModelCase(
         "--speculative-config",
         '{"method": "mtp", "num_speculative_tokens": 1}',
     ],
-    # TODO(#54201): at PP=1 the standalone draft daemon retains unused
-    # embed_tokens, shrinking warm KV blocks by ~2%.
+    # PP=1 KV capacity is isolated in test_ipc_cache_warm_kv_blocks_qwen_mtp
+    # until #54201 lands.
     check_kv_blocks=False,
 )
 
@@ -1039,6 +1039,57 @@ def test_ipc_cache_nvfp4_cutlass(vllm_runner, tmp_path, monkeypatch):
     """Repeated IPC attachment must not fuse the shared MoE scales again."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     run_cold_start_and_warm_restart(vllm_runner, NVFP4_CASE, tmp_path)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "https://github.com/vllm-project/vllm/pull/54201: standalone PP=1 "
+        "MTP draft daemon retains unused embed_tokens (~0.47 GiB)"
+    ),
+)
+def test_ipc_cache_warm_kv_blocks_qwen_mtp(vllm_runner):
+    """PP=1 MTP warm load must retain >= 99% of cold-start KV blocks."""
+    # Cap the budget at ~8 GiB so the ~0.47 GiB leaked draft embed_tokens
+    # exceeds 1% even on large-memory GPUs (e.g. 192 GiB MI300).
+    util = min(0.5, (8 << 30) / current_platform.get_device_total_memory())
+    case = replace(
+        QWEN_MTP_CASE,
+        prompts=["The capital of France is"],
+        llm_kwargs={
+            **QWEN_MTP_CASE.llm_kwargs,
+            "gpu_memory_utilization": util,
+            "max_model_len": 1024,
+            "kernel_config": {"enable_flashinfer_autotune": False},
+        },
+        daemon_args=[
+            *QWEN_MTP_CASE.daemon_args,
+            "--max-model-len",
+            "1024",
+            "--disable-flashinfer-autotune",
+        ],
+    )
+    with tempfile.TemporaryDirectory(prefix="vllm_ipc_empty_") as empty_socket_dir:
+        _, cold_blocks = generate_with_blocks(
+            vllm_runner, case, empty_socket_dir, fallback=True
+        )
+    with WeightCacheDaemon(
+        case.model, tp_size=1, extra_args=case.daemon_args
+    ) as daemon:
+        daemon.wait_until_ready()
+        _, warm_blocks = generate_with_blocks(
+            vllm_runner, case, daemon.socket_dir, fallback=False
+        )
+    if warm_blocks < 0.80 * cold_blocks:
+        raise RuntimeError(
+            f"Warm KV loss exceeds #54201 draft embed_tokens leak: "
+            f"{warm_blocks} vs {cold_blocks}"
+        )
+    assert warm_blocks >= 0.99 * cold_blocks, (warm_blocks, cold_blocks)
 
 
 @pytest.mark.skipif(
