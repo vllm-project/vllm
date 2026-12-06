@@ -40,6 +40,10 @@ from .host_staged_embedding import (
     Qwen4ExpPLEHostMemoryEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
 )
+from .pinned_host_embedding import (
+    Qwen4ExpPLEChunkedEmbeddingMethod,
+    Qwen4ExpPLEChunkedPinnedHostEmbedding,
+)
 
 logger = init_logger(__name__)
 
@@ -454,6 +458,17 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "UVA is unavailable; staging the CPU-offloaded PLE rows from host RAM."
             )
             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
+        if (
+            embedding_cls is Qwen4ExpPLEPinnedHostEmbedding
+            and isinstance(
+                embedding_quant_method, Qwen4ExpPLEUnquantizedEmbeddingMethod
+            )
+            and padded_vocab_size * self.head_dim * params_dtype.itemsize
+            > Qwen4ExpPLEChunkedPinnedHostEmbedding.MAX_CHUNK_BYTES
+            * get_etp_group().world_size
+        ):
+            embedding_cls = Qwen4ExpPLEChunkedPinnedHostEmbedding
+            embedding_quant_method = Qwen4ExpPLEChunkedEmbeddingMethod()
         # Disk-offload state is loader-owned, and processed-weight loading cannot
         # materialize the ordinary attributes used by host staging.
         if embedding_cls in (

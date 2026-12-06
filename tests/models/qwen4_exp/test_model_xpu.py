@@ -2,13 +2,51 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.platforms import current_platform
+from vllm.utils.network_utils import get_open_port
+
+from ...utils import (
+    init_test_distributed_environment,
+    spawn_new_process_for_each_test,
+)
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_xpu(), reason="Requires Intel XPU"
 )
+
+
+@spawn_new_process_for_each_test
+def test_xpu_ple_loads_rows_across_pinned_host_chunks() -> None:
+    from vllm.models.qwen4_exp.xpu.pinned_host_embedding import (
+        Qwen4ExpPLEChunkedEmbeddingMethod,
+        Qwen4ExpPLEChunkedPinnedHostEmbedding,
+    )
+
+    init_test_distributed_environment(1, 1, 0, str(get_open_port()), local_rank=0)
+    with pytest.MonkeyPatch.context() as monkeypatch, torch.device("xpu:0"):
+        monkeypatch.setattr(
+            Qwen4ExpPLEChunkedPinnedHostEmbedding, "MAX_CHUNK_BYTES", 32
+        )
+        table = Qwen4ExpPLEChunkedPinnedHostEmbedding(
+            9,
+            4,
+            params_dtype=torch.bfloat16,
+            padding_size=1,
+            prefix="test.ple_embedding",
+            embedding_method=Qwen4ExpPLEChunkedEmbeddingMethod(),
+        )
+    weight = torch.arange(36, dtype=torch.bfloat16).reshape(9, 4)
+    table.weight_loader(table.weight, weight[5:], checkpoint_start=5)
+    table.weight_loader(table.weight, weight[:5], checkpoint_start=0)
+    table.embedding_method.process_weights_after_loading(table)
+    ids = torch.tensor([[3, 4, 8, -1, 9]], device="xpu")
+    expected = torch.cat((weight[[3, 4, 8]], weight.new_zeros(2, 4)))
+    torch.testing.assert_close(
+        table.sync_lookup(ids)[0].cpu(), expected, rtol=0, atol=0
+    )
 
 
 def test_xpu_dummy_prefill_decode_preserves_request_state(tmp_path, vllm_runner):
