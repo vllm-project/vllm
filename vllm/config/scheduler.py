@@ -210,9 +210,10 @@ class SchedulerConfig:
       `cache_aware_admission_threshold`, the waiting queue is reordered so
       requests with the deepest cached prefix are admitted first (ties by
       arrival), except that requests older than `peek_lpm_max_wait_s` go
-      first, oldest first. Requests that hold KV blocks or may load KV
-      asynchronously are queued separately and not reordered. Needs prefix
-      caching; without it, runs as fcfs."""
+      first, oldest first. Requests that hold KV blocks, or that may load KV
+      asynchronously while async KV load limits are set, are queued
+      separately and not reordered. Needs prefix caching; without it, runs
+      as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
