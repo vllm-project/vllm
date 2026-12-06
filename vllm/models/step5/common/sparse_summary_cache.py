@@ -16,7 +16,12 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayerConfig,
+    KVCacheSpec,
+    SparseCacheRole,
+)
 
 from .csa_tail_ring import Step5CSATailRing
 
@@ -152,6 +157,7 @@ class Step5SparseSummaryCacheLayer(nn.Module, AttentionLayerBase):
             head_size_v=0,
             dtype=torch.uint8,
             tokens_per_state=8,
+            cache_role=SparseCacheRole.INDEXER,
         )
         return FullAttentionManager.layer_config(spec)
 

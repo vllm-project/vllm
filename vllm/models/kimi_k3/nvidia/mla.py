@@ -52,6 +52,12 @@ from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
     should_load_quant_weights,
 )
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.attention.mla_attention import (
     _get_kv_b_proj_input_dtype,
     accumulate_mla_context_chunk,
@@ -688,6 +694,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
 
         # ---- Prefill: fused key-concat + cache-insert + attention ----
         if num_mha_tokens > 0:
+            maybe_wait_kv_layer_load(self.layer_name)
             self._forward_prefill_fused(
                 q[num_mqa_tokens:],
                 kv_c_normed[num_mqa_tokens:],
@@ -706,6 +713,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             )
             # BMM1: absorb q_nope into latent space. (N,B,P) x (N,P,L) -> (B,N,L)
             ql_nope = torch.bmm(mqa_q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
+            if num_mha_tokens == 0:
+                maybe_wait_kv_layer_write(self.layer_name, fallback_to_load=True)
             # Fused: concat mqa_q = [ql_nope | q_pe] and insert the decode-token
             # latent into the paged cache (one launch, right before forward_mqa).
             mqa_q = self._decode_concat_cache(
@@ -717,6 +726,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 cos_sin_cache,
                 slot_mapping[:num_mqa_tokens],
             )
+            if num_mha_tokens == 0:
+                maybe_save_kv_layer_write(self.layer_name, self._attn_read_kv_cache())
+                maybe_wait_kv_layer_load(self.layer_name)
             if self.dcp_world_size > 1:
                 assert self.dcp_manager is not None
                 assert self.dcp_manager.query_gather is not None
@@ -742,6 +754,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                         seq_lens=seq_lens,
                         query_start_loc=query_start_loc,
                     )
+                    maybe_save_kv_layer(self.layer_name, self._attn_read_kv_cache())
                     return
                 latent_out = self.dcp_manager.combine(
                     latent_out,
@@ -750,6 +763,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                     query_start_loc=query_start_loc,
                 )
             self._v_up_proj(latent_out, out=attn_out[:num_mqa_tokens])
+        if num_mha_tokens > 0 or num_mqa_tokens > 0:
+            maybe_save_kv_layer(self.layer_name, self._attn_read_kv_cache())
 
     def _decode_concat_cache(
         self,

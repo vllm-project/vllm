@@ -9,6 +9,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -20,6 +21,9 @@ from vllm.distributed import (
 from vllm.model_executor.layers.activation import SiluAndMul, SwigluStepAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
@@ -506,6 +510,7 @@ class Step5Attention(nn.Module):
         out = torch.empty_like(query)
         attn_name = _encode_layer_name(self.attn.layer_name)
         csa_name = _encode_layer_name(self.csa_layer_name)
+        _maybe_fence_step5_rocm_kv_write(self.attn.layer_name)
         if current_platform.opaque_attention_op():
             kv_dep = torch.ops.vllm.unified_kv_cache_update(k, v, attn_name)
             torch.ops.vllm.step5_csa_attention(
@@ -518,6 +523,11 @@ class Step5Attention(nn.Module):
             )
         output, _ = self.o_proj(out.view(-1, self.q_size))
         return output
+
+
+@eager_break_during_capture
+def _maybe_fence_step5_rocm_kv_write(layer_name: str) -> None:
+    maybe_wait_kv_layer_write(layer_name, fallback_to_load=True)
 
 
 def use_fp32_norm_weights(module: nn.Module, config: Step5Config) -> None:

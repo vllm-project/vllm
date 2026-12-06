@@ -22,6 +22,11 @@ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
+    maybe_save_kv_layer,
+    maybe_wait_kv_layer_load,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -167,6 +172,7 @@ def _indexer(
 
     rows = m.num_decode_tokens
     assert rows <= scores.shape[0]
+    maybe_wait_kv_layer_load(prefix)
     indexer_k_quant_and_cache_triton(
         k[: m.slot_mapping.numel()],
         cache,
@@ -204,6 +210,8 @@ def _indexer(
         values=scores[:rows],
     )
     out[rows : q.shape[0]].fill_(-1)
+    maybe_save_kv_layer(prefix, cache)
+    maybe_notify_indexer_topk_ready(prefix, out[:rows])
 
 
 def _fake(
@@ -291,6 +299,7 @@ def _fp4_indexer(
         return
     m = metadata[prefix]
     assert isinstance(m, DeepseekV32IndexerMetadata)
+    maybe_wait_kv_layer_load(prefix)
     store_keys(k[: m.slot_mapping.numel()], cache, m.slot_mapping)
     out[: q.shape[0]].fill_(-1)
     if m.num_prefills:
@@ -352,6 +361,8 @@ def _fp4_indexer(
                 _merge_dcp_topk_global(
                     logits, selected, out.shape[1], dcp_rank, dcp_world_size, interleave
                 )
+    maybe_save_kv_layer(prefix, cache)
+    maybe_notify_indexer_topk_ready(prefix, out[: q.shape[0]])
 
 
 def _fp4_indexer_fake(

@@ -40,6 +40,11 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
+    maybe_save_kv_layer,
+    maybe_wait_kv_layer_load,
+)
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -739,6 +744,9 @@ def sparse_attn_indexer(
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    if not skip_k_cache_insert:
+        maybe_wait_kv_layer_load(k_cache_prefix)
+    raw_kv_cache = kv_cache
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
     prefill_metadata = attn_metadata_narrowed.prefill
@@ -792,6 +800,7 @@ def sparse_attn_indexer(
     ):
         # Deliberately leave the buffer untouched; clearing it would be
         # unnecessary work.
+        maybe_save_kv_layer(k_cache_prefix, raw_kv_cache)
         return topk_indices_buffer
 
     # The buffer must be pre-filled with -1 (the "no token" sentinel) before the
@@ -1142,6 +1151,11 @@ def sparse_attn_indexer(
                         start,
                         end,
                     )
+                maybe_save_kv_layer(k_cache_prefix, raw_kv_cache)
+                maybe_notify_indexer_topk_ready(
+                    k_cache_prefix,
+                    topk_indices_buffer[: hidden_states.shape[0], :topk_tokens],
+                )
                 return topk_indices_buffer
         if current_platform.is_xpu():
             if padded_q_scale is not None:
@@ -1253,6 +1267,17 @@ def sparse_attn_indexer(
                 topk_indices
             )
 
+    shardq_rows = (
+        prefill_metadata.shardq_gather_indices.shape[0]
+        if prefill_metadata is not None
+        and prefill_metadata.shardq_gather_indices is not None
+        else hidden_states.shape[0]
+    )
+    maybe_save_kv_layer(k_cache_prefix, raw_kv_cache)
+    maybe_notify_indexer_topk_ready(
+        k_cache_prefix,
+        topk_indices_buffer[:shardq_rows, :topk_tokens],
+    )
     return topk_indices_buffer
 
 
@@ -1589,6 +1614,8 @@ class SparseAttnIndexer(CustomOp):
             # Profiling/dummy run: no real metadata to act on.
             return self.topk_indices_buffer
 
+        if not self.skip_k_cache_insert:
+            maybe_wait_kv_layer_load(self.k_cache.prefix)
         kv_cache = self.k_cache.kv_cache
         topk_tokens = self.topk_tokens
         topk_indices_buffer = self.topk_indices_buffer
@@ -1738,6 +1765,11 @@ class SparseAttnIndexer(CustomOp):
                     topk_indices_buffer[:num_decode_tokens, :topk_tokens],
                 )
 
+        maybe_save_kv_layer(self.k_cache.prefix, kv_cache)
+        maybe_notify_indexer_topk_ready(
+            self.k_cache.prefix,
+            topk_indices_buffer[: hidden_states.shape[0], :topk_tokens],
+        )
         return topk_indices_buffer
 
 

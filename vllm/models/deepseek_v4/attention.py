@@ -43,6 +43,14 @@ from vllm.config import (
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_load_after_write,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -335,6 +343,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             vllm_config.scheduler_config.max_num_batched_tokens
         )
         self.max_model_len = vllm_config.model_config.max_model_len
+        self._has_kv_transfer = vllm_config.kv_transfer_config is not None
 
         # Resolve the kv-cache dtype from this backend's block format. The same
         # resolution drives the SWA cache tensor dtype below.
@@ -556,6 +565,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         compressor = self.compressor
         aux_streams = self.aux_stream_list
 
+        # Ensure all H2D loads for this layer (SWA, compressed KV, indexer K,
+        # and compressor overlap state caches) complete on `compute_stream`
+        # BEFORE `ln_events[0]` forks `aux_streams` or inserts new KV tokens.
+        if self._has_kv_transfer:
+            self._wait_kv_layer_loads_before_write()
+
         def project_query_and_cache_kv() -> torch.Tensor:
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
@@ -693,6 +708,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         return qr_kv, kv_score, indexer_kv_score, indexer_weights
 
     @eager_break_during_capture
+    def _wait_kv_layer_loads_before_write(self) -> None:
+        maybe_wait_kv_layer_load(self.swa_cache_layer.prefix)
+        if self.compressor is not None:
+            maybe_wait_kv_layer_write(self.prefix, fallback_to_load=True)
+            maybe_wait_kv_layer_load(self.compressor.state_cache.prefix)
+        if self.indexer is not None:
+            maybe_wait_kv_layer_load(self.indexer.k_cache.prefix)
+            maybe_wait_kv_layer_load(self.indexer.compressor.state_cache.prefix)
+
+    @eager_break_during_capture
     def _sparse_indexer_and_attn(
         self,
         hidden_states: torch.Tensor,
@@ -704,6 +729,38 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         out: "torch.Tensor | QuantizedActivation",
     ) -> None:
+        self._sparse_indexer_and_attn_impl(
+            hidden_states,
+            index_q,
+            index_q_scale,
+            index_weights,
+            q,
+            kv,
+            positions,
+            out,
+        )
+
+    def _sparse_indexer_and_attn_impl(
+        self,
+        hidden_states: torch.Tensor,
+        index_q: torch.Tensor | None,
+        index_q_scale: torch.Tensor | None,
+        index_weights: torch.Tensor | None,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        out: "torch.Tensor | QuantizedActivation",
+    ) -> None:
+        maybe_save_kv_layer_write(
+            self.swa_cache_layer.prefix, self.swa_cache_layer.kv_cache
+        )
+        if self.compressor is not None:
+            maybe_save_kv_layer_write(self.prefix, self.kv_cache)
+        if self.indexer is not None:
+            maybe_save_kv_layer_write(
+                self.indexer.k_cache.prefix, self.indexer.k_cache.kv_cache
+            )
+
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
@@ -713,10 +770,47 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 None,
                 index_weights,
             )
+        elif self.indexer is not None:
+            num_toks = (
+                hidden_states.orig_shape[0]
+                if isinstance(hidden_states, QuantizedActivation)
+                else hidden_states.shape[0]
+            )
+            topk_buf = getattr(self.indexer, "topk_indices_buffer", None)
+            topk_k = getattr(self.indexer, "topk_tokens", None)
+            if isinstance(topk_buf, torch.Tensor) and isinstance(topk_k, int):
+                maybe_notify_indexer_topk_ready(
+                    self.indexer.k_cache.prefix,
+                    topk_buf[:num_toks, :topk_k],
+                )
+
+        if self.compressor is not None:
+            maybe_wait_kv_layer_load_after_write(self.prefix)
 
         # MLA attention writes into the pre-allocated `out` buffer
         # (see _alloc_attn_out).
         self.forward_mqa(q, kv, positions, out)
+
+        maybe_save_kv_layer(self.swa_cache_layer.prefix, self.swa_cache_layer.kv_cache)
+        if self.compressor is not None:
+            maybe_save_kv_layer(self.prefix, self.kv_cache)
+            maybe_save_kv_layer(
+                self.compressor.state_cache.prefix,
+                self.compressor.state_cache.kv_cache,
+            )
+        if self.indexer is not None:
+            maybe_save_kv_layer(
+                self.indexer.compressor.state_cache.prefix,
+                self.indexer.compressor.state_cache.kv_cache,
+            )
+            # When `index_q is not None`, `self.indexer.indexer_op`
+            # (`sparse_attn_indexer`)
+            # already saved `k_cache`; save here only on the short-context fast path
+            # (`index_q is None`) so stateful connectors never see duplicate saves.
+            if index_q is None:
+                maybe_save_kv_layer(
+                    self.indexer.k_cache.prefix, self.indexer.k_cache.kv_cache
+                )
 
     def _fused_qnorm_rope_kv_insert(
         self,

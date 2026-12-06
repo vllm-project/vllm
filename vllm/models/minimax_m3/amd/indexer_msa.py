@@ -35,6 +35,7 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerMetadata,
     MiniMaxM3IndexerMetadataBuilder,
     MiniMaxM3IndexerPrefillMetadata,
+    _maybe_emit_minimax_topk_ready,
 )
 
 # The single source of truth for whether the AITER attend was asked for; this
@@ -734,11 +735,15 @@ class MiniMaxM3MSAIndexer(nn.Module):
         decode_page16_block_table: torch.Tensor | None = None,
         prefill_page16_block_table: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        return self.impl(
+        decode_topk, prefill_topk = self.impl(
             index_query,
             decode_page16_block_table=decode_page16_block_table,
             prefill_page16_block_table=prefill_page16_block_table,
         )
+        _maybe_emit_minimax_topk_ready(
+            self.impl, index_query.shape[0], decode_topk, prefill_topk
+        )
+        return decode_topk, prefill_topk
 
 
 def msa_indexer_unsupported_reason(

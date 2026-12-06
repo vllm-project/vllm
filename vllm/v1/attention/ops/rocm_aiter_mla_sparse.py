@@ -1489,6 +1489,15 @@ def rocm_aiter_sparse_attn_indexer(
     assert isinstance(layer_attn_metadata, DeepseekV32IndexerMetadata)
     assert topk_indices_buffer is not None
     assert scale_fmt is not None
+    from vllm.model_executor.layers.attention.kv_transfer_utils import (
+        maybe_notify_indexer_topk_ready,
+        maybe_save_kv_layer,
+        maybe_wait_kv_layer_load,
+    )
+
+    if not skip_k_cache_insert:
+        maybe_wait_kv_layer_load(k_cache_prefix)
+    raw_kv_cache = kv_cache
     slot_mapping = layer_attn_metadata.slot_mapping
     has_decode = layer_attn_metadata.num_decodes > 0
     has_prefill = layer_attn_metadata.num_prefills > 0
@@ -1784,6 +1793,11 @@ def rocm_aiter_sparse_attn_indexer(
                 topk_indices
             )
 
+    maybe_save_kv_layer(k_cache_prefix, raw_kv_cache)
+    maybe_notify_indexer_topk_ready(
+        k_cache_prefix,
+        topk_indices_buffer[: hidden_states.shape[0], :topk_tokens],
+    )
     return topk_indices_buffer
 
 

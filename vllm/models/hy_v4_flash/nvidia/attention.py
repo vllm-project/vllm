@@ -70,9 +70,9 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
         capability = current_platform.get_device_capability()
-        if capability is None or capability.major not in (9, 10):
+        if capability is None or capability.major < 9:
             raise NotImplementedError(
-                "Flash MLA requires Hopper or Blackwell data-center GPUs"
+                "Flash MLA requires Hopper, Blackwell, or newer data-center GPUs"
             )
         if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
             raise ValueError("Flash sparse MLA requires latent512 + rotary64 KV")

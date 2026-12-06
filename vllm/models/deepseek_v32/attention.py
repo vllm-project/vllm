@@ -9,10 +9,18 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_load_after_write,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -393,6 +401,11 @@ class DeepseekV32Attention(MLAAttention):
             mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
             mla_k_scale = self._k_scale
 
+        if has_kv_transfer_group() and (
+            mla_slot is not None or indexer_slot is not None
+        ):
+            self._wait_kv_layer_loads_before_write()
+
         kv_c_out = torch.empty_like(kv_c)
         k_pe_out = torch.empty_like(k_pe)
         q_c = fused_norm_rope(
@@ -483,6 +496,12 @@ class DeepseekV32Attention(MLAAttention):
         return self.o_proj(output)[0]
 
     @eager_break_during_capture
+    def _wait_kv_layer_loads_before_write(self) -> None:
+        if self.indexer is not None and not self.skip_topk and not self.use_pcp:
+            maybe_wait_kv_layer_load(self.indexer.k_cache.prefix)
+        maybe_wait_kv_layer_write(self.layer_name, fallback_to_load=True)
+
+    @eager_break_during_capture
     def _sparse_indexer_and_attn(
         self,
         positions: torch.Tensor,
@@ -498,6 +517,13 @@ class DeepseekV32Attention(MLAAttention):
         mqa_q: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
+        if not self.use_pcp:
+            maybe_save_kv_layer_write(self.layer_name, self.kv_cache)
+            if self.indexer is not None and not self.skip_topk:
+                maybe_save_kv_layer_write(
+                    self.indexer.k_cache.prefix, self.indexer.k_cache.kv_cache
+                )
+
         if self.indexer is not None and not self.skip_topk:
             assert index_q_fp8 is not None
             assert index_weights_out is not None
@@ -571,9 +597,11 @@ class DeepseekV32Attention(MLAAttention):
                 and self.kv_cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"),
             )
 
+        maybe_wait_kv_layer_load_after_write(self.layer_name)
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
             output.zero_()
+            maybe_save_kv_layer(self.layer_name, self.kv_cache)
             return
 
         if self._use_sparse_mha(attn_metadata):
@@ -592,6 +620,7 @@ class DeepseekV32Attention(MLAAttention):
                 attn_metadata,
                 output,
             )
+            maybe_save_kv_layer(self.layer_name, self.kv_cache)
             return
 
         if self._fp8_kv_needs_view:
@@ -687,3 +716,4 @@ class DeepseekV32Attention(MLAAttention):
         torch.bmm(x, self.W_UV, out=out)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()
+        maybe_save_kv_layer(self.layer_name, self.kv_cache)

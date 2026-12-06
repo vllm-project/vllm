@@ -18,10 +18,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
+from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -296,6 +303,14 @@ class KimiK3DSAIndexer(nn.Module):
             return None
         return prefill.shardq_gather_indices
 
+    @eager_break_during_capture
+    def _wait_indexer_load_before_insert(self) -> None:
+        maybe_wait_kv_layer_load(self.k_cache.prefix)
+
+    @eager_break_during_capture
+    def _save_indexer_write_after_insert(self, kv_cache: torch.Tensor) -> None:
+        maybe_save_kv_layer_write(self.k_cache.prefix, kv_cache)
+
     def _fused_k_insert(self, index_k: torch.Tensor, num_tokens: int) -> None:
         attn_metadata = get_forward_context().attn_metadata
         kv_cache = self.k_cache.kv_cache
@@ -306,6 +321,9 @@ class KimiK3DSAIndexer(nn.Module):
         metadata = attn_metadata[self.k_cache.prefix]
         assert isinstance(metadata, v32_indexer.DeepseekV32IndexerMetadata)
         assert self.topk_indices_buffer is not None
+        has_xfer = has_kv_transfer_group()
+        if has_xfer:
+            self._wait_indexer_load_before_insert()
         norm = cast(KimiK3DSAIndexerKNorm, self.k_index_norm)
         insert = indexer_k_norm_quant_insert
         if self.use_fp4_cache:
@@ -320,6 +338,8 @@ class KimiK3DSAIndexer(nn.Module):
             self.topk_indices_buffer,
             num_tokens,
         )
+        if has_xfer:
+            self._save_indexer_write_after_insert(kv_cache)
 
     def forward(
         self,
@@ -761,6 +781,24 @@ class KimiK3DSAAttention(nn.Module):
             gate = self.g_proj(hidden_states)[0]
         return self.o_proj(_gate_sigmoid_mul(attn_out, gate))[0]
 
+    @eager_break_during_capture
+    def _wait_kv_layer_loads_before_prologue(
+        self, attn_layer_name: str, indexer_prefix: str
+    ) -> None:
+        maybe_wait_kv_layer_load(indexer_prefix)
+        maybe_wait_kv_layer_write(attn_layer_name, fallback_to_load=True)
+
+    @eager_break_during_capture
+    def _save_kv_layer_writes_after_prologue(
+        self,
+        attn_layer_name: str,
+        attn_kv_cache: torch.Tensor,
+        indexer_prefix: str,
+        indexer_kv_cache: torch.Tensor,
+    ) -> None:
+        maybe_save_kv_layer_write(attn_layer_name, attn_kv_cache)
+        maybe_save_kv_layer_write(indexer_prefix, indexer_kv_cache)
+
     def _fused_attention(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self.q_lora_rank is not None and self._packed is not None
         indexer = self.dsa_indexer
@@ -795,6 +833,10 @@ class KimiK3DSAAttention(nn.Module):
                 indexer.k_cache.kv_cache,
                 index_metadata.slot_mapping,
             )
+            if has_kv_transfer_group():
+                self._wait_kv_layer_loads_before_prologue(
+                    attn.layer_name, indexer.k_cache.prefix
+                )
         assert indexer.topk_indices_buffer is not None
         k_norm = cast(KimiK3DSAIndexerKNorm, indexer.k_index_norm)
         # One eps for the three norms (equal, checked in pack_projections).
@@ -814,6 +856,13 @@ class KimiK3DSAAttention(nn.Module):
             indexer.topk_indices_buffer,
             *caches,
         )
+        if caches[0] is not None and has_kv_transfer_group():
+            self._save_kv_layer_writes_after_prologue(
+                attn.layer_name,
+                attn.kv_cache,
+                indexer.k_cache.prefix,
+                indexer.k_cache.kv_cache,
+            )
 
         q, index_q = low_latency_linear(q_c, query_weight).split(
             [

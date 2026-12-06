@@ -17,7 +17,7 @@ Two main reasons:
 
 ## Usage example
 
-Now supports 9 types of connectors:
+Now supports 10 types of connectors:
 
 - **ExampleConnector**: refer to [examples/disaggregated/example_connector/run.sh](../../examples/disaggregated/example_connector/run.sh) for the example usage of ExampleConnector disaggregated prefilling.
 - **LMCacheConnectorV1**: refer to [examples/disaggregated/lmcache/disagg_prefill_lmcache_v1/disagg_example_nixl.sh](../../examples/disaggregated/lmcache/disagg_prefill_lmcache_v1/disagg_example_nixl.sh) for the example usage of LMCacheConnectorV1 disaggregated prefilling which uses NIXL as the underlying KV transmission. LMCache also offers a multi-process (MP) mode via `LMCacheMPConnector`, where a standalone `lmcache server` holds the KV cache shared by one or more vLLM instances; see the [LMCache examples](../../examples/disaggregated/lmcache/README.md) and the [LMCache docs](https://docs.lmcache.ai) for setup.
@@ -48,6 +48,8 @@ Now supports 9 types of connectors:
   ```bash
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
+
+- **PrefillOffloadConnector**: offloads prefill KV blocks to a pinned host-DRAM pool with optional layerwise GPU HBM slot reuse, top-k on-demand sparse loading, and `P-DDR -> D-GPU` handoff; see [PrefillOffloadConnector Usage Guide](prefill_offload_connector_usage.md).
 
 ## Reusing prefill token ids on decode
 

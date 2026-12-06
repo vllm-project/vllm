@@ -12,6 +12,9 @@ from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_wait_kv_layer_load,
+)
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.models.glm5next.amd.ops import kpool_compress as kpool_ops
 from vllm.models.glm5next.common.sparse_indexer import (
@@ -20,6 +23,7 @@ from vllm.models.glm5next.common.sparse_indexer import (
     _decode_topk_seq_lens,
     _fill_causal_indices,
     _fill_short_decode_causal_indices,
+    _finish_kpool_kv_transfer,
     _gather_workspace_shapes,
     _scatter_decode_tokens_by_request,
     kv_cache_as_quant_view,
@@ -219,10 +223,16 @@ def sparse_attn_indexer_kpool(
         return topk_indices_buffer
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    if not skip_k_cache_insert:
+        maybe_wait_kv_layer_load(k_cache_prefix)
+        if tail_prefix is not None:
+            maybe_wait_kv_layer_load(tail_prefix)
+    raw_kv_cache = kv_cache
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
     has_prefill = attn_metadata_narrowed.num_prefills > 0
     num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+    prefill_metadata = attn_metadata_narrowed.prefill
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
     # folds the Q scale into `weights` inside fused_indexer_q_rope_quant.
@@ -597,6 +607,17 @@ def sparse_attn_indexer_kpool(
             topk_tokens,
         ):
             # decode_rows_self_filled: must write full width.
+            _finish_kpool_kv_transfer(
+                k_cache_prefix,
+                raw_kv_cache,
+                tail_prefix,
+                tail_kv_cache,
+                topk_indices_buffer=topk_indices_buffer,
+                prefill_metadata=prefill_metadata,
+                default_num_rows=hidden_states.shape[0],
+                topk_tokens=topk_tokens,
+                index_kpool=index_kpool,
+            )
             return topk_indices_buffer
         decode_lens = decode_metadata.decode_lens
         if decode_metadata.requires_padding:
@@ -705,6 +726,17 @@ def sparse_attn_indexer_kpool(
                 out=topk_indices_buffer[:n],
             )
             # decode_rows_self_filled: must write full width.
+            _finish_kpool_kv_transfer(
+                k_cache_prefix,
+                raw_kv_cache,
+                tail_prefix,
+                tail_kv_cache,
+                topk_indices_buffer=topk_indices_buffer,
+                prefill_metadata=prefill_metadata,
+                default_num_rows=hidden_states.shape[0],
+                topk_tokens=topk_tokens,
+                index_kpool=index_kpool,
+            )
             return topk_indices_buffer
         if index_kpool > 1:
             pool_ids = pool_topk
@@ -736,6 +768,17 @@ def sparse_attn_indexer_kpool(
             )
         topk_indices_buffer[: out.shape[0], : out.shape[-1]] = out
 
+    _finish_kpool_kv_transfer(
+        k_cache_prefix,
+        raw_kv_cache,
+        tail_prefix,
+        tail_kv_cache,
+        topk_indices_buffer=topk_indices_buffer,
+        prefill_metadata=prefill_metadata,
+        default_num_rows=hidden_states.shape[0],
+        topk_tokens=topk_tokens,
+        index_kpool=index_kpool,
+    )
     return topk_indices_buffer
 
 

@@ -24,8 +24,12 @@ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.config.attention import IndexerKVDType
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 
@@ -759,7 +763,11 @@ class MiniMaxM3Indexer(nn.Module):
                 block_page_stride,
             )
         ):
-            return self.impl(index_query)
+            decode_topk, prefill_topk = self.impl(index_query)
+            _maybe_emit_minimax_topk_ready(
+                self.impl, index_query.shape[0], decode_topk, prefill_topk
+            )
+            return decode_topk, prefill_topk
         if attention_block_table is None or any(
             arg is None
             for arg in (
@@ -778,10 +786,45 @@ class MiniMaxM3Indexer(nn.Module):
             raise ValueError(
                 "MiniMax-M3 fused decode sparse-table construction is ROCm-only"
             )
-        return self.impl(
+        decode_topk, prefill_topk = self.impl(
             index_query,
             attention_block_table=attention_block_table,
             sparse_block_table_out=sparse_block_table_out,
             sparse_context_lens_out=sparse_context_lens_out,
             block_page_stride=block_page_stride,
         )
+        _maybe_emit_minimax_topk_ready(
+            self.impl, index_query.shape[0], decode_topk, prefill_topk
+        )
+        return decode_topk, prefill_topk
+
+
+def _maybe_emit_minimax_topk_ready(
+    impl: MiniMaxM3IndexerImpl,
+    query_rows: int,
+    decode_topk: torch.Tensor | None,
+    prefill_topk: torch.Tensor | None,
+) -> None:
+    if not has_kv_transfer_group():
+        return
+    buf = impl.topk_indices_buffer
+    if buf is not None:
+        if current_platform.is_rocm():
+            maybe_notify_indexer_topk_ready(
+                impl.index_cache.prefix, buf[:, :query_rows, :], head_major=True
+            )
+        else:
+            maybe_notify_indexer_topk_ready(
+                impl.index_cache.prefix, buf[:query_rows, :, :], head_major=False
+            )
+        return
+
+    if decode_topk is not None and prefill_topk is not None:
+        combined = torch.cat([decode_topk, prefill_topk], dim=1)
+    elif prefill_topk is not None:
+        combined = prefill_topk
+    elif decode_topk is not None:
+        combined = decode_topk
+    else:
+        return
+    maybe_notify_indexer_topk_ready(impl.index_cache.prefix, combined, head_major=True)

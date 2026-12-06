@@ -40,7 +40,11 @@ from vllm.model_executor.layers.attention.attention import (
     unified_kv_cache_update,
 )
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
     maybe_transfer_kv_layer,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_write,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
@@ -128,7 +132,6 @@ def _is_uniform_verify(
 
 
 @eager_break_during_capture
-@maybe_transfer_kv_layer
 def step5_dsa_attention_with_output(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -142,7 +145,13 @@ def step5_dsa_attention_with_output(
     dsa_summary_updated: bool = False,
     defer_inactive_clear: bool = False,
     gate: torch.Tensor | None = None,
+    aux_caches_waited: bool = False,
 ) -> None:
+    summary_layer_name = f"{layer_name}.sparse_summary_cache"
+    ring_layer_name = f"{layer_name}.csa_tail_ring"
+    if not aux_caches_waited:
+        maybe_wait_kv_layer_load(summary_layer_name)
+        maybe_wait_kv_layer_load(ring_layer_name)
     attn_metadata, attn_layer, kv_cache, _ = get_attention_context(layer_name)
     typing.cast(Any, attn_layer.impl).forward(
         attn_layer,
@@ -160,6 +169,9 @@ def step5_dsa_attention_with_output(
         defer_inactive_clear=defer_inactive_clear,
         dsa_gate=gate,
     )
+    maybe_save_kv_layer(summary_layer_name)
+    maybe_save_kv_layer(ring_layer_name)
+    maybe_save_kv_layer(layer_name, kv_cache)
 
 
 @eager_break_during_capture
@@ -318,14 +330,14 @@ def _verify_step5_dsa_kv_transfer_compatibility(vllm_config: VllmConfig) -> None
         children = config.kv_connector_extra_config["connectors"]
         configs = [KVTransferConfig(**child) for child in children]
     if not all(
-        c.kv_connector == "MooncakeStoreConnector"
+        c.kv_connector in ("MooncakeStoreConnector", "PrefillOffloadConnector")
         or (c.kv_connector == "NixlConnector" and c.kv_buffer_device == "cuda")
         for c in configs
     ):
         raise ValueError(
             "Step5 DSA sparse summaries are only transferred by "
-            "MooncakeStoreConnector, or by NixlConnector with CUDA buffers, "
-            "directly or under a MultiConnector."
+            "MooncakeStoreConnector, PrefillOffloadConnector, or by "
+            "NixlConnector with CUDA buffers, directly or under a MultiConnector."
         )
 
 
@@ -1317,6 +1329,10 @@ class Step5Attention(nn.Module):
         kv_cache_dummy_dep = None
         prepared_indexer = None
         if slot_mapping is not None and kv_cache.numel() > 0:
+            if self.use_dsa_backend:
+                maybe_wait_kv_layer_load(self.sparse_summary_cache.layer_name)
+                maybe_wait_kv_layer_load(self.csa_tail_ring.layer_name)
+            maybe_wait_kv_layer_write(self.attn.layer_name, fallback_to_load=True)
             key_cache, value_cache = typing.cast(Any, self.attn.impl)._split_kv_cache(
                 kv_cache
             )
@@ -1365,6 +1381,7 @@ class Step5Attention(nn.Module):
                     k_scale=self.attn._k_scale,
                     v_scale=self.attn._v_scale,
                 )
+            maybe_save_kv_layer_write(self.attn.layer_name, kv_cache)
             kv_cache_dummy_dep = q.new_empty(0)
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -1619,6 +1636,7 @@ class Step5SparseAttention:
             summary_updated,
             defer_inactive_clear,
             gate,
+            aux_caches_waited=(kv_cache_dummy_dep is not None),
         )
         return output.view(-1, hidden_size)
 

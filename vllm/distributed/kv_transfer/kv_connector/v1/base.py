@@ -186,6 +186,10 @@ class KVConnectorBase_V1(ABC):
     # HOST/DISK/P2P or override get_external_cache_hit_sources().
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
+    # Whether the connector implements split pre-write (`wait_for_layer_write` /
+    # `save_kv_layer_write`) vs pre-attention (`wait_for_layer_load`) hooks.
+    supports_split_kv_write_hook: bool = False
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
@@ -400,6 +404,53 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
+
+    def wait_for_layer_write(
+        self, layer_name: str, *, fallback_to_load: bool = False
+    ) -> None:
+        """Fence device KV cache before writing `layer_name`'s new KV slots.
+
+        Used by split-hook connectors (`PrefillOffloadConnector`) to wait on
+        prior room occupants' D2H or partial-boundary H2D without blocking on
+        `layer_name`'s own H2D load.
+        """
+        if not self.supports_split_kv_write_hook and fallback_to_load:
+            self.wait_for_layer_load(layer_name)
+        return
+
+    def wait_for_layer_load_after_write(self, layer_name: str) -> None:
+        """Wait for `layer_name` H2D load after write when split write hooks are
+        used.
+        """
+        if self.supports_split_kv_write_hook:
+            self.wait_for_layer_load(layer_name)
+        return
+
+    def save_kv_layer_write(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: "AttentionMetadata",
+        **kwargs: Any,
+    ) -> None:
+        """Notify the connector immediately after `layer_name` writes new KV.
+
+        Allows launching async D2H of newly written pages before attention
+        compute runs, overlapping D2H with `layer_name`'s attention.
+        """
+        del layer_name, kv_layer, attn_metadata, kwargs
+        return
+
+    def on_indexer_topk_ready(
+        self,
+        indexer_layer_name: str,
+        topk_indices: torch.Tensor,
+        attn_metadata: "AttentionMetadata | None" = None,
+        **kwargs: Any,
+    ) -> None:
+        """Notify the connector when a sparse indexer produces `topk_indices`."""
+        del indexer_layer_name, topk_indices, attn_metadata, kwargs
+        return
 
     @abstractmethod
     def save_kv_layer(
