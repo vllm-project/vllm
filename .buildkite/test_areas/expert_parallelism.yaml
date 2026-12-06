@@ -123,3 +123,20 @@ steps:
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - pytest -v -s tests/distributed/test_elastic_ep.py
+
+- label: ":nvidia: (B200) [Nightly] PCLB Expert Load Balancing"
+  key: pclb-8xb200
+  automatic_shard: true
+  optional: true
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  device: b200-k8s
+  num_devices: 8
+  source_file_dependencies:
+  - vllm/distributed/eplb/
+  - csrc/moe/pclb/
+  - tests/kernels/moe/test_pclb_ops.py
+  - tests/distributed/test_eplb_pclb.py
+  commands:
+  - pytest -v -s tests/kernels/moe/test_pclb_ops.py
+  - pytest -v -s tests/distributed/test_eplb_pclb.py

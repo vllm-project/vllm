@@ -245,6 +245,7 @@ steps:
   timeout_in_minutes: 40
   device: b200-k8s
   source_file_dependencies:
+  - vllm/distributed/eplb/
   - vllm/models/inkling/
   - vllm/models/inkling2/
   - vllm/cute_utils/
