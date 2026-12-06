@@ -12,7 +12,6 @@ from vllm.kernels.helion.utils import (
     get_int8_min_max,
     get_int8_min_scaling_factor,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
@@ -30,8 +29,6 @@ import helion
 import helion.language as hl
 
 from vllm.kernels.helion.register import register_kernel
-
-logger = init_logger(__name__)
 
 
 def generate_inputs() -> dict[CaseKey, tuple[Any, ...]]:
