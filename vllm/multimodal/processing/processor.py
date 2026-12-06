@@ -1041,6 +1041,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     """
 
     requires_tokenizer: ClassVar[bool] = True
+    requires_rust_frontend: ClassVar[bool] = False
+    """Only the Rust frontend preprocesses this model's media input, so
+    `VLLM_USE_RUST_FRONTEND=auto` selects it while media input is on."""
     per_video_kwargs: ClassVar[Mapping[str, VideoKwargScope]] = {}
     """Fields whose list values are indexed by video position."""
 
