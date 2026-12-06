@@ -1582,3 +1582,34 @@ async fn responses_render_rejects_previous_response_id() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "previous_response_id");
 }
+
+/// Responses render carries the request-level fields into the generate
+/// request, with the transfer params hoisted out of `vllm_xargs`, like
+/// Python's `render_responses_request`.
+#[tokio::test]
+async fn responses_render_carries_request_fields() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "max_output_tokens": 12,
+            "stream": true, "cache_salt": "request-salt", "priority": 3,
+            "kv_transfer_params": {"do_remote_prefill": true},
+            "ec_transfer_params": {"remote": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["model"], "render-model");
+    assert_eq!(json["stream"], true);
+    assert_eq!(json["sampling_params"]["max_tokens"], 12);
+    assert_eq!(json["cache_salt"], "request-salt");
+    assert_eq!(json["priority"], 3);
+    assert_eq!(
+        json["kv_transfer_params"],
+        json!({"do_remote_prefill": true})
+    );
+    assert_eq!(json["ec_transfer_params"], json!({"remote": true}));
+    assert!(
+        json["sampling_params"].get("vllm_xargs").is_none(),
+        "{json}"
+    );
+}
