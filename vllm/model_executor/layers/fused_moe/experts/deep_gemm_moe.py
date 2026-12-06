@@ -276,6 +276,18 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             self.workspace_dtype(self.moe_config.in_dtype),
         )
         workspace2 = (M_sum, max(N, K))
+        if (
+            expert_tokens_meta is not None
+            and expert_tokens_meta.expert_input_ends is not None
+        ):
+            # Room after the first GEMM's output for the FP8 input of the second
+            # GEMM, which can then write the output even if it is workspace13.
+            fp8_cols = _fp8_workspace_shape(
+                M_sum,
+                activation_out_dim,
+                self.workspace_dtype(self.moe_config.in_dtype),
+            )[1]
+            workspace2 = (M_sum, max(N + fp8_cols, K))
         output = (M, K)
         return (workspace1, workspace2, output)
 
@@ -287,7 +299,6 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         expert_ends: torch.Tensor | None = None,
         expert_alignment: int = 0,
         expert_ids: torch.Tensor | None = None,
-        row_weights: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.block_shape is not None
         block_k = self.block_shape[1]
@@ -347,7 +358,6 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 beta=self.gemm1_beta,
                 expert_ends=expert_ends,
                 expert_alignment=expert_alignment,
-                row_weights=row_weights,
             )
 
         # 3. fallback path for non-SiLU activations in non‑UE8M0 cases.
@@ -408,16 +418,15 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         align_used = self._grouped_input_alignment(expert_tokens_meta)
         grouped_input = align_used is not None
         # With the producer's expert ends, grouped rows need no per-row pass: the
-        # activation applies the weights and the second GEMM writes the live rows
-        # of `output` (padding unwritten). It reads workspace13, so no aliasing.
+        # top-k weights multiply the fp32 input scales of the second GEMM, which
+        # writes the live rows of `output` (padding unwritten). Its input sits in
+        # the tail of workspace2, so `output` may be workspace13.
         in_place = (
             grouped_input
             and use_psum_layout
             and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
             and expert_tokens_meta is not None
             and expert_tokens_meta.expert_input_ends is not None
-            and output.untyped_storage().data_ptr()
-            != workspace13.untyped_storage().data_ptr()
         )
         inv_perm = None
         expert_ids = None
@@ -425,6 +434,12 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             assert expert_tokens_meta is not None
             M_sum = a1q.size(0)
             grouped_layout = expert_tokens_meta.expert_input_ends
+            assert grouped_layout is not None
+            assert grouped_layout.dtype == torch.int32
+            assert grouped_layout.is_contiguous()
+            assert grouped_layout.numel() == local_num_experts
+            assert topk_ids.size(1) == 1
+            assert topk_weights.shape == (M_sum, 1)
         elif grouped_input:
             assert align_used is not None
             assert topk_ids.size(1) == 1
@@ -491,8 +506,12 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             )
 
             activation_out_dim = self.adjust_N_for_activation(N, activation)
+            quant_buffer = workspace13
+            if in_place:
+                quant_buffer = workspace2.flatten()[M_sum * N :]
             quant_out = _resize_cache(
-                workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, activation_out_dim)
+                quant_buffer.view(dtype=torch.float8_e4m3fn),
+                (M_sum, activation_out_dim),
             )
             a2q, a2q_scale = self._act_mul_quant(
                 input=mm1_out.view(-1, N),
@@ -503,12 +522,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 else None,
                 expert_ends=grouped_layout if use_psum_layout else None,
                 expert_alignment=align_used if use_psum_layout else 0,
-                row_weights=(
-                    topk_weights
-                    if in_place and not apply_router_weight_on_input
-                    else None
-                ),
             )
+            if in_place and not apply_router_weight_on_input:
+                a2q_scale.mul_(topk_weights)
 
             mm2_out = output if in_place else _resize_cache(workspace2, (M_sum, K))
             m_grouped_fp8_gemm_nt_contiguous(
@@ -523,8 +539,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             topk_weights = torch.ones_like(topk_weights)
 
         if in_place:
-            pass
-        elif grouped_input:
+            return
+        if grouped_input:
             assert expert_ids is not None
             ep_gather(
                 input_tensor=mm2_out,

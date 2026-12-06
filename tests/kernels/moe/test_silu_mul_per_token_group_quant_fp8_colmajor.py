@@ -198,35 +198,6 @@ def test_silu_quant_skips_expert_padding_on_graph_replay(
         assert torch.all(actual_q.view(torch.uint8)[~live] == 91)
 
 
-def test_silu_mul_fp8_quant_row_weights():
-    set_random_seed(42)
-    alignment, half = 128, 256
-    ends = torch.tensor([5, alignment + 7], device=DEVICE, dtype=torch.int32)
-    x = torch.randn((2 * alignment, 2 * half), dtype=torch.bfloat16, device=DEVICE)
-    # Powers of two scale the `up` half exactly, so the result must match bit
-    # for bit the unweighted kernel run on pre-weighted input.
-    weights = torch.full((x.size(0), 1), 0.25, device=DEVICE)
-    weights[::2] = 0.5
-    weighted = x.clone()
-    weighted[:, half:] *= weights.to(x.dtype)
-    kwargs = {"use_ue8m0": False, "expert_ends": ends, "expert_alignment": alignment}
-    actual_q, actual_s = silu_mul_per_token_group_quant_fp8_colmajor(
-        x, row_weights=weights, **kwargs
-    )
-    reference_q, reference_s = silu_mul_per_token_group_quant_fp8_colmajor(
-        weighted, **kwargs
-    )
-    live = torch.zeros(x.size(0), device=DEVICE, dtype=torch.bool)
-    live[:5] = live[alignment : alignment + 7] = True
-    torch.testing.assert_close(
-        actual_q.view(torch.uint8)[live],
-        reference_q.view(torch.uint8)[live],
-        rtol=0,
-        atol=0,
-    )
-    torch.testing.assert_close(actual_s[live], reference_s[live], rtol=0, atol=0)
-
-
 @pytest.mark.parametrize("T", [128, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
 @pytest.mark.parametrize("clamp_limit", [7.0, 10.0])

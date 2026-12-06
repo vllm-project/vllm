@@ -381,8 +381,6 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
     y_q_ptr,  # [M, N // 2]
     y_s_ptr,  # [M, (N // 2) // GROUP_SIZE]
     expert_ends_ptr,
-    row_weights_ptr,  # [M]
-    row_weights_stride,
     M,  # num tokens
     N,  # intermediate size
     # Stride
@@ -401,7 +399,6 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
-    HAS_ROW_WEIGHTS: tl.constexpr,
 ):
     """Each thread block (BLOCK_N) computes [BLOCK_M, GROUP_SIZE] act-mul outputs. Then
     the thread block quantizes the [BLOCK_M, GROUP_SIZE] block of values and fills
@@ -457,13 +454,6 @@ def _silu_mul_per_token_group_quant_fp8_colmajor(
         glu = (act_in / (1.0 + tl.exp(-act_in * alpha))).to(y_ptr.dtype.element_ty)
         up = (mul_in.to(tl.float32) + beta).to(y_ptr.dtype.element_ty)
         y = (glu * up).to(tl.float32)
-        if HAS_ROW_WEIGHTS:
-            weights = tl.load(
-                row_weights_ptr + (m_offset + offs_m) * row_weights_stride,
-                live,
-                other=0,
-            )
-            y = y * weights.to(tl.float32)[:, None]
 
         # quant
         _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
@@ -505,15 +495,12 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
-    row_weights: torch.Tensor | None = None,
 ):
     """Gated activation + block-fp8 quant. `alpha`/`beta` select the gate
     (silu: alpha=1, beta=0; swigluoai: alpha, beta from config).
 
     Optional expert endpoints follow DeepGEMM's prefix-sum layout. Padding
     values and scales are left unwritten and must not be consumed as live rows.
-    Optional `row_weights` ([M, 1], needs `expert_ends`) scale each live row
-    before quantization, so a following linear layer returns weighted rows.
     """
     GROUP_SIZE = group_size
     assert input.ndim == 2
@@ -564,9 +551,7 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         )
         grid = (grid_m, grid[1], num_experts)
     else:
-        assert expert_alignment == 0 and row_weights is None
-    if row_weights is not None:
-        assert row_weights.shape == (M, 1)
+        assert expert_alignment == 0
 
     has_clamp = clamp_limit is not None
     _silu_mul_per_token_group_quant_fp8_colmajor[grid](
@@ -574,8 +559,6 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         output,
         output_scales,
         expert_ends,
-        row_weights,
-        row_weights.stride(0) if row_weights is not None else 0,
         M,
         N,
         output_scales.stride(-1),
@@ -591,7 +574,6 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
         BLOCK_M,
         BLOCK_N,
         expert_alignment,
-        row_weights is not None,
     )
 
     return output, output_scales

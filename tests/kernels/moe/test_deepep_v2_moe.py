@@ -477,6 +477,16 @@ def _deep_ep_v2_moe(
 
                     dg.prepare_expanded_deepgemm_input = unexpected_prepare
 
+                    # Padding rows of the expert output stay unwritten, so
+                    # combine must not read them.
+                    expert_apply = fused_experts.apply
+
+                    def apply_on_nan_output(output, *args, **kwargs):
+                        output.fill_(float("nan"))
+                        return expert_apply(output, *args, **kwargs)
+
+                    fused_experts.apply = apply_on_nan_output
+
         def apply():
             return mk_kernel.apply(
                 hidden_states=test_tensors.rank_tokens,

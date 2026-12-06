@@ -11,7 +11,6 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
     TopKWeightAndReduceDelegate,
-    TopKWeightAndReduceNoOP,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     masked_amax_scale,
@@ -153,21 +152,6 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def output_is_reduced(self) -> bool:
         return True
-
-    def allocate_fused_expert_output(
-        self,
-        shape: tuple[int, ...],
-        dtype: torch.dtype,
-        device: torch.device,
-        weight_and_reduce_impl: mk.TopKWeightAndReduce,
-    ) -> torch.Tensor | None:
-        # Expanded experts that weight rows themselves (DeepGEMM) can write
-        # GEMM2 straight into the output only if it is not workspace13.
-        if not self.do_expand or not isinstance(
-            weight_and_reduce_impl, TopKWeightAndReduceNoOP
-        ):
-            return None
-        return torch.empty(shape, dtype=dtype, device=device)
 
     @property
     def activation_format(self) -> mk.FusedMoEActivationFormat:

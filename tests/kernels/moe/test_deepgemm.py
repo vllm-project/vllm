@@ -328,8 +328,11 @@ def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatc
         assert torch.isfinite(variants[1][1]).all()
 
 
+@pytest.mark.parametrize("power_of_two_weights", [True, False])
 @pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
-def test_grouped_input_expert_ends_match_prepared_route(monkeypatch):
+def test_grouped_input_expert_ends_match_prepared_route(
+    monkeypatch, power_of_two_weights
+):
     """Producer-supplied expert ends give the same live rows as the prepared route."""
     from unittest.mock import Mock
 
@@ -353,9 +356,13 @@ def test_grouped_input_expert_ends_match_prepared_route(monkeypatch):
     for expert in range(e):
         ids[starts[expert] : ends[expert]] = expert
     live = ids[:, 0] >= 0
-    # Powers of two keep weighting before quantization bit-exact.
-    weights = torch.full((num_rows, 1), 0.25, device="cuda")
-    weights[::2] = 0.5
+    # Powers of two keep weighting the FP8 scales bit-exact; other weights
+    # differ by the BF16 rounding of the unweighted output.
+    if power_of_two_weights:
+        weights = torch.full((num_rows, 1), 0.25, device="cuda")
+        weights[::2] = 0.5
+    else:
+        weights = torch.rand(num_rows, 1, device="cuda") + 0.05
     x = torch.randn(num_rows, k, device="cuda", dtype=torch.bfloat16) / 10
     aq, scales = per_token_group_quant_fp8(x, 128, use_ue8m0=True)
     w1, w2, s1, s2 = make_block_quant_fp8_weights(e, n, k, BLOCK_SIZE)
@@ -375,9 +382,16 @@ def test_grouped_input_expert_ends_match_prepared_route(monkeypatch):
         shapes = experts.workspace_shapes(
             num_rows, 2 * n, k, 1, e, e, metadata, MoEActivation.SILU
         )
-        ws1, ws2, output = [
-            torch.empty(shape, device="cuda", dtype=torch.bfloat16) for shape in shapes
-        ]
+        # As in the modular kernel, the output is a view of workspace13. NaN
+        # shows any live row that is left unwritten.
+        ws13 = torch.full(
+            (max(math.prod(shapes[0]), math.prod(shapes[2])),),
+            float("nan"),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        ws2 = torch.empty(shapes[1], device="cuda", dtype=torch.bfloat16)
+        output = ws13[: math.prod(shapes[2])].view(shapes[2])
         experts.apply(
             output,
             aq,
@@ -390,15 +404,18 @@ def test_grouped_input_expert_ends_match_prepared_route(monkeypatch):
             None,
             scales,
             None,
-            ws1,
+            ws13,
             ws2,
             metadata,
             False,
         )
-        outputs.append(output[live])
+        outputs.append(output[live].clone())
     assert prepare.call_count == 1
     assert outputs[0].abs().sum() > 0
-    torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+    tolerance = 0 if power_of_two_weights else 2**-6
+    torch.testing.assert_close(
+        outputs[1], outputs[0], rtol=tolerance, atol=tolerance * 2**-6
+    )
 
 
 @pytest.mark.parametrize(("n", "k"), [(2048, 512), (512, 1024)])
