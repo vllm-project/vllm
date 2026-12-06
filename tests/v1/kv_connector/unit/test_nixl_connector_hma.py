@@ -478,7 +478,7 @@ def test_region_pull_completion_report_waits_for_post_processing(
     backing = torch.full((4, 3, 8), 7, dtype=torch.uint8)
     caches = {"host": backing[:, 1], "indexer": backing[:, 2]}
     worker.device_kv_caches = caches
-    worker.region_names = list(caches)
+    worker.region_members = [[name] for name in caches]
     worker.kv_caches_base_addr = {"D": {0: [c.data_ptr() for c in caches.values()]}}
     worker.region_num_blocks = [4, 4]
     worker.block_len_per_layer = [8, 8]
@@ -490,7 +490,6 @@ def test_region_pull_completion_report_waits_for_post_processing(
             local_physical_block_ids=[[1, 2], [0, 1]],
             tp_size=1,
             remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
-            region_blocks_to_zero=[[2], [1]],
         )
     }
     worker._get_new_notifs = MagicMock(return_value=set())
