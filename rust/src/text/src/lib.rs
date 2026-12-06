@@ -54,8 +54,9 @@ pub struct TextRequestProcessor {
     /// and sampling hints.
     backend: DynTextBackend,
     /// Runtime context window size reported by the engine startup handshake.
-    /// Render-only frontends supply the downstream engine's effective value.
-    max_model_len: u32,
+    /// Render-only frontends supply the downstream engine's effective value,
+    /// or `None` when it is not configured.
+    max_model_len: Option<u32>,
     /// Maximum number of top log probabilities accepted by this text facade.
     max_logprobs: i32,
     /// Backend that compiles every structured-output constraint.
@@ -63,8 +64,9 @@ pub struct TextRequestProcessor {
 }
 
 impl TextRequestProcessor {
-    /// Create a processor with the effective model context length.
-    pub fn new(backend: DynTextBackend, max_model_len: u32) -> Self {
+    /// Create a processor with the effective model context length, or `None`
+    /// when it is unknown.
+    pub fn new(backend: DynTextBackend, max_model_len: Option<u32>) -> Self {
         Self {
             backend,
             max_model_len,
@@ -103,9 +105,10 @@ impl TextRequestProcessor {
         self.backend.has_tokenizer()
     }
 
-    /// Return the effective model context length.
+    /// Return the effective model context length, or `u32::MAX` when it is
+    /// unknown, which skips the length checks.
     pub fn max_model_len(&self) -> u32 {
-        self.max_model_len
+        self.max_model_len.unwrap_or(u32::MAX)
     }
 
     fn prepare_prompt_tokens(
@@ -178,7 +181,7 @@ impl TextRequestProcessor {
         let tokenizer = self.backend.tokenizer();
         let sampling_hints = self.backend.sampling_hints()?;
         let sampling_limits = SamplingLimits {
-            max_model_len: self.max_model_len,
+            max_model_len: self.max_model_len(),
             max_logprobs: self.max_logprobs,
             model_vocab_size: self.backend.model_vocab_size(),
             tokenizer_vocab_size: self.backend.tokenizer_vocab_size(),
@@ -225,7 +228,7 @@ impl TextLlm {
 
         Self {
             llm,
-            processor: TextRequestProcessor::new(backend, max_model_len),
+            processor: TextRequestProcessor::new(backend, Some(max_model_len)),
             served_model_name,
         }
     }
@@ -428,7 +431,7 @@ mod tests {
 
     #[test]
     fn tokenizerless_backend_prepares_token_id_prompts_only() {
-        let processor = TextRequestProcessor::new(Arc::new(TokenizerlessTextBackend), 64);
+        let processor = TextRequestProcessor::new(Arc::new(TokenizerlessTextBackend), Some(64));
         let token_ids = || TextRequest {
             prompt: Prompt::TokenIds(vec![1, 2, 99]),
             ..TextRequest::for_test()
@@ -504,7 +507,7 @@ mod tests {
 
     #[test]
     fn tokenize_and_prepare_apply_the_same_prompt_truncation() {
-        let processor = TextRequestProcessor::new(Arc::new(TestTextBackend), 10);
+        let processor = TextRequestProcessor::new(Arc::new(TestTextBackend), Some(10));
         let request = TextRequest {
             prompt: Prompt::TokenIds(vec![1, 2, 3, 4, 5]),
             prompt_truncation: Some(PromptTruncation {
@@ -527,7 +530,7 @@ mod tests {
     /// the request as too long.
     #[test]
     fn auto_truncation_leaves_one_output_token() {
-        let processor = TextRequestProcessor::new(Arc::new(TestTextBackend), 10);
+        let processor = TextRequestProcessor::new(Arc::new(TestTextBackend), Some(10));
         for max_tokens in [None, Some(5)] {
             let request = TextRequest {
                 prompt: Prompt::TokenIds((0..15).collect()),

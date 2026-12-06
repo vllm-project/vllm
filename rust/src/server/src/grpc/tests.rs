@@ -3430,7 +3430,7 @@ fn render_state_with(backend: FakeRenderBackend) -> RenderState {
         model: "Qwen/Qwen3-0.6B".to_string(),
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: Some(1024),
-        text: TextRequestProcessor::new(backend.clone(), 1024),
+        text: TextRequestProcessor::new(backend.clone(), Some(1024)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
     }
@@ -3554,6 +3554,48 @@ async fn render_chat_truncates_prompt() {
 
     assert_eq!(left.prompt_token_ids, render_token_ids("ant:"));
     assert_eq!(right.prompt_token_ids, render_token_ids("user"));
+}
+
+/// `input_budget` keeps `max_model_len - 1` prompt tokens, so a render server
+/// started without `--max-model-len` rejects it. A fixed count needs no
+/// context length.
+#[tokio::test]
+async fn render_chat_input_budget_needs_max_model_len() {
+    use pb::prompt_truncation::Limit;
+
+    let truncated = |limit| pb::ChatRequest {
+        truncation: Some(pb::PromptTruncation {
+            limit: Some(limit),
+            side: pb::prompt_truncation::Side::Left as i32,
+        }),
+        ..weather_chat_request()
+    };
+    let service = |max_model_len| {
+        RenderServiceImpl::new(Arc::new(RenderState {
+            max_model_len,
+            text: TextRequestProcessor::new(Arc::new(FakeRenderBackend::default()), max_model_len),
+            ..render_state()
+        }))
+    };
+
+    let status = service(None)
+        .render_chat(tonic::Request::new(pb::RenderChatRequest {
+            chat: Some(truncated(Limit::InputBudget(()))),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("input_budget needs max_model_len");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        status.message(),
+        "truncate_prompt_tokens=-1 needs max_model_len, which is unknown when `--max-model-len` \
+         is not set"
+    );
+
+    let fixed = render_chat(&service(None), truncated(Limit::MaxTokens(4))).await;
+    assert_eq!(fixed.prompt_token_ids, render_token_ids("ant:"));
+    let input_budget = render_chat(&service(Some(5)), truncated(Limit::InputBudget(()))).await;
+    assert_eq!(input_budget.prompt_token_ids, render_token_ids("ant:"));
 }
 
 /// Without a parser-built grammar, the constraint comes back as sent.
@@ -3802,7 +3844,7 @@ fn multimodal_render_service() -> RenderServiceImpl<RenderState> {
         model_info: qwen_multimodal_model_info(Default::default()),
     });
     RenderServiceImpl::new(Arc::new(RenderState {
-        text: TextRequestProcessor::new(backend.clone(), 1024),
+        text: TextRequestProcessor::new(backend.clone(), Some(1024)),
         chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
         ..render_state()
     }))

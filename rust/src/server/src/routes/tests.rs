@@ -880,7 +880,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         model: "backend-model".to_string(),
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len,
-        text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
+        text: TextRequestProcessor::new(backend.clone(), max_model_len),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
     }
@@ -2740,6 +2740,55 @@ async fn render_list_models_reports_configured_max_model_len() {
     }
 }
 
+/// `truncate_prompt_tokens=-1` keeps `max_model_len - 1` prompt tokens, so a
+/// render server started without `--max-model-len` rejects it. A fixed count
+/// needs no context length.
+#[tokio::test]
+async fn render_auto_truncation_needs_max_model_len() {
+    let mut results = Vec::new();
+    for (max_model_len, truncate_prompt_tokens) in [(None, -1), (None, 2), (Some(4), -1)] {
+        let mut app = test_render_app_with_max_model_len(max_model_len);
+        for (path, body) in [
+            (
+                "/v1/chat/completions/render",
+                json!({
+                    "model": "render-model",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "truncate_prompt_tokens": truncate_prompt_tokens,
+                }),
+            ),
+            (
+                "/v1/completions/render",
+                json!({
+                    "model": "render-model",
+                    "prompt": "hello",
+                    "max_tokens": 1,
+                    "truncate_prompt_tokens": truncate_prompt_tokens,
+                }),
+            ),
+        ] {
+            let (status, json) = post_json(&mut app, path, body).await;
+            let summary = if status == StatusCode::OK {
+                // Chat render returns one generate request, completions a list.
+                json.get("token_ids").unwrap_or(&json[0]["token_ids"]).to_string()
+            } else {
+                json["error"].to_string()
+            };
+            results.push(format!(
+                "{max_model_len:?} {path} {truncate_prompt_tokens} -> {status} {summary}"
+            ));
+        }
+    }
+    expect_test::expect![[r#"
+        None /v1/chat/completions/render -1 -> 400 Bad Request {"message":"truncate_prompt_tokens=-1 needs max_model_len, which is unknown when `--max-model-len` is not set","type":"BadRequestError","param":"truncate_prompt_tokens","code":400}
+        None /v1/completions/render -1 -> 400 Bad Request {"message":"truncate_prompt_tokens=-1 needs max_model_len, which is unknown when `--max-model-len` is not set","type":"BadRequestError","param":"truncate_prompt_tokens","code":400}
+        None /v1/chat/completions/render 2 -> 200 OK [116,58]
+        None /v1/completions/render 2 -> 200 OK [108,111]
+        Some(4) /v1/chat/completions/render -1 -> 200 OK [110,116,58]
+        Some(4) /v1/completions/render -1 -> 200 OK [108,108,111]"#]]
+    .assert_eq(&results.join("\n"));
+}
+
 /// Like Python, render accepts a LoRA adapter name as the model and passes it
 /// through to the generate request; `/v1/models` lists the adapter.
 #[tokio::test]
@@ -2902,7 +2951,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         model: "backend-model".to_string(),
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: Some(128),
-        text: TextRequestProcessor::new(backend.clone(), 128),
+        text: TextRequestProcessor::new(backend.clone(), Some(128)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
     }))
@@ -3082,7 +3131,7 @@ async fn render_chat_classifies_renderer_errors_by_fault() {
             FailingRenderer(error),
         )));
         let mut app = build_render_router(Arc::new(RenderState {
-            text: TextRequestProcessor::new(backend.clone(), 128),
+            text: TextRequestProcessor::new(backend.clone(), Some(128)),
             chat: ChatRequestProcessor::new(backend, None, None),
             ..test_render_state(Some(128))
         }));
@@ -3203,7 +3252,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             model: "glm-test".into(),
             served_model_names: ServedModelNames::new(vec!["glm-test".into()]),
             max_model_len: Some(4096),
-            text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), 4096),
+            text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), Some(4096)),
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
@@ -6340,7 +6389,7 @@ fn multimodal_render_app() -> axum::Router {
         qwen_multimodal_model_info(),
     ));
     build_render_router(Arc::new(RenderState {
-        text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+        text: TextRequestProcessor::new(backend.clone(), None),
         chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
         ..test_render_state(None)
     }))
@@ -6361,7 +6410,7 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
             qwen_multimodal_model_info_with_options(Default::default(), kwargs),
         ));
         let mut app = build_render_router(Arc::new(RenderState {
-            text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+            text: TextRequestProcessor::new(backend.clone(), None),
             chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
             ..test_render_state(None)
         }));
@@ -7216,7 +7265,7 @@ async fn chat_rejects_media_the_template_renders_no_placeholder_for() {
         chat,
     )));
     let render_app = build_render_router(Arc::new(RenderState {
-        text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+        text: TextRequestProcessor::new(backend.clone(), None),
         chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
         ..test_render_state(None)
     }));

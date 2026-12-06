@@ -235,6 +235,7 @@ pub struct RenderArgs {
     chat_template_content_format: ChatTemplateContentFormatOption,
     /// Maximum model context length used for request validation. When not set,
     /// prompt-length validation is skipped and the engine enforces its own limit in later stage.
+    /// Requests with `truncate_prompt_tokens=-1` need it.
     /// Set it to the engine's for multimodal models: some image processors size
     /// images to fit it.
     #[arg(long)]
