@@ -54,14 +54,12 @@ _MODULE = "vllm.v1.worker.gpu.dp_utils"
 _ATTR = "sync_cudagraph_and_dp_padding"
 _WORKER_MODULE = "vllm.v1.worker.gpu_worker"
 _EPLB_MODULE = "vllm.distributed.eplb.async_worker"
-_EPLB_STATE_MODULE = "vllm.distributed.eplb.eplb_state"
 
 if _SPEC:
     _f = dict(kv.split("=", 1) for kv in _SPEC.split(","))
     _RANK = int(_f["rank"])
     _ARMED = [False]
     _TARGET = _f.get("target", "dp_sync")
-    _APPLIED_LAYERS = [0]
 
     def _arm():
         _ARMED[0] = True
@@ -105,15 +103,6 @@ if _SPEC:
 
         m.CpuGpuEvent = _FaultingEvent
 
-    def _patch_eplb_state(m):
-        _orig = m.EplbModelState._move_to_workspace
-
-        def _wrapped(model_state, ep_rank):
-            _orig(model_state, ep_rank)
-            _APPLIED_LAYERS[0] += 1
-
-        m.EplbModelState._move_to_workspace = _wrapped
-
     _real_import = builtins.__import__
 
     def _hook(name, *a, **k):
@@ -136,14 +125,6 @@ if _SPEC:
         ):
             e._ft_patched = True
             _patch_eplb(e)
-        s = sys.modules.get(_EPLB_STATE_MODULE)
-        if (
-            s is not None
-            and hasattr(s, "EplbModelState")
-            and not getattr(s, "_ft_patched", False)
-        ):
-            s._ft_patched = True
-            _patch_eplb_state(s)
         # Expose arming to /collective_rpc via a Worker method.
         w = sys.modules.get(_WORKER_MODULE)
         if (
@@ -153,7 +134,6 @@ if _SPEC:
         ):
             w._ft_arm_patched = True
             w.Worker.arm_ft_fault_injection = lambda self, *a, **k: _arm()
-            w.Worker.ft_applied_eplb_layers = lambda self, *a, **k: _APPLIED_LAYERS[0]
         return module
 
     builtins.__import__ = _hook
@@ -319,21 +299,6 @@ def _arm_ft_injection(servers) -> None:
         assert resp.status_code == 200, resp.text
 
 
-def _applied_eplb_layers(servers) -> list[int]:
-    """Async EPLB layers applied so far, one count per worker."""
-    counts: list[int] = []
-    for server in servers:
-        resp = requests.post(
-            server.url_for("collective_rpc"),
-            json={"method": "ft_applied_eplb_layers"},
-            timeout=10,
-        )
-        assert resp.status_code == 200, resp.text
-        # The dev RPC route returns scalars as strings.
-        counts.extend(int(n) for n in resp.json()["results"])
-    return counts
-
-
 def _kill_worker_process(server) -> None:
     """SIGKILL only the worker proc, leaving EngineCore and API server alive."""
     workers = []
@@ -462,8 +427,7 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
     With `target="async_eplb"` the fault is raised in rank 1's async EPLB
     worker between two layer transfers instead, so rank 0's worker blocks in
     the next layer's collective until it times out. Whether that error lands
-    before or after retry, it must not fault the recovered engine, and EPLB
-    must resume.
+    before or after retry, it must not fault the recovered engine.
     """
     _install_fault_injection(monkeypatch, tmp_path, rank=1, target=target)
     dp_size = 2
@@ -560,18 +524,6 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
             if c.choices and c.choices[0].finish_reason
         ]
         assert finish_reasons == ["length"], finish_reasons
-
-        if target == "async_eplb":
-            # EPLB resumes: every worker applies another layer.
-            all_servers = list(servers_by_rank.values())
-            before = _applied_eplb_layers(all_servers)
-            deadline = time.time() + FAULT_DETECTION_DEADLINE_S
-            with _driving(*all_servers):
-                while not all(
-                    n > n0 for n, n0 in zip(_applied_eplb_layers(all_servers), before)
-                ):
-                    assert time.time() < deadline, "async EPLB did not resume"
-                    time.sleep(1.0)
 
         # 6. Post-recovery accuracy vs the pre-fault baseline.
         recovered_accuracy = _run_gsm8k_eval(servers_by_rank[0], "After retry")

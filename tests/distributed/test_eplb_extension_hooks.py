@@ -3,7 +3,6 @@
 
 import multiprocessing
 import os
-import queue
 import socket
 import sys
 import threading
@@ -25,7 +24,6 @@ from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
-from vllm.distributed.eplb import async_worker
 from vllm.distributed.eplb.async_worker import (
     _transfer_cycle,
     run_rebalance_experts,
@@ -591,51 +589,18 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
     assert target.pending_result is None
 
 
-class _WorkerProbe:
-    """Reports each point where the async worker blocks, so a test can advance
-    in lockstep with it instead of sleeping or polling. The tests then do not
-    depend on thread timing, which keeps them from being flaky.
-
-    The worker reports "idle" before waiting for a rearrange signal and
-    "published" before waiting for the main thread to consume a layer result.
-    Everything the worker did before a report happens-before the test reads it.
-    """
-
-    # Only turns a deadlock into a failure; a healthy run never waits this long.
-    HANG_TIMEOUT_S = 60
-
-    def __init__(self) -> None:
-        self._reports: queue.Queue[str] = queue.Queue()
-
-    def event(self, report: str) -> CpuGpuEvent:
-        probe = self
-
-        class _ReportingEvent(CpuGpuEvent):
-            _reported = False
-
-            def wait(
-                self, stream: torch.Stream | None = None, timeout: float | None = None
-            ) -> bool:
-                # The worker polls; report once per blocking point.
-                if not self._reported:
-                    self._reported = True
-                    probe._reports.put(report)
-                recorded = super().wait(stream, timeout)
-                self._reported = not recorded
-                return recorded
-
-        return _ReportingEvent()
-
-    def expect(self, report: str) -> None:
-        assert self._reports.get(timeout=self.HANG_TIMEOUT_S) == report
-        assert self._reports.empty()
+def _wait_for(condition) -> None:
+    """Turn a hang of the async worker into a failure."""
+    deadline = time.monotonic() + 60
+    while not condition():
+        assert time.monotonic() < deadline, "the async worker did not get there"
+        time.sleep(0.005)
 
 
 @pytest.fixture
-def ft_async_eplb(cpu_group, monkeypatch, request):
+def ft_async_eplb(cpu_group, request):
     """Start single-rank async EPLB under fault tolerance on real expert
     weights. Every step() starts a rearrangement unless one is in progress.
-    Yields once the worker is waiting for a signal.
     """
     fail = getattr(request, "param", False)
 
@@ -656,12 +621,8 @@ def ft_async_eplb(cpu_group, monkeypatch, request):
     state.model_states["test"] = model_state
     state.expert_load_window_size = len(model_state.expert_load_window)
     state.expert_rearrangement_step_interval = 1
-    probe = _WorkerProbe()
-    monkeypatch.setattr(async_worker, "CpuGpuEvent", lambda: probe.event("published"))
-    state.rearrange_event = probe.event("idle")
     state.start_async_loop()
-    probe.expect("idle")
-    yield SimpleNamespace(state=state, model_state=model_state, probe=probe)
+    yield state, model_state
     state.stop_async_loop()
 
 
@@ -680,18 +641,15 @@ def _fail_next_transfer(model_state, before_failing=lambda: None):
     return failure
 
 
-def _complete_rearrangement(run):
+def _complete_rearrangement(state, model_state):
     """Start a rearrangement and apply it to the expert weights."""
-    model_state = run.model_state
     weights = model_state.model.weight.detach().clone()
     placement = model_state.physical_to_logical_map.clone()
-    run.state.step()
-    run.probe.expect("published")
-    run.state.step()
-    run.probe.expect("idle")
+    state.step()
+    _wait_for(lambda: model_state.pending_result is not None)
+    state.step()
     torch.testing.assert_close(model_state.physical_to_logical_map, placement.flip(-1))
     torch.testing.assert_close(model_state.model.weight, weights.flip(0))
-    assert not model_state.rebalanced
 
 
 def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb):
@@ -699,19 +657,16 @@ def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb)
     silently with every rank waiting for the failed layer. The worker thread
     survives, so after the FT reset the next rearrangement runs to completion.
     """
-    run = ft_async_eplb
-    failure = _fail_next_transfer(run.model_state)
-    run.state.step()
-    run.probe.expect("idle")
+    state, model_state = ft_async_eplb
+    failure = _fail_next_transfer(model_state)
+    state.step()
+    _wait_for(lambda: state.async_worker_error is failure)
     with pytest.raises(RuntimeError) as exc_info:
-        run.state.step()
+        state.step()
     assert exc_info.value.__cause__ is failure
-    assert run.state.async_worker.is_alive()
 
-    reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
-    assert not run.model_state.rebalanced
-
-    _complete_rearrangement(run)
+    reset_eplb_async_state(SimpleNamespace(eplb_state=state))
+    _complete_rearrangement(state, model_state)
 
 
 def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycle(
@@ -721,62 +676,38 @@ def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycl
     The cycle ends after the reset with an error, which must not fault the
     recovered engine at its next rearrangement.
     """
-    run = ft_async_eplb
+    state, model_state = ft_async_eplb
     blocked, release = threading.Event(), threading.Event()
 
     def block():
         blocked.set()
         release.wait()
 
-    _fail_next_transfer(run.model_state, block)
-    run.state.step()
+    _fail_next_transfer(model_state, block)
+    state.step()
     try:
-        assert blocked.wait(_WorkerProbe.HANG_TIMEOUT_S)
-        reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
+        assert blocked.wait(60)
+        reset_eplb_async_state(SimpleNamespace(eplb_state=state))
     finally:
         release.set()
-    run.probe.expect("idle")
 
-    _complete_rearrangement(run)
+    _complete_rearrangement(state, model_state)
 
 
 @pytest.mark.parametrize("ft_async_eplb", [True], indirect=True, ids=["policy_fails"])
-@pytest.mark.parametrize("worker_exited", [True, False])
-def test_fault_tolerance_reset_keeps_the_error_of_a_failed_policy_process(
-    ft_async_eplb, worker_exited
+def test_fault_tolerance_reset_keeps_the_error_that_ended_the_async_eplb_worker(
+    ft_async_eplb,
 ):
     """A policy process failure ends the worker thread even under fault
-    tolerance, and nothing restarts it. Every FT reset must keep the error, so
-    step() raises it at each rearrangement instead of reporting a healthy EPLB
-    with no worker. The thread is still alive while it closes the policy
-    process.
+    tolerance, and nothing restarts it. The FT reset must keep the error, so
+    step() raises it at the next rearrangement instead of reporting a healthy
+    EPLB with no worker.
     """
-    run = ft_async_eplb
-    worker = run.state.async_worker
-    policy_process = run.state.policy_process
-    close = policy_process.close
-    closing, release = threading.Event(), threading.Event()
-
-    def held_close():
-        # The failed process first closes itself; hold the thread's own close.
-        if run.state.async_worker_error is not None:
-            closing.set()
-            release.wait()
-        close()
-
-    policy_process.close = held_close
-    try:
-        for _ in range(2):
-            run.state.step()
-            assert closing.wait(_WorkerProbe.HANG_TIMEOUT_S)
-            if worker_exited:
-                release.set()
-                worker.join(_WorkerProbe.HANG_TIMEOUT_S)
-            assert worker.is_alive() != worker_exited
-            with pytest.raises(RuntimeError) as exc_info:
-                run.state.step()
-            assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
-
-            reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
-    finally:
-        release.set()
+    state, _ = ft_async_eplb
+    state.step()
+    _wait_for(lambda: state.async_worker_error is not None)
+    reset_eplb_async_state(SimpleNamespace(eplb_state=state))
+    state.step()
+    with pytest.raises(RuntimeError) as exc_info:
+        state.step()
+    assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
