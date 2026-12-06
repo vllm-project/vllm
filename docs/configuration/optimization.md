@@ -424,6 +424,44 @@ vllm serve Qwen/Qwen2.5-VL-3B-Instruct --api-server-count 4 -dp 2
 
     This does not impact [multi-modal processor caching](#processor-caching).
 
+### Resizing Images Before Sending
+
+Processors such as Qwen2-VL's resize every image to a target size derived from `max_pixels`.
+For large inputs (e.g. document scans of 5-20 MP) this resize runs on the CPU of the API
+server and can leave the GPU idle. If the sender resizes each image to exactly the size the
+processor would pick, the processor's own resize does nothing and the input to the model does not change.
+
+The target size and the resize op must both match the processor. Otherwise the image is
+resampled twice and accuracy can shift. For the Qwen2-VL family (torchvision backend):
+
+```python
+import numpy as np
+import torch
+from PIL import Image
+from torchvision.transforms.v2 import functional as tvF
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+
+
+def resize_like_processor(processor, image: Image.Image, max_pixels: int) -> Image.Image:
+    ip = processor.image_processor
+    h, w = smart_resize(
+        image.height,
+        image.width,
+        factor=ip.patch_size * ip.merge_size,
+        min_pixels=ip.size["shortest_edge"],
+        max_pixels=max_pixels,
+    )
+    if (h, w) == (image.height, image.width):
+        return image
+    t = torch.from_numpy(np.asarray(image.convert("RGB"))).permute(2, 0, 1).contiguous()
+    t = tvF.resize(t, [h, w], interpolation=tvF.InterpolationMode.BICUBIC, antialias=True)
+    return Image.fromarray(t.permute(1, 2, 0).numpy())
+```
+
+Pass the same `max_pixels` here and in `mm_processor_kwargs`. With this helper, `pixel_values`
+are bit-identical to those of the unresized image. Resizing with another library or kernel
+(e.g. Pillow's bicubic) to the same size is not identical.
+
 ## Multi-Modal Caching
 
 Multi-modal caching avoids repeated transfer or processing of the same multi-modal data,
