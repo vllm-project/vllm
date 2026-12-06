@@ -31,7 +31,7 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     record_metadata_for_reloading,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.utils import get_live_param, replace_parameter, set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -118,7 +118,7 @@ def test_rotates_weight_once_and_input_on_apply():
     torch.testing.assert_close(method.apply(layer, x), x @ w.T, rtol=1e-4, atol=1e-4)
 
 
-def test_checkpoint_rotation_is_checked_and_dropped():
+def test_checkpoint_rotation_is_checked_and_retired():
     layer, method = _make_layer(rotate_weight=False)
     set_random_seed(0)
     w = torch.randn(16, 128)
@@ -130,7 +130,8 @@ def test_checkpoint_rotation_is_checked_and_dropped():
 
     method.process_weights_after_loading(layer)
 
-    assert not hasattr(layer, "input_rotation")
+    assert layer.input_rotation.retired
+    assert get_live_param(layer, "input_rotation") is None
     torch.testing.assert_close(method.apply(layer, x), x @ w.T, rtol=1e-4, atol=1e-4)
 
 
@@ -180,7 +181,11 @@ def test_layerwise_reload(rotate_weight: bool, default_vllm_config):
     finalize_layerwise_reload(model, default_vllm_config.model_config)
 
     assert layer.weight is weight
-    assert not hasattr(layer, "input_rotation")
+    if rotate_weight:
+        assert not hasattr(layer, "input_rotation")
+    else:
+        assert layer.input_rotation.retired
+        assert get_live_param(layer, "input_rotation") is None
     torch.testing.assert_close(layer.weight, block_hadamard_rotate(w, h))
     torch.testing.assert_close(method.apply(layer, x), x @ w.T, rtol=1e-4, atol=1e-4)
 
