@@ -665,9 +665,11 @@ class ModelCase:
     # the on-disk FlashInfer autotune cache, and the restart engine reuses it
     # (needs SM90+/FlashInfer).
     check_flashinfer_cache: bool = False
+    # Assert warm and restart runs retain >= 99% of the cold run's KV blocks.
+    check_kv_blocks: bool = True
 
 
-def generate(
+def generate_with_blocks(
     vllm_runner,
     case: ModelCase,
     socket_dir: str | None,
@@ -686,7 +688,19 @@ def generate(
         **case.llm_kwargs,
     ) as llm:
         sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
-        return llm.generate(case.prompts, sampling_params, images=case.images)
+        outputs = llm.generate(case.prompts, sampling_params, images=case.images)
+        num_gpu_blocks = llm.llm.llm_engine.vllm_config.cache_config.num_gpu_blocks
+        assert num_gpu_blocks is not None and num_gpu_blocks > 0
+        return outputs, num_gpu_blocks
+
+
+def generate(
+    vllm_runner,
+    case: ModelCase,
+    socket_dir: str | None,
+    fallback: bool,
+):
+    return generate_with_blocks(vllm_runner, case, socket_dir, fallback)[0]
 
 
 # Both hybrid-recurrent models need chunked prefill for their mamba-style
@@ -773,6 +787,9 @@ QWEN_MTP_CASE = ModelCase(
         "--speculative-config",
         '{"method": "mtp", "num_speculative_tokens": 1}',
     ],
+    # TODO(#54201): at PP=1 the standalone draft daemon retains unused
+    # embed_tokens, shrinking warm KV blocks by ~2%.
+    check_kv_blocks=False,
 )
 
 # The engine builds the draft as the only pipeline stage on the last PP rank;
@@ -781,6 +798,7 @@ QWEN_MTP_PP2_CASE = replace(
     QWEN_MTP_CASE,
     llm_kwargs={**QWEN_MTP_CASE.llm_kwargs, "pipeline_parallel_size": 2},
     daemon_args=[*QWEN_MTP_CASE.daemon_args, "--pipeline-parallel-size", "2"],
+    check_kv_blocks=True,
 )
 
 
@@ -791,6 +809,9 @@ DSV2_EP_CASE = ModelCase(
         tensor_parallel_size=2,
         enable_expert_parallel=True,
         dtype="bfloat16",
+        # Bound KV by budget rather than raw free memory, which includes the
+        # daemon's own CUDA context overhead.
+        gpu_memory_utilization=0.85,
         enforce_eager=True,
         max_model_len=1024,
     ),
@@ -1104,6 +1125,63 @@ def test_ipc_cache_cold_start_and_warm_restart_pp2_mtp(vllm_runner, tmp_path):
     run_cold_start_and_warm_restart(vllm_runner, QWEN_MTP_PP2_CASE, tmp_path)
 
 
+def _greedy_completions(model: str, serve_args: list[str]) -> list[str]:
+    from tests.utils import RemoteOpenAIServer
+
+    with RemoteOpenAIServer(model, serve_args) as server:
+        client = server.get_client()
+        return [
+            client.completions.create(
+                model=model, prompt=prompt, max_tokens=16, temperature=0
+            )
+            .choices[0]
+            .text
+            for prompt in DSV2_EP_CASE.prompts
+        ]
+
+
+@pytest.mark.distributed(num_gpus=2)
+def test_ipc_cache_warm_start_dp2_ep():
+    """Each DP rank maps its own expert shard from its local daemon."""
+    model = DSV2_EP_CASE.model
+    serve_args = [
+        "--data-parallel-size",
+        "2",
+        "--enable-expert-parallel",
+        "--dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--max-model-len",
+        "1024",
+        "--enforce-eager",
+    ]
+    baseline = _greedy_completions(model, serve_args)
+    assert all(baseline)
+
+    daemon_args = [
+        "--data-parallel-size",
+        "2",
+        "--data-parallel-size-local",
+        "2",
+        *DSV2_EP_CASE.daemon_args,
+    ]
+    with WeightCacheDaemon(model, tp_size=1, extra_args=daemon_args) as d:
+        d.wait_until_ready()
+        loader_config = json.dumps({"socket_dir": d.socket_dir, "fallback": False})
+        warm = _greedy_completions(
+            model,
+            [
+                *serve_args,
+                "--load-format",
+                "ipc_cache",
+                "--model-loader-extra-config",
+                loader_config,
+            ],
+        )
+    assert warm == baseline
+
+
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=2)
 def test_d2d_warmup_cache_seeding(vllm_runner, tmp_path):
@@ -1281,7 +1359,9 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
 
     # Cold start: no daemon is serving, so the loader falls back to disk.
     with tempfile.TemporaryDirectory(prefix="vllm_ipc_empty_") as empty_socket_dir:
-        cold_outputs = generate(vllm_runner, case, empty_socket_dir, fallback=True)
+        cold_outputs, cold_blocks = generate_with_blocks(
+            vllm_runner, case, empty_socket_dir, fallback=True
+        )
 
     if case.check_flashinfer_cache:
         # The baseline engine already wrote its own (LLM_CLASS-keyed) table.
@@ -1297,7 +1377,9 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
             # Draft daemons serve only the GPUs of the last pipeline stage.
             num_draft_sockets = len(list(Path(d.socket_dir).glob("*_draft.sock")))
             assert num_draft_sockets == case.llm_kwargs.get("tensor_parallel_size", 1)
-        warm_outputs = generate(vllm_runner, case, d.socket_dir, fallback=False)
+        warm_outputs, warm_blocks = generate_with_blocks(
+            vllm_runner, case, d.socket_dir, fallback=False
+        )
         if case.check_flashinfer_cache:
             # Each daemon tunes before its ready report; exactly one new file
             # (their OPENAI_API_SERVER-keyed table) must appear.
@@ -1309,7 +1391,9 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
         # Warm restart: a second engine lifetime against the same daemon.
         if case.check_flashinfer_cache:
             capfd.readouterr()  # drain: the assertion reads the increment
-        restart_outputs = generate(vllm_runner, case, d.socket_dir, fallback=False)
+        restart_outputs, restart_blocks = generate_with_blocks(
+            vllm_runner, case, d.socket_dir, fallback=False
+        )
         if case.check_flashinfer_cache:
             # The restart's EngineCore subprocess inherits pytest's fds; the
             # flashinfer autotuner logs "[Autotuner]: Loaded N configs from
@@ -1325,6 +1409,12 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
     assert cold_outputs == baseline_outputs
     assert warm_outputs == baseline_outputs
     assert restart_outputs == baseline_outputs
+    if case.check_kv_blocks:
+        # Mapped weights must not shrink the KV cache. Compare against the cold
+        # fallback run rather than baseline, which may compile JIT kernels while
+        # profiling memory.
+        for blocks in (warm_blocks, restart_blocks):
+            assert blocks >= 0.99 * cold_blocks, (blocks, cold_blocks)
 
 
 def _parallel_config(*, tp=1, pp=1, dp=1, dp_local=1, dp_rank=0, nnodes=1, node_rank=0):
