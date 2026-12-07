@@ -560,13 +560,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if not self._finish_request(req_context):
             return
         request = self._fetching.pop(req_context.req_id, None)
-        source = (
-            None
-            if req_context.abort_immediately
-            else _parse_source(req_context.kv_transfer_params)
-        )
-        if source is not None:
-            source = request.source if request is not None else None
+        source = request.source if request is not None else None
+        if req_context.abort_immediately:
+            marker_source = _parse_source(req_context.kv_transfer_params)
+            if marker_source is not None and not marker_source.do_probe:
+                owner_key = (marker_source.peer_id, marker_source.kv_request_id)
+                if owner_key not in self._source_owners:
+                    marker_session = self._sessions.get(marker_source.peer_id)
+                    if marker_session is not None:
+                        marker_session.finish_request(
+                            marker_source.kv_request_id, notify_peer=True
+                        )
         dest = _parse_dest(req_context.kv_transfer_params)
         source_id = source.kv_request_id if source is not None else None
         dest_id = dest.kv_request_id if dest is not None else None

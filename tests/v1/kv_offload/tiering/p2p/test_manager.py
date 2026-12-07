@@ -506,9 +506,40 @@ class TestSourceOwnership:
         assert mgr._source_owners == {}
         assert "shared" in mgr._failed_req_ids
 
-    def test_abort_cleanup_cannot_release_live_owner(self):
+    @pytest.mark.parametrize(
+        ("params_factory", "notifies_peer"),
+        [
+            pytest.param(_remote_prefiller_kv_params, True, id="pd"),
+            pytest.param(_remote_kv_source_kv_params, False, id="symmetric"),
+        ],
+    )
+    def test_abort_cleanup_only_notifies_prefiller_without_live_owner(
+        self, params_factory, notifies_peer
+    ):
         mgr, session = self._manager_with_session()
-        params = _remote_kv_source_kv_params(kv_request_id="shared")
+        params = params_factory(kv_request_id="shared")
+        cleanup = _req_context(
+            params,
+            req_id="cleanup",
+            abort_immediately=True,
+        )
+
+        mgr.on_new_request(cleanup)
+        mgr.on_request_finished(cleanup)
+
+        assert mgr._source_owners == {}
+        expected = ["shared"] if notifies_peer else []
+        assert session.finishes == expected
+        assert session.notify_finishes == expected
+
+    @pytest.mark.parametrize(
+        "params_factory",
+        [_remote_prefiller_kv_params, _remote_kv_source_kv_params],
+        ids=["pd", "symmetric"],
+    )
+    def test_abort_cleanup_cannot_release_live_owner(self, params_factory):
+        mgr, session = self._manager_with_session()
+        params = params_factory(kv_request_id="shared")
         owner = _req_context(params, req_id="owner")
         cleanup = _req_context(
             params,
