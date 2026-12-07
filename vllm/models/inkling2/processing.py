@@ -46,9 +46,8 @@ IMAGE_PLACEHOLDER = "<|content_image|>"
 IMAGE_PAD_ID = 200054
 
 PATCH_SIZE = 40
-# Dummy (profiling) images are at most this many pixels per side (4096px max
-# optimal native image dimension on the Inkling 2 model card).
-MAX_DUMMY_IMAGE_SIDE = 4096
+# Dummy (profiling) images are at most this many pixels per side.
+MAX_DUMMY_IMAGE_SIDE = 2048
 
 ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray
 
