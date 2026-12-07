@@ -181,6 +181,29 @@ def test_scores_match_residual_stream(vllm_runner, probe, llm_kwargs):
             0.5,
             id="mtp",
         ),
+        # The drafter reads its aux hidden states next to the monitor's.
+        pytest.param(
+            "Qwen/Qwen3-1.7B",
+            {
+                "method": "eagle3",
+                "model": "AngelSlim/Qwen3-1.7B_eagle3",
+                "num_speculative_tokens": 3,
+            },
+            0.5,
+            id="eagle3",
+        ),
+        pytest.param(
+            "Qwen/Qwen3-4B",
+            {
+                "method": "dflash",
+                "model": "z-lab/Qwen3-4B-DFlash-b16",
+                "num_speculative_tokens": 3,
+                # More drafts once one request finishes.
+                "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 1024, 2]],
+            },
+            0.8,
+            id="dflash_dynamic",
+        ),
     ],
 )
 def test_monitor_leaves_speculative_decoding_unchanged(
@@ -213,6 +236,8 @@ def test_monitor_leaves_speculative_decoding_unchanged(
             per_request_spec_decode_metrics="summary",
             max_model_len=512,
             gpu_memory_utilization=gpu_memory_utilization,
+            # For the hybrid, multimodal Qwen3.5; the Qwen3 models get vLLM's
+            # defaults.
             block_size=None,
             enable_chunked_prefill=None,
             limit_mm_per_prompt={"image": 0, "video": 0},
