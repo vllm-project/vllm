@@ -1044,6 +1044,42 @@ def gpu_platform(monkeypatch):
     )
 
 
+def _monitor_vllm_config(tmp_path, **kwargs):
+    """A VllmConfig with a monitor on a tiny target model, built offline."""
+    _save_checkpoint(tmp_path / "target")
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        architecture="linear",
+        tap_ids=["layer.1.input"],
+    )
+    return VllmConfig(
+        model_config=ModelConfig(str(tmp_path / "target"), skip_tokenizer_init=True),
+        activation_monitor_config=config,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (
+            # Without a backend, ParallelConfig needs two GPUs on CUDA hosts.
+            {
+                "parallel_config": ParallelConfig(
+                    pipeline_parallel_size=2, distributed_executor_backend="mp"
+                )
+            },
+            "pipeline parallelism",
+        ),
+    ],
+)
+def test_vllm_config_rejects_unsupported_setups(tmp_path, gpu_platform, kwargs, match):
+    """Fail before any worker starts or loads weights."""
+    with pytest.raises(NotImplementedError, match=match):
+        _monitor_vllm_config(tmp_path, **kwargs)
+
+
 def test_vllm_config_checks_monitor_with_speculative_config(tmp_path, gpu_platform):
     config = _write_probe(
         tmp_path,

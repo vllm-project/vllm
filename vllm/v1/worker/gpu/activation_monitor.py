@@ -76,10 +76,6 @@ def init_activation_monitor(
     """
     config = vllm_config.activation_monitor_config
     assert config is not None
-    if vllm_config.parallel_config.pipeline_parallel_size > 1:
-        raise NotImplementedError(
-            "Activation monitors do not support pipeline parallelism yet"
-        )
     if not supports_eagle3(model):
         raise ValueError(
             f"{type(model).__name__} does not expose aux hidden states, which "
