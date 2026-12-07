@@ -55,7 +55,6 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
@@ -2479,17 +2478,8 @@ def test_mamba_group_requires_block_zeroing():
     )
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=128))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    stage = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[new_kv_cache_group(["mamba"], mamba)],
-    )
-    config = kv_cache_planning._combine_kv_cache_configs(
-        get_kv_cache_config_builder(vllm_config),
-        vllm_config,
-        stage.kv_cache_groups,
-        [{"mamba": mamba_layer(mamba)}],
-        [stage],
+    config, _ = get_scheduler_kv_cache_config(
+        vllm_config, [{"mamba": mamba_layer(mamba)}], [2**20]
     )
 
     assert config.needs_kv_cache_zeroing

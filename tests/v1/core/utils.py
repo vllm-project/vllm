@@ -517,13 +517,18 @@ def get_kv_cache_configs(
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
 ) -> list[KVCacheConfig]:
-    """Each worker's config, without the whole model's groups and stages,
-    which have tests of their own."""
+    """Each worker's config, without the layout and the whole model's groups
+    and stages, which have tests of their own."""
     kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
         vllm_config, layer_configs, available_memory
     )
     return [
-        replace(config, global_kv_cache_groups=(), pipeline_stages=())
+        replace(
+            config,
+            kv_cache_layout=None,
+            global_kv_cache_groups=(),
+            pipeline_stages=(),
+        )
         for config in kv_cache_config.for_workers(
             layer_configs, worker_kv_cache_tensors
         )

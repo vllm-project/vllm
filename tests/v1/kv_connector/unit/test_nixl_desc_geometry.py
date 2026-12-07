@@ -67,7 +67,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
-    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -77,6 +76,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from .utils import (
+    as_pipeline_stage,
     as_single_stage,
     create_model_runner_output,
     create_request,
@@ -1116,21 +1116,11 @@ def _pp_stage_kv_cache_config(
 ) -> KVCacheConfig:
     """A PP stage worker's config of a model whose groups are `groups`; the
     stage holds the layers `tensors` place."""
-    layers = frozenset(name for tensor in tensors for name in tensor.layers)
-    stage = KVCacheStage(
-        bytes_per_block=sum(
-            group.for_layers(layers).page_size_bytes for group in groups
-        ),
-        layers=layers,
+    layers = {name for tensor in tensors for name in tensor.layers}
+    stage_groups = [group.for_layers(layers) for group in groups]
+    return as_pipeline_stage(
+        KVCacheConfig(num_blocks, tensors, stage_groups), groups, [layers]
     )
-    [kv_cache_config] = KVCacheConfig(
-        num_blocks,
-        [],
-        groups,
-        global_kv_cache_groups=tuple(groups),
-        pipeline_stages=(stage,),
-    ).for_workers([layers], [tensors])
-    return kv_cache_config
 
 
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes

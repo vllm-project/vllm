@@ -137,8 +137,8 @@ def _make_kv_cache_config(
 ) -> KVCacheConfig:
     """Build KVCacheConfig with non-empty kv_cache_tensors.
 
-    SimpleCPUOffloadConnector requires kv_cache_tensors with real sizes
-    (used by _derive_cpu_config).
+    SimpleCPUOffloadConnector sizes CPU blocks by the stage's bytes per block,
+    which `as_single_stage` takes from the tensors.
     """
     fa_layers = ["layer0", "layer2"]
     groups = [

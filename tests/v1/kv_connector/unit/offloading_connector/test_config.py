@@ -13,7 +13,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
-from tests.v1.kv_connector.unit.utils import as_single_stage
+from tests.v1.kv_connector.unit.utils import as_pipeline_stage, as_single_stage
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -39,7 +39,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
-    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -261,7 +260,7 @@ def _parallelism_agnostic(
         kv_cache_groups=kv_cache_groups,
     )
     return build_offloading_config(
-        config, as_single_stage(kv_cache_config)
+        config, kv_cache_config
     ).parallel.is_parallelism_agnostic
 
 
@@ -423,20 +422,6 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
     )
 
 
-def _make_pp_stage(
-    layers: list[str], num_blocks: int
-) -> tuple[KVCacheStage, KVCacheTensor]:
-    """A pipeline stage whose attention layers share one tensor, and the tensor."""
-    page = _full_attention_spec().page_size_bytes
-    tensor = KVCacheTensor(
-        size=len(layers) * page * num_blocks,
-        layers=layers,
-        layer_stride=page * num_blocks,
-        block_stride=page,
-    )
-    return KVCacheStage(len(layers) * page, frozenset(layers)), tensor
-
-
 @pytest.mark.parametrize("stage_layers", [(3, 5), (5, 3)])
 def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
     """The scheduler and the workers of every stage reserve CPU space per block
@@ -446,20 +431,16 @@ def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
         extra_config={"cpu_bytes_to_use": 1 << 30}, pipeline_parallel_size=2
     )
     layers = [[f"stage{s}.{i}" for i in range(n)] for s, n in enumerate(stage_layers)]
-    stages, tensors = zip(*(_make_pp_stage(names, num_blocks=4) for names in layers))
-    group = make_kv_cache_group(sum(layers, []), _full_attention_spec())
-    scheduler_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[group],
-        global_kv_cache_groups=(group,),
-        pipeline_stages=stages,
+    spec = _full_attention_spec()
+    group = make_kv_cache_group(sum(layers, []), spec)
+    scheduler_config = as_pipeline_stage(
+        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
+        [group],
+        layers,
     )
 
-    largest = max(stage.bytes_per_block for stage in stages)
-    worker_configs = scheduler_config.for_workers(
-        layers, [[tensor] for tensor in tensors]
-    )
+    largest = max(stage_layers) * spec.page_size_bytes
+    worker_configs = scheduler_config.for_workers(layers, [[], []])
     for kv_cache_config in (scheduler_config, *worker_configs):
         offloading_config = build_offloading_config(config, kv_cache_config)
         assert offloading_config.worker_kv_bytes_per_block == largest
@@ -571,7 +552,7 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
     )
 
     config = _make_vllm_config()
-    worker = build_offloading_config(config, as_single_stage(kv_cache_config))
+    worker = build_offloading_config(config, kv_cache_config)
 
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
 
@@ -728,9 +709,7 @@ def test_group_carries_the_chunks_the_tier_keeps_per_request(
         kv_cache_groups=[kv_cache_group],
     )
 
-    offloading_config = build_offloading_config(
-        _make_vllm_config(), as_single_stage(kv_cache_config)
-    )
+    offloading_config = build_offloading_config(_make_vllm_config(), kv_cache_config)
 
     assert offloading_config.groups[0].sliding_window_size_in_chunks == window_chunks
 
@@ -749,9 +728,7 @@ def test_model_config_carries_the_longest_request():
         kv_cache_groups=[make_kv_cache_group(["layer"], _full_attention_spec())],
     )
 
-    offloading_config = build_offloading_config(
-        vllm_config, as_single_stage(kv_cache_config)
-    )
+    offloading_config = build_offloading_config(vllm_config, kv_cache_config)
 
     assert offloading_config.model.max_model_len == 32768
 
@@ -1313,9 +1290,7 @@ def test_parallelism_agnostic_disabled_on_v2_model_runner():
         kv_cache_groups=[make_kv_cache_group(["l0"], _full_attention_spec())],
     )
 
-    offloading_config = build_offloading_config(
-        config, as_single_stage(kv_cache_config)
-    )
+    offloading_config = build_offloading_config(config, kv_cache_config)
 
     assert not offloading_config.parallel.is_parallelism_agnostic
 
