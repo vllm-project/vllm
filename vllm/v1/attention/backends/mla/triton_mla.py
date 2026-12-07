@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -16,8 +16,6 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
     MLACommonBackend,
     MLACommonImpl,
-    MLACommonMetadata,
-    MLACommonMetadataBuilder,
     QueryLenSupport,
 )
 from vllm.platforms import current_platform
@@ -25,7 +23,6 @@ from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import triton
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
-    AttentionLayer,
     AttentionType,
     MultipleOf,
     max_decode_query_len,
@@ -35,7 +32,7 @@ from vllm.v1.attention.ops.triton_decode_attention import (
     _decode_softmax_reducev_fwd,
     decode_attention_fwd,
 )
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
@@ -94,10 +91,9 @@ def _non_causal_multi_token_dcp_validated() -> bool:
     return get_cdna_version() == 3
 
 
-class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
+class TritonMLABackend(MLACommonBackend):
     # forward_mqa flattens a uniform multi-token block to one decode row per
     # query token, so causal and non-causal blocks both take the decode path.
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
     supports_non_causal_multi_token_decode: ClassVar[bool] = True
     # Every row of a non-causal block has the same KV extent, so the
@@ -106,10 +102,15 @@ class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
         _non_causal_multi_token_dcp_validated()
     )
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # DCP local sequence lengths are not advanced between draft steps.
-        self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
         windows = {
             layer.sliding_window
             for layer in get_layers_from_vllm_config(
@@ -117,21 +118,138 @@ class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
             ).values()
         }
         # forward_mqa flattens each request's block to query_len decode rows,
-        # and query_len is bounded by the reorder threshold. DCP all-gathers
+        # and query_len is bounded by the decode threshold. DCP all-gathers
         # the query heads before forward_mqa.
+        assert self.decode_threshold is not None
         _reserve_attn_logits_workspace(
             vllm_config,
-            vllm_config.scheduler_config.max_num_seqs * self.reorder_batch_threshold,
+            vllm_config.scheduler_config.max_num_seqs * self.decode_threshold,
             self.num_heads * self.dcp_world_size,
             self.mla_dims.kv_lora_rank,
             windows.pop() if len(windows) == 1 else None,
         )
 
-    def update_draft_decode_metadata(self, _metadata: MLACommonMetadata) -> None:
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        # DCP local sequence lengths are not advanced between draft steps.
+        return self.dcp_world_size == 1
+
+    def update_draft_decode(self) -> None:
         pass
 
+    def forward_mha(self, layer, impl, *args, **kwargs) -> None:
+        if impl.decode_sliding_window is not None:
+            # Windowed DSpark drafts only run non-causal decode blocks.
+            raise NotImplementedError("Sliding-window Triton MLA prefill")
+        super().forward_mha(layer, impl, *args, **kwargs)
 
-class TritonMLABackend(MLACommonBackend):
+    def forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: Any,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert kv_c_and_k_pe_cache.numel() > 0
+        assert self.decode is not None
+
+        if type(q) is tuple:
+            q = torch.cat(q, dim=-1)
+
+        assert isinstance(q, torch.Tensor)
+        B = q.shape[0]
+        q_num_heads = q.shape[1]
+        o = torch.zeros(
+            B, q_num_heads, impl.kv_lora_rank, dtype=q.dtype, device=q.device
+        )
+        # The DCP combine weights each rank's output by exp(lse_r - lse); keep it fp32.
+        lse = torch.zeros(B, q_num_heads, dtype=torch.float32, device=q.device)
+
+        # For batch invariance, use only 1 split to ensure deterministic reduction
+        if envs.VLLM_BATCH_INVARIANT:
+            num_kv_splits = 1
+        else:
+            max_kv_len = self.max_seq_len
+            if impl.decode_sliding_window is not None:
+                max_kv_len = min(max_kv_len, impl.decode_sliding_window)
+            num_kv_splits = _compute_num_kv_splits(max_kv_len, impl._sm_count)
+
+        # NOTE: the +1 stores the LogSumExp (LSE) that the stage2 kernel uses to
+        # merge partial attention outputs across splits. The scratch is served
+        # from the shared workspace (reserved at max in the metadata builder), so
+        # there is no per-call allocation on the decode hot path. Fall back to a
+        # direct allocation when the workspace manager is not initialized (e.g.
+        # unit tests without a GPUModelRunner).
+        logits_shape = (B, q_num_heads, num_kv_splits, impl.kv_lora_rank + 1)
+        if is_workspace_manager_initialized():
+            (attn_logits,) = current_workspace_manager().get_simultaneous(
+                (logits_shape, torch.float32),
+            )
+        else:
+            attn_logits = torch.empty(
+                logits_shape, dtype=torch.float32, device=q.device
+            )
+
+        # Add a head dim of 1
+        kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.unsqueeze(2)
+        kv_c_cache = kv_c_and_k_pe_cache[..., : impl.kv_lora_rank]
+        PAGE_SIZE = kv_c_and_k_pe_cache.size(1)
+
+        block_table = self.decode.block_table
+        seq_lens = self.decode.seq_lens
+        # decode_attention_fwd has no causal flag: it launches one program per
+        # row of q and reads that row's KV extent from seq_lens, so intra-block
+        # causality is expressed as per-row extents. Deriving query_len from the
+        # tensors the kernel indexes keeps the three row counts in step.
+        num_decodes = seq_lens.shape[0]
+        query_len, remainder = divmod(B, num_decodes) if num_decodes else (1, 0)
+        assert remainder == 0, (
+            f"non-uniform decode block: {B} query rows over {num_decodes} requests"
+        )
+        if query_len > 1:
+            block_table = block_table.repeat_interleave(query_len, dim=0)
+            if self.causal:
+                # Per-row extents are offsets off the global sequence length;
+                # under DCP seq_lens is this rank's local slice instead.
+                assert impl.dcp_world_size == 1, (
+                    "causal multi-token decode is not supported with DCP"
+                )
+                # Row t attends the prefix plus block tokens 0..t. Clamp holds
+                # padding rows at extent 0; the kernel skips them either way
+                # (split_kv_end == split_kv_start).
+                offsets = torch.arange(
+                    1 - query_len, 1, device=seq_lens.device, dtype=seq_lens.dtype
+                )
+                seq_lens = (seq_lens.unsqueeze(1) + offsets).flatten().clamp(min=0)
+            else:
+                # Non-causal draft block: every row has the same KV extent.
+                seq_lens = seq_lens.repeat_interleave(query_len)
+
+        # Run MQA — always pass layer scales. When KV cache is
+        # BF16 the kernel's `if dtype.is_fp8()` check is a no-op.
+        decode_attention_fwd(
+            q,
+            kv_c_and_k_pe_cache,
+            kv_c_cache,
+            o,
+            lse,
+            block_table,
+            seq_lens,
+            attn_logits,
+            num_kv_splits,
+            impl.scale,
+            PAGE_SIZE,
+            k_scale=layer._k_scale,
+            v_scale=layer._k_scale,
+            is_mla=True,
+            sliding_window=impl.decode_sliding_window,
+        )
+
+        return o, lse
+
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -167,10 +285,6 @@ class TritonMLABackend(MLACommonBackend):
     def get_impl_cls() -> type["TritonMLAImpl"]:
         return TritonMLAImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["TritonMLAMetadataBuilder"]:
-        return TritonMLAMetadataBuilder
-
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return True
@@ -188,7 +302,7 @@ class TritonMLABackend(MLACommonBackend):
         return True
 
 
-class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
+class TritonMLAImpl(MLACommonImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
 
@@ -291,12 +405,6 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             self.decode_sliding_window,
         )
 
-    def forward_mha(self, *args, **kwargs) -> None:
-        if self.decode_sliding_window is not None:
-            # Windowed DSpark drafts only run non-causal decode blocks.
-            raise NotImplementedError("Sliding-window Triton MLA prefill")
-        return super().forward_mha(*args, **kwargs)
-
     def register_decode_warmup(
         self, kv_cache: torch.Tensor, kv_cache_dtype: str
     ) -> None:
@@ -344,107 +452,3 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             num_kv_splits=num_kv_splits,
             sliding_window=sliding_window,
         )
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert kv_c_and_k_pe_cache.numel() > 0
-        assert attn_metadata.decode is not None
-
-        if type(q) is tuple:
-            q = torch.cat(q, dim=-1)
-
-        assert isinstance(q, torch.Tensor)
-        B = q.shape[0]
-        q_num_heads = q.shape[1]
-        o = torch.zeros(
-            B, q_num_heads, self.kv_lora_rank, dtype=q.dtype, device=q.device
-        )
-        # The DCP combine weights each rank's output by exp(lse_r - lse); keep it fp32.
-        lse = torch.zeros(B, q_num_heads, dtype=torch.float32, device=q.device)
-
-        # For batch invariance, use only 1 split to ensure deterministic reduction
-        if envs.VLLM_BATCH_INVARIANT:
-            num_kv_splits = 1
-        else:
-            max_kv_len = attn_metadata.max_seq_len
-            if self.decode_sliding_window is not None:
-                max_kv_len = min(max_kv_len, self.decode_sliding_window)
-            num_kv_splits = _compute_num_kv_splits(max_kv_len, self._sm_count)
-
-        # NOTE: the +1 stores the LogSumExp (LSE) that the stage2 kernel uses to
-        # merge partial attention outputs across splits. The scratch is served
-        # from the shared workspace (reserved at max in the metadata builder), so
-        # there is no per-call allocation on the decode hot path. Fall back to a
-        # direct allocation when the workspace manager is not initialized (e.g.
-        # unit tests without a GPUModelRunner).
-        logits_shape = (B, q_num_heads, num_kv_splits, self.kv_lora_rank + 1)
-        if is_workspace_manager_initialized():
-            (attn_logits,) = current_workspace_manager().get_simultaneous(
-                (logits_shape, torch.float32),
-            )
-        else:
-            attn_logits = torch.empty(
-                logits_shape, dtype=torch.float32, device=q.device
-            )
-
-        # Add a head dim of 1
-        kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.unsqueeze(2)
-        kv_c_cache = kv_c_and_k_pe_cache[..., : self.kv_lora_rank]
-        PAGE_SIZE = kv_c_and_k_pe_cache.size(1)
-
-        block_table = attn_metadata.decode.block_table
-        seq_lens = attn_metadata.decode.seq_lens
-        # decode_attention_fwd has no causal flag: it launches one program per
-        # row of q and reads that row's KV extent from seq_lens, so intra-block
-        # causality is expressed as per-row extents. Deriving query_len from the
-        # tensors the kernel indexes keeps the three row counts in step.
-        num_decodes = seq_lens.shape[0]
-        query_len, remainder = divmod(B, num_decodes) if num_decodes else (1, 0)
-        assert remainder == 0, (
-            f"non-uniform decode block: {B} query rows over {num_decodes} requests"
-        )
-        if query_len > 1:
-            block_table = block_table.repeat_interleave(query_len, dim=0)
-            if attn_metadata.causal:
-                # Per-row extents are offsets off the global sequence length;
-                # under DCP seq_lens is this rank's local slice instead.
-                assert self.dcp_world_size == 1, (
-                    "causal multi-token decode is not supported with DCP"
-                )
-                # Row t attends the prefix plus block tokens 0..t. Clamp holds
-                # padding rows at extent 0; the kernel skips them either way
-                # (split_kv_end == split_kv_start).
-                offsets = torch.arange(
-                    1 - query_len, 1, device=seq_lens.device, dtype=seq_lens.dtype
-                )
-                seq_lens = (seq_lens.unsqueeze(1) + offsets).flatten().clamp(min=0)
-            else:
-                # Non-causal draft block: every row has the same KV extent.
-                seq_lens = seq_lens.repeat_interleave(query_len)
-
-        # Run MQA — always pass layer scales. When KV cache is
-        # BF16 the kernel's `if dtype.is_fp8()` check is a no-op.
-        decode_attention_fwd(
-            q,
-            kv_c_and_k_pe_cache,
-            kv_c_cache,
-            o,
-            lse,
-            block_table,
-            seq_lens,
-            attn_logits,
-            num_kv_splits,
-            self.scale,
-            PAGE_SIZE,
-            k_scale=layer._k_scale,
-            v_scale=layer._k_scale,
-            is_mla=True,
-            sliding_window=self.decode_sliding_window,
-        )
-
-        return o, lse

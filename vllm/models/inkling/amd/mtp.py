@@ -241,8 +241,8 @@ class InklingMultiTokenPredictor(nn.Module):
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
         # The draft's short conv is a paged SWA-cache layer (its conv_owner is
-        # auto-enumerated as a draft attention layer); its per-token metadata is
-        # built by the speculator's build_attn_metadata and read from the
+        # auto-enumerated as a draft attention layer); its per-token state is
+        # prepared by the speculator's prepare_attn_backends and read from the
         # forward context, so nothing extra is threaded here.
         depth = spec_step_idx % self.num_mtp_layers
         layer = self.layers[str(depth)]

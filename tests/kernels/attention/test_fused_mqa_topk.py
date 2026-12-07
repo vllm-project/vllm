@@ -22,7 +22,7 @@ from vllm.utils.deep_gemm import (
     mqa_logits_use_mx_scales,
 )
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV32IndexerPrefillMetadata,
 )
@@ -392,7 +392,8 @@ def _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk, budget_mb=512):
         local_total_seq_lens=keys,
         max_local_total_seq_lens=keys,
     )
-    metadata = DeepseekV32IndexerMetadata(
+    metadata = object.__new__(DeepseekV32IndexerBackend)
+    vars(metadata).update(
         seq_lens=torch.zeros(2, device="cuda", dtype=torch.int32),
         max_seq_len=int(positions.max()) + 1,
         slot_mapping=torch.zeros(rows, device="cuda", dtype=torch.int64),
@@ -403,12 +404,14 @@ def _run_kpool_indexer(monkeypatch, inputs, fused_mqa_topk, budget_mb=512):
         prefill=DeepseekV32IndexerPrefillMetadata(
             chunks=[chunk], max_prefill_seq_len=int(positions.max()) + 1
         ),
+        decode=None,
+        block_table=None,
     )
     workspace = SimpleNamespace(get_simultaneous=lambda *specs: (k, scales))
     monkeypatch.setattr(
         kpool_indexer,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"indexer": metadata}),
+        lambda: SimpleNamespace(attn_backends={"indexer": metadata}),
     )
     monkeypatch.setattr(kpool_indexer, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(envs, "VLLM_USE_FUSED_MQA_TOPK", fused_mqa_topk)

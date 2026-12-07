@@ -14,6 +14,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextConfig, Glm5NextTextConfig
 
+from tests.v1.attention.test_gdn_metadata_builder import make_gdn_step_state
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.lora.layers import ColumnParallelLinearWithLoRA
 from vllm.model_executor.model_loader.reload.layerwise import (
@@ -23,7 +24,6 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 )
 from vllm.models.glm5next.common import kda
 from vllm.models.glm5next.common.model import Glm5NextModel
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 CHANNELS, KERNEL = 8, 4
 
@@ -137,7 +137,7 @@ def test_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
     cached by an earlier forward, so refits reach the address FULL cudagraphs
     capture (#55087)."""
     layer = _decode_layer(conv1d)
-    metadata = GDNAttentionMetadata(
+    metadata = make_gdn_step_state(
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=1,
@@ -151,7 +151,7 @@ def test_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
     monkeypatch.setattr(
         kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+        lambda: SimpleNamespace(attn_backends={layer.prefix: metadata}),
     )
     seen = []
 

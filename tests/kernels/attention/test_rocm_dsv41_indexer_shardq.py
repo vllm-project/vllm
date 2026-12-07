@@ -114,9 +114,10 @@ def _chunks(cache, tokens: np.ndarray):
 
 def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
     """One indexer layer over all the rows, or over a rank's ShardQ `tokens`."""
+    from vllm import forward_context
     from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.mla.indexer import (
-        DeepseekV32IndexerMetadata,
+        DeepseekV32IndexerBackend,
         DeepseekV32IndexerPrefillMetadata,
     )
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
@@ -124,7 +125,8 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
     ratio, q, weights, kv, _, _ = cache
     indices = None if tokens is None else torch.from_numpy(tokens).cuda()
     chunks = _chunks(cache, np.arange(ROWS) if tokens is None else tokens)
-    metadata = DeepseekV32IndexerMetadata(
+    metadata = object.__new__(DeepseekV32IndexerBackend)
+    vars(metadata).update(
         seq_lens=torch.empty(0, device="cuda"),
         max_seq_len=0,
         slot_mapping=torch.empty(0, dtype=torch.int64, device="cuda"),
@@ -135,13 +137,16 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
         prefill=DeepseekV32IndexerPrefillMetadata(
             chunks, shardq_gather_indices=indices, shardq_split=split
         ),
+        decode=None,
+        block_table=None,
     )
     context = SimpleNamespace(
-        attn_metadata={PREFIX: metadata},
+        attn_backends={PREFIX: metadata},
         no_compile_layers={PREFIX: SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
-    monkeypatch.setattr(rocm_aiter_mla_sparse, "get_forward_context", lambda: context)
+    for module in (forward_context, rocm_aiter_mla_sparse):
+        monkeypatch.setattr(module, "get_forward_context", lambda: context)
     out = torch.full((ROWS, TOPK), -7, dtype=torch.int32, device="cuda")
     rocm_aiter_mla_sparse.rocm_aiter_sparse_attn_indexer(
         torch.empty(ROWS, 1, device="cuda"),

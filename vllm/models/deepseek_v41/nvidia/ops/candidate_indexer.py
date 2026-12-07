@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DSV4.1 candidate-only prefill and decode over the paged indexer cache."""
 
-from dataclasses import dataclass, fields
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Final
 
 import cutlass
 import cutlass.cute as cute
@@ -15,7 +15,7 @@ from cutlass.cute.runtime import make_fake_tensor
 from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
     _sparse_topk_remap_kernel,
@@ -33,12 +33,10 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
     dsa_indexer_uses_fp4,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from .candidate_paged_logits import candidate_paged_logits, prepare_candidate_pages
@@ -136,7 +134,7 @@ def _candidate_buffers(config: VllmConfig, compress_ratio: int, device: torch.de
             ),
         )
 
-    # Allocated during memory profiling, then reused by builders and all four
+    # Allocated during memory profiling, then reused by backends and all four
     # consumer layers. Persistent buffers cannot alias top-k's shared scratch.
     return current_workspace_manager().get_persistent_resource(key, allocate)
 
@@ -158,31 +156,22 @@ class CandidatePlan:
     prepared: bool = False
 
 
-@dataclass
-class CandidateIndexerMetadata(DeepseekV32IndexerMetadata):
-    candidate: CandidatePlan | None = None
-
-
 class CandidateIndexerBackend(DeepseekV41IndexerBackend):
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V41_CANDIDATE_INDEXER"
 
-    @staticmethod
-    def get_builder_cls() -> type["CandidateIndexerMetadataBuilder"]:
-        return CandidateIndexerMetadataBuilder
-
-
-class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     def __init__(
         self,
-        kv_cache_spec: KVCacheSpec,
+        kv_cache_spec: AttentionSpec,
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        **kwargs,
+        block_table_width: int | None = None,
     ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
         config = vllm_config.model_config.hf_text_config
         prefix = "attention_config.indexer_sparse_logits"
         if not current_platform.is_device_capability_family(90):
@@ -206,67 +195,71 @@ class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             raise ValueError(
                 f"{prefix} requires power-of-two candidates of size 8 or 16"
             )
-        self.sparse_block_size = pick_sparse_block_kv(block)
+        sparse_block_size = pick_sparse_block_kv(block)
+        self.sparse_block_size: Final = sparse_block_size
         if kv_cache_spec.num_states not in (16, 32, 64):
             raise ValueError(f"{prefix} requires indexer cache pages of 16, 32 or 64")
         (
-            self.row_lens,
-            self.row_indices,
-            self.row_starts,
-            self.sparse_indices,
-            self.physical_blocks,
-            self.valid_end,
-            self.columns,
-            self.logits,
+            row_lens,
+            row_indices,
+            row_starts,
+            sparse_indices,
+            physical_blocks,
+            valid_end,
+            columns,
+            logits,
         ) = _candidate_buffers(vllm_config, self.compress_ratio, device)
+        self.row_lens: Final = row_lens
+        self.row_indices: Final = row_indices
+        self.row_starts: Final = row_starts
+        self.sparse_indices: Final = sparse_indices
+        self.physical_blocks: Final = physical_blocks
+        self.valid_end: Final = valid_end
+        self.columns: Final = columns
+        self.logits: Final = logits
         if vllm_config.kernel_config.enable_jit_warmup:
             _candidate_rows.register_warmup(compress_ratio=self.compress_ratio)
             candidate_paged_logits.register_warmup(
                 page_size=kv_cache_spec.num_states,
-                sparse_block_size=self.sparse_block_size,
+                sparse_block_size=sparse_block_size,
             )
             prepare_candidate_pages.register_warmup(
                 page_size=kv_cache_spec.num_states,
-                sparse_block_size=self.sparse_block_size,
+                sparse_block_size=sparse_block_size,
             )
         logger.info_once(
             "DSV4.1: CuTe DSL candidate-only decode and long-context prefill."
         )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> CandidateIndexerMetadata:
-        base = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        metadata = CandidateIndexerMetadata(
-            **{f.name: getattr(base, f.name) for f in fields(base)}
-        )
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        cm = common_attn_metadata
+        self.candidate: CandidatePlan | None = None
         # Dense prefill reuses K across queries, especially for a large causal
         # chunk. Candidate scoring needs a long context relative to both.
         if (
-            base.prefill is not None
-            and base.prefill.max_prefill_seq_len // self.compress_ratio
-            < 2
-            * max(
-                self.logits.shape[1],
-                common_attn_metadata.max_query_len // self.compress_ratio,
-            )
+            self.prefill is not None
+            and self.prefill.max_prefill_seq_len // self.compress_ratio
+            < 2 * max(self.logits.shape[1], cm.max_query_len // self.compress_ratio)
         ):
-            return metadata
-        rows = base.num_decode_tokens + base.num_prefill_tokens
-        requests = base.num_decodes + base.num_prefills
+            return
+        rows = self.num_decode_tokens + self.num_prefill_tokens
+        requests = self.num_decodes + self.num_prefills
         if rows:
             _candidate_rows(
-                common_attn_metadata.query_start_loc[: requests + 1],
-                common_attn_metadata.seq_lens[:requests],
+                cm.query_start_loc[: requests + 1],
+                cm.seq_lens[:requests],
                 self.row_lens[:rows],
                 self.row_indices[:rows],
                 self.compress_ratio,
             )
-            metadata.candidate = CandidatePlan(
-                block_table=common_attn_metadata.block_table_tensor[:requests],
+            self.candidate = CandidatePlan(
+                block_table=cm.block_table_tensor[:requests],
                 row_indices=self.row_indices[:rows],
                 row_lens=self.row_lens[:rows],
                 row_starts=self.row_starts[:rows],
@@ -277,19 +270,13 @@ class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 logits=self.logits,
                 sparse_block_size=self.sparse_block_size,
             )
-        return metadata
 
-    def update_draft_decode_metadata(
-        self, metadata: DeepseekV32IndexerMetadata
-    ) -> None:
-        super().update_draft_decode_metadata(metadata)
-        assert isinstance(metadata, CandidateIndexerMetadata)
-        plan = metadata.candidate
+    def update_draft_decode(self) -> None:
+        super().update_draft_decode()
+        plan = self.candidate
         if plan is not None:
-            assert metadata.decode is not None
-            plan.row_lens[: metadata.num_decode_tokens].copy_(
-                metadata.decode.seq_lens.view(-1)
-            )
+            assert self.decode is not None
+            plan.row_lens[: self.num_decode_tokens].copy_(self.decode.seq_lens.view(-1))
             plan.prepared = False
 
 
@@ -337,16 +324,15 @@ class CandidateIndexer(SparseAttnIndexer):
         weights: torch.Tensor,
     ) -> torch.Tensor:
         assert isinstance(q_quant, torch.Tensor) and k is None
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.k_cache.prefix)
+        if indexer_backend is None:
             _candidate_buffers(self.config, self.compress_ratio, hidden_states.device)
             return super().forward_cuda(hidden_states, q_quant, k, weights)
-        metadata = attn_metadata[self.k_cache.prefix]
-        assert isinstance(metadata, CandidateIndexerMetadata)
-        if metadata.candidate is None:
+        assert isinstance(indexer_backend, CandidateIndexerBackend)
+        if indexer_backend.candidate is None:
             return super().forward_cuda(hidden_states, q_quant, k, weights)
         self.topk_indices_buffer.fill_(-1)
-        self._forward_candidates(q_quant, weights, metadata.candidate)
+        self._forward_candidates(q_quant, weights, indexer_backend.candidate)
         return self.topk_indices_buffer
 
     def _forward_candidates(

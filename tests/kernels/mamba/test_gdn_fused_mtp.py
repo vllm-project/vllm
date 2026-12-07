@@ -53,10 +53,7 @@ from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (  # noq
     rmsnorm_fn,
 )
 from vllm.utils.torch_utils import _encode_layer_name  # noqa: E402
-from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
-    GDNAttentionMetadata,
-    GDNAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend  # noqa: E402
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
 
@@ -188,7 +185,7 @@ def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
         kv_cache=(None, torch.empty(1, dtype=torch.float32, device="cuda")),
         gdn_decode_kernel="cuda",
     )
-    attn_metadata = types.SimpleNamespace(
+    backend = types.SimpleNamespace(
         spec_state_indices_tensor=torch.ones(
             1, SPEC_TOKENS, dtype=torch.int32, device="cuda"
         ),
@@ -200,7 +197,7 @@ def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
     assert (
         QwenGatedDeltaNetAttention._can_use_fused_gdn_mtp_decode(
             cast(QwenGatedDeltaNetAttention, layer),
-            cast(GDNAttentionMetadata, attn_metadata),
+            cast(GDNAttentionBackend, backend),
         )
         is expected
     )
@@ -307,7 +304,7 @@ def test_fused_model_path_matches_reference(
     torch.manual_seed(1)
     device = torch.device("cuda")
     vllm_config = _make_vllm_config()
-    builder = GDNAttentionMetadataBuilder(
+    backend = GDNAttentionBackend(
         kv_cache_spec=MambaSpec(
             block_size=BLOCK_SIZE,
             shapes=((16, 64),),
@@ -335,9 +332,8 @@ def test_fused_model_path_matches_reference(
         common = common.replace(query_start_loc=device_query_start_loc)
     common.block_table_tensor.add_(1)
     with set_current_vllm_config(vllm_config):
-        metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common,
+        backend.prepare(
+            common,
             num_accepted_tokens=torch.ones(
                 batch.batch_size, dtype=torch.int32, device=device
             ),
@@ -347,8 +343,8 @@ def test_fused_model_path_matches_reference(
     state_indices = [
         indices
         for indices in (
-            metadata.spec_state_indices_tensor,
-            metadata.non_spec_state_indices_tensor,
+            backend.spec_state_indices_tensor,
+            backend.non_spec_state_indices_tensor,
         )
         if indices is not None and indices.numel() > 0
     ]
@@ -381,7 +377,7 @@ def test_fused_model_path_matches_reference(
     )
     mixed_qkvz = torch.cat((mixed_qkv, output_gate.flatten(1)), dim=-1)
     ba = torch.cat((b, a), dim=-1)
-    context = types.SimpleNamespace(attn_metadata={PREFIX: metadata})
+    context = types.SimpleNamespace(attn_backends={PREFIX: backend})
 
     reference_layer = _build_layer(
         vllm_config,
@@ -471,7 +467,7 @@ def test_fused_prefill_conv_matches_stock(
     gen.manual_seed(2)
     device = torch.device("cuda")
     vllm_config = _make_vllm_config()
-    builder = GDNAttentionMetadataBuilder(
+    backend = GDNAttentionBackend(
         kv_cache_spec=MambaSpec(
             block_size=BLOCK_SIZE,
             shapes=((16, 64),),
@@ -487,15 +483,14 @@ def test_fused_prefill_conv_matches_stock(
     )
     common.block_table_tensor.add_(1)
     with set_current_vllm_config(vllm_config):
-        metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common,
+        backend.prepare(
+            common,
             num_accepted_tokens=torch.ones(
                 batch.batch_size, dtype=torch.int32, device=device
             ),
             num_decode_draft_tokens_cpu=torch.tensor(draft_tokens, dtype=torch.int32),
         )
-    assert metadata.num_prefills > 0 and metadata.num_decodes == 0
+    assert backend.num_prefills > 0 and backend.num_decodes == 0
 
     pool_size = int(common.block_table_tensor.max().item()) + 1
     conv_state_shape, temporal_state_shape = (
@@ -559,7 +554,7 @@ def test_fused_prefill_conv_matches_stock(
             )
         out = torch.zeros(num_tokens, HV, V, dtype=torch.bfloat16, device=device)
         with set_forward_context(
-            attn_metadata={PREFIX: metadata}, vllm_config=vllm_config
+            attn_backends={PREFIX: backend}, vllm_config=vllm_config
         ):
             layer._forward_core(
                 mixed_qkv=mixed_qkv.clone(), b=b, a=a, core_attn_out=out

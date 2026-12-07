@@ -18,6 +18,7 @@ on every other platform.
 
 import math
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -114,8 +115,8 @@ def _build_prefill_metadata(
     num_heads: int,
     attn_out_dtype: torch.dtype = ATTN_OUT_DTYPE,
 ):
-    """Build metadata with the production builder and output dtype."""
-    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAMetadataBuilder
+    """Build the PS plan with the production backend and output dtype."""
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLABackend
 
     qo_indptr_cpu = torch.zeros(len(seq_lens) + 1, dtype=torch.int32)
     qo_indptr_cpu[1:] = torch.tensor(seq_lens, dtype=torch.int32).cumsum(0)
@@ -123,10 +124,11 @@ def _build_prefill_metadata(
     total_q = int(qo_indptr_cpu[-1].item())
     max_q = max(seq_lens)
 
-    builder = object.__new__(AiterMLAMetadataBuilder)
+    builder: Any = object.__new__(AiterMLABackend)
     builder.num_heads = num_heads
     builder.mla_dims = SimpleNamespace(v_head_dim=V_HEAD_DIM)
-    builder._init_fp8_prefill_ps_buffers(
+    builder.num_decodes = 0
+    builder._fp8_ps_buffers = builder._init_fp8_prefill_ps_buffers(
         max_num_reqs=len(seq_lens),
         max_prefill_qlen=max_q,
         max_num_batched_tokens=total_q,
@@ -134,13 +136,12 @@ def _build_prefill_metadata(
         device=device,
     )
 
-    # SimpleNamespace stands in for the metadata dataclasses: the builder only
+    # SimpleNamespace stands in for the metadata dataclasses: the backend only
     # reads prefill.{query_start_loc,max_query_len}, num_decodes, and
-    # common.query_start_loc_cpu, then populates metadata.fp8_prefill_*.
+    # common.query_start_loc_cpu.
     prefill = SimpleNamespace(query_start_loc=qo_indptr, max_query_len=max_q)
-    metadata = SimpleNamespace(prefill=prefill, num_decodes=0)
     common = SimpleNamespace(query_start_loc_cpu=qo_indptr_cpu)
-    builder._build_fp8_prefill_ps_metadata(metadata, common)
+    metadata = builder._build_fp8_prefill_ps_metadata(prefill, common)
     return metadata, total_q, builder
 
 
@@ -203,7 +204,7 @@ def test_fp8_prefill_matches_reference(seq_len: int, num_heads: int) -> None:
 def test_fp8_prefill_metadata_width_matches_forward(num_heads: int) -> None:
     """The PS metadata must be built for the head count the kernel is handed.
 
-    `_init_fp8_prefill_ps_buffers`/`build()` size the work and reduce maps
+    `_init_fp8_prefill_ps_buffers`/`prepare()` size the work and reduce maps
     from `num_head_k`, while `_mla_fp8_prefill_attn` pads q/k/v to its own
     target. Divergence is not a numerical bug in either direction -- maps built
     narrower than the kernel width still cover the real heads, since padding
@@ -225,7 +226,7 @@ def test_fp8_prefill_metadata_width_matches_forward(num_heads: int) -> None:
     # buffer it allocated rather than recomputing the width here, or the test
     # passes no matter what _init_fp8_prefill_ps_buffers does.
     #
-    # fp8_ps_reduce_partial_map is sized by the partial-tile count, which is
+    # The reduce_partial_map buffer is sized by the partial-tile count, which is
     # gcd-driven and so is a sharp probe of the width used: a lower head
     # alignment yields *more* tiles. At 24 heads, sizing at the unpadded count
     # gives 4x the tiles (64 vs 16) and ~2.8x the scratch reservation (193.6
@@ -245,4 +246,4 @@ def test_fp8_prefill_metadata_width_matches_forward(num_heads: int) -> None:
         )[5][0]
 
     _, _, builder = _build_prefill_metadata([512], torch.device("cuda"), num_heads)
-    assert builder.fp8_ps_reduce_partial_map.numel() == _tiles(width)
+    assert builder._fp8_ps_buffers.reduce_partial_map.numel() == _tiles(width)

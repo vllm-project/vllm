@@ -22,18 +22,16 @@ AMD / non-SM100.
 """
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerDecodeMetadata,
     MiniMaxM3IndexerImpl,
-    MiniMaxM3IndexerMetadata,
-    MiniMaxM3IndexerMetadataBuilder,
 )
 from vllm.models.minimax_m3.common.ops.index_topk import (
     minimax_m3_index_decode_score,
@@ -41,7 +39,6 @@ from vllm.models.minimax_m3.common.ops.index_topk import (
 from vllm.models.minimax_m3.nvidia.ops import minimax_m3_index_decode_score_cutedsl
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionCGSupport,
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -62,14 +59,6 @@ _SCORE_SENTINEL = float("-inf")
 MAX_K_TILES = 8192
 
 
-class MiniMaxM3IndexerMSABackend(MiniMaxM3IndexerBackend):
-    """Indexer side-cache backend selecting the MSA builder."""
-
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3IndexerMSAMetadataBuilder"]:
-        return MiniMaxM3IndexerMSAMetadataBuilder
-
-
 @dataclass(slots=True)
 class MiniMaxM3IndexerMSAPrefillMetadata:
     """fmha score plan + Triton top-k inputs for the prefill side (eager)."""
@@ -81,39 +70,26 @@ class MiniMaxM3IndexerMSAPrefillMetadata:
     page_table: torch.Tensor  # flat physical page indices for the prefill side
 
 
-@dataclass
-class MiniMaxM3IndexerMSAMetadata(MiniMaxM3IndexerMetadata):
-    """Decode reuses the inherited base `decode` field (the Triton decode
-    metadata); `prefill_msa` carries the fmha score plan for the prefill side
-    (the base `prefill` field is unused on this path)."""
+class MiniMaxM3IndexerMSABackend(MiniMaxM3IndexerBackend):
+    """Indexer side-cache backend for the MSA indexer. Decode reuses the
+    inherited `decode` record (the cudagraph-safe Triton decode state);
+    `prefill_msa` carries the fmha score plan for the prefill side, built
+    eagerly (prefill batches are not captured). The inherited `prefill` record
+    is unused on this path."""
 
-    prefill_msa: MiniMaxM3IndexerMSAPrefillMetadata | None = None
-    # Per-forward view (``[:num_tokens]``) of the builder's persistent unified
-    # score buffer ``[total_q, H, MAX_K_TILES]``, shared by decode and prefill
-    # and reused across all layers. Pre-filled with the -inf sentinel in
-    # ``build()``; each layer overwrites its valid tiles before its own top-k.
-    unified_scores: torch.Tensor | None = None
-    # Tile (KV-block) dim of the unified score buffer (== ``MAX_K_TILES``).
-    # Forced as the fmha plan's ``max_k_tiles`` so prefill writes its max_score
-    # straight into the shared buffer.
-    max_k_tiles: int = 0
-    # Batch-wide inputs for the single top-k over the unified buffer (decode +
-    # prefill in one call). ``cu_seqlens_q`` is the per-request query-start
-    # offsets (== query_start_loc, a stable view for cudagraph); ``prefix_lens``
-    # is the per-request context length (== context_lens).
-    topk_cu_seqlens_q: torch.Tensor | None = None
-    topk_prefix_lens: torch.Tensor | None = None
-    topk_max_query_len: int = 0
+    prefill_msa: MiniMaxM3IndexerMSAPrefillMetadata | None
+    # Per-forward view (``[:num_tokens]``) of the persistent unified score
+    # buffer ``[total_q, H, MAX_K_TILES]``, shared by decode and prefill and
+    # reused across all layers. Pre-filled with the -inf sentinel in
+    # ``prepare()``; each layer overwrites its valid tiles before its own top-k.
+    unified_scores: torch.Tensor
     # Per-token causal page count cdiv(seq_pos+1, PAGE_SIZE), [total_q] int32:
     # drives sparse_topk_select force_end_blocks + -1 out-of-range clamp.
-    topk_num_valid_pages: torch.Tensor | None = None
+    topk_num_valid_pages: torch.Tensor
 
-
-class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
-    """Decode metadata is the cudagraph-safe Triton decode metadata; the prefill
-    fmha plan is built eagerly (prefill batches are not captured)."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -121,15 +97,16 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int | None = None,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Persistent unified score buffer [T, H, MAX_K_TILES] shared by all
         # indexer layers and reused across forwards. Stable address (required
         # for the captured decode path) + fixed tile dim so the decode score
         # kernel's shape is frozen at capture. Filled with -inf per forward in
-        # build(); the valid/padding partition is a per-forward constant, so
+        # prepare(); the valid/padding partition is a per-forward constant, so
         # every layer overwrites the same valid tiles before its own top-k.
-        self.unified_scores_buffer = torch.empty(
+        self.unified_scores_buffer: Final = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             self.num_index_heads,
             MAX_K_TILES,
@@ -137,12 +114,12 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             device=device,
         )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3IndexerMSAMetadata:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         num_reqs = common_attn_metadata.num_reqs
         num_tokens = common_attn_metadata.num_actual_tokens
         seq_lens = common_attn_metadata.seq_lens
@@ -152,7 +129,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
+                decode_threshold=self.decode_threshold,
                 require_uniform=True,
             )
         )
@@ -174,7 +151,6 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         # Unified score buffer: a per-forward view of the persistent buffer,
         # reset to the -inf sentinel once here and shared by every layer (the
         # tile dim is the capture-time constant MAX_K_TILES).
-        max_k_tiles = MAX_K_TILES
         unified_scores = self.unified_scores_buffer[:num_tokens]
         unified_scores.fill_(_SCORE_SENTINEL)
 
@@ -192,7 +168,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 block_table=block_table[:num_decodes],
                 max_seq_len=common_attn_metadata.max_seq_len,
                 decode_query_len=decode_query_len,
-                max_decode_query_len=self.max_decode_query_len,
+                max_decode_query_len=self.decode_threshold,
             )
 
         prefill: MiniMaxM3IndexerMSAPrefillMetadata | None = None
@@ -223,7 +199,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             # its max_score straight into unified[:, :, nd:] (the stride-aware
             # binding shape-matches the tile dim exactly). max_k_tiles >= the
             # plan's natural value, so the extra tiles are simply never written.
-            plan["max_k_tiles"] = max_k_tiles
+            plan["max_k_tiles"] = MAX_K_TILES
             cols = torch.arange(block_table.shape[1], device=block_table.device)
             valid = cols[None, :] < nvp[lo:hi].to(block_table.device)[:, None]
             prefill = MiniMaxM3IndexerMSAPrefillMetadata(
@@ -236,24 +212,18 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 page_table=block_table[lo:hi][valid].to(torch.int32),
             )
 
-        return MiniMaxM3IndexerMSAMetadata(
-            seq_lens=seq_lens,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            num_actual_tokens=num_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            decode=decode,
-            prefill_msa=prefill,
-            unified_scores=unified_scores,
-            max_k_tiles=max_k_tiles,
-            topk_cu_seqlens_q=query_start_loc[: num_reqs + 1],
-            topk_prefix_lens=context_lens,
-            topk_max_query_len=common_attn_metadata.max_query_len,
-            topk_num_valid_pages=num_valid_pages,
+        self._prepare_common(
+            common_attn_metadata,
+            num_decodes,
+            num_decode_tokens,
+            num_prefills,
+            num_prefill_tokens,
         )
+        self.prefill = None
+        self.decode = decode
+        self.prefill_msa = prefill
+        self.unified_scores = unified_scores
+        self.topk_num_valid_pages = num_valid_pages
 
 
 class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
@@ -265,14 +235,13 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         self,
         index_query: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
+        assert isinstance(indexer_backend, MiniMaxM3IndexerMSABackend)
 
-        num_tokens = md.num_actual_tokens
-        nd = md.num_decode_tokens
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
         index_q = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
@@ -286,16 +255,15 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         # dim is innermost/contiguous, so both fmha writes (native [T,H,K]) and
         # the block-iterating top-k reads hit contiguous tiles. Each side gets a
         # contiguous slice on dim 0: decode [:nd], prefill [nd:]; the kernels
-        # read/write by strides. The builder allocates it once (persistent,
+        # read/write by strides. The backend allocates it once (persistent,
         # shared by all layers) and resets it to the sentinel each forward, so
         # the top-k never picks an unwritten tile.
-        unified_scores = md.unified_scores
-        assert unified_scores is not None
+        unified_scores = indexer_backend.unified_scores
 
         # Decode scores -> unified[:nd] (transposed [H, nd, MK] view; the kernel
         # writes by strides). Top-k is deferred to the single unified call below.
-        if md.decode is not None:
-            d = md.decode
+        if indexer_backend.decode is not None:
+            d = indexer_backend.decode
             # max_decode_query_len avoids recompiles across runtime decode sizes.
             # Fall back when the flattened Q tile gets too wide for this kernel.
             decode_score = (
@@ -317,15 +285,15 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 score_out=unified_scores[:nd].transpose(0, 1),
             )
 
-        if md.prefill_msa is not None:
+        if indexer_backend.prefill_msa is not None:
             from vllm.third_party.fmha_sm100.api import _fmha_sm100
 
-            p = md.prefill_msa
+            p = indexer_backend.prefill_msa
             # Index-K cache (num_blocks, 128, D) -> paged MQA (num_blocks,1,128,D).
             k_pages = kv.view(kv.shape[0], 1, PAGE_SIZE, self.index_head_dim)
             # fmha writes its max_score natively as [nnz_p, H, max_k_tiles] into
             # the prefill region (stride-aware; plan max_k_tiles forced to
-            # md.max_k_tiles so the shape matches exactly -> no copy).
+            # MAX_K_TILES so the shape matches exactly -> no copy).
             _fmha_sm100(
                 index_q[nd:],
                 k_pages,
@@ -347,7 +315,7 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         sparse_topk_select(
             unified_scores,
             self.topk_blocks,
-            num_valid_pages=md.topk_num_valid_pages,
+            num_valid_pages=indexer_backend.topk_num_valid_pages,
             force_begin_blocks=self.init_blocks,
             force_end_blocks=self.local_blocks,
             output=buf[:num_tokens],

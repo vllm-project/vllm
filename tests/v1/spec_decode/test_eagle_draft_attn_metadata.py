@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for the EAGLE speculator's draft attention metadata builder.
+"""Unit tests for the EAGLE speculator's draft attention backend preparation.
 
-These tests guard the regression where `_build_uniform_attn_metadata` did
+These tests guard the regression where `_prepare_uniform_attn_backends` did
 not populate `seq_lens_cpu_upper_bound` on the per-step
 `CommonAttentionMetadata`. Several downstream attention backends and
 helpers (`split_decodes_prefills_and_extends`, the MLA indexer,
@@ -34,7 +34,7 @@ def _make_fake_speculator(
     draft_max_seq_len: int = 1024,
 ) -> SimpleNamespace:
     """Build a fake EagleSpeculator with just the attributes used by
-    `_build_uniform_attn_metadata`. We deliberately avoid constructing a
+    `_prepare_uniform_attn_backends`. We deliberately avoid constructing a
     real `EagleSpeculator` because that requires a full `VllmConfig`
     and a draft model.
     """
@@ -63,7 +63,9 @@ def _make_fake_speculator(
         draft_max_seq_len=draft_max_seq_len,
     )
     # The uniform wrapper delegates through self; bind the real implementation.
-    fake._build_attn_metadata = MethodType(EagleSpeculator._build_attn_metadata, fake)
+    fake._prepare_attn_backends = MethodType(
+        EagleSpeculator._prepare_attn_backends, fake
+    )
     return fake
 
 
@@ -79,7 +81,7 @@ def _run_build(
 ):
     captured: dict[str, object] = {}
 
-    def fake_build_attn_metadata(**kwargs):
+    def fake_prepare_attn_backends(**kwargs):
         captured.update(kwargs)
         return {}
 
@@ -92,8 +94,10 @@ def _run_build(
         uniform_token_count=num_query_per_req,
     )
 
-    with patch.object(base_speculator, "build_attn_metadata", fake_build_attn_metadata):
-        EagleSpeculator._build_uniform_attn_metadata(
+    with patch.object(
+        base_speculator, "prepare_attn_backends", fake_prepare_attn_backends
+    ):
+        EagleSpeculator._prepare_uniform_attn_backends(
             fake,
             batch_desc=batch_desc,
             num_reqs=num_reqs,
@@ -104,7 +108,7 @@ def _run_build(
     return captured
 
 
-def test_build_draft_attn_metadata_sets_seq_lens_cpu_upper_bound():
+def test_prepare_draft_attn_backends_sets_seq_lens_cpu_upper_bound():
     """The fix: every per-step `CommonAttentionMetadata` carries a non-None
     `seq_lens_cpu_upper_bound` derived from the target-side upper bound plus
     the current draft-step offset. Padded entries are zeroed (matching the
@@ -128,7 +132,7 @@ def test_build_draft_attn_metadata_sets_seq_lens_cpu_upper_bound():
     assert torch.equal(bound, torch.tensor([102, 202, 302, 0], dtype=torch.int32))
 
 
-def test_build_draft_attn_metadata_zeroes_padded_upper_bound_tail():
+def test_prepare_draft_attn_backends_zeroes_padded_upper_bound_tail():
     """The padded tail of the upper-bound tensor is zeroed, so it stays a
     valid tensor of length `num_reqs_padded` regardless of padding."""
     fake = _make_fake_speculator()
@@ -143,7 +147,7 @@ def test_build_draft_attn_metadata_zeroes_padded_upper_bound_tail():
     assert torch.equal(bound, torch.tensor([1, 0], dtype=torch.int32))
 
 
-def test_build_draft_attn_metadata_clamps_to_max_model_len():
+def test_prepare_draft_attn_backends_clamps_to_max_model_len():
     """The per-request upper bound (target bound + step) is clamped to the
     model length so it never exceeds the allocated KV range."""
     fake = _make_fake_speculator(max_model_len=1024)
@@ -157,7 +161,7 @@ def test_build_draft_attn_metadata_clamps_to_max_model_len():
 
 
 @pytest.mark.parametrize("draft_dcp_size", [1, 2])
-def test_build_draft_attn_metadata_recomputes_dcp_local_seq_lens(draft_dcp_size):
+def test_prepare_draft_attn_backends_recomputes_dcp_local_seq_lens(draft_dcp_size):
     fake = _make_fake_speculator()
     fake.dcp_size = draft_dcp_size
     fake.block_tables.cp_size = 2

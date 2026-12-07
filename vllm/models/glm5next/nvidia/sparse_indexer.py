@@ -50,7 +50,8 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
 )
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
+    KpoolTailBackend,
     dense_logits_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -140,7 +141,7 @@ def sparse_attn_indexer_kpool(
     index_kpool: int = 1,
     positions: torch.Tensor | None = None,
     # Paged tail cache (in-progress pool's raw K + gate score), replacing the
-    # transient _DECODE_TAIL ring. tail_prefix resolves attn_metadata[tail_prefix]
+    # transient _DECODE_TAIL ring. tail_prefix resolves attn_backends[tail_prefix]
     # for the tail group's token-granular slot_mapping. None on the dummy/profiling
     # path and when the tail cache is disabled.
     tail_kv_cache: torch.Tensor | None = None,
@@ -152,7 +153,7 @@ def sparse_attn_indexer_kpool(
     logits_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
-    attn_metadata = get_forward_context().attn_metadata
+    attn_backends = get_forward_context().attn_backends
     fp8_dtype = current_platform.fp8_dtype()
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
 
@@ -163,8 +164,7 @@ def sparse_attn_indexer_kpool(
         full_context=dcp_world_size == 1,
     )
 
-    # assert isinstance(attn_metadata, dict)
-    if not isinstance(attn_metadata, dict):
+    if attn_backends is None:
         # Reserve workspace for indexer during profiling run
         values_spec, scales_spec = _gather_workspace_shapes(
             total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
@@ -214,12 +214,13 @@ def sparse_attn_indexer_kpool(
         )
 
         return topk_indices_buffer
-    attn_metadata_narrowed = attn_metadata[k_cache_prefix]
-    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
-    slot_mapping = attn_metadata_narrowed.slot_mapping
-    has_decode = attn_metadata_narrowed.num_decodes > 0
-    has_prefill = attn_metadata_narrowed.num_prefills > 0
-    num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+    assert isinstance(attn_backends, dict)
+    indexer_backend = attn_backends[k_cache_prefix]
+    assert isinstance(indexer_backend, DeepseekV32IndexerBackend)
+    slot_mapping = indexer_backend.slot_mapping
+    has_decode = indexer_backend.num_decodes > 0
+    has_prefill = indexer_backend.num_prefills > 0
+    num_decode_tokens = indexer_backend.num_decode_tokens
     # Pools are the DCP sharding unit of the index K cache.
     pool_cp_interleave = (
         cp_kv_cache_interleave_size // max(index_kpool, 1)
@@ -270,14 +271,14 @@ def sparse_attn_indexer_kpool(
                 # only the batch's trailing tokens would miss all but the last
                 # request in a multi-request prefill.
                 if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
+                    tail_backend = attn_backends.get(_resolve_layer_name(tail_prefix))
+                    if tail_backend is not None:
+                        assert isinstance(tail_backend, KpoolTailBackend)
                         kpool_ops.kpool_seed_tail_cache(
                             tail_kv_cache,
                             k[prefill_slice],
                             gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
+                            tail_backend.slot_mapping[prefill_slice],
                             index_kpool,
                             head_dim,
                         )
@@ -304,9 +305,9 @@ def sparse_attn_indexer_kpool(
         and index_kpool > 1
         and positions is not None
         and dcp_world_size == 1
-        and attn_metadata_narrowed.decode is not None
-        and not attn_metadata_narrowed.decode.requires_padding
-        and attn_metadata_narrowed.max_seq_len > topk_tokens
+        and indexer_backend.decode is not None
+        and not indexer_backend.decode.requires_padding
+        and indexer_backend.max_seq_len > topk_tokens
         and kpool_stage.defers(
             k_cache_prefix,
             num_decode_tokens,
@@ -318,7 +319,7 @@ def sparse_attn_indexer_kpool(
     if not defer_topk:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
     if has_prefill:
-        prefill_metadata = attn_metadata_narrowed.prefill
+        prefill_metadata = indexer_backend.prefill
         assert prefill_metadata is not None
 
         # Short sequences select every pool, so skip sparse scoring and fill
@@ -504,7 +505,7 @@ def sparse_attn_indexer_kpool(
                 topk_indices_buffer[row_start:row_end, : expanded.shape[-1]] = expanded
 
     if has_decode:
-        decode_metadata = attn_metadata_narrowed.decode
+        decode_metadata = indexer_backend.decode
         assert decode_metadata is not None
         kv_cache_raw = kv_cache  # raw [num_blocks, block_size, head_dim+4] for writes
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
@@ -522,7 +523,7 @@ def sparse_attn_indexer_kpool(
             and positions is not None
             and not skip_k_cache_insert
         ):
-            num_requests = attn_metadata_narrowed.num_decodes
+            num_requests = indexer_backend.num_decodes
             # Kpool writes must recover the original request grouping after the
             # indexer's flattened decode path. Host metadata avoids a CUDA graph
             # sync when choosing the uniform or padded layout.
@@ -582,8 +583,8 @@ def sparse_attn_indexer_kpool(
                 dec_gate = gate_score[:num_decode_tokens].view(*shape2, head_dim)
                 dec_slot = slot_mapping[:num_decode_tokens].view(shape2)
                 dec_pos = positions[:num_decode_tokens].view(shape2)
-            tail_meta = (
-                attn_metadata.get(_resolve_layer_name(tail_prefix))
+            tail_backend = (
+                attn_backends.get(_resolve_layer_name(tail_prefix))
                 if tail_prefix is not None
                 else None
             )
@@ -591,20 +592,22 @@ def sparse_attn_indexer_kpool(
             # the tail group's token-granular slot_mapping per-request, mirroring
             # dec_slot / dec_pos, so the kernel gets each request's current-token
             # tail slot (block * kpool + pos % kpool).
-            if tail_meta is not None:
-                assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-            if tail_meta is None or tail_kv_cache is None:
+            if tail_backend is not None:
+                assert isinstance(tail_backend, KpoolTailBackend)
+            if tail_backend is None or tail_kv_cache is None:
                 dec_tail_slot = None
             elif not use_uniform:
                 dec_tail_slot = _scatter_decode_tokens_by_request(
-                    tail_meta.slot_mapping[:num_decode_tokens],
+                    tail_backend.slot_mapping[:num_decode_tokens],
                     -1,
                     num_requests,
                     lmax,
                     scatter_idx,
                 )
             else:
-                dec_tail_slot = tail_meta.slot_mapping[:num_decode_tokens].view(shape2)
+                dec_tail_slot = tail_backend.slot_mapping[:num_decode_tokens].view(
+                    shape2
+                )
             # The compress kernel writes the raw fp8 cache (not the quant view);
             # pass the underlying kv_cache, not kv_cache_quant_view.
             if dec_tail_slot is not None:
@@ -636,7 +639,7 @@ def sparse_attn_indexer_kpool(
             topk_indices_buffer,
             positions,
             num_decode_tokens,
-            attn_metadata_narrowed.max_seq_len,
+            indexer_backend.max_seq_len,
             topk_tokens,
         ):
             return topk_indices_buffer
@@ -730,7 +733,7 @@ def sparse_attn_indexer_kpool(
             next_n,
             topk_dst,
             select_k,
-            attn_metadata_narrowed.max_seq_len,
+            indexer_backend.max_seq_len,
         )
         _merge_dcp_topk_global(
             logits,

@@ -17,6 +17,7 @@ import pytest
 import torch
 from transformers import Glm5NextTextConfig
 
+from tests.v1.attention.test_gdn_metadata_builder import make_gdn_step_state
 from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
@@ -28,7 +29,7 @@ from vllm.models.glm5next.common.kda import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
 if not current_platform.is_cuda():
@@ -133,7 +134,7 @@ def _hidden(num_tokens: int, seed: int = 1) -> torch.Tensor:
 def _forward(
     layer: Glm5NextLinearAttention,
     vllm_config: VllmConfig,
-    meta: GDNAttentionMetadata,
+    meta: GDNAttentionBackend,
     hidden: torch.Tensor,
 ) -> torch.Tensor:
     positions = torch.arange(hidden.size(0), device="cuda")
@@ -172,7 +173,7 @@ def _non_spec_metadata(
     slots: list[int],
     has_state: list[bool],
     block_table_width: int = 1,
-) -> GDNAttentionMetadata:
+) -> GDNAttentionBackend:
     """Decodes first, then prefills. The slot indices are column 0 of a
     `[N, block_table_width]` block table (a strided view when wider, as with
     speculative decoding)."""
@@ -187,7 +188,7 @@ def _non_spec_metadata(
     prefill: dict[str, Any] = {}
     if num_decodes < len(query_lens):
         prefill = _prefill_fields(qsl_cpu, num_decodes, indices, has_initial_state)
-    return GDNAttentionMetadata(
+    return make_gdn_step_state(
         num_prefills=len(query_lens) - num_decodes,
         num_prefill_tokens=num_tokens - num_decodes,
         num_decodes=num_decodes,
@@ -206,7 +207,7 @@ def _spec_metadata(
     accepted: list[int],
     prefill_lens: list[int],
     slots: list[list[int]],
-) -> GDNAttentionMetadata:
+) -> GDNAttentionBackend:
     """Draft-verify rows first (1 + num_spec tokens each), then prefills."""
     T = 1 + num_spec
     num_spec_rows = len(accepted)
@@ -229,7 +230,7 @@ def _spec_metadata(
             non_spec_query_start_loc=prefill["prefill_query_start_loc"],
             non_spec_state_indices_tensor=indices,
         )
-    return GDNAttentionMetadata(
+    return make_gdn_step_state(
         num_prefills=len(prefill_lens),
         num_prefill_tokens=sum(prefill_lens),
         num_decodes=0,
@@ -254,7 +255,7 @@ def _spec_metadata(
 def _run_both(
     flashinfer: tuple[Glm5NextLinearAttention, VllmConfig],
     triton: tuple[Glm5NextLinearAttention, VllmConfig],
-    meta: GDNAttentionMetadata,
+    meta: GDNAttentionBackend,
     hidden: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Runs the step on both layers. Both run the same conv kernels, so the

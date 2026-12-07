@@ -18,7 +18,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.inkling.nvidia.sconv_swa_attn import (
     InklingConvState,
-    InklingSconvMetadata,
+    InklingSconvBackend,
 )
 
 from .ops.allreduce import Inkling2AllReduceWorkspace, all_reduce_conv_mix
@@ -31,11 +31,11 @@ from .ops.seq_parallel import SeqParallel
 K_STREAM, V_STREAM, ATTN_STREAM, MLP_STREAM = range(4)
 
 
-def conv_metadata(owner: InklingConvState) -> InklingSconvMetadata | None:
-    attn_metadata = get_forward_context().attn_metadata
-    if not isinstance(attn_metadata, dict) or owner.kv_cache.numel() == 0:
+def get_conv_backend(owner: InklingConvState) -> InklingSconvBackend | None:
+    attn_backends = get_forward_context().attn_backends
+    if not isinstance(attn_backends, dict) or owner.kv_cache.numel() == 0:
         return None
-    return cast(InklingSconvMetadata | None, attn_metadata.get(owner.prefix))
+    return cast(InklingSconvBackend | None, attn_backends.get(owner.prefix))
 
 
 class Inkling2ShortConv(nn.Module):
@@ -124,8 +124,8 @@ class Inkling2ShortConv(nn.Module):
         assert not self.dynamic
         if owner is None:
             owner = self.owner
-        m = conv_metadata(owner)
-        if m is None:
+        conv_backend = get_conv_backend(owner)
+        if conv_backend is None:
             # No conv state (profile run): skip the conv, keep the residual sum.
             if addend is not None:
                 acc = addend.float() if residual is None else residual + addend.float()
@@ -137,10 +137,10 @@ class Inkling2ShortConv(nn.Module):
             self.conv_weight,
             owner.kv_cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
-            m.query_start,
+            conv_backend.block_table,
+            conv_backend.seq_idx,
+            conv_backend.slot_mapping,
+            conv_backend.query_start,
             offset,
             width,
             addend,
@@ -173,21 +173,30 @@ class Inkling2ShortConv(nn.Module):
         assert not self.dynamic
         if owner is None:
             owner = self.owner
-        m = conv_metadata(owner)
-        cache = owner.kv_cache
-        if m is None:
-            m, cache, align = self._profile_metadata(positions)
-            prefix_align = align if sp is not None else 0
+        conv_backend = get_conv_backend(owner)
+        if conv_backend is None:
+            block_table, seq_idx, slot_mapping, query_start, cache = (
+                self._profile_inputs(positions)
+            )
+            prefix_align = owner.block_size if sp is not None else 0
+        else:
+            block_table, seq_idx, slot_mapping, query_start = (
+                conv_backend.block_table,
+                conv_backend.seq_idx,
+                conv_backend.slot_mapping,
+                conv_backend.query_start,
+            )
+            cache = owner.kv_cache
         offset, width = owner.stream_ranges[self.stream]
         return fused_conv_mix(
             x,
             self.conv_weight,
             cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
-            m.query_start,
+            block_table,
+            seq_idx,
+            slot_mapping,
+            query_start,
             offset,
             width,
             out,
@@ -226,8 +235,8 @@ class Inkling2ShortConv(nn.Module):
         overrides the conv-state cache."""
         if owner is None:
             owner = self.owner
-        m = conv_metadata(owner)
-        assert m is not None and not self.dynamic
+        conv_backend = get_conv_backend(owner)
+        assert conv_backend is not None and not self.dynamic
         offset, width = owner.stream_ranges[self.stream]
         return all_reduce_conv_mix(
             workspace,
@@ -236,10 +245,10 @@ class Inkling2ShortConv(nn.Module):
             self.conv_weight,
             owner.kv_cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
-            m.query_start,
+            conv_backend.block_table,
+            conv_backend.seq_idx,
+            conv_backend.slot_mapping,
+            conv_backend.query_start,
             offset,
             width,
             out,
@@ -253,22 +262,22 @@ class Inkling2ShortConv(nn.Module):
             two_shot=two_shot,
         )
 
-    def _profile_metadata(
+    def _profile_inputs(
         self, positions: torch.Tensor
-    ) -> tuple[InklingSconvMetadata, torch.Tensor, int]:
-        """Metadata of a batch without conv-state cache slots, a one-block
-        cache and a prefix alignment for it."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The block table, seq_idx, slot mapping and query_start of a batch
+        without conv-state cache slots, and a one-block cache for it."""
         owner = self.owner
         zeros = torch.zeros_like(positions, dtype=torch.int32)
-        metadata = InklingSconvMetadata(
-            block_table=zeros[:1].view(1, 1),
-            slot_mapping=torch.full_like(positions, -1),
-            seq_idx=zeros,
-            query_start=zeros,
-        )
         cache = torch.empty(
             (1, owner.num_kv_heads, owner.block_size, owner.head_size),
             dtype=torch.bfloat16,
             device=positions.device,
         )
-        return metadata, cache, owner.block_size
+        return (
+            zeros[:1].view(1, 1),
+            zeros,
+            torch.full_like(positions, -1),
+            zeros,
+            cache,
+        )

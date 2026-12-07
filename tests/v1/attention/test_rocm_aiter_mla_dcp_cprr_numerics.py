@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GPU numerics for the AITER ASM cprr DCP-verify route.
 
-Runs the REAL metadata builder (`AiterMLAMetadataBuilder.build`, so
+Runs the REAL backend prepare (`AiterMLABackend.prepare`, so
 `get_mla_metadata_v1` is exercised with the cprr kwargs and the persistent
 schedule buffers are produced) and the REAL asm kernel, on ONE GPU with the DCP
 ranks simulated one after another.
@@ -199,7 +199,7 @@ class _PrefillBackendStub:
 def _make_ctx_layer(vllm_config, monkeypatch: pytest.MonkeyPatch):
     """Stand-in for the registered attention layer in static_forward_context.
 
-    `MLACommonMetadataBuilder.__init__` reads the MLA dims, `dcp_manager`
+    `MLACommonBackend.__init__` reads the MLA dims, `dcp_manager`
     and `prefill_backend` off this object. `dcp_manager` is the Direct-DCP
     symmetric-memory workspace, used ONLY by the chunked-prefill KV all-gather;
     it is constructed without running __init__ so no peer pointers are exchanged
@@ -225,10 +225,10 @@ def _make_ctx_layer(vllm_config, monkeypatch: pytest.MonkeyPatch):
 def _ensure_workspace_manager(device: torch.device) -> None:
     """Init the global workspace manager, which GPUModelRunner does in production.
 
-    `AiterMLAMetadataBuilder.__init__` reserves the fp8 prefill
+    `AiterMLABackend.__init__` reserves the fp8 prefill
     persistent-scheduling scratch through `current_workspace_manager()`, so
-    merely constructing a builder outside a serve trips its assert. Idempotent:
-    one builder is constructed per DCP shard. Deliberately does NOT lock the
+    merely constructing a backend outside a serve trips its assert. Idempotent:
+    one backend is constructed per DCP shard. Deliberately does NOT lock the
     workspace -- production locks only after warmup, and this keeps allocating
     across shards.
     """
@@ -249,7 +249,7 @@ class _Layer:
 
 
 def _build_impl(num_heads: int, dcp: int, cp_rank: int):
-    """Real AiterMLAImpl.forward_mqa bound to a minimally-populated instance.
+    """Real AiterMLAImpl state for AiterMLABackend.forward_mqa, minimally populated.
 
     Constructing the full impl would drag in kv_b_proj and the rest of the
     weight-dependent MLA setup -- i.e. model loading, which this test exists to
@@ -296,7 +296,7 @@ def _make_vllm_config(heads_per_rank: int):
     )
     # Without a speculative config the batch reorder threshold stays at 1 and a
     # qlen-QLEN row is classified as a PREFILL, so the decode path under test is
-    # never reached. _init_reorder_batch_threshold reads exactly these two
+    # never reached. decode_threshold() reads exactly these two
     # fields, so a stand-in is enough and avoids pulling in a draft model.
     vllm_config.speculative_config = SimpleNamespace(
         num_speculative_tokens=QLEN - 1,
@@ -329,7 +329,7 @@ def _run_shard(
     rank r's pages to the kernel while telling it that it is rank r+1.
     """
     from vllm.v1.attention.backend import CommonAttentionMetadata
-    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAMetadataBuilder
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLABackend
 
     L = ctx + qlen
     local_len = int(pos.numel())
@@ -365,11 +365,11 @@ def _run_shard(
     )
 
     _install_fake_groups(dcp, kern_rank)
-    builder = AiterMLAMetadataBuilder(spec, [layer_name], vllm_config, device)
-    md = builder.build(0, common)
+    md = AiterMLABackend(spec, [layer_name], vllm_config, device)
+    md.prepare(common)
 
-    impl = _build_impl(builder.num_heads, dcp, kern_rank)
-    o, lse = impl.forward_mqa(q_flat, kv_flat, md, _Layer(device))
+    impl = _build_impl(md.num_heads, dcp, kern_rank)
+    o, lse = md.forward_mqa(_Layer(device), impl, q_flat, kv_flat)
     torch.accelerator.synchronize()
     return md, o, lse, local_len
 
@@ -587,7 +587,7 @@ def test_adaptive_varlen_shards_match_reference(monkeypatch, asm, expected):
 
     from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backend import CommonAttentionMetadata
-    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAMetadataBuilder
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLABackend
     from vllm.v1.attention.ops.dcp import (
         CPTritonContext,
         correct_attn_out,
@@ -685,14 +685,15 @@ def test_adaptive_varlen_shards_match_reference(monkeypatch, asm, expected):
                 dcp_local_seq_lens_cpu_upper_bound=local,
             )
             _install_fake_groups(DCP, r)
-            builder = AiterMLAMetadataBuilder(spec, [layer_name], vllm_config, device)
-            md = builder.build(0, common)
+            md = AiterMLABackend(spec, [layer_name], vllm_config, device)
+            md.prepare(common)
             assert md.decode is not None
             assert md.decode.dcp_route is expected
-            impl = _build_impl(builder.num_heads, DCP, r)
-            o, lse = impl.forward_mqa(q_flat, kv_flat, md, _Layer(device))
+            impl = _build_impl(md.num_heads, DCP, r)
+            o, lse = md.forward_mqa(_Layer(device), impl, q_flat, kv_flat)
             torch.accelerator.synchronize()
 
+            assert lse is not None
             lse = lse.float().view(-1, gathered_heads).contiguous()
             mask_dcp_empty_shards_(lse, md.decode.seq_lens, common.query_start_loc)
             raw_o.append(o.view(-1, gathered_heads, KV_LORA_RANK))

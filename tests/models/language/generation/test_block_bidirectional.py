@@ -429,9 +429,9 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
 def test_prepare_attn_gives_the_blocks_to_full_attention_groups_only(
     tmp_path, req_ids, scheduled, computed, mode, full, sliding
 ):
-    metadata = prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode)
-    assert metadata[FULL].mm_prefix_range == full
-    assert metadata[SLIDING].mm_prefix_range == sliding
+    backends = prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode)
+    assert backends[FULL].mm_prefix_range == full
+    assert backends[SLIDING].mm_prefix_range == sliding
 
 
 def test_full_cudagraph_rejects_a_step_inside_a_block(tmp_path):
@@ -455,7 +455,7 @@ def prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode):
     for i, group in enumerate(groups):
         (name, spec), *_ = group.kv_cache_specs.items()
         attn_group = AttentionGroup(TritonAttentionBackend, [name], spec, i)
-        attn_group.create_metadata_builders(config, DEVICE, kv_cache_group=group)
+        attn_group.create_instances(config, DEVICE, kv_cache_group=group)
         attn_groups.append([attn_group])
     state.add_request(0, new_request("plm", 10, prefix_len=6))
     state.add_request(1, new_request("img", 12, image=True))

@@ -14,12 +14,11 @@ from flashinfer.msa_ops import (
     msa_sparse_decode_attention,
 )
 
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.ops.sparse_attn import SPARSE_BLOCK_SIZE
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
-    MiniMaxM3SparseMetadata,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -57,14 +56,13 @@ class MiniMaxM3SparseFlashInferImpl(MiniMaxM3SparseImpl):
         kv_cache: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)
+        if backend is None:
             return output  # profiling run; caches unbound
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         # The shared top-k buffer is token-major; the kernels need a
         # contiguous head-major copy.
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
@@ -86,8 +84,8 @@ class MiniMaxM3SparseFlashInferImpl(MiniMaxM3SparseImpl):
 
         # Both kernels use the default q_offset, which right-aligns tokens to
         # match vLLM's positions.
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert d is not None
             dst = out[:nd]
             o = msa_sparse_decode_attention(
@@ -106,8 +104,8 @@ class MiniMaxM3SparseFlashInferImpl(MiniMaxM3SparseImpl):
             if o is not dst:
                 dst.copy_(o)
 
-        if main_md.num_prefills > 0:
-            p = main_md.prefill
+        if backend.num_prefills > 0:
+            p = backend.prefill
             assert p is not None
             dst = out[nd:]
             page_table = p.block_table

@@ -42,23 +42,23 @@ HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 _MIN_STAGED_PREFILL_KV_ROWS = 256
 
 
-def is_hisparse_decode_batch(attn_metadata: Any | None) -> bool:
+def is_hisparse_decode_batch(backend: Any | None) -> bool:
     return (
-        attn_metadata is not None
-        and attn_metadata.num_decode_tokens == attn_metadata.num_actual_tokens
-        and attn_metadata.max_query_len == 1
-        and attn_metadata.num_reqs == attn_metadata.num_actual_tokens
+        backend is not None
+        and backend.num_decode_tokens == backend.num_actual_tokens
+        and backend.max_query_len == 1
+        and backend.num_reqs == backend.num_actual_tokens
     )
 
 
-def is_hisparse_group_prefetch_batch(attn_metadata: Any | None, max_rows: int) -> bool:
+def is_hisparse_group_prefetch_batch(backend: Any | None, max_rows: int) -> bool:
     """Prefetch historical KV for a pure decode batch, including verification."""
     return (
-        attn_metadata is not None
-        and 0 < attn_metadata.num_actual_tokens <= max_rows
-        and attn_metadata.num_decode_tokens == attn_metadata.num_actual_tokens
-        and 0 < attn_metadata.num_reqs <= attn_metadata.num_actual_tokens
-        and 0 < attn_metadata.max_query_len <= max_rows
+        backend is not None
+        and 0 < backend.num_actual_tokens <= max_rows
+        and backend.num_decode_tokens == backend.num_actual_tokens
+        and 0 < backend.num_reqs <= backend.num_actual_tokens
+        and 0 < backend.max_query_len <= max_rows
     )
 
 
@@ -1182,30 +1182,26 @@ class HiSparseCacheHandle:
         self._reset_binding_state()
         self.runtime.unbind_cache()
 
-    def prepare_group_for_batch(self, attn_metadata: Any | None) -> None:
+    def prepare_group_for_batch(self, backend: Any | None) -> None:
         assert self.runtime.is_group_leader
         for cache in self.index_group_caches:
-            cache._prepare_for_batch(attn_metadata)
+            cache._prepare_for_batch(backend)
 
-    def _prepare_for_batch(self, attn_metadata: Any | None) -> None:
-        self.dummy_batch = attn_metadata is None
+    def _prepare_for_batch(self, backend: Any | None) -> None:
+        self.dummy_batch = backend is None
         self.runtime.begin_forward()
-        self.num_actual_tokens = (
-            attn_metadata.num_actual_tokens if attn_metadata is not None else 0
-        )
-        self.num_decode_tokens = (
-            attn_metadata.num_decode_tokens if attn_metadata is not None else 0
-        )
+        self.num_actual_tokens = backend.num_actual_tokens if backend is not None else 0
+        self.num_decode_tokens = backend.num_decode_tokens if backend is not None else 0
         self.req_id_per_token = (
-            attn_metadata.req_id_per_token if attn_metadata is not None else None
+            backend.req_id_per_token if backend is not None else None
         )
-        self.decode_batch = is_hisparse_decode_batch(attn_metadata)
+        self.decode_batch = is_hisparse_decode_batch(backend)
         # Verification can prefetch old host rows without publishing tentative
         # writes. Resident writes and host mirroring keep their existing policy.
         self.prefetch_decode_group = self.decode_batch or (
-            is_hisparse_group_prefetch_batch(attn_metadata, self.runtime.max_swap_rows)
+            is_hisparse_group_prefetch_batch(backend, self.runtime.max_swap_rows)
         )
-        self.host_mirror_required = attn_metadata is not None and (
+        self.host_mirror_required = backend is not None and (
             not self.decode_batch or self.runtime.eager_host_mirror
         )
 

@@ -31,7 +31,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
 from ...linear import (
     ColumnParallelLinear,
@@ -414,9 +414,9 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
+        attn_backends = forward_context.attn_backends
 
-        if attn_metadata_raw is None:
+        if attn_backends is None:
             return
 
         # Vendor-specific KDA kernels: AMD/ROCm and NVIDIA keep their own copies
@@ -442,13 +442,13 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 fused_recurrent_kda_packed_decode,
             )
 
-        assert isinstance(attn_metadata_raw, dict)
-        attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
-        if attn_metadata_narrowed is None:
+        assert isinstance(attn_backends, dict)
+        backend = attn_backends.get(self.prefix)
+        if backend is None:
             # Profile/warmup dummy runs skip mamba-family metadata.
             return
-        assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
-        m = attn_metadata_narrowed
+        assert isinstance(backend, GDNAttentionBackend)
+        m = backend
         has_initial_state = m.has_initial_state
         non_spec_query_start_loc = m.non_spec_query_start_loc
         non_spec_state_indices_tensor = m.non_spec_state_indices_tensor

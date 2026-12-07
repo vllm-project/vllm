@@ -135,16 +135,18 @@ class SdsaFixture:
             self.kv_cache = torch.zeros(pages, 1, PAGE, 2 * HEAD, dtype=kv_dtype)
             core.bind_kv_cache(self.kv_cache)
         self.names = (self.layer.indexer_cache.prefix, core.layer_name)
-        self.builders = []
+        self.backends = []
         for cache, name in zip((self.layer.indexer_cache, core), self.names):
-            builder = cache.get_attn_backend().get_builder_cls()
             kv_cache_config = cache.get_kv_cache_config(config)
             assert kv_cache_config is not None
-            spec = kv_cache_config.spec
-            width = {"block_table_width": self.table.shape[1]}
-            kwargs = width if builder.requires_block_table_width else {}
-            self.builders.append(
-                builder(spec, [name], config, torch.device("cuda"), **kwargs)
+            self.backends.append(
+                cache.get_attn_backend()(
+                    kv_cache_config.spec,
+                    [name],
+                    config,
+                    torch.device("cuda"),
+                    block_table_width=self.table.shape[1],
+                )
             )
         with set_forward_context(None, config):  # the profiling run
             self.layer(*self.split_inputs(tokens))
@@ -212,9 +214,10 @@ class SdsaFixture:
             block_table_tensor=self.table[: spec.batch_size],
             slot_mapping=slots,
         )
-        self.metadata = {}  # a host sync here fails a test that forbids them
-        for name, builder in zip(self.names, self.builders):
-            self.metadata[name] = gsd.with_gpu_sync_check(builder.build)(0, common)
+        self.attn_backends = {}  # a host sync here fails a test that forbids them
+        for name, instance in zip(self.names, self.backends):
+            gsd.with_gpu_sync_check(instance.prepare)(common)
+            self.attn_backends[name] = instance
         rows, new_keys = len(request), self.history[self.request, position]
         self.inputs[:rows, 0, :128] = grid_keys(rows, 128)  # the indexer query
         self.inputs[:rows, 0, 128:] = new_keys[:, :128]
@@ -229,7 +232,9 @@ class SdsaFixture:
             if indexer_query is not None:
                 inputs[0].fill_(indexer_query)
             mapping = self.slot_mapping
-            with set_forward_context(self.metadata, self.config, slot_mapping=mapping):
+            with set_forward_context(
+                self.attn_backends, self.config, slot_mapping=mapping
+            ):
                 self.check(inputs, self.layer(*inputs))
 
     def check(self, inputs: list[torch.Tensor], output: torch.Tensor) -> None:
@@ -279,7 +284,8 @@ class SdsaFixture:
         decode row's are in topk_indices; a prefill row's are its group's union
         of cache slots, filtered by its mask row (union core), or its own slots
         (token and FA4 cores). The buffers are then poisoned."""
-        layer, indexer = self.layer, self.metadata[self.names[0]]
+        layer, indexer = self.layer, self.attn_backends[self.names[0]]
+        assert isinstance(indexer, backend.SdsaIndexerBackend)
         selected = torch.full((rows, self.sdsa.top_k), -1, device="cuda")
         decodes = indexer.num_decodes * indexer.decode_rows
         selected[:decodes] = layer.topk_indices[:decodes]
@@ -312,7 +318,7 @@ class SdsaFixture:
 def test_sdsa_matches_reference(
     spec, indexer_dtype, prefill_core, top_k, monkeypatch, workspace_init
 ) -> None:
-    """One step of each shape matches the reference, and its metadata builds do
+    """One step of each shape matches the reference, and its prepares do
     not sync with the host. A row with at most K keys attends to all of them."""
     config = SdsaConfig(
         top_k=top_k, indexer_dtype=indexer_dtype, prefill_core=prefill_core
@@ -381,7 +387,9 @@ def test_selector_repairs_rows_that_miss(
     monkeypatch.setattr(prefill, "PANEL_ROWS", 128)
     config = SdsaConfig(top_k=top_k, indexer_dtype="nvfp4", prefill_core="union")
     fixture = SdsaFixture(worker_config(112, 32768, spec.compute_num_tokens()), config)
-    fixture.builders[0].sample_offsets.zero_()
+    indexer = fixture.backends[0]
+    assert isinstance(indexer, backend.SdsaIndexerBackend)
+    indexer.sample_offsets.zero_()
     # Keys by page. Against a query of 6s, a "level" key scores above 0 keys.
     keys = fixture.history[..., :128].unflatten(1, (-1, PAGE))
     level = torch.tensor([6.0] + [1.0] * 15, device="cuda").repeat(8)
@@ -491,7 +499,7 @@ def test_decode_cudagraph_replays_changed_metadata(
         stream.wait_stream(torch.cuda.current_stream())
         replay = dict(cudagraph_runtime_mode=CUDAGraphMode.FULL, batch_descriptor=batch)
         forward = set_forward_context(
-            fixture.metadata, worker, slot_mapping=fixture.slot_mapping, **replay
+            fixture.attn_backends, worker, slot_mapping=fixture.slot_mapping, **replay
         )
         with torch.cuda.stream(stream), forward:
             if index == 0:  # captures the graph
@@ -507,7 +515,7 @@ def test_decode_cudagraph_replays_changed_metadata(
 @torch.inference_mode()
 def test_union_warm_up(monkeypatch, workspace_init) -> None:
     """The warm-up builds a union kernel per FlashInfer key bitmap size: powers
-    of two up to UNION_KEY_LIMIT keys. The indexer's builder registers
+    of two up to UNION_KEY_LIMIT keys. The indexer's backend registers
     them only if a step can take the union core: at 20 heads, not at 112."""
     kernel = prefill.GROUP_UNION_MASKS_KERNEL
     shapes = dict(group=4, top_k=2048, table_pages=22528, columns=8192)
@@ -654,7 +662,7 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
     seq_lens = (4096, 6144)
     inputs = fixture.step(BatchSpec(list(seq_lens), list(query_lens)))
     with set_forward_context(
-        fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+        fixture.attn_backends, fixture.config, slot_mapping=fixture.slot_mapping
     ):
         layer(*inputs)
     logical = layer.topk_indices[: sum(query_lens)].clone()
@@ -677,7 +685,7 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
         old_core = fixture.kv_cache.clone()
         old_indexer = layer.indexer_cache.kv_cache.clone()
         with set_forward_context(
-            fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+            fixture.attn_backends, fixture.config, slot_mapping=fixture.slot_mapping
         ):
             output = layer(None, None, *inputs[2:])
         torch.testing.assert_close(layer.topk_indices[:2], frozen)
@@ -717,7 +725,7 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
     inputs = fixture.step(BatchSpec([length + 3 for length in seq_lens], [1, 1]))
     scratch = layer.prefill_topk_indices.clone()
     with set_forward_context(
-        fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+        fixture.attn_backends, fixture.config, slot_mapping=fixture.slot_mapping
     ):
         output = layer(*inputs)
     fixture.check(inputs, output)

@@ -7,36 +7,27 @@ from typing import Any
 from torch import nn
 
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
-from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
-from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
-
-
-class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-    require_uniform_decodes = False
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
-        # Both BF16 and mixed FP8 kernels use device per-token request indices.
-        return max_decode_query_len(vllm_config)
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
-        assert layer.topk_buffer_width is not None
-        self.topk_tokens = layer.topk_buffer_width
-        self.topk_tokens_tensor.fill_(self.topk_tokens)
-        # The direct paged kernel never gathers evicted SWA history.
-        self.fp8_use_mixed_batch = True
+from vllm.v1.attention.backend import max_decode_query_len
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
-    @staticmethod
-    def get_builder_cls():
-        return FlashSparseMetadataBuilder
+    require_uniform_decodes = False
+
+    def _topk_tokens(self, layer: MLAAttention) -> int:
+        assert layer.topk_buffer_width is not None
+        return layer.topk_buffer_width
+
+    def _fp8_mixed_batch(self) -> bool:
+        # The direct paged kernel never gathers evicted SWA history.
+        return True
+
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        # Both BF16 and mixed FP8 kernels use device per-token request indices.
+        return max_decode_query_len(self.vllm_config)
 
     @classmethod
     def supports_pcp(cls):
@@ -106,21 +97,21 @@ class FlashWindowIndexer(nn.Module):
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
-        metadata = get_forward_context().attn_metadata
-        if metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return output.fill_(-1)
-        if not isinstance(metadata, dict):
-            raise TypeError("Flash SWA requires per-layer metadata")
-        meta: Any = metadata[self.attention_prefix]
-        if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
+        if not isinstance(attn_backends, dict):
+            raise TypeError("Flash SWA requires per-layer attention backends")
+        backend: Any = attn_backends[self.attention_prefix]
+        if backend.num_actual_tokens == 0 or backend.seq_lens.numel() == 0:
             return output.fill_(-1)
-        num_requests = meta.query_start_loc.numel() - 1
+        num_requests = backend.query_start_loc.numel() - 1
         _window_indices_kernel[(output.shape[0],)](
             output,
-            meta.query_start_loc,
-            meta.seq_lens,
+            backend.query_start_loc,
+            backend.seq_lens,
             num_requests,
-            meta.num_actual_tokens,
+            backend.num_actual_tokens,
             output.stride(0),
             self.window,
             output.shape[1],

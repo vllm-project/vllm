@@ -44,7 +44,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
 logger = init_logger(__name__)
 
@@ -432,7 +432,7 @@ class MonoDecode:
         return out
 
     def _kv_groups(self, md) -> dict[int, int]:
-        """GDN layer -> its KV cache group (layers of a group share a metadata
+        """GDN layer -> its KV cache group (layers of a group share a backend
         object; groups numbered in layer order)."""
         ids: dict[int, int] = {}
         out = {}
@@ -538,11 +538,11 @@ class MonoDecode:
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        md = ctx.attn_metadata
+        md = ctx.attn_backends
         if not isinstance(md, dict):
             return None
         m = cast(
-            "GDNAttentionMetadata | None",
+            "GDNAttentionBackend | None",
             md.get(self.model.layers[self.groups[0][0]].linear_attn.prefix),
         )
         if m is None or m.num_prefills:
@@ -609,11 +609,12 @@ class MonoDecode:
         from .mono import packing as P
 
         model = self.model
-        md = get_forward_context().attn_metadata
+        md = get_forward_context().attn_backends
+        assert isinstance(md, dict)
         self._bind(md)
         R, S = step.nreq, step.nreq * step.ntok
         for g, i in self._group_layer.items():
-            m = cast("GDNAttentionMetadata", md[model.layers[i].linear_attn.prefix])
+            m = cast("GDNAttentionBackend", md[model.layers[i].linear_attn.prefix])
             if self.L > 1:
                 self.sidx[g, :R].copy_(m.spec_state_indices_tensor)
             else:
@@ -848,12 +849,12 @@ class MonoDecode:
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        md = ctx.attn_metadata
+        md = ctx.attn_backends
         if not isinstance(md, dict):
             return None
         layers = self.model.layers
         g0 = next(i for i, k in enumerate(self.kinds) if k == "gdn")
-        m = cast("GDNAttentionMetadata | None", md.get(layers[g0].linear_attn.prefix))
+        m = cast("GDNAttentionBackend | None", md.get(layers[g0].linear_attn.prefix))
         if m is None or m.num_prefills:
             return None
         rows = positions.shape[-1]
@@ -891,7 +892,7 @@ class MonoDecode:
             or not input_ids.is_contiguous()
         ):
             return None
-        # per QSA layer: caches + metadata
+        # per QSA layer: caches + backends
         att = {}
         seq = None
         for i, k in enumerate(self.kinds):
@@ -1039,10 +1040,11 @@ class MonoDecode:
         from vllm.forward_context import get_forward_context
 
         model = self.model
-        md = get_forward_context().attn_metadata
+        md = get_forward_context().attn_backends
+        assert isinstance(md, dict)
         R, S = step.nreq, step.nreq * step.ntok
         for g, i in self._group_layer.items():
-            m = cast("GDNAttentionMetadata", md[model.layers[i].linear_attn.prefix])
+            m = cast("GDNAttentionBackend", md[model.layers[i].linear_attn.prefix])
             if self.L > 1:
                 self.sidx[g, :R].copy_(m.spec_state_indices_tensor)
             else:
@@ -1177,7 +1179,7 @@ def _mixer_views(mixer) -> dict:
 
 class _QsaGeometry:
     """The QSA cache geometry the full-mode launches are built for, fixed at the
-    first bound step; and the step's QSA caches / metadata of a layer."""
+    first bound step; and the step's QSA caches / backends of a layer."""
 
     def __init__(self, L: int, nseg: int):
         self.L = L
@@ -1372,7 +1374,7 @@ class MonoDraft:
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        md = ctx.attn_metadata
+        md = ctx.attn_backends
         if not isinstance(md, dict):
             return None
         attn = self.model.layers[0].self_attn

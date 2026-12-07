@@ -4,11 +4,22 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Generic,
+    Protocol,
+    Self,
+    TypeVar,
+    overload,
+)
 
 import numpy as np
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic64Sym,
     kFp8Dynamic128Sym,
@@ -30,6 +41,8 @@ if TYPE_CHECKING:
 
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, get_kv_quant_mode
 
+logger = init_logger(__name__)
+
 
 class AttentionType(StrEnum):
     """Attention type.
@@ -44,6 +57,36 @@ class AttentionType(StrEnum):
     """Encoder attention between previous layer Q/K/V."""
     ENCODER_DECODER = "encoder_decoder"
     """Attention between dec. Q and enc. K/V for encoder-decoder."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class LayerConfig:
+    """An attention layer's settings, fixed when the layer is constructed."""
+
+    num_heads: int
+    num_kv_heads: int
+    head_size: int
+    head_size_v: int
+    scale: float
+    attn_type: str
+    kv_cache_dtype: str
+    sliding_window: int | None = None
+    logits_soft_cap: float | None = None
+    alibi_slopes: tuple[float, ...] | None = None
+    kv_sharing_target_layer_name: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class MLALayerConfig(LayerConfig):
+    q_lora_rank: int | None
+    kv_lora_rank: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    v_head_dim: int
+
+    @property
+    def qk_head_dim(self) -> int:
+        return self.qk_nope_head_dim + self.qk_rope_head_dim
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,14 +135,16 @@ class AttentionBackend(ABC):
         raise NotImplementedError
 
     @staticmethod
-    @abstractmethod
     def get_impl_cls() -> type["AttentionImplBase"]:
+        """The per-layer object of backends whose layers call `forward`. Backends
+        whose layers compute themselves from the prepared state have none."""
         raise NotImplementedError
 
     @staticmethod
-    @abstractmethod
-    def get_builder_cls():  # -> Type["AttentionMetadataBuilder"]:
-        raise NotImplementedError
+    def get_builder_cls() -> type["AttentionMetadataBuilder"] | None:
+        """Deprecated: the metadata builder of a backend that implements the
+        instance interface below through the legacy builder and impl classes."""
+        return None
 
     @classmethod
     def full_cls_name(cls) -> tuple[str, str]:
@@ -398,6 +443,148 @@ class AttentionBackend(ABC):
     def is_ssm(cls) -> bool:
         return False
 
+    # The runner creates one instance per attention group and microbatch. The
+    # instance owns the group's persistent buffers and its per-step state:
+    # `prepare` rewrites the state every step and `forward` reads it. Attributes
+    # set in `__init__` are annotated `Final`; every other instance attribute is
+    # per-step state, which `prepare` must assign on every path.
+    #
+    # The default implementations below drive a legacy backend's metadata
+    # builder and its layers' impls; that interface is deprecated. Backends
+    # implementing the interface natively override them.
+
+    def __init__(
+        self,
+        kv_cache_spec: "KVCacheSpec",
+        layer_names: list[str],
+        vllm_config: "VllmConfig",
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        self.kv_cache_spec: Final = kv_cache_spec
+        self.layer_names: Final = layer_names
+        self.vllm_config: Final = vllm_config
+        self.device: Final = device
+        builder_cls = self.get_builder_cls()
+        if builder_cls is None:
+            return
+        logger.warning_once(
+            "Attention backend %s uses the deprecated metadata-builder interface, "
+            "which will be removed in a future release. Implement `prepare` and "
+            "`forward` on the AttentionBackend instead.",
+            self.get_name(),
+        )
+        kwargs = {}
+        if builder_cls.requires_block_table_width:
+            kwargs["block_table_width"] = block_table_width
+        self.metadata_builder: Final[AttentionMetadataBuilder] = builder_cls(
+            kv_cache_spec, layer_names, vllm_config, device, **kwargs
+        )
+        self.attn_metadata: Any = None
+
+    @property
+    def forward_context_entry(self) -> Any:
+        """The legacy view of this instance: a legacy backend's metadata, else
+        the instance itself. The deprecated `ForwardContext.attn_metadata` and
+        the KV connector APIs see this."""
+        return self if self.get_builder_cls() is None else self.attn_metadata
+
+    def prepare(
+        self,
+        common_attn_metadata: "CommonAttentionMetadata",
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Build the group's state for this step. `kwargs` are backend-specific
+        inputs that model states supply."""
+        if for_cudagraph_capture:
+            self.attn_metadata = self.metadata_builder.build_for_cudagraph_capture(
+                common_attn_metadata
+            )
+        else:
+            self.attn_metadata = self.metadata_builder.build(
+                0, common_attn_metadata, **kwargs
+            )
+
+    @property
+    def supports_prepare_from(self) -> bool:
+        """Whether `prepare_from` can stand in for `prepare`."""
+        return (
+            self.get_builder_cls() is not None
+            and self.metadata_builder.supports_update_block_table
+        )
+
+    def prepare_from(
+        self,
+        source: "AttentionBackend",
+        block_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        **kwargs: Any,
+    ) -> None:
+        """Take this step's state from `source`, a group of the same backend and
+        spec that differs only in its block table and slot mapping. `kwargs` are
+        the backend-specific inputs `prepare` takes."""
+        self.attn_metadata = self.metadata_builder.update_block_table(
+            source.attn_metadata, block_table, slot_mapping
+        )
+
+    def forward(
+        self,
+        layer: Any,
+        impl: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        """Run attention for `layer`, whose per-layer state is `impl`, on this
+        step's state."""
+        raise NotImplementedError
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        """Whether `update_draft_decode` regenerates all decode state from
+        persistent device buffers with capture-safe ops only, so a speculator can
+        record it inside its draft decode CUDA graph."""
+        return (
+            self.get_builder_cls() is not None
+            and self.metadata_builder.supports_draft_decode_metadata_update
+        )
+
+    def update_draft_decode(self) -> None:
+        """Refresh the decode state in place for the next draft step."""
+        self.metadata_builder.update_draft_decode_metadata(self.attn_metadata)
+
+    def get_cudagraph_support(self) -> "AttentionCGSupport":
+        return self.metadata_builder.get_cudagraph_support(
+            self.vllm_config, self.kv_cache_spec
+        )
+
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        """See `AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len`."""
+        if (
+            self.get_builder_cls() is None
+            or self.get_cudagraph_support() != AttentionCGSupport.UNIFORM_BATCH
+        ):
+            return None
+        return self.metadata_builder.get_varlen_cudagraph_max_query_len(
+            self.vllm_config, self.kv_cache_spec
+        )
+
+    def get_workspace_buffer(self) -> torch.Tensor | None:
+        """A workspace the runner shares with every other group's instance."""
+        get_buffer = getattr(self, "metadata_builder", None)
+        get_buffer = getattr(get_buffer, "_get_workspace_buffer", None)
+        return None if get_buffer is None else get_buffer()
+
+    def set_workspace_buffer(self, buffer: torch.Tensor) -> None:
+        set_buffer = getattr(self, "metadata_builder", None)
+        set_buffer = getattr(set_buffer, "set_workspace_buffer", None)
+        if set_buffer is not None:
+            set_buffer(buffer)
+
 
 class AttentionMetadata:
     pass
@@ -615,6 +802,55 @@ def max_decode_query_len(vllm_config: "VllmConfig") -> int:
     )
 
 
+@overload
+def decode_threshold(
+    vllm_config: "VllmConfig",
+    kv_cache_spec: "KVCacheSpec",
+    base: int = 1,
+    supports_spec_as_decode: bool = False,
+    supports_dcp_with_varlen: bool = False,
+) -> int: ...
+
+
+@overload
+def decode_threshold(
+    vllm_config: "VllmConfig",
+    kv_cache_spec: "KVCacheSpec",
+    base: int | None,
+    supports_spec_as_decode: bool = False,
+    supports_dcp_with_varlen: bool = False,
+) -> int | None: ...
+
+
+def decode_threshold(
+    vllm_config: "VllmConfig",
+    kv_cache_spec: "KVCacheSpec",
+    base: int | None = 1,
+    supports_spec_as_decode: bool = False,
+    supports_dcp_with_varlen: bool = False,
+) -> int | None:
+    """The widest request a backend classifies as a decode, or None if it does
+    not split decodes from prefills.
+
+    A backend with spec-as-decode kernels also treats verification requests as
+    decodes. Under DCP, a backend whose kernels need uniform decodes falls back
+    to single-token decodes unless its cache is DCP-replicated.
+    """
+    threshold = base
+    if threshold is not None and supports_spec_as_decode:
+        threshold = max(threshold, max_decode_query_len(vllm_config))
+    if (
+        vllm_config.parallel_config.decode_context_parallel_size > 1
+        and not supports_dcp_with_varlen
+        # Non-attention specs default to dcp_sharded=False, hence the type check.
+        and not (
+            isinstance(kv_cache_spec, AttentionSpec) and not kv_cache_spec.dcp_sharded
+        )
+    ):
+        threshold = 1
+    return threshold
+
+
 class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support CUDA Graphs for attention (default: no).
     # Do not access directly. Call get_cudagraph_support() instead.
@@ -681,38 +917,19 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
         """
         return None
 
-    def _init_reorder_batch_threshold(
+    def _init_reorder_batch_threshold(  # unref: ignore[unused-method]
         self,
         reorder_batch_threshold: int | None = 1,
         supports_spec_as_decode: bool = False,
         supports_dcp_with_varlen: bool = False,
     ) -> None:
-        self.reorder_batch_threshold = reorder_batch_threshold
-        if self.reorder_batch_threshold is not None and supports_spec_as_decode:
-            # If the backend supports spec-as-decode kernels, then we can set
-            # the reorder_batch_threshold based on the number of speculative
-            # tokens from the config.
-            speculative_config = self.vllm_config.speculative_config
-            if (
-                speculative_config is not None
-                and speculative_config.num_speculative_tokens is not None
-            ):
-                self.reorder_batch_threshold = max(
-                    self.reorder_batch_threshold,
-                    max_decode_query_len(self.vllm_config),
-                )
-
-        if (
-            self.vllm_config.parallel_config.decode_context_parallel_size > 1
-            and not supports_dcp_with_varlen
-        ):
-            # Non-attention specs default to dcp_sharded=False, hence the type check.
-            is_dcp_replicated_cache = (
-                isinstance(self.kv_cache_spec, AttentionSpec)
-                and not self.kv_cache_spec.dcp_sharded
-            )
-            if not is_dcp_replicated_cache:
-                self.reorder_batch_threshold = 1
+        self.reorder_batch_threshold = decode_threshold(
+            self.vllm_config,
+            self.kv_cache_spec,
+            reorder_batch_threshold,
+            supports_spec_as_decode,
+            supports_dcp_with_varlen,
+        )
 
     @abstractmethod
     def build(
@@ -772,6 +989,8 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
 
 
 class AttentionLayer(Protocol):
+    layer_name: str
+    kv_cache: torch.Tensor
     _q_scale: torch.Tensor
     _k_scale: torch.Tensor
     _k_scale_cpu: torch.Tensor
@@ -893,8 +1112,13 @@ class AttentionImplBase(ABC, Generic[T]):
     def get_impl_variants(self) -> tuple["AttentionImplBase", ...]:
         return (self,)
 
-    def prepare_for_batch(self, attn_metadata: T | None) -> None:
+    def prepare_for_batch(self, backend: "AttentionBackend | None") -> None:
         """Prepare implementation-specific state for the current batch."""
+
+    def reserve_workspace(self) -> None:
+        """Called in the memory profiling run to claim persistent workspace
+        that is otherwise reserved after profiling."""
+        return
 
 
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
@@ -923,7 +1147,25 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
     ) -> None:
         raise NotImplementedError
 
-    @abstractmethod
+    @classmethod
+    def from_layer_config(cls, config: LayerConfig, **kwargs: Any) -> Self:
+        """Build the impl of a layer from its config and the extra arguments the
+        model passed the layer."""
+        alibi_slopes = config.alibi_slopes
+        return cls(
+            config.num_heads,
+            config.head_size,
+            config.scale,
+            config.num_kv_heads,
+            None if alibi_slopes is None else list(alibi_slopes),
+            config.sliding_window,
+            config.kv_cache_dtype,
+            config.logits_soft_cap,
+            config.attn_type,
+            config.kv_sharing_target_layer_name,
+            **kwargs,
+        )
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -936,6 +1178,8 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Deprecated: attention for legacy backends. Backends implementing the
+        instance interface compute in `AttentionBackend.forward`."""
         raise NotImplementedError
 
     def fused_output_quant_supported(self, quant_key: "QuantKey") -> bool:
@@ -1093,6 +1337,31 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     ) -> None:
         raise NotImplementedError
 
+    @classmethod
+    def from_layer_config(cls, config: MLALayerConfig, **kwargs: Any) -> Self:
+        """Build the impl of a layer from its config and the extra arguments the
+        layer passes on, such as `kv_b_proj`."""
+        alibi_slopes = config.alibi_slopes
+        return cls(
+            num_heads=config.num_heads,
+            head_size=config.head_size,
+            scale=config.scale,
+            num_kv_heads=config.num_kv_heads,
+            alibi_slopes=None if alibi_slopes is None else list(alibi_slopes),
+            sliding_window=config.sliding_window,
+            kv_cache_dtype=config.kv_cache_dtype,
+            logits_soft_cap=config.logits_soft_cap,
+            attn_type=config.attn_type,
+            kv_sharing_target_layer_name=config.kv_sharing_target_layer_name,
+            q_lora_rank=config.q_lora_rank,
+            kv_lora_rank=config.kv_lora_rank,
+            qk_nope_head_dim=config.qk_nope_head_dim,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            qk_head_dim=config.qk_head_dim,
+            v_head_dim=config.v_head_dim,
+            **kwargs,
+        )
+
     def forward_mha(
         self,
         q: torch.Tensor,
@@ -1104,10 +1373,10 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
     ) -> None:
-        """MHA-style prefill forward pass."""
+        """Deprecated: MHA-style prefill for a backend that still dispatches
+        through its metadata (legacy)."""
         raise NotImplementedError
 
-    @abstractmethod
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -1115,15 +1384,12 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         attn_metadata: T,
         layer: AttentionLayer,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """MQA-style decode forward pass."""
+        """Deprecated: MQA-style decode for a backend that still dispatches
+        through its metadata (legacy). Native backends run decode in
+        `MLACommonBackend.forward_mqa`."""
         raise NotImplementedError
 
-    def reserve_workspace(self) -> None:
-        """Called in the memory profiling run to claim persistent workspace
-        that is otherwise reserved after profiling."""
-        return
-
-    def decode_query_padded_num_heads(self, attn_metadata: T) -> int | None:
+    def decode_query_padded_num_heads(self, backend: "AttentionBackend") -> int | None:
         """Head count forward_mqa pads this step's query to by repeating each
         head, so the caller may hand it the padded query directly; None when
         forward_mqa needs the unpadded query."""
@@ -1167,17 +1433,6 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
 
 
 def subclass_attention_backend(
-    name_prefix: str,
-    attention_backend_cls: type[AttentionBackend],
-    builder_cls: type[AttentionMetadataBuilder[M]],
-) -> type[AttentionBackend]:
-    """Return a new subclass where `get_builder_cls` returns `builder_cls`."""
-    return subclass_attention_backend_with_overrides(
-        name_prefix, attention_backend_cls, {"get_builder_cls": lambda: builder_cls}
-    )
-
-
-def subclass_attention_backend_with_overrides(
     name_prefix: str,
     attention_backend_cls: type[AttentionBackend],
     overrides: dict[str, Any],

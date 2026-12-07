@@ -23,7 +23,7 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask,
 )
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     )
     from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
         RocmMxfp4GatherLaunch,
-        RocmMxfp4IndexerMetadata,
+        RocmMxfp4IndexerBackend,
         RocmMxfp4NativeDecode,
         RocmMxfp4PrefillPlan,
     )
@@ -534,7 +534,7 @@ def _remap_compact_topk(
 class _Layer:
     """One indexer layer's inputs and outputs for this step."""
 
-    metadata: "RocmMxfp4IndexerMetadata"
+    backend: "RocmMxfp4IndexerBackend"
     kv: torch.Tensor
     q: torch.Tensor
     q_scale: torch.Tensor
@@ -586,25 +586,23 @@ def _layer(
     candidate_block_size: int,
 ) -> _Layer:
     from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
-        RocmMxfp4IndexerMetadata,
+        RocmMxfp4IndexerBackend,
     )
 
     forward_context = get_forward_context()
-    attn_metadata = forward_context.attn_metadata
-    assert isinstance(attn_metadata, dict)
-    metadata = attn_metadata[k_cache_prefix]
-    assert isinstance(metadata, RocmMxfp4IndexerMetadata), (
-        "the ROCm MXFP4 indexer needs RocmMxfp4IndexerMetadataBuilder metadata"
+    backend = get_attention_backend(k_cache_prefix)
+    assert isinstance(backend, RocmMxfp4IndexerBackend), (
+        "the ROCm MXFP4 indexer needs a RocmMxfp4IndexerBackend"
     )
     kv = _kv_view(kv_cache, head_dim)
     num_heads = q_values.shape[1]
     # Under ShardQ the prefill chunks index the shardq_gather_indices tokens,
     # which begin with the decode rows.
-    prefill = metadata.prefill
+    prefill = backend.prefill
     if prefill is not None and (indices := prefill.shardq_gather_indices) is not None:
         q_values, q_scale, weights = (t[indices] for t in (q_values, q_scale, weights))
     return _Layer(
-        metadata=metadata,
+        backend=backend,
         kv=kv,
         q=q_values,
         # The fused Q kernel returns one int32 per head; the kernel reads the
@@ -621,10 +619,10 @@ def _layer(
 
 
 def _fill_topk_rows(layer: _Layer, num_tokens: int, skip_decode: bool = False) -> None:
-    lengths = layer.metadata.decode_row_lens
+    lengths = layer.backend.decode_row_lens
     start = 0
-    if layer.metadata.decode is not None and lengths is not None:
-        rows = _decode_step_rows(layer.metadata, lengths.shape[0])
+    if layer.backend.decode is not None and lengths is not None:
+        rows = _decode_step_rows(layer.backend, lengths.shape[0])
         if skip_decode or _vllm_topk(rows, layer.topk_tokens):
             start = rows
     if start < num_tokens:
@@ -683,9 +681,9 @@ def _dense_prefill(
 
 
 def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> None:
-    metadata = layer.metadata
-    lengths = metadata.decode_row_lens
-    assert metadata.decode is not None and lengths is not None
+    backend = layer.backend
+    lengths = backend.decode_row_lens
+    assert backend.decode is not None and lengths is not None
     rows = lengths.shape[0]
     if rows == 0:
         return
@@ -693,7 +691,7 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
     if candidate_write:
         specs.append(((rows, triton.cdiv(logits_width, layer.block)), torch.float32))
     logits, *scores = current_workspace_manager().get_simultaneous(*specs)
-    native = metadata.decode_native
+    native = backend.decode_native
     if native is not None:
         # A request's next_n rows go in as one sequence, so a workgroup walks
         # each KV tile once for all of them.
@@ -705,7 +703,7 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
         )
     else:
         q, q_scale, weights = layer.decode_rows(rows)
-        context_lens, block_table, row_ends = lengths, metadata.decode.block_table, None
+        context_lens, block_table, row_ends = lengths, backend.decode.block_table, None
         assert block_table.shape[0] == rows, "one block-table row per query row"
     _aiter().paged_mxfp4_mqa_logits(
         q,
@@ -718,13 +716,13 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
         out_logits=logits,
         clean_logits=False,
         row_ends=row_ends,
-        schedule=metadata.decode_schedule,
+        schedule=backend.decode_schedule,
         **_block_scores(layer, scores[0] if scores else None),
     )
     candidates = None if layer.candidates is None else layer.candidates[:rows]
     if scores:
-        assert candidates is not None and metadata.decode_block_ends is not None
-        _topk(scores[0], metadata.decode_block_ends, candidates, candidates.shape[1])
+        assert candidates is not None and backend.decode_block_ends is not None
+        _topk(scores[0], backend.decode_block_ends, candidates, candidates.shape[1])
     elif candidates is not None:
         _apply_candidate_mask_strided(logits, None, lengths, candidates, layer.block)
     _topk(
@@ -732,7 +730,7 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
         lengths,
         layer.topk_buffer[:rows, : layer.topk_tokens],
         layer.topk_tokens,
-        _decode_step_rows(metadata, rows),
+        _decode_step_rows(backend, rows),
     )
 
 
@@ -777,15 +775,15 @@ def _gather_prefill(
 def _gather_decode(layer: _Layer, num_cols: int) -> None:
     pa = _aiter()
     assert layer.candidates is not None
-    metadata = layer.metadata
-    lengths = metadata.decode_row_lens
-    assert metadata.decode is not None and lengths is not None
-    block_table = metadata.decode.block_table
+    backend = layer.backend
+    lengths = backend.decode_row_lens
+    assert backend.decode is not None and lengths is not None
+    block_table = backend.decode.block_table
     rows = lengths.shape[0]
     if rows == 0:
         return
-    if metadata.decode_gather is None:
-        metadata.decode_gather = pa.build_candidate_gather(
+    if backend.decode_gather is None:
+        backend.decode_gather = pa.build_candidate_gather(
             layer.candidates[:rows],
             lengths,
             block_table,
@@ -794,7 +792,7 @@ def _gather_decode(layer: _Layer, num_cols: int) -> None:
             layer.head_dim,
             layer.block,
         )
-    gather, slot_ends = metadata.decode_gather
+    gather, slot_ends = backend.decode_gather
     (compact,) = current_workspace_manager().get_simultaneous(
         ((rows, num_cols), torch.float32)
     )
@@ -814,17 +812,17 @@ def _gather_decode(layer: _Layer, num_cols: int) -> None:
         candidates=gather,
     )
     out = layer.topk_buffer[:rows, : layer.topk_tokens]
-    _topk(compact, slot_ends, out, layer.topk_tokens, _decode_step_rows(metadata, rows))
+    _topk(compact, slot_ends, out, layer.topk_tokens, _decode_step_rows(backend, rows))
     _remap_compact_topk(out, gather["positions"], layer.block)
 
 
-def _decode_step_rows(metadata: "RocmMxfp4IndexerMetadata", rows: int) -> int:
-    shard = metadata.decode_shard
+def _decode_step_rows(backend: "RocmMxfp4IndexerBackend", rows: int) -> int:
+    shard = backend.decode_shard
     return rows if shard is None else shard.num_rows
 
 
 def _decode_rank_rows(layer: _Layer) -> _Layer:
-    shard = layer.metadata.decode_shard
+    shard = layer.backend.decode_shard
     if shard is None:
         return layer
     lo = shard.start
@@ -839,7 +837,7 @@ def _decode_rank_rows(layer: _Layer) -> _Layer:
 
 
 def _exchange_decode_rows(layer: _Layer) -> None:
-    shard = layer.metadata.decode_shard
+    shard = layer.backend.decode_shard
     if shard is None:
         return
     width = layer.topk_tokens
@@ -878,7 +876,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     fp32 `weights` with the softmax and head scales folded in, and
     `kv_cache` pages in `rocm_paged_mxfp4_cache_layout` order for H heads.
     """
-    if not isinstance(get_forward_context().attn_metadata, dict):
+    if get_forward_context().attn_backends is None:
         reserve_rocm_mxfp4_indexer_workspace(
             hidden_states,
             max_model_len,
@@ -901,15 +899,15 @@ def rocm_mxfp4_sparse_attn_indexer(
         candidate_blocks,
         candidate_block_size,
     )
-    metadata = layer.metadata
+    backend = layer.backend
     _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
-    if metadata.prefill is not None:
-        for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
+    if backend.prefill is not None:
+        for chunk, plan in zip(backend.prefill.chunks, backend.prefill_plans):
             _dense_prefill(layer, chunk, plan, candidate_write)
         exchange_shardq_topk(
-            k_cache_prefix, metadata.prefill, topk_indices_buffer, topk_tokens
+            k_cache_prefix, backend.prefill, topk_indices_buffer, topk_tokens
         )
-    if metadata.decode is not None and not skip_decode:
+    if backend.decode is not None and not skip_decode:
         _dense_decode(_decode_rank_rows(layer), max_model_len, candidate_write)
         _exchange_decode_rows(layer)
     return topk_indices_buffer
@@ -935,7 +933,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
 ) -> torch.Tensor:
     """Candidate consumer: score only the source's pool where the builder's
     length gate says it pays, else the dense walk masked to the pool."""
-    if not isinstance(get_forward_context().attn_metadata, dict):
+    if get_forward_context().attn_backends is None:
         reserve_rocm_mxfp4_indexer_workspace(
             hidden_states,
             max(max_model_len, num_candidate_cols),
@@ -959,22 +957,22 @@ def rocm_mxfp4_sparse_mqa_indexer(
         candidate_blocks,
         candidate_block_size,
     )
-    metadata = layer.metadata
+    backend = layer.backend
     _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
-    if metadata.prefill is not None:
-        for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
+    if backend.prefill is not None:
+        for chunk, plan in zip(backend.prefill.chunks, backend.prefill_plans):
             if not plan.use_gather:
                 _dense_prefill(layer, chunk, plan, candidate_write=False)
-        for launch in metadata.gather_launches:
+        for launch in backend.gather_launches:
             _gather_prefill(layer, launch, num_candidate_cols)
         exchange_shardq_topk(
-            k_cache_prefix, metadata.prefill, topk_indices_buffer, topk_tokens
+            k_cache_prefix, backend.prefill, topk_indices_buffer, topk_tokens
         )
-    if metadata.decode is not None and not skip_decode:
+    if backend.decode is not None and not skip_decode:
         decode = _decode_rank_rows(layer)
         # A FULL graph cannot follow the per-step gate; the gather is the side
         # that stays flat in the context length.
-        if metadata.decode_use_gather or layer.full_graph:
+        if backend.decode_use_gather or layer.full_graph:
             _gather_decode(decode, num_candidate_cols)
         else:
             _dense_decode(decode, max_model_len, candidate_write=False)

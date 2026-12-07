@@ -50,8 +50,8 @@ from vllm.platforms import current_platform
 if TYPE_CHECKING:
     from vllm.models.deepseek_v41.amd.model import DeepseekV4DecoderLayer
     from vllm.models.deepseek_v41.amd.mono.runner import MonoLayerWeights
-    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterSparseSWAMetadata
-    from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterSparseSWABackend
+    from vllm.models.deepseek_v41.sparse_mla import DeepseekV4SparseMLABackend
 
 logger = init_logger(__name__)
 
@@ -836,24 +836,26 @@ class MonoDecodeLayer:
         if not is_forward_context_available():
             return "no forward context", None, None
         fc = get_forward_context()
-        md = fc.attn_metadata
+        attn_backends = fc.attn_backends
         attn = layer.attn
         swa, comp = None, None
-        if isinstance(md, dict):
+        if isinstance(attn_backends, dict):
             swa = cast(
-                "DeepseekV41ROCMAiterSparseSWAMetadata | None",
-                md.get(attn.swa_cache_layer.prefix),
+                "DeepseekV41ROCMAiterSparseSWABackend | None",
+                attn_backends.get(attn.swa_cache_layer.prefix),
             )
             if attn.compressed_cache_prefix is not None:
                 comp = cast(
-                    "DeepseekV4FlashMLAMetadata | None",
-                    md.get(attn.compressed_cache_prefix),
+                    "DeepseekV4SparseMLABackend | None",
+                    attn_backends.get(attn.compressed_cache_prefix),
                 )
         why = None
         if fc.cudagraph_runtime_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
             # a PIECEWISE (breakable) capture is replayed for mixed batches too
             why = f"{fc.cudagraph_runtime_mode} step"
-        elif not isinstance(md, dict):  # a profile / dummy run, or DBO ubatches
+        elif not isinstance(
+            attn_backends, dict
+        ):  # a profile / dummy run, or DBO ubatches
             why = "no attention metadata"
         elif swa is None:
             why = "layer metadata missing"

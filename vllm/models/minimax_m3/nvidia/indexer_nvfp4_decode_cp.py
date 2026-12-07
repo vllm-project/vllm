@@ -305,7 +305,7 @@ class Nvfp4DecodeCPLayer:
 
 
 class Nvfp4IndexerDecodeCP:
-    """Per-process state shared by the builder and every sparse layer."""
+    """Per-process state shared by the backend and every sparse layer."""
 
     def __init__(self, *, max_reqs: int, device: torch.device) -> None:
         from vllm.third_party.fmha_sm100.sparse import BatchDecodeIndexerQ8KV4Wrapper

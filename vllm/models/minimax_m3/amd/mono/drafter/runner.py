@@ -3,6 +3,8 @@
 """Host side of the DSpark drafter kernels: one rank's weights, scratch, peers and
 the launches of a draft step."""
 
+from typing import TYPE_CHECKING, cast
+
 import torch
 
 from vllm.distributed import (
@@ -18,6 +20,9 @@ from vllm.models.minimax_m3.amd.mono.drafter.layer import build_drafter
 from vllm.models.minimax_m3.amd.mono.drafter.wide import build_wide
 from vllm.models.minimax_m3.amd.mono.peer_buffer import PeerBuffer
 from vllm.platforms import current_platform
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
 # the symmetric buffer: the narrow kernel's all-reduce slots, then the wide kernel's
 PEER_BYTES = layout.SYM_BYTES + layout.SYM_W_BYTES
@@ -183,11 +188,12 @@ class DrafterRunner:
         self, positions: torch.Tensor, inputs_embeds: torch.Tensor
     ) -> torch.Tensor:
         """The 5 layers and the final norm of a draft step: (n, 6144) bf16."""
-        md, _, _, slots = get_attention_context(self.layer_names[0])
+        backend, _, _, slots = get_attention_context(self.layer_names[0])
+        backend = cast("AiterFlashAttentionBackend", backend)
         n = inputs_embeds.shape[0]
         if slots is None:
             slots = self.no_slots[:n]
-        bt = md.block_table
+        bt = backend.block_table
         x = inputs_embeds.contiguous()
         out = torch.empty((n, layout.HIDDEN), dtype=torch.bfloat16, device=x.device)
         q = layout.QPR
@@ -209,7 +215,7 @@ class DrafterRunner:
                 bt[r0:],
                 positions[a:],
                 slots[a:],
-                md.seq_lens[r0:],
+                backend.seq_lens[r0:],
                 b - a,
             )
             self.step.add_(1)

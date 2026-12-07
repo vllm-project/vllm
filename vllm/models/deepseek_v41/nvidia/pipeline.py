@@ -260,16 +260,15 @@ class PipelineRelay(nn.Module):
             tensors = intermediate_tensors.tensors
         else:
             tensors = self.empty_tensors(boundary, positions.numel(), positions.device)
-        context = get_forward_context()
-        metadata = context.attn_metadata
-        if not isinstance(metadata, dict) or not metadata:
+        attn_backends = get_forward_context().attn_backends
+        if not isinstance(attn_backends, dict) or not attn_backends:
             return tensors
         for key, prefix, source, _ in self._cache_entries(boundary):
             copy_pipeline_cache_rows(
                 self.context[prefix].kv_cache,
                 tensors[key],
                 positions,
-                cast(Any, metadata[prefix]).slot_mapping,
+                cast(Any, attn_backends[prefix]).slot_mapping,
                 self.config.compress_ratios[source],
                 scatter=importing,
             )

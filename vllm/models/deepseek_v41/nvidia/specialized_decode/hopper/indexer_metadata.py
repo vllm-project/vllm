@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DeepSeek-V4.1 indexer metadata on SM90: the stock builder, with a
+"""The DeepSeek-V4.1 indexer state on SM90: the stock backend, with a
 step's prefill rows split over the TP ranks from less work.
 
 Under tensor parallelism every rank holds the whole indexer: it scores each
@@ -9,7 +9,7 @@ top-k. The ranks can split the rows instead (`../ampere/row_shard.py`:
 each rank scores a contiguous share, balanced by keys, and the ranks
 exchange the int32 top-k rows).
 
-`HopperIndexerMetadataBuilder` builds the stock metadata, then splits a
+`HopperIndexerBackend` builds the stock prefill chunks, then splits a
 step's prefill rows once their scoring work (rows times compressed keys, an
 upper bound) reaches `ROW_SHARD_MIN_WORK`: from there on, one exchange per
 indexer layer costs less than the scoring it saves. On H100 at TP8 this
@@ -23,10 +23,10 @@ import torch
 
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
+    DeepseekV32IndexerPrefillMetadata,
     DeepseekV41IndexerBackend,
 )
+from vllm.v1.attention.ops.shardq import ShardQSplit
 
 from ..ampere.row_shard import (
     RowShardedPrefillMetadata,
@@ -57,45 +57,34 @@ def prefill_row_shard(
     )
 
 
-class HopperIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
-    """The stock indexer metadata, with prefill rows split over the TP ranks
-    from `ROW_SHARD_MIN_WORK`."""
+class HopperIndexerBackend(DeepseekV41IndexerBackend):
+    """The index K cache backend of the SM90 layer: the stock indexer state,
+    with prefill rows split over the TP ranks from `ROW_SHARD_MIN_WORK`."""
 
-    def build(
+    def _build_prefill(
         self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> DeepseekV32IndexerMetadata:
-        """The stock metadata, whose prefill rows split when their scoring
-        work is large enough."""
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        prefill = metadata.prefill
+        cm: CommonAttentionMetadata,
+        num_decodes: int,
+        num_prefills: int,
+        split: ShardQSplit | None,
+    ) -> DeepseekV32IndexerPrefillMetadata:
+        """The stock prefill chunks, whose rows split when their scoring work
+        is large enough."""
+        prefill = super()._build_prefill(cm, num_decodes, num_prefills, split)
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
-        if prefill is None or not prefill_row_sharding_supported(
+        if not prefill_row_sharding_supported(
             self.vllm_config, self.dcp_world_size, self.use_pcp, tp_size
         ):
-            return metadata
-        m = common_attn_metadata
-        num_decodes = metadata.num_decodes
+            return prefill
         # An upper bound for async-spec extend rows, exact for prefill rows.
-        assert m.seq_lens_cpu_upper_bound is not None
-        seq_lens_cpu = m.seq_lens_cpu_upper_bound[num_decodes:]
+        assert cm.seq_lens_cpu_upper_bound is not None
+        seq_lens_cpu = cm.seq_lens_cpu_upper_bound[num_decodes:]
         query_lens_cpu = torch.diff(
-            m.query_start_loc_cpu[num_decodes : num_decodes + metadata.num_prefills + 1]
+            cm.query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
         )
-        metadata.prefill = RowShardedPrefillMetadata.of(
+        return RowShardedPrefillMetadata.of(
             prefill,
             prefill_row_shard(
                 seq_lens_cpu, query_lens_cpu, self.compress_ratio, tp_size
             ),
         )
-        return metadata
-
-
-class HopperIndexerBackend(DeepseekV41IndexerBackend):
-    """The index K cache backend of the SM90 layer."""
-
-    @staticmethod
-    def get_builder_cls() -> type[HopperIndexerMetadataBuilder]:
-        return HopperIndexerMetadataBuilder

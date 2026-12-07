@@ -144,23 +144,31 @@ class _IndexerHarness:
         return hidden, q_c, positions, starts, seq_lens
 
     def metadata(self, starts, seq_lens, num_tokens, max_seq_len):
-        from vllm.models.hy_v4_flash.common.indexpool_cache import IndexPoolMetadata
+        from vllm.models.hy_v4_flash.common.indexpool_cache import IndexPoolBackend
 
-        starts_t = torch.tensor(starts, dtype=torch.int32, device=DEVICE)
-        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE)
-        return {
-            prefix: IndexPoolMetadata(
-                query_start_loc=starts_t,
-                seq_lens=seq_lens_t,
-                block_table=table,
-                num_actual_tokens=num_tokens,
-                max_seq_len=max_seq_len,
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=_MAX_MODEL_LEN)
+        )
+        metadata = {}
+        for prefix, table in (
+            (self.module.k_cache.prefix, self.pool_table),
+            (self.module.tail_cache.prefix, self.tail_table),
+        ):
+            backend = IndexPoolBackend(None, [prefix], config, DEVICE)
+            backend.prepare(
+                SimpleNamespace(
+                    query_start_loc=torch.tensor(
+                        starts, dtype=torch.int32, device=DEVICE
+                    ),
+                    seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE),
+                    block_table_tensor=table,
+                    num_reqs=len(seq_lens),
+                    num_actual_tokens=num_tokens,
+                    max_seq_len=max_seq_len,
+                )
             )
-            for prefix, table in (
-                (self.module.k_cache.prefix, self.pool_table),
-                (self.module.tail_cache.prefix, self.tail_table),
-            )
-        }
+            metadata[prefix] = backend
+        return metadata
 
     def run(self, chunks, rows):
         from vllm.config import VllmConfig

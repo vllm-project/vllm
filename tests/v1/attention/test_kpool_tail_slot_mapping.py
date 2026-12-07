@@ -20,6 +20,7 @@ math to show cross-request pollution before the fix and isolation after.
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -36,7 +37,6 @@ from vllm.models.glm5next.common.attention import Glm5NextTailCache
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     KpoolTailBackend,
-    KpoolTailMetadataBuilder,
     compute_kpool_tail_slot_mapping,
 )
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
@@ -252,18 +252,23 @@ def make_common_metadata(per_req_positions, own_blocks, with_positions=True):
     )
 
 
-def make_tail_builder(block_size=KPOOL, max_num_batched_tokens=128):
-    builder = object.__new__(KpoolTailMetadataBuilder)
-    builder.kv_cache_spec = SimpleNamespace(block_size=block_size)
-    builder.slot_mapping_buffer = torch.empty(max_num_batched_tokens, dtype=torch.int64)
-    return builder
+def make_tail_backend(block_size=KPOOL, max_num_batched_tokens=128):
+    backend: Any = object.__new__(KpoolTailBackend)
+    backend.kv_cache_spec = SimpleNamespace(block_size=block_size)
+    backend._slot_mapping_buf = torch.empty(max_num_batched_tokens, dtype=torch.int64)
+    return backend
 
 
-def test_builder_build_uses_circular_mapping():
+def prepare(backend, cam):
+    backend.prepare(cam)
+    return backend
+
+
+def test_prepare_uses_circular_mapping():
     per_req = [list(range(10)), list(range(12))]
     own_blocks = [5, 9]
     cam = make_common_metadata(per_req, own_blocks)
-    meta = KpoolTailMetadataBuilder.build(make_tail_builder(), 0, cam)
+    meta = prepare(make_tail_backend(), cam)
 
     out = meta.slot_mapping
     off = 0
@@ -279,32 +284,31 @@ def test_builder_build_uses_circular_mapping():
     )
 
 
-def test_builder_build_falls_back_without_positions():
-    """Capture / dummy builds without positions keep the generic mapping."""
+def test_prepare_falls_back_without_positions():
+    """Capture / dummy steps without positions keep the generic mapping."""
     per_req = [list(range(10))]
     cam = make_common_metadata(per_req, [5], with_positions=False)
-    meta = KpoolTailMetadataBuilder.build(make_tail_builder(), 0, cam)
+    meta = prepare(make_tail_backend(), cam)
     assert meta.slot_mapping is cam.slot_mapping
 
 
-def test_builder_updates_draft_mapping():
-    builder = make_tail_builder()
+def test_updates_draft_mapping():
     cam = make_common_metadata([[15], [16]], [5, 9])
-    meta = KpoolTailMetadataBuilder.build(builder, 0, cam)
+    meta = prepare(make_tail_backend(), cam)
     assert cam.positions is not None
     cam.positions.add_(1)
-    builder.update_draft_decode_metadata(meta)
+    meta.update_draft_decode()
     assert meta.slot_mapping[:2].tolist() == [5 * KPOOL, 9 * KPOOL + 1]
 
 
-def test_builder_reuses_slot_mapping_storage():
-    builder = make_tail_builder()
+def test_reuses_slot_mapping_storage():
+    backend = make_tail_backend()
     first = make_common_metadata([list(range(10))], [5])
-    first_meta = KpoolTailMetadataBuilder.build(builder, 0, first)
+    first_meta = prepare(backend, first)
     data_ptr = first_meta.slot_mapping.data_ptr()
 
     second = make_common_metadata([list(range(12))], [9])
-    second_meta = KpoolTailMetadataBuilder.build(builder, 0, second)
+    second_meta = prepare(backend, second)
 
     assert second_meta.slot_mapping.data_ptr() == data_ptr
     assert second_meta.slot_mapping[:12].tolist() == [

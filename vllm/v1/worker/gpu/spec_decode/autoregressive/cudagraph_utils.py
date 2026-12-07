@@ -85,7 +85,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 if self.dp_size > 1
                 else None
             )
-            attn_metadata, slot_mappings = prepare_inputs_to_capture(
+            attn_backends, slot_mappings = prepare_inputs_to_capture(
                 num_reqs,
                 num_tokens,
                 model_state,
@@ -108,7 +108,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             return lambda cg_mode: forward_fn(
                 num_reqs,
                 num_tokens,
-                attn_metadata,
+                attn_backends,
                 slot_mappings,
                 num_tokens_across_dp,
                 cg_mode,

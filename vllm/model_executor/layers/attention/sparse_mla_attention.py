@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Shared MHA implementation and metadata builder for sparse MLA backends."""
+"""Shared backend and implementation bases for sparse MLA backends."""
 
+import copy
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from shutil import which
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Self
 
 import numpy as np
 import torch
@@ -13,20 +14,17 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import (
-    get_dcp_group,
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
+    MLACommonBackend,
     MLACommonBaseImpl,
-    MLACommonDecodeMetadata,
-    MLACommonMetadata,
     MLACommonPrefillMetadata,
     accumulate_mla_context_chunk,
     align_mla_chunked_context_workspace_size,
     build_mla_chunked_context_metadata,
-    get_mla_dims,
     init_mla_context_partial,
 )
 from vllm.platforms import current_platform
@@ -37,7 +35,12 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
     np_to_pinned_tensor,
 )
-from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    AttentionLayer,
+    decode_threshold,
+)
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
@@ -52,8 +55,8 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import symm_mem_available
-from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     ShardQSplit,
@@ -268,209 +271,15 @@ class SparseMLAPrefillMetadata(MLACommonPrefillMetadata):
     route: SparseMLAPrefillRoute = field(kw_only=True)
 
 
-@dataclass(kw_only=True)
-class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
-    block_table: torch.Tensor
-    req_id_per_token: torch.Tensor
-    seq_lens: torch.Tensor | None = None
-    block_size: int = 64
-    topk_tokens: int = 2048
-    num_decodes: int = 0
-    num_prefills: int = 0
-    num_decode_tokens: int = 0
-    decode_max_query_len: int = 0
-    prefill_max_seq_len: int = 0
-    prefill: SparseMLAPrefillMetadata | None = None
-    cp_kv_cache_interleave_size: int = 1
-    # Index of the first query token's top-k in the top-k buffer.
-    topk_start: int = 0
-    # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
-    # gathered context), so the top-k converts without the DCP filter.
-    kv_gathered: bool = False
+class SparseMLACommonBackend(MLACommonBackend):
+    """Sparse MLA base: decode and sparse prefill attend each token's top-k
+    through `forward_mqa`; prefills may instead take a dense or masked MHA
+    route through `forward_mha`."""
 
-
-T = TypeVar("T", bound=SparseMLACommonMetadata)
-
-
-def build_shardq_metadata(
-    split: ShardQSplit,
-    metadata: SparseMLACommonMetadata,
-    device: torch.device,
-    gathered_context: "DcpShardQContext | None" = None,
-) -> ShardQMetadata:
-    """This step's ShardQ, with `metadata` narrowed to this rank's tokens.
-    Under DCP, those tokens attend the step's `gathered_context`."""
-    num_decode_tokens = split.num_decode_tokens
-    shardq = ShardQMetadata(
-        num_decode_tokens=num_decode_tokens,
-        num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
-        sequence_parallel=split.sequence_parallel,
-        token_ids=async_tensor_h2d(split.token_ids, device=device),
-        local_token_ids_cpu=split.local_token_ids,
-        rank_offsets=async_tensor_h2d(
-            np.r_[0, np.cumsum(split.num_tokens_per_rank)], device=device
-        ),
-        gathered_context=gathered_context,
-    )
-    if gathered_context is not None:
-        # These tokens attend the gathered context instead of the DCP-local
-        # cache.
-        metadata = replace(
-            metadata,
-            block_table=gathered_context.block_table,
-            block_size=gathered_context.block_size,
-            kv_gathered=True,
-        )
-    # The indexer wrote these tokens' top-k compactly after the decodes.
-    shardq.attn_metadata = replace(
-        metadata,
-        num_decodes=0,
-        num_decode_tokens=0,
-        req_id_per_token=metadata.req_id_per_token[
-            shardq.local_token_ids + num_decode_tokens
-        ],
-        topk_start=num_decode_tokens,
-    )
-    return shardq
-
-
-class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
-    metadata_cls: type[T]
+    # Whether decodes must have uniform query lengths.
     require_uniform_decodes: ClassVar[bool] = False
 
-    def __init__(
-        self,
-        kv_cache_spec: "AttentionSpec",
-        layer_names: list[str],
-        vllm_config: "VllmConfig",
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.vllm_config = vllm_config
-        self.device = device
-        self.model_config = vllm_config.model_config
-        self.mla_dims = get_mla_dims(self.model_config)
-        self.topk_tokens: int = vllm_config.model_config.hf_text_config.index_topk
-        self.req_id_per_token_buffer = torch.empty(
-            (vllm_config.scheduler_config.max_num_batched_tokens,),
-            dtype=torch.int32,
-            device=device,
-        )
-        self._context_lens_cpu = torch.empty(
-            vllm_config.scheduler_config.max_num_seqs,
-            dtype=torch.int32,
-            device="cpu",
-            pin_memory=PIN_MEMORY,
-        )
-        parallel_config = vllm_config.parallel_config
-        self.pcp_world_size = parallel_config.prefill_context_parallel_size
-        self.use_pcp = self.pcp_world_size > 1
-        try:
-            self.dcp_world_size = get_dcp_group().world_size
-        except AssertionError:
-            # DCP might not be initialized in testing
-            self.dcp_world_size = 1
-        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        self.dcp_local_block_size = self.cp_kv_cache_interleave_size
-        self.dcp_virtual_block_size = self.dcp_local_block_size * self.dcp_world_size
-
-        self.chunked_prefill_workspace_size = (
-            self.determine_chunked_prefill_workspace_size(vllm_config)
-        )
-        workspace_head_size = (
-            self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
-        )
-        attention_layer = vllm_config.compilation_config.static_forward_context[
-            layer_names[0]
-        ]
-        layer_prefill_backend = attention_layer.prefill_backend
-        # Only a prefill backend (and the DCP gather it drives) writes the
-        # workspace; without one, chunked-context planning needs only its size.
-        workspace_rows = 0
-        if layer_prefill_backend is not None:
-            workspace_rows = self.chunked_prefill_workspace_size
-        if workspace_rows and self.dcp_world_size > 1:
-            # DCP gathers each rank's local KV shard into the workspace, so it
-            # needs an extra 1/DCP rows beyond the TP allocation.
-            assert self.chunked_prefill_workspace_size % self.dcp_world_size == 0
-            workspace_rows += self.chunked_prefill_workspace_size // self.dcp_world_size
-        self.chunked_prefill_workspace = torch.empty(
-            (workspace_rows, workspace_head_size),
-            dtype=self.model_config.dtype,
-            device=device,
-        )
-        self.topk_mask_workspace: torch.Tensor | None = None
-        if _is_masked_mha_available(
-            self.model_config.model_arch_config.total_num_attention_heads,
-            self.mla_dims.kv_lora_rank,
-            self.mla_dims.qk_nope_head_dim,
-            self.mla_dims.qk_rope_head_dim,
-            self.mla_dims.v_head_dim,
-            vllm_config.cache_config.cache_dtype,
-        ):
-            self.topk_mask_workspace = torch.zeros(
-                GLOBAL_TOPK_MASK_MAX_BYTES // torch.int32.itemsize,
-                dtype=torch.int32,
-                device=device,
-            )
-        self._backend_name = attention_layer.get_attn_backend().get_name()
-        # The workspace follows the global KV dtype; a layer group can differ
-        # (e.g. an MTP draft with its own kv_cache_dtype).
-        self._masked_mha_available = (
-            self.topk_mask_workspace is not None
-            and attention_layer.impl.masked_mha_available
-        )
-        self.dcp_manager: MLADCPManager | None = None
-        if self.dcp_world_size > 1:
-            self.dcp_manager = getattr(attention_layer, "dcp_manager", None)
-            assert isinstance(self.dcp_manager, MLADCPManager)
-            if layer_prefill_backend is not None:
-                self.dcp_manager.init_kv_gather(
-                    self.chunked_prefill_workspace,
-                    self.chunked_prefill_workspace_size,
-                )
-        self._prefill_backend = (
-            layer_prefill_backend.clone() if layer_prefill_backend is not None else None
-        )
-        layers = vllm_config.compilation_config.static_forward_context
-        self.use_shardq = any(
-            getattr(layers[name], "use_shardq", False) for name in layer_names
-        )
-        # Under DCP, ShardQ steps attend a gathered copy of their context.
-        self.dcp_shardq: DcpShardQPlanner | None = None
-        if self.use_shardq and self.dcp_world_size > 1:
-            from vllm.v1.attention.ops.dcp_shardq.context import (
-                make_dcp_shardq_planner,
-            )
-
-            # Only MLAAttention layers set use_shardq.
-            mla_layer = layers[layer_names[0]]
-            assert isinstance(mla_layer, MLAAttention)
-            self.dcp_shardq = make_dcp_shardq_planner(
-                kv_cache_spec, mla_layer, self.device
-            )
-            self.use_shardq = self.dcp_shardq is not None
-        self.use_sp_shardq = (
-            self.use_shardq
-            and self.dcp_world_size == 1
-            and all(
-                getattr(layers[name], "use_sp_shardq", False) for name in layer_names
-            )
-        )
-
-    def _init_reorder_batch_threshold(
-        self,
-        reorder_batch_threshold: int | None = 1,
-        supports_spec_as_decode: bool = False,
-        supports_dcp_with_varlen: bool = False,
-    ) -> None:
-        if self.vllm_config.attention_config.hisparse_config is not None:
-            reorder_batch_threshold = 1
-        super()._init_reorder_batch_threshold(
-            reorder_batch_threshold,
-            supports_spec_as_decode,
-            supports_dcp_with_varlen,
-        )
+    prefill: SparseMLAPrefillMetadata | None
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: "VllmConfig") -> int:
@@ -491,6 +300,112 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
             return align_mla_chunked_context_workspace_size(vllm_config, workspace_size)
         return workspace_size
+
+    @staticmethod
+    def determine_prefill_query_data_type(
+        vllm_config: "VllmConfig", model_dtype: torch.dtype
+    ) -> torch.dtype:
+        return model_dtype
+
+    def __init__(
+        self,
+        kv_cache_spec: "AttentionSpec",
+        layer_names: list[str],
+        vllm_config: "VllmConfig",
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        scheduler_config = vllm_config.scheduler_config
+        layers = vllm_config.compilation_config.static_forward_context
+        layer = layers[layer_names[0]]
+        self.topk_tokens: Final = self._topk_tokens(layer)
+        self.req_id_per_token_buffer: Final = torch.empty(
+            (scheduler_config.max_num_batched_tokens,),
+            dtype=torch.int32,
+            device=device,
+        )
+        self._context_lens_cpu: Final = torch.empty(
+            scheduler_config.max_num_seqs,
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
+        self.pcp_world_size: Final = (
+            vllm_config.parallel_config.prefill_context_parallel_size
+        )
+        self.topk_mask_workspace: Final = (
+            torch.zeros(
+                GLOBAL_TOPK_MASK_MAX_BYTES // torch.int32.itemsize,
+                dtype=torch.int32,
+                device=device,
+            )
+            if _is_masked_mha_available(
+                self.model_config.model_arch_config.total_num_attention_heads,
+                self.mla_dims.kv_lora_rank,
+                self.mla_dims.qk_nope_head_dim,
+                self.mla_dims.qk_rope_head_dim,
+                self.mla_dims.v_head_dim,
+                vllm_config.cache_config.cache_dtype,
+            )
+            else None
+        )
+        self._backend_name: Final = layer.get_attn_backend().get_name()
+        # The workspace follows the global KV dtype; a layer group can differ
+        # (e.g. an MTP draft with its own kv_cache_dtype).
+        self._masked_mha_available: Final = (
+            self.topk_mask_workspace is not None and layer.impl.masked_mha_available
+        )
+        use_shardq = any(
+            getattr(layers[name], "use_shardq", False) for name in layer_names
+        )
+        # Under DCP, ShardQ steps attend a gathered copy of their context.
+        dcp_shardq = None
+        if use_shardq and self.dcp_world_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import (
+                make_dcp_shardq_planner,
+            )
+
+            # Only MLAAttention layers set use_shardq.
+            assert isinstance(layer, MLAAttention)
+            dcp_shardq = make_dcp_shardq_planner(kv_cache_spec, layer, device)
+            use_shardq = dcp_shardq is not None
+        self.dcp_shardq: Final[DcpShardQPlanner | None] = dcp_shardq
+        self.use_shardq: Final = use_shardq
+        self.use_sp_shardq: Final = (
+            use_shardq
+            and self.dcp_world_size == 1
+            and all(
+                getattr(layers[name], "use_sp_shardq", False) for name in layer_names
+            )
+        )
+
+    def _topk_tokens(self, layer: MLAAttention) -> int:
+        """How many top-k indices each token attends."""
+        return self.model_config.hf_text_config.index_topk
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.NEVER
+
+    def _decode_threshold(self) -> int:
+        return 1
+
+    def _spec_decode_threshold(
+        self, threshold: int, supports_dcp_with_varlen: bool = False
+    ) -> int:
+        """A decode threshold of `threshold` that also takes spec-decode
+        verification requests as decodes. HiSparse narrows `threshold` to 1."""
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            threshold = 1
+        spec_threshold = decode_threshold(
+            self.vllm_config,
+            self.kv_cache_spec,
+            threshold,
+            supports_spec_as_decode=True,
+            supports_dcp_with_varlen=supports_dcp_with_varlen,
+        )
+        assert spec_threshold is not None
+        return spec_threshold
 
     def _build_req_id_per_token(
         self,
@@ -533,17 +448,17 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             dcp_manager=self.dcp_manager,
         )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: "CommonAttentionMetadata",
-        fast_build: bool = False,
-    ) -> T:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         req_id_per_token = self._build_req_id_per_token(common_attn_metadata)
 
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
-            decode_threshold=self.reorder_batch_threshold or 1,
+            decode_threshold=self.decode_threshold,
             treat_short_extends_as_decodes=not self.use_pcp,
             require_uniform=self.require_uniform_decodes,
         )
@@ -616,7 +531,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 max_query_len=prefill_max_query_len,
                 query_lens_cpu=prefill_query_lens_cpu,
                 chunked_context=chunked_context,
-                q_data_type=self.model_config.dtype,
+                q_data_type=self.q_data_type,
                 output_dtype=self.model_config.dtype,
                 prefill_backend=self._prefill_backend,
                 topk_mask_workspace=self.topk_mask_workspace,
@@ -632,31 +547,94 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             if self._prefill_backend is not None:
                 self._prefill_backend.prepare_metadata(prefill)
 
-        metadata = self.metadata_cls(  # type: ignore[call-arg]
-            num_reqs=common_attn_metadata.num_reqs,
-            max_query_len=common_attn_metadata.max_query_len,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            num_actual_tokens=common_attn_metadata.num_actual_tokens,
-            query_start_loc=common_attn_metadata.query_start_loc,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            block_table=common_attn_metadata.block_table_tensor,
-            req_id_per_token=req_id_per_token,
-            seq_lens=common_attn_metadata.seq_lens,
-            block_size=self.kv_cache_spec.block_size,
-            topk_tokens=self.topk_tokens,
-            num_decodes=num_decodes,
-            num_prefills=num_prefills,
-            num_decode_tokens=num_decode_tokens,
-            decode_max_query_len=decode_max_query_len,
-            prefill_max_seq_len=prefill_max_seq_len,
-            prefill=prefill,
-            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+        self.num_reqs = common_attn_metadata.num_reqs
+        self.max_query_len = common_attn_metadata.max_query_len
+        self.max_seq_len = common_attn_metadata.max_seq_len
+        self.num_actual_tokens = common_attn_metadata.num_actual_tokens
+        self.query_start_loc = common_attn_metadata.query_start_loc
+        self.slot_mapping = common_attn_metadata.slot_mapping
+        self.block_table = common_attn_metadata.block_table_tensor
+        self.req_id_per_token = req_id_per_token
+        self.seq_lens = common_attn_metadata.seq_lens
+        self.block_size = self.kv_cache_spec.block_size
+        self.num_decodes = num_decodes
+        self.num_prefills = num_prefills
+        self.num_decode_tokens = num_decode_tokens
+        self.decode_max_query_len = decode_max_query_len
+        self.prefill_max_seq_len = prefill_max_seq_len
+        self.causal = True
+        self.prefill = prefill
+        self.decode = None
+        # Index of the first query token's top-k in the top-k buffer.
+        self.topk_start = 0
+        # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
+        # gathered context), so the top-k converts without the DCP filter.
+        self.kv_gathered = False
+        self.shardq = (
+            None
+            if shardq_split is None
+            else self._build_shardq(shardq_split, gathered_context)
         )
-        if shardq_split is not None:
-            metadata.shardq = build_shardq_metadata(
-                shardq_split, metadata, self.device, gathered_context
+        self._prepare_kernel_state(common_attn_metadata)
+        if self.shardq is not None:
+            self.shardq.backend = self._shardq_state(self.shardq, common_attn_metadata)
+
+    def _prepare_kernel_state(
+        self, common_attn_metadata: "CommonAttentionMetadata"
+    ) -> None:
+        """Set the backend's own per-step state, from the common state and this
+        step's `shardq`. `_shardq_state` then narrows the result."""
+
+    def update_draft_decode(self) -> None:
+        # The rest of the step state views runner buffers; the per-token request
+        # map is this instance's buffer, filled for the captured batch.
+        num_tokens = self.num_decode_tokens
+        if num_tokens:
+            compute_token_to_req_indices(
+                self.query_start_loc, self.req_id_per_token, num_tokens, num_tokens
             )
-        return metadata
+
+    def _build_shardq(
+        self,
+        split: ShardQSplit,
+        gathered_context: "DcpShardQContext | None",
+    ) -> ShardQMetadata:
+        """This step's ShardQ. Under DCP, this rank's tokens attend the step's
+        `gathered_context`."""
+        return ShardQMetadata(
+            num_decode_tokens=split.num_decode_tokens,
+            num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
+            sequence_parallel=split.sequence_parallel,
+            token_ids=async_tensor_h2d(split.token_ids, device=self.device),
+            local_token_ids_cpu=split.local_token_ids,
+            rank_offsets=async_tensor_h2d(
+                np.r_[0, np.cumsum(split.num_tokens_per_rank)], device=self.device
+            ),
+            gathered_context=gathered_context,
+        )
+
+    def _shardq_state(
+        self,
+        shardq: ShardQMetadata,
+        common_attn_metadata: "CommonAttentionMetadata",
+    ) -> Self:
+        """This step's state, narrowed to this rank's ShardQ tokens."""
+        state = copy.copy(self)
+        if shardq.gathered_context is not None:
+            # These tokens attend the gathered context instead of the DCP-local
+            # cache.
+            state.block_table = shardq.gathered_context.block_table
+            state.block_size = shardq.gathered_context.block_size
+            state.kv_gathered = True
+        # The indexer wrote these tokens' top-k compactly after the decodes.
+        num_decode_tokens = shardq.num_decode_tokens
+        state.num_decodes = 0
+        state.num_decode_tokens = 0
+        state.req_id_per_token = self.req_id_per_token[
+            shardq.local_token_ids + num_decode_tokens
+        ]
+        state.topk_start = num_decode_tokens
+        return state
 
     def _prefill_route(
         self,
@@ -757,6 +735,265 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             prefill_query_start_loc,
             prefill_max_query_len,
             prefill_query_lens,
+        )
+
+    def forward_mqa(
+        self,
+        layer: "MLAAttention",
+        impl: Any,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert impl.topk_indices_buffer is not None
+        num_tokens = q[0].shape[0] if isinstance(q, tuple) else q.shape[0]
+        topk_start = self.topk_start
+        topk = impl.topk_indices_buffer[topk_start : topk_start + num_tokens]
+        num_decode_tokens = self.num_decode_tokens
+        block_size = self.block_size
+        index_group = impl.index_group
+        if not isinstance(index_group, HiSparseMLAIndexGroup):
+            _, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
+            if impl.dcp_world_size > 1 and not self.kv_gathered:
+                physical_topk, valid_counts = triton_filter_and_convert_dcp_index(
+                    self.req_id_per_token[:num_tokens],
+                    self.block_table,
+                    topk,
+                    dcp_size=impl.dcp_world_size,
+                    dcp_rank=impl.dcp_rank,
+                    cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+                    BLOCK_SIZE=block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk.shape[1],
+                    return_valid_counts=True,
+                )
+            # A mixed ShardQ step's decode tokens take the index group's
+            # conversion, so its token-sharded ones convert here.
+            elif (
+                topk_start
+                or self.kv_gathered
+                or (
+                    impl.group_conversion_decode_only
+                    and not (
+                        index_group is not None
+                        and index_group.num_layers > 1
+                        and num_decode_tokens >= num_tokens
+                    )
+                )
+            ):
+                physical_topk, valid_counts = triton_convert_req_index_to_global_index(
+                    self.req_id_per_token[:num_tokens],
+                    self.block_table,
+                    topk,
+                    BLOCK_SIZE=block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk.shape[1],
+                    return_valid_counts=True,
+                )
+            else:
+                physical_topk, valid_counts = impl._convert_logical_to_physical_topk(
+                    topk,
+                    self,
+                    block_stride_rows=block_stride_rows,
+                    return_valid_counts=True,
+                )
+            return impl._forward_mqa_kernel(
+                q,
+                kv_c_and_k_pe_cache,
+                physical_topk,
+                valid_counts,
+                layer=layer,
+                block_size=block_size,
+                is_decode=num_decode_tokens >= num_tokens,
+            )
+
+        assert impl.dcp_world_size == 1
+        layer_index = impl.index_group_index
+        hot_cache = index_group.physical_kv_cache(layer_index).view(
+            kv_c_and_k_pe_cache.dtype
+        )
+        if (
+            num_decode_tokens >= num_tokens
+            or index_group.cache(layer_index).all_context_pages_resident
+        ):
+            physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
+                layer_index,
+                topk,
+                self,
+                block_stride_rows=None,
+                return_valid_counts=True,
+            )
+            return impl._forward_mqa_kernel(
+                q,
+                hot_cache,
+                physical_topk,
+                valid_counts,
+                layer=layer,
+                block_size=block_size,
+                is_decode=num_decode_tokens >= num_tokens,
+            )
+
+        decode_out = decode_lse = None
+        if num_decode_tokens:
+            physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
+                layer_index,
+                topk[:num_decode_tokens],
+                self,
+                block_stride_rows=None,
+                return_valid_counts=True,
+            )
+            q_decode = (
+                (q[0][:num_decode_tokens], q[1][:num_decode_tokens])
+                if isinstance(q, tuple)
+                else q[:num_decode_tokens]
+            )
+            decode_out, decode_lse = impl._forward_mqa_kernel(
+                q_decode,
+                hot_cache,
+                physical_topk,
+                valid_counts,
+                layer=layer,
+                block_size=block_size,
+                is_decode=True,
+            )
+
+        prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
+            layer_index, kv_c_and_k_pe_cache, self
+        )
+        physical_topk, valid_counts = triton_convert_req_index_to_global_index(
+            req_ids,
+            block_table,
+            topk[num_decode_tokens:],
+            BLOCK_SIZE=block_size,
+            NUM_TOPK_TOKENS=topk.shape[1],
+            return_valid_counts=True,
+        )
+        q_prefill = (
+            (q[0][num_decode_tokens:], q[1][num_decode_tokens:])
+            if isinstance(q, tuple)
+            else q[num_decode_tokens:]
+        )
+        prefill_out, prefill_lse = impl._forward_mqa_kernel(
+            q_prefill,
+            prefill_cache,
+            physical_topk,
+            valid_counts,
+            layer=layer,
+            block_size=block_size,
+            is_decode=False,
+        )
+        if decode_out is None:
+            return prefill_out, prefill_lse
+        out = torch.cat((decode_out, prefill_out))
+        if decode_lse is None:
+            return out, None
+        assert prefill_lse is not None
+        return out, torch.cat((decode_lse, prefill_lse))
+
+    def forward_mha(
+        self,
+        layer: "MLAAttention",
+        impl: Any,
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        prefill_metadata = self.prefill
+        assert prefill_metadata is not None
+        if prefill_metadata.route is SparseMLAPrefillRoute.DENSE_MHA:
+            return super().forward_mha(
+                layer,
+                impl,
+                q,
+                kv_c_normed,
+                k_pe,
+                kv_c_and_k_pe_cache,
+                k_scale,
+                output,
+                output_scale,
+            )
+
+        assert prefill_metadata.route is SparseMLAPrefillRoute.MASKED_MHA
+        assert output_scale is None
+        assert impl.masked_mha_available
+        assert prefill_metadata.query_lens_cpu is not None
+        assert impl.topk_indices_buffer is not None
+
+        q_lens = prefill_metadata.query_lens_cpu.tolist()
+        num_decode_tokens = self.num_decode_tokens
+        topk_all = impl.topk_indices_buffer[
+            num_decode_tokens : num_decode_tokens + q.shape[0]
+        ]
+        topk_per_req = impl._slice_topk_per_req(topk_all, q_lens)
+
+        k, v = impl._project_kv(kv_c_normed, k_pe)
+        chunked_context = prefill_metadata.chunked_context
+        if chunked_context is None:
+            attn_out = impl._run_masked_mha(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=prefill_metadata.query_start_loc,
+                cu_seqlens_k=prefill_metadata.query_start_loc,
+                max_seqlen_q=prefill_metadata.max_query_len,
+                max_seqlen_k=prefill_metadata.max_query_len,
+                topk_per_req=topk_per_req,
+                q_lens=q_lens,
+                causal=True,
+                topk_mask_workspace=prefill_metadata.topk_mask_workspace,
+            )
+            assert isinstance(attn_out, torch.Tensor)
+            output.copy_(attn_out[..., : impl.v_head_dim].flatten(start_dim=-2))
+            return
+
+        context_lens = chunked_context.context_lens_list
+        dense_mask = impl._try_build_global_mask(
+            topk_per_req,
+            q_lens,
+            prefill_metadata.max_query_len,
+            self.prefill_max_seq_len,
+            prefill_metadata.topk_mask_workspace,
+        )
+        if dense_mask is not None:
+            suffix_topk = topk_per_req
+        else:
+            suffix_topk = impl._remap_topk_to_ranges(topk_per_req, context_lens, q_lens)
+        suffix_output, suffix_lse = impl._run_masked_mha(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=prefill_metadata.query_start_loc,
+            cu_seqlens_k=prefill_metadata.query_start_loc,
+            max_seqlen_q=prefill_metadata.max_query_len,
+            max_seqlen_k=prefill_metadata.max_query_len,
+            topk_per_req=suffix_topk,
+            q_lens=q_lens,
+            causal=True,
+            return_softmax_lse=True,
+            dense_mask=dense_mask,
+            key_starts=(
+                chunked_context.context_lens if dense_mask is not None else None
+            ),
+            topk_mask_workspace=prefill_metadata.topk_mask_workspace,
+        )
+        context_output, context_lse = impl._compute_context_mha(
+            q=q,
+            kv_c_and_k_pe_cache=kv_c_and_k_pe_cache,
+            prefill_metadata=prefill_metadata,
+            k_scale=k_scale,
+            q_lens=q_lens,
+            topk_per_req=topk_per_req,
+            dense_mask=dense_mask,
+        )
+        merge_attn_states(
+            output=output.view(-1, impl.num_heads, impl.v_head_dim),
+            prefix_output=context_output[..., : impl.v_head_dim],
+            prefix_lse=context_lse,
+            suffix_output=suffix_output[..., : impl.v_head_dim],
+            suffix_lse=suffix_lse,
         )
 
 
@@ -924,7 +1161,7 @@ class SharedTopkIndicesBuffer:
         self._topk_indices_buffer = buffer
 
 
-class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic[T]):
+class SparseMLACommonImpl(MLACommonBaseImpl, SharedTopkIndicesBuffer):
     """Sparse MLA base with dense and masked-MHA prefill paths."""
 
     is_sparse = True
@@ -1051,14 +1288,14 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         if self.index_group is not None:
             self.index_group.set_logical_topk_ready(self.index_group_index)
 
-    def prepare_for_batch(self, attn_metadata: T | None) -> None:
+    def prepare_for_batch(self, backend: AttentionBackend | None) -> None:
         if self.index_group is not None:
-            self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
+            self.index_group.prepare_for_batch(self.index_group_index, backend)
 
     def _convert_logical_to_physical_topk(
         self,
         logical_topk_indices: torch.Tensor,
-        attn_metadata: Any,
+        backend: Any,
         *,
         block_stride_rows: int | None,
         return_valid_counts: bool,
@@ -1069,162 +1306,10 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         return group.convert_logical_to_physical_topk(
             self.index_group_index,
             logical_topk_indices,
-            attn_metadata,
+            backend,
             block_stride_rows=block_stride_rows,
             return_valid_counts=return_valid_counts,
         )
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: T,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert self.topk_indices_buffer is not None
-        num_tokens = q[0].shape[0] if isinstance(q, tuple) else q.shape[0]
-        topk_start = attn_metadata.topk_start
-        topk = self.topk_indices_buffer[topk_start : topk_start + num_tokens]
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        block_size = attn_metadata.block_size
-        index_group = self.index_group
-        if not isinstance(index_group, HiSparseMLAIndexGroup):
-            _, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
-            if self.dcp_world_size > 1 and not attn_metadata.kv_gathered:
-                physical_topk, valid_counts = triton_filter_and_convert_dcp_index(
-                    attn_metadata.req_id_per_token[:num_tokens],
-                    attn_metadata.block_table,
-                    topk,
-                    dcp_size=self.dcp_world_size,
-                    dcp_rank=self.dcp_rank,
-                    cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
-                    BLOCK_SIZE=block_size,
-                    BLOCK_STRIDE_ROWS=block_stride_rows,
-                    NUM_TOPK_TOKENS=topk.shape[1],
-                    return_valid_counts=True,
-                )
-            # A mixed ShardQ step's decode tokens take the index group's
-            # conversion, so its token-sharded ones convert here.
-            elif (
-                topk_start
-                or attn_metadata.kv_gathered
-                or (
-                    self.group_conversion_decode_only
-                    and not (
-                        index_group is not None
-                        and index_group.num_layers > 1
-                        and num_decode_tokens >= num_tokens
-                    )
-                )
-            ):
-                physical_topk, valid_counts = triton_convert_req_index_to_global_index(
-                    attn_metadata.req_id_per_token[:num_tokens],
-                    attn_metadata.block_table,
-                    topk,
-                    BLOCK_SIZE=block_size,
-                    BLOCK_STRIDE_ROWS=block_stride_rows,
-                    NUM_TOPK_TOKENS=topk.shape[1],
-                    return_valid_counts=True,
-                )
-            else:
-                physical_topk, valid_counts = self._convert_logical_to_physical_topk(
-                    topk,
-                    attn_metadata,
-                    block_stride_rows=block_stride_rows,
-                    return_valid_counts=True,
-                )
-            return self._forward_mqa_kernel(
-                q,
-                kv_c_and_k_pe_cache,
-                physical_topk,
-                valid_counts,
-                layer=layer,
-                block_size=block_size,
-                is_decode=num_decode_tokens >= num_tokens,
-            )
-
-        assert self.dcp_world_size == 1
-        layer_index = self.index_group_index
-        hot_cache = index_group.physical_kv_cache(layer_index).view(
-            kv_c_and_k_pe_cache.dtype
-        )
-        if (
-            num_decode_tokens >= num_tokens
-            or index_group.cache(layer_index).all_context_pages_resident
-        ):
-            physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
-                layer_index,
-                topk,
-                attn_metadata,
-                block_stride_rows=None,
-                return_valid_counts=True,
-            )
-            return self._forward_mqa_kernel(
-                q,
-                hot_cache,
-                physical_topk,
-                valid_counts,
-                layer=layer,
-                block_size=block_size,
-                is_decode=num_decode_tokens >= num_tokens,
-            )
-
-        decode_out = decode_lse = None
-        if num_decode_tokens:
-            physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
-                layer_index,
-                topk[:num_decode_tokens],
-                attn_metadata,
-                block_stride_rows=None,
-                return_valid_counts=True,
-            )
-            q_decode = (
-                (q[0][:num_decode_tokens], q[1][:num_decode_tokens])
-                if isinstance(q, tuple)
-                else q[:num_decode_tokens]
-            )
-            decode_out, decode_lse = self._forward_mqa_kernel(
-                q_decode,
-                hot_cache,
-                physical_topk,
-                valid_counts,
-                layer=layer,
-                block_size=block_size,
-                is_decode=True,
-            )
-
-        prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
-            layer_index, kv_c_and_k_pe_cache, attn_metadata
-        )
-        physical_topk, valid_counts = triton_convert_req_index_to_global_index(
-            req_ids,
-            block_table,
-            topk[num_decode_tokens:],
-            BLOCK_SIZE=block_size,
-            NUM_TOPK_TOKENS=topk.shape[1],
-            return_valid_counts=True,
-        )
-        q_prefill = (
-            (q[0][num_decode_tokens:], q[1][num_decode_tokens:])
-            if isinstance(q, tuple)
-            else q[num_decode_tokens:]
-        )
-        prefill_out, prefill_lse = self._forward_mqa_kernel(
-            q_prefill,
-            prefill_cache,
-            physical_topk,
-            valid_counts,
-            layer=layer,
-            block_size=block_size,
-            is_decode=False,
-        )
-        if decode_out is None:
-            return prefill_out, prefill_lse
-        out = torch.cat((decode_out, prefill_out))
-        if decode_lse is None:
-            return out, None
-        assert prefill_lse is not None
-        return out, torch.cat((decode_lse, prefill_lse))
 
     def _forward_mqa_kernel(
         self,
@@ -1462,108 +1547,3 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
 
         assert output is not None and output_lse is not None
         return output, output_lse
-
-    def forward_mha(  # type: ignore[override]
-        self,
-        q: torch.Tensor,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: T,
-        k_scale: torch.Tensor,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-    ) -> None:
-        prefill_metadata = attn_metadata.prefill
-        assert prefill_metadata is not None
-        if prefill_metadata.route is SparseMLAPrefillRoute.DENSE_MHA:
-            return super().forward_mha(
-                q,
-                kv_c_normed,
-                k_pe,
-                kv_c_and_k_pe_cache,
-                attn_metadata,
-                k_scale,
-                output,
-                output_scale,
-            )
-
-        assert prefill_metadata.route is SparseMLAPrefillRoute.MASKED_MHA
-        assert output_scale is None
-        assert self.masked_mha_available
-        assert prefill_metadata.query_lens_cpu is not None
-        assert self.topk_indices_buffer is not None
-
-        q_lens = prefill_metadata.query_lens_cpu.tolist()
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        topk_all = self.topk_indices_buffer[
-            num_decode_tokens : num_decode_tokens + q.shape[0]
-        ]
-        topk_per_req = self._slice_topk_per_req(topk_all, q_lens)
-
-        k, v = self._project_kv(kv_c_normed, k_pe)
-        chunked_context = prefill_metadata.chunked_context
-        if chunked_context is None:
-            attn_out = self._run_masked_mha(
-                q=q,
-                k=k,
-                v=v,
-                cu_seqlens_q=prefill_metadata.query_start_loc,
-                cu_seqlens_k=prefill_metadata.query_start_loc,
-                max_seqlen_q=prefill_metadata.max_query_len,
-                max_seqlen_k=prefill_metadata.max_query_len,
-                topk_per_req=topk_per_req,
-                q_lens=q_lens,
-                causal=True,
-                topk_mask_workspace=prefill_metadata.topk_mask_workspace,
-            )
-            assert isinstance(attn_out, torch.Tensor)
-            output.copy_(attn_out[..., : self.v_head_dim].flatten(start_dim=-2))
-            return
-
-        context_lens = chunked_context.context_lens_list
-        dense_mask = self._try_build_global_mask(
-            topk_per_req,
-            q_lens,
-            prefill_metadata.max_query_len,
-            attn_metadata.prefill_max_seq_len,
-            prefill_metadata.topk_mask_workspace,
-        )
-        if dense_mask is not None:
-            suffix_topk = topk_per_req
-        else:
-            suffix_topk = self._remap_topk_to_ranges(topk_per_req, context_lens, q_lens)
-        suffix_output, suffix_lse = self._run_masked_mha(
-            q=q,
-            k=k,
-            v=v,
-            cu_seqlens_q=prefill_metadata.query_start_loc,
-            cu_seqlens_k=prefill_metadata.query_start_loc,
-            max_seqlen_q=prefill_metadata.max_query_len,
-            max_seqlen_k=prefill_metadata.max_query_len,
-            topk_per_req=suffix_topk,
-            q_lens=q_lens,
-            causal=True,
-            return_softmax_lse=True,
-            dense_mask=dense_mask,
-            key_starts=(
-                chunked_context.context_lens if dense_mask is not None else None
-            ),
-            topk_mask_workspace=prefill_metadata.topk_mask_workspace,
-        )
-        context_output, context_lse = self._compute_context_mha(
-            q=q,
-            kv_c_and_k_pe_cache=kv_c_and_k_pe_cache,
-            prefill_metadata=prefill_metadata,
-            k_scale=k_scale,
-            q_lens=q_lens,
-            topk_per_req=topk_per_req,
-            dense_mask=dense_mask,
-        )
-        merge_attn_states(
-            output=output.view(-1, self.num_heads, self.v_head_dim),
-            prefix_output=context_output[..., : self.v_head_dim],
-            prefix_lse=context_lse,
-            suffix_output=suffix_output[..., : self.v_head_dim],
-            suffix_lse=suffix_lse,
-        )

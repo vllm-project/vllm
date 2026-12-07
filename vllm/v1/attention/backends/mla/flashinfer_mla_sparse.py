@@ -5,8 +5,7 @@
 import bisect
 import functools
 import math
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
@@ -16,9 +15,8 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonBackend,
     SparseMLACommonImpl,
-    SparseMLACommonMetadata,
-    SparseMLACommonMetadataBuilder,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -28,7 +26,6 @@ from vllm.utils.flashinfer import (
     prims_ts_sparse_mla_format_error,
 )
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     AttentionCGSupport,
     AttentionLayer,
     AttentionType,
@@ -41,12 +38,16 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
     prepare_sparse_mla_safe_lengths,
+    triton_convert_req_index_to_global_index,
 )
-from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
     from vllm.model_executor.models.deepseek_v2 import Indexer
+    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+        FlashInferMLASparseSM120Impl,
+    )
 
 logger = init_logger(__name__)
 
@@ -54,8 +55,8 @@ logger = init_logger(__name__)
 _TRTLLM_GEN_MAX_REQUESTS = 65535
 
 
-class _FlashInferMLASparseBackendBase(AttentionBackend):
-    """Common metadata for concrete FlashInfer sparse MLA backends."""
+class _FlashInferMLASparseBackendBase(SparseMLACommonBackend):
+    """Common base of the concrete FlashInfer sparse MLA backends."""
 
     @classmethod
     def supports_hisparse(cls) -> bool:
@@ -64,10 +65,6 @@ class _FlashInferMLASparseBackendBase(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "FLASHINFER_MLA_SPARSE"
-
-    @staticmethod
-    def get_builder_cls() -> type["FlashInferMLASparseMetadataBuilder"]:
-        return FlashInferMLASparseMetadataBuilder
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
@@ -91,6 +88,18 @@ class _FlashInferMLASparseBackendBase(AttentionBackend):
         assert isinstance(page, MultipleOf)
         return align_blocks_to_rows(spec, page.base)
 
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    def _decode_threshold(self) -> int:
+        num_q_heads = self.model_config.get_num_attention_heads(
+            self.vllm_config.parallel_config
+        )
+        threshold = {8: 128, 16: 128, 32: 128, 64: 256, 128: 1024}.get(
+            num_q_heads, 1024
+        )
+        return self._spec_decode_threshold(threshold, supports_dcp_with_varlen=True)
+
 
 class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
     """FlashInfer sparse MLA backend using the TRTLLM-gen launcher."""
@@ -112,10 +121,6 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
     @staticmethod
     def get_impl_cls() -> type[MLAAttentionImpl]:
         return FlashInferMLASparseImpl
-
-    @staticmethod
-    def get_builder_cls() -> type["FlashInferMLASparseTRTLLMMetadataBuilder"]:
-        return FlashInferMLASparseTRTLLMMetadataBuilder
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
@@ -187,6 +192,54 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
             if not hasattr(hf_text_config, "index_topk"):
                 return "FlashInfer MLA Sparse requires model with index_topk config"
         return None
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # trtllm-gen's buffers are baked into CUDA graphs, so they reach their
+        # final size here, before the first forward/capture (no lazy regrow):
+        # under DCP the workspace holds the softmax-stats slab, and the
+        # multi-CTA KV counters cover every launch. The prims_ts kernel owns its
+        # own (small) plan workspaces.
+        kv_cache_dtype = (
+            getattr(kv_cache_spec, "cache_dtype_str", None)
+            or vllm_config.cache_config.cache_dtype
+        )
+        if not use_prims_ts(vllm_config, kv_cache_dtype):
+            num_q_heads = vllm_config.model_config.get_num_attention_heads(
+                vllm_config.parallel_config
+            )
+            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            if self.dcp_world_size > 1:
+                _get_workspace_buffer(
+                    device,
+                    _required_workspace_bytes(
+                        self.dcp_world_size, num_q_heads, max_tokens
+                    ),
+                )
+            _reserve_kv_counters(
+                device,
+                max_tokens,
+                trtllm_gen_query_heads(num_q_heads * self.dcp_world_size),
+            )
+
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        # Decode uses device request boundaries; prefill state is not graph-safe.
+        return max_decode_query_len(self.vllm_config)
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        return (
+            self.dcp_world_size == 1
+            and self.pcp_world_size == 1
+            and self.vllm_config.attention_config.hisparse_config is None
+        )
 
 
 class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
@@ -271,108 +324,110 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
                 )
         return None
 
-
-@dataclass
-class FlashInferMLASparseMetadata(SparseMLACommonMetadata):
-    """Attention metadata for FlashInfer MLA Sparse backend."""
-
-
-class FlashInferMLASparseMetadataBuilder(
-    SparseMLACommonMetadataBuilder[FlashInferMLASparseMetadata]
-):
-    """Builder for FlashInfer MLA Sparse attention metadata."""
-
-    metadata_cls = FlashInferMLASparseMetadata
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(
+    def forward_mqa(
         self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        layer: "MLAAttention",
+        impl: "FlashInferMLASparseSM120Impl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
 
-        num_q_heads = vllm_config.model_config.get_num_attention_heads(
-            vllm_config.parallel_config
-        )
-        threshold = {8: 128, 16: 128, 32: 128, 64: 256, 128: 1024}.get(
-            num_q_heads, 1024
-        )
-        self._init_reorder_batch_threshold(
-            threshold,
-            supports_spec_as_decode=True,
-            supports_dcp_with_varlen=True,
-        )
+        num_actual_toks = q.shape[0]
 
-
-class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilder):
-    """Metadata builder for the SM100 TRT-LLM sparse MLA kernel."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
-        # Decode uses device request boundaries; prefill metadata is not graph-safe.
-        return max_decode_query_len(vllm_config)
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.supports_draft_decode_metadata_update = (
-            self.dcp_world_size == 1
-            and self.pcp_world_size == 1
-            and vllm_config.attention_config.hisparse_config is None
-        )
-
-        # trtllm-gen's buffers are baked into CUDA graphs, so they reach their
-        # final size here, before the first forward/capture (no lazy regrow):
-        # under DCP the workspace holds the softmax-stats slab, and the
-        # multi-CTA KV counters cover every launch. The prims_ts kernel owns its
-        # own (small) plan workspaces.
-        kv_cache_dtype = (
-            getattr(kv_cache_spec, "cache_dtype_str", None)
-            or vllm_config.cache_config.cache_dtype
-        )
-        if not use_prims_ts(vllm_config, kv_cache_dtype):
-            num_q_heads = vllm_config.model_config.get_num_attention_heads(
-                vllm_config.parallel_config
-            )
-            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            if self.dcp_world_size > 1:
-                _get_workspace_buffer(
-                    device,
-                    _required_workspace_bytes(
-                        self.dcp_world_size, num_q_heads, max_tokens
+        assert impl.topk_indices_buffer is not None
+        topk_indices = impl.topk_indices_buffer[:num_actual_toks]
+        index_group = impl.index_group
+        if isinstance(index_group, HiSparseMLAIndexGroup):
+            num_decode_tokens = self.num_decode_tokens
+            physical_kv_cache = index_group.physical_kv_cache(impl.index_group_index)
+            if (
+                num_decode_tokens == num_actual_toks
+                or index_group.cache(impl.index_group_index).all_context_pages_resident
+            ):
+                topk_indices_physical = cast(
+                    torch.Tensor,
+                    index_group.convert_logical_to_physical_topk(
+                        impl.index_group_index,
+                        topk_indices,
+                        self,
+                        block_stride_rows=None,
+                        return_valid_counts=False,
                     ),
                 )
-            _reserve_kv_counters(
-                device,
-                max_tokens,
-                trtllm_gen_query_heads(num_q_heads * self.dcp_world_size),
-            )
+                return (
+                    impl._run_mqa_kernel(q, physical_kv_cache, topk_indices_physical),
+                    None,
+                )
 
-    def update_draft_decode_metadata(
-        self, metadata: FlashInferMLASparseMetadata
-    ) -> None:
-        num_tokens = metadata.num_decode_tokens
-        if num_tokens:
-            compute_token_to_req_indices(
-                metadata.query_start_loc,
-                metadata.req_id_per_token,
-                num_tokens,
-                num_tokens,
+            outputs = []
+            if num_decode_tokens:
+                topk_indices_physical = cast(
+                    torch.Tensor,
+                    index_group.convert_logical_to_physical_topk(
+                        impl.index_group_index,
+                        topk_indices[:num_decode_tokens],
+                        self,
+                        block_stride_rows=None,
+                        return_valid_counts=False,
+                    ),
+                )
+                outputs.append(
+                    impl._run_mqa_kernel(
+                        q[:num_decode_tokens],
+                        physical_kv_cache,
+                        topk_indices_physical,
+                    )
+                )
+            prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
+                impl.index_group_index,
+                kv_c_and_k_pe_cache,
+                self,
             )
+            topk_indices_physical = cast(
+                torch.Tensor,
+                triton_convert_req_index_to_global_index(
+                    req_ids,
+                    block_table,
+                    topk_indices[num_decode_tokens:],
+                    BLOCK_SIZE=self.block_size,
+                    NUM_TOPK_TOKENS=topk_indices.shape[1],
+                ),
+            )
+            outputs.append(
+                impl._run_mqa_kernel(
+                    q[num_decode_tokens:],
+                    prefill_cache,
+                    topk_indices_physical,
+                )
+            )
+            output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
+            return output, None
+
+        kv_rows, block_stride_rows = flat_kv_row_view(
+            kv_c_and_k_pe_cache, self.block_size
+        )
+        topk_indices_physical = cast(
+            torch.Tensor,
+            triton_convert_req_index_to_global_index(
+                self.req_id_per_token[:num_actual_toks],
+                self.block_table,
+                topk_indices,
+                BLOCK_SIZE=self.block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=topk_indices.shape[1],
+            ),
+        )
+        return (
+            impl._run_mqa_kernel(
+                q,
+                # The SM120 kernels are built for 64-row pages only.
+                kv_rows.view(-1, 64, kv_rows.shape[-1]),
+                topk_indices_physical,
+            ),
+            None,
+        )
 
 
 # Global workspace buffer (lazily initialized)
@@ -781,7 +836,7 @@ def _finish_dcp_partials(
     )
 
 
-class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
+class FlashInferMLASparseImpl(SparseMLACommonImpl):
     """FlashInfer MLA Sparse implementation.
 
     Uses the TRT-LLM MLA kernel with sparse_mla_top_k parameter for

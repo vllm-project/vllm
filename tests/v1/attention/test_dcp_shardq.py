@@ -531,9 +531,9 @@ def _dsa_layer(config, topk_buffer, layer_index=0):
     return attn
 
 
-def _layer_forward(layer, q, kv_c, k_pe, kv_cache, metadata, q_rep=None):
+def _layer_forward(layer, q, kv_c, k_pe, kv_cache, backend, q_rep=None):
     out = torch.empty(q.shape[0], q.shape[1] * 128, device="cuda", dtype=torch.bfloat16)
-    args = (q, kv_c, k_pe.unsqueeze(1), kv_cache, metadata, out)
+    args = (q, kv_c, k_pe.unsqueeze(1), kv_cache, backend, out)
     return layer.forward_impl(*args, q_dcp_replicated=q_rep)
 
 
@@ -568,9 +568,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
     from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
         FlashInferMLASparseTRTLLMBackend,
     )
-    from vllm.v1.attention.backends.mla.indexer import (
-        DeepseekV32IndexerMetadataBuilder,
-    )
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.ops.dcp_shardq import context as dcp
     from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
@@ -622,11 +620,11 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 assert layer.shardq_index_entry_bytes == INDEX_ENTRY
                 assert indexer.k_cache.shardq_layer_name == layer.layer_name
                 spec = layer.get_kv_cache_config(config).spec
-                builder = FlashInferMLASparseTRTLLMBackend.get_builder_cls()(
+                backend = FlashInferMLASparseTRTLLMBackend(
                     spec, [layer.layer_name], config, device
                 )
-                # The indexer builder sees its 64-token kernel blocks.
-                index_builder = DeepseekV32IndexerMetadataBuilder(
+                # The indexer backend sees its 64-token kernel blocks.
+                index_backend = DeepseekV32IndexerBackend(
                     dataclasses.replace(
                         indexer.k_cache.get_kv_cache_config(config).spec,
                         block_size=PAGE,
@@ -639,7 +637,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 layer.bind_kv_cache(
                     torch.empty(1, 1, MLA_BLOCK, mla_bytes, dtype=torch.uint8).cuda()
                 )
-            assert builder.dcp_shardq is not None
+            assert backend.dcp_shardq is not None
             # The push kernel's key holds the whole indexer entry.
             push_key = dict(
                 world=world, mla_token_bytes=mla_bytes, index_token_bytes=INDEX_ENTRY
@@ -694,23 +692,25 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             jit_monitor._handle_jit_event = record
             jit_monitor.activate()
 
-            def score(inputs, mla_metadata, index_metadata):
+            def score(inputs, mla_backend, indexer_backend):
                 """The indexer's top-k of the step's tokens (of this rank's
                 prefill tokens on a ShardQ step) into the cleared buffer."""
                 topk_buffer.fill_(-1)
-                metadata = {
-                    layer.layer_name: mla_metadata,
-                    indexer.k_cache.prefix: index_metadata,
+                attn_backends = {
+                    layer.layer_name: mla_backend,
+                    indexer.k_cache.prefix: indexer_backend,
                 }
-                with override_forward_context(create_forward_context(metadata, config)):
+                with override_forward_context(
+                    create_forward_context(attn_backends, config)
+                ):
                     indexer.score(*inputs, index_k=None)
 
             # The prefill requests' tokens, new MLA entries included.
             check_workspace = partial(_check_workspace, new_mla_tokens=True, fill=False)
-            # The DCP path on the same steps, from a builder whose workspace is
-            # too small for them.
+            # The DCP path on the same steps, from an instance whose workspace
+            # is too small for them.
             dcp.workspace_pages = lambda _: 16
-            small = FlashInferMLASparseTRTLLMBackend.get_builder_cls()(
+            small = FlashInferMLASparseTRTLLMBackend(
                 spec, [layer.layer_name], config, device
             )
             for name, lens in LAYER_STEPS.items():
@@ -736,23 +736,25 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                     randn(num_tokens, 32),
                 )
 
-                dcp_metadata = small.build(0, step)
-                assert dcp_metadata.shardq is None
-                score(inputs, dcp_metadata, index_builder.build(0, index_step))
+                small.prepare(step)
+                dcp_backend = small
+                assert dcp_backend.shardq is None
+                index_backend.prepare(index_step)
+                score(inputs, dcp_backend, index_backend)
                 dcp_topk = topk_buffer[:num_tokens].clone()
                 # The DCP path's kernels, which the runner's dummy runs warm.
-                forward(dcp_metadata)
+                forward(dcp_backend)
 
                 monitoring[0] = True
-                metadata = builder.build(0, step)
-                index_metadata = index_builder.build(0, index_step)
+                backend.prepare(step)
+                index_backend.prepare(index_step)
                 # Before admitting short pieces, MLA decodes kept the DCP path.
-                assert metadata.num_decodes == _leading(
-                    lens, builder.reorder_batch_threshold
+                assert backend.num_decodes == _leading(
+                    lens, backend.decode_threshold
                 ), name
                 # The indexer scores the one-token requests as decodes.
-                assert index_metadata.num_decode_tokens == num_decode_tokens, name
-                shardq = metadata.shardq
+                assert index_backend.num_decode_tokens == num_decode_tokens, name
+                shardq = backend.shardq
                 assert shardq is not None, name
                 context = shardq.gathered_context
                 assert context is not None, name
@@ -763,12 +765,12 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 # The indexer gathers the context and writes the top-k of this
                 # rank's prefill tokens after the decode tokens, which it
                 # scores on the DCP path in place.
-                score(inputs, metadata, index_metadata)
+                score(inputs, backend, index_backend)
                 local = num_decode_tokens + shardq.local_token_ids
                 num_scored = num_decode_tokens + len(shardq.local_token_ids)
                 decode_topk = topk_buffer[:num_decode_tokens].clone()
                 local_topk = topk_buffer[num_decode_tokens:num_scored].clone()
-                out = forward(metadata).clone()
+                out = forward(backend).clone()
                 torch.accelerator.synchronize()
                 monitoring[0] = False
                 # ShardQ's exchange kernels (vllm.v1.attention.ops.shardq) are
@@ -792,7 +794,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
                 # A replicated query (DCP query replication) is left aside.
                 q_rep = get_tp_group().all_gather(q, dim=1)
-                assert torch.equal(forward(metadata, q_rep), out)
+                assert torch.equal(forward(backend, q_rep), out)
 
                 # The DCP path over the same keys: every rank's top-k.
                 topk = torch.zeros_like(dcp_topk)
@@ -800,7 +802,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 torch.distributed.all_reduce(topk, group=get_tp_group().device_group)
                 topk_buffer[:num_tokens] = topk - 1
                 topk_buffer[:num_decode_tokens] = decode_topk
-                expected = forward(dcp_metadata)
+                expected = forward(dcp_backend)
                 # Both round the softmax weights to E4M3 (the DCP path per rank's
                 # partial): each is within 2e-2 of fp32, apart by about 2.1e-2.
                 err = (out.float() - expected.float()).norm() / expected.float().norm()
@@ -820,8 +822,8 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             # than sparse_mla_shard_q_min_tokens prefill tokens (after a
             # decode token), which ShardQ does not split, and decodes alone.
             for lens in ([(100, 1), (3000, 600), (2900, 300)], [(100, 1), (3000, 1)]):
-                step = _common_metadata(lens, dcp=(world, rank))
-                assert builder.build(0, step).shardq is None
+                backend.prepare(_common_metadata(lens, dcp=(world, rank)))
+                assert backend.shardq is None
 
             # The gathered context holds DCP interleave-1 shards only.
             config.parallel_config.cp_kv_cache_interleave_size = 64

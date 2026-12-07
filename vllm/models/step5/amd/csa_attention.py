@@ -9,7 +9,7 @@ import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
-from vllm.models.step5.amd.csa_cache import Step5CSAMetadata
+from vllm.models.step5.amd.csa_cache import Step5CSABackend
 from vllm.models.step5.amd.ops.csa_paged import sparse_attention_paged
 from vllm.models.step5.common.ops.sparse_decode_attention import (
     sparse_decode_attention,
@@ -30,7 +30,7 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadata
+from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 
 if TYPE_CHECKING:
     from vllm.models.step5.amd.model import Step5Attention
@@ -52,27 +52,27 @@ def step5_csa_attention(
     ]
     indexer = layer.indexer
     assert indexer is not None
-    metadata = get_forward_context().attn_metadata
-    if isinstance(metadata, list):
-        metadata = metadata[0]
-    if not isinstance(metadata, dict):
+    attn_backends = get_forward_context().attn_backends
+    if isinstance(attn_backends, list):
+        attn_backends = attn_backends[0]
+    if attn_backends is None:
         # Profiling run: caches are not bound yet; claim the scoring workspace.
         torch.empty(indexer.workspace_bytes, dtype=torch.uint8, device=output.device)
         output.zero_()
         return
-    md = metadata[layer.sparse_summary_cache.layer_name]
-    main_md = metadata[layer.attn.layer_name]
-    assert isinstance(md, Step5CSAMetadata)
-    assert isinstance(main_md, RocmAttentionMetadata)
-    n = md.num_actual_tokens
+    csa_backend = attn_backends[layer.sparse_summary_cache.layer_name]
+    main_backend = attn_backends[layer.attn.layer_name]
+    assert isinstance(csa_backend, Step5CSABackend)
+    assert isinstance(main_backend, RocmAttentionBackend)
+    n = csa_backend.num_actual_tokens
     output[n:].zero_()
     if n == 0:
         return
 
     cache = cast(Any, layer.attn.impl).summary_cache
     ring = layer.csa_tail_ring
-    slots = md.slot_mapping[:n]
-    uniform = md.prefill_groups is None
+    slots = csa_backend.slot_mapping[:n]
+    uniform = csa_backend.prefill_groups is None
     # Without drafts every decode token closes at most its own region, so the
     # summary update fuses into the indexer kernel.
     fuse = uniform and indexer.num_speculative_tokens == 0
@@ -90,12 +90,17 @@ def step5_csa_attention(
 
     if uniform:
         # Decode or MTP verify: each request owns max_query_len consecutive rows.
-        query_len = md.max_query_len
+        query_len = csa_backend.max_query_len
         reqs = n // query_len
-        table = md.block_table[:reqs]
+        table = csa_backend.block_table[:reqs]
         if indexer.num_speculative_tokens:
             cache.update_verify(
-                k, z, slots, md.query_start_loc[: reqs + 1], md.seq_lens[:reqs], ring
+                k,
+                z,
+                slots,
+                csa_backend.query_start_loc[: reqs + 1],
+                csa_backend.seq_lens[:reqs],
+                ring,
             )
         capacity = min(indexer.max_regions, table.shape[1] * cache.mean.shape[1])
         scores, decode = decode_summary_scores(
@@ -104,7 +109,7 @@ def step5_csa_attention(
             cache.mean,
             table,
             slots,
-            md.seq_lens[:reqs],
+            csa_backend.seq_lens[:reqs],
             capacity,
             num_sms=indexer.num_sms,
             row_groups=groups,
@@ -122,7 +127,7 @@ def step5_csa_attention(
             query[:n].reshape(rows, -1, layer.head_dim),
             kv_cache,
             regions,
-            main_md.block_table,
+            main_backend.block_table,
             decode.positions,
             decode.active,
             output[:n].view(rows, -1, layer.head_dim),
@@ -135,11 +140,13 @@ def step5_csa_attention(
         )
         return
 
-    assert md.prefill_groups is not None
-    cache.update_prefill(k, z, md.prefill_groups, md.positions, ring)
-    if md.prefill_indexer is None:
+    assert csa_backend.prefill_groups is not None
+    cache.update_prefill(k, z, csa_backend.prefill_groups, csa_backend.positions, ring)
+    if csa_backend.prefill_indexer is None:
         # Every earlier region fits in top-k: nothing to score.
-        own = torch.div(md.positions, indexer.region_size, rounding_mode="floor")
+        own = torch.div(
+            csa_backend.positions, indexer.region_size, rounding_mode="floor"
+        )
         regions = select_all_regions(
             own.repeat_interleave(groups) if groups > 1 else own, indexer.topk
         ).view(n, groups, -1)
@@ -148,10 +155,12 @@ def step5_csa_attention(
             (n, groups, indexer.topk + 1), dtype=torch.int64, device=query.device
         )
         packed, _ = pack_summary_pages(
-            cache.mean, md.block_table[: md.num_reqs], md.num_regions
+            cache.mean,
+            csa_backend.block_table[: csa_backend.num_reqs],
+            csa_backend.num_regions,
         )
         start = 0
-        for chunk in md.prefill_indexer:
+        for chunk in csa_backend.prefill_indexer:
             end = start + chunk.current.numel()
             for g in range(groups):
                 scores = paged_mqa_logits_sm90(
@@ -160,7 +169,7 @@ def step5_csa_attention(
                     weights=w[start:end, g],
                     seq_lens=chunk.lengths,
                     block_tables=chunk.block_table,
-                    max_seq_len=md.num_regions,
+                    max_seq_len=csa_backend.num_regions,
                 )
                 regions[start:end, g] = select_regions(
                     scores,
@@ -177,9 +186,9 @@ def step5_csa_attention(
         key_cache,
         value_cache,
         regions,
-        main_md.block_table,
-        md.token_req,
-        md.positions,
+        main_backend.block_table,
+        csa_backend.token_req,
+        csa_backend.positions,
         output[:n],
         region_size=indexer.region_size,
         scale=layer.scaling,

@@ -697,7 +697,7 @@ def _flashkda_buffer_specs(step):
 
 
 def _metadata(step, device):
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from tests.v1.attention.test_gdn_metadata_builder import make_gdn_step_state
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
     lens, has_init, slots = step
@@ -706,7 +706,7 @@ def _metadata(step, device):
         cu_cpu, device=device
     )
     num_decodes = sum(n == 1 for n in lens)
-    return GDNAttentionMetadata(
+    return make_gdn_step_state(
         num_prefills=len(lens) - num_decodes,
         num_prefill_tokens=sum(lens) - num_decodes,
         num_decodes=num_decodes,
@@ -729,7 +729,7 @@ def _add_spec_sequence(metadata, num_spec: int, num_seqs: int, device):
     """One speculative sequence of `num_spec + 1` rows ahead of the step's
     non-spec rows (as test_kda_recurrent.py sets it up), on the slots after
     the non-spec ones; returns its row count. The step's plain decode rows
-    become prefills, as the metadata builder counts them once speculative
+    become prefills, as the GDN backend counts them once speculative
     rows are present."""
     spec_tokens = num_spec + 1
     metadata.num_spec_decodes = 1
@@ -784,7 +784,7 @@ def _run_step(
     monkeypatch.setattr(
         kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+        lambda: SimpleNamespace(attn_backends={layer.prefix: metadata}),
     )
     out = torch.empty(1, num_tokens, HEADS, D, device=device, dtype=torch.bfloat16)
     layer._forward(qkv, gate, beta, out, out_gate)

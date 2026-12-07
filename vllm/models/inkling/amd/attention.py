@@ -23,10 +23,7 @@ from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
 )
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.flash_attn import (
-    FlashAttentionBackend,
-    FlashAttentionMetadata,
-)
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -41,7 +38,7 @@ from .ops.fa4_rel_attention import (
 )
 from .ops.fa4_warmup import InklingFA4WarmupConfig, register_fa4_warmup
 from .ops.qkvr_prep import fused_qkvr_prep
-from .sconv_swa_attn import _K, _V, InklingConvState, InklingSconvMetadata
+from .sconv_swa_attn import _K, _V, InklingConvState, InklingSconvBackend
 from .short_conv import InklingShortConv
 
 
@@ -230,19 +227,18 @@ class InklingAttention(nn.Module, AttentionLayerBase):
         num_tokens = hidden_states.shape[0]
         qkvr, _ = self.qkvr(hidden_states)
 
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         attn_output = torch.empty(
             (num_tokens, self.num_heads, self.head_dim),
             dtype=qkvr.dtype,
             device=qkvr.device,
         )
-        if not isinstance(attn_metadata, dict):
+        if not isinstance(attn_backends, dict):
             attn_output.zero_()
         else:
-            conv_meta = attn_metadata[self.conv_owner.prefix]
-            md = attn_metadata[self.prefix]
-            assert isinstance(conv_meta, InklingSconvMetadata)
-            fa_md = cast(FlashAttentionMetadata, md)
+            conv_backend = attn_backends[self.conv_owner.prefix]
+            backend = cast(FlashAttentionBackend, attn_backends[self.prefix])
+            assert isinstance(conv_backend, InklingSconvBackend)
             assert self.kv_cache.numel() > 0
             assert self.conv_owner.kv_cache.numel() > 0
             # One launch: K/V sconv (conv-cache insert + conv + residual),
@@ -267,11 +263,11 @@ class InklingAttention(nn.Module, AttentionLayerBase):
                 key_cache,
                 value_cache,
                 positions,
-                conv_meta.block_table,
-                conv_meta.seq_idx,
-                conv_meta.slot_mapping,
-                conv_meta.query_start,
-                fa_md.slot_mapping,
+                conv_backend.block_table,
+                conv_backend.seq_idx,
+                conv_backend.slot_mapping,
+                conv_backend.query_start,
+                backend.slot_mapping,
                 off_k,
                 off_v,
                 self.conv_owner.cache_block_size,
@@ -291,28 +287,28 @@ class InklingAttention(nn.Module, AttentionLayerBase):
         rel_logits: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        md = cast(FlashAttentionMetadata, attn_metadata[self.prefix])
+        attn_backends = get_forward_context().attn_backends
+        assert isinstance(attn_backends, dict)
+        backend = cast(FlashAttentionBackend, attn_backends[self.prefix])
 
-        nt = md.num_actual_tokens
+        nt = backend.num_actual_tokens
         key_cache, value_cache = self._split_kv_cache()
-        max_seqlen_q = bucket_max_seqlen_q(md.max_query_len)
+        max_seqlen_q = bucket_max_seqlen_q(backend.max_query_len)
         num_splits = inkling_fa4_num_splits(
             is_local=self.is_local,
-            batch_size=md.seq_lens.shape[0],
+            batch_size=backend.seq_lens.shape[0],
             max_query_len=max_seqlen_q,
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
-            max_kv_len=md.max_seq_len,
+            max_kv_len=backend.max_seq_len,
         )
         inkling_fa4_rel_attention(
             q[:nt],
             key_cache,
             value_cache,
-            block_table=md.block_table,
-            cache_seqlens=md.seq_lens,
-            cu_seqlens_q=md.query_start_loc,
+            block_table=backend.block_table,
+            cache_seqlens=backend.seq_lens,
+            cu_seqlens_q=backend.query_start_loc,
             max_seqlen_q=max_seqlen_q,
             softmax_scale=self.scaling,
             causal=True,
@@ -320,6 +316,6 @@ class InklingAttention(nn.Module, AttentionLayerBase):
             rel_extent=self.rel_extent,
             rel_logits=rel_logits[:nt],
             num_splits=num_splits,
-            max_kv_len=md.max_seq_len,
+            max_kv_len=backend.max_seq_len,
             out=output[:nt],
         )

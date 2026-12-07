@@ -165,7 +165,7 @@ def _make_p_node_recv_metadata(request_id, local_blocks, remote_blocks):
 def _do_load_kv(connector, metadata):
     """Bind metadata and call start_load_kv."""
     connector.bind_connector_metadata(metadata)
-    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    ctx = ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     connector.start_load_kv(ctx)
 
 
@@ -524,7 +524,7 @@ def test_p_node_deferred_pull_on_no_handshake(dist_init):
     start = time.perf_counter()
     while time.perf_counter() - start < timeout:
         connector.bind_connector_metadata(NixlConnectorMetadata())
-        ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        ctx = ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
         connector.start_load_kv(ctx)
         _, done = connector.get_finished(finished_req_ids=set())
         if "req-p3" in done:

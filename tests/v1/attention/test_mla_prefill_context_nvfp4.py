@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Chunked-context MLA prefill with an nvfp4_ds_mla KV cache.
 
-`MLACommonBaseImpl._compute_prefill_context` gathers each chunk's context KV
+`MLACommonBackend._compute_prefill_context` gathers each chunk's context KV
 into a BF16 workspace. For nvfp4_ds_mla it must use the NVFP4 upconvert gather
 (the generic one rejects the dtype) and pass the chunk starts through, so a
 continuation chunk reads from its start rather than from the request's first
@@ -13,7 +13,7 @@ values, through the generic gather, which applies `seq_starts` itself. Every
 chunk must then see bit-identical Q, K and V.
 
 Under decode context parallelism,
-`MLACommonBaseImpl._context_parallel_compute_prefill_context` gathers each
+`MLACommonBackend._context_parallel_compute_prefill_context` gathers each
 rank's padded local rows from the request's local start the same way.
 """
 
@@ -30,6 +30,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     build_mla_chunked_context_metadata,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.mla.triton_mla import TritonMLABackend
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
@@ -89,12 +90,8 @@ class _KVBProj(torch.nn.Module):
 
 
 class _Impl:
-    """Only the attributes the context loop reads."""
+    """Only the per-layer attributes the context loop reads."""
 
-    _compute_prefill_context = MLACommonBaseImpl._compute_prefill_context
-    _context_parallel_compute_prefill_context = (
-        MLACommonBaseImpl._context_parallel_compute_prefill_context
-    )
     _concat_k_nope_k_pe = MLACommonBaseImpl._concat_k_nope_k_pe
     _use_flashinfer_concat_mla_k = False
 
@@ -148,6 +145,13 @@ def _build_prefill_metadata(
 
 
 @torch.inference_mode()
+def _step_state(prefill: MLACommonPrefillMetadata) -> TritonMLABackend:
+    """A backend instance holding only this step's prefill record."""
+    state = object.__new__(TritonMLABackend)
+    state.prefill = prefill
+    return state
+
+
 def test_nvfp4_prefill_context_matches_dequantized_cache() -> None:
     torch.manual_seed(0)
     device = torch.device("cuda")
@@ -208,27 +212,21 @@ def test_nvfp4_prefill_context_matches_dequantized_cache() -> None:
     ).to(q_data_type)
 
     backend = _RecordingPrefillBackend()
-    out, lse = cast(
-        MLACommonBaseImpl, _Impl(kv_b_proj, "nvfp4_ds_mla")
+    out, lse = _step_state(
+        _build_prefill_metadata(device, q_data_type, block_table, backend)
     )._compute_prefill_context(
+        cast(MLACommonBaseImpl, _Impl(kv_b_proj, "nvfp4_ds_mla")),
         q,
         nvfp4_cache,
-        SimpleNamespace(
-            prefill=_build_prefill_metadata(device, q_data_type, block_table, backend)
-        ),
         scale,
     )
     ref_backend = _RecordingPrefillBackend()
-    ref_out, ref_lse = cast(
-        MLACommonBaseImpl, _Impl(kv_b_proj, "auto")
+    ref_out, ref_lse = _step_state(
+        _build_prefill_metadata(device, q_data_type, block_table, ref_backend)
     )._compute_prefill_context(
+        cast(MLACommonBaseImpl, _Impl(kv_b_proj, "auto")),
         q,
         bf16_cache,
-        SimpleNamespace(
-            prefill=_build_prefill_metadata(
-                device, q_data_type, block_table, ref_backend
-            )
-        ),
         scale,
     )
 
@@ -433,14 +431,14 @@ def test_nvfp4_prefill_context_gathers_each_chunk_from_its_start(
         dtype=torch.bfloat16,
     )
     impl = cast(MLACommonBaseImpl, _Impl(_KVBProj(device), "nvfp4_ds_mla"))
-    attn_metadata = SimpleNamespace(prefill=prefill)
+    state = _step_state(prefill)
     scale = torch.ones(1, dtype=torch.float32, device=device)
     if use_dcp:
-        impl._context_parallel_compute_prefill_context(
-            q, kv_cache, attn_metadata, scale, dcp_world_size
+        state._context_parallel_compute_prefill_context(
+            impl, q, kv_cache, scale, dcp_world_size
         )
     else:
-        impl._compute_prefill_context(q, kv_cache, attn_metadata, scale)
+        state._compute_prefill_context(impl, q, kv_cache, scale)
 
     assert len(gathered) == len(backend.calls) == len(chunks)
     for chunk, chunk_starts, chunk_lens, rows in zip(

@@ -8,8 +8,8 @@ objects, without changing their classes:
   flushes the pending replays and writes the records to each request's record slot;
 - the model runner state (`install_model_state`): the per-request pending replay
   counts (`DeferredRecoverSSMState`), reset per new request and bound, with the
-  step's request slots, to the KDA metadata builders before their build;
-- the KDA metadata builders (`install_builder`, on first bind): the
+  step's request slots, to the KDA attention backends before their prepare;
+- the KDA attention backends (`install_backend`, on first bind): the
   `fp32_deferred` commit context, and each step's `recoverssm_deferred`."""
 
 from types import MethodType
@@ -20,11 +20,11 @@ from einops import rearrange
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
-from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
+from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAAttentionBackend
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
-from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
+from vllm.v1.worker.utils import AttentionGroup, groups_with_instances
 
 from .context import (
     FP32_DEFERRED,
@@ -37,9 +37,9 @@ from .kernels import kda_recoverssm_verify
 
 class DeferredRecoverSSMState(RecoverSSMState):
     """`pending` [max_num_reqs]: per request-state slot, the accepted tokens of its
-    last verify not yet folded into its checkpoint, for the KDA metadata builders
-    that defer the commit to the next verify (those `install_builder` set up);
-    other builders never see it."""
+    last verify not yet folded into its checkpoint, for the KDA attention backends
+    that defer the commit to the next verify (those `install_backend` set up);
+    other backends never see it."""
 
     def __init__(self, max_num_reqs: int, device: torch.device) -> None:
         super().__init__()
@@ -54,26 +54,26 @@ class DeferredRecoverSSMState(RecoverSSMState):
         attn_groups: list[list[AttentionGroup]],
         idx_mapping: torch.Tensor | None,
     ) -> None:
-        """Hand deferring builders the step's request slots (None: capture or
+        """Hand deferring backends the step's request slots (None: capture or
         dummy batches, whose rows own no request) and, once, the pending counts.
-        Only ubatch 0's builders: the hybrid state does not support DBO."""
+        Only ubatch 0's backends: the hybrid state does not support DBO."""
         for group_list in attn_groups:
-            for group in groups_with_metadata_builders(group_list):
-                builder = group.get_metadata_builder(0)
-                if not isinstance(builder, KimiK3KDAMetadataBuilder):
+            for group in groups_with_instances(group_list):
+                backend = group.instances[0]
+                if not isinstance(backend, KimiK3KDAAttentionBackend):
                     continue
-                if not builder.use_recoverssm:
+                if not backend.use_recoverssm:
                     continue
-                if getattr(builder, "recoverssm_pending", None) is not self.pending:
-                    install_builder(builder, self.pending)
-                builder.recoverssm_request_slots = idx_mapping
+                if getattr(backend, "recoverssm_pending", None) is not self.pending:
+                    install_backend(backend, self.pending)
+                backend.recoverssm_request_slots = idx_mapping
 
 
 def install_model_state(state: Any) -> None:
     """Install the deferred RecoverSSM on a `KimiK3ModelState` (no-op without
     RecoverSSM): its `recoverssm` becomes a `DeferredRecoverSSMState`, and its
     `add_request` / `prepare_attn` reset a new request's pending count after the
-    base and bind the KDA builders before the metadata build."""
+    base and bind the KDA backends before their prepare."""
     if state.recoverssm is None:
         return
     deferred = DeferredRecoverSSMState(state.max_num_reqs, state.device)
@@ -114,7 +114,7 @@ def install_model_state(state: Any) -> None:
 
 
 class _DeferredStepCommit:
-    """A step's commit context (the KDA metadata's `recoverssm_context`): the
+    """A step's commit context (the KDA backend's `recoverssm_context`): the
     `fp32_deferred` context's commit with the step's deferred operands."""
 
     def __init__(
@@ -133,16 +133,16 @@ class _DeferredStepCommit:
         )
 
 
-def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) -> None:
-    """Set up a KDA metadata builder for the deferred RecoverSSM: the
+def install_backend(backend: KimiK3KDAAttentionBackend, pending: torch.Tensor) -> None:
+    """Set up a KDA attention backend for the deferred RecoverSSM: the
     `fp32_deferred` commit context for Triton RecoverSSM layers (CuTe ones keep
-    their own FP32-state commit), and a build that adds the step's
-    `recoverssm_deferred` (None: not deferred) to the metadata."""
-    builder.recoverssm_pending = pending
-    builder.recoverssm_request_slots = None
-    if getattr(builder, "recoverssm_record_rows", None) is not None:
+    their own FP32-state commit), and a prepare that adds the step's
+    `recoverssm_deferred` (None: not deferred)."""
+    backend.recoverssm_pending = pending
+    backend.recoverssm_request_slots = None
+    if getattr(backend, "recoverssm_record_rows", None) is not None:
         return  # rebound to new pending counts
-    stale = builder.recoverssm_context
+    stale = backend.recoverssm_commit_context
     # A stock Triton context built before the first bind (no runner path does
     # today) would pin the stock commit: rebuild it as the deferred one.
     if (
@@ -150,85 +150,93 @@ def install_builder(builder: KimiK3KDAMetadataBuilder, pending: torch.Tensor) ->
         and not isinstance(stale, KDADeferredCommitContext)
         and stale.backend == "triton"
     ):
-        builder.recoverssm_context = None
-    max_num_reqs = builder.vllm_config.scheduler_config.max_num_seqs
+        backend.recoverssm_commit_context = None
+    max_num_reqs = backend.vllm_config.scheduler_config.max_num_seqs
     # Each speculative row's record slot (staged, so FULL CUDA graphs read the
     # step's values; -1 past the real rows).
-    builder.recoverssm_record_rows = torch.full(
-        (max_num_reqs,), -1, dtype=torch.int32, device=builder.device
+    backend.recoverssm_record_rows = torch.full(
+        (max_num_reqs,), -1, dtype=torch.int32, device=backend.device
     )
-    base_get_context = builder._get_recoverssm_context
-    base_build = builder.build
+    base_get_context = backend._get_recoverssm_context
+    base_prepare = backend.prepare
 
     def get_context():
-        if builder.recoverssm_context is not None:
-            return builder.recoverssm_context
-        compilation_config = builder.vllm_config.compilation_config
+        if backend.recoverssm_commit_context is not None:
+            return backend.recoverssm_commit_context
+        compilation_config = backend.vllm_config.compilation_config
         forward_context = compilation_config.static_forward_context
-        layers = [forward_context[name] for name in builder.layer_names]
+        layers = [forward_context[name] for name in backend.layer_names]
         if layers[0].recoverssm_backend != "triton":
             return base_get_context()
         context = KDADeferredCommitContext.create(
             layers,
-            spec_query_len=1 + builder.vllm_config.num_speculative_tokens,
+            spec_query_len=1 + backend.vllm_config.num_speculative_tokens,
             max_num_reqs=max_num_reqs,
         )
-        builder.recoverssm_context = context
+        backend.recoverssm_commit_context = context
         return context
 
-    def build(
-        common_prefix_len,
+    def prepare(
         common_attn_metadata,
+        for_cudagraph_capture=False,
+        *,
         num_accepted_tokens=None,
         num_decode_draft_tokens_cpu=None,
-        fast_build=False,
+        aligned_state_indices=None,
+        num_accepted_tokens_buffer=None,
+        **kwargs,
     ):
-        metadata = base_build(
-            common_prefix_len,
+        base_prepare(
             common_attn_metadata,
+            for_cudagraph_capture,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
-            fast_build=fast_build,
+            aligned_state_indices=aligned_state_indices,
+            num_accepted_tokens_buffer=num_accepted_tokens_buffer,
+            **kwargs,
         )
+        if for_cudagraph_capture:
+            _, num_decode_draft_tokens_cpu = backend._capture_spec_inputs(
+                common_attn_metadata
+            )
         deferred = None
-        commit = metadata.recoverssm_commit
-        if commit is not None and builder.recoverssm_pending is not None:
-            context = metadata.recoverssm_context
+        commit = backend.recoverssm_commit
+        if commit is not None and backend.recoverssm_pending is not None:
+            context = backend.recoverssm_context
             assert context is not None
             if context.backend == FP32_DEFERRED:
                 assert isinstance(context, KDADeferredCommitContext)
                 deferred = _build_deferred(
-                    builder,
+                    backend,
                     common_attn_metadata,
                     context,
-                    metadata.num_spec_decodes,
+                    backend.num_spec_decodes,
                     commit.request_indices,
                     num_decode_draft_tokens_cpu,
                     commit.state_indices[:, 0],
                 )
                 step = _DeferredStepCommit(context, deferred)
-                metadata.recoverssm_context = step  # type: ignore[assignment]
-        metadata.recoverssm_deferred = deferred  # type: ignore[attr-defined]
-        return metadata
+                backend.recoverssm_context = step  # type: ignore[assignment]
+        backend.recoverssm_deferred = deferred  # ty: ignore[missing-attribute]
 
-    builder._get_recoverssm_context = get_context  # type: ignore[method-assign]
-    builder.build = build  # type: ignore[method-assign]
+    backend._get_recoverssm_context = get_context  # type: ignore[method-assign]
+    backend.prepare = prepare  # type: ignore[method-assign]
 
 
 def _spec_sequence_masks_cpu(
-    builder: KimiK3KDAMetadataBuilder, m, num_decode_draft_tokens_cpu: torch.Tensor
+    backend: KimiK3KDAAttentionBackend, m, num_decode_draft_tokens_cpu: torch.Tensor
 ) -> torch.Tensor:
-    """The speculative rows of a RecoverSSM build with speculative rows (the
-    builder's `spec_sequence_masks_cpu`)."""
+    """The speculative rows of a RecoverSSM prepare with speculative rows (the
+    backend's internal speculative mask)."""
     query_lens_cpu = m.query_start_loc_cpu.diff()
     masks = num_decode_draft_tokens_cpu >= 0
     masks |= (~m.is_prefilling) & (query_lens_cpu > 0)
-    masks &= query_lens_cpu <= builder.num_spec + 1
+    masks &= query_lens_cpu <= backend.num_spec + 1
     return masks
 
 
 def _build_deferred(
-    builder: KimiK3KDAMetadataBuilder,
+    backend: KimiK3KDAAttentionBackend,
     m,
     context: KDADeferredCommitContext,
     num_spec_decodes: int,
@@ -241,10 +249,10 @@ def _build_deferred(
     step's, may reach a mamba block boundary (the boundary state and the next
     block's checkpoint must hold committed states), from the host's upper
     bound of each sequence length with a margin for rejected drafts."""
-    pending = builder.recoverssm_pending
+    pending = backend.recoverssm_pending
     assert pending is not None
-    rows = builder.recoverssm_record_rows
-    slots = builder.recoverssm_request_slots
+    rows = backend.recoverssm_record_rows
+    slots = backend.recoverssm_request_slots
     live = 0
     if slots is not None:
         if spec_request_indices is not None:
@@ -253,13 +261,13 @@ def _build_deferred(
         rows[:live].copy_(slots[:live], non_blocking=True)
     rows[live : max(m.num_reqs, num_spec_decodes)].fill_(-1)
     eager = None
-    if builder.vllm_config.cache_config.enable_prefix_caching:
-        assert isinstance(builder.kv_cache_spec, MambaSpec)
-        block = builder.kv_cache_spec.block_size
-        margin = 2 * (builder.num_spec + 1)
+    if backend.vllm_config.cache_config.enable_prefix_caching:
+        assert isinstance(backend.kv_cache_spec, MambaSpec)
+        block = backend.kv_cache_spec.block_size
+        margin = 2 * (backend.num_spec + 1)
         upper = m.seq_lens_cpu_upper_bound
         query_lens = m.query_start_loc_cpu.diff()
-        masks = _spec_sequence_masks_cpu(builder, m, num_decode_draft_tokens_cpu)
+        masks = _spec_sequence_masks_cpu(backend, m, num_decode_draft_tokens_cpu)
         spec_rows = masks.nonzero(as_tuple=True)[0]
         if upper is None:
             near = torch.ones(num_spec_decodes, dtype=torch.bool)

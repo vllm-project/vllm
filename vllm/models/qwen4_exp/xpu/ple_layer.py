@@ -23,10 +23,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.short_conv_attn import (
-    PleShortConvAttentionBackend,
-    PleShortConvAttentionMetadata,
-)
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 
 from ..common.hyperconnection import GroupedGemmaRMSNorm
 from ..common.ops.ple import ple_conv, ple_gate
@@ -169,39 +166,39 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         inputs: torch.Tensor,
         residual: torch.Tensor,
         outer_residual: torch.Tensor | None,
-        metadata: PleShortConvAttentionMetadata,
+        backend: PleShortConvAttentionBackend,
         conv_state: torch.Tensor,
         conv_weights: torch.Tensor,
     ) -> None:
-        num_prefills = metadata.num_prefills
-        num_decodes = metadata.num_decodes
-        num_decode_tokens = metadata.num_decode_tokens
-        num_prefill_tokens = metadata.num_prefill_tokens
+        num_prefills = backend.num_prefills
+        num_decodes = backend.num_decodes
+        num_decode_tokens = backend.num_decode_tokens
+        num_prefill_tokens = backend.num_prefill_tokens
         has_prefill = num_prefills > 0
         has_decode = num_decodes > 0
-        has_spec = metadata.spec_sequence_masks is not None
+        has_spec = backend.spec_sequence_masks is not None
         has_non_spec = has_prefill or has_decode
-        inputs = inputs[: metadata.num_actual_tokens]
-        residual = residual[: metadata.num_actual_tokens]
+        inputs = inputs[: backend.num_actual_tokens]
+        residual = residual[: backend.num_actual_tokens]
         if outer_residual is not None:
-            outer_residual = outer_residual[: metadata.num_actual_tokens]
+            outer_residual = outer_residual[: backend.num_actual_tokens]
 
         spec_token_indices = None
         non_spec_token_indices = None
         if has_spec and has_non_spec:
-            assert metadata.spec_token_indx is not None
-            assert metadata.non_spec_token_indx is not None
-            spec_token_indices = metadata.spec_token_indx
-            non_spec_token_indices = metadata.non_spec_token_indx
+            assert backend.spec_token_indx is not None
+            assert backend.non_spec_token_indx is not None
+            spec_token_indices = backend.spec_token_indx
+            non_spec_token_indices = backend.non_spec_token_indx
 
         if has_spec:
-            assert metadata.spec_state_indices_tensor is not None
-            query_start_loc = metadata.spec_query_start_loc
-            num_accepted_tokens = metadata.num_accepted_tokens
+            assert backend.spec_state_indices_tensor is not None
+            query_start_loc = backend.spec_query_start_loc
+            num_accepted_tokens = backend.num_accepted_tokens
             assert query_start_loc is not None
             assert num_accepted_tokens is not None
-            spec_state_indices = metadata.spec_state_indices_tensor[
-                : metadata.num_spec_decodes
+            spec_state_indices = backend.spec_state_indices_tensor[
+                : backend.num_spec_decodes
             ]
             # Mixed batches stay in their original row order; the kernels map
             # logical spec/non-spec rows instead of materializing both groups.
@@ -216,14 +213,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 dilation=self.short_conv_dilation,
                 query_start_loc=query_start_loc,
                 num_accepted_tokens=num_accepted_tokens,
-                spec_query_len=metadata.spec_query_len,
+                spec_query_len=backend.spec_query_len,
                 token_indices=spec_token_indices,
             )
 
         if not has_non_spec:
             return
 
-        state_indices = metadata.state_indices_tensor
+        state_indices = backend.state_indices_tensor
         assert state_indices is not None
         if has_prefill:
             state_indices_d, state_indices_p = torch.split(
@@ -266,14 +263,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                     outer_residual=outer_residual_d,
                     mode="decode",
                     dilation=self.short_conv_dilation,
-                    has_initial_states=metadata.has_initial_states_d,
+                    has_initial_states=backend.has_initial_states_d,
                     token_indices=token_indices_d,
                 )
 
-            query_start_loc = metadata.query_start_loc_p
+            query_start_loc = backend.query_start_loc_p
             if query_start_loc is None:
                 raise ValueError("query_start_loc is required for prefill short-conv")
-            has_initial_states = metadata.has_initial_states_p
+            has_initial_states = backend.has_initial_states_p
             if has_initial_states is None:
                 raise ValueError(
                     "has_initial_states_p is required for prefill short-conv"
@@ -291,13 +288,13 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 has_initial_states=has_initial_states,
                 token_indices=token_indices_p,
             )
-            if metadata.checkpoint is not None:
-                assert metadata.non_spec_query_start_loc is not None
+            if backend.checkpoint is not None:
+                assert backend.non_spec_query_start_loc is not None
                 self._checkpoint_exporter.export(
-                    metadata.checkpoint,
+                    backend.checkpoint,
                     raw_qkv=inputs,
                     conv_state=conv_state,
-                    cu_seqlens=metadata.non_spec_query_start_loc,
+                    cu_seqlens=backend.non_spec_query_start_loc,
                     token_indices=non_spec_token_indices,
                 )
         else:
@@ -315,11 +312,11 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 outer_residual=outer_residual,
                 mode="decode",
                 dilation=self.short_conv_dilation,
-                has_initial_states=metadata.has_initial_states_d,
+                has_initial_states=backend.has_initial_states_d,
                 token_indices=non_spec_token_indices,
             )
 
-    # State routing consumes the current request metadata on every replay.
+    # State routing consumes the current step backend state on every replay.
     @eager_break_during_capture
     def _short_conv(
         self,
@@ -329,30 +326,30 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
     ) -> None:
         """Update convolution state, optionally fusing both residual additions."""
         forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-        # Profiling omits all metadata or this Mamba entry. Short convolution
+        attn_backends = forward_context.attn_backends
+        # Profiling omits all backends or this Mamba entry. Short convolution
         # is a no-op there, but preserve the outer residual addition.
-        if attn_metadata is None:
+        if attn_backends is None:
             if outer_residual is not None:
                 residual.add_(outer_residual)
             return
 
-        if not isinstance(attn_metadata, dict):
+        if not isinstance(attn_backends, dict):
             raise RuntimeError(
-                "PLE short-conv expects per-layer attention metadata dict "
-                f"during inference, got {type(attn_metadata).__name__}."
+                "PLE short-conv expects per-layer attention backend dict "
+                f"during inference, got {type(attn_backends).__name__}."
             )
 
-        layer_attn_metadata = attn_metadata.get(self.prefix)
-        if layer_attn_metadata is None:
+        backend = attn_backends.get(self.prefix)
+        if backend is None:
             if outer_residual is not None:
                 residual.add_(outer_residual)
             return
-        if not isinstance(layer_attn_metadata, PleShortConvAttentionMetadata):
+        if not isinstance(backend, PleShortConvAttentionBackend):
             raise TypeError(
-                "Expected PleShortConvAttentionMetadata for layer "
+                "Expected PleShortConvAttentionBackend for layer "
                 f"'{self.prefix}', got "
-                f"{type(layer_attn_metadata).__name__}."
+                f"{type(backend).__name__}."
             )
 
         conv_state = self.kv_cache[0]
@@ -375,7 +372,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             inputs=inputs,
             residual=residual,
             outer_residual=outer_residual,
-            metadata=layer_attn_metadata,
+            backend=backend,
             conv_state=conv_state,
             conv_weights=conv_weights.to(dtype=inputs.dtype),
         )

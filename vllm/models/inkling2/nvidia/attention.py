@@ -3,11 +3,9 @@
 """Inkling2 attention: relative-bias GQA with short-conv K/V, L2-clipped
 q/k/r, gated output and per-token attention sinks."""
 
-from dataclasses import dataclass, field
 from functools import partial
-from typing import cast
+from typing import Final, cast
 
-import numpy as np
 import torch
 from torch import nn
 
@@ -34,13 +32,10 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import (
     AttentionBackend,
     CommonAttentionMetadata,
+    decode_threshold,
     max_decode_query_len,
 )
-from vllm.v1.attention.backends.flash_attn import (
-    FlashAttentionBackend,
-    FlashAttentionMetadata,
-    FlashAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -62,53 +57,46 @@ from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
 from .ops.linear import linear
 from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
 from .ops.sconv import attention_prologue, shift_rel_proj
-from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
-
-
-@dataclass
-class Inkling2AttentionMetadata(FlashAttentionMetadata):
-    # Host copies for planning FA4 splits (exact for prefill requests).
-    query_lens_cpu: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
-    seq_lens_cpu: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
-
-
-class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
-    """Orders decode/verify requests first and records the split, so that a
-    mixed batch runs its decode part on `rel_decode_attention`."""
-
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> Inkling2AttentionMetadata:
-        cm = common_attn_metadata
-        assert cm.seq_lens_cpu_upper_bound is not None
-        md = Inkling2AttentionMetadata(
-            **vars(super().build(common_prefix_len, cm, fast_build)),
-            query_lens_cpu=cm.query_start_loc_cpu.diff().numpy(),
-            seq_lens_cpu=cm.seq_lens_cpu_upper_bound.numpy(),
-        )
-        assert self.reorder_batch_threshold is not None
-        (
-            md.num_decode_reqs,
-            md.num_prefill_reqs,
-            md.num_decode_tokens,
-            md.num_prefill_tokens,
-        ) = split_decodes_and_prefills(
-            common_attn_metadata, decode_threshold=self.reorder_batch_threshold
-        )
-        return md
+from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, get_conv_backend
 
 
 class Inkling2AttentionBackend(FlashAttentionBackend):
-    @staticmethod
-    def get_builder_cls() -> type[FlashAttentionMetadataBuilder]:
-        return Inkling2AttentionMetadataBuilder
+    """Records the decode/prefill split of the decode-first batch, so that a
+    mixed batch runs its decode part on `rel_decode_attention`."""
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
+        self.decode_threshold: Final = decode_threshold(
+            vllm_config, kv_cache_spec, supports_spec_as_decode=True
+        )
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        cm = common_attn_metadata
+        assert cm.seq_lens_cpu_upper_bound is not None
+        # Host copies for planning FA4 splits (exact for prefill requests).
+        self.query_lens_cpu = cm.query_start_loc_cpu.diff().numpy()
+        self.seq_lens_cpu = cm.seq_lens_cpu_upper_bound.numpy()
+        (
+            self.num_decode_reqs,
+            self.num_prefill_reqs,
+            self.num_decode_tokens,
+            self.num_prefill_tokens,
+        ) = split_decodes_and_prefills(cm, decode_threshold=self.decode_threshold)
 
 
 def _kv_cache_layer_config(
@@ -434,16 +422,16 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         """
         num_tokens = q.shape[0]
         q = q.view(num_tokens, self.num_heads, self.head_dim)
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         layer_name, kv_cache = self._pass_cache(pass_idx)
         conv_state = self.conv_states[pass_idx]
-        md = None
-        if isinstance(attn_metadata, dict) and kv_cache.numel() > 0:
-            md = cast(Inkling2AttentionMetadata, attn_metadata[layer_name])
+        backend = None
+        if isinstance(attn_backends, dict) and kv_cache.numel() > 0:
+            backend = cast(Inkling2AttentionBackend, attn_backends[layer_name])
         num_decodes, num_decode_tokens, decode_splits = 0, 0, 0
-        if md is not None:
+        if backend is not None:
             num_decodes, num_decode_tokens, decode_splits = self._plan_decode(
-                md, num_tokens
+                backend, num_tokens
             )
         clipped_q = q.new_empty(q.shape)
         # Sheared for tml_fa4 (see attention_prologue); the decode kernels
@@ -451,9 +439,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         rel_logits = q.new_empty(
             (num_tokens + 128, self.num_heads, self.rel_extent + 256)
         )
-        if md is not None:
-            conv_md = conv_metadata(conv_state)
-            assert conv_md is not None
+        if backend is not None:
+            conv_backend = get_conv_backend(conv_state)
+            assert conv_backend is not None
             key_cache, value_cache = self._split_kv_cache(kv_cache)
             attention_prologue(
                 q,
@@ -470,25 +458,25 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 v_dynamic,
                 conv_state.kv_cache,
                 positions,
-                conv_md.block_table,
-                conv_md.seq_idx,
-                conv_md.slot_mapping,
-                conv_md.query_start,
+                conv_backend.block_table,
+                conv_backend.seq_idx,
+                conv_backend.slot_mapping,
+                conv_backend.query_start,
                 key_cache,
                 value_cache,
-                md.slot_mapping,
+                backend.slot_mapping,
                 clipped_q,
                 rel_logits,
-                md.query_start_loc,
-                md.seq_lens,
+                backend.query_start_loc,
+                backend.seq_lens,
                 clip_threshold=self.qk_clip,
                 rel_threshold=self.rel_clip,
                 norm_eps=self.eps,
             )
         if decode_splits:
-            assert md is not None
+            assert backend is not None
             self._decode_attention(
-                md,
+                backend,
                 kv_cache,
                 clipped_q[:num_decode_tokens],
                 rel_logits,
@@ -504,16 +492,16 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 dtype=torch.float32,
             )
             lse = q.new_empty((self.num_heads, out.shape[0]), dtype=torch.float32)
-            if md is not None:
+            if backend is not None:
                 num_splits, use_scheduler = plan_attention(
                     self.is_local,
-                    md.query_lens_cpu[num_decodes:],
-                    md.seq_lens_cpu[num_decodes:],
+                    backend.query_lens_cpu[num_decodes:],
+                    backend.seq_lens_cpu[num_decodes:],
                     self.num_heads,
                     self.num_kv_heads,
                 )
                 self._fa4_attention(
-                    md,
+                    backend,
                     kv_cache,
                     clipped_q[num_decode_tokens:],
                     rel_logits[num_decode_tokens:],
@@ -535,12 +523,12 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             )
 
     def _plan_decode(
-        self, md: FlashAttentionMetadata, num_tokens: int
+        self, backend: Inkling2AttentionBackend, num_tokens: int
     ) -> tuple[int, int, int]:
         """Return `(num_decodes, num_decode_tokens, num_splits)` for
         `rel_decode_attention`: the whole batch, or in a mixed batch the
         leading decode/verify requests."""
-        num_reqs = md.seq_lens.shape[0]
+        num_reqs = backend.seq_lens.shape[0]
         plan = partial(
             plan_decode_attention,
             self.is_local,
@@ -548,10 +536,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             num_kv_heads=self.num_kv_heads,
             rel_extent=self.rel_extent,
         )
-        num_splits = plan(num_reqs=num_reqs, max_query_len=md.max_query_len)
+        num_splits = plan(num_reqs=num_reqs, max_query_len=backend.max_query_len)
         if num_splits:
             return num_reqs, num_tokens, num_splits
-        num_decodes, num_decode_tokens = md.num_decode_reqs, md.num_decode_tokens
+        num_decodes, num_decode_tokens = (
+            backend.num_decode_reqs,
+            backend.num_decode_tokens,
+        )
         if not 0 < num_decodes < num_reqs:
             return 0, 0, 0
         max_query_len = min(
@@ -564,7 +555,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
     def _decode_attention(
         self,
-        md: FlashAttentionMetadata,
+        backend: Inkling2AttentionBackend,
         kv_cache: torch.Tensor,
         q: torch.Tensor,
         rel_logits: torch.Tensor,
@@ -575,9 +566,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_reqs: int,
     ) -> None:
         key_cache, value_cache = self._split_kv_cache(kv_cache)
-        mixed = num_reqs < md.seq_lens.shape[0]
-        num_tokens = md.num_decode_tokens if mixed else md.num_actual_tokens
-        max_query_len = md.max_query_len
+        mixed = num_reqs < backend.seq_lens.shape[0]
+        num_tokens = backend.num_decode_tokens if mixed else backend.num_actual_tokens
+        max_query_len = backend.max_query_len
         if mixed:
             max_query_len = min(self.max_decode_query_len, num_tokens - num_reqs + 1)
         rel_decode_attention(
@@ -588,9 +579,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             gate,
             sinks,
             output,
-            block_table=md.block_table[:num_reqs],
-            cache_seqlens=md.seq_lens[:num_reqs],
-            cu_seqlens_q=md.query_start_loc[: num_reqs + 1],
+            block_table=backend.block_table[:num_reqs],
+            cache_seqlens=backend.seq_lens[:num_reqs],
+            cu_seqlens_q=backend.query_start_loc[: num_reqs + 1],
             max_query_len=max_query_len,
             num_actual_tokens=num_tokens,
             softmax_scale=self.scaling,
@@ -600,7 +591,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
     def _fa4_attention(
         self,
-        md: FlashAttentionMetadata,
+        backend: Inkling2AttentionBackend,
         kv_cache: torch.Tensor,
         q: torch.Tensor,
         rel_logits: torch.Tensor,
@@ -611,9 +602,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_decodes: int,
     ) -> None:
         """FA4 for the requests after the first `num_decodes`."""
-        num_decode_tokens = md.num_decode_tokens if num_decodes else 0
-        nt = md.num_actual_tokens - num_decode_tokens
-        cu_seqlens_q = md.query_start_loc[num_decodes:]
+        num_decode_tokens = backend.num_decode_tokens if num_decodes else 0
+        nt = backend.num_actual_tokens - num_decode_tokens
+        cu_seqlens_q = backend.query_start_loc[num_decodes:]
         if num_decodes:
             cu_seqlens_q = cu_seqlens_q - num_decode_tokens
         key_cache, value_cache = self._split_kv_cache(kv_cache)
@@ -625,10 +616,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 out,
                 lse,
                 rel_logits,
-                block_table=md.block_table[num_decodes:],
-                cache_seqlens=md.seq_lens[num_decodes:],
+                block_table=backend.block_table[num_decodes:],
+                cache_seqlens=backend.seq_lens[num_decodes:],
                 cu_seqlens_q=cu_seqlens_q,
-                max_query_len=md.max_query_len,
+                max_query_len=backend.max_query_len,
                 softmax_scale=self.scaling,
                 window=self.sliding_window if self.is_local else 0,
                 num_splits=1,
@@ -641,10 +632,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             q[:nt],
             key_cache,
             value_cache,
-            block_table=md.block_table[num_decodes:],
-            cache_seqlens=md.seq_lens[num_decodes:],
+            block_table=backend.block_table[num_decodes:],
+            cache_seqlens=backend.seq_lens[num_decodes:],
             cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_q=bucket_max_seqlen_q(md.max_query_len),
+            max_seqlen_q=bucket_max_seqlen_q(backend.max_query_len),
             softmax_scale=self.scaling,
             window_size=self.window_size,
             sheared_bias=rel_logits[: nt + 128],

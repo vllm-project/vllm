@@ -4,17 +4,19 @@
 
 The layer owns its own context loop so it can fuse the per-chunk K/V pack and
 skip re-quantizing an already-quantized query. That is only safe if it feeds the
-prefill backend exactly what `MLACommonBaseImpl._compute_prefill_context`
+prefill backend exactly what `MLACommonBackend._compute_prefill_context`
 would, chunk for chunk.
 """
 
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
 
 import vllm.model_executor.layers.attention.mla_attention as mla_attention
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLACommonBackend,
     MLACommonBaseImpl,
     MLACommonImpl,
     MLACommonPrefillMetadata,
@@ -256,8 +258,9 @@ def test_fused_context_matches_generic_impl(
     )
 
     impl = _ReferenceImpl(kv_b_proj, kv_cache_dtype)
-    ref_out, ref_lse = MLACommonBaseImpl._compute_prefill_context(
-        impl, q, kv_cache, SimpleNamespace(prefill=prefill_ref), k_scale
+    ref_backend = cast(MLACommonBackend, SimpleNamespace(prefill=prefill_ref))
+    ref_out, ref_lse = MLACommonBackend._compute_prefill_context(
+        ref_backend, impl, q, kv_cache, k_scale
     )
 
     assert len(backend_fused.calls) == len(backend_ref.calls)
@@ -331,7 +334,7 @@ _DCP_TOKENS = 48
 
 
 def _run_dcp_context_loop(monkeypatch, *, q_data_type, fused_mla_kv_concat_fn):
-    """Drive `MLACommonImpl._context_parallel_compute_prefill_context` on one
+    """Drive `MLACommonBackend._context_parallel_compute_prefill_context` on one
     chunk with the collective pieces (gather, allgather, reorg) stubbed out."""
     torch.manual_seed(0)
     device = torch.device("cuda")
@@ -375,10 +378,10 @@ def _run_dcp_context_loop(monkeypatch, *, q_data_type, fused_mla_kv_concat_fn):
         max_seq_len=_DCP_TOKENS,
         token_slice=slice(0, 4),
     )
-    backend = _RecordingPrefillBackend()
-    attn_metadata = SimpleNamespace(
+    prefill_backend = _RecordingPrefillBackend()
+    mla_backend = SimpleNamespace(
         prefill=SimpleNamespace(
-            prefill_backend=backend,
+            prefill_backend=prefill_backend,
             chunked_context=SimpleNamespace(
                 workspace=workspace,
                 chunks=[chunk],
@@ -392,16 +395,16 @@ def _run_dcp_context_loop(monkeypatch, *, q_data_type, fused_mla_kv_concat_fn):
     q = torch.randn(
         (4, _NUM_HEADS, _QK_NOPE + _QK_ROPE), dtype=torch.bfloat16, device=device
     )
-    out, lse = MLACommonImpl._context_parallel_compute_prefill_context(
+    out, lse = MLACommonBackend._context_parallel_compute_prefill_context(
+        cast(MLACommonBackend, mla_backend),
         impl,
         q,
         torch.empty(0, device=device),
-        attn_metadata,
         k_scale=torch.ones(1, device=device),
         dcp_world_size=_DCP,
         fused_mla_kv_concat_fn=fused_mla_kv_concat_fn,
     )
-    return backend, out, lse
+    return prefill_backend, out, lse
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])

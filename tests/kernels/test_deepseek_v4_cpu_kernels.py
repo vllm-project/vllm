@@ -1494,15 +1494,13 @@ def test_hc_head_cpu(num_tokens: int, hidden_size: int):
     torch.testing.assert_close(out, ref, atol=5e-2, rtol=1e-2)
 
 
-def test_cpu_swa_builder_decode_step_reads_every_layer_type():
-    """A decode step through the CPU sparse-SWA builder: build() reads a tile
+def test_cpu_swa_backend_decode_step_reads_every_layer_type():
+    """A decode step through the CPU sparse-SWA backend: prepare() reads a tile
     scheduler entry for every DeepSeek-V4 layer type, so the CPU override must
     return all of them (it used to miss c1a/c2a and raise KeyError)."""
     from tests.v1.attention.test_deepseek_v4_swa_visible import BLOCK_SIZE, make_batch
     from tests.v1.attention.utils import create_vllm_config
-    from vllm.models.deepseek_v4.cpu.cpu_mla import (
-        DeepseekV4CPUSparseSWAMetadataBuilder,
-    )
+    from vllm.models.deepseek_v4.cpu.cpu_mla import DeepseekV4CPUSparseSWABackend
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -1522,7 +1520,7 @@ def test_cpu_swa_builder_decode_step_reads_every_layer_type():
         cache_dtype_str="auto",
         model_version="deepseek_v4",
     )
-    builder = DeepseekV4CPUSparseSWAMetadataBuilder(
+    md = DeepseekV4CPUSparseSWABackend(
         kv_cache_spec=spec,
         layer_names=["layer0"],
         vllm_config=vllm_config,
@@ -1532,8 +1530,7 @@ def test_cpu_swa_builder_decode_step_reads_every_layer_type():
     query_start_loc, seq_lens_t, _, slot_mapping, block_table = make_batch(
         seq_lens, query_lens, device
     )
-    md = builder.build(
-        0,
+    md.prepare(
         CommonAttentionMetadata(
             query_start_loc=query_start_loc,
             query_start_loc_cpu=query_start_loc,

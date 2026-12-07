@@ -17,7 +17,7 @@ from vllm.model_executor.layers.attention.attention import get_attention_context
 
 
 def context(wrapper):
-    """`(metadata, MLAAttention, kv_cache, slot_mapping)` of the step."""
+    """`(backend, MLAAttention, kv_cache, slot_mapping)` of the step."""
     return get_attention_context(wrapper.mla_attn.layer_name)
 
 
@@ -47,7 +47,7 @@ def attend(wrapper, q8, kv_cache, md):
     attn = wrapper.mla_attn
     kv = kv_cache.view(current_platform.fp8_dtype())
     n = attn.impl._decode_num_heads
-    return attn.impl.forward_mqa(q8[:, :n], kv, md, attn)
+    return md.forward_mqa(attn, attn.impl, q8[:, :n], kv)
 
 
 def m1c_inputs(wrapper, q, kv_cache, md):

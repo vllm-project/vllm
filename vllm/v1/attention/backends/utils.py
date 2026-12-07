@@ -3,7 +3,7 @@
 import functools
 import math
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, fields
 from typing import (
     TYPE_CHECKING,
@@ -44,8 +44,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionImpl,
-    AttentionMetadata,
+    AttentionImplBase,
     CommonAttentionMetadata,
     subclass_attention_backend,
 )
@@ -56,11 +55,11 @@ PAD_SLOT_ID = -1
 NULL_BLOCK_ID = 0
 
 
-ImplT = TypeVar("ImplT", bound=AttentionImpl)
+ImplT = TypeVar("ImplT", bound=AttentionImplBase)
 
 
 def find_attention_impl_variant(
-    impl: AttentionImpl, impl_cls: type[ImplT]
+    impl: AttentionImplBase, impl_cls: type[ImplT]
 ) -> ImplT | None:
     for variant in impl.get_impl_variants():
         if isinstance(variant, impl_cls):
@@ -516,7 +515,7 @@ class PerLayerParameters:
 
 
 def get_per_layer_parameters(
-    vllm_config: VllmConfig, layer_names: list[str], cls_: type["AttentionImpl"]
+    vllm_config: VllmConfig, layer_names: list[str], cls_: type[AttentionImplBase]
 ) -> dict[str, PerLayerParameters]:
     """Scan layers in `layer_names` and determine some hyperparameters
     to use during `plan`.
@@ -696,7 +695,7 @@ def make_local_attention_virtual_batches(
     attn_chunk_size: int,
     common_attn_metadata: CommonAttentionMetadata,
     block_size: int = 0,
-) -> tuple[CommonAttentionMetadata, Callable[[torch.Tensor], torch.Tensor]]:
+) -> CommonAttentionMetadata:
     query_start_loc_np = common_attn_metadata.query_start_loc_cpu.numpy()
     with gpu_sync_allowed():
         # TODO see https://github.com/vllm-project/vllm/pull/31852
@@ -811,11 +810,9 @@ def make_local_attention_virtual_batches(
     batch_indices_torch = async_tensor_h2d(batch_indices, device=device)
     block_indices_torch = async_tensor_h2d(block_indices, device=device)
 
-    # Save as a lambda so we can return this for update_block_table
-    make_block_table = lambda block_table: block_table[
-        batch_indices_torch, block_indices_torch
-    ].view(virtual_batches, -1)
-    block_table_local = make_block_table(block_table)
+    block_table_local = block_table[batch_indices_torch, block_indices_torch].view(
+        virtual_batches, -1
+    )
 
     query_start_loc_cpu = torch.from_numpy(cu_seqlens_q_local)
     seq_lens_cpu = torch.from_numpy(seqlens_k_local)
@@ -833,7 +830,7 @@ def make_local_attention_virtual_batches(
         slot_mapping=common_attn_metadata.slot_mapping,
         causal=True,
         seq_lens_cpu_upper_bound=seq_lens_cpu,
-    ), make_block_table
+    )
 
 
 def make_kv_sharing_fast_prefill_common_attn_metadata(
@@ -1149,48 +1146,47 @@ def create_fast_prefill_custom_backend(
     prefix: str,
     underlying_attn_backend: type[AttentionBackend],
 ) -> type[AttentionBackend]:
-    underlying_builder = underlying_attn_backend.get_builder_cls()
-
-    class FastPrefillAttentionBuilder(underlying_builder):
-        def build(
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        underlying_attn_backend.prepare(
             self,
-            common_prefix_len: int,
-            common_attn_metadata: CommonAttentionMetadata,
-            fast_build: bool = False,
-        ) -> AttentionMetadata:
-            new_common_attn_metadata = (
-                make_kv_sharing_fast_prefill_common_attn_metadata(common_attn_metadata)
-            )
-            metadata = super().build(
-                common_prefix_len, new_common_attn_metadata, fast_build
-            )
+            make_kv_sharing_fast_prefill_common_attn_metadata(common_attn_metadata),
+            for_cudagraph_capture,
+            **kwargs,
+        )
+        entry = self.forward_context_entry
+        if entry is not self:
+            self.attn_metadata = _with_fast_prefill_fields(entry, common_attn_metadata)
+            return
+        self.logits_indices_padded = common_attn_metadata.logits_indices_padded
+        self.num_logits_indices = common_attn_metadata.num_logits_indices
 
-            class KVSharingFastPrefillAttentionMetadata(
-                metadata.__class__,
-                KVSharingFastPrefillMetadata,
-            ):
-                def __init__(self, metadata, common_attn_metadata):
-                    # Shallow copy all fields in metadata cls
-                    for _field in fields(metadata.__class__):
-                        setattr(self, _field.name, getattr(metadata, _field.name))
-
-                    self.logits_indices_padded = (
-                        common_attn_metadata.logits_indices_padded
-                    )
-                    self.num_logits_indices = common_attn_metadata.num_logits_indices
-                    self._attention_backend_variant = getattr(
-                        metadata, "_attention_backend_variant", 0
-                    )
-
-            return KVSharingFastPrefillAttentionMetadata(metadata, common_attn_metadata)
-
-    attn_backend = subclass_attention_backend(
-        name_prefix=prefix,
-        attention_backend_cls=underlying_attn_backend,
-        builder_cls=FastPrefillAttentionBuilder,
+    return subclass_attention_backend(
+        prefix, underlying_attn_backend, {"prepare": prepare}
     )
 
-    return attn_backend
+
+def _with_fast_prefill_fields(
+    metadata, common_attn_metadata: CommonAttentionMetadata
+) -> KVSharingFastPrefillMetadata:
+    """A copy of a legacy backend's metadata with the fast prefill fields, which
+    slotted metadata classes cannot hold."""
+
+    class KVSharingFastPrefillAttentionMetadata(
+        metadata.__class__,
+        KVSharingFastPrefillMetadata,
+    ):
+        def __init__(self, metadata, common_attn_metadata):
+            for _field in fields(metadata.__class__):
+                setattr(self, _field.name, getattr(metadata, _field.name))
+            self.logits_indices_padded = common_attn_metadata.logits_indices_padded
+            self.num_logits_indices = common_attn_metadata.num_logits_indices
+
+    return KVSharingFastPrefillAttentionMetadata(metadata, common_attn_metadata)
 
 
 def compute_causal_conv1d_metadata(

@@ -7,13 +7,13 @@ still builds the attention metadata on the host, which refreshes the persistent
 buffers the graph reads. For small decode batches that build costs about as
 much as the replay. `AttnMetadataCudaGraphs` records, during CUDA graph
 capture, the build of every uniform decode batch shape that a FULL decode graph
-serves, and replays it on the steps of that shape, returning the metadata
-objects captured with it. A step of a shape without a recording builds its
+serves, and replays it on the steps of that shape, restoring the backend
+instances' step state captured with it. A step of a shape without a recording builds its
 metadata eagerly.
 
 The specialized decode records the builds of its FlashInfer backends; SM80 and
 SM90 record those of their own SWA and indexer backends and of the stock
-FlashMLA and indexer builders they keep (`DeepseekV41MetadataGraphModelState`).
+FlashMLA and indexer backends they keep (`DeepseekV41MetadataGraphModelState`).
 """
 
 from collections.abc import Callable, Sequence
@@ -29,17 +29,21 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_shapes,
 )
 from vllm.logger import init_logger
-from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
+from vllm.models.deepseek_v41.compressor import CompressorBackend
 from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
-    DeepseekSparseSWAFlashInferMetadataBuilder,
-    DeepseekV4FlashInferSparseMLAMetadataBuilder,
+    DeepseekSparseSWAFlashInferBackend,
+    DeepseekV4FlashInferMLASparseBackend,
 )
-from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadataBuilder
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4FlashMLABackend,
+    FlashMLAMegaAttnBackend,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import current_stream
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadataBuilder
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
 from vllm.v1.attention.backends.mla.sparse_indexer import (
-    DeepseekV41SparseIndexerMetadataBuilder,
+    DeepseekV41SparseIndexerBackend,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
@@ -48,44 +52,48 @@ logger = init_logger(__name__)
 
 
 @cache
-def _recordable_builders() -> frozenset[type]:
-    """Builders whose build() of a uniform decode batch launches only
+def _recordable_backends() -> frozenset[type[AttentionBackend]]:
+    """Backends whose prepare() of a uniform decode batch launches only
     capture-safe work (no device-to-host reads, no pageable host-to-device
     copies) into persistent buffers, with host arguments set by the batch shape.
 
-    The SM80 and SM90 builders are imported here, not at module load: their
+    The SM80 and SM90 backends are imported here, not at module load: their
     modules load CuTe DSL kernels, which need `cuda.bindings` and `cutlass`.
     """
-    from ..ampere.attention import AmpereSWAMetadataBuilder
-    from ..ampere.indexer_metadata import AmpereIndexerMetadataBuilder
-    from ..hopper.attention import HopperSWAMetadataBuilder
-    from ..hopper.indexer_metadata import HopperIndexerMetadataBuilder
+    from ..ampere.attention import AmpereSparseMLABackend, AmpereSWABackend
+    from ..ampere.indexer_metadata import AmpereIndexerBackend
+    from ..hopper.attention import HopperSWABackend
+    from ..hopper.indexer_metadata import HopperIndexerBackend
 
     return frozenset(
         {
-            AmpereIndexerMetadataBuilder,
-            AmpereSWAMetadataBuilder,
-            CompressorMetadataBuilder,
-            DeepseekSparseSWAFlashInferMetadataBuilder,
-            DeepseekV32IndexerMetadataBuilder,
-            DeepseekV41SparseIndexerMetadataBuilder,
-            DeepseekV4FlashInferSparseMLAMetadataBuilder,
-            DeepseekV4FlashMLAMetadataBuilder,
-            HopperIndexerMetadataBuilder,
-            HopperSWAMetadataBuilder,
+            AmpereIndexerBackend,
+            AmpereSparseMLABackend,
+            AmpereSWABackend,
+            CompressorBackend,
+            DeepseekSparseSWAFlashInferBackend,
+            DeepseekV41IndexerBackend,
+            DeepseekV41SparseIndexerBackend,
+            DeepseekV4FlashInferMLASparseBackend,
+            DeepseekV4FlashMLABackend,
+            FlashMLAMegaAttnBackend,
+            HopperIndexerBackend,
+            HopperSWABackend,
         }
     )
 
 
-# Recordable builders that only read their block table: on a table that other
-# builders clamp in place, they build on branches of their own once those have.
-_BLOCK_TABLE_READERS = frozenset({DeepseekV41SparseIndexerMetadataBuilder})
+# Recordable backends that only read their block table: on a table that other
+# backends clamp in place, they build on branches of their own once those have.
+_BLOCK_TABLE_READERS = frozenset({DeepseekV41SparseIndexerBackend})
 
 GraphKey = tuple[int, int, int, int]
 # A metadata build branch: (KV-cache group index, attention group) pairs.
 Branch = list[tuple[int, AttentionGroup]]
 # Builds the metadata of the attention groups it is given.
-BuildFn = Callable[[list[list[AttentionGroup]]], dict[str, Any]]
+BuildFn = Callable[[list[list[AttentionGroup]]], dict[str, AttentionBackend]]
+# The step state a recorded build left on each backend instance.
+InstanceStates = list[tuple[AttentionBackend, dict[str, Any]]]
 
 
 class AttnMetadataCudaGraphs:
@@ -94,14 +102,19 @@ class AttnMetadataCudaGraphs:
 
     Each key is built once eagerly, warming lazy allocations, kernel
     compilation and per-stream library state, then recorded with the metadata
-    it returns. The graphs write the builders' buffers at their capture-time
-    addresses: every capture releases and records them again.
+    it returns and the step state it leaves on the backend instances, which
+    later builds overwrite and a replay restores. The graphs write the
+    backends' buffers at their capture-time addresses: every capture releases
+    and records them again.
     """
 
     def __init__(self, vllm_config: VllmConfig, decode_query_len: int) -> None:
         self._vllm_config = vllm_config
         self._decode_query_len = decode_query_len
-        self._graphs: dict[GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any]]] = {}
+        self._graphs: dict[
+            GraphKey,
+            tuple[torch.cuda.CUDAGraph, dict[str, AttentionBackend], InstanceStates],
+        ] = {}
         self._side_streams: list[torch.cuda.Stream] = []
         self._recordable: bool | None = None
 
@@ -163,10 +176,10 @@ class AttnMetadataCudaGraphs:
         return keys[::-1]
 
     def can_record(self, attn_groups: list[list[AttentionGroup]]) -> bool:
-        """Whether every metadata builder of `attn_groups` is recordable."""
+        """Whether every backend of `attn_groups` is recordable."""
         if self._recordable is None:
             self._recordable = all(
-                type(group.get_metadata_builder()) in _recordable_builders()
+                type(group.instances[0]) in _recordable_backends()
                 for groups in attn_groups
                 for group in groups
             )
@@ -178,9 +191,9 @@ class AttnMetadataCudaGraphs:
         attn_groups: list[list[AttentionGroup]],
         block_tables: Sequence[torch.Tensor],
         build_fn: BuildFn,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         """Record the build of `key` in the global CUDA graph pool, which the
-        FULL forward graphs and memory profiling use; returns its metadata."""
+        FULL forward graphs and memory profiling use; returns its backends."""
         self._forked_build(attn_groups, block_tables, build_fn)
         graph = torch.cuda.CUDAGraph()
         with (
@@ -189,12 +202,14 @@ class AttnMetadataCudaGraphs:
             ) as pool,
             torch.cuda.graph(graph, pool),
         ):
-            attn_metadata = self._forked_build(attn_groups, block_tables, build_fn)
-        self._graphs[key] = (graph, attn_metadata)
-        return attn_metadata
+            attn_backends = self._forked_build(attn_groups, block_tables, build_fn)
+        instances = {id(backend): backend for backend in attn_backends.values()}
+        states = [(backend, dict(vars(backend))) for backend in instances.values()]
+        self._graphs[key] = (graph, attn_backends, states)
+        return attn_backends
 
-    def replay(self, key: GraphKey) -> dict[str, Any] | None:
-        """Replay the build of `key` and return its metadata, or None if the
+    def replay(self, key: GraphKey) -> dict[str, AttentionBackend] | None:
+        """Replay the build of `key` and return its backends, or None if the
         key was not recorded."""
         entry = self._graphs.get(key)
         if entry is None:
@@ -203,20 +218,22 @@ class AttnMetadataCudaGraphs:
                 "attention-metadata build; building it eagerly."
             )
             return None
-        graph, attn_metadata = entry
+        graph, attn_backends, states = entry
         graph.replay()
-        return attn_metadata
+        for instance, state in states:
+            vars(instance).update(state)
+        return attn_backends
 
     def _forked_build(
         self,
         attn_groups: list[list[AttentionGroup]],
         block_tables: Sequence[torch.Tensor],
         build_fn: BuildFn,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         """Build the attention groups as concurrent branches on side streams.
 
         The groups share only read-only inputs, with two exceptions. The sparse
-        MLA and compressor builders clamp their block table in place, so the
+        MLA and compressor backends clamp their block table in place, so the
         groups of one block table storage build on one branch, in serial order;
         the groups that only read the table (`_BLOCK_TABLE_READERS`) then
         build on branches of their own, each started after that branch. And
@@ -231,7 +248,7 @@ class AttnMetadataCudaGraphs:
                 storage = block_tables[i].untyped_storage().data_ptr()
                 writers, readers = tables.setdefault(storage, ([], []))
                 for group in groups:
-                    reads = type(group.get_metadata_builder()) in _BLOCK_TABLE_READERS
+                    reads = type(group.instances[0]) in _BLOCK_TABLE_READERS
                     (readers if reads else writers).append((i, group))
         # Each branch with the index of the branch it starts after, if any.
         branches: list[tuple[Branch, int | None]] = []
@@ -248,7 +265,7 @@ class AttnMetadataCudaGraphs:
         while len(self._side_streams) < len(branches):
             self._side_streams.append(torch.cuda.Stream())
         main_stream = current_stream()
-        built: dict[str, Any] = {}
+        built: dict[str, AttentionBackend] = {}
         for stream, (branch, after) in zip(self._side_streams, branches):
             stream.wait_stream(
                 main_stream if after is None else self._side_streams[after]

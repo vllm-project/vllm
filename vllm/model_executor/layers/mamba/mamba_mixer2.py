@@ -72,8 +72,8 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -794,22 +794,22 @@ class MambaMixer2(MambaBase, PluggableLayer):
         )
 
         forward_context = get_forward_context()
-        # attn_metadata contains metadata necessary for the mamba2 triton
+        # The backend instance holds the step state necessary for the mamba2 triton
         # kernels to operate in continuous batching and in chunked prefill
         # modes; they are computed at top-level model forward since they
         # stay the same and reused for all mamba layers in the same iteration
-        attn_metadata_raw = forward_context.attn_metadata
+        attn_backends = forward_context.attn_backends
 
         assert self.cache_config is not None
         use_spec_decode = self.num_spec > 0
         ring_start = prev_num_accepted = None
 
-        attn_metadata: AttentionMetadata | None = None
-        if attn_metadata_raw is not None:
-            assert isinstance(attn_metadata_raw, dict)
-            attn_metadata = attn_metadata_raw.get(self.prefix)
-        if attn_metadata is not None:
-            assert isinstance(attn_metadata, Mamba2AttentionMetadata)
+        backend: AttentionBackend | None = None
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            backend = attn_backends.get(self.prefix)
+        if backend is not None:
+            assert isinstance(backend, Mamba2AttentionBackend)
             # conv_state must be (..., dim, width-1) for the conv kernels.
             # DS layout stores it that way directly; SD layout needs a
             # transpose (which keeps dim contiguous via stride tricks).
@@ -826,24 +826,24 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     prev_num_accepted = self._replayssm_prev_num_accepted
             else:
                 x_cache = dt_cache = B_cache = None
-            has_initial_states_p = attn_metadata.has_initial_states_p
-            prep_initial_states = attn_metadata.prep_initial_states
-            chunk_size = attn_metadata.chunk_size
-            seq_idx_p = attn_metadata.seq_idx_p
-            query_start_loc_p = attn_metadata.query_start_loc_p
-            cu_chunk_seqlen_p = attn_metadata.cu_chunk_seqlen_p
-            last_chunk_indices_p = attn_metadata.last_chunk_indices_p
-            state_indices_tensor_p = attn_metadata.state_indices_tensor_p
-            state_indices_tensor_d = attn_metadata.state_indices_tensor_d
-            replayssm_state_indices_d = attn_metadata.replayssm_state_indices_d
-            num_accepted_tokens = attn_metadata.num_accepted_tokens
-            query_start_loc_d = attn_metadata.query_start_loc_d
-            num_decodes = attn_metadata.num_decodes
-            num_decode_tokens = attn_metadata.num_decode_tokens
-            checkpoint_chunk_idx = attn_metadata.checkpoint_chunk_idx
-            checkpoint_meta = attn_metadata.checkpoint_meta
+            has_initial_states_p = backend.has_initial_states_p
+            prep_initial_states = backend.prep_initial_states
+            chunk_size = backend.chunk_size
+            seq_idx_p = backend.seq_idx_p
+            query_start_loc_p = backend.query_start_loc_p
+            cu_chunk_seqlen_p = backend.cu_chunk_seqlen_p
+            last_chunk_indices_p = backend.last_chunk_indices_p
+            state_indices_tensor_p = backend.state_indices_tensor_p
+            state_indices_tensor_d = backend.state_indices_tensor_d
+            replayssm_state_indices_d = backend.replayssm_state_indices_d
+            num_accepted_tokens = backend.num_accepted_tokens
+            query_start_loc_d = backend.query_start_loc_d
+            num_decodes = backend.num_decodes
+            num_decode_tokens = backend.num_decode_tokens
+            checkpoint_chunk_idx = backend.checkpoint_chunk_idx
+            checkpoint_meta = backend.checkpoint_meta
 
-        if attn_metadata is None:
+        if backend is None:
             # V1 profile run -- warm up SSD kernels so that autotuning
             # completes before SSM cache allocation.
             self._warmup_ssd_kernels(projected_states)
@@ -853,8 +853,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
             hidden_states, _B, _C = self.split_hidden_states_B_C_fn(hidden_states_B_C)
             return hidden_states
 
-        num_prefills = attn_metadata.num_prefills
-        num_prefill_tokens = attn_metadata.num_prefill_tokens
+        num_prefills = backend.num_prefills
+        num_prefill_tokens = backend.num_prefill_tokens
         has_prefill = num_prefills > 0
         has_decode = num_decodes > 0
         num_actual_tokens = num_prefill_tokens + num_decode_tokens
@@ -896,7 +896,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 conv_states=conv_state,
                 has_initial_state=has_initial_states_p,
                 cache_indices=state_indices_tensor_p,
-                metadata=attn_metadata,
+                metadata=backend,
                 query_start_loc=query_start_loc_p,
             ).transpose(0, 1)[:num_prefill_tokens]
 
@@ -1058,7 +1058,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 if self.mamba_config.backend == MambaBackendEnum.FLASHINFER:
                     assert ring_start is not None
                     assert prev_num_accepted is not None
-                    assert attn_metadata.replayssm_scratch is not None
+                    assert backend.replayssm_scratch is not None
                     fi_cu_seqlens = query_start_loc_d
                     fi_max_seqlen = None
                     if use_spec_decode:
@@ -1105,7 +1105,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         dt_bias=dt_bias,
                         dt_softplus=True,
                         state_batch_indices=replayssm_state_indices_d,
-                        scratch=attn_metadata.replayssm_scratch,
+                        scratch=backend.replayssm_scratch,
                         enable_stochastic_rounding=(
                             self.mamba_config.enable_stochastic_rounding
                         ),
@@ -1144,19 +1144,19 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     )
                 else:
                     assert ring_start is not None
-                    assert attn_metadata.write_pos_d is not None
-                    assert attn_metadata.is_flush_d is not None
+                    assert backend.write_pos_d is not None
+                    assert backend.is_flush_d is not None
                     if self._plans_replayssm_decode:
                         # Plan this step once per cache group: every layer of
                         # the group reads the same write_pos/is_flush rows.
                         plan_replayssm_decode(
                             ring_start,
                             state_indices_tensor_d,
-                            attn_metadata.write_pos_d,
-                            attn_metadata.is_flush_d,
+                            backend.write_pos_d,
+                            backend.is_flush_d,
                             buffer_len=self.replayssm_buffer_len,
-                            seq_lens=attn_metadata.replayssm_seq_lens_d,
-                            align_block_size=attn_metadata.replayssm_align_block_size,
+                            seq_lens=backend.replayssm_seq_lens_d,
+                            align_block_size=backend.replayssm_align_block_size,
                         )
                     selective_state_update_replayssm_output_only(
                         ssm_state,
@@ -1171,9 +1171,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         x_cache=x_cache,
                         dt_cache=dt_cache,
                         B_cache=B_cache,
-                        bc_pre=attn_metadata.bc_pre_scratch,
-                        write_pos=attn_metadata.write_pos_d,
-                        is_flush=attn_metadata.is_flush_d,
+                        bc_pre=backend.bc_pre_scratch,
+                        write_pos=backend.write_pos_d,
+                        is_flush=backend.is_flush_d,
                         max_cache_len=self.replayssm_buffer_len,
                         state_batch_indices=state_indices_tensor_d,
                         out=preallocated_ssm_out_d,

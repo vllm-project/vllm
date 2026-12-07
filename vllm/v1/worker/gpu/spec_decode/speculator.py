@@ -4,7 +4,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -19,6 +19,7 @@ from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.watermarking import create_watermarker
@@ -28,9 +29,9 @@ from vllm.v1.watermarking.spec_decode import (
     create_speculative_draft_watermarker,
 )
 from vllm.v1.worker.gpu.attn_utils import (
-    build_attn_metadata,
     build_slot_mappings_by_layer,
     init_attn_backend,
+    prepare_attn_backends,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -48,7 +49,7 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
-    groups_with_metadata_builders,
+    groups_with_instances,
 )
 
 if TYPE_CHECKING:
@@ -100,7 +101,7 @@ class BaseSpeculator(ABC):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         # [num_tokens, hidden_size]
         last_hidden_states: torch.Tensor,
@@ -440,21 +441,21 @@ class DraftModelSpeculator(BaseSpeculator):
         self.target_attn_groups = target_attn_groups
         self._configure_decode_metadata_update()
 
-    def _build_drafter_attn_metadata(
+    def _prepare_drafter_attn_backends(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         cg_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         for_capture: bool = False,
-    ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
-        """Attention metadata and slot mappings for draft prefill on the target
-        batch: the target forward's when reusable, else rebuilt on the draft
-        builders from the block tables and slot mappings the target prepared.
+    ) -> tuple[dict[str, AttentionBackend], dict[str, torch.Tensor]]:
+        """Attention backends and slot mappings for draft prefill on the target
+        batch: the target forward's when reusable, else prepared on the draft
+        groups from the block tables and slot mappings the target prepared.
         Must run before draft decode steps overwrite the slot mappings.
         """
         if self.can_reuse_target_attn_metadata:
-            return attn_metadata, slot_mappings
+            return attn_backends, slot_mappings
         block_tables = tuple(
             block_table[: input_batch.num_reqs_after_padding]
             for block_table in self.block_tables.input_block_tables
@@ -462,7 +463,7 @@ class DraftModelSpeculator(BaseSpeculator):
         target_slot_mappings = self.block_tables.slot_mappings[
             :, : input_batch.num_tokens_after_padding
         ]
-        attn_metadata = self.model_state.prepare_attn(
+        attn_backends = self.model_state.prepare_attn(
             input_batch,
             cg_mode,
             block_tables,
@@ -471,7 +472,7 @@ class DraftModelSpeculator(BaseSpeculator):
             self.kv_cache_config,
             for_capture=for_capture,
         )
-        return attn_metadata, build_slot_mappings_by_layer(
+        return attn_backends, build_slot_mappings_by_layer(
             target_slot_mappings, self.kv_cache_config
         )
 
@@ -480,8 +481,8 @@ class DraftModelSpeculator(BaseSpeculator):
             {
                 attn_group.backend.get_name()
                 for attn_groups in self.attn_groups
-                for attn_group in groups_with_metadata_builders(attn_groups)
-                if not attn_group.supports_draft_decode_metadata_update
+                for attn_group in groups_with_instances(attn_groups)
+                if not attn_group.supports_draft_decode_update
             }
         )
         self.supports_decode_metadata_update = not unsupported_backends
@@ -492,7 +493,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 ", ".join(unsupported_backends),
             )
 
-    def _build_attn_metadata(
+    def _prepare_attn_backends(
         self,
         num_reqs: int,
         batch_desc: BatchExecutionDescriptor,
@@ -502,7 +503,7 @@ class DraftModelSpeculator(BaseSpeculator):
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
         slot_mappings: torch.Tensor | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, AttentionBackend] | None:
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         # A FULL graph replays a captured shape whose padded requests each hold
         # a full query width, so attention must see the padded token count.
@@ -545,7 +546,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=self.attn_groups,
             num_reqs=num_reqs_padded,
             num_tokens=num_tokens,
@@ -560,7 +561,11 @@ class DraftModelSpeculator(BaseSpeculator):
                 if dcp_local_seq_lens is None
                 else dcp_local_seq_lens[:num_reqs_padded]
             ),
-            max_seq_len=min(self.draft_max_seq_len, self.max_model_len),
+            # A FULL replay runs kernels captured with max_model_len (see
+            # capture), so its metadata must be built for the same length.
+            max_seq_len=self.max_model_len
+            if batch_desc.cg_mode == CUDAGraphMode.FULL
+            else min(self.draft_max_seq_len, self.max_model_len),
             block_tables=block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=self.kv_cache_config,
@@ -569,7 +574,7 @@ class DraftModelSpeculator(BaseSpeculator):
             positions=self.input_buffers.positions[:num_tokens],
             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
         )
-        return attn_metadata
+        return attn_backends
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         """Dtype and fill for the cached proposal distribution.
@@ -764,7 +769,7 @@ class DraftModelSpeculator(BaseSpeculator):
             eager=False,
         ), num_batch_tokens
 
-    def _build_uniform_attn_metadata(
+    def _prepare_uniform_attn_backends(
         self,
         batch_desc: BatchExecutionDescriptor,
         num_reqs: int,
@@ -773,9 +778,9 @@ class DraftModelSpeculator(BaseSpeculator):
         step: int,
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, AttentionBackend] | None:
         query_start_loc_np = self.arange_np[: num_reqs + 1] * num_query_per_req
-        return self._build_attn_metadata(
+        return self._prepare_attn_backends(
             num_reqs=num_reqs,
             batch_desc=batch_desc,
             query_start_loc_np=query_start_loc_np,
@@ -785,9 +790,7 @@ class DraftModelSpeculator(BaseSpeculator):
             dcp_local_seq_lens=dcp_local_seq_lens,
         )
 
-    def _update_draft_decode_metadata(
-        self, attn_metadata: dict[str, Any], num_reqs: int
-    ) -> None:
+    def _update_draft_decode(self, num_reqs: int) -> None:
         if self.block_tables.cp_size > 1:
             prepare_dcp_local_seq_lens(
                 self.input_buffers.dcp_local_seq_lens,
@@ -798,8 +801,8 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_interleave,
             )
         for groups in self.attn_groups:
-            for group in groups:
-                group.update_draft_decode_metadata(attn_metadata)
+            for group in groups_with_instances(groups):
+                group.update_draft_decode()
 
     def _map_kernel_block_tables(self) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""

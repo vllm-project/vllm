@@ -105,7 +105,7 @@ from .stock import (
     StockPageTopK,
     StockSparseDecode,
     _finalize_moe_output,
-    _indexer_metadata,
+    _indexer_backend,
 )
 
 if TYPE_CHECKING:
@@ -945,15 +945,15 @@ class KernelContext:
         """int32 [rows, max_pages]: row t's request's block-table row (logical
         KV page -> physical page), from the main attention metadata; once per
         block table and step."""
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        decode = attn_metadata[attn.layer_name].decode  # type: ignore[attr-defined]
+        attn_backends = get_forward_context().attn_backends
+        assert isinstance(attn_backends, dict)
+        decode = attn_backends[attn.layer_name].decode  # type: ignore[attr-defined]
         block_table = decode.block_table
         key = block_table.data_ptr()
         cached = self._page_rows.get(key)
         if cached is not None and cached.shape[0] == rows:
             return cached
-        query_len = _indexer_metadata(attn).decode.decode_query_len
+        query_len = _indexer_backend(attn).decode.decode_query_len
         assert self.row_ids is not None
         req = (self.row_ids[:rows] // query_len).clamp_(max=block_table.shape[0] - 1)
         page_rows = block_table.index_select(0, req).to(torch.int32)
@@ -1161,20 +1161,20 @@ class KernelIndexScore(_KernelStage, IndexScoreStage):
 
     def run(self, attn, index_q: torch.Tensor) -> torch.Tensor:
         impl = attn.indexer.impl
-        md = _indexer_metadata(attn)
-        d = md.decode
-        nd = md.num_decode_tokens
+        indexer_backend = _indexer_backend(attn)
+        d = indexer_backend.decode
+        nd = indexer_backend.num_decode_tokens
         scorer = self.ctx.index_score
         if (
             scorer is None
             or d is None
-            or nd != md.num_actual_tokens
+            or nd != indexer_backend.num_actual_tokens
             or d.max_decode_query_len != scorer.max_decode_query_len
             or impl.num_index_heads != scorer.num_index_heads
             or index_q.dtype != torch.float8_e4m3fn
         ):
             return self.stock.run(attn, index_q)
-        unified_scores = md.unified_scores
+        unified_scores = indexer_backend.unified_scores
         assert unified_scores is not None
         scorer(
             index_q[:nd].view(-1, impl.num_index_heads, impl.index_head_dim),
@@ -1202,10 +1202,10 @@ class KernelPageTopKLogical(_KernelStage, PageTopKStage):
     ) -> None:
         """Top-16 pages of `scores` into `table` [Hidx, rows, >= 16]:
         physical page ids (`page_rows`) or logical block ids."""
-        md = _indexer_metadata(attn)
+        indexer_backend = _indexer_backend(attn)
         rows = table.shape[1]
         assert self.ctx.page_topk is not None
-        n_valid = md.topk_num_valid_pages
+        n_valid = indexer_backend.topk_num_valid_pages
         assert n_valid is not None
         if physical:
             page_rows = self.ctx.page_rows(attn, rows)
@@ -1221,8 +1221,8 @@ class KernelPageTopKLogical(_KernelStage, PageTopKStage):
             )
 
     def run(self, attn, scores: torch.Tensor) -> torch.Tensor:
-        md = _indexer_metadata(attn)
-        rows = md.num_actual_tokens
+        indexer_backend = _indexer_backend(attn)
+        rows = indexer_backend.num_actual_tokens
         buf = attn.indexer.impl.topk_indices_buffer
         assert buf is not None
         self.select_pages(attn, scores, buf[:rows].transpose(0, 1), physical=False)
@@ -1242,7 +1242,7 @@ class KernelPageTopK(KernelPageTopKLogical):
         if lk is None or lk.sparse is None:
             return super().run(attn, scores)
         assert lk.table is not None
-        rows = _indexer_metadata(attn).num_actual_tokens
+        rows = _indexer_backend(attn).num_actual_tokens
         table = lk.table[:, :rows]
         self.select_pages(attn, scores, table, physical=True)
         return table

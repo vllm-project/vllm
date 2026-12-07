@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.attention.utils import make_mamba_step_state
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
@@ -15,7 +16,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
 if not current_platform.is_cuda_alike():
@@ -55,7 +56,8 @@ def _forward(layer, vllm_config, hidden, num_decodes, prefill_lens, slots, ckpt)
         qsl_p.to(torch.int32), device=device
     )
     num_prefills = len(prefill_lens)
-    metadata = ShortConvAttentionMetadata(
+    metadata = make_mamba_step_state(
+        ShortConvAttentionBackend,
         num_prefills=num_prefills,
         num_prefill_tokens=sum(prefill_lens),
         num_decodes=num_decodes,

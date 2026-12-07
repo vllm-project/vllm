@@ -43,7 +43,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import (
     get_supported_kv_cache_layouts,
@@ -93,22 +93,22 @@ class AttentionQuantPatternModel(torch.nn.Module):
 
         self.block_size = block_size
 
-        # Initialize attn MetadataBuilder (match Attention.get_kv_cache_config)
-        self.builder = self.attn.attn_backend.get_builder_cls()(
-            kv_cache_spec=AttentionSpec(
+        # Initialize the backend instance (match Attention.get_kv_cache_config)
+        self.backend = self.attn.attn_backend(
+            AttentionSpec(
                 block_size=self.block_size,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
                 dtype=self.attn.kv_cache_torch_dtype,
                 kv_quant_mode=get_kv_quant_mode(self.attn.kv_cache_dtype),
             ),
-            layer_names=[self.attn.layer_name],
-            vllm_config=self.vllm_config,
-            device=self.device,
+            [self.attn.layer_name],
+            self.vllm_config,
+            self.device,
         )
 
-    def build_attn_metadata(self, batch_size: int) -> AttentionMetadata:
-        """Initialize attention metadata."""
+    def prepare_attn_backends(self, batch_size: int) -> dict[str, AttentionBackend]:
+        """Prepare the attention backend for a decode batch."""
         # TODO (Rohan138) reuse utils from vllm/v1/worker/gpu/attn_utils.py
 
         # Create common attn metadata
@@ -148,12 +148,8 @@ class AttentionQuantPatternModel(torch.nn.Module):
 
         self.attn.kv_cache = kv_cache
 
-        # Build attn metadata
-        self.attn_metadata = self.builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
-        return self.attn_metadata
+        self.backend.prepare(common_attn_metadata)
+        return {self.attn.layer_name: self.backend}
 
 
 class TestAttentionFp8StaticQuantPatternModel(AttentionQuantPatternModel):
@@ -376,7 +372,7 @@ def test_attention_quant_pattern(
     vllm_config_unfused = copy.deepcopy(vllm_config)
     with (
         set_current_vllm_config(vllm_config_unfused),
-        set_forward_context(attn_metadata=None, vllm_config=vllm_config_unfused),
+        set_forward_context(attn_backends=None, vllm_config=vllm_config_unfused),
     ):
         model_unfused = model_class(
             num_qo_heads=num_qo_heads,
@@ -390,7 +386,7 @@ def test_attention_quant_pattern(
         result_unfused_0 = model_unfused(q, k, v)  # noqa: F841  HACK: See #131044
 
         forward_ctx = get_forward_context()
-        forward_ctx.attn_metadata = model_unfused.build_attn_metadata(batch_size)
+        forward_ctx.attn_backends = model_unfused.prepare_attn_backends(batch_size)
 
         # Run model directly without fusion
         # Still compile so query QuantFP8 has closer numerics
@@ -403,7 +399,7 @@ def test_attention_quant_pattern(
     )
     with (
         set_current_vllm_config(vllm_config),
-        set_forward_context(attn_metadata=None, vllm_config=vllm_config),
+        set_forward_context(attn_backends=None, vllm_config=vllm_config),
     ):
         model_fused = model_class(
             num_qo_heads=num_qo_heads,
@@ -417,7 +413,7 @@ def test_attention_quant_pattern(
         model_fused = model_fused.to(device)
 
         forward_ctx = get_forward_context()
-        forward_ctx.attn_metadata = model_fused.build_attn_metadata(batch_size)
+        forward_ctx.attn_backends = model_fused.prepare_attn_backends(batch_size)
 
         # Create test backend with fusion passes enabled
         noop_pass = NoOpEliminationPass(vllm_config)

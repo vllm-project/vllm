@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM120 implementation variant for `FLASHINFER_MLA_SPARSE_SM120`."""
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -10,15 +10,9 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
 )
-from vllm.v1.attention.backend import AttentionLayer, AttentionType
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
-    FlashInferMLASparseMetadata,
     _get_workspace_buffer,
-)
-from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
-from vllm.v1.attention.backends.mla.sparse_utils import (
-    flat_kv_row_view,
-    triton_convert_req_index_to_global_index,
 )
 
 if TYPE_CHECKING:
@@ -31,7 +25,7 @@ def _kv_scale_format_for_model(model_type: str | None) -> str:
     return "pow2_fp32"
 
 
-class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
+class FlashInferMLASparseSM120Impl(SparseMLACommonImpl):
     """SM120 FlashInfer sparse-MLA implementation."""
 
     is_sparse = True
@@ -116,111 +110,6 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
 
         self.supports_quant_query_input = False
         self._workspace_buffer: torch.Tensor | None = None
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: FlashInferMLASparseMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if isinstance(q, tuple):
-            q = torch.cat(q, dim=-1)
-
-        num_actual_toks = q.shape[0]
-
-        assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[:num_actual_toks]
-        index_group = self.index_group
-        if isinstance(index_group, HiSparseMLAIndexGroup):
-            num_decode_tokens = attn_metadata.num_decode_tokens
-            physical_kv_cache = index_group.physical_kv_cache(self.index_group_index)
-            if (
-                num_decode_tokens == num_actual_toks
-                or index_group.cache(self.index_group_index).all_context_pages_resident
-            ):
-                topk_indices_physical = cast(
-                    torch.Tensor,
-                    index_group.convert_logical_to_physical_topk(
-                        self.index_group_index,
-                        topk_indices,
-                        attn_metadata,
-                        block_stride_rows=None,
-                        return_valid_counts=False,
-                    ),
-                )
-                return (
-                    self._run_mqa_kernel(q, physical_kv_cache, topk_indices_physical),
-                    None,
-                )
-
-            outputs = []
-            if num_decode_tokens:
-                topk_indices_physical = cast(
-                    torch.Tensor,
-                    index_group.convert_logical_to_physical_topk(
-                        self.index_group_index,
-                        topk_indices[:num_decode_tokens],
-                        attn_metadata,
-                        block_stride_rows=None,
-                        return_valid_counts=False,
-                    ),
-                )
-                outputs.append(
-                    self._run_mqa_kernel(
-                        q[:num_decode_tokens],
-                        physical_kv_cache,
-                        topk_indices_physical,
-                    )
-                )
-            prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
-                self.index_group_index,
-                kv_c_and_k_pe_cache,
-                attn_metadata,
-            )
-            topk_indices_physical = cast(
-                torch.Tensor,
-                triton_convert_req_index_to_global_index(
-                    req_ids,
-                    block_table,
-                    topk_indices[num_decode_tokens:],
-                    BLOCK_SIZE=attn_metadata.block_size,
-                    NUM_TOPK_TOKENS=topk_indices.shape[1],
-                ),
-            )
-            outputs.append(
-                self._run_mqa_kernel(
-                    q[num_decode_tokens:],
-                    prefill_cache,
-                    topk_indices_physical,
-                )
-            )
-            output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
-            return output, None
-
-        kv_rows, block_stride_rows = flat_kv_row_view(
-            kv_c_and_k_pe_cache, attn_metadata.block_size
-        )
-        topk_indices_physical = cast(
-            torch.Tensor,
-            triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[:num_actual_toks],
-                attn_metadata.block_table,
-                topk_indices,
-                BLOCK_SIZE=attn_metadata.block_size,
-                BLOCK_STRIDE_ROWS=block_stride_rows,
-                NUM_TOPK_TOKENS=topk_indices.shape[1],
-            ),
-        )
-        return (
-            self._run_mqa_kernel(
-                q,
-                # The SM120 kernels are built for 64-row pages only.
-                kv_rows.view(-1, 64, kv_rows.shape[-1]),
-                topk_indices_physical,
-            ),
-            None,
-        )
 
     def _run_mqa_kernel(
         self,

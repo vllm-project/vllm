@@ -4,27 +4,25 @@
 
 The lightning indexer (`indexer.py`) selects the top-k KV blocks (written into
 the shared `layer.topk_indices_buffer`); this module holds the main attention
-that attends only to those blocks: the paged K/V cache backend, its metadata +
-builder, and the impl that reads the indexer's top-k from that buffer. The generic
-Triton attend kernel lives in `common/ops`; Hopper uses the query-tiled prefill
-kernel in `nvidia/ops`. The SM100 (MSA)
-`build_k2q_csr` + `sparse_atten_func` attend lives in
-`nvidia/sparse_attention_msa.py`.
+that attends only to those blocks: the paged K/V cache backend, which holds
+the step state, and the impl that reads the indexer's top-k from that buffer.
+The generic Triton attend kernel lives in `common/ops`; Hopper uses the
+query-tiled prefill kernel in `nvidia/ops`. The SM100 (MSA) `build_k2q_csr` +
+`sparse_atten_func` attend lives in `nvidia/sparse_attention_msa.py`.
 
-`MiniMaxM3SparseBackend` and `MiniMaxM3SparseMetadata` are referenced by the
-attention-backend registry (by dotted path) and by spec-decode, so they must
-keep these names and stay in this module.
+`MiniMaxM3SparseBackend` is referenced by the attention-backend registry (by
+dotted path), so it must keep this name and stay in this module.
 """
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.common.ops.sparse_attn import SPARSE_BLOCK_SIZE
 from vllm.platforms import current_platform
@@ -54,18 +52,10 @@ else:
         minimax_m3_sparse_attn,
         minimax_m3_sparse_attn_decode,
     )
-from vllm.models.minimax_m3.common.varlen_decode import (
-    VarlenDecodeBuilderMixin,
-    build_decode_query_layout,
-    make_token_to_req_buffer,
-)
+from vllm.models.minimax_m3.common.varlen_decode import VarlenDecodeBackend
 from vllm.v1.attention.backend import (
-    AttentionBackend,
-    AttentionCGSupport,
     AttentionImplBase,
     AttentionLayer,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
 )
@@ -151,8 +141,12 @@ def minimax_m3_use_aiter_sparse_pa(
     return requested
 
 
-class MiniMaxM3SparseBackend(AttentionBackend):
-    """Block-sparse GQA backend for MiniMax M3 sparse attention layers."""
+class MiniMaxM3SparseBackend(VarlenDecodeBackend):
+    """Block-sparse GQA backend for MiniMax M3 sparse attention layers.
+
+    The step state is split into prefill and decode records over a
+    decode-first batch.
+    """
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # bf16 or fp8 (e4m3/e5m2): the Triton kernels dequant fp8 before the dots.
@@ -163,6 +157,21 @@ class MiniMaxM3SparseBackend(AttentionBackend):
         "fp8_e5m2",
     ]
 
+    seq_lens: torch.Tensor
+    max_seq_len: int
+    slot_mapping: torch.Tensor
+    # ``slot_mapping`` rebased onto the page-16 numbering AITER's KV writer
+    # uses when both K/V sides share a block. Only set for the AITER sparse PA
+    # path.
+    page16_slot_mapping: torch.Tensor | None
+    num_actual_tokens: int  # total query tokens (decode-first batch)
+    num_decodes: int
+    num_decode_tokens: int
+    num_prefills: int
+    num_prefill_tokens: int
+    prefill: "MiniMaxM3SparsePrefillMetadata | None"
+    decode: "MiniMaxM3SparseDecodeMetadata | None"
+
     @staticmethod
     def get_name() -> str:
         return "MINIMAX_M3_SPARSE"
@@ -171,21 +180,14 @@ class MiniMaxM3SparseBackend(AttentionBackend):
     def get_impl_cls() -> type["MiniMaxM3SparseImpl"]:
         return MiniMaxM3SparseImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3SparseMetadataBuilder"]:
-        return MiniMaxM3SparseMetadataBuilder
-
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
         return [128]
 
     @classmethod
-    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
-        # Only builders with ragged decode kernels read per-request query
-        # lengths from the device; the others assume uniform rows.
+    def supports_varlen_decode(cls) -> bool:
         return (
-            super().supports_device_cpu_query_lens_mismatch()
-            and cls.get_builder_cls().supports_varlen_decode()
+            current_platform.is_rocm() and not _minimax_m3_aiter_sparse_pa_requested()
         )
 
     @staticmethod
@@ -208,6 +210,131 @@ class MiniMaxM3SparseBackend(AttentionBackend):
         if _minimax_m3_aiter_sparse_pa_requested():
             return (KVCacheLayout.LBHNC, KVCacheLayout.LHBNC)
         return super().supported_kv_cache_layouts()
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # Stable context-length buffer for the prefill state.
+        self.context_len_buffer: Final = torch.empty(
+            max_num_batched_tokens, dtype=torch.int32, device=device
+        )
+        # Every sparse layer shares one slot mapping, so the AITER page-16
+        # rebase is done here once per step instead of once per layer. Stable
+        # buffer for the same reason as the context lengths above.
+        # The request itself, not the gate: the buffer is the same whatever the
+        # head count, and a backend cannot see which indexer its layers picked.
+        self.use_aiter_sparse_pa: Final = _minimax_m3_aiter_sparse_pa_requested()
+        self.page16_slot_mapping_buffer: Final = (
+            torch.empty(max_num_batched_tokens, dtype=torch.int64, device=device)
+            if self.use_aiter_sparse_pa
+            else None
+        )
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        num_reqs = common_attn_metadata.num_reqs
+        num_tokens = common_attn_metadata.num_actual_tokens
+        query_start_loc = common_attn_metadata.query_start_loc
+        seq_lens = common_attn_metadata.seq_lens
+        block_table = common_attn_metadata.block_table_tensor
+
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+            split_decodes_and_prefills(
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+                require_uniform=not self.varlen_decode,
+            )
+        )
+        assert num_decodes + num_prefills == num_reqs
+        assert num_decode_tokens + num_prefill_tokens == num_tokens
+
+        prefill: MiniMaxM3SparsePrefillMetadata | None = None
+        if num_prefills > 0:
+            # Only prefill reads the context lengths; decode-only steps skip it.
+            context_lens = self.context_len_buffer[:num_reqs]
+            context_lens.copy_(
+                common_attn_metadata.compute_num_computed_tokens(), non_blocking=True
+            )
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None
+            prefill_seq_lens_cpu = seq_lens_cpu[num_decodes:]
+            prefill_total_kv_blocks = (
+                ((prefill_seq_lens_cpu + SPARSE_BLOCK_SIZE - 1) // SPARSE_BLOCK_SIZE)
+                .sum()
+                .item()
+            )
+            prefill_kv_lens = seq_lens[num_decodes:]
+            prefill_cu_seqlens_k = torch.empty(
+                num_prefills + 1, dtype=torch.int32, device=seq_lens.device
+            )
+            prefill_cu_seqlens_k[:1].zero_()
+            torch.cumsum(prefill_kv_lens, dim=0, out=prefill_cu_seqlens_k[1:])
+            prefill_cu_seqlens_q = (
+                query_start_loc[num_decodes:] - num_decode_tokens
+            ).to(torch.int32)
+            prefill_context_lens = context_lens[num_decodes:]
+            query_req_id = query_abs_pos = None
+            if self.use_aiter_sparse_pa:
+                query_req_id, query_abs_pos = minimax_m3_query_token_positions(
+                    prefill_cu_seqlens_q, prefill_context_lens, num_prefill_tokens
+                )
+            prefill = MiniMaxM3SparsePrefillMetadata(
+                cu_seqlens_q=prefill_cu_seqlens_q,
+                cu_seqlens_k=prefill_cu_seqlens_k,
+                seq_lens=prefill_kv_lens,
+                context_lens=prefill_context_lens,
+                block_table=block_table[num_decodes:],
+                max_query_len=common_attn_metadata.max_query_len,
+                max_seq_len=common_attn_metadata.max_seq_len,
+                total_kv_blocks=prefill_total_kv_blocks,
+                query_req_id=query_req_id,
+                query_abs_pos=query_abs_pos,
+            )
+
+        decode: MiniMaxM3SparseDecodeMetadata | None = None
+        if num_decodes > 0:
+            decode_query_len, decode_qsl, token_to_req = self._decode_query_layout(
+                common_attn_metadata, num_decodes, num_decode_tokens
+            )
+            decode = MiniMaxM3SparseDecodeMetadata(
+                seq_lens=seq_lens[:num_decodes],
+                block_table=block_table[:num_decodes],
+                decode_query_len=decode_query_len,
+                query_start_loc=decode_qsl,
+                token_to_req_indices=token_to_req,
+            )
+
+        slot_mapping = common_attn_metadata.slot_mapping
+        self.page16_slot_mapping = (
+            None
+            if self.page16_slot_mapping_buffer is None
+            else minimax_m3_rebase_slots_to_page16(
+                slot_mapping,
+                self.kv_cache_spec.block_size,
+                out=self.page16_slot_mapping_buffer[: slot_mapping.shape[0]],
+            )
+        )
+        self.seq_lens = seq_lens
+        self.max_seq_len = common_attn_metadata.max_seq_len
+        self.slot_mapping = slot_mapping
+        self.num_actual_tokens = num_tokens
+        self.num_decodes = num_decodes
+        self.num_decode_tokens = num_decode_tokens
+        self.num_prefills = num_prefills
+        self.num_prefill_tokens = num_prefill_tokens
+        self.prefill = prefill
+        self.decode = decode
 
 
 @dataclass
@@ -243,188 +370,7 @@ class MiniMaxM3SparseDecodeMetadata:
     token_to_req_indices: torch.Tensor | None = None
 
 
-@dataclass
-class MiniMaxM3SparseMetadata(AttentionMetadata):
-    """Sparse-attention metadata, split into prefill and decode sub-metadata."""
-
-    seq_lens: torch.Tensor
-    max_seq_len: int
-    slot_mapping: torch.Tensor
-
-    num_actual_tokens: int  # total query tokens (decode-first batch)
-
-    # Split counts (batch reordered decode-first).
-    num_decodes: int
-    num_decode_tokens: int
-    num_prefills: int
-    num_prefill_tokens: int
-
-    prefill: MiniMaxM3SparsePrefillMetadata | None = None
-    decode: MiniMaxM3SparseDecodeMetadata | None = None
-
-    # ``slot_mapping`` rebased onto the page-16 numbering AITER's KV writer
-    # uses when both K/V sides share a block. Only set for the AITER sparse PA
-    # path; see ``MiniMaxM3SparseMetadataBuilder.build``.
-    page16_slot_mapping: torch.Tensor | None = None
-
-
-class MiniMaxM3SparseMetadataBuilder(
-    VarlenDecodeBuilderMixin, AttentionMetadataBuilder[MiniMaxM3SparseMetadata]
-):
-    # Full cudagraphs for uniform decode batches, incl. spec-decode verify
-    # batches with >1 query token/request.
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    # Raised to 1 + num_speculative_tokens by _init_reorder_batch_threshold when
-    # spec decode is on; must match the indexer builder so the splits agree.
-    reorder_batch_threshold: int = 1
-
-    @classmethod
-    def supports_varlen_decode(cls) -> bool:
-        return (
-            current_platform.is_rocm() and not _minimax_m3_aiter_sparse_pa_requested()
-        )
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-        # Stable context-length buffer for the prefill metadata.
-        self.context_len_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            dtype=torch.int32,
-            device=device,
-        )
-        # Every sparse layer shares one slot mapping, so the AITER page-16
-        # rebase is done here once per step instead of once per layer. Stable
-        # buffer for the same reason as the context lengths above.
-        # The request itself, not the gate: the buffer is the same whatever the
-        # head count, and a builder cannot see which indexer its layers picked.
-        self.use_aiter_sparse_pa = _minimax_m3_aiter_sparse_pa_requested()
-        self.page16_slot_mapping_buffer: torch.Tensor | None = None
-        if self.use_aiter_sparse_pa:
-            self.page16_slot_mapping_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                dtype=torch.int64,
-                device=device,
-            )
-        self.varlen_decode = self._use_varlen_decode(vllm_config)
-        self.token_to_req_buffer = make_token_to_req_buffer(
-            vllm_config, device, self.varlen_decode
-        )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3SparseMetadata:
-        num_reqs = common_attn_metadata.num_reqs
-        num_tokens = common_attn_metadata.num_actual_tokens
-        query_start_loc = common_attn_metadata.query_start_loc
-        seq_lens = common_attn_metadata.seq_lens
-        block_table = common_attn_metadata.block_table_tensor
-
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
-                require_uniform=not self.varlen_decode,
-            )
-        )
-        assert num_decodes + num_prefills == num_reqs
-        assert num_decode_tokens + num_prefill_tokens == num_tokens
-
-        prefill_metadata: MiniMaxM3SparsePrefillMetadata | None = None
-        if num_prefills > 0:
-            # Only prefill reads the context lengths; decode-only steps skip it.
-            context_lens = self.context_len_buffer[:num_reqs]
-            context_lens.copy_(
-                common_attn_metadata.compute_num_computed_tokens(), non_blocking=True
-            )
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
-            prefill_seq_lens_cpu = seq_lens_cpu[num_decodes:]
-            prefill_total_kv_blocks = (
-                ((prefill_seq_lens_cpu + SPARSE_BLOCK_SIZE - 1) // SPARSE_BLOCK_SIZE)
-                .sum()
-                .item()
-            )
-            prefill_kv_lens = seq_lens[num_decodes:]
-            prefill_cu_seqlens_k = torch.empty(
-                num_prefills + 1, dtype=torch.int32, device=seq_lens.device
-            )
-            prefill_cu_seqlens_k[:1].zero_()
-            torch.cumsum(prefill_kv_lens, dim=0, out=prefill_cu_seqlens_k[1:])
-            prefill_cu_seqlens_q = (
-                query_start_loc[num_decodes:] - num_decode_tokens
-            ).to(torch.int32)
-            prefill_context_lens = context_lens[num_decodes:]
-            query_req_id = query_abs_pos = None
-            if self.use_aiter_sparse_pa:
-                query_req_id, query_abs_pos = minimax_m3_query_token_positions(
-                    prefill_cu_seqlens_q, prefill_context_lens, num_prefill_tokens
-                )
-            prefill_metadata = MiniMaxM3SparsePrefillMetadata(
-                cu_seqlens_q=prefill_cu_seqlens_q,
-                cu_seqlens_k=prefill_cu_seqlens_k,
-                seq_lens=prefill_kv_lens,
-                context_lens=prefill_context_lens,
-                block_table=block_table[num_decodes:],
-                max_query_len=common_attn_metadata.max_query_len,
-                max_seq_len=common_attn_metadata.max_seq_len,
-                total_kv_blocks=prefill_total_kv_blocks,
-                query_req_id=query_req_id,
-                query_abs_pos=query_abs_pos,
-            )
-
-        decode_metadata: MiniMaxM3SparseDecodeMetadata | None = None
-        if num_decodes > 0:
-            decode_query_len, decode_qsl, token_to_req = build_decode_query_layout(
-                common_attn_metadata,
-                query_start_loc,
-                num_decodes,
-                num_decode_tokens,
-                self.token_to_req_buffer,
-                self.varlen_decode,
-            )
-            decode_metadata = MiniMaxM3SparseDecodeMetadata(
-                seq_lens=seq_lens[:num_decodes],
-                block_table=block_table[:num_decodes],
-                decode_query_len=decode_query_len,
-                query_start_loc=decode_qsl,
-                token_to_req_indices=token_to_req,
-            )
-
-        page16_slot_mapping = None
-        if self.page16_slot_mapping_buffer is not None:
-            slot_mapping = common_attn_metadata.slot_mapping
-            page16_slot_mapping = minimax_m3_rebase_slots_to_page16(
-                slot_mapping,
-                self.kv_cache_spec.block_size,
-                out=self.page16_slot_mapping_buffer[: slot_mapping.shape[0]],
-            )
-
-        return MiniMaxM3SparseMetadata(
-            seq_lens=seq_lens,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            page16_slot_mapping=page16_slot_mapping,
-            num_actual_tokens=num_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            prefill=prefill_metadata,
-            decode=decode_metadata,
-        )
-
-
-class MiniMaxM3SparseImpl(AttentionImplBase[MiniMaxM3SparseMetadata]):
+class MiniMaxM3SparseImpl(AttentionImplBase):
     """Abstract base for block-sparse GQA over the indexer-selected blocks.
 
     Inherits `AttentionImplBase` for a custom forward signature (the layer
@@ -496,14 +442,13 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         kv_cache: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)
+        if backend is None:
             return output  # profiling run; caches unbound
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         # Indexer top-k from the shared buffer: decode [:, :nd], prefill [:, nd:].
         topk_buffer = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk_buffer is not None
@@ -524,8 +469,8 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         v_scale = getattr(layer, "_v_scale", None) if self.use_fp8_kv else None
 
         # Decode [:nd]: split-K over the selected blocks (request-major chunks).
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert d is not None
             minimax_m3_sparse_attn_decode(
                 q[:nd],
@@ -544,8 +489,8 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
             )
 
         # Prefill [nd:]: cu_seqlens_q already rebased to 0.
-        if main_md.num_prefills > 0:
-            p = main_md.prefill
+        if backend.num_prefills > 0:
+            p = backend.prefill
             assert p is not None
             minimax_m3_sparse_attn(
                 q[nd:],

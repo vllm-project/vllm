@@ -26,8 +26,12 @@ if get_cdna_version() != 4:
 from vllm.models.deepseek_v4.amd.rocm import (
     DeepseekV4RocmMxfp4Compressor,
 )
+from vllm.models.deepseek_v4.compressor import CompressorBackend
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
+    RocmMxfp4IndexerBackend,
+)
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_k_store,
 )
@@ -125,19 +129,22 @@ class _Case:
             comp.k_cache_prefix: types.SimpleNamespace(kv_cache=kv_cache)
         }
         comp.max_num_batched_tokens = MAX_TOKENS
-        state_metadata = types.SimpleNamespace(
+        state_backend = object.__new__(CompressorBackend)
+        vars(state_backend).update(
             slot_mapping=torch.zeros_like(self.positions),
             token_to_req_indices=self.req,
             block_table=self.block_table,
             block_size=STATE_BLOCK,
         )
+        k_cache_backend = object.__new__(RocmMxfp4IndexerBackend)
+        vars(k_cache_backend).update(slot_mapping=self.kv_slot)
         comp._compress_norm_rope_store(
-            state_metadata,
+            state_backend,
             self.state_cache,
             self.state_width,
             self.positions,
             types.SimpleNamespace(cos_sin_cache=self.cos_sin),
-            {comp.k_cache_prefix: types.SimpleNamespace(slot_mapping=self.kv_slot)},
+            {comp.k_cache_prefix: k_cache_backend},
             {},
         )
         return comp._pooled_k(len(self.positions)), kv_cache
