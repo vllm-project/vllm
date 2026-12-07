@@ -449,9 +449,10 @@ class ErgoMoE(nn.Module):
         num_tokens = hidden_states.shape[0]
         if num_tokens:
             is_padding = get_moe_padding_mask(num_tokens)
+            # Preserve the standard router's single-row graph path.
             if (
                 use_flat_router
-                and num_tokens <= FLAT_ROUTER_MAX_ROWS
+                and 1 < num_tokens <= FLAT_ROUTER_MAX_ROWS
                 and router_logits.dtype == torch.float32
                 and router_logits.is_contiguous()
                 and getattr(router, "capture_fn", None) is None

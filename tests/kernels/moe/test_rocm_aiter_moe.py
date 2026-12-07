@@ -2225,7 +2225,7 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="Ergo AITER routing targets gfx950")
-@pytest.mark.parametrize("num_tokens", [1, 384])
+@pytest.mark.parametrize("num_tokens", [2, 384])
 @pytest.mark.parametrize("score_case", ["normal", "tied", "near-tied"])
 @pytest.mark.parametrize("use_padding", [False, True])
 def test_ergo_flat_router_matches_aiter(

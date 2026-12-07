@@ -144,9 +144,9 @@ The provisional 1,024-row limit comes from
 Validate the limit in end-to-end serving with the released kernel before
 promoting the route.
 
-The flat router runs in eligible fused EP decode graphs with up to 384
-padded rows per rank, with the standard router used when route recording
-or LoRA is enabled. To compare the routers with fused EP enabled, add
+The flat router runs in eligible fused EP decode graphs with 2 to 384
+padded rows per rank. Single-row graphs, route recording, and LoRA use the
+standard router. To compare the routers with fused EP enabled, add
 `--kernel-config '{"amd_kernels":{"disabled_routes":["ergo_flat_router"]}}'`.
 
 To compare with the staged implementation, add
