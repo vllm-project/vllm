@@ -1595,7 +1595,7 @@ def supports_transcription(
 
 
 @runtime_checkable
-class SpeculativeDraftModel(Protocol):
+class SpeculativeDraftModel(Protocol):  # unref: ignore[unused-class]
     """The interface of a speculative decoding draft model which declares the
     speculator it's for. This is read through the model registry, so that it's
     available without importing the model.

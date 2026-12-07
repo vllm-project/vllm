@@ -815,10 +815,6 @@ class PixtralForConditionalGeneration(
         self._require_language_model_eagle3()
         self.language_model.set_aux_hidden_state_layers(layers)
 
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        self._require_language_model_eagle3()
-        return self.language_model.get_eagle3_aux_hidden_state_layers()
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         _vision_encoder_stacked_params = [
             # (param_name, shard_name, shard_id)
@@ -1453,7 +1449,6 @@ class PatchMerger(nn.Module):
         mlp_input_dim = vision_encoder_dim * (spatial_merge_size**2)
 
         self.spatial_merge_size = spatial_merge_size
-        self.mlp_input_dim = mlp_input_dim
 
         self.merging_layer = ReplicatedLinear(
             mlp_input_dim, vision_encoder_dim, bias=use_mlp_bias, return_bias=False

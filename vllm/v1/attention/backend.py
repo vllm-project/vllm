@@ -488,6 +488,11 @@ class CommonAttentionMetadata:
     fixed sliding window. None disables R-SWA. The attention backend copies this
     into its own persistent buffer and reads `rswa_window` from model config."""
 
+    mamba_prefill_checkpoints: dict[int, tuple[int, int]] | None = None
+    """Sparse `row_idx -> (checkpoint_offset, checkpoint_block_id)` map for
+    this KV cache group, planned by the scheduler. `None` when no row exports
+    a checkpoint."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
@@ -558,6 +563,16 @@ class CommonAttentionMetadata:
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
+            mamba_prefill_checkpoints=(
+                {
+                    row: ckpt
+                    for row, ckpt in self.mamba_prefill_checkpoints.items()
+                    if row < num_actual_reqs
+                }
+                or None
+                if self.mamba_prefill_checkpoints is not None
+                else None
+            ),
         )
 
 

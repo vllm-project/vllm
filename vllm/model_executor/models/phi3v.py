@@ -178,7 +178,6 @@ class Phi3HDImageEmbedding(nn.Module):
         )
 
         image_dim_out = config.img_processor["image_dim_out"]
-        self.num_img_tokens = config.img_processor["num_img_tokens"]
 
         self.image_dim_out = image_dim_out
 

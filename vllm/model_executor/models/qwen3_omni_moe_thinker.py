@@ -195,7 +195,6 @@ class SinusoidsPositionEmbedding(nn.Module):
         super().__init__()
         self.length = length
         self.channels = channels
-        self.max_timescale = max_timescale
 
         if channels % 2 != 0:
             raise ValueError("SinusoidsPositionEmbedding needs even channels input")
@@ -923,7 +922,6 @@ class Qwen3Omni_VisionTransformer(nn.Module):
         self.image_size = vision_config.image_size
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
-        self.spatial_merge_unit = self.spatial_merge_size**2
         self.temporal_patch_size = vision_config.temporal_patch_size
         self.num_grid_per_side = self.image_size // self.patch_size
         self.apply_vit_abs_pos_embed = vision_config.apply_vit_abs_pos_embed
@@ -1225,8 +1223,6 @@ class Qwen3Omni_VisionTransformer(nn.Module):
 class Qwen3MoeLLMModel(Qwen3MoeModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-        self.deepstack_multiscale_layer_start = 1
 
     def forward(
         self,

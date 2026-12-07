@@ -531,6 +531,17 @@ Supported models:
 
 Flags: `--tool-call-parser qwen3_xml`
 
+### Qwen4 Models (`qwen4`)
+
+Supported models:
+
+* `Qwen/Qwen4-35B-A3B`
+* `Qwen/Qwen4-35B-A3B-FP8`
+
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
+
+Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
+
 ### MiMo-V2.6 Models (`mimo`)
 
 Supported models:
