@@ -6,11 +6,10 @@ import copy
 import gc
 import os
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
-from functools import partial
 from types import NoneType
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +49,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
 )
 from vllm.distributed.parallel_state import (
-    Handle,
     checkpoint_prepare_distributed_state,
     checkpoint_restore_distributed_state,
     get_pcp_group,
@@ -60,12 +58,7 @@ from vllm.distributed.parallel_state import (
     resume_device_comms,
     suspend_device_comms,
 )
-from vllm.distributed.pp_transport import (
-    PPTransport,
-    RowSpec,
-    check_intermediate_tensors,
-    row_specs,
-)
+from vllm.distributed.pp_transport import PPTransport
 from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
@@ -83,7 +76,6 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
-from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
@@ -91,6 +83,7 @@ from vllm.model_executor.model_loader.weight_checksum import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
     create_worker_profiler,
@@ -203,38 +196,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
-class AsyncIntermediateTensors(IntermediateTensors):
-    """IntermediateTensors with lazy comm synchronization"""
-
-    def __init__(
-        self,
-        tensors: dict[str, torch.Tensor],
-        comm_handles: list[Handle] | None = None,
-        comm_postprocess: list[Callable[[], None]] | None = None,
-    ) -> None:
-        super().__init__(tensors)
-        self._comm_handles = comm_handles
-        self._comm_postprocess = comm_postprocess
-        self._comm_waited = False
-
-    def wait_for_comm(self) -> None:
-        if self._comm_waited:
-            return
-        if self._comm_handles:
-            for handle in self._comm_handles:
-                handle.wait()
-        if self._comm_postprocess:
-            for fn in self._comm_postprocess:
-                fn()
-        self._comm_waited = True
-
-    def __getattribute__(self, name: str):
-        # ensure `.tensors` is ready before use
-        if name == "tensors" and not object.__getattribute__(self, "_comm_waited"):
-            object.__getattribute__(self, "wait_for_comm")()
-        return object.__getattribute__(self, name)
-
-
 # Above PyTorch's 20 MiB segment for 1-10 MiB requests: at 20 a freed segment
 # is oversize, is never reused, and fills the device.
 _MAX_SPLIT_SIZE_MB = 21
@@ -288,12 +249,8 @@ class Worker(WorkerBase):
         self.profiler_config = vllm_config.profiler_config
         self._validate_profiler_config()
 
-        # Device handles of the previous step's PP intermediate-tensor send.
-        self._pp_send_work: list[Handle] = []
-        # Chosen by VLLM_PP_TRANSPORT in load_model; None sends over NCCL.
+        # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP.
         self._pp_transport: PPTransport | None = None
-        # What a non-first PP rank receives into; checked on the NCCL path.
-        self._pp_recv_specs: dict[str, RowSpec] = {}
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
@@ -430,10 +387,18 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        # Connectors are created after the communicators, so release them first.
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_prepare()
         checkpoint_prepare_distributed_state()
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
+        if kv_engine_id is not None:
+            assert self.vllm_config.kv_transfer_config is not None
+            self.vllm_config.kv_transfer_config.engine_id = kv_engine_id
         checkpoint_restore_distributed_state()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_restore()
 
     def _weight_checksum_prefix(self) -> str:
         # data_parallel_rank is 0 in dense workers; only the index is unique.
@@ -670,15 +635,15 @@ class Worker(WorkerBase):
                 format_gib(self.requested_memory),
             )
 
-        persistent = self.model_runner.intermediate_tensors
-        if persistent is not None:
-            self._pp_recv_specs = row_specs(persistent.tensors)
-
-        if envs.VLLM_PP_TRANSPORT != "nccl" and self._pp_transport is None:
+        if self._pp_transport is None:
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
-            self._pp_transport = create_pp_transport(self.vllm_config, persistent)
+            self._pp_transport = create_pp_transport(
+                self.vllm_config,
+                self.model_runner.intermediate_tensors,
+                self.model_runner.pp_handler,
+            )
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
@@ -1535,31 +1500,14 @@ class Worker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
-                handle.wait()
-            self._pp_send_work = []
+        if self._pp_transport is not None:
+            self._pp_transport.wait_sends()
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
+        if forward_pass and not get_pp_group().is_first_rank:
+            assert self._pp_transport is not None
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
-        elif forward_pass and not get_pp_group().is_first_rank:
-            tensor_dict, comm_handles, comm_postprocess = (
-                get_pp_group().irecv_tensor_dict(
-                    all_gather_group=get_tp_group(),
-                )
-            )
-            assert tensor_dict is not None
-            # After the postprocessing that all-gathers and reshapes the tensors.
-            comm_postprocess.append(
-                partial(check_intermediate_tensors, tensor_dict, self._pp_recv_specs)
-            )
-            intermediate_tensors = AsyncIntermediateTensors(
-                tensor_dict,
-                comm_handles=comm_handles,
-                comm_postprocess=comm_postprocess,
-            )
 
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
@@ -1579,17 +1527,8 @@ class Worker(WorkerBase):
             and not get_pp_group().is_last_rank
         )
 
-        if self._pp_transport is not None:
-            self._pp_transport.send(output.tensors, get_pp_group())
-        else:
-            # Non-blocking send of the intermediate tensors. The metadata handle
-            # is reaped lazily by the GroupCoordinator; the device handles are
-            # waited at the top of the next step.
-            handles = get_pp_group().isend_tensor_dict(
-                output.tensors,
-                all_gather_group=get_tp_group(),
-            )
-            self._pp_send_work = handles[1:]
+        assert self._pp_transport is not None
+        self._pp_transport.send(output.tensors, get_pp_group())
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
