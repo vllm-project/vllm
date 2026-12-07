@@ -617,6 +617,24 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "molmo2": VitCudagraphTestConfig(
+        model="allenai/Molmo2-4B",
+        # Image only: video falls back to the eager path.
+        modalities=["image"],
+        image_prompt="<|image|>What is in this image?",
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [1024],
+        },
+        vllm_runner_kwargs={
+            "trust_remote_code": True,
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="Molmo2ForConditionalGeneration",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
 }
 
 
