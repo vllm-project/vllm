@@ -1554,6 +1554,30 @@ def test_slab_sharing_picks_free_blocks_by_mode(slab_sharing, expected):
         assert block_ids(pool.get_new_blocks(num_blocks)) == ids
 
 
+def test_slab_evicts_cached_free_blocks_of_a_held_slab_last():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4), num_slabs=3)
+    pool = manager.block_pool
+    init_none_hash(sha256)
+    request = Request(
+        request_id="a",
+        prompt_token_ids=list(range(8)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(2, sha256),
+    )
+    blocks = pool.get_new_blocks(4)
+    pool.cache_full_blocks(request, blocks, 0, 4, 2, 0)
+    pool.free_blocks(blocks[1:])
+
+    # A request continuing from block 4 takes a new slab while one is free,
+    # then the cached blocks of its own slab.
+    assert pool.get_num_slabs_to_allocate([(1, blocks[0])], []) == 1
+    assert block_ids(pool.get_new_blocks(1, near=blocks[0])) == [8]
+    assert all(block.block_hash is not None for block in blocks)
+    assert block_ids(pool.get_new_blocks(1, near=blocks[0])) == [5]
+    assert blocks[1].block_hash is None
+
+
 def test_slab_shared_reuses_a_block_that_left_the_sliding_window():
     layer = SlidingWindowManager.layer_config(
         AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32),
