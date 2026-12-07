@@ -1215,6 +1215,14 @@ def _live_peer_monitor() -> MagicMock:
 def patch_worker_dependencies():
     """Helper to mock all distributed and network dependencies for Worker tests."""
     with (
+        patch("torch.accelerator.current_device_index", return_value=0),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.get_current_attn_backends",
+            return_value=[],
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.current_platform.set_device"
+        ),
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.TransferEngine",
             FakeMooncakeWrapper,
@@ -1343,15 +1351,35 @@ def _xfer_meta(
 
 
 @contextlib.contextmanager
-def mooncake_register_worker(kv_cache_config, *, kv_role: str = "kv_consumer"):
+def mooncake_register_worker(
+    kv_cache_config,
+    *,
+    kv_role: str = "kv_consumer",
+    vllm_config=None,
+    tp_size=1,
+    tp_rank=0,
+):
     """Build a worker whose engine registration and sender thread are patched."""
-    vllm_config = _make_worker_vllm_config(kv_role)
+    if vllm_config is None:
+        vllm_config = _make_worker_vllm_config(kv_role)
     connector_mod = (
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
     )
     with (
         set_current_vllm_config(vllm_config),
         patch_worker_dependencies(),
+        patch(
+            f"{connector_mod}.get_tensor_model_parallel_world_size",
+            return_value=tp_size,
+        ),
+        patch(
+            f"{connector_mod}.get_tensor_model_parallel_rank",
+            return_value=tp_rank,
+        ),
+        patch(
+            "vllm.v1.hisparse.runtime.get_tensor_model_parallel_rank",
+            return_value=tp_rank,
+        ),
         patch(f"{connector_mod}.threading.Event"),
         patch(f"{connector_mod}.threading.Thread") as mock_thread,
     ):
@@ -2141,6 +2169,53 @@ async def test_worker_get_finished_timeout(monkeypatch):
         prefill_worker.shutdown()
 
 
+def test_transfer_results_do_not_wait_for_the_sender_loop():
+    """The worker polls between steps, so a busy event loop must not block it.
+    Sends expire on that loop, without any call from the worker."""
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with (
+        set_current_vllm_config(vllm_config),
+        patch_worker_dependencies(),
+        patch.object(mooncake_connector, "_SEND_EXPIRY_CHECK_INTERVAL_S", 0.01),
+    ):
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+        sender_loop = producer.sender_loop
+        assert sender_loop is not None
+        unblock = threading.Event()
+        try:
+            producer._finished_sending.put("p-req-sent")
+            sender_loop.call_soon_threadsafe(unblock.wait, 30)
+            start = time.perf_counter()
+            assert producer.get_transfer_results().finished_sending == {"p-req-sent"}
+            assert producer.get_transfer_results().finished_sending == set()
+            assert time.perf_counter() - start < 10
+            unblock.set()
+
+            producer.reqs_need_send["tx-expired"] = SendBlockMeta(
+                p_req_id="p-req-expired",
+                transfer_id="tx-expired",
+                local_block_ids=[[1]],
+                ready=MagicMock(),
+                expire_time=time.perf_counter() - 1,
+            )
+            expiry = asyncio.run_coroutine_threadsafe(
+                producer._send_timeout_loop(), sender_loop
+            )
+            deadline = time.perf_counter() + 10
+            finished: set[str] = set()
+            while not finished and time.perf_counter() < deadline:
+                finished = producer.get_transfer_results().finished_sending
+                time.sleep(0.01)
+            expiry.cancel()
+            assert finished == {"p-req-expired"}
+        finally:
+            unblock.set()
+            producer.shutdown()
+
+
 class _BootstrapClientStub:
     """httpx.AsyncClient stand-in for the prefill bootstrap server."""
 
@@ -2322,6 +2397,7 @@ async def test_prefill_side_channel_renews_leases(kv_lease_duration):
         set_current_vllm_config(vllm_config),
         patch_worker_dependencies(),
         patch.object(mooncake_connector.httpx, "AsyncClient", _BootstrapClientStub),
+        patch.object(mooncake_connector, "_SEND_EXPIRY_CHECK_INTERVAL_S", 60.0),
     ):
         producer = MooncakeConnector(
             vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()

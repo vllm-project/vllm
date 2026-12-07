@@ -120,6 +120,9 @@ class ChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+    reasoning_effort: str | None = None
+    """Raw request-level reasoning effort, resolved before rendering."""
+
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,
@@ -133,12 +136,10 @@ class ChatParams:
         ):
             return self
 
-        return ChatParams(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
+        return replace(
+            self,
             chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs,
-                self.chat_template_kwargs,
+                default_chat_template_kwargs, self.chat_template_kwargs
             ),
             media_io_kwargs=merge_media_io_kwargs(
                 default_media_io_kwargs,
@@ -148,9 +149,6 @@ class ChatParams:
                 default_mm_processor_kwargs,
                 self.mm_processor_kwargs,
             ),
-            tool_choice=self.tool_choice,
-            parallel_tool_calls=self.parallel_tool_calls,
-            response_format=self.response_format,
         )
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
@@ -526,6 +524,34 @@ class TokenizeParams:
             return slice(-max_length, None)
 
         return slice(0, max_length)
+
+    def _tokenizer_truncation_probe(self, num_tokens: int) -> "TokenizeParams | None":
+        """Params to re-encode a text prompt with one more token of room.
+
+        Without an explicit `truncation_side` the tokenizer truncates by itself,
+        so a prompt cut to `max_length` tokens looks like one that fits exactly.
+        `None` unless `num_tokens == max_length`.
+        """
+        if (
+            not self.needs_detokenization
+            or self.truncation_side is not None
+            or self.truncate_prompt_tokens is None
+        ):
+            return None
+
+        max_length = self.get_encode_kwargs().get("max_length")
+        if num_tokens != max_length:
+            return None
+
+        # At the context limit, `None` makes `get_encode_kwargs` allow one more.
+        max_input_tokens = self.max_input_tokens
+        at_limit = max_input_tokens is not None and max_length >= max_input_tokens
+        return replace(
+            self,
+            truncate_prompt_tokens=None if at_limit else max_length + 1,
+            return_token_offsets=False,
+            needs_detokenization=False,
+        )
 
     def _token_truncation(self, tokenizer: TokenizerLike | None, tokens: _S) -> _S:
         """Apply truncation to prompt tokens if necessary."""
