@@ -461,6 +461,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     supports_dense_mha_prefill: ClassVar[bool] = True
     # PCP+DCP is validated per model; subclasses opt in.
     supports_pcp_dcp: ClassVar[bool] = False
+    # Sparse MLA PCP CUDA graphs (dcp == 1) are validated per model; subclasses opt in.
+    supports_sparse_pcp_cudagraph: bool = False
     # Models using a compatible paged sparse backend may opt in.
     supports_fp8_ds_mla_sliding_window: ClassVar[bool] = False
 
