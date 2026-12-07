@@ -28,7 +28,7 @@ use super::MmProcessorCacheType;
 impl FrontendConfig {
     /// Validate both halves, as the server does before starting.
     fn validate(&self) -> anyhow::Result<()> {
-        self.server.validate()?;
+        self.server.validate(&crate::model_registry())?;
         self.engine_core.validate(&self.server)
     }
 }
@@ -117,8 +117,6 @@ fn render_args_build_config_without_tls() {
         "Qwen/Qwen2.5-0.5B",
         "--port",
         "8080",
-        "--grpc-port",
-        "50051",
         "--dtype",
         "float16",
         "--lora-modules",
@@ -157,7 +155,6 @@ fn render_args_build_config_without_tls() {
     assert_eq!(config.hf_config, None);
     assert_eq!(config.host, "127.0.0.1");
     assert_eq!(config.port, 8080);
-    assert_eq!(config.grpc_port, Some(50051));
     assert_eq!(config.dtype, Some(ModelDtype::Float16));
     assert_eq!(config.lora_modules[0].name, "adapter-a");
     assert!(!config.language_model_only);
@@ -166,7 +163,10 @@ fn render_args_build_config_without_tls() {
     assert!(config.skip_model_name_validation);
     assert_eq!(config.tool_call_parser, ParserSelection::Auto);
     assert_eq!(config.reasoning_parser, ParserSelection::Auto);
-    assert_eq!(config.renderer, RendererSelection::DeepSeekV32);
+    assert_eq!(
+        config.renderer,
+        RendererSelection::Explicit("deepseek_v32".to_string())
+    );
     assert_eq!(config.max_logprobs, Some(-1));
     let limit = |modality| config.limit_mm_per_prompt[&modality].count();
     assert_eq!(limit(MmModality::Image), Some(2));
@@ -200,7 +200,10 @@ fn render_args_select_native_glm5_next() {
     let Command::Render(args) = cli.command else {
         panic!("expected render args");
     };
-    assert_eq!(args.into_config().renderer, RendererSelection::Glm5Next);
+    assert_eq!(
+        args.into_config().renderer,
+        RendererSelection::Explicit("glm5_next".to_string())
+    );
 }
 
 #[test]
@@ -244,7 +247,7 @@ fn render_args_reject_tls_without_certificate() {
     let Command::Render(args) = cli.command else {
         panic!("expected render args");
     };
-    let error = args.into_config().validate().unwrap_err();
+    let error = args.into_config().validate(&crate::model_registry()).unwrap_err();
 
     assert!(error.to_string().contains("--ssl-certfile is required"));
 }
@@ -267,7 +270,7 @@ fn render_args_reject_client_cert_verification_without_ca() {
     let Command::Render(args) = cli.command else {
         panic!("expected render args");
     };
-    let error = args.into_config().validate().unwrap_err();
+    let error = args.into_config().validate(&crate::model_registry()).unwrap_err();
 
     assert!(error.to_string().contains("--ssl-ca-certs is required"));
 }
@@ -307,6 +310,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             hf_config_path: None,
                             skip_tokenizer_init: false,
                             hf_token: None,
+                            use_modelscope: None,
                         },
                         hf_overrides: HfOverrides(
                             {},
@@ -317,6 +321,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
+                        enforce_strict_tool_calling: None,
                         structured_outputs_config: None,
                         renderer: Auto,
                         language_model_only: false,
@@ -336,11 +341,23 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        media: MediaArgs {
+                            media_cache: None,
+                            media_fetch_max_retries: None,
+                            media_url_allow_redirects: None,
+                            max_media_preprocessing_bytes: None,
+                            max_image_pixels: None,
+                            max_audio_decode_duration_s: None,
+                            max_audio_decode_bytes: None,
+                            video_loader_backend: None,
+                            media_connector: None,
+                        },
                         lora_modules: [],
                         default_mm_loras: {},
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
                         enable_log_requests: false,
+                        request_body_log_level: None,
                         enable_log_outputs: false,
                         enable_log_deltas: true,
                         max_log_len: None,
@@ -365,6 +382,8 @@ fn serve_args_forward_python_flags_with_separator() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         allow_runtime_lora_updating: false,
+                        enable_cohere_api: None,
+                        enable_responses_api_store: None,
                         max_n_sequences: None,
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
@@ -601,7 +620,8 @@ fn serve_args_merge_dotted_forms_of_frontend_flags() {
     );
     // Shared flags still reach the engine; dotted forms of engine-only flags
     // are left for Python to expand.
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let engine =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     let forwarded = |flag: &str| {
         let index = engine.python_args.iter().position(|arg| arg == flag).unwrap();
         serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap()
@@ -653,7 +673,8 @@ fn serve_args_forward_shutdown_timeout_to_managed_engine() {
     };
     assert_eq!(args.runtime.shutdown_timeout, 60);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--reasoning-parser",
@@ -687,7 +708,9 @@ fn skip_tokenizer_init_reaches_backends_and_managed_engine() {
         ]
     "#]]
     .assert_debug_eq(
-        &args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
+        &args
+            .to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry())
+            .python_args,
     );
 
     let cli = Cli::try_parse_from([
@@ -726,7 +749,8 @@ fn serve_args_forward_log_level_to_managed_engine() {
     };
 
     // Python's level choices are upper case only.
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--logging-config",
@@ -849,7 +873,8 @@ fn serve_forwards_logging_config_to_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--logging-config",
@@ -879,7 +904,8 @@ fn serve_logging_config_formatter() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--logging-config",
@@ -961,7 +987,8 @@ fn serve_args_forward_disable_log_stats_to_managed_engine() {
     };
     assert!(args.runtime.disable_log_stats);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--reasoning-parser",
@@ -988,7 +1015,8 @@ fn serve_args_forward_profiler_config_to_managed_engine() {
     };
     assert_eq!(args.runtime.profiler().as_deref(), Some("torch"));
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     let profiler_flag_index = config
         .python_args
         .iter()
@@ -1017,7 +1045,14 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
         let server = args.to_server_config();
         (
             server.structured_outputs_backend,
-            args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
+            args.to_managed_engine_config(
+                5555,
+                &topology(&args),
+                None,
+                None,
+                &crate::model_registry(),
+            )
+            .python_args,
         )
     };
 
@@ -1397,8 +1432,11 @@ fn args_json_reads_env_only_settings() {
     let args = parse(r#","log_stats_interval":1.7976931348623157e308"#).unwrap();
     assert_eq!(args.log_stats_interval(), None);
 
-    expect!["invalid JSON arguments: http_max_request_body_size: invalid value: integer `-1`, expected usize at line 1 column 62"]
+    expect!["invalid JSON arguments: http_max_request_body_size (VLLM_HTTP_MAX_REQUEST_BODY_SIZE): invalid value: integer `-1`, expected usize at line 1 column 62"]
         .assert_eq(&parse(r#","http_max_request_body_size":-1"#).unwrap_err());
+    // Inside a flattened group such as `ModelArgs`, the field is named too.
+    expect!["invalid JSON arguments: hf_token: hf_token=false is not supported"]
+        .assert_eq(&parse(r#","hf_token":false"#).unwrap_err());
 }
 
 /// `--log-error-stack` falls back to `VLLM_SERVER_DEV_MODE`. Python leaves the
@@ -1528,7 +1566,8 @@ fn serve_args_forward_max_logprobs_to_frontend_and_managed_engine() {
     let server = args.to_server_config();
     assert_eq!(server.max_logprobs, Some(-1));
 
-    let engine_config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let engine_config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--max-logprobs",
@@ -1549,7 +1588,8 @@ fn serve_args_resolve_auto_reasoning_parser_for_managed_engine() {
     };
     assert_eq!(args.runtime.reasoning_parser, ParserSelection::Auto);
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1572,7 +1612,9 @@ fn serve_args_resolve_unified_reasoning_parser_for_managed_engine() {
         ]
     "#]]
     .assert_debug_eq(
-        &args.to_managed_engine_config(5555, &topology(&args), None, None).python_args,
+        &args
+            .to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry())
+            .python_args,
     );
 }
 
@@ -1591,7 +1633,8 @@ fn serve_args_forward_explicit_reasoning_parser_to_managed_engine() {
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1616,7 +1659,8 @@ fn serve_args_do_not_forward_disabled_reasoning_parser_to_managed_engine() {
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     assert!(config.python_args.is_empty());
 }
 
@@ -1636,7 +1680,8 @@ fn serve_args_forward_reasoning_parser_even_with_passthrough_reasoning_parser() 
         panic!("expected serve args");
     };
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--reasoning-parser",
@@ -1678,7 +1723,10 @@ fn serve_args_accept_explicit_deepseek_v32_renderer() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.renderer, RendererSelection::DeepSeekV32);
+    assert_eq!(
+        args.runtime.renderer,
+        RendererSelection::Explicit("deepseek_v32".to_string())
+    );
 }
 
 /// `--default-mm-loras` reaches the frontend config on both startup paths,
@@ -1702,7 +1750,8 @@ fn default_mm_loras_reach_config_and_managed_engine() {
         config.engine_core.default_mm_loras.get(&MmModality::Audio).map(String::as_str),
         Some("org/speech-lora")
     );
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let engine =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     let forwarded = engine.python_args.iter().position(|arg| arg == "--default-mm-loras");
     assert_eq!(
         forwarded.map(|index| engine.python_args[index + 1].as_str()),
@@ -1818,6 +1867,42 @@ fn serve_rejects_log_outputs_without_log_requests() {
     let error = config(&["--enable-log-outputs"]).validate().unwrap_err();
     assert!(format!("{error:#}").contains("--enable-log-outputs requires --enable-log-requests"));
     assert!(config(&["--enable-log-outputs", "--enable-log-requests"]).validate().is_ok());
+}
+
+/// The Rust frontend logs no request bodies, so a body log level other than
+/// Python's default DEBUG fails startup where Python would log them: under
+/// `--enable-log-requests`.
+#[test]
+fn request_body_log_level_other_than_debug_fails_under_enable_log_requests() {
+    let config = |flags: &[&str]| {
+        let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(flags))
+            .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve args");
+        };
+        frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args))
+    };
+    let level = |level| ["--enable-log-requests", "--request-body-log-level", level];
+
+    config(&level("debug")).validate().unwrap();
+    config(&["--request-body-log-level", "INFO"]).validate().unwrap();
+    let error = config(&level("INFO")).validate().unwrap_err();
+    expect!["VLLM_REQUEST_BODY_LOG_LEVEL=INFO is not implemented in Rust frontend, which does not log request bodies; only DEBUG is supported with --enable-log-requests"]
+        .assert_eq(&format!("{error:#}"));
+    // Like Python, which only warns, a name that is no logging level logs no
+    // bodies, so it is accepted, with or without request logging.
+    config(&level("OFF")).validate().unwrap();
+    config(&["--request-body-log-level", "OFF"]).validate().unwrap();
+
+    // Python passes the upper-cased name in `--args-json`.
+    let args = parse_runtime_args_json(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","request_body_log_level":"WARNING"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        args.api_server_options().request_body_log_level,
+        Some(LogLevel::Warning)
+    );
 }
 
 #[test]
@@ -2371,21 +2456,23 @@ fn frontend_args_json_accepts_api_key_list() {
 
 #[test]
 fn serve_args_reject_unknown_renderer_value() {
-    let error = Cli::try_parse_from([
+    let cli = Cli::try_parse_from([
         "vllm-rs",
         "serve",
         "Qwen/Qwen3-0.6B",
         "--tokenizer-mode",
         "definitely_missing",
     ])
-    .unwrap_err();
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let error = frontend_config(&args, "tcp://127.0.0.1:0".into(), &topology(&args))
+        .validate()
+        .unwrap_err();
 
-    expect![[r#"
-        error: invalid value 'definitely_missing' for '--tokenizer-mode <RENDERER>': unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next)
-
-        For more information, try '--help'.
-    "#]]
-    .assert_eq(&error.to_string());
+    expect!["unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, ergo, glm5_next, harmony, inkling, kimi_k3, qwen4)"]
+        .assert_eq(&format!("{error:#}"));
 }
 
 #[test]
@@ -2503,6 +2590,7 @@ fn frontend_args_accept_json() {
                             hf_config_path: None,
                             skip_tokenizer_init: false,
                             hf_token: None,
+                            use_modelscope: None,
                         },
                         hf_overrides: HfOverrides(
                             {},
@@ -2513,6 +2601,7 @@ fn frontend_args_accept_json() {
                         tool_call_parser: None,
                         reasoning_parser: None,
                         tool_strict_level: None,
+                        enforce_strict_tool_calling: None,
                         structured_outputs_config: None,
                         renderer: Auto,
                         language_model_only: false,
@@ -2532,11 +2621,23 @@ fn frontend_args_accept_json() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        media: MediaArgs {
+                            media_cache: None,
+                            media_fetch_max_retries: None,
+                            media_url_allow_redirects: None,
+                            max_media_preprocessing_bytes: None,
+                            max_image_pixels: None,
+                            max_audio_decode_duration_s: None,
+                            max_audio_decode_bytes: None,
+                            video_loader_backend: None,
+                            media_connector: None,
+                        },
                         lora_modules: [],
                         default_mm_loras: {},
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
                         enable_log_requests: false,
+                        request_body_log_level: None,
                         enable_log_outputs: false,
                         enable_log_deltas: true,
                         max_log_len: None,
@@ -2561,6 +2662,8 @@ fn frontend_args_accept_json() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         allow_runtime_lora_updating: false,
+                        enable_cohere_api: None,
+                        enable_responses_api_store: None,
                         max_n_sequences: None,
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
@@ -2708,7 +2811,9 @@ fn serve_args_resolve_model_sources_and_forward_them_to_managed_engine() {
         ]
     "#]]
     .assert_debug_eq(
-        &args.to_managed_engine_config(1234, &topology(&args), None, None).python_args,
+        &args
+            .to_managed_engine_config(1234, &topology(&args), None, None, &crate::model_registry())
+            .python_args,
     );
 }
 
@@ -2766,8 +2871,9 @@ fn hf_token_reaches_model_files_and_managed_engine() {
             panic!("expected serve args")
         };
         let config = frontend_config(&args, "tcp://127.0.0.1:1234".to_string(), &topology(&args));
-        let python_args =
-            args.to_managed_engine_config(1234, &topology(&args), None, None).python_args;
+        let python_args = args
+            .to_managed_engine_config(1234, &topology(&args), None, None, &crate::model_registry())
+            .python_args;
         (config, python_args)
     };
 
@@ -2845,7 +2951,8 @@ fn hf_overrides_preserve_merge_patch_in_cli_and_python_bootstrap() {
         serde_json::to_value(&args.runtime.hf_overrides).unwrap(),
         expected
     );
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
+    let engine =
+        args.to_managed_engine_config(1234, &topology(&args), None, None, &crate::model_registry());
     let index = engine.python_args.iter().position(|arg| arg == "--hf-overrides").unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&engine.python_args[index + 1]).unwrap(),
@@ -2909,7 +3016,8 @@ fn override_generation_config_reaches_frontend_and_engine() {
         panic!("expected serve args")
     };
     // The managed Python engine reads it too, so it is forwarded unchanged.
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
+    let engine =
+        args.to_managed_engine_config(1234, &topology(&args), None, None, &crate::model_registry());
     let index = engine
         .python_args
         .iter()
@@ -2981,7 +3089,10 @@ fn frontend_args_json_accepts_supported_non_default_fields() {
         args.runtime.reasoning_parser,
         ParserSelection::Explicit("qwen3_thinking".to_string())
     );
-    assert_eq!(args.runtime.renderer, RendererSelection::DeepSeekV32);
+    assert_eq!(
+        args.runtime.renderer,
+        RendererSelection::Explicit("deepseek_v32".to_string())
+    );
     assert!(args.runtime.language_model_only);
     assert_eq!(args.runtime.max_logprobs, Some(-1));
     assert_eq!(args.runtime.shutdown_timeout, 3);
@@ -3003,7 +3114,8 @@ fn serve_args_forward_auto_max_model_len_to_managed_engine() {
     };
     assert_eq!(args.managed_engine.max_model_len.as_deref(), Some("auto"));
 
-    let config = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let config =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     expect![[r#"
         [
             "--max-model-len",
@@ -3182,39 +3294,31 @@ fn frontend_args_json_rejects_unsupported_fields() {
     .unwrap_err();
 
     expect![[r#"
-        error: The following arguments are not implemented in Rust frontend yet:
-        - tool_server
-
-        Remove these arguments to continue.
+        error: invalid JSON arguments: tool_server: argument is not implemented in Rust frontend yet
     "#]]
     .assert_eq(&error.to_string());
+
+    // With several failing fields in different flattened groups, the error
+    // names the first key with its own error, though serde fails on
+    // `ModelArgs`' `hf_token` first.
+    expect!["invalid JSON arguments: enable_prompt_embeds: argument is not implemented in Rust frontend yet"]
+        .assert_eq(
+            &parse_runtime_args_json(
+                r#"{"enable_prompt_embeds":true,"hf_token":false,"model_tag":"Qwen/Qwen3-0.6B"}"#,
+            )
+            .unwrap_err(),
+        );
 }
 
 #[test]
-fn frontend_args_json_aggregates_multiple_unsupported_fields() {
-    let error = Cli::try_parse_from([
-        "vllm-rs",
-        "frontend",
-        "--listen-fd",
-        "3",
-        "--input-listener-fd",
-        "999999",
-        "--output-listener-fd",
-        "999998",
-        "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","response_role":"assistant","tool_server":"demo"}"#,
-    ])
-    .unwrap_err();
-
-    let actual = error.to_string().replace(": \n", ":\n");
-    expect![[r#"
-        error: The following arguments are not implemented in Rust frontend yet:
-        - response_role
-        - tool_server
-
-        Remove these arguments to continue.
-    "#]]
-    .assert_eq(&actual);
+fn frontend_args_json_marks_prompt_token_ids_unsupported() {
+    expect!["invalid JSON arguments: enable_prompt_token_ids: argument is not implemented in Rust frontend yet"]
+        .assert_eq(
+            &parse_runtime_args_json(
+                r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_prompt_token_ids":true}"#,
+            )
+            .unwrap_err(),
+        );
 }
 
 /// Python args that have no meaningful Rust equivalent are accepted on both the
@@ -3356,72 +3460,239 @@ fn unsupported_args_fail_startup() {
         ])
         .unwrap_err()
         .to_string();
-        assert!(error.contains(&format!("- {key}\n")), "{key}: {error}");
+        assert!(
+            error.contains(&format!("{key}: argument is not implemented")),
+            "{key}: {error}"
+        );
     }
 }
 
-/// Python features that an environment variable turns on, and that Rust does
-/// not support yet, fail startup on both the `vllm-rs serve` path, where the
+/// Python settings that an environment variable sets, and that Rust does not
+/// support yet, fail startup on both the `vllm-rs serve` path, where the
 /// variable binds a flag, and the `--args-json` path, where Python passes the
 /// value it resolves from the variable.
 #[test]
-fn unsupported_env_switches_fail_startup() {
+fn unsupported_env_settings_fail_startup() {
+    let serve = |value: &str| {
+        Cli::try_parse_from([
+            "vllm-rs",
+            "serve",
+            "Qwen/Qwen3-0.6B",
+            "--max-tokenize-tokens",
+            value,
+        ])
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    // Like any `Unsupported` argument, every value is refused.
+    for value in ["0", "4096"] {
+        let error = serve(value).unwrap_err();
+        assert!(error.contains("--max-tokenize-tokens"), "{value}: {error}");
+    }
+    // LoRA resolvers are Python plugins, refused whether or not
+    // `VLLM_ALLOW_RUNTIME_LORA_UPDATING` would consult them.
+    for flag in ["--lora-resolver-cache-dir", "--lora-resolver-hf-repo-list"] {
+        let error = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", flag, "x"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(flag), "{flag}: {error}");
+    }
+
+    expect!["invalid JSON arguments: max_tokenize_tokens (VLLM_MAX_TOKENIZE_TOKENS): argument is not implemented in Rust frontend yet"].assert_eq(
+        &parse_runtime_args_json(r#"{"model_tag":"Qwen/Qwen3-0.6B","max_tokenize_tokens":4096}"#)
+            .unwrap_err(),
+    );
+    expect!["invalid JSON arguments: lora_resolver_cache_dir (VLLM_LORA_RESOLVER_CACHE_DIR): argument is not implemented in Rust frontend yet"].assert_eq(
+        &parse_runtime_args_json(
+            r#"{"model_tag":"Qwen/Qwen3-0.6B","lora_resolver_cache_dir":"/loras"}"#,
+        )
+        .unwrap_err(),
+    );
+}
+
+/// Python switches that the Rust frontend implements only when off, such as
+/// `VLLM_ENABLE_COHERE_API`, accept the off value and fail startup on, on
+/// both paths.
+#[test]
+fn env_switches_accept_only_the_implemented_position() {
     let serve = |flag: &str, value: &str| {
         Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", flag, value])
             .map(drop)
             .map_err(|error| error.to_string())
     };
+    let json = |key: &str, value: bool| {
+        parse_runtime_args_json(
+            &serde_json::json!({ "model_tag": "Qwen/Qwen3-0.6B", key: value }).to_string(),
+        )
+        .map(drop)
+    };
 
-    for (flag, key, name) in [
-        (
-            "--enable-cohere-api",
-            "enable_cohere_api",
-            "VLLM_ENABLE_COHERE_API",
-        ),
-        (
-            "--enable-responses-api-store",
-            "enable_responses_api_store",
-            "VLLM_ENABLE_RESPONSES_API_STORE",
-        ),
-        (
-            "--max-tokenize-tokens",
-            "max_tokenize_tokens",
-            "VLLM_MAX_TOKENIZE_TOKENS",
-        ),
+    for (flag, key) in [
+        ("--enable-cohere-api", "enable_cohere_api"),
+        ("--enable-responses-api-store", "enable_responses_api_store"),
     ] {
-        // Like any `Unsupported` argument, every value is refused, including
-        // the off value `0`.
-        for value in ["0", "1", "true"] {
-            let error = serve(flag, value).unwrap_err();
-            assert!(error.contains(flag), "{flag}={value}: {error}");
+        serve(flag, "0").unwrap();
+        json(key, false).unwrap();
+        // Python parses these as `bool(int(value))`.
+        for value in ["1", "2", "true"] {
+            serve(flag, value).unwrap_err();
         }
-        let args_json = serde_json::json!({ "model_tag": "Qwen/Qwen3-0.6B", key: 1 }).to_string();
-        let error = parse_runtime_args_json(&args_json).unwrap_err();
-        assert!(
-            error.contains(&format!("- {key} ({name})\n")),
-            "{key}: {error}"
-        );
+        let error = json(key, true).unwrap_err();
+        assert!(error.contains(key), "{key}: {error}");
     }
 
     expect![[r#"
-        error: invalid value '0' for '--enable-cohere-api <ENABLE_COHERE_API>': argument is not implemented in Rust frontend yet
-
-        Remove this argument, or unset the environment variable bound to it, to continue.
+        error: invalid value '1' for '--enable-cohere-api <ENABLE_COHERE_API>': only off is implemented in Rust frontend, not on
 
         For more information, try '--help'.
-    "#]].assert_eq(&serve("--enable-cohere-api", "0").unwrap_err());
-    expect![[r#"
-        The following arguments are not implemented in Rust frontend yet:
-        - enable_cohere_api (VLLM_ENABLE_COHERE_API)
-        - tool_server
+    "#]].assert_eq(&serve("--enable-cohere-api", "1").unwrap_err());
+    expect!["invalid JSON arguments: enable_cohere_api (VLLM_ENABLE_COHERE_API): only off is implemented in Rust frontend, not on at line 1 column 56"].assert_eq(&json("enable_cohere_api", true).unwrap_err());
 
-        Remove these arguments, or unset the environment variables bound to them, to continue."#]]
-    .assert_eq(
-        &parse_runtime_args_json(
-            r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_cohere_api":true,"tool_server":"demo"}"#,
+    // Python parses `VLLM_USE_MODELSCOPE` as
+    // `value.strip().lower() in ("1", "true")`, and `vllm-rs render` loads
+    // model files too.
+    for value in ["0", "false", "yes"] {
+        serve("--use-modelscope", value).unwrap();
+    }
+    for value in ["1", " True "] {
+        serve("--use-modelscope", value).unwrap_err();
+    }
+    Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen3-0.6B",
+        "--use-modelscope",
+        "1",
+    ])
+    .unwrap_err();
+    json("use_modelscope", false).unwrap();
+    expect!["invalid JSON arguments: use_modelscope (VLLM_USE_MODELSCOPE): only off is implemented in Rust frontend, not on"].assert_eq(&json("use_modelscope", true).unwrap_err());
+}
+
+/// The Rust frontend always constrains tool calls, so turning off
+/// `VLLM_ENFORCE_STRICT_TOOL_CALLING` fails startup on both paths.
+#[test]
+fn strict_tool_calling_cannot_be_turned_off() {
+    let serve = |value: &str| {
+        Cli::try_parse_from([
+            "vllm-rs",
+            "serve",
+            "Qwen/Qwen3-0.6B",
+            "--enforce-strict-tool-calling",
+            value,
+        ])
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    for value in ["1", "true", "TRUE"] {
+        serve(value).unwrap();
+    }
+    for value in ["0", "false", "yes"] {
+        let error = serve(value).unwrap_err();
+        assert!(error.contains("only on is implemented"), "{value}: {error}");
+    }
+    // The render server builds tool grammars too.
+    let render = |value: &str| {
+        Cli::try_parse_from([
+            "vllm-rs",
+            "render",
+            "Qwen/Qwen3-0.6B",
+            "--enforce-strict-tool-calling",
+            value,
+        ])
+        .map(drop)
+    };
+    render("1").unwrap();
+    render("0").unwrap_err();
+
+    let json = |value: bool| {
+        parse_runtime_args_json(
+            &serde_json::json!({
+                "model_tag": "Qwen/Qwen3-0.6B",
+                "enforce_strict_tool_calling": value,
+            })
+            .to_string(),
         )
-        .unwrap_err(),
-    );
+        .map(drop)
+    };
+    json(true).unwrap();
+    expect!["invalid JSON arguments: enforce_strict_tool_calling (VLLM_ENFORCE_STRICT_TOOL_CALLING): only on is implemented in Rust frontend, not off at line 1 column 67"].assert_eq(&json(false).unwrap_err());
+}
+
+/// The Rust frontend fetches and decodes media with its own settings, so a
+/// media setting fails startup on both paths unless the Rust frontend does
+/// what its value asks for. The media cache only saves downloads, so any
+/// directory is accepted and ignored.
+#[test]
+fn media_settings_fail_startup_unless_rust_matches_them() {
+    let serve = |flags: &[&str]| {
+        Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(flags))
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    for flags in [
+        ["--media-fetch-max-retries", "1"],
+        ["--media-fetch-max-retries", "0"],
+        ["--media-url-allow-redirects", "1"],
+        ["--video-loader-backend", "opencv"],
+        ["--media-connector", "http"],
+        ["--max-media-preprocessing-bytes", "0"],
+        ["--max-media-preprocessing-bytes", "-1"],
+        ["--media-cache", ""],
+        ["--media-cache", "/tmp/media"],
+    ] {
+        serve(&flags).unwrap_or_else(|error| panic!("{flags:?}: {error}"));
+    }
+    for flags in [
+        // Python's defaults are refused too when set explicitly: the Rust
+        // frontend does not honor them.
+        ["--media-fetch-max-retries", "3"],
+        ["--media-url-allow-redirects", "0"],
+        ["--max-image-pixels", "178956970"],
+        ["--max-audio-decode-duration-s", "600"],
+        ["--max-audio-decode-bytes", "0"],
+        ["--video-loader-backend", "opencv_dynamic"],
+        ["--media-connector", "custom"],
+        ["--max-media-preprocessing-bytes", "715827880"],
+    ] {
+        let error = serve(&flags).unwrap_err();
+        assert!(error.contains(flags[0]), "{flags:?}: {error}");
+    }
+    // Even with no media to fetch.
+    serve(&["--media-connector", "custom", "--language-model-only"]).unwrap_err();
+
+    let json = |fields: serde_json::Value| {
+        let mut args = serde_json::json!({ "model_tag": "Qwen/Qwen3-0.6B" });
+        args.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        parse_runtime_args_json(&args.to_string()).map(drop)
+    };
+    json(serde_json::json!({
+        "media_fetch_max_retries": 1,
+        "media_url_allow_redirects": true,
+        "video_loader_backend": "opencv",
+        "media_connector": "http",
+        "media_cache": "/tmp/media",
+    }))
+    .unwrap();
+    expect!["invalid JSON arguments: media_fetch_max_retries (VLLM_MEDIA_FETCH_MAX_RETRIES): only values up to 1 are implemented in Rust frontend, not 3"]
+        .assert_eq(&json(serde_json::json!({ "media_fetch_max_retries": 3 })).unwrap_err());
+    expect![
+        "invalid JSON arguments: video_loader_backend (VLLM_VIDEO_LOADER_BACKEND): unknown variant `identity`, expected `opencv`"
+    ]
+    .assert_eq(&json(serde_json::json!({ "video_loader_backend": "identity" })).unwrap_err());
+    expect!["invalid JSON arguments: max_image_pixels (VLLM_MAX_IMAGE_PIXELS): argument is not implemented in Rust frontend yet"].assert_eq(&json(serde_json::json!({ "max_image_pixels": 1 })).unwrap_err());
+
+    // The render server fetches media too, and reads the same variables.
+    let render = |flags: &[&str]| {
+        Cli::try_parse_from(["vllm-rs", "render", "Qwen/Qwen3-0.6B"].iter().chain(flags))
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    render(&["--media-connector", "http", "--media-cache", "/tmp/media"]).unwrap();
+    for flags in [["--media-connector", "custom"], ["--max-image-pixels", "1"]] {
+        let error = render(&flags).unwrap_err();
+        assert!(error.contains(flags[0]), "{flags:?}: {error}");
+    }
 }
 
 #[test]
@@ -3505,7 +3776,13 @@ fn managed_mm_cache(
     args.check_mm_shm_cache_support().unwrap();
     let topology = topology(args);
     let shm = args.runtime.mm_shm_cache_config(&topology);
-    let engine = args.to_managed_engine_config(5555, &topology, None, shm.as_ref());
+    let engine = args.to_managed_engine_config(
+        5555,
+        &topology,
+        None,
+        shm.as_ref(),
+        &crate::model_registry(),
+    );
     (shm, engine.python_args)
 }
 
@@ -3926,6 +4203,7 @@ fn serve_args_accept_handshake_aliases() {
                             hf_config_path: None,
                             skip_tokenizer_init: false,
                             hf_token: None,
+                            use_modelscope: None,
                         },
                         hf_overrides: HfOverrides(
                             {},
@@ -3936,6 +4214,7 @@ fn serve_args_accept_handshake_aliases() {
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
+                        enforce_strict_tool_calling: None,
                         structured_outputs_config: None,
                         renderer: Auto,
                         language_model_only: false,
@@ -3955,11 +4234,23 @@ fn serve_args_accept_handshake_aliases() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        media: MediaArgs {
+                            media_cache: None,
+                            media_fetch_max_retries: None,
+                            media_url_allow_redirects: None,
+                            max_media_preprocessing_bytes: None,
+                            max_image_pixels: None,
+                            max_audio_decode_duration_s: None,
+                            max_audio_decode_bytes: None,
+                            video_loader_backend: None,
+                            media_connector: None,
+                        },
                         lora_modules: [],
                         default_mm_loras: {},
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
                         enable_log_requests: false,
+                        request_body_log_level: None,
                         enable_log_outputs: false,
                         enable_log_deltas: true,
                         max_log_len: None,
@@ -3984,6 +4275,8 @@ fn serve_args_accept_handshake_aliases() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         allow_runtime_lora_updating: false,
+                        enable_cohere_api: None,
+                        enable_responses_api_store: None,
                         max_n_sequences: None,
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
@@ -4147,6 +4440,7 @@ fn serve_hybrid_lb_frontend_connects_only_its_ranks() {
         &topology,
         Some("ipc:///tmp/vllm-rs-h".to_string()),
         None,
+        &crate::model_registry(),
     );
     let command = engine.to_command();
     expect![[r#"
@@ -4288,6 +4582,9 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     ),
                     max_n_sequences: 16384,
                     max_completion_prompts: 1024,
+                    request_body_log_level: Some(
+                        Debug,
+                    ),
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4447,6 +4744,9 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     ),
                     max_n_sequences: 16384,
                     max_completion_prompts: 1024,
+                    request_body_log_level: Some(
+                        Debug,
+                    ),
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4709,6 +5009,9 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     ),
                     max_n_sequences: 16384,
                     max_completion_prompts: 1024,
+                    request_body_log_level: Some(
+                        Debug,
+                    ),
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4936,7 +5239,8 @@ fn serve_revision_reaches_frontend_and_managed_engine() {
         panic!("expected serve args");
     };
     assert_eq!(args.to_server_config().revision.as_deref(), Some("release"));
-    let engine = args.to_managed_engine_config(1234, &topology(&args), None, None);
+    let engine =
+        args.to_managed_engine_config(1234, &topology(&args), None, None, &crate::model_registry());
     assert!(engine.python_args.windows(2).any(|args| args == ["--revision", "release"]));
 }
 
@@ -4959,7 +5263,8 @@ fn tokens_only_implies_scale_out_and_skip_tokenizer_init() {
     let config = frontend_config(&args, "tcp://127.0.0.1:62100".to_string(), &topology(&args));
     assert!(config.server.api_server_options.enable_scale_out);
     assert!(config.server.skip_tokenizer_init);
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let engine =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     assert!(engine.python_args.iter().any(|arg| arg == "--skip-tokenizer-init"));
     assert!(!engine.python_args.iter().any(|arg| arg == "--tokens-only"));
 
@@ -5001,7 +5306,8 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args")
     };
-    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let engine =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
     let forwarded = engine
         .python_args
         .windows(2)

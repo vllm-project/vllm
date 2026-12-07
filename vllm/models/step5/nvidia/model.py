@@ -1220,7 +1220,7 @@ class Step5Attention(nn.Module):
             # The sparse indexer uses weighted ReLU instead of scalable softmax,
             # so this checkpoint tensor is intentionally unused. Keep it
             # registered so weight loading accounts for every model parameter.
-            self.ssmax_s = Parameter(
+            self.ssmax_s = Parameter(  # unref: ignore[unused-attribute]
                 torch.zeros(self.total_num_heads, dtype=torch.float32),
                 requires_grad=False,
             )

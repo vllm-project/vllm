@@ -8,6 +8,7 @@
 //! - Environment variables: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/envs.py#L472>
 
 mod logging;
+mod media;
 mod model;
 mod ssl;
 mod unsupported;
@@ -20,6 +21,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use clap::builder::TypedValueParser as _;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use educe::Educe;
 use serde::de::DeserializeOwned;
@@ -29,6 +31,7 @@ use serde_with::{DefaultOnNull, OneOrMany, serde_as};
 use thiserror_ext::AsReport as _;
 use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
+use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
 use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_engine_core_client::TransportMode;
@@ -52,9 +55,10 @@ use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 use crate::cli::logging::LoggingConfig;
+use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::UnsupportedArgs;
+use crate::cli::unsupported::{Fixed, UnsupportedArgs, warn_noops};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -159,10 +163,6 @@ pub struct RenderArgs {
     /// HTTP bind port.
     #[arg(long, default_value_t = 8000)]
     port: u16,
-    /// TCP port for the gRPC Render service, bound on the HTTP host. When not
-    /// set, no gRPC server is started.
-    #[arg(long)]
-    grpc_port: Option<u16>,
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
@@ -190,6 +190,17 @@ pub struct RenderArgs {
     /// level applies, else `auto`.
     #[arg(long)]
     tool_strict_level: Option<ToolStrictLevel>,
+    /// Whether tool calls are constrained to the tool-call format. Like
+    /// Python, it is set only through `VLLM_ENFORCE_STRICT_TOOL_CALLING`. The
+    /// Rust renderer always builds the tool-call grammar, so only on is
+    /// accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENFORCE_STRICT_TOOL_CALLING",
+        value_parser = parse_truthy_flag.try_map(Fixed::<true>::try_from)
+    )]
+    pub enforce_strict_tool_calling: Option<Fixed<true>>,
     /// Select the native chat renderer implementation.
     #[arg(long = "tokenizer-mode", default_value_t)]
     renderer: RendererSelection,
@@ -257,6 +268,10 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Python's media fetching and decoding settings, each set only through
+    /// its environment variable; the render server fetches media too.
+    #[command(flatten)]
+    pub media: MediaArgs,
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
@@ -285,11 +300,10 @@ impl RenderArgs {
             skip_model_name_validation: self.skip_model_name_validation,
             host: self.host,
             port: self.port,
-            grpc_port: self.grpc_port,
             tool_call_parser: self.tool_call_parser,
             reasoning_parser: self.reasoning_parser,
             tool_strict_level: self.tool_strict_level,
-            renderer: self.renderer,
+            renderer: self.renderer.clone(),
             chat_template: self.chat_template,
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
             reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
@@ -439,6 +453,17 @@ pub struct SharedRuntimeArgs {
     #[arg(long)]
     #[serde(default)]
     pub tool_strict_level: Option<ToolStrictLevel>,
+    /// Whether tool calls are constrained to the tool-call format. Like
+    /// Python, it is set only through `VLLM_ENFORCE_STRICT_TOOL_CALLING`. The
+    /// Rust frontend always constrains them, so only on is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENFORCE_STRICT_TOOL_CALLING",
+        value_parser = parse_truthy_flag.try_map(Fixed::<true>::try_from)
+    )]
+    #[serde(default)]
+    pub enforce_strict_tool_calling: Option<Fixed<true>>,
     /// Structured outputs configuration as a JSON object. The Rust frontend
     /// reads `backend`, which compiles every constraint (default xgrammar);
     /// the other fields are forwarded to the engine.
@@ -569,6 +594,12 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
 
+    /// Python's media fetching and decoding settings, each set only through
+    /// its environment variable.
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub media: MediaArgs,
+
     /// LoRA adapters to load before serving, each as `name=path` or a JSON
     /// object: `{"name": "name", "path": "lora_path", "base_model_name": "id"}`.
     /// Requires `--enable-lora`; startup fails if any adapter cannot be loaded.
@@ -613,6 +644,14 @@ pub struct SharedRuntimeArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub enable_log_requests: bool,
+
+    /// Level at which Python logs each request's JSON body under
+    /// `--enable-log-requests` (default `DEBUG`). Like Python, it is set only
+    /// through `VLLM_REQUEST_BODY_LOG_LEVEL`, and read only when a body is
+    /// logged, so a name that is no logging level is not an error.
+    #[arg(long, hide = true, env = "VLLM_REQUEST_BODY_LOG_LEVEL")]
+    #[serde(default)]
+    pub request_body_log_level: Option<String>,
 
     /// If set to True, log model outputs (generations). Output text and
     /// finish reasons are logged at INFO, while output token IDs are logged at
@@ -836,6 +875,31 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub allow_runtime_lora_updating: bool,
 
+    /// Expose the Cohere Chat v2 API at `/cohere/v2/chat`. Like Python, it is
+    /// set only through `VLLM_ENABLE_COHERE_API`. The Rust frontend does not
+    /// serve it, so only off is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENABLE_COHERE_API",
+        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
+    )]
+    #[serde(default)]
+    pub enable_cohere_api: Option<Fixed<false>>,
+
+    /// Keep Responses API responses in memory for retrieval, `background`, and
+    /// `previous_response_id`. Like Python, it is set only through
+    /// `VLLM_ENABLE_RESPONSES_API_STORE`. The Rust frontend has no response
+    /// store, so only off is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENABLE_RESPONSES_API_STORE",
+        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
+    )]
+    #[serde(default)]
+    pub enable_responses_api_store: Option<Fixed<false>>,
+
     /// Upper bound on a request's `n` (default 16384). Like Python, it is set
     /// only through `VLLM_MAX_N_SEQUENCES`.
     #[arg(long, hide = true, env = "VLLM_MAX_N_SEQUENCES", value_parser = parse_int)]
@@ -961,9 +1025,14 @@ pub struct FrontendConfig {
 }
 
 impl FrontendConfig {
-    /// Build the server that serves this engine-core engine.
-    pub fn into_server(self) -> Server {
-        Server::new(self.server, LlmSource::EngineCore(self.engine_core))
+    /// Build the server that serves this engine-core engine with the model
+    /// families in `registry`.
+    pub fn into_server(self, registry: ModelRegistry) -> Server {
+        Server::new(
+            self.server,
+            LlmSource::EngineCore(self.engine_core),
+            registry,
+        )
     }
 }
 
@@ -1167,7 +1236,7 @@ impl SharedRuntimeArgs {
             reasoning_parser: self.reasoning_parser.clone(),
             tool_strict_level: self.tool_strict_level,
             structured_outputs_backend: self.structured_outputs_backend(),
-            renderer: self.renderer,
+            renderer: self.renderer.clone(),
             language_model_only: self.language_model_only,
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
@@ -1257,6 +1326,11 @@ impl SharedRuntimeArgs {
             max_completion_prompts: self
                 .max_completion_prompts
                 .unwrap_or(DEFAULT_MAX_COMPLETION_PROMPTS),
+            request_body_log_level: match self.request_body_log_level.as_deref() {
+                None => Some(LogLevel::Debug),
+                // Like Python, a name that is no logging level logs no bodies.
+                Some(name) => name.parse().ok(),
+            },
         }
     }
 
@@ -1482,10 +1556,36 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
     // --args-json is parsed with serde, so clap's env support does not run for
     // the Python-supervised frontend path; Python passes the settings it
     // resolves from the environment instead.
+    let mut deserializer = serde_json::Deserializer::from_str(value);
     let args: SharedRuntimeArgs =
-        from_json_str(value).map_err(|e| format!("invalid JSON arguments: {e}"))?;
+        serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+            let path = error.path().to_string();
+            let (path, error) = if is_known_path(&path) {
+                (path, error.into_inner())
+            } else if let Some(failure) = failing_key(value) {
+                failure
+            } else {
+                return format!("invalid JSON arguments: {}", error.into_inner().as_report());
+            };
+            // Python resolves an environment variable into the argument bound
+            // to it, so name the variable too.
+            match env_bound_to::<SharedRuntimeArgs>(&path) {
+                Some(env) => {
+                    format!(
+                        "invalid JSON arguments: {path} ({env}): {}",
+                        error.as_report()
+                    )
+                }
+                None => format!("invalid JSON arguments: {path}: {}", error.as_report()),
+            }
+        })?;
+    deserializer
+        .end()
+        .map_err(|e| format!("invalid JSON arguments: {}", e.as_report()))?;
     args.validate_mm_processor_cache()?;
-    args.unsupported.check()?;
+    if let Ok(object) = serde_json::from_str(value) {
+        warn_noops::<SharedRuntimeArgs>(&object);
+    }
     if args.mm_processor_cache_type.is_some() {
         return Err(
             "`mm_processor_cache_type` is only supported by managed `vllm-rs serve` mode; \
@@ -1494,6 +1594,40 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
         );
     }
     Ok(args)
+}
+
+/// The top-level key of the `--args-json` object `value` that fails to
+/// deserialize, with its error, for an error serde reports without a path:
+/// inside a `#[serde(flatten)]` group of `SharedRuntimeArgs`, serde loses it.
+///
+/// Every field but `model_tag` has a default, and serde checks each field on
+/// its own, so each key is deserialized alone next to `model_tag`.
+fn failing_key(value: &str) -> Option<(String, serde_json::Error)> {
+    let object: Map<String, Value> = serde_json::from_str(value).ok()?;
+    let model_tag = object.get_key_value("model_tag")?;
+    // `model_tag` goes first, since every other key is checked next to it.
+    let others = object.iter().filter(|&(key, _)| key != "model_tag");
+    std::iter::once(model_tag).chain(others).find_map(|(key, field)| {
+        let alone = Map::from_iter([
+            (model_tag.0.clone(), model_tag.1.clone()),
+            (key.clone(), field.clone()),
+        ]);
+        let error = serde_json::from_value::<SharedRuntimeArgs>(Value::Object(alone)).err()?;
+        Some((key.clone(), error))
+    })
+}
+
+/// Whether a serde error path names a field, rather than being empty (`.`) or
+/// starting at a field serde could not track (`?`).
+fn is_known_path(path: &str) -> bool {
+    path != "." && !path.starts_with('?')
+}
+
+/// The environment variable bound to the argument `id` of `T`, if any.
+fn env_bound_to<T: Args>(id: &str) -> Option<String> {
+    let cmd = T::augment_args(clap::Command::new("vllm-rs"));
+    let env = cmd.get_arguments().find(|arg| arg.get_id() == id)?.get_env()?;
+    Some(env.to_string_lossy().into_owned())
 }
 
 /// Parser for `--args-json`. Unlike a function value parser, it reports an
@@ -1613,7 +1747,7 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference and Render services, and Control when
+    /// TCP port for the gRPC Inference service, and Control and KvEvents when
     /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
@@ -1741,10 +1875,12 @@ impl ServeArgs {
         topology: &DataParallelTopology,
         client_handshake_address: Option<String>,
         mm_cache: Option<&MmCacheConfig>,
+        registry: &ModelRegistry,
     ) -> ManagedEngineConfig {
         let reasoning_parser = effective_engine_reasoning_parser(
             &self.runtime.reasoning_parser,
             &self.runtime.model.id,
+            registry,
         );
         let profiler_config = self.runtime.profiler_config_json();
         let hf_overrides = (!self.runtime.hf_overrides.is_empty()).then(|| {
@@ -1811,8 +1947,12 @@ impl ServeArgs {
     }
 }
 
-fn effective_engine_reasoning_parser(selection: &ParserSelection, model: &str) -> Option<String> {
-    selection.resolve_reasoning_name(model).map(str::to_owned)
+fn effective_engine_reasoning_parser(
+    selection: &ParserSelection,
+    model: &str,
+    registry: &ModelRegistry,
+) -> Option<String> {
+    registry.resolve_reasoning_parser(selection, model).map(str::to_owned)
 }
 
 /// Allocate a fresh IPC handshake endpoint for a frontend that serves only its
