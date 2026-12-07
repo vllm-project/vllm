@@ -420,10 +420,10 @@ class ModelConfig:
     Requires sleep mode and an engine core in its own process."""
     checkpoint_release_weights: Literal["offload", "discard"] | None = None
     """Also release the model weights when preparing for a process checkpoint.
-    `offload` moves them to host memory, as level 1 sleep does. `discard` drops
-    them, as level 2 sleep does, and `/checkpoint/restore` reloads them through
-    the model loader, as at startup. By default they stay in GPU memory.
-    Requires sleep mode."""
+    `offload` moves them to host memory, as level 1 sleep does, and
+    `/checkpoint/restore` moves them back. `discard` drops them, as level 2
+    sleep does, and `/checkpoint/restore` reloads them through the model loader,
+    as at startup. By default they stay in GPU memory. Requires sleep mode."""
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.

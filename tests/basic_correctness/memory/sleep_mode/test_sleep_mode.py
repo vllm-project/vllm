@@ -417,7 +417,7 @@ def _weights_asleep(worker) -> bool:
 def test_checkpoint_release_weights(release, monkeypatch, gpu_memory_cleared):
     """Preparing for a process checkpoint takes the weights off the GPU, and
     restoring brings the same weights back: from host memory with `offload`,
-    through the model loader with `discard`."""
+    through the model loader with `discard`. A second cycle does the same."""
     # Needed for collective_rpc to run a function on the worker.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
@@ -439,18 +439,23 @@ def test_checkpoint_release_weights(release, monkeypatch, gpu_memory_cleared):
 
         expected = await generate("before")
         checksums = await llm.collective_rpc("compute_weight_checksums")
-        if release == "discard":
-            # Only a reload brings the weights back from here.
-            await llm.collective_rpc("reset_weights")
-        assert await llm.checkpoint_prepare() is None
-        async with asyncio.timeout(60):
-            while (await llm.checkpoint_state())[0] != CheckpointState.PREPARED:
-                await asyncio.sleep(0.1)
-        assert all(await llm.collective_rpc(_weights_asleep))
+        for cycle in range(2):
+            if release == "discard":
+                # Only a reload brings the weights back from here.
+                await llm.collective_rpc("reset_weights")
+            assert await llm.checkpoint_prepare() is None
+            async with asyncio.timeout(60):
+                while True:
+                    state, error = await llm.checkpoint_state()
+                    assert state != CheckpointState.FAILED, error
+                    if state == CheckpointState.PREPARED:
+                        break
+                    await asyncio.sleep(0.1)
+            assert all(await llm.collective_rpc(_weights_asleep))
 
-        await llm.checkpoint_restore()
-        assert await llm.collective_rpc("compute_weight_checksums") == checksums
-        assert await generate("after") == expected
+            await llm.checkpoint_restore()
+            assert await llm.collective_rpc("compute_weight_checksums") == checksums
+            assert await generate(f"after-{cycle}") == expected
 
     asyncio.run(test())
 

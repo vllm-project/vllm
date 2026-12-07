@@ -100,6 +100,10 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             )
         if not vllm_config.model_config.enable_sleep_mode:
             raise ValueError("CUDA checkpoint requires enable_sleep_mode=True")
+        if vllm_config.model_config.checkpoint_release_weights:
+            raise ValueError(
+                "CUDA checkpoint does not support checkpoint_release_weights"
+            )
         if parallel.tensor_parallel_size > 1:
             required = {
                 "NCCL_P2P_DISABLE": "1",
