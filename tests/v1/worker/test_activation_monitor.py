@@ -81,42 +81,19 @@ def test_explicit_tap_must_be_below_model_depth(tmp_path):
         load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
-def test_linear_probe_folds_per_tap_standardization(tmp_path):
-    torch.manual_seed(0)
-    weight, mean, scale = (
-        torch.randn(2, HIDDEN),
-        torch.randn(HIDDEN),
-        torch.rand(HIDDEN),
-    )
-    config = _write_probe(
-        tmp_path,
-        {
-            "layers.2.weight": weight,
-            "layers.2.mean": mean,
-            "layers.2.scale": scale,
-        },
-        architecture="linear",
-        tap_ids=["layer.2.input"],
-        outputs=[
-            {"name": "a", "score_type": "logit"},
-            {"name": "b", "score_type": "logit"},
-        ],
-        normalization={"type": "per_tap_standardization"},
-    )
-
-    monitor = load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
-
-    x = torch.randn(5, HIDDEN)
-    expected = ((x - mean) * scale) @ weight.T
-    torch.testing.assert_close(monitor([x]), expected, atol=1e-5, rtol=1e-5)
-
-
+# Both casts round, so a probe that skips either one fails.
 RMS_NORM = {
     "type": "rms_norm",
     "epsilon": 1e-6,
-    "input_dtype": "float32",
-    "output_dtype": "float32",
+    "input_dtype": "float16",
+    "output_dtype": "bfloat16",
 }
+
+
+def _rms_norm(x, gain):
+    """`RMS_NORM` with its float16 and bfloat16 round trips."""
+    x = F.rms_norm(x.half().float(), (HIDDEN,), gain, 1e-6)
+    return x.half().bfloat16().float()
 
 
 @pytest.mark.parametrize(
@@ -142,22 +119,39 @@ def test_rms_norm_requires_training_dtypes(tmp_path, normalization, match):
         )
 
 
-def test_linear_probe_rms_norm(tmp_path):
+@pytest.mark.parametrize("kind", ["rms_norm", "per_tap_standardization"])
+def test_linear_probe_normalizes_each_tap(tmp_path, kind):
     torch.manual_seed(0)
-    weight, gain = torch.randn(1, HIDDEN), torch.rand(HIDDEN)
+    tensors = {"bias": torch.randn(2)}
+    for layer in (1, NUM_LAYERS):
+        tensors[f"layers.{layer}.weight"] = torch.randn(2, HIDDEN)
+        if kind == "rms_norm":
+            tensors[f"layers.{layer}.gain"] = torch.rand(HIDDEN)
+        else:
+            tensors[f"layers.{layer}.mean"] = torch.randn(HIDDEN)
+            tensors[f"layers.{layer}.scale"] = torch.rand(HIDDEN)
     config = _write_probe(
         tmp_path,
-        {"layers.3.weight": weight, "layers.3.gain": gain},
+        tensors,
         architecture="linear",
-        tap_ids=["layer.3.input"],
-        normalization=RMS_NORM,
+        # Out of layer order, so mixing up tap and layer order fails.
+        tap_ids=["model.final_residual", "layer.1.input"],
+        outputs=[{"name": n, "score_type": "logit"} for n in "ab"],
+        normalization=RMS_NORM if kind == "rms_norm" else {"type": kind},
     )
 
     monitor = load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
-    x = torch.randn(4, HIDDEN)
-    expected = F.rms_norm(x, (HIDDEN,), gain, 1e-6) @ weight.T
-    torch.testing.assert_close(monitor([x]), expected)
+    def score(x, layer):
+        if kind == "rms_norm":
+            x = _rms_norm(x, tensors[f"layers.{layer}.gain"])
+        else:
+            x = (x - tensors[f"layers.{layer}.mean"]) * tensors[f"layers.{layer}.scale"]
+        return x @ tensors[f"layers.{layer}.weight"].T
+
+    layer1, final = torch.randn(5, HIDDEN), torch.randn(5, HIDDEN)
+    expected = tensors["bias"] + score(layer1, 1) + score(final, NUM_LAYERS)
+    torch.testing.assert_close(monitor([layer1, final]), expected, atol=1e-5, rtol=1e-5)
 
 
 def test_mlp_probe(tmp_path):
@@ -176,16 +170,16 @@ def test_mlp_probe(tmp_path):
         tap_ids=["layer.2.input"],
         hidden_size=HIDDEN,
         feature_size=16,
+        compute_dtype="bfloat16",
         normalization=RMS_NORM,
     )
 
     monitor = load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
     x = torch.randn(4, HIDDEN).to(torch.bfloat16)
-    normed = F.rms_norm(x.float(), (HIDDEN,), tensors["input_norm.weight"], 1e-6)
-    features = F.gelu(
-        F.linear(normed, tensors["feature.weight"], tensors["feature.bias"])
-    )
+    normed = _rms_norm(x.float(), tensors["input_norm.weight"]).bfloat16()
+    feature = (tensors["feature.weight"].bfloat16(), tensors["feature.bias"].bfloat16())
+    features = F.gelu(F.linear(normed, *feature)).float()
     expected = F.linear(features, tensors["readout.weight"], tensors["readout.bias"])
     torch.testing.assert_close(monitor([x]), expected)
 
