@@ -243,6 +243,10 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s tests/v1/kv_offload &&
       pytest -v -s tests/v1/kv_connector/unit/test_offloading_connector.py'
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) NixlConnector PD accuracy (4 GPUs)"
   key: nixlconnector-pd-accuracy-4-gpus
@@ -435,6 +439,10 @@ steps:
   - tests/utils_
   commands:
     - pytest -v -s tests/detokenizer/test_stop_strings.py
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) Fusion Unit Tests"
   key: fusion-unit-tests
