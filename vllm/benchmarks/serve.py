@@ -53,8 +53,10 @@ from vllm.benchmarks.lib.endpoint_request_func import (
 )
 from vllm.benchmarks.lib.ready_checker import wait_for_endpoint
 from vllm.benchmarks.lib.utils import (
+    compute_tpot,
     convert_to_pytorch_benchmark_format,
     redact_sensitive_namespace,
+    summarize_latencies_ms,
     write_to_json,
 )
 from vllm.tokenizers import TokenizerLike, get_tokenizer
@@ -605,6 +607,7 @@ def calculate_metrics_for_embeddings(
             "on the benchmark arguments.",
             stacklevel=2,
         )
+    e2el = summarize_latencies_ms(e2els, selected_percentiles)
     metrics = EmbedBenchmarkMetrics(
         completed=completed,
         failed=failed,
@@ -613,12 +616,10 @@ def calculate_metrics_for_embeddings(
         request_throughput=completed / dur_s,
         input_sequence_throughput=total_input_sequences / dur_s,
         total_token_throughput=total_input / dur_s,
-        mean_e2el_ms=np.mean(e2els or 0) * 1000,
-        std_e2el_ms=np.std(e2els or 0) * 1000,
-        median_e2el_ms=np.median(e2els or 0) * 1000,
-        percentiles_e2el_ms=[
-            (p, np.percentile(e2els or 0, p) * 1000) for p in selected_percentiles
-        ],
+        mean_e2el_ms=e2el.mean,
+        std_e2el_ms=e2el.std,
+        median_e2el_ms=e2el.median,
+        percentiles_e2el_ms=e2el.percentiles,
     )
     return metrics
 
@@ -675,13 +676,11 @@ def calculate_metrics(
                     )
             actual_output_lens.append(output_len)
             total_input += outputs[i].prompt_len
-            tpot = 0.0
-            if output_len > 1:
-                latency_minus_ttft = outputs[i].latency - outputs[i].ttft
-                tpot = latency_minus_ttft / (output_len - 1)
+            tpot = compute_tpot(outputs[i].latency, outputs[i].ttft, output_len)
+            if tpot is not None:
                 tpots.append(tpot)
             # Note: if output_len <= 1, we regard tpot as 0 for goodput
-            all_tpots.append(tpot)
+            all_tpots.append(0.0 if tpot is None else tpot)
             itls += outputs[i].itl
             ttfts.append(outputs[i].ttft)
             e2els.append(outputs[i].latency)
@@ -801,6 +800,11 @@ def calculate_metrics(
         else:
             print("tip: install termplotlib and gnuplot to plot the metrics")
 
+    # ttfts is empty if streaming is not supported by the endpoint
+    ttft = summarize_latencies_ms(ttfts, selected_percentiles)
+    tpot_stats = summarize_latencies_ms(tpots, selected_percentiles)
+    itl = summarize_latencies_ms(itls, selected_percentiles)
+    e2el = summarize_latencies_ms(e2els, selected_percentiles)
     metrics = BenchmarkMetrics(
         completed=completed,
         failed=len(failed_outputs),
@@ -810,31 +814,22 @@ def calculate_metrics(
         request_goodput=good_completed / dur_s,
         output_throughput=sum(actual_output_lens) / dur_s,
         total_token_throughput=(total_input + sum(actual_output_lens)) / dur_s,
-        mean_ttft_ms=np.mean(ttfts or 0)
-        * 1000,  # ttfts is empty if streaming is not supported by the endpoint
-        std_ttft_ms=np.std(ttfts or 0) * 1000,
-        median_ttft_ms=np.median(ttfts or 0) * 1000,
-        percentiles_ttft_ms=[
-            (p, np.percentile(ttfts or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_tpot_ms=np.mean(tpots or 0) * 1000,
-        std_tpot_ms=np.std(tpots or 0) * 1000,
-        median_tpot_ms=np.median(tpots or 0) * 1000,
-        percentiles_tpot_ms=[
-            (p, np.percentile(tpots or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_itl_ms=np.mean(itls or 0) * 1000,
-        std_itl_ms=np.std(itls or 0) * 1000,
-        median_itl_ms=np.median(itls or 0) * 1000,
-        percentiles_itl_ms=[
-            (p, np.percentile(itls or 0, p) * 1000) for p in selected_percentiles
-        ],
-        mean_e2el_ms=np.mean(e2els or 0) * 1000,
-        std_e2el_ms=np.std(e2els or 0) * 1000,
-        median_e2el_ms=np.median(e2els or 0) * 1000,
-        percentiles_e2el_ms=[
-            (p, np.percentile(e2els or 0, p) * 1000) for p in selected_percentiles
-        ],
+        mean_ttft_ms=ttft.mean,
+        std_ttft_ms=ttft.std,
+        median_ttft_ms=ttft.median,
+        percentiles_ttft_ms=ttft.percentiles,
+        mean_tpot_ms=tpot_stats.mean,
+        std_tpot_ms=tpot_stats.std,
+        median_tpot_ms=tpot_stats.median,
+        percentiles_tpot_ms=tpot_stats.percentiles,
+        mean_itl_ms=itl.mean,
+        std_itl_ms=itl.std,
+        median_itl_ms=itl.median,
+        percentiles_itl_ms=itl.percentiles,
+        mean_e2el_ms=e2el.mean,
+        std_e2el_ms=e2el.std,
+        median_e2el_ms=e2el.median,
+        percentiles_e2el_ms=e2el.percentiles,
         max_output_tokens_per_s=max_output_tokens_per_s,
         max_concurrent_requests=max_concurrent_requests,
         rtfx=input_audio_duration / dur_s,
@@ -1491,12 +1486,9 @@ async def benchmark(
             std = getattr(metrics, f"std_{metric_attribute_name}_ms")
             percentiles = getattr(metrics, f"percentiles_{metric_attribute_name}_ms")
         else:
-            mean = np.mean(values or 0) * 1000
-            median = np.median(values or 0) * 1000
-            std = np.std(values or 0) * 1000
-            percentiles = [
-                (p, np.percentile(values or 0, p) * 1000) for p in selected_percentiles
-            ]
+            stats = summarize_latencies_ms(values, selected_percentiles)
+            mean, median, std = stats.mean, stats.median, stats.std
+            percentiles = stats.percentiles
         print("{s:{c}^{n}}".format(s=metric_header, n=50, c="-"))
         print("{:<40} {:<10.2f}".format(f"Mean {metric_name} (ms):", mean))
         print("{:<40} {:<10.2f}".format(f"Median {metric_name} (ms):", median))
