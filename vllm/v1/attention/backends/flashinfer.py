@@ -2942,8 +2942,9 @@ class FlashInferImpl(AttentionImpl):
                         # An FP8 query goes back to the planned model dtype
                         # losslessly, with its scale (see build).
                         q_scale = self.get_q_scale(layer, prefill_query.dtype)
-                        if prefill_query.dtype != prefill_wrapper._cached_q_data_type:
-                            prefill_query = prefill_query.to(layer.dtype)
+                        q_dtype = prefill_wrapper._cached_q_data_type
+                        if prefill_query.dtype != q_dtype:
+                            prefill_query = prefill_query.to(q_dtype)
                         prefill_wrapper.run(
                             prefill_query,
                             kv_cache_for_fi,
