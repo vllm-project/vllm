@@ -44,6 +44,8 @@ pub mod names {
     pub const QWEN3_JSON: &str = "qwen3_json";
     // An alias of `qwen3_coder` for the same XML format.
     pub const QWEN3_XML: &str = "qwen3_xml";
+    // Qwen4 uses the `qwen3_coder` XML format.
+    pub const QWEN4: &str = "qwen4";
     pub const SEED_OSS: &str = "seed_oss";
     pub const STEP5: &str = "step5";
 }
@@ -91,6 +93,7 @@ impl ToolParserFactory {
             .register_parser::<MistralToolParser>(names::MISTRAL)
             .register_parser::<Qwen3CoderToolParser>(names::QWEN3_CODER)
             .register_parser::<Qwen3CoderToolParser>(names::QWEN3_XML)
+            .register_parser::<Qwen3CoderToolParser>(names::QWEN4)
             .register_parser::<Qwen3JsonToolParser>(names::QWEN3_JSON)
             .register_parser::<Step5ToolParser>(names::STEP5)
             .register_parser::<SeedOssToolParser>(names::SEED_OSS);
@@ -99,6 +102,8 @@ impl ToolParserFactory {
             .register_pattern("mistral-", names::MISTRAL)
             .register_pattern("mixtral-", names::MISTRAL)
             .register_pattern("mimo-v2", names::MIMO)
+            // Qwen4 MoE checkpoints are `Qwen4-*`; Qwen4Exp ones are `Qwen3.x-*`.
+            .register_pattern("qwen4", names::QWEN4)
             .register_pattern("qwen3-coder", names::QWEN3_CODER)
             .register_pattern("qwen3.5", names::QWEN3_CODER)
             .register_pattern("qwq", names::QWEN3_JSON)

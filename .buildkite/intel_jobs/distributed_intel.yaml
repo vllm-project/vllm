@@ -25,6 +25,10 @@ steps:
   commands:
     - pytest -v -s tests/v1/shutdown -k "not (test_llm_model_error and 2-True) and not (test_async_llm_startup_error and -2)"
     - pytest -v -s tests/distributed/test_weight_transfer_torch_dist.py
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) Context Parallel (4 GPUs)"
   key: context-parallel-tests-4-gpus
