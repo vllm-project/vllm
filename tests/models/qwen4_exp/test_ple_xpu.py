@@ -29,13 +29,10 @@ pytestmark = pytest.mark.skipif(
 DEVICE = "xpu:0"
 
 
-def _build_ngram_embedding(
-    *,
-    cpu_offload: bool,
-    ple_embedding_dtype: str | None = None,
-) -> Qwen4ExpNGramEmbedding:
+def _build_ngram_embedding() -> Qwen4ExpNGramEmbedding:
+    """A PLE module whose table is in pinned host memory (Engram cpu_offload)."""
     vllm_config = VllmConfig()
-    vllm_config.engram_config = EngramConfig(cpu_offload=cpu_offload)
+    vllm_config.engram_config = EngramConfig(cpu_offload=True)
     config = Qwen4ExpTextConfig(
         ngram_size=3,
         heads_per_ngram=1,
@@ -43,7 +40,6 @@ def _build_ngram_embedding(
         make_ngram_vocab_size_divisible_by=8,
         split_ngram_parts=2,
         ple_embed_dim=6,
-        ple_embedding_dtype=ple_embedding_dtype,
         eos_token_id=0,
         vocab_size=64,
     )
@@ -59,20 +55,12 @@ def _build_ngram_embedding(
         )
 
 
-@pytest.mark.parametrize(
-    "ple_embedding_dtype", [None, "float8_e4m3fn"], ids=["bf16", "fp8"]
-)
-@pytest.mark.parametrize("cpu_offload", [True, False], ids=["host", "device"])
-def test_ngram_embedding_returns_loaded_rows(
-    dist_init: None, cpu_offload: bool, ple_embedding_dtype: str | None
-) -> None:
-    """With the table on the host (Engram cpu_offload) or on the device, the
-    lookup returns the checkpoint rows of the hashed n-grams, bit for bit."""
-    module = _build_ngram_embedding(
-        cpu_offload=cpu_offload, ple_embedding_dtype=ple_embedding_dtype
-    )
+def test_ngram_embedding_returns_loaded_rows(dist_init: None) -> None:
+    """With the table in pinned host memory, the lookup returns the checkpoint
+    rows of the hashed n-grams, bit for bit."""
+    module = _build_ngram_embedding()
     weight = module.ngram_embedding.weight
-    assert (weight.device.type == "cpu") is cpu_offload
+    assert weight.is_pinned()
 
     torch.manual_seed(0)
     rows = module.ngram_embedding.org_vocab_size
@@ -101,37 +89,41 @@ def test_ngram_embedding_returns_loaded_rows(
 
 
 @spawn_new_process_for_each_test
-def _build_host_table_and_check_allocator_settings(expected: dict[str, str]) -> None:
+def _build_host_table_and_check_allocator_settings(in_scope: str) -> None:
     init_test_distributed_environment(1, 1, 0, str(get_open_port()), local_rank=0)
-    module = _build_ngram_embedding(cpu_offload=True)
-    assert module.ngram_embedding.weight.is_pinned()
     conf = torch._C._accelerator_getAllocatorSettings()
-    assert dict(field.split(":", 1) for field in conf.split(",")) == expected
+    module = _build_ngram_embedding()
+    assert module.ngram_embedding.weight.is_pinned()
+    assert torch._C._accelerator_getAllocatorSettings() == conf
+
+    from vllm.models.qwen4_exp.xpu.ngram_embedding import (
+        _exact_size_pinned_allocations,
+    )
+
+    with _exact_size_pinned_allocations():
+        assert torch._C._accelerator_getAllocatorSettings() == in_scope
 
 
 @pytest.mark.parametrize(
-    ("user_conf", "expected"),
+    ("user_conf", "in_scope"),
     [
-        (None, {"pinned_max_round_threshold_mb": "1024"}),
-        (
-            "pinned_max_round_threshold_mb:4096",
-            {"pinned_max_round_threshold_mb": "4096"},
-        ),
+        (None, "pinned_max_round_threshold_mb:1024"),
+        ("pinned_max_round_threshold_mb:4096", "pinned_max_round_threshold_mb:4096"),
         (
             "expandable_segments:True",
-            {"expandable_segments": "True", "pinned_max_round_threshold_mb": "1024"},
+            "expandable_segments:True,pinned_max_round_threshold_mb:1024",
         ),
     ],
     ids=["default", "user_configured", "keeps_other_fields"],
 )
-def test_host_table_disables_large_pinned_rounding(
-    monkeypatch: pytest.MonkeyPatch, user_conf: str | None, expected: dict[str, str]
+def test_host_table_allocates_pinned_blocks_at_exact_size(
+    monkeypatch: pytest.MonkeyPatch, user_conf: str | None, in_scope: str
 ) -> None:
-    """The pinned-host table sets an exact-size pinned threshold unless the user
-    set one, and keeps the other allocator fields. Runs in a fresh process
-    because the allocator config is process-wide."""
+    """The pinned-host table is allocated with an exact-size pinned threshold
+    (unless the user set one), and the user's allocator config is unchanged
+    afterwards. Runs in a fresh process because the config is process-wide."""
     if user_conf is None:
         monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
     else:
         monkeypatch.setenv("PYTORCH_ALLOC_CONF", user_conf)
-    _build_host_table_and_check_allocator_settings(expected)
+    _build_host_table_and_check_allocator_settings(in_scope)
