@@ -1644,6 +1644,103 @@ def test_token_logprobs_match_fp32_log_softmax_under_batch_invariance(
         assert rows == 0, f"{x.dtype} logits: {rows}/256 rows differ"
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_token_logprobs_padded_unaligned_vocab_under_batch_invariance(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
+    """Under batch invariance, padded views of an unaligned vocab (e.g. GPT-2's
+    50257 padded to 50304) must match contiguous FP32 log_softmax bit for bit
+    at batch_size=1 (1-row prompt chunks) and batch_size>1 (head_dtype=float32),
+    without re-copying already-contiguous FP32 logits."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernel is Triton")
+    import vllm.envs as envs
+    from vllm.model_executor.determinism.batch_invariant import log_softmax
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    vocab_size, padded_vocab, num_rows = 50257, 50304, 64
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    full = (4 * torch.randn(num_rows, padded_vocab, device="cuda", generator=gen)).to(
+        dtype
+    )
+    padded = full[:, :vocab_size]
+    assert padded.stride() == (padded_vocab, 1)
+
+    contiguous_fp32 = torch.empty_like(
+        padded, dtype=torch.float32, memory_format=torch.contiguous_format
+    ).copy_(padded)
+    assert contiguous_fp32.stride() == (vocab_size, 1)
+
+    token_ids = torch.randint(
+        vocab_size, (num_rows, 4), device="cuda", dtype=torch.int64, generator=gen
+    )
+    expected = log_softmax(contiguous_fp32).gather(1, token_ids).view(torch.int32)
+
+    multi = compute_token_logprobs(padded, token_ids).view(torch.int32)
+    diff_multi = int((multi != expected).any(dim=1).sum())
+    assert diff_multi == 0, f"{dtype} multi-row padded: {diff_multi}/{num_rows} differ"
+
+    singles = torch.cat(
+        [
+            compute_token_logprobs(padded[i : i + 1], token_ids[i : i + 1])
+            for i in range(num_rows)
+        ]
+    ).view(torch.int32)
+    diff_single = int((singles != expected).any(dim=1).sum())
+    assert diff_single == 0, (
+        f"{dtype} 1-row padded: {diff_single}/{num_rows} differ from expected"
+    )
+    assert torch.equal(singles, multi)
+
+    # 1-row prompt chunks through compute_prompt_logprobs_with_chunking must
+    # match multi-row chunks and contiguous FP32 log_softmax bit for bit.
+    prompt_tids = token_ids[:, 0]
+    _, chunked_multi, _ = compute_prompt_logprobs_with_chunking(
+        prompt_tids, full, lambda h: h[:, :vocab_size], 3
+    )
+    chunked_single = torch.cat(
+        [
+            compute_prompt_logprobs_with_chunking(
+                prompt_tids[i : i + 1],
+                full[i : i + 1],
+                lambda h: h[:, :vocab_size],
+                3,
+            )[1]
+            for i in range(num_rows)
+        ]
+    )
+    assert torch.equal(
+        chunked_single[:, 0].view(torch.int32),
+        chunked_multi[:, 0].view(torch.int32),
+    )
+    assert torch.equal(chunked_single[:, 0].view(torch.int32), expected[:, 0])
+
+    # Already-contiguous (vocab_size, 1) FP32 (e.g. sampler.py's copy) must not
+    # be copied again.
+    if dtype == torch.float32:
+        for batch in (contiguous_fp32[:1], contiguous_fp32):
+            tids = token_ids[: batch.shape[0]]
+            actual = compute_token_logprobs(batch, tids).view(torch.int32)
+            assert torch.equal(actual, expected[: batch.shape[0]])
+            if current_platform.is_cuda():
+                before = torch.accelerator.memory_stats()[
+                    "allocated_bytes.all.allocated"
+                ]
+                compute_token_logprobs(batch, tids)
+                after = torch.accelerator.memory_stats()[
+                    "allocated_bytes.all.allocated"
+                ]
+                assert after - before < batch.nbytes, (
+                    f"unexpected copy for contiguous FP32 {tuple(batch.shape)}: "
+                    f"allocated {after - before} bytes >= {batch.nbytes}"
+                )
+
+
 @pytest.mark.parametrize("split_topk", [False, True])
 @pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
 def test_chunked_prompt_logprobs_match_unchunked(

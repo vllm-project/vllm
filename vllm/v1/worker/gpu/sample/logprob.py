@@ -89,12 +89,15 @@ def compute_token_logprobs(
     # NOTE(woosuk): To save GPU memory, we do not materialize the full
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
     # max + logsumexp per row and only emits logprobs at `token_ids`.
-    if envs.VLLM_BATCH_INVARIANT:
-        # The kernel's summation order follows the input dtype, so BF16 logits
-        # and their FP32 copy give different last bits. Always sum FP32: then
-        # every logprob path agrees with log_softmax(logits.float()).
-        logits = logits.float()
     batch_size, vocab_size = logits.shape
+    if envs.VLLM_BATCH_INVARIANT and (
+        logits.dtype != torch.float32 or logits.stride() != (vocab_size, 1)
+    ):
+        # The kernel's reduction order follows input dtype and row-stride
+        # divisibility, so always run on contiguous FP32 logits.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
