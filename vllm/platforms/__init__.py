@@ -54,6 +54,47 @@ def tpu_platform_plugin() -> str | None:
         return None
 
 
+def _cuda_driver_api_usable() -> bool:
+    """Probe the CUDA driver API in a subprocess without initializing CUDA.
+
+    Runs with `-S` (skip site initialization) and strips
+    `CUDA_VISIBLE_DEVICES` to match NVML's physical-device semantics while
+    keeping the parent process free of CUDA state before worker forks.
+    """
+    import subprocess
+    import sys
+
+    probe = (
+        "import ctypes, sys\n"
+        "for name in ('libcuda.so.1', 'libcuda.so'):\n"
+        "    try:\n"
+        "        lib = ctypes.CDLL(name)\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "else:\n"
+        "    sys.exit(1)\n"
+        "count = ctypes.c_int(0)\n"
+        "ok = (\n"
+        "    lib.cuInit(0) == 0\n"
+        "    and lib.cuDeviceGetCount(ctypes.byref(count)) == 0\n"
+        "    and count.value > 0\n"
+        ")\n"
+        "sys.exit(0 if ok else 1)\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+    try:
+        result = subprocess.run(
+            [sys.executable, "-S", "-c", probe],
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def cuda_platform_plugin() -> str | None:
     is_cuda = False
     logger.debug("Checking if CUDA platform is available.")
@@ -89,8 +130,6 @@ def cuda_platform_plugin() -> str | None:
             raise e
 
         # CUDA is supported on Jetson, but NVML may not be.
-        import os
-
         def cuda_is_jetson() -> bool:
             return os.path.isfile("/etc/nv_tegra_release") or os.path.exists(
                 "/sys/class/tegra-firmware"
@@ -98,6 +137,13 @@ def cuda_platform_plugin() -> str | None:
 
         if cuda_is_jetson():
             logger.debug("Confirmed CUDA platform is available on Jetson.")
+            is_cuda = True
+        elif not vllm_version_matches_substr("cpu") and _cuda_driver_api_usable():
+            logger.debug(
+                "Confirmed CUDA platform is available via the CUDA driver "
+                "API (NVML failed: %s).",
+                str(e),
+            )
             is_cuda = True
         else:
             logger.debug("CUDA platform is not available because: %s", str(e))
