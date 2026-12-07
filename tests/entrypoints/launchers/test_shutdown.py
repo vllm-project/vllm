@@ -615,6 +615,18 @@ async def test_draining_rejects_new_requests_with_503():
         assert response.status_code == 503, response.text
         assert response.headers["connection"] == "close"
 
+        # A client waiting for `100 Continue` is rejected before it uploads.
+        reader, writer = await asyncio.open_connection(
+            remote_server.host, remote_server.port
+        )
+        writer.write(
+            b"POST /v1/completions HTTP/1.1\r\nHost: test\r\n"
+            b"Content-Length: 65536\r\nExpect: 100-continue\r\n\r\n"
+        )
+        status_line = await reader.readline()
+        writer.close()
+        assert status_line.split()[1] == b"503", status_line
+
         async with httpx.AsyncClient() as http_client:
             health = await http_client.get(remote_server.url_for("health"))
         assert health.status_code == 200

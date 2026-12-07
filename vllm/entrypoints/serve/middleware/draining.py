@@ -4,6 +4,7 @@ from collections.abc import Awaitable
 from http import HTTPStatus
 
 from starlette._utils import get_route_path
+from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -37,10 +38,12 @@ class DrainingMiddleware:
 
     async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
         # Closing a connection with unread request data resets it, and the
-        # client may then never see the response.
-        message = await receive()
-        while message["type"] == "http.request" and message.get("more_body"):
+        # client may then never see the response. A client waiting for
+        # `100 Continue` has sent no data, and reading would ask for it.
+        if Headers(scope=scope).get("expect", "").lower() != "100-continue":
             message = await receive()
+            while message["type"] == "http.request" and message.get("more_body"):
+                message = await receive()
 
         status = HTTPStatus.SERVICE_UNAVAILABLE
         error = ErrorInfo(
