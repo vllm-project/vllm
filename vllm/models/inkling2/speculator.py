@@ -11,7 +11,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 
-class Inkling2DSparkSpeculator(DSparkSpeculator):
+class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
     _speculator_name = "Inkling2 DSpark"
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
