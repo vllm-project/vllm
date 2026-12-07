@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -40,13 +40,25 @@ def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:
     return bool(getattr(model_config.hf_text_config, field, None))
 
 
+def _default_cpu_offload() -> bool:
+    """Default to host offload only when host and device have separate RAM."""
+    from vllm.platforms import current_platform
+
+    try:
+        return not current_platform.is_integrated_gpu()
+    except RuntimeError:
+        return True
+
+
 @config
 class EngramConfig:
     """Configuration for Engram embedding storage and sharding."""
 
-    cpu_offload: bool = True
+    cpu_offload: bool = Field(default_factory=_default_cpu_offload)
     """Store embedding weights in host memory. NVLink peer groups use local
-    Grace host memory when enabled and HBM when disabled."""
+    Grace host memory when enabled and HBM when disabled. Defaults to False on
+    integrated-memory GPUs (where host and device share physical RAM) and True
+    elsewhere."""
 
     disk_offload: bool = False
     """Keep Qwen4Exp PLE tables in the checkpoint files and read each step's
@@ -111,6 +123,27 @@ class EngramConfig:
     """File through which a peer group's engines meet once at startup. Required
     with `peer_group_size`: the same path for every engine, reachable by all of
     them and fresh per launch (e.g. under a per-job directory)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _infer_cpu_offload_for_host_options(cls, data: Any) -> Any:
+        raw_kwargs = getattr(data, "kwargs", None)
+        kw = raw_kwargs if isinstance(raw_kwargs, dict) else data
+        if (
+            isinstance(kw, dict)
+            and not getattr(data, "args", ())
+            and "cpu_offload" not in kw
+            and (
+                kw.get("dp_shared_memory")
+                or kw.get("use_thp")
+                or kw.get("peer_group_thp_dir") is not None
+            )
+        ):
+            kw = {**kw, "cpu_offload": True}
+            if raw_kwargs is not None:
+                return type(data)(getattr(data, "args", ()), kw)
+            return kw
+        return data
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
