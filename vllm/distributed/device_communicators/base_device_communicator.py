@@ -352,6 +352,18 @@ class DeviceCommunicatorBase:
         output.copy_(self.reduce_scatterv(input_, dim, sizes))
         return output
 
+    def moe_combine(
+        self,
+        input_: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Reduce-scatter of MoE expert outputs along dim 0, into `output` if
+        given. Backends may use a lossy transport here when opted in."""
+        if output is None:
+            return self.reduce_scatterv(input_, 0, sizes)
+        return self.reduce_scatterv_into_output(input_, output, 0, sizes)
+
     def get_symmetric_memory_buffer(
         self,
         role: str,
