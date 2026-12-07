@@ -135,6 +135,17 @@ def test_normalisation_nombres_canoniques():
     assert verdict("4.5", "number")
     assert not verdict("999", "integer", "valeur 1250")
     assert not verdict("4", "integer", "valeur 14")
+    # une chaîne numérique canonique suit la règle des NOMBRES, pas celle des
+    # chaînes : la source a un séparateur de milliers ou une virgule décimale
+    assert verdict("1250", "integer", "montant 1 250 euros")
+    assert verdict("12.5", "number", "taux de 12,5 ici")
+    # la virgule n'est pas un séparateur de milliers (décision #705)
+    assert not verdict("1250", "integer", "montant 1,250 euros")
+    # un champ `string` n'est pas concerné : la règle des chaînes s'applique
+    _c, gate_s, _p = gate_of(mod, fields=["n"], data="valeur 14", verbatim=True,
+                             spec={"n": {"type": "string"}})
+    assert gate_s(json.dumps({"n": "14"}))[0] is True
+    assert gate_s(json.dumps({"n": "15"}))[0] is False
 
 
 def test_enum_et_pattern():

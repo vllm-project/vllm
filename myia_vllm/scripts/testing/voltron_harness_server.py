@@ -668,9 +668,16 @@ def build_contract(t):
             extra = [k for k in obj if k not in fields]
             if missing or extra:
                 return False, f"clés manquantes {missing}, en trop {extra}"
+            # Une chaîne numérique canonique (#705 point 5) suit la règle des
+            # Nombres, pas celle des chaînes : une source écrite « 1 250 » est
+            # souvent rendue "1250". Le contrôle des chiffres, lui, lit la
+            # chaîne d'origine.
+            normalized = {f: _normalize_extract_value(contract["spec"].get(f), obj[f])
+                          for f in fields}
             if contract["verbatim"]:
                 bad = [k for k, v in obj.items()
-                       if isinstance(v, str) and str(v) not in data]
+                       if isinstance(v, str) and str(v) not in data
+                       and isinstance(normalized[k], str)]
                 if bad:
                     return False, f"valeurs non verbatim (reformulées): {bad}"
                 # Nombres (#694) : le verbatim ne couvrait que les chaînes, donc
@@ -687,8 +694,6 @@ def build_contract(t):
                     return False, ("valeurs numériques absentes des Données "
                                    f"(inventées ?): {inv}")
             if contract["spec"]:
-                normalized = {f: _normalize_extract_value(contract["spec"].get(f), obj[f])
-                              for f in fields}
                 if contract["verbatim"]:
                     inv = {f: obj[f] for f in fields
                            if isinstance(obj[f], str) and not isinstance(normalized[f], str)
