@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from collections.abc import Iterator
 from types import MethodType
 from weakref import WeakMethod
@@ -579,12 +578,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 "activation mode %s (VLLM_ROCM_USE_AITER_MOE_SITUV2).",
                 rocm_aiter_ops.get_fused_moe_situv2_activation(),
             )
-
-            if rocm_aiter_ops.is_fused_moe_situv2_enabled():
-                # a16w4 does not read this bound. Force 0 so leftover a8w4
-                # config cannot keep bf16 activations.
-                # TODO: Remove once AITER takes this as a kernel argument.
-                os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
             return backend, backend_to_kernel_cls(backend)[0]
         return select_deepseek_v4_mxfp4_moe_backend(moe)
 
