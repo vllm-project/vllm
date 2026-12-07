@@ -102,6 +102,12 @@ After sampling, the model runner scores the logits rows. The scores follow the
 same path as logprobs, so speculative-decoding rejection and stop-string
 trimming apply to them too.
 
+A loaded monitor still costs memory and time when no request asks for scores:
+the decoder returns each tapped layer's residual for every scheduled token on
+every step. Each tap adds activation memory, which grows with
+`max_num_batched_tokens` and leaves less KV cache, and the monitor lowers
+throughput slightly.
+
 If a step's scores for a request are missing or malformed, the request ends
 with an error and that step's tokens are not returned.
 
