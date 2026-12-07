@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.27@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 # The vLLM Dockerfile is used to construct vLLM image that can be directly used
 # to run the OpenAI compatible server.
 
@@ -586,7 +587,9 @@ FROM build-deps AS build
 
 WORKDIR /workspace
 
-COPY . .
+# Exclude .git so it is not exported in the mode=max cache layer on every
+# commit; the RUNs below bind-mount .git when they need it.
+COPY --exclude=.git . .
 
 # Drop the pre-built Rust artifacts into the source tree. setup.py detects
 # them and ships them as-is, skipping the local Rust build.
@@ -835,7 +838,19 @@ RUN CUDA_VERSION_DASH=$(echo $CUDA_VERSION | cut -d. -f1,2 | tr '.' '-') && \
         libnuma-dev \
         # numactl CLI for NUMA binding at runtime
         numactl && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    # Drop six large CUDA static archives (~1.2 GB) that vLLM and FlashInfer
+    # runtime JIT do not link (they link the shared CUDA libraries instead).
+    # Exact filenames, NOT a *_static.a wildcard: nvcc links libcudart_static.a
+    # by default and -rdc device linking needs libcudadevrt.a, so both stay.
+    # libnvptxcompiler_static.a moves to libnvptxcompiler-dev in CUDA 13.5, so
+    # remove it only when present.
+    rm /usr/local/cuda/lib64/libcublas_static.a \
+       /usr/local/cuda/lib64/libcublasLt_static.a \
+       /usr/local/cuda/lib64/libcurand_static.a \
+       /usr/local/cuda/lib64/libnvrtc_static.a \
+       /usr/local/cuda/lib64/libnvrtc-builtins_static.a && \
+    rm -f /usr/local/cuda/lib64/libnvptxcompiler_static.a
 
 # Ensures nvcc/ptxas (installed above, needed at runtime for FlashInfer/
 # DeepGEMM/EP kernel JIT compilation) are reachable on PATH. Harmless no-op
@@ -1205,11 +1220,17 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
 # Branches from toolchain rather than test-deps so this stage runs in parallel
 # with vllm-runtime-base/test-deps and does not invalidate on requirements/ edits.
 FROM toolchain AS test-src
-COPY . /src
 # Source code is used in the `python_only_compile.sh` test
 # We hide it inside `src/` so that this source code
-# will not be imported by other tests
-RUN cd /src && mkdir src && mv vllm src/vllm
+# will not be imported by other tests. Two COPYs instead of `mv` keep the
+# vllm/ tree out of a second layer.
+COPY --exclude=.git --exclude=vllm . /src/
+COPY vllm /src/src/vllm
+# .git stays out of the image and the mode=max cache. The one thing tests read
+# from it, the merge base with main, is recorded in .ci-merge-base.
+RUN --mount=type=bind,source=.git,target=/git \
+    { git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > /src/.ci-merge-base 2>/dev/null \
+      || rm -f /src/.ci-merge-base; }
 
 #################### STAGE: test ####################
 # image to run unit testing suite
