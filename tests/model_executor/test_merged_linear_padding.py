@@ -259,3 +259,139 @@ def test_nvfp4_fused_on_disk_fills_the_padding_slot(dist_init) -> None:
     assert not padded.weight_scale.float()[sum(ROWS) :].any()
     padded.quant_method.process_weights_after_loading(padded)
     torch.testing.assert_close(padded.weight_global_scale, torch.tensor(6.8e-4))
+
+
+TP2_CASES = ("bf16", "fp8_channel", "int8_group", "nvfp4_sharded", "nvfp4_fused")
+
+
+def _tp2_case(case):
+    """Global checkpoint shards and the quant config of one TP2 case."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticChannelSym,
+        kInt8Static,
+        kNvfp4Static,
+    )
+
+    torch.manual_seed(0)
+    if case == "bf16":
+        return [{"weight": torch.randn(rows, HIDDEN).bfloat16()} for rows in ROWS], None
+    if case == "fp8_channel":
+        return _fp8_channel_shards(), _config(kFp8StaticChannelSym)
+    if case == "int8_group":
+        shards = [
+            {
+                "weight": torch.randint(-127, 128, (rows, HIDDEN), dtype=torch.int8),
+                "weight_scale": torch.rand(rows, HIDDEN // 32).half() + 0.01,
+            }
+            for rows in ROWS
+        ]
+        return shards, _config(kInt8Static, group_size=32)
+    scales = (7.0e-4, 5.0e-4) if case == "nvfp4_sharded" else (6.8e-4, 6.8e-4)
+    return _nvfp4_shards(scales), _config(kNvfp4Static, group_size=16)
+
+
+def _tp2_worker(rank: int, world_size: int, port: int, case: str) -> None:
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    def merged(quant_config, padding_size):
+        return MergedColumnParallelLinear(
+            HIDDEN,
+            list(ROWS),
+            padding_size=padding_size,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="layers.0.attn_hyper_connection.input_mix_weight_down_block_inject",
+            return_bias=False,
+        )
+
+    def local(shards, name):
+        # This rank's rows of every logical shard, in output order.
+        return torch.cat([s[name].chunk(world_size, dim=0)[rank] for s in shards])
+
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=world_size,
+            rank=rank,
+            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            local_rank=rank,
+            backend="gloo",
+        )
+        initialize_model_parallel(world_size, 1)
+        try:
+            shards, quant_config = _tp2_case(case)
+            padded, ref = merged(quant_config, PAD), merged(quant_config, 0)
+            rows = sum(ROWS) // world_size  # 130 loaded rows, then PAD padding rows
+            assert padded.weight.shape[0] == rows + PAD
+            if case == "nvfp4_fused":
+                fused = {
+                    name: torch.cat([s[name] for s in shards])
+                    for name in ("weight", "weight_scale")
+                }
+                fused["weight_scale_2"] = torch.tensor(6.8e-4)
+                for layer in (padded, ref):
+                    for name, tensor in fused.items():
+                        set(layer.load_weights([(name, tensor.clone())]))
+                    assert layer.pop_missing_shards() == []
+            else:
+                _load(padded, shards)
+                _load(ref, shards)
+
+            torch.testing.assert_close(padded.weight[:rows], ref.weight, atol=0, rtol=0)
+            assert not padded.weight.float()[rows:].any()
+            if case != "int8_group":  # INT8 weights are stored repacked
+                torch.testing.assert_close(
+                    padded.weight[:rows], local(shards, "weight"), atol=0, rtol=0
+                )
+            if case != "bf16":
+                scale = padded.weight_scale
+                assert not torch.isnan(scale.float()).any()
+                assert not scale.float()[rows:].any()
+                torch.testing.assert_close(
+                    scale[:rows].float(),
+                    local(shards, "weight_scale").to(scale.dtype).float(),
+                    atol=0,
+                    rtol=0,
+                )
+            if case == "nvfp4_sharded":
+                assert padded.weight_scale_2.tolist() == pytest.approx(
+                    [7.0e-4, 5.0e-4, 5.0e-4]
+                )
+            if case == "nvfp4_fused":
+                assert (padded.weight_scale_2 == torch.tensor(6.8e-4)).all()
+
+            for layer in (padded, ref):
+                layer.quant_method.process_weights_after_loading(layer)
+            if case == "bf16":
+                x = torch.randn(5, HIDDEN).bfloat16()
+                out = padded(x)
+                torch.testing.assert_close(out[:, :rows], ref(x), atol=0, rtol=0)
+                assert not out[:, rows:].any()
+            elif case == "fp8_channel":
+                w_pad, w_ref = _fp8_dequant(padded), _fp8_dequant(ref)
+                torch.testing.assert_close(w_pad[:rows], w_ref, atol=0, rtol=0)
+                assert not w_pad[rows:].any()
+            elif case.startswith("nvfp4"):
+                expected = 7.0e-4 if case == "nvfp4_sharded" else 6.8e-4
+                torch.testing.assert_close(
+                    padded.weight_global_scale, torch.tensor(expected)
+                )
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize("case", TP2_CASES)
+def test_tp2_padding_rows_per_rank(case) -> None:
+    """Two CPU ranks on Gloo: each rank loads its slice of every shard, and its
+    PAD padding rows at the end get the same treatment as with TP1."""
+    import torch.multiprocessing as mp
+
+    from vllm.utils.network_utils import get_open_port
+
+    mp.spawn(_tp2_worker, args=(2, get_open_port(), case), nprocs=2, join=True)
