@@ -3094,3 +3094,42 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("M", "E", "N", "K", "topk", "dtype", "expected_m", "expected_k", "expected_g"),
+    [
+        # Fine-grained MoEs at medium M remain memory-bound per expert
+        # (tokens_per_expert = 4..16), keeping compact M tiles and K=128.
+        (128, 256, 512, 2048, 8, None, 16, 128, 1),
+        (128, 64, 1024, 2048, 8, None, 32, 128, 1),
+        (256, 128, 768, 2048, 8, None, 32, 128, 1),
+        # Compute-bound per-expert loads promote BLOCK_SIZE_M and enable L2
+        # grouping using (M * topk) / E rather than M // E.
+        (512, 8, 3584, 4096, 2, None, 128, 64, 1),
+        (1024, 8, 3584, 4096, 2, None, 128, 64, 8),
+        (2048, 8, 3584, 4096, 2, None, 128, 64, 16),
+        (8192, 256, 512, 2048, 8, None, 128, 64, 8),
+        # FP8 per-tensor keeps K=128 across all M while sharing per-expert scaling.
+        (512, 8, 3584, 4096, 2, "fp8_w8a8", 128, 128, 1),
+        (1024, 8, 3584, 4096, 2, "fp8_w8a8", 128, 128, 8),
+        # Zero-token edge shape stays valid.
+        (0, 64, 1024, 2048, 8, None, 16, 128, 1),
+    ],
+)
+def test_get_default_config_scales_with_tokens_per_expert(
+    M: int,
+    E: int,
+    N: int,
+    K: int,
+    topk: int,
+    dtype: str | None,
+    expected_m: int,
+    expected_k: int,
+    expected_g: int,
+):
+    """Default Triton MoE tile/grouping sizes follow per-expert load (M*topk)/E."""
+    cfg = fused_moe_module.get_default_config(M, E, N, K, topk, dtype)
+    assert cfg["BLOCK_SIZE_M"] == expected_m
+    assert cfg["BLOCK_SIZE_K"] == expected_k
+    assert cfg["GROUP_SIZE_M"] == expected_g
