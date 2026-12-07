@@ -2241,6 +2241,35 @@ class TestGetLayerConfigFusedQKV:
         )
         assert bits == 8
 
+    def test_padding_pseudo_shard_is_ignored(self):
+        """Pseudo-shards (leading `_`) have no checkpoint tensor, so they must
+        not fall back to the default config and conflict with real shards.
+
+        Mirrors the Qwen4Exp HyperConnection merged down+inject linear.
+        """
+        config = make_config(
+            extra_config={
+                "model.layers.0.attn_hyper_connection.input_mix_weight_down": {
+                    "bits": 16
+                },
+                "model.layers.0.attn_hyper_connection.block_inject_weight": {
+                    "bits": 16
+                },
+            }
+        )
+        config.packed_modules_mapping = {
+            "input_mix_weight_down_block_inject": [
+                "input_mix_weight_down",
+                "block_inject_weight",
+                "_input_mix_padding",
+            ],
+        }
+        bits, _, _ = config.get_layer_config(
+            DummyLayer(),
+            "model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject",
+        )
+        assert bits == 16
+
 
 # ---------------------------------------------------------------------------
 # INC XPU w4a8: int4 weights with dynamic per-token int8 activations
