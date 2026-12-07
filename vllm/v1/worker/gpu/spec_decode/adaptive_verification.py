@@ -26,6 +26,15 @@ from vllm.v1.worker.gpu.attn_utils import (
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
+# The cost-profiling sweep runs this many times. A transient of a few hundred
+# milliseconds to seconds during a sweep can time a run of consecutive sizes
+# (at its head, in its middle or at its last point) at several times their
+# cost, and the running maximum of the cost tables then lifts every larger size
+# to the spike, so the budget verifies nearly every draft. A transient rarely
+# hits the same sizes of two sweeps: the second sweep re-times every size.
+PROFILE_SWEEPS = 2
+# Two timings of a size agree when they are within this ratio.
+_COST_CURVE_CLEAN_RATIO = 1.25
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -211,6 +220,59 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+def _median_curve(points: Iterable[tuple[int, float]]) -> list[tuple[int, float]]:
+    grouped: defaultdict[int, list[float]] = defaultdict(list)
+    for key, value in points:
+        grouped[key].append(value)
+    return [(k, float(np.median(v))) for k, v in sorted(grouped.items())]
+
+
+def _curves_from_samples(
+    samples: Iterable[StepTimingSample],
+) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+    samples = list(samples)
+    # Draft curve: eager-target steps inflate drafter timings (the CPU is
+    # still launching kernels, opening gaps between the drafter's events),
+    # and request counts — unlike token counts — collide across execution
+    # modes, so only graph-replay samples may price the draft curve.
+    draft_curve = _median_curve(
+        (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+    )
+    verify_curve = _median_curve((s.num_target_tokens, s.forward_ms) for s in samples)
+    return draft_curve, verify_curve
+
+
+def clean_cost_curve(
+    curve: list[tuple[int, float]],
+    recheck: list[tuple[int, float]] | None = None,
+    ratio: float = _COST_CURVE_CLEAN_RATIO,
+) -> list[tuple[int, float]]:
+    """Remove profiling transients from a (size, cost) curve.
+
+    A size whose time in ``recheck`` (a second sweep) differs from its time in
+    ``curve`` by more than ``ratio`` takes the smaller of the two. Then a point
+    still above ``ratio`` times the minimum of the points after it takes that
+    minimum: a spike both sweeps agree on cannot lift every larger size in the
+    tables' running maximum, while a larger size that is genuinely cheaper
+    (another kernel at that padded size) keeps its time. A clean curve comes
+    out unchanged.
+    """
+    other = dict(recheck or ())
+    merged = []
+    for size, cost in curve:
+        again = other.get(size)
+        if again is not None and max(cost, again) > ratio * min(cost, again):
+            cost = min(cost, again)
+        merged.append((size, cost))
+    later = float("inf")
+    for i in range(len(merged) - 1, -1, -1):
+        size, cost = merged[i]
+        if cost > ratio * later:
+            merged[i] = (size, later)
+        later = min(later, cost)
+    return merged
+
+
 class AdmittedDraftCounts:
     """Per-request admitted draft counts, in flight to the host."""
 
@@ -334,26 +396,37 @@ class AdaptiveVerificationManager:
                     "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
                 }
 
-    def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
-        def median_curve(
-            points: Iterable[tuple[int, float]],
-        ) -> list[tuple[int, float]]:
-            grouped: defaultdict[int, list[float]] = defaultdict(list)
-            for key, value in points:
-                grouped[key].append(value)
-            return [(k, float(np.median(v))) for k, v in sorted(grouped.items())]
-
-        # Draft curve: eager-target steps inflate drafter timings (the CPU is
-        # still launching kernels, opening gaps between the drafter's events),
-        # and request counts — unlike token counts — collide across execution
-        # modes, so only graph-replay samples may price the draft curve.
-        draft_curve = median_curve(
-            (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+    def set_initial_cost_curves(
+        self,
+        samples: list[StepTimingSample],
+        recheck_samples: list[StepTimingSample] | None = None,
+    ) -> None:
+        """Set the cost curves from a profiling sweep's timings, cleaned of
+        transients with a second sweep's (``recheck_samples``) when given."""
+        draft_curve, verify_curve = _curves_from_samples(samples)
+        recheck_draft, recheck_verify = (
+            _curves_from_samples(recheck_samples)
+            if recheck_samples is not None
+            else (None, None)
         )
-        verify_curve = median_curve(
-            (s.num_target_tokens, s.forward_ms) for s in samples
-        )
-        self.set_cost_curves(draft_curve, verify_curve)
+        cleaned_draft = clean_cost_curve(draft_curve, recheck_draft)
+        cleaned_verify = clean_cost_curve(verify_curve, recheck_verify)
+        changed = [
+            (name, size, round(raw, 3), round(cost, 3))
+            for name, before, after in (
+                ("draft", draft_curve, cleaned_draft),
+                ("verify", verify_curve, cleaned_verify),
+            )
+            for (size, raw), (_, cost) in zip(before, after)
+            if cost != raw
+        ]
+        if changed:
+            logger.info(
+                "Adaptive verification cost curves: profiling transients "
+                "replaced (curve, size, ms before, ms after): %s",
+                changed,
+            )
+        self.set_cost_curves(cleaned_draft, cleaned_verify)
 
     def set_cost_curves(
         self,

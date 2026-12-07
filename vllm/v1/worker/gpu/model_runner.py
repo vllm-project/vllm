@@ -174,6 +174,7 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+    PROFILE_SWEEPS,
     AdaptiveVerificationManager,
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
@@ -1254,12 +1255,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         read KV context from the committed blocks."""
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
-        with self.step_timing.collect() as timings:
-            for batch in self.adaptive_verification.batches_to_profile(
-                self.cudagraph_manager.captured_token_counts()
-            ):
-                self._dummy_run(**batch, skip_eplb=True)
-        self.adaptive_verification.set_initial_cost_curves(timings)
+        sweeps = []
+        for _ in range(PROFILE_SWEEPS):
+            with self.step_timing.collect() as timings:
+                for batch in self.adaptive_verification.batches_to_profile(
+                    self.cudagraph_manager.captured_token_counts()
+                ):
+                    self._dummy_run(**batch, skip_eplb=True)
+            sweeps.append(timings)
+        self.adaptive_verification.set_initial_cost_curves(*sweeps)
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request

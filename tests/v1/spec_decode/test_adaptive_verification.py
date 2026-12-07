@@ -382,6 +382,89 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     assert curves["draft"] == [(1, 1.0), (128, 1.0)]
 
 
+# A verify curve as a ROCm server profiled it (ms by target tokens), clean.
+CLEAN_VERIFY = [
+    (1, 6.81), (2, 8.95), (4, 10.41), (8, 10.79), (16, 11.74), (32, 12.41),
+    (64, 15.57), (128, 20.21), (256, 28.28), (512, 42.81), (1024, 59.97),
+    (2048, 93.70),
+]  # fmt: skip
+
+
+def _spiked(curve, sizes, factor):
+    return [(n, t * factor if n in sizes else t) for n, t in curve]
+
+
+def test_clean_cost_curve_keeps_clean_curves():
+    assert adaptive_module.clean_cost_curve(CLEAN_VERIFY) == CLEAN_VERIFY
+    # Sweeps that agree within the ratio leave the first sweep's times.
+    recheck = [
+        (n, t * (1.2 if i % 2 else 1 / 1.2)) for i, (n, t) in enumerate(CLEAN_VERIFY)
+    ]
+    assert adaptive_module.clean_cost_curve(CLEAN_VERIFY, recheck) == CLEAN_VERIFY
+
+
+@pytest.mark.parametrize(
+    "spiked_sizes",
+    [
+        {1, 2, 4, 8},  # the sweep's head
+        {64, 128, 256},  # a run in its middle
+        {2048},  # the last point, which no later point can bound
+    ],
+)
+def test_clean_cost_curve_takes_the_second_sweep_at_a_transient(spiked_sizes):
+    spiked = _spiked(CLEAN_VERIFY, spiked_sizes, 6.0)
+    assert adaptive_module.clean_cost_curve(spiked, CLEAN_VERIFY) == CLEAN_VERIFY
+    # The transient may hit the second sweep instead: the first one's times.
+    assert adaptive_module.clean_cost_curve(CLEAN_VERIFY, spiked) == CLEAN_VERIFY
+
+
+def test_clean_cost_curve_bounds_a_spike_by_the_larger_sizes():
+    # Both sweeps spiked at 32 tokens: the larger sizes' minimum bounds it, so
+    # the tables' running maximum does not lift 64-512 tokens to 74 ms.
+    spiked = _spiked(CLEAN_VERIFY, {32}, 6.0)
+    cleaned = adaptive_module.clean_cost_curve(spiked, spiked)
+    assert cleaned[:5] == CLEAN_VERIFY[:5]
+    assert cleaned[5] == (32, 15.57)
+    assert cleaned[6:] == CLEAN_VERIFY[6:]
+    # A larger size that is genuinely cheaper (another kernel at its padded
+    # size) keeps its time; the smaller ones above 1.25x of it take it.
+    dip = [(1, 6.81), (2, 8.95), (4, 10.41), (8, 6.79), (16, 9.74), (32, 12.41)]
+    assert adaptive_module.clean_cost_curve(dip, dip) == [
+        (1, 6.81), (2, 6.79), (4, 6.79), (8, 6.79), (16, 9.74), (32, 12.41),
+    ]  # fmt: skip
+
+
+def test_profiled_sweeps_clean_transients_via_consumer(monkeypatch):
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    curves: dict[str, list[tuple[int, float]]] = {}
+    monkeypatch.setattr(
+        manager,
+        "set_cost_curves",
+        lambda draft, verify: curves.update(draft=draft, verify=verify),
+    )
+
+    def sweep(spike_at=None):
+        return [
+            StepTimingSample(
+                forward_ms=float(n) * (8.0 if n == spike_at else 1.0),
+                drafter_ms=1.0 + n / 8 * (8.0 if n == spike_at else 1.0),
+                num_target_tokens=n,
+                num_reqs=n // 8,
+                full_cudagraph=True,
+            )
+            for n in (8, 16, 32, 64)
+            for _ in range(5)
+        ]
+
+    # A spike at the last size, which only the second sweep can catch.
+    manager.set_initial_cost_curves(sweep(spike_at=64), sweep())
+    assert curves["verify"] == [(8, 8.0), (16, 16.0), (32, 32.0), (64, 64.0)]
+    assert curves["draft"] == [(1, 2.0), (2, 3.0), (4, 5.0), (8, 9.0)]
+    # Without a second sweep the curves are only bounded by the larger sizes.
+    manager.set_initial_cost_curves(sweep(spike_at=16))
+    assert curves["verify"] == [(8, 8.0), (16, 32.0), (32, 32.0), (64, 64.0)]
+
+
 def test_compact_batch_preserves_totals_and_bounds():
     # The CPU placeholder layout must keep the batch total equal to the GPU
     # total and every verification row within decode_query_len, or downstream

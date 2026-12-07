@@ -608,7 +608,7 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     curves: list[list] = []
     runner.adaptive_verification = SimpleNamespace(
         batches_to_profile=lambda sizes: [{"num_tokens": n} for n in sizes],
-        set_initial_cost_curves=curves.append,
+        set_initial_cost_curves=lambda *sweeps: curves.append(list(sweeps)),
     )
     total, cached = 16 << 30, [0]
 
@@ -628,7 +628,8 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     monkeypatch.setattr(model_runner_module, "lock_workspace", lambda: None)
 
     assert runner.capture_model(profile_only=profile_only) == 0
-    assert curves == ([] if profile_only else [[]])
+    # The sweep runs twice (PROFILE_SWEEPS), the second re-timing each size.
+    assert curves == ([] if profile_only else [[[], []]])
 
 
 @pytest.mark.parametrize("target_buffer", ["absent", "none", "tensor"])
