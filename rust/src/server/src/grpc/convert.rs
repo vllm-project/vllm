@@ -12,7 +12,7 @@ use tonic::Status;
 use tonic_types::{ErrorDetails, StatusExt};
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
-use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
@@ -428,22 +428,23 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
                 error.message.as_str()
             };
 
-            let status = if error.reasons.is_empty() {
-                Status::new(code, message)
-            } else {
-                Status::with_error_details(
-                    code,
-                    message,
-                    ErrorDetails::with_error_info(
-                        "CACHE_LOAD_FAILED",
-                        "vllm.ai",
-                        [(
-                            "reasons".into(),
-                            serde_json::to_string(&error.reasons).unwrap(),
-                        )],
-                    ),
-                )
-            };
+            let status =
+                if error.code == RequestError::CACHE_LOAD_FAILED && !error.reasons.is_empty() {
+                    Status::with_error_details(
+                        code,
+                        message,
+                        ErrorDetails::with_error_info(
+                            "CACHE_LOAD_FAILED",
+                            "vllm.ai",
+                            [(
+                                "reasons".into(),
+                                serde_json::to_string(&error.reasons).unwrap(),
+                            )],
+                        ),
+                    )
+                } else {
+                    Status::new(code, message)
+                };
 
             return Err(status);
         }
@@ -1428,6 +1429,38 @@ mod tests {
         let fin = finished(FinishReason::Error(None));
         let status = to_finish_info(&fin, &[]).expect_err("internal error");
         assert_eq!(status.code(), tonic::Code::Internal);
+    }
+
+    #[test]
+    fn validation_error_with_cache_reasons_has_no_details() {
+        let error = RequestError {
+            code: RequestError::VALIDATION_ERROR.into(),
+            message: "Invalid structured outputs.".into(),
+            retryable: false,
+            // The scheduler can add cache reasons to an existing validation error.
+            reasons: vec!["KV_LOAD_FAILED".into()],
+        };
+        let fin = finished(FinishReason::Error(Some(Box::new(error))));
+        let status = to_finish_info(&fin, &[]).expect_err("validation error");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status.details().is_empty(),
+            "unexpected cache details: {status:?}"
+        );
+    }
+
+    #[test]
+    fn cache_error_without_reasons_has_no_details() {
+        let error = RequestError {
+            code: RequestError::CACHE_LOAD_FAILED.into(),
+            message: "Cache dependency failed.".into(),
+            retryable: false,
+            reasons: vec![],
+        };
+        let fin = finished(FinishReason::Error(Some(Box::new(error))));
+        let status = to_finish_info(&fin, &[]).expect_err("cache error");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(status.details().is_empty());
     }
 
     #[test]

@@ -184,6 +184,8 @@ impl RequestError {
     /// `VLLMValidationError` for it.
     pub const VALIDATION_ERROR: &str = "validation_error";
 
+    pub const CACHE_LOAD_FAILED: &str = "cache_load_failed";
+
     /// Whether the request itself is invalid, so frontends report a client
     /// error.
     pub fn is_validation_error(&self) -> bool {
