@@ -74,10 +74,6 @@ class InputProcessor:
         self.validate_logits_processors_params = (
             self._build_logits_processors_params_validator()
         )
-        # Their validate_prompt hooks run once a request's prompt is tokenized.
-        self.validate_logits_processors_prompt = (
-            self._build_logits_processors_prompt_validator()
-        )
 
         self.generation_config_fields = model_config.try_get_generation_config()
 
@@ -136,25 +132,6 @@ class InputProcessor:
         )
 
         return build_custom_logits_processors_params_validator(custom_logitsprocs)
-
-    def _build_logits_processors_prompt_validator(
-        self,
-    ) -> Callable[[SamplingParams, int], None]:
-        """Like `_build_logits_processors_params_validator`, for the
-        processors' `validate_prompt` hooks."""
-        custom_logitsprocs = self.model_config.logits_processors
-        if self.model_config.runner_type == "pooling" and not custom_logitsprocs:
-            return lambda *_: None
-
-        from vllm.v1.worker.gpu.sample.logits_processor import (
-            build_custom_logits_processors_prompt_validator,
-        )
-
-        return build_custom_logits_processors_prompt_validator(custom_logitsprocs)
-
-    def _validate_prompt_params(self, params: SamplingParams, prompt_len: int) -> None:
-        """Check `params` against the length of the request's prompt."""
-        self.validate_logits_processors_prompt(params, prompt_len)
 
     def resolve_watermarking(self, params: SamplingParams | BeamSearchParams) -> bool:
         """Return whether watermarking will be applied to this request.
@@ -543,7 +520,6 @@ class InputProcessor:
                         parameter="prompt_logprob_token_ids",
                         value=len(rows),
                     )
-            self._validate_prompt_params(sampling_params, prompt_len)
             # If unset max tokens, then generate up to the max_model_len.
             if sampling_params.max_tokens is None:
                 sampling_params.max_tokens = (

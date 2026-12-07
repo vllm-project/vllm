@@ -208,24 +208,3 @@ def build_custom_logits_processors_params_validator(
                 raise VLLMValidationError(str(e)) from e
 
     return validate_params
-
-
-def build_custom_logits_processors_prompt_validator(
-    custom_logitsprocs: Sequence[str | type] | None,
-) -> "Callable[[SamplingParams, int], None]":
-    """Like `build_custom_logits_processors_params_validator`, for each
-    processor's `validate_prompt`: the returned callable also takes the
-    request's prompt length."""
-    classes = _cached_load_v2_logitsprocs(tuple(custom_logitsprocs or ()))
-
-    if not classes:
-        return lambda *_: None
-
-    def validate_prompt(sampling_params: "SamplingParams", prompt_len: int) -> None:
-        for cls in classes:
-            try:
-                cls.validate_prompt(sampling_params, prompt_len)
-            except ValueError as e:
-                raise VLLMValidationError(str(e)) from e
-
-    return validate_prompt

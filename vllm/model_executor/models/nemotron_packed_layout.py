@@ -185,9 +185,8 @@ def check_segment_lengths(lengths: object) -> list[int]:
 def segment_lengths(
     params: SamplingParams | None, prompt_token_ids: Sequence[int] | None
 ) -> list[int] | None:
-    """The segment lengths of a request that is read packed, else None. The
-    engine cannot refuse a request, so `NemotronPackedReadValidator` refuses
-    one with other lengths when it is admitted."""
+    """The segment lengths of a request that is read packed, else None: the
+    engine cannot refuse a request, so one with other lengths is a plain read."""
     extra_args = params.extra_args if params is not None else None
     if not extra_args or SEGMENT_LENGTHS not in extra_args:
         return None
@@ -210,15 +209,6 @@ class NemotronPackedReadValidator(LogitsProcessor):
         extra_args = sampling_params.extra_args
         if extra_args and SEGMENT_LENGTHS in extra_args:
             check_segment_lengths(extra_args[SEGMENT_LENGTHS])
-
-    @classmethod
-    def validate_prompt(cls, sampling_params: SamplingParams, prompt_len: int) -> None:
-        lengths = (sampling_params.extra_args or {}).get(SEGMENT_LENGTHS)
-        if lengths is not None and (total := sum(lengths)) != prompt_len:
-            raise ValueError(
-                f"{SEGMENT_LENGTHS} sums to {total}, and the prompt has "
-                f"{prompt_len} tokens."
-            )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         return False

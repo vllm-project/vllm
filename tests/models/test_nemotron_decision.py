@@ -633,8 +633,8 @@ def test_packed_read_sequences_follow_the_segment_mask():
     ],
 )
 def test_engine_reads_packed_only_with_lengths_that_cover_the_prompt(lengths, valid):
-    """The engine cannot refuse a request, so one with other lengths, which
-    the validator refuses when it is admitted, is a plain read there."""
+    """The engine cannot refuse a request, so one with other lengths is a
+    plain read there."""
     from vllm import SamplingParams
     from vllm.model_executor.models.nemotron_packed_layout import (
         SEGMENT_LENGTHS,
@@ -772,8 +772,8 @@ def test_packed_reads_run_on_the_model_backend_only(monkeypatch, caplog_vllm):
         (STATE_END, None, None),
         (STATE_END, [6, 2, 2], None),
         (STATE_END, [6, 0, 4], "two or more positive integers"),
-        (STATE_END, [6, 2, 1], "sums to 9, and the prompt has 10 tokens"),
-        (STATE_END, [6, 2, 3], "sums to 11, and the prompt has 10 tokens"),
+        # Not the prompt's ten tokens: the engine reads the prompt plain.
+        (STATE_END, [6, 2, 1], None),
         ({}, None, None),
         ({}, [6, 2, 2], "this server does not run packed reads"),
     ],
@@ -782,9 +782,9 @@ def test_packed_reads_run_on_the_model_backend_only(monkeypatch, caplog_vllm):
 def test_segment_lengths_are_checked_when_a_request_is_admitted(
     config, lengths, refusal
 ):
-    """A raw request is refused before it reaches the engine, which would read
-    it as a plain prompt: with lengths that do not cover its prompt, and with
-    any on a server that does not run packed reads."""
+    """A raw request is refused before it reaches the engine with lengths that
+    are not those of a packed read, and with any on a server that does not run
+    packed reads."""
     from vllm import SamplingParams
     from vllm.exceptions import VLLMValidationError
     from vllm.inputs import TokensPrompt

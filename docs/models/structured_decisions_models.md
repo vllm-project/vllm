@@ -554,9 +554,9 @@ names none.
   graphs.
 - A raw generation request is read packed when its `vllm_xargs` have
   `segment_lengths`: the number of shared tokens, then of each question's
-  tokens. Lengths that are not two or more positive integers, or that do not
-  sum to the prompt length, return 400, as does any `segment_lengths` on a
-  server that does not run packed reads.
+  tokens. Lengths that are not two or more positive integers return 400, as
+  does any `segment_lengths` on a server that does not run packed reads.
+  Lengths that do not sum to the prompt length are read as a plain prompt.
 
 #### The state-end token
 

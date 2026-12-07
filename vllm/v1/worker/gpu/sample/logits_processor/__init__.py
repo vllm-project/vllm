@@ -15,7 +15,6 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
 from vllm.v1.worker.gpu.sample.logits_processor.loader import (
     build_custom_logits_processors,
     build_custom_logits_processors_params_validator,
-    build_custom_logits_processors_prompt_validator,
 )
 
 __all__ = [
@@ -24,5 +23,4 @@ __all__ = [
     "LogitsProcessor",
     "build_custom_logits_processors",
     "build_custom_logits_processors_params_validator",
-    "build_custom_logits_processors_prompt_validator",
 ]
