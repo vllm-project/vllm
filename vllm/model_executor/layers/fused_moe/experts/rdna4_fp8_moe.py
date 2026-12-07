@@ -5,8 +5,9 @@
 For small batches, `moe_fp8_block_decode_rdna4` replaces the two Triton block
 FP8 GEMMs, the SiLU-and-mul re-quantization and the top-k reduction with two
 HIP launches. The activations are the ones the modular kernel already
-quantized per 128 values (`kFp8Dynamic128Sym`); the SiLU-and-mul output stays
-in fp32 instead of being re-quantized to FP8, which is also more accurate.
+quantized per 128 values (`kFp8Dynamic128Sym`), and the SiLU-and-mul output is
+re-quantized per 128 values as `silu_and_mul_per_block_quant` does, so the
+kernel computes what the Triton path computes up to summation order.
 
 The weights stay in the `TritonExperts` block-FP8 format, so larger batches and
 unsupported configurations fall back to the Triton kernels on the same
