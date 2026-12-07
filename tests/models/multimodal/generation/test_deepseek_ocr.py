@@ -461,15 +461,21 @@ class TestAbsPosEmbedCache:
             import vllm.model_executor.layers.interp_pos_embed as pos_embed_mod
 
             triton_calls = 0
-            orig_triton = pos_embed_mod.triton_interpolate_abs_pos
+            orig_triton = pos_embed_mod.interpolate_bicubic_aa_2d
 
-            def counting_triton(abs_pos: torch.Tensor, tgt_grid: int):
+            def counting_triton(
+                out: torch.Tensor,
+                src_2d: torch.Tensor,
+                src_size: int,
+                tgt_grid: int,
+                has_cls: bool,
+            ) -> None:
                 nonlocal triton_calls
                 triton_calls += 1
-                return orig_triton(abs_pos, tgt_grid)
+                orig_triton(out, src_2d, src_size, tgt_grid, has_cls)
 
             monkeypatch.setattr(
-                pos_embed_mod, "triton_interpolate_abs_pos", counting_triton
+                pos_embed_mod, "interpolate_bicubic_aa_2d", counting_triton
             )
             cfg_compile = VllmConfig(
                 compilation_config=CompilationConfig(
@@ -489,3 +495,103 @@ class TestAbsPosEmbedCache:
                 assert len(layer_gpu._entries) == 0
                 assert torch.equal(out[:, :1], ref[:, :1])
                 torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+                # Native fallback (bilinear) also traces cleanly with fullgraph=True.
+                layer_bil = InterpolatedPosEmbed(
+                    mode="bilinear", num_prefix_tokens=1
+                ).cuda()
+                compiled_bil = torch.compile(layer_bil, fullgraph=True)
+                with torch.inference_mode():
+                    out_bil = compiled_bil(weight_gpu, 10)
+                ref_patches = (
+                    F.interpolate(
+                        weight_gpu[0, 1:]
+                        .view(1, 16, 16, 256)
+                        .permute(0, 3, 1, 2)
+                        .float(),
+                        size=(10, 10),
+                        mode="bilinear",
+                        align_corners=False,
+                        antialias=False,
+                    )
+                    .to(torch.bfloat16)
+                    .permute(0, 2, 3, 1)
+                    .reshape(100, 256)
+                )
+                ref_bil = torch.cat([weight_gpu[0, :1], ref_patches], dim=0).unsqueeze(
+                    0
+                )
+                assert len(layer_bil._entries) == 0
+                torch.testing.assert_close(out_bil, ref_bil, atol=1e-2, rtol=1e-2)
+
+    def test_mode_defaults_validation_apply_and_grad_modes(self):
+        # Default args for mode="nearest" and mode="area" work out of the box.
+        weight_4d = torch.randn(1, 4, 4, 8, dtype=torch.float32)
+        for mode in ("nearest", "area"):
+            layer = InterpolatedPosEmbed(mode=mode, max_bytes=16384)
+            assert layer.antialias is False
+            assert layer.align_corners is None
+            with torch.inference_mode():
+                out = layer(weight_4d, (2, 3))
+            ref = F.interpolate(
+                weight_4d.permute(0, 3, 1, 2), size=(2, 3), mode=mode
+            ).permute(0, 2, 3, 1)
+            assert torch.equal(out, ref)
+
+        # Invalid mode / antialias / align_corners combinations raise ValueError.
+        with pytest.raises(ValueError, match="Unsupported mode"):
+            InterpolatedPosEmbed(mode="trilinear")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="antialias=True"):
+            InterpolatedPosEmbed(mode="nearest", antialias=True)
+        with pytest.raises(ValueError, match="align_corners"):
+            InterpolatedPosEmbed(mode="nearest", align_corners=False)
+        with pytest.raises(ValueError, match="align_corners"):
+            InterpolatedPosEmbed(mode="area", align_corners=True)
+
+        # `.to(dtype)` keeps uint8 `_buffer` and cache intact; device move resets it.
+        layer_apply = InterpolatedPosEmbed(num_prefix_tokens=1, max_bytes=16384)
+        w_cpu = torch.randn(1, 17, 16, dtype=torch.float32)
+        cached_cpu = layer_apply(w_cpu, 3)
+        layer_apply.to(dtype=torch.bfloat16)
+        assert len(layer_apply._entries) == 1
+        assert layer_apply(w_cpu, 3) is cached_cpu
+        if torch.cuda.is_available():
+            layer_apply.to(device="cuda")
+            assert len(layer_apply._entries) == 0
+            assert layer_apply._offset == 0
+            assert layer_apply._weight_id is None
+
+        # All 9 (alloc x refresh) mode combinations with requires_grad=True
+        # parameters work cleanly without inference_mode(False) on CPU & CUDA.
+        ctx_fns = [
+            torch.inference_mode,
+            torch.no_grad,
+            torch.enable_grad,
+        ]
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            dtype = torch.bfloat16 if dev == "cuda" else torch.float32
+            for alloc_ctx in ctx_fns:
+                for update_ctx in ctx_fns:
+                    layer_m = InterpolatedPosEmbed(
+                        num_prefix_tokens=1, max_bytes=65536
+                    ).to(dev)
+                    param = torch.nn.Parameter(
+                        torch.randn(1, 17, 32, device=dev, dtype=dtype),
+                        requires_grad=True,
+                    )
+                    with alloc_ctx():
+                        slot = layer_m(param, 3)
+                    ptr = slot.data_ptr()
+                    assert not slot.requires_grad
+                    with torch.no_grad():
+                        param.copy_(torch.randn_like(param) + 2.0)
+                    with update_ctx():
+                        layer_m.refresh(param)
+                        out2 = layer_m(param, 3)
+                    assert out2 is slot
+                    assert out2.data_ptr() == ptr
+                    assert not out2.requires_grad
+                    ref = interpolate_cls_abs_pos(param.detach(), 3)
+                    atol = 1e-2 if dtype == torch.bfloat16 else 1e-5
+                    torch.testing.assert_close(out2, ref, atol=atol, rtol=atol)

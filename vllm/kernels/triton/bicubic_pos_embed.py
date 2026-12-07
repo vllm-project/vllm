@@ -2,13 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused separable 2-D bicubic-antialias positional embedding interpolation."""
 
-import math
-
 import torch
 
-from vllm.triton_utils import HAS_TRITON, tl, triton
-
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+from vllm.triton_utils import tl, triton
 
 
 @triton.jit
@@ -142,22 +138,32 @@ def _select_block_and_warps(dim: int, num_pixels: int) -> tuple[int, int]:
 
 
 def interpolate_bicubic_aa_2d(
+    out: torch.Tensor,
     src_2d: torch.Tensor,
     src_size: int,
     tgt_grid: int,
     has_cls: bool,
-) -> torch.Tensor:
-    """Fused 2-D bicubic-AA interpolation for square grids (with optional CLS)."""
+) -> None:
+    """In-place 2-D bicubic-AA interpolation for square grids (with optional CLS)."""
     if src_2d.stride(-1) != 1:
         src_2d = src_2d.contiguous()
     dim = src_2d.size(-1)
+    out_tokens = tgt_grid * tgt_grid + (1 if has_cls else 0)
+    out_shape = (1, out_tokens, dim) if has_cls else (1, tgt_grid, tgt_grid, dim)
+    if (
+        out.shape != out_shape
+        or out.dtype != src_2d.dtype
+        or out.device != src_2d.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            f"out must be contiguous with shape={out_shape}, "
+            f"dtype={src_2d.dtype}, device={src_2d.device}"
+        )
+
     tmp = torch.empty(
         (src_size, tgt_grid, dim), dtype=torch.float32, device=src_2d.device
     )
-    out_tokens = tgt_grid * tgt_grid + (1 if has_cls else 0)
-    out_shape = (1, out_tokens, dim) if has_cls else (1, tgt_grid, tgt_grid, dim)
-    out = torch.empty(out_shape, dtype=src_2d.dtype, device=src_2d.device)
-
     block_c_h, warps_h = _select_block_and_warps(dim, src_size * tgt_grid)
     block_c_v, warps_v = _select_block_and_warps(dim, out_tokens)
 
@@ -183,39 +189,3 @@ def interpolate_bicubic_aa_2d(
         BLOCK_C=block_c_v,
         num_warps=warps_v,
     )
-    return out
-
-
-def triton_interpolate_abs_pos(
-    abs_pos: torch.Tensor, tgt_grid: int
-) -> torch.Tensor | None:
-    """Interpolate NHWC `(1, H, W, C)` or CLS-prefixed `(1?, src^2+1, C)` embeddings.
-
-    Returns `None` when inputs are ineligible for the Triton kernel.
-    """
-    if (
-        not HAS_TRITON
-        or not abs_pos.is_cuda
-        or abs_pos.dtype not in _SUPPORTED_DTYPES
-        or tgt_grid <= 0
-        or abs_pos.size(-1) <= 0
-    ):
-        return None
-
-    if abs_pos.ndim == 4:
-        if abs_pos.shape[0] != 1 or abs_pos.shape[1] != abs_pos.shape[2]:
-            return None
-        src_size = abs_pos.shape[1]
-        if src_size <= 0:
-            return None
-        src_2d = abs_pos.reshape(src_size * src_size, abs_pos.shape[3])
-        return interpolate_bicubic_aa_2d(src_2d, src_size, tgt_grid, False)
-
-    abs_pos_2d = abs_pos.squeeze(0)
-    if abs_pos_2d.ndim != 2 or abs_pos_2d.shape[0] <= 1:
-        return None
-    num_patches = abs_pos_2d.shape[0] - 1
-    src_size = int(math.sqrt(num_patches))
-    if src_size <= 0 or src_size * src_size != num_patches:
-        return None
-    return interpolate_bicubic_aa_2d(abs_pos_2d, src_size, tgt_grid, True)
