@@ -244,7 +244,7 @@ guide: |
     which quantizes them at load; its `--quantization-config` keeps attention
     and the other linear layers in BF16. The FP8 command re-quantizes its
     block-FP8 experts (`--quantization-config '{"moe":"mxfp4"}'`) and keeps
-    the other layers FP8 as shipped. AITER kernels are on
+    the other layers BF16 as shipped. AITER kernels are on
     (`VLLM_ROCM_USE_AITER=1`). MTP drafts with an FP8 `lm_head`
     (`draft_lm_head_quantization`). `--monokernel` runs decode steps of up to
     16 rows (4 requests with MTP) as persistent kernel launches, -22% per
