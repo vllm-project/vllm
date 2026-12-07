@@ -659,7 +659,9 @@ def test_sync_that_finds_every_rank_idle_releases():
         (120, 0, 32, 64, 64),  # resumed preempted request re-prefills
     ],
 )
-def test_prefill_tokens_of_a_step(num_tokens, placeholders, computed, scheduled, expected):
+def test_prefill_tokens_of_a_step(
+    num_tokens, placeholders, computed, scheduled, expected
+):
     """Only tokens below the request's last one are prefill, whatever the
     scheduler pads or which queue the request was resumed from."""
     request = SimpleNamespace(
