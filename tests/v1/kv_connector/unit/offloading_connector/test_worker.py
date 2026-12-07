@@ -42,7 +42,6 @@ from vllm.v1.kv_offload.config import (
     OffloadingConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
-    StoreSyncMode,
 )
 
 NUM_BLOCKS = 10
@@ -114,7 +113,6 @@ def _make_worker(
     config_replicated_layout: bool = True,
     max_concurrent_batches: int = 1,
     speculative_config=None,
-    store_sync_mode: StoreSyncMode = StoreSyncMode.LAG,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -129,7 +127,6 @@ def _make_worker(
     spec.config.canonical_layout = canonical_layout
     spec.config.parallel.rank = rank
     spec.config.parallel.local_world_size = 4
-    spec.config.store_sync_mode = store_sync_mode
     spec.get_worker.return_value = MagicMock()
 
     worker = OffloadingConnectorWorker(
@@ -1059,33 +1056,3 @@ def test_a_drafter_adds_a_step_of_lag():
     assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is True
 
 
-@pytest.mark.parametrize("lag", [1, 2])
-def test_blocking_mode_keeps_a_flush_copy_waiting_on_the_stream(lag: int):
-    """`blocking` holds a copy whatever the lag between its data and this step."""
-    worker, _ = _make_worker(
-        _kv_cache_config(1),
-        max_concurrent_batches=lag,
-        store_sync_mode=StoreSyncMode.BLOCKING,
-    )
-    metadata = _store_metadata(23, record_step=1, step=5)
-    metadata.jobs_to_flush = {23}
-
-    worker.handle_preemptions(metadata)
-
-    assert worker.worker is not None
-    worker.worker.submit_store.assert_called_once()
-    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is True
-
-
-def test_blocking_mode_holds_a_store_that_is_not_a_flush():
-    worker, _ = _make_worker(
-        _kv_cache_config(1),
-        max_concurrent_batches=1,
-        store_sync_mode=StoreSyncMode.BLOCKING,
-    )
-
-    worker.prepare_store_kv(_store_metadata(24, record_step=4, step=5))
-    worker.start_kv_transfers(_empty_metadata(5))
-
-    assert worker.worker is not None
-    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is True

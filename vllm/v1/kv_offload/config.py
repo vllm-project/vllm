@@ -7,40 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, TypeVar
-
-E = TypeVar("E", bound=Enum)
-
-
-def _enum_from_config(enum_cls: type[E], value: object, *, default: E, key: str) -> E:
-    """Parse a config value of `enum_cls`, ignoring case and spaces.
-
-    Args:
-        enum_cls: the enum to parse into.
-        value: the configured value, or None when the key is absent.
-        default: the member to return when the key is absent.
-        key: the config key, for the error message.
-
-    Returns:
-        The configured member.
-
-    Raises:
-        ValueError: on a value that is not a string or a member of the enum.
-
-    """
-    if value is None:
-        return default
-    if isinstance(value, enum_cls):
-        return value
-    if not isinstance(value, str):
-        raise ValueError(
-            f"{key} must be a string, got {type(value).__name__}: {value!r}"
-        )
-    try:
-        return enum_cls(value.strip().lower())
-    except ValueError:
-        valid = ", ".join(repr(member.value) for member in enum_cls)
-        raise ValueError(f"Invalid {key} {value!r}; expected one of {valid}") from None
+from typing import Any
 
 
 class OffloadAccessMode(Enum):
@@ -58,7 +25,21 @@ class OffloadAccessMode(Enum):
     @classmethod
     def from_config(cls, value: str | OffloadAccessMode | None) -> OffloadAccessMode:
         """Parse a configured `access_mode` value, defaulting to `readwrite`."""
-        return _enum_from_config(cls, value, default=cls.READWRITE, key="access_mode")
+        if value is None:
+            return cls.READWRITE
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(
+                f"access_mode must be a string, got {type(value).__name__}: {value!r}"
+            )
+        try:
+            return cls(value.strip().lower())
+        except ValueError:
+            valid = ", ".join(repr(access_mode.value) for access_mode in cls)
+            raise ValueError(
+                f"Invalid access_mode {value!r}; expected one of {valid}"
+            ) from None
 
     @property
     def can_read(self) -> bool:
@@ -69,28 +50,6 @@ class OffloadAccessMode(Enum):
     def can_write(self) -> bool:
         """Whether the connector may accept stores (write to the tier)."""
         return self is not OffloadAccessMode.READ
-
-
-class StoreSyncMode(Enum):
-    """When a store copy may start, relative to the step that wrote its data.
-
-    Configured through the optional `store_sync_mode` key of a connector's
-    config: `blocking` (the default) waits for the compute stream's current
-    position, and `lag` releases a copy once the compute stream is known to be
-    past the step that wrote the data.
-    """
-
-    # The copy waits for the compute stream's current position.
-    BLOCKING = "blocking"
-    # The copy starts once compute is `lag` steps past the producer step.
-    LAG = "lag"
-
-    @classmethod
-    def from_config(cls, value: str | StoreSyncMode | None) -> StoreSyncMode:
-        """Parse a configured `store_sync_mode` value, defaulting to `blocking`."""
-        return _enum_from_config(
-            cls, value, default=cls.BLOCKING, key="store_sync_mode"
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,5 +143,3 @@ class OffloadingConfig:
     kv_cache_layout: str | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
-    # When a store copy may start, relative to the step that wrote its data.
-    store_sync_mode: StoreSyncMode = StoreSyncMode.BLOCKING

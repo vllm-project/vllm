@@ -33,7 +33,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-from vllm.v1.kv_offload.config import StoreSyncMode
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
@@ -77,9 +76,6 @@ class OffloadingConnectorWorker:
         # Steps between the data of a store and its copy that need no fence
         # against the compute stream.
         self._store_lag = store_lag(vllm_config)
-        self._store_sync_mode = StoreSyncMode.from_config(
-            getattr(spec.config, "store_sync_mode", None)
-        )
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -250,15 +246,12 @@ class OffloadingConnectorWorker:
     def _store_needs_tail(self, job_record_step: int | None, current_step: int) -> bool:
         """Whether a store copy must wait for the compute stream's tail.
 
-        The tail is the compute stream's position at submission. `blocking`
-        waits for it always. Under `lag` a copy waits only while the step that
-        wrote its data may still be running: the engine has received the
-        output of step `current_step - lag`. A completed load
-        (`job_record_step is None`) wrote the data outside any step of this
-        engine.
+        The tail is the compute stream's position at submission. A copy waits
+        only while the step that wrote its data may still be running: the
+        engine has received the output of step `current_step - lag`. A
+        completed load (`job_record_step is None`) wrote the data outside any
+        step of this engine.
         """
-        if self._store_sync_mode is StoreSyncMode.BLOCKING:
-            return True
         if job_record_step is None:
             return False
         return current_step - job_record_step < self._store_lag

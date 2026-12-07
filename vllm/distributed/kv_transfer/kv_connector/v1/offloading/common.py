@@ -7,54 +7,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
-from vllm.v1.core.kv_cache_utils import (
-    partial_hash_hits_enabled,
-    resolve_kv_cache_block_sizes,
-)
-from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 ReqId = str
-
-
-def model_runner_writes_before_store(
-    kv_cache_config: KVCacheConfig,
-    vllm_config: "VllmConfig",
-) -> bool:
-    """Whether the model runner writes a reused block before a store reads it.
-
-    It writes a new block when the KV cache needs zeroing, and it copies a
-    block at a prefix-cache hit that ends inside it (CoW). Both run on the
-    compute stream, before a store copy of that block is submitted.
-
-    Args:
-        kv_cache_config: the KV cache layout of this engine.
-        vllm_config: the engine config.
-
-    Returns:
-        True when a store copy of a reused block must wait for the compute
-        stream's current position.
-
-    """
-    if kv_cache_config.needs_kv_cache_zeroing:
-        return True
-    hash_block_size = kv_cache_config.hash_block_size
-    if hash_block_size is None:
-        _, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
-    # The coordinator decides partial hash hits, and with them copy-on-write,
-    # over every group (`HybridKVCacheCoordinator.enable_partial_hash_hits`).
-    # An enabled hit can land on any prefix-cacheable group, and the
-    # coordinator also requires every group's manager to support fine-grained
-    # lookups, so ask the same question with the same manager classes.
-    return partial_hash_hits_enabled(
-        kv_cache_config.kv_cache_groups,
-        hash_block_size,
-        vllm_config.parallel_config.decode_context_parallel_size,
-        [group.manager_cls for group in kv_cache_config.kv_cache_groups],
-    )
 
 
 def store_lag(vllm_config: "VllmConfig") -> int:
