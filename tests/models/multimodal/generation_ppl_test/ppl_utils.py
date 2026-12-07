@@ -25,6 +25,7 @@ def vqa_ppl_test(
     mm_processor_kwargs=None,
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
+    answer_as_string=False,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -35,6 +36,7 @@ def vqa_ppl_test(
 
     processor = AutoProcessor.from_pretrained(model_info.name)
     image_token_id = model_info.image_token_id or processor.image_token_id
+    ignore_token_ids = [image_token_id, *(model_info.ignore_token_ids or [])]
 
     images = []
     prompts = []
@@ -55,7 +57,12 @@ def vqa_ppl_test(
                     {"type": "text", "text": question},
                 ],
             },
-            {"role": "assistant", "content": [{"type": "text", "text": answer}]},
+            {
+                "role": "assistant",
+                "content": answer
+                if answer_as_string
+                else [{"type": "text", "text": answer}],
+            },
         ]
 
         prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
@@ -102,7 +109,7 @@ def vqa_ppl_test(
                 assert len(token_data) == 1
                 token_id, token_log_prob = next(iter(token_data.items()))
 
-                if token_id == image_token_id:
+                if token_id in ignore_token_ids:
                     continue
                 token_log_probs.append(token_log_prob.logprob)
 
@@ -139,7 +146,10 @@ def vqa_ppl_test(
                 inputs = inputs.to("cuda")
                 input_ids = inputs["input_ids"]
 
-                labels = input_ids.masked_fill(input_ids == image_token_id, -100)
+                ignore_mask = torch.isin(
+                    input_ids, torch.tensor(ignore_token_ids, device=input_ids.device)
+                )
+                labels = input_ids.masked_fill(ignore_mask, -100)
                 outputs = hf_model.model(**inputs, labels=labels)
                 neg_log_likelihood = outputs.loss
                 neg_log_likelihood = neg_log_likelihood.to(torch.float32).cpu()
