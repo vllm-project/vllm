@@ -9,6 +9,13 @@ import pytest
 import torch
 
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.distributed import (
+    cleanup_dist_env_and_memory,
+    init_distributed_environment,
+    initialize_model_parallel,
+)
+from vllm.forward_context import set_forward_context
 from vllm.models.hy_v4_flash.common import engram as engram_mod
 from vllm.models.hy_v4_flash.common.engram import FlashEngram, FlashEngramLayout
 from vllm.models.hy_v4_flash.common.model import HYV4FlashModelMixin
@@ -25,9 +32,6 @@ class _FakeStream:
         self.name = name
         self.log = log
 
-    def wait_stream(self, other: "_FakeStream") -> None:
-        self.log.append(("wait_stream", self.name, other.name))
-
     def wait_event(self, event: "_FakeEvent") -> None:
         self.log.append(("wait_event", self.name, event.name))
 
@@ -41,7 +45,11 @@ class _FakeEvent:
         self.log.append(("record_event", self.name, stream.name))
 
 
-def _make_config(layer_ids: list[int] | None = None) -> SimpleNamespace:
+def _make_config(
+    layer_ids: list[int] | None = None,
+    *,
+    fp8: bool = False,
+) -> SimpleNamespace:
     layer_ids = layer_ids or [1, 2, 4]
     return SimpleNamespace(
         hidden_size=16,
@@ -53,7 +61,7 @@ def _make_config(layer_ids: list[int] | None = None) -> SimpleNamespace:
         engram_n_head_per_ngram=2,
         engram_pad_id=0,
         engram_seed=0,
-        engram_fp8_embedding=False,
+        engram_fp8_embedding=fp8,
         engram_layer_head_vocab_sizes={lid: [[7, 11], [13, 17]] for lid in layer_ids},
     )
 
@@ -83,11 +91,13 @@ def _patch_cpu_engram_env(
     *,
     main_stream: _FakeStream,
     prefetch_stream: _FakeStream,
-) -> dict[str, _FakeStream]:
+    min_eager_rows: int = 0,
+) -> None:
     """Patch CUDA stream/event/UVA hooks so FlashEngram runs on CPU."""
     active = {"stream": main_stream}
     event_counter = {"n": 0}
 
+    monkeypatch.setattr(engram_mod, "_MIN_EAGER_PREFETCH_ROWS", min_eager_rows)
     monkeypatch.setattr(engram_mod, "is_uva_available", lambda: True)
     monkeypatch.setattr(
         engram_mod, "get_accelerator_view_from_cpu_tensor", lambda tensor: tensor
@@ -96,6 +106,7 @@ def _patch_cpu_engram_env(
     monkeypatch.setattr(engram_mod, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(engram_mod, "loads_dummy_weights", lambda _: True)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: active["stream"])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     @contextmanager
     def _fake_stream_ctx(stream: _FakeStream):
@@ -115,7 +126,6 @@ def _patch_cpu_engram_env(
 
     monkeypatch.setattr(torch.cuda, "Event", _new_event)
 
-    # `pin_memory=True` fails without a CUDA runtime; keep CPU tensors unpinned.
     orig_empty = torch.empty
 
     def _cpu_empty(*args, **kwargs):
@@ -162,7 +172,6 @@ def _patch_cpu_engram_env(
         "record_stream",
         lambda self, stream: log.append(("record_stream", stream.name)),
     )
-    return active
 
 
 def test_init_engram_only_attaches_prefetch_after_start_layer(
@@ -194,46 +203,65 @@ def test_init_engram_only_attaches_prefetch_after_start_layer(
     )
 
     assert model.local_engram_layer_ids == [3, 5]
-    # layer_id=3 -> idx=2 == start_layer: no preceding layer on this PP stage.
-    first_engram = model.layers[2].engram_layer
-    assert first_engram._prefetch_stream is None
-    assert first_engram.staged_rows is None
-    # layer_id=5 -> idx=4 > start_layer: preceded by layers 2 and 3.
-    later_engram = model.layers[4].engram_layer
-    assert later_engram._prefetch_stream is prefetch_stream
-    assert later_engram.staged_rows is not None
-    assert tuple(later_engram.staged_rows.shape) == (8, 32)
-    # Staged buffer must be non-persistent so checkpoints stay clean.
-    assert "staged_rows" not in later_engram.state_dict()
+    assert model.layers[2].engram_layer._prefetch_stream is None
+    assert model.layers[2].engram_layer.staged_rows is None
+    later = model.layers[4].engram_layer
+    assert later._prefetch_stream is prefetch_stream
+    assert later.staged_rows is not None
+    assert tuple(later.staged_rows.shape) == (8, 32)
+    assert "staged_rows" not in later.state_dict()
 
 
-def test_cpu_offload_disabled_skips_prefetch_and_staging(
+def test_prefetch_gating_for_offload_batch_size_and_graph_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     log: list[tuple] = []
     main_stream = _FakeStream("main", log)
     prefetch_stream = _FakeStream("prefetch", log)
     _patch_cpu_engram_env(
-        monkeypatch, log, main_stream=main_stream, prefetch_stream=prefetch_stream
+        monkeypatch,
+        log,
+        main_stream=main_stream,
+        prefetch_stream=prefetch_stream,
+        min_eager_rows=32,
     )
 
     config = _make_config(layer_ids=[2])
-    vllm_config = _make_vllm_config(config, cpu_offload=False, max_num_batched_tokens=8)
     layout = FlashEngramLayout(config)
-    engram = FlashEngram(
-        vllm_config,
+
+    # cpu_offload=False never allocates staging or prefetches.
+    no_offload = FlashEngram(
+        _make_vllm_config(config, cpu_offload=False, max_num_batched_tokens=16),
         layout,
         layer_id=2,
         prefix="model.layers.1.engram_layer",
         prefetch_stream=prefetch_stream,  # type: ignore[arg-type]
     )
-    assert engram._prefetch_stream is None
-    assert engram.staged_rows is None
-    hashes = torch.randint(0, 40, (4, 4), dtype=torch.int32)
-    assert engram.prepare_embeddings(hashes, engram.proj_weight.dtype) is None
+    assert no_offload.staged_rows is None
+    assert not no_offload.can_prefetch(16, no_offload.proj_weight.dtype)
+
+    engram = FlashEngram(
+        _make_vllm_config(config, cpu_offload=True, max_num_batched_tokens=16),
+        layout,
+        layer_id=2,
+        prefix="model.layers.1.engram_layer",
+        prefetch_stream=prefetch_stream,  # type: ignore[arg-type]
+    )
+    dtype = engram.proj_weight.dtype
+    # 4 local heads -> threshold 32 rows requires T >= 8 outside FULL capture.
+    assert not engram.can_prefetch(0, dtype)
+    assert not engram.can_prefetch(7, dtype)
+    assert engram.can_prefetch(8, dtype)
+    assert not engram.can_prefetch(17, dtype)
+    other_dtype = torch.float16 if dtype != torch.float16 else torch.bfloat16
+    assert not engram.can_prefetch(8, other_dtype)
+
+    # Inside FULL graph capture, even T=1 prefetches (zero host replay cost).
+    monkeypatch.setattr(engram_mod, "_is_full_graph_capture", lambda: True)
+    assert engram.can_prefetch(1, dtype)
 
 
-def test_flash_engram_prefetch_stream_ordering_and_parity(
+def test_flash_engram_prefetch_reuses_events_and_matches_inline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     log: list[tuple] = []
@@ -260,107 +288,31 @@ def test_flash_engram_prefetch_stream_ordering_and_parity(
     hidden = torch.randn(4, 2, 16, dtype=engram.proj_weight.dtype)
     hashes = torch.randint(0, 40, (4, 4), dtype=torch.int32)
 
-    # Inline reference (direct call without prepare_embeddings).
     inline_out = engram(hidden, hashes)
     assert log == [
         ("lookup_norm", "main", False, None),
         ("gated_update", "main"),
     ]
 
-    # Prefetched path passes the background SM grid cap through to lookup_norm.
-    engram._prefetch_max_grid = 39
+    engram._prefetch_max_grid = 15
     log.clear()
     staged = engram.prepare_embeddings(hashes, hidden.dtype)
     assert staged is not None
     assert engram.staged_rows is not None
     assert staged.data_ptr() == engram.staged_rows.data_ptr()
-
-    # Simulate preceding decoder layer compute on main stream between fork and join.
     log.append(("decoder_layer_compute", "main"))
-
     prefetched_out = engram(hidden, hashes, prefetched_x=staged)
     torch.testing.assert_close(prefetched_out, inline_out, rtol=0, atol=0)
     assert log == [
-        ("wait_stream", "prefetch", "main"),
+        ("record_event", "ev1", "main"),
+        ("wait_event", "prefetch", "ev1"),
         ("record_stream", "prefetch"),
         ("enter_stream", "prefetch"),
-        ("lookup_norm", "prefetch", True, 39),
-        ("record_event", "ev1", "prefetch"),
+        ("lookup_norm", "prefetch", True, 15),
+        ("record_event", "ev2", "prefetch"),
         ("decoder_layer_compute", "main"),
-        ("wait_event", "main", "ev1"),
+        ("wait_event", "main", "ev2"),
         ("gated_update", "main"),
-    ]
-
-    # Fallback guards: batch > max_num_batched_tokens or mismatched dtype skip prefetch.
-    big_hashes = torch.randint(0, 40, (9, 4), dtype=torch.int32)
-    assert engram.prepare_embeddings(big_hashes, hidden.dtype) is None
-    other_dtype = torch.float16 if hidden.dtype != torch.float16 else torch.bfloat16
-    assert engram.prepare_embeddings(hashes, other_dtype) is None
-
-
-def test_flash_engram_prefetch_uses_breakable_cudagraph_eager_breaks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    log: list[tuple] = []
-    main_stream = _FakeStream("main", log)
-    prefetch_stream = _FakeStream("prefetch", log)
-    _patch_cpu_engram_env(
-        monkeypatch, log, main_stream=main_stream, prefetch_stream=prefetch_stream
-    )
-
-    config = _make_config(layer_ids=[2])
-    vllm_config = _make_vllm_config(config, cpu_offload=True, max_num_batched_tokens=8)
-    layout = FlashEngramLayout(config)
-    engram = FlashEngram(
-        vllm_config,
-        layout,
-        layer_id=2,
-        prefix="model.layers.1.engram_layer",
-        prefetch_stream=prefetch_stream,  # type: ignore[arg-type]
-    )
-    engram.proj_weight.data.zero_()
-    engram.proj_bias.data.zero_()
-
-    # Simulate an active BreakableCUDAGraphCapture without needing a CUDA device.
-    recorded_eagers: list = []
-
-    class _FakeCapture:
-        _capturing = True
-
-        def add_eager(self, fn):
-            recorded_eagers.append(fn)
-            return fn()
-
-    monkeypatch.setattr(
-        BreakableCUDAGraphCapture, "current", classmethod(lambda cls: _FakeCapture())
-    )
-    monkeypatch.setattr(
-        "vllm.compilation.breakable_cudagraph._weak_ref_capture_arg", lambda x: x
-    )
-
-    hidden = torch.randn(3, 2, 16, dtype=engram.proj_weight.dtype)
-    hashes = torch.randint(0, 40, (3, 4), dtype=torch.int32)
-
-    staged = engram.prepare_embeddings(hashes, hidden.dtype)
-    assert staged is not None
-    _ = engram(hidden, hashes, prefetched_x=staged)
-
-    # Exactly two eager breaks recorded: _start_prefetch and _finish_prefetch.
-    assert len(recorded_eagers) == 2
-
-    # Replay the recorded eager callables without re-entering Python forward().
-    log.clear()
-    recorded_eagers[0]()
-    log.append(("replayed_graph_segment", "main"))
-    recorded_eagers[1]()
-    assert log == [
-        ("wait_stream", "prefetch", "main"),
-        ("record_stream", "prefetch"),
-        ("enter_stream", "prefetch"),
-        ("lookup_norm", "prefetch", True, None),
-        ("record_event", "ev1", "prefetch"),
-        ("replayed_graph_segment", "main"),
-        ("wait_event", "main", "ev1"),
     ]
 
 
@@ -374,7 +326,6 @@ def test_lookup_norm_max_grid_caps_launch_grid(
     class _FakeKernel:
         def __getitem__(self, grid):
             def _launch(*args, **kwargs):
-                # 6th positional arg is num_tokens.
                 launched.append((grid, args[5]))
 
             return _launch
@@ -420,14 +371,12 @@ def test_lookup_norm_out_buffer_matches_allocated_cuda() -> None:
     assert out.data_ptr() == buf.data_ptr()
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
-    # Persistent grid-stride path (max_grid < num_tokens, non-divisible).
     capped = lookup_norm(
         table, None, hashes, 0, 64, gamma, torch.bfloat16, out=buf[:16], max_grid=3
     )
     assert capped.data_ptr() == buf.data_ptr()
     torch.testing.assert_close(capped, ref, rtol=0, atol=0)
 
-    # FP8 table + scales with capped persistent grid.
     fp8_table = (torch.randn(64, 32, device="cuda") * 20).to(torch.float8_e4m3fn)
     scales = (torch.rand(64, device="cuda") * 0.05).bfloat16()
     ref_fp8 = lookup_norm(fp8_table, scales, hashes, 0, 64, gamma, torch.bfloat16)
@@ -443,3 +392,118 @@ def test_lookup_norm_out_buffer_matches_allocated_cuda() -> None:
         max_grid=3,
     )
     torch.testing.assert_close(capped_fp8, ref_fp8, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_flash_engram_cuda_uva_prefetch_and_cudagraph_parity() -> None:
+    if not engram_mod.is_uva_available():
+        pytest.skip("UVA required")
+
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method="tcp://127.0.0.1:29591",
+            local_rank=0,
+        )
+        initialize_model_parallel(tensor_model_parallel_size=1)
+        try:
+            config = _make_config(layer_ids=[2], fp8=True)
+            vllm_config = _make_vllm_config(
+                config, cpu_offload=True, max_num_batched_tokens=2048
+            )
+            layout = FlashEngramLayout(config)
+            stream = torch.cuda.Stream()
+            torch.set_default_dtype(torch.bfloat16)
+            torch.set_default_device("cuda")
+            try:
+                engram = FlashEngram(
+                    vllm_config,
+                    layout,
+                    layer_id=2,
+                    prefix="model.layers.1.engram_layer",
+                    prefetch_stream=stream,
+                )
+            finally:
+                torch.set_default_device("cpu")
+                torch.set_default_dtype(torch.float32)
+
+            emb = engram.multi_head_embedding.embedding
+            emb.weight.view(torch.uint8).fill_(0x38)
+            emb.weight_scale_inv.fill_(0.25)
+            torch.manual_seed(0)
+            engram.proj_weight.normal_(0, 0.02)
+            engram.proj_bias.zero_()
+            engram.lookup_norm_weight.fill_(1.0)
+            engram.key_norm_weight.fill_(1.0)
+            engram.query_norm_weight.fill_(1.0)
+            engram.hc_scale_weight.fill_(0.1)
+            engram.unified_pre_gamma.fill_(1.0)
+
+            num_emb = engram.multi_head_embedding.num_embeddings
+
+            # Large eager batch crosses row threshold and matches inline bit-for-bit.
+            hidden_lg = torch.randn(2048, 2, 16, device="cuda", dtype=torch.bfloat16)
+            hashes_lg = torch.randint(
+                0, num_emb, (2048, 4), device="cuda", dtype=torch.int32
+            )
+            ref_lg = engram(hidden_lg, hashes_lg)
+            staged_lg = engram.prepare_embeddings(hashes_lg, hidden_lg.dtype)
+            assert staged_lg is not None
+            out_lg = engram(hidden_lg, hashes_lg, prefetched_x=staged_lg)
+            torch.testing.assert_close(out_lg, ref_lg, rtol=0, atol=0)
+
+            # Small batch: PIECEWISE skips prefetch (no extra break), FULL uses it.
+            static_h = torch.randn(8, 2, 16, device="cuda", dtype=torch.bfloat16)
+            static_ids = torch.randint(
+                0, num_emb, (8, 4), device="cuda", dtype=torch.int32
+            )
+            out_buf = torch.empty_like(static_h)
+            cap_stream = torch.cuda.Stream()
+
+            def _capture(mode: CUDAGraphMode) -> BreakableCUDAGraphCapture:
+                cap = BreakableCUDAGraphCapture()
+                torch.accelerator.synchronize()
+                with (
+                    torch.cuda.stream(cap_stream),
+                    set_forward_context(
+                        None, VllmConfig(), cudagraph_runtime_mode=mode
+                    ),
+                    cap,
+                ):
+                    p = engram.prepare_embeddings(static_ids, static_h.dtype)
+                    if mode == CUDAGraphMode.FULL:
+                        assert p is not None
+                    else:
+                        assert p is None
+                    out_buf.copy_(engram(static_h, static_ids, prefetched_x=p))
+                torch.accelerator.synchronize()
+                return cap
+
+            pw_cap = _capture(CUDAGraphMode.PIECEWISE)
+            full_cap = _capture(CUDAGraphMode.FULL)
+
+            for seed in range(3):
+                g = torch.Generator(device="cuda").manual_seed(100 + seed)
+                static_h.copy_(
+                    torch.randn(
+                        8, 2, 16, generator=g, device="cuda", dtype=torch.bfloat16
+                    )
+                )
+                static_ids.copy_(
+                    torch.randint(
+                        0,
+                        num_emb,
+                        (8, 4),
+                        generator=g,
+                        device="cuda",
+                        dtype=torch.int32,
+                    )
+                )
+                ref = engram(static_h, static_ids)
+                pw_cap.replay()
+                torch.testing.assert_close(out_buf, ref, rtol=0, atol=0)
+                full_cap.replay()
+                torch.testing.assert_close(out_buf, ref, rtol=0, atol=0)
+        finally:
+            cleanup_dist_env_and_memory()

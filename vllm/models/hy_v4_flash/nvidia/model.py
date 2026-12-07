@@ -7,8 +7,10 @@ from itertools import islice
 import torch
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import WeightsMapper, copy_pp_buffers
@@ -21,6 +23,7 @@ from vllm.models.hy_v4.nvidia.model import (
     IHCCarry,
 )
 from vllm.models.hy_v4.weight_utils import HYV4_MLP_MAPPER
+from vllm.models.hy_v4_flash.common.engram import FlashEngram
 from vllm.models.hy_v4_flash.common.model import (
     HYV4FlashForCausalLMMixin,
     HYV4FlashModelMixin,
@@ -97,6 +100,10 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             and engram_config.cpu_offload
             else None
         )
+        self._engram_prefetch_stream = engram_prefetch_stream
+        self._engram_prefetch_start = (
+            torch.cuda.Event() if engram_prefetch_stream is not None else None
+        )
         self.init_engram(
             vllm_config, prefix, engram_prefetch_stream=engram_prefetch_stream
         )
@@ -119,6 +126,43 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             if local_layers
             else None
         )
+
+    @eager_break_during_capture
+    def _prepare_engram_hashes_and_prefetch(
+        self,
+        input_ids: torch.Tensor,
+        lookback: torch.Tensor | None,
+        hashes: torch.Tensor,
+        targets: list[tuple[int, FlashEngram]],
+    ) -> None:
+        # Fuse hash generation and all upfront prefetches into one eager break
+        # so breakable CUDA graphs do not emit empty segments between layers.
+        assert (
+            self.engram_hash is not None
+            and self._engram_prefetch_stream is not None
+            and self._engram_prefetch_start is not None
+        )
+        metadata = get_forward_context().attn_metadata
+        self.engram_hash.prepare_hashes(
+            input_ids,
+            lookback,
+            metadata[self.engram_metadata_layer]
+            if isinstance(metadata, dict) and self.engram_metadata_layer is not None
+            else None,
+            hashes,
+        )
+        current = torch.cuda.current_stream()
+        stream = self._engram_prefetch_stream
+        self._engram_prefetch_start.record(current)
+        stream.wait_event(self._engram_prefetch_start)
+        hashes.record_stream(stream)
+        num_tokens = hashes.shape[1]
+        with torch.cuda.stream(stream):
+            for hash_idx, engram in targets:
+                assert engram.staged_rows is not None
+                engram._enqueue_prefetch(
+                    hashes[hash_idx], engram.staged_rows[:num_tokens]
+                )
 
     def forward(
         self,
@@ -156,25 +200,32 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             ),
             dtype=torch.int32,
         )
-        self.engram_hash.prepare_hashes_with_output(
-            input_ids,
-            lookback_token_ids,
-            self.engram_metadata_layer,
-            hashes,
-        )
         hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)
         }
-        prefetched_engram: dict[int, torch.Tensor | None] = {}
+        num_tokens = input_ids.numel()
+        prefetched_engram: dict[int, torch.Tensor] = {}
+        prefetch_targets: list[tuple[int, FlashEngram]] = []
         for layer_id in self.local_engram_layer_ids:
             layer_idx = layer_id - 1
             if layer_idx > self.start_layer:
-                prefetched_engram[layer_idx] = self.layers[
-                    layer_idx
-                ].engram_layer.prepare_embeddings(
-                    hashes[hash_indices[layer_idx]], hidden.dtype
-                )
+                engram = self.layers[layer_idx].engram_layer
+                if engram.can_prefetch(num_tokens, hidden.dtype):
+                    assert engram.staged_rows is not None
+                    prefetched_engram[layer_idx] = engram.staged_rows[:num_tokens]
+                    prefetch_targets.append((hash_indices[layer_idx], engram))
+        if prefetch_targets:
+            self._prepare_engram_hashes_and_prefetch(
+                input_ids, lookback_token_ids, hashes, prefetch_targets
+            )
+        else:
+            self.engram_hash.prepare_hashes_with_output(
+                input_ids,
+                lookback_token_ids,
+                self.engram_metadata_layer,
+                hashes,
+            )
         fused = self.uses_fused_ihc()
         carry: IHCCarry | None = None
         for index in range(self.start_layer, self.end_layer):

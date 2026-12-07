@@ -9,13 +9,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
+from vllm.config import CUDAGraphMode
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model_loader_cls
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
@@ -30,6 +34,22 @@ from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
+
+# Outside FULL CUDA graph capture, skip cross-stream prefetch when the per-rank
+# lookup is smaller than the host dispatch and stream-sync overhead.
+_MIN_EAGER_PREFETCH_ROWS = 8192
+
+
+def _is_full_graph_capture() -> bool:
+    if not torch.cuda.is_current_stream_capturing():
+        return False
+    capture = BreakableCUDAGraphCapture.current()
+    if capture is None or not capture._capturing:
+        return True
+    return (
+        is_forward_context_available()
+        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+    )
 
 
 class FlashEngramLayout:
@@ -381,6 +401,7 @@ class FlashEngram(nn.Module):
         self.staged_rows: torch.Tensor | None
         self.register_buffer("staged_rows", None, persistent=False)
         self._prefetch_stream: torch.cuda.Stream | None = None
+        self._prefetch_start: torch.cuda.Event | None = None
         self._prefetch_done: torch.cuda.Event | None = None
         self._prefetch_max_grid: int | None = None
         if storage.cpu_offload and prefetch_stream is not None:
@@ -396,12 +417,13 @@ class FlashEngram(nn.Module):
                 persistent=False,
             )
             self._prefetch_stream = prefetch_stream
+            self._prefetch_start = torch.cuda.Event()
             self._prefetch_done = torch.cuda.Event()
             if self.proj_weight.device.type == "cuda":
                 num_sms = torch.cuda.get_device_properties(
                     self.proj_weight.device
                 ).multi_processor_count
-                self._prefetch_max_grid = max(1, num_sms // 2)
+                self._prefetch_max_grid = max(1, num_sms // 5)
 
     def load_weight(
         self, name: str, value: torch.Tensor
@@ -459,6 +481,22 @@ class FlashEngram(nn.Module):
         parameter.copy_(value)
         return target, index
 
+    def can_prefetch(self, num_tokens: int, dtype: torch.dtype) -> bool:
+        """Whether this layer should launch host-offloaded lookup on side stream."""
+        if (
+            self._prefetch_stream is None
+            or self.staged_rows is None
+            or dtype != self.staged_rows.dtype
+            or num_tokens == 0
+            or num_tokens > self.staged_rows.shape[0]
+        ):
+            return False
+        if _is_full_graph_capture():
+            return True
+        local = self.multi_head_embedding
+        local_heads = local.head_end - local.head_start
+        return num_tokens * local_heads >= _MIN_EAGER_PREFETCH_ROWS
+
     def prepare_embeddings(
         self, hashes: torch.Tensor, dtype: torch.dtype
     ) -> torch.Tensor | None:
@@ -467,41 +505,46 @@ class FlashEngram(nn.Module):
         Returns the staged `[T, local_width]` view when prefetching is launched,
         or `None` when this layer should run `lookup_norm` inline in `forward`.
         """
-        if (
-            self._prefetch_stream is None
-            or self.staged_rows is None
-            or dtype != self.staged_rows.dtype
-            or hashes.shape[0] > self.staged_rows.shape[0]
-        ):
+        if not self.can_prefetch(hashes.shape[0], dtype):
             return None
+        assert self.staged_rows is not None
         rows = self.staged_rows[: hashes.shape[0]]
         self._start_prefetch(hashes, rows)
         return rows
+
+    def _enqueue_prefetch(self, hashes: torch.Tensor, rows: torch.Tensor) -> None:
+        assert self._prefetch_stream is not None and self._prefetch_done is not None
+        local = self.multi_head_embedding
+        table, scales = local.tables()
+        lookup_norm(
+            table,
+            scales,
+            hashes[:, local.head_start : local.head_end],
+            local.vocab_start,
+            local.vocab_end,
+            self.lookup_norm_weight,
+            rows.dtype,
+            out=rows,
+            max_grid=self._prefetch_max_grid,
+        )
+        self._prefetch_done.record(self._prefetch_stream)
 
     @eager_break_during_capture
     def _start_prefetch(self, hashes: torch.Tensor, rows: torch.Tensor) -> None:
         # Eager boundaries let the lookup span breakable CUDA graph segments.
         current = torch.cuda.current_stream()
         stream = self._prefetch_stream
-        assert stream is not None and self._prefetch_done is not None
-        stream.wait_stream(current)
+        assert (
+            stream is not None
+            and self._prefetch_start is not None
+            and self._prefetch_done is not None
+        )
+        self._prefetch_start.record(current)
+        stream.wait_event(self._prefetch_start)
         # Keep temporary hash storage alive until the side-stream lookup finishes.
         hashes.record_stream(stream)
-        local = self.multi_head_embedding
-        table, scales = local.tables()
         with torch.cuda.stream(stream):
-            lookup_norm(
-                table,
-                scales,
-                hashes[:, local.head_start : local.head_end],
-                local.vocab_start,
-                local.vocab_end,
-                self.lookup_norm_weight,
-                rows.dtype,
-                out=rows,
-                max_grid=self._prefetch_max_grid,
-            )
-        self._prefetch_done.record(stream)
+            self._enqueue_prefetch(hashes, rows)
 
     @eager_break_during_capture
     def _finish_prefetch(self, event: torch.cuda.Event) -> None:

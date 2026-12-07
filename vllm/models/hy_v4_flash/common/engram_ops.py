@@ -96,7 +96,8 @@ def lookup_norm(
         out = torch.empty(num_tokens, heads * dim, dtype=dtype, device=hashes.device)
     else:
         assert out.shape == (num_tokens, heads * dim)
-        assert out.dtype == dtype and out.is_contiguous()
+        assert out.dtype == dtype and out.device == hashes.device
+        assert out.is_contiguous()
     if num_tokens == 0 or heads == 0:
         return out.zero_()
     if max_grid is not None:
