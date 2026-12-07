@@ -177,10 +177,10 @@ def test_the_prompt_keeps_the_end_of_the_thread_within_its_budget():
 def test_a_resume_condition_is_surfaced_without_the_harness_deciding():
     thread = unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z",
                                  body="Le volet est parké. Condition de reprise : la lane hub écrit sur son dashboard.")])
-    signals = s1.resume_signals(thread)
+    signals = s1.signals(thread)
     assert [pid for pid, _ in signals] == ["C1"]
     system, user = s1.build_prompt(thread, NOW, 8000, "seat:lane")
-    assert "Signal de pause [C1] : Le volet est parké. Condition de reprise" in user
+    assert "Signal de pause [C1] : Condition de reprise : la lane hub écrit sur son dashboard. -- juge" in user
     assert system == s1.SYSTEM                                       # the marker informs the prompt, the model decides
     assert s1.prove(thread, answer("pause", resume_when="la lane hub écrit sur son dashboard"), NOW)
 
@@ -189,14 +189,27 @@ def test_a_plain_deadline_or_generic_word_is_not_a_resume_condition():
     for body in ("Rendez-vous au 07/12 pour la mesure.",
                  "C'est chiffrable dès que le modèle exact est nommé.",
                  "La preuve est en attente de la publication du banc."):
-        assert s1.resume_signals(unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body)])) == []
+        assert s1.signals(unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body)])) == []
 
 
 def test_only_the_three_latest_resume_conditions_are_shown():
     comments = [dict(author="bob", created_at="2026-12-0%dT00:00:00Z" % i,
                      body="Condition de reprise numero %d : un evenement." % i) for i in range(1, 6)]
-    signals = s1.resume_signals(unit(comments=comments))
+    signals = s1.signals(unit(comments=comments))
     assert [pid for pid, _ in signals] == ["C3", "C4", "C5"]
+
+
+def test_a_condition_deep_in_a_long_sentence_is_shown_where_it_sits():
+    def thread(body):
+        return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body)])
+
+    long = "Contexte : " + "fait établi ; " * 25 + "Condition de reprise : un chiffre pair." + " Suite " * 20
+    assert not s1.RESUME_MARK.search(s1.clip(long, 220))                    # the head of the passage names no condition
+    line = next(part for part in s1.build_prompt(thread(long), NOW, 8000)[1].splitlines() if "Signal de pause" in part)
+    assert line.startswith("Signal de pause [C1] : … ") and "Condition de reprise : un chiffre pair." in line
+    twice = thread("Condition de reprise : un chiffre pair. Autre condition de reprise : la lane répond.")
+    assert ("Signal de pause [C1] : Condition de reprise : un chiffre pair. … Autre condition de reprise : "
+            "la lane répond. -- juge") in s1.build_prompt(twice, NOW, 8000)[1]
 
 
 def test_a_relance_is_refused_where_no_past_date_closes_a_named_pause():
@@ -230,6 +243,78 @@ def test_a_relance_refused_by_that_gate_is_not_asked_again():
     assert failed(record["proof"]) == ["carries_something_new", "pause_not_closed"]
 
 
+def test_a_deferred_followup_and_a_declared_pause_are_resume_signals():
+    def thread(body):
+        return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body)])
+
+    for body in ("La remontée est en cours ; le driver suivra quand la file de PRs de cette lane sera stabilisée.",
+                 "**Décision datée : mise en pause explicite, périmètre réduit (24/11/2026).**",
+                 "**Reprise si** : ratio de préfixe servi sous 85 % sur deux cycles consécutifs.",
+                 "P1/P2 en pause datée, P3 rattachée à #239."):
+        assert len(s1.signals(thread(body))) == 1
+    for body in ("Le driver suit la file de PRs de la lane.",
+                 "Waiting until #65676 merges would be cleanest for the GPTQ int8 part."):   # measured: a just relance lost
+        assert s1.signals(thread(body)) == []
+
+
+def test_the_date_of_a_declaration_does_not_close_a_pause():
+    def thread(*bodies):
+        return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body) for body in bodies])
+
+    assert s1.expiry("suspendu jusqu'au 02/12/2026 17:47Z inclus.", "2026-12-07") == "2026-12-02"
+    assert s1.expiry("Réévaluation au 24/01/2027 : fermeture.", "2026-12-07") is None       # a deadline to come
+    assert s1.expiry("Décision datée : mise en pause explicite (24/11/2026, lane seat).", "2026-12-07") is None
+    held = thread("**Décision datée : mise en pause explicite (24/11/2026, lane seat).** Réponse à la relance.",
+                  "**Reprise si** : ratio servi sous 85 % sur deux cycles.", "**Réévaluation au 24/01/2027** : fermeture.")
+    lapsed = thread("**Pause explicite, datée** : volet suspendu jusqu'au 02/12/2026.", "Condition de reprise : un chiffre pair.")
+    reviewed = thread("- **Condition de reprise :** (a) une demande du consommateur, ou (b) un régime stable.\n"
+                      "- **Revue de la pause :** au plus tard le 2026-12-05.")     # measured on #228: the review is not the pause
+    assert (s1.open_pause(held, NOW), s1.open_pause(lapsed, NOW), s1.open_pause(reviewed, NOW)) == (True, False, True)
+    assert failed(s1.prove(held, answer(something_new=RELANCE), NOW)) == ["pause_not_closed"]
+    assert failed(s1.prove(lapsed, answer(something_new=RELANCE), NOW)) == []
+    assert "échéance passée le 2026-12-02" in s1.build_prompt(lapsed, NOW, 8000)[1]
+    assert "échéance passée" not in s1.build_prompt(held, NOW, 8000)[1]
+
+
+def relance(day):
+    return dict(author="bob", created_at="2026-%sT06:40:00Z" % day, body="## Relance du %s -- même fichier" % day)
+
+
+def test_the_relances_a_thread_already_carries_are_counted_and_shown():
+    twice = unit(comments=[relance("12-01"), relance("12-03")])
+    assert s1.relances(twice) == ([1, 2], 2)
+    assert s1.relances(unit(comments=[relance("11-21")])) == ([1], 1)
+    assert s1.relances(unit(comments=[relance("12-01"), relance("12-03"),
+                                      dict(author="bob", created_at="2026-12-04T00:00:00Z",
+                                           body="Mesuré : le fichier est réduit.")])) == ([1, 2], 0)   # answered since
+    for body in ("**[ai-01:vllm] État au 20/11 : issue gardée ouverte** (relancée par po-2025).",
+                 "Réponse à la 3ᵉ relance de Hermes : rien n'a changé depuis."):
+        assert s1.relances(unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body)])) == ([], 0)
+    head = s1.build_prompt(twice, NOW, 8000)[1]
+    assert ("Relances déjà dans le fil : 2 (C1 du 2026-12-01, C2 du 2026-12-03), sans réponse depuis la dernière."
+            in head)
+    assert "Relances déjà dans le fil : aucune." in s1.build_prompt(unit(), NOW, 8000)[1]
+
+
+def test_a_third_relance_is_refused_and_asked_again():
+    twice = unit(comments=[relance("12-01"), relance("12-03")])
+    assert failed(s1.prove(twice, answer(something_new=RELANCE), NOW)) == ["already_relanched"]
+    assert failed(s1.prove(unit(comments=[relance("11-21")]), answer(something_new=RELANCE), NOW)) == []
+    assert failed(s1.prove(twice, answer("session_deep", something_new=""), NOW)) == []
+    heard = []
+
+    def then_a_session(unit_, turns):
+        if len(turns) == 2:
+            return said(answer(something_new=RELANCE))
+        heard.append(turns[-1]["content"])
+        return said(answer("session_deep", something_new=""))
+
+    record = s1.triage(twice, then_a_session, NOW, repairs=1)
+    assert (record["proof_ok"], record["first_decision"], record["decision"], record["repairs"]) == (
+        True, "relancer", "session_deep", 1)
+    assert "recopierait la précédente" in heard[0]
+
+
 def test_a_model_failure_drops_the_unit_and_goes_on():
     def broken(unit_, turns):
         return dict(raw="je ne réponds pas en JSON", latency_s=0.1, prompt_tokens=5, completion_tokens=5)
@@ -253,13 +338,93 @@ def test_a_transport_failure_is_tried_once_more_then_drops_the_unit(monkeypatch)
     monkeypatch.setattr(s1.urllib.request, "urlopen", peer)
     monkeypatch.setattr(s1.time, "sleep", lambda seconds: None)
     args = argparse.Namespace(model="m", temperature=0.6, seed=1, max_tokens=64, thinking=None, base_url="http://x/v1",
-                              timeout=5, max_chars=24000, lane="")
+                              timeout=5, max_chars=24000, lane="", gate=False, gate_url="")
     ask = s1.model_ask(args, {}, NOW)
     record = s1.triage(unit(), ask, NOW)
-    assert (record["proof_ok"], len(calls)) == (True, 2)
+    assert (record["proof_ok"], len(calls), record["gate"]) == (True, 2, [None])   # no gate: one ask, two tries
     assert json.loads(calls[0].data)["response_format"]["json_schema"]["schema"]["properties"]["evidence_ids"]["items"]["enum"] == ["T", "B1"]
     record = s1.triage(unit(), ask, NOW)
     assert (record["error"].split(":")[0], len(calls)) == ("ConnectionResetError", 4)
+
+
+def served(output):
+    choice = dict(message=dict(content=json.dumps(output, ensure_ascii=False)), finish_reason="stop")
+    reply = io.BytesIO(json.dumps(dict(choices=[choice], usage={})).encode("utf-8"))
+    reply.status = 200
+    return reply
+
+
+def through_hub(gate):
+    return argparse.Namespace(model="m", temperature=0.6, seed=1, max_tokens=64, thinking=None,
+                              base_url="http://x/v1", timeout=5, max_chars=24000, lane="", gate=gate,
+                              gate_url="http://swift:5002/metrics")
+
+
+def reading(verdict):
+    return argparse.Namespace(returncode={"green": 0, "yellow": 1, "red": 2}.get(verdict, 3),
+                              stdout=json.dumps({"verdict": verdict}), stderr="")
+
+
+def test_a_shared_engine_is_asked_for_room_before_every_call(monkeypatch):
+    events = []
+    monkeypatch.setattr(s1.subprocess, "run", lambda *rest, **keywords: events.append(
+        keywords["env"]["SWIFT_GATE_URL"]) or reading("yellow"))
+
+    def peer(request, timeout):
+        events.append("call")
+        return served(answer(something_new=RELANCE))
+
+    monkeypatch.setattr(s1.urllib.request, "urlopen", peer)
+    record = s1.triage(unit(), s1.model_ask(through_hub(gate=True), {}, NOW), NOW, repairs=1)
+    assert (record["proof_ok"], record["gate"]) == (True, ["yellow"])
+    assert events == ["http://swift:5002/metrics", "call"]    # the engine's own gauge, never a call without it
+
+
+@pytest.mark.parametrize("verdict", ["red", "unknown"])
+def test_an_engine_without_room_or_unreadable_leaves_the_unit_to_the_next_pass(monkeypatch, verdict):
+    waits = []
+    monkeypatch.setattr(s1, "GATE_TRIES", 2)
+    monkeypatch.setattr(s1.time, "sleep", waits.append)
+    monkeypatch.setattr(s1.subprocess, "run", lambda *rest, **keywords: reading(verdict))
+    monkeypatch.setattr(s1.urllib.request, "urlopen", never)
+    record = s1.triage(unit(), s1.model_ask(through_hub(gate=True), {}, NOW), NOW)
+    assert (record["proof_ok"], record["decision"], record.get("gate")) == (False, None, None)
+    assert record["error"] == "Deferred: capacity gate %s on 2 readings" % verdict
+    assert waits == [300]                 # read again later, never called: an unreadable gauge is not room either
+
+
+def test_a_route_through_a_hub_carries_the_url_and_the_key(tmp_path, monkeypatch):
+    config = tmp_path / "sk_agent_config.json"
+    config.write_text(json.dumps({"models": [
+        {"id": "swift", "base_url": "http://hub:3000/v1/", "api_key_env": "HUB_KEY"},
+        {"id": "alias", "model_id": "swift", "base_url": "http://nowhere/v1", "api_key": "YOUR_KEY"},
+        {"id": "mellum", "base_url": "http://x/v1", "api_key": "k"}]}), encoding="utf-8")
+    monkeypatch.setenv("HUB_KEY", "k-test")
+    assert s1.route(str(config), "swift") == ("http://hub:3000/v1", {"Authorization": "Bearer k-test"})
+    monkeypatch.delenv("HUB_KEY")
+    for model in ("swift", "nobody"):                 # a placeholder is not a key: no route, nothing to send
+        with pytest.raises(SystemExit):
+            s1.route(str(config), model)
+
+
+def test_run_resolves_the_route_before_asking(tmp_path, monkeypatch):
+    config = tmp_path / "sk_agent_config.json"
+    config.write_text(json.dumps({"models": [
+        {"id": "swift", "base_url": "http://hub:3000/v1", "api_key": "k-test"}]}), encoding="utf-8")
+    (tmp_path / "units.jsonl").write_text(json.dumps(unit()) + "\n", encoding="utf-8")
+    seen = {}
+
+    def fake_ask(args, headers, now):
+        seen.update(url=args.base_url, auth=headers.get("Authorization"))
+        return lambda unit_, turns: said(answer(something_new=RELANCE))
+
+    monkeypatch.setattr(s1, "model_ask", fake_ask)
+    args = argparse.Namespace(out=str(tmp_path / "r.jsonl"), units=str(tmp_path / "units.jsonl"), gold=None,
+                              route=str(config), model="swift", base_url=None, env_file=None, env_name=None,
+                              now="2026-12-07T04:00:00Z", lane="", max_chars=24000, workers=1, repairs=0, gate=False,
+                              gate_url="")
+    assert s1.run(args) == 0
+    assert seen == {"url": "http://hub:3000/v1", "auth": "Bearer k-test"}
 
 
 def test_one_repair_ask_answers_the_failed_check():

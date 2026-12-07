@@ -12,6 +12,12 @@ with no activity for 48 h or more, where the rule admits no fourth state. Its an
 strict JSON schema (the server guarantees the keys, the decision vocabulary and the passage ids),
 proved, and asked again with the failed checks while the proof fails, up to --repairs times.
 
+Three facts are read mechanically and shown above the thread; the model judges them: the resume
+signals of the thread (found by marker, never decided by it), the deadline of a signal that has
+passed, and the relances the thread already carries. Two are also held: a relance is refused
+without a second ask where a named pause is not closed by a passed deadline, and asked again
+where the thread already ends on two relances without an answer.
+
 The thread is cut into passages with an id (T, B2, C4.1, R1). The model cites ids, never copies
 text: it locates the evidence, the harness renders the passage from the source, so a delivered
 quote is verbatim by construction. (A free-copy contract was measured and dropped: without
@@ -27,6 +33,8 @@ the artifact in full before any action and stays the actor of its own sweep.
   python -I s1_stagnation.py run units.jsonl --gold gold.jsonl --out offline.jsonl   # gold as producer
   python -I s1_stagnation.py run units.jsonl --base-url http://127.0.0.1:5027/v1 --model <served-name>
          --env-file <path> --env-name <VARIABLE> --out results.jsonl
+  python -I s1_stagnation.py run units.jsonl --model <hub model id> --route <sk-agent config>
+         --gate --workers 1 --out results.jsonl            # a shared engine: capacity read before every call
   python -I s1_stagnation.py score results.jsonl --gold gold.jsonl
 
 Tests: python -m pytest myia_vllm/scripts/testing/test_s1_stagnation.py
@@ -35,11 +43,13 @@ import argparse
 import concurrent.futures
 import difflib
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -61,15 +71,26 @@ USER_WAIT = re.compile(
     r"|arbitrage\s+user|go\s+user|verdict\s+(?:explicite\s+)?(?:du\s+)?user"
     r"|\bq-p?\d+\b|au\s+registre|registre\s+global|dashboard\s+global", re.I)
 ASK = re.compile(r"\?|oui\s*/\s*non|oui\s+ou\s+non|\b[a-c]\)")
-RESUME_MARK = re.compile(
+RESUME_MARK = re.compile(                 # French alone: an English marker cost a just relance on the corpus
     r"(?:condition|crit[eè]re)s?\s+de\s+reprise"
+    r"|reprise\s+si\b"
     r"|on\s+reprend\s+(?:quand|d[eè]s\s+que|si)"
     r"|reprend(?:re)?\s+(?:quand|d[eè]s\s+que)"
     r"|bloqu[eé]\w*\s+jusqu"
     r"|repouss[eé]\w*\s+jusqu"
     r"|suspendu\w*\s+(?:jusqu|pour|tant)"
+    r"|(?:suivra|suivront|reviendra|reviendront)\s+(?:quand|d[eè]s\s+que|une\s+fois|si)"
+    r"|mise\s+en\s+pause|pause\s+(?:explicite|dat[ée]e)"
     r"|au\s+premier\s+des\s+deux", re.I)
 DATE = re.compile(r"\b(20\d\d)-(\d\d)-(\d\d)\b|\b(\d\d)/(\d\d)/(20\d\d)\b")   # ISO, or French day/month/year
+EXPIRY = re.compile(                      # a deadline phrase: the date it introduces closes a pause
+    r"jusqu\s*'?\s*(?:au|a|en)\s+(?:au\s+|le\s+|la\s+|l')?"
+    r"|d[èe]s\s+(?:le|la|l')\s*|pour\s+le\s+|au\s+plus\s+tard\s+(?:le\s+)?|avant\s+le\s+"
+    r"|(?:r[ée][ée]valuation|[eé]ch[ée]ance|cl[ôo]ture)\s*(?:pr[ée]vue\s*)?(?:au|le|la|pour|:)?\s*", re.I)
+RELANCE_HEAD = re.compile(                # a comment that opens on a relance, markdown decoration aside
+    r"^(?:[#*_>\-\s]|\[[^\]]{1,40}\])*(?:(?:on|je|nous)\s+)?(?:relance(?:nt|r|z|s)?|relan[cç]ons|relancement)\b",
+    re.I)
+RELANCE_REPEAT = 2            # relances in a row without an answer: the next move is a session, not a third copy
 SECRET = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|Bearer\s+\S+"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}")
@@ -103,6 +124,8 @@ HOW_TO_FIX = {
     "carries_something_new": "la relance recopie un message précédent : apporte un fait, une échéance passée ou "
                              "une demande nouvelle, en tes propres mots.",
     "resume_condition": "la pause n'a pas de condition de reprise : écris ce qui la lèvera.",
+    "already_relanched": "le fil se termine déjà sur plusieurs relances sans réponse : une relance de plus "
+                         "recopierait la précédente ; choisis parmi les autres décisions permises.",
     "field_ball": "ball vaut \"us\", \"user\" ou \"other\" ; si ball vaut \"other\", ball_who dit qui.",
     "no_secret": "le texte contient un motif de secret : retire-le.",
 }
@@ -175,27 +198,59 @@ def passages(unit):
     return out
 
 
-def resume_signals(unit, limit=3):
-    """Passages that name a resume condition, found by marker alone. Shown above the thread so the
-    model judges whether the condition still holds; the harness never decides a pause by the marker."""
-    hits = [(pid, text) for pid, text in passages(unit) if RESUME_MARK.search(norm(text))]
-    return hits[-limit:]           # the most recent first-hand declarations win over the older ones
+def marked(unit):
+    """The sentences of the thread that name a resume condition, each with the id of its passage."""
+    return [(pid, sentence) for pid, text in passages(unit)
+            for sentence in re.split(r"(?<=[.!?])\s+", norm(text)) if RESUME_MARK.search(sentence)]
 
 
-def dated_before(text, today):
-    """Whether a text carries a date earlier than today (ISO)."""
-    dates = ["%s-%s-%s" % (y, m, d) if y else "%s-%s-%s" % (y2, m2, d2) for y, m, d, d2, m2, y2 in DATE.findall(text)]
-    return any(value < today for value in dates)
+def signals(unit, limit=3):
+    """The passages that name a resume condition, each with its marked sentences, found by marker alone.
+    Shown above the thread so the model judges whether the condition still holds; the harness never
+    decides a pause by the marker."""
+    found = {}
+    for pid, sentence in marked(unit):
+        found.setdefault(pid, []).append(sentence)
+    return list(found.items())[-limit:]      # the most recent first-hand declarations win over the older ones
+
+
+def around(sentence, width=220, lead=100):
+    """The sentence around its marker: the condition stays visible wherever it sits in a long sentence."""
+    begin = max(0, min(RESUME_MARK.search(sentence).start() - lead, len(sentence) - width))
+    return ("… " if begin else "") + sentence[begin:begin + width] + (" …" if begin + width < len(sentence) else "")
+
+
+def expiry(text, today):
+    """The latest date earlier than today (ISO) that a deadline phrase introduces, or None: a passed
+    deadline closes a pause, the date of its declaration does not."""
+    dates = []
+    for match in DATE.finditer(text):
+        y, m, d, d2, m2, y2 = match.groups()
+        value = "%s-%s-%s" % (y, m, d) if y else "%s-%s-%s" % (y2, m2, d2)
+        if value < today and EXPIRY.search(text[max(0, match.start() - 28):match.start()]):
+            dates.append(value)
+    return max(dates) if dates else None
 
 
 def open_pause(unit, now):
-    """The thread names a resume condition and no marked sentence closes it with a date that has passed.
-    A relance there is the one gesture the proof refuses without asking the model again: whether an
-    undated condition is met is the lane's reading, not the marker's."""
-    marked = [sentence for _, text in passages(unit) for sentence in re.split(r"(?<=[.!?])\s+", norm(text))
-              if RESUME_MARK.search(sentence)]
-    today = now.strftime("%Y-%m-%d")
-    return bool(marked) and not any(dated_before(sentence, today) for sentence in marked)
+    """The thread names a resume condition and no marked sentence closes it with a passed deadline. The
+    deadline is read in the marked sentence itself: the review of a pause is not the pause. A relance
+    there is the one gesture the proof refuses without asking the model again: whether an undated
+    condition is met is the lane's reading, not the marker's."""
+    sentences = marked(unit)
+    return bool(sentences) and not any(expiry(sentence, now.strftime("%Y-%m-%d")) for _, sentence in sentences)
+
+
+def relances(unit):
+    """The comments that open on a relance, by their number in the thread, and how many of them end
+    the thread: the model reads the count, the proof refuses a relance where they already repeat."""
+    comments = unit.get("comments") or []
+    numbers = [k for k, comment in enumerate(comments, 1)
+               if RELANCE_HEAD.match(norm(comment.get("body") or "")[:80])]
+    unanswered = 0
+    while unanswered < len(numbers) and numbers[-1 - unanswered] == len(comments) - unanswered:
+        unanswered += 1
+    return numbers, unanswered
 
 
 def shown(unit, room):
@@ -247,8 +302,17 @@ def prompt_parts(unit, now, max_chars=24000, lane=""):
             "Décisions permises : %s." % ", ".join(allow)]
     if lane:
         head.append("Lane qui balaie : %s. « us » = cette lane." % lane)
-    for pid, text in resume_signals(unit):
-        head.append("Signal de pause [%s] : %s -- juge si cette condition est remplie." % (pid, clip(text, 220)))
+    today = now.strftime("%Y-%m-%d")
+    for pid, sentences in signals(unit):
+        passed = [value for value in (expiry(sentence, today) for sentence in sentences) if value]
+        head.append("Signal de pause [%s] : %s -- juge si cette condition est remplie%s." % (
+            pid, " … ".join(around(sentence) for sentence in sentences),
+            " ; échéance passée le %s" % max(passed) if passed else ""))
+    numbers, unanswered = relances(unit)
+    stamps = ", ".join("C%d du %s" % (k, (unit["comments"][k - 1].get("created_at") or "?")[:10]) for k in numbers)
+    head.append("Relances déjà dans le fil : %s." % (
+        "%d (%s)%s" % (len(numbers), stamps, ", sans réponse depuis la dernière" if unanswered else "")
+        if numbers else "aucune"))
     kept = shown(unit, max(0, max_chars - len(SYSTEM) - sum(len(line) + 1 for line in head) - len(REMINDER) - 200))
     if not kept:
         raise ValueError("nothing to read: no passage of this artifact fits the budget")
@@ -333,7 +397,9 @@ def prove(unit, output, now):
     if decision == "pause":
         check("resume_condition", len(norm(output.get("resume_when") or "")) >= 15)
     if decision == "relancer":
-        check("pause_not_closed", not open_pause(unit, now), "resume condition without a past date")
+        unanswered = relances(unit)[1]
+        check("pause_not_closed", not open_pause(unit, now), "resume condition, no passed deadline")
+        check("already_relanched", unanswered < RELANCE_REPEAT, "relances_without_answer=%d" % unanswered)
     secret = SECRET.search(json.dumps(output, ensure_ascii=False))
     check("no_secret", secret is None, "pattern hit, %d chars" % len(secret.group(0)) if secret else "")
     return checks
@@ -361,8 +427,9 @@ def triage(unit, answer, now, max_chars=24000, lane="", repairs=0):
         system, user = build_prompt(unit, now, max_chars, lane)
         turns = [dict(role="system", content=system), dict(role="user", content=user)]
         raw = answer(unit, turns)
-        record.update(raw)
+        record.update(raw, gate=[raw.get("gate")])
         output = parse_output(raw["raw"])
+        record["first_decision"] = output.get("decision")      # kept apart: a repair may change the decision
         checks = prove(unit, output, now)
         record["first_pass_ok"] = all(c["ok"] for c in checks)
         for _ in range(repairs):
@@ -371,6 +438,7 @@ def triage(unit, answer, now, max_chars=24000, lane="", repairs=0):
             turns = turns + [dict(role="assistant", content=raw["raw"]), dict(role="user", content=feedback(checks))]
             raw = answer(unit, turns)
             record["repairs"] += 1
+            record["gate"].append(raw.get("gate"))
             record["raw"], record["finish_reason"] = raw["raw"], raw.get("finish_reason")
             for field in ("prompt_tokens", "completion_tokens", "latency_s"):
                 record[field] = round((record.get(field) or 0) + (raw.get(field) or 0), 2)
@@ -401,9 +469,50 @@ def secret_headers(env_file, env_name):
     raise SystemExit("%s absent from %s" % (env_name, env_file))
 
 
+def route(config, model):
+    """The seat's route to a model served through a hub: its entry of the sk-agent config names the base URL
+    and the key, both read here and nowhere else. An entry without a usable key is passed over."""
+    entries = json.loads(Path(config).read_text(encoding="utf-8")).get("models", [])
+    entries = [dict(value, id=key) for key, value in entries.items()] if isinstance(entries, dict) else entries
+    for entry in sorted((e for e in entries if model in (e.get("id"), e.get("model_id"))),
+                        key=lambda e: e.get("id") != model):
+        key = entry.get("api_key") or os.environ.get(entry.get("api_key_env") or "", "")
+        if key and not any(mark in key for mark in ("YOUR_", "${")):
+            return entry["base_url"].rstrip("/"), {"Authorization": "Bearer " + key}
+    raise SystemExit("no usable route to %s in %s" % (model, config))
+
+
+GATE_SCRIPT = Path(__file__).resolve().parents[1] / "adoption" / "swift_capacity_gate.py"
+GATE_URL = "http://192.168.0.47:5002/metrics"      # the Swift engine of ai-01: the fleet's shared verifier
+GATE_TRIES, GATE_WAIT = 12, 300      # an engine without room is read again every 5 min, an hour at most
+
+
+class Deferred(Exception):
+    """A shared engine had no room for the call, or its room could not be read: the unit waits for the next pass."""
+
+
+def gate(url):
+    """The capacity verdict of a shared engine, read before each call. Green and yellow let the call through;
+    red waits, an unreadable gauge is never taken for room, and both refuse the unit after GATE_TRIES readings."""
+    for attempt in range(GATE_TRIES):
+        proc = subprocess.run([sys.executable, str(GATE_SCRIPT)], capture_output=True, text=True,
+                              env=dict(os.environ, SWIFT_GATE_URL=url))
+        reading = next((line for line in proc.stdout.splitlines() if line.startswith("{")), "{}")
+        try:
+            verdict = json.loads(reading).get("verdict", "unknown")
+        except ValueError:
+            verdict = "unknown"
+        if verdict in ("green", "yellow"):
+            return verdict
+        if attempt < GATE_TRIES - 1:
+            time.sleep(GATE_WAIT)
+    raise Deferred("capacity gate %s on %d readings" % (verdict, GATE_TRIES))
+
+
 def model_ask(args, headers, now):
     def ask(unit, turns):
         shown_ids = [pid for pid, _ in prompt_parts(unit, now, args.max_chars, args.lane)[2]]
+        room = gate(args.gate_url) if args.gate else None
         body = dict(model=args.model, temperature=args.temperature, top_p=0.95, top_k=20, seed=args.seed,
                     max_tokens=args.max_tokens, messages=turns,
                     response_format={"type": "json_schema", "json_schema": {
@@ -429,7 +538,7 @@ def model_ask(args, headers, now):
         usage = data.get("usage") or {}
         return dict(raw=choice["message"].get("content") or "", latency_s=round(time.time() - started, 2),
                     prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-                    finish_reason=choice.get("finish_reason"))
+                    finish_reason=choice.get("finish_reason"), gate=room)
     return ask
 
 
@@ -483,18 +592,21 @@ def write_jsonl(path, rows):
 
 def report(records):
     """The proof table of a run; 0 when every unit carries its proof."""
-    fails, by = {}, {}
+    fails, by, gates = {}, {}, Counter()
     for record in records:
         by[str(record["decision"])] = by.get(str(record["decision"]), 0) + 1
+        gates.update(str(reading) for reading in record.get("gate") or [] if reading)
         for check in record["proof"]:
             if not check["ok"]:
                 fails[check["name"]] = fails.get(check["name"], 0) + 1
-    print("units=%d proof_ok=%d first_pass_ok=%d repairs=%d decisions=%s failed_checks=%s errors=%d "
-          "prompt_tokens=%d completion_tokens=%d max_latency_s=%s" % (
+    changed = sum(bool(r.get("repairs")) and r.get("first_decision") != r["decision"] for r in records)
+    print("units=%d proof_ok=%d first_pass_ok=%d repairs=%d (decision changed on %d) decisions=%s "
+          "failed_checks=%s errors=%d prompt_tokens=%d completion_tokens=%d max_latency_s=%s gate=%s" % (
               len(records), sum(r["proof_ok"] for r in records), sum(bool(r.get("first_pass_ok")) for r in records),
-              sum(r.get("repairs") or 0 for r in records), by, fails, sum(r["error"] is not None for r in records),
+              sum(r.get("repairs") or 0 for r in records), changed, by, fails,
+              sum(r["error"] is not None for r in records),
               sum(r.get("prompt_tokens") or 0 for r in records), sum(r.get("completion_tokens") or 0 for r in records),
-              max([r.get("latency_s") or 0 for r in records] or [0])))
+              max([r.get("latency_s") or 0 for r in records] or [0]), dict(gates)))
     return 0 if all(r["proof_ok"] for r in records) else 1
 
 
@@ -555,7 +667,11 @@ def run(args):
         units = [u for u in units if u["id"] in gold]
         answer = gold_answer(gold, now)
     else:
-        answer = model_ask(args, secret_headers(args.env_file, args.env_name), now)
+        if args.route:                  # a model reached through a hub: the route carries the URL and the key
+            args.base_url, headers = route(args.route, args.model)
+        else:
+            headers = secret_headers(args.env_file, args.env_name)
+        answer = model_ask(args, headers, now)
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
         records = list(pool.map(lambda unit: triage(unit, answer, now, args.max_chars, lane, args.repairs), units))
     write_jsonl(args.out, records)
@@ -642,9 +758,14 @@ def main():
     running.add_argument("units")
     running.add_argument("--gold", help="gold labels: replayed as the producer, no model call")
     running.add_argument("--base-url")
-    running.add_argument("--model")
+    running.add_argument("--model", help="the served name of the producer; its hub id with --route")
     running.add_argument("--env-file")
     running.add_argument("--env-name")
+    running.add_argument("--route", help="the sk-agent config: the entry named --model carries the URL and the key")
+    running.add_argument("--gate", action="store_true",
+                         help="read the capacity of a shared engine before every call; red or unreadable waits, "
+                              "then leaves the unit to the next pass")
+    running.add_argument("--gate-url", default=GATE_URL, help="the /metrics of that engine")
     running.add_argument("--lane", default="", help="the lane that sweeps; it is « us » in the prompt")
     running.add_argument("--now", help="UTC time of the sweep, ISO; default: now")
     running.add_argument("--max-chars", type=int, default=24000)
@@ -666,8 +787,10 @@ def main():
     scoring.add_argument("--max-drift", type=int, default=0, help="accepted drift allowed before exit 1")
     scoring.add_argument("--max-spam", type=int, default=0, help="relances on a gold RAS or pause allowed before exit 1")
     args = parser.parse_args()
-    if args.command == "run" and not args.gold and not (args.base_url and args.model):
-        parser.error("run needs --base-url and --model, or --gold")
+    if args.command == "run" and not args.gold and not (args.route or args.base_url):
+        parser.error("run needs --base-url, or --route, or --gold")
+    if args.command == "run" and not args.gold and not args.model:
+        parser.error("run needs --model unless --gold is given")
     return {"collect": collect, "run": run, "score": score}[args.command](args)
 
 
