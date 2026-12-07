@@ -516,6 +516,9 @@ def test_probe_revision_resolves_to_commit(hub_cache, revision, accepted):
     if accepted:
         config = ActivationMonitorConfig(model="org/probe", revision=revision)
         assert config.revision == OTHER_COMMIT
+        # Workers load the pinned commit even after the branch moves.
+        (probe / "refs" / "main").write_text(COMMIT)
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
     else:
         with pytest.raises(ValueError, match="to a commit"):
             ActivationMonitorConfig(model="org/probe", revision=revision)
