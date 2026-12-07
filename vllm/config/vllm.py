@@ -3938,20 +3938,10 @@ class VllmConfig:
                 f"--mamba-ssm-cache-dtype {ssm_dtype} requires the automatic "
                 "SSU algorithm"
             )
-        if self.model_config is not None:
-            if self.model_config.dtype != torch.bfloat16:
-                raise ValueError(
-                    f"--mamba-ssm-cache-dtype {ssm_dtype} requires BF16 activations"
-                )
-            config = self.model_config.hf_text_config
-            if (
-                getattr(config, "mamba_head_dim", None) != 64
-                or getattr(config, "ssm_state_size", None) != 128
-            ):
-                raise ValueError(
-                    f"--mamba-ssm-cache-dtype {ssm_dtype} requires Mamba2 head "
-                    "dimension 64 and state size 128"
-                )
+        if self.model_config is not None and self.model_config.dtype != torch.bfloat16:
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {ssm_dtype} requires BF16 activations"
+            )
         if ssm_dtype == "fp8":
             from vllm.utils.flashinfer import (
                 _REPLAYSSM_FP8_MIN_FLASHINFER,

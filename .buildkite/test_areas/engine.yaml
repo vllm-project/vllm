@@ -369,7 +369,12 @@ steps:
     - vllm/v1/kv_cache_interface.py
     - vllm/config/cache.py
     - vllm/config/vllm.py
+    - vllm/config/mamba.py
+    - vllm/engine/arg_utils.py
+    - vllm/utils/flashinfer.py
     - vllm/model_executor/layers/mamba/
+    - vllm/model_executor/models/config.py
+    - vllm/model_executor/models/interfaces.py
     - vllm/model_executor/models/nemotron_h.py
     - vllm/model_executor/models/qwen3_5.py
     - vllm/models/qwen3_5/

@@ -67,6 +67,7 @@ def _temporary_replayssm_autotune_state(
     from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 
     reset_tensors: list[torch.Tensor] = []
+    scale_tensors: list[torch.Tensor] = []
     for module in runner.get_model().modules():
         if not isinstance(module, MambaMixer2) or not module.use_replayssm:
             continue
@@ -77,20 +78,13 @@ def _temporary_replayssm_autotune_state(
                 # Overlaid groups may start at the same address with different
                 # widths. Preserve each bounded view; clearing twice is harmless.
                 reset_tensors.append(tensor)
-        if module.ssm_state_quantized:
-            # Valid zero checkpoints (scale 1) so autotuning reads finite state.
-            state_indices = torch.arange(
-                1,
-                max_num_reqs + 1,
-                dtype=torch.int32,
-                device=module.kv_cache[1].device,
-            )
-            initial = torch.zeros(
-                (1, *module.kv_cache[1].shape[1:]),
-                dtype=torch.float32,
-                device=module.kv_cache[1].device,
-            ).expand(max_num_reqs, -1, -1, -1)
-            module.store_quantized_ssm_state(initial, state_indices)
+        if module.ssm_state_quantized and module.ssm_state_scale.numel():
+            scale_tensors.append(module.ssm_state_scale)
+    # Warm kernels from zero state; 8-bit zero checkpoints decode with scale 1.
+    for tensor in reset_tensors:
+        tensor[1 : max_num_reqs + 1].zero_()
+    for tensor in scale_tensors:
+        tensor[1 : max_num_reqs + 1].fill_(1.0)
 
     try:
         yield
@@ -159,11 +153,6 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
     with _temporary_replayssm_autotune_state(
         runner, num_slots, prepare_dummy_block_tables=False
     ):
-        for mixers, _, _ in grouped:
-            for mixer in mixers:
-                for state in mixer.kv_cache:
-                    state[1 : num_slots + 1].zero_()
-
         context = ReplaySSMModelContext.create(
             grouped, runner.max_num_reqs, materialize_prefixes=prefix_caching
         )

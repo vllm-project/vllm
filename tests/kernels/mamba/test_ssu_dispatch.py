@@ -1038,9 +1038,17 @@ def test_shared_prefill_selected_slots_and_reuse(dtype):
     ("dtype", "philox_rounds"),
     [(torch.int8, 0), (torch.float8_e4m3fn, 0), (torch.int8, 5)],
 )
+@pytest.mark.skipif(not HAS_FLASHINFER, reason="flashinfer not installed")
 def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
     """Dispatch two graph flushes with changing scales and unchanged other slots."""
     _require_cuda()
+    from vllm.utils.flashinfer import has_flashinfer_replayssm_fp8_checkpoints
+
+    if dtype == torch.float8_e4m3fn and not has_flashinfer_replayssm_fp8_checkpoints():
+        reason = "requires FlashInfer FP8 ReplaySSM checkpoints"
+        if os.environ.get("VLLM_TEST_REQUIRE_REPLAYSSM") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
     from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
         quantize_ssm_state,
     )

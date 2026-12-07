@@ -6227,6 +6227,19 @@ def test_mamba_ssm_cache_dtype_allows_stochastic_rounding(monkeypatch, ssm_dtype
     assert config.mamba_config.enable_stochastic_rounding
 
 
+def test_mamba_ssm_cache_dtype_requires_automatic_ssu_algorithm():
+    from vllm.config.mamba import MambaConfig
+
+    with pytest.raises(ValueError, match="requires the automatic SSU algorithm"):
+        VllmConfig(
+            cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype="int8"),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER, ssu_algorithm="simple"
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
 @pytest.mark.parametrize(
     ("flashinfer_version", "accepted"), [("0.7.4rc1", False), ("0.7.4", True)]
 )

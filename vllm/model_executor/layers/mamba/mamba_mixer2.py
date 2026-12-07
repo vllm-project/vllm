@@ -345,6 +345,19 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.intermediate_size = intermediate_size
         self.head_dim = head_dim
         self.num_heads = num_heads
+        # 8-bit SSM state stores an FP32 scale per state row as the third state.
+        self.ssm_state_quantized = (
+            cache_config is not None
+            and cache_config.mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES
+        )
+        if self.ssm_state_quantized and (
+            self.head_dim != 64 or self.ssm_state_size != 128
+        ):
+            raise ValueError(
+                "8-bit --mamba-ssm-cache-dtype requires head_dim 64 and "
+                f"ssm_state_size 128; got head_dim {self.head_dim}, "
+                f"ssm_state_size {self.ssm_state_size}"
+            )
 
         self.n_groups = n_groups
         if n_groups % self.tp_size != 0:
@@ -556,11 +569,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         )
         self.mamba_config = vllm_config.mamba_config
         self.use_flashinfer_replayssm = vllm_config.use_flashinfer_replayssm
-        # 8-bit SSM state stores an FP32 scale per state row as the third state.
-        self.ssm_state_quantized = (
-            cache_config is not None
-            and cache_config.mamba_ssm_cache_dtype in QUANTIZED_MAMBA_SSM_DTYPES
-        )
         self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
         self.use_flashinfer_prefill = (
             self.mamba_config.prefill_backend == MambaBackendEnum.FLASHINFER
@@ -1020,12 +1028,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
             if ssm_state_quantized:
                 self.store_quantized_ssm_state(
                     final_states if has_checkpoints else varlen_states,
-                    state_indices_tensor_p.contiguous(),
+                    state_indices_tensor_p,
                 )
-                if checkpoint_meta is not None:
+                if has_checkpoints:
+                    assert checkpoint_meta is not None
                     self.store_quantized_ssm_state(
                         varlen_states,
-                        checkpoint_meta.state_indices.contiguous(),
+                        checkpoint_meta.state_indices,
                         source_indices=checkpoint_chunk_idx,
                     )
             if (

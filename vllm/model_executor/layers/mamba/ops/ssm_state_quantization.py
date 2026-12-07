@@ -17,13 +17,12 @@ def _quantize_checkpoint(
     source_stride,
     state_stride,
     scale_stride,
-    ROWS: tl.constexpr,
     N: tl.constexpr,
     QMAX: tl.constexpr,
     HAS_SOURCES: tl.constexpr,
     INT8: tl.constexpr,
 ):
-    batch, row = tl.program_id(0), tl.program_id(1)
+    batch, row = tl.program_id(0).to(tl.int64), tl.program_id(1)
     dst = tl.load(destinations + batch).to(tl.int64)
     if dst <= 0:
         return
@@ -71,11 +70,10 @@ def quantize_ssm_state(
         state,
         state_scale,
         state_indices.contiguous(),
-        source_indices,
+        None if source_indices is None else source_indices.contiguous(),
         states.stride(0),
         state.stride(0),
         state_scale.stride(0),
-        ROWS=rows,
         N=state.shape[3],
         QMAX=127.0 if state.dtype == torch.int8 else 448.0,
         HAS_SOURCES=source_indices is not None,
@@ -95,7 +93,7 @@ def _dequantize_checkpoint(
     ROWS: tl.constexpr,
     N: tl.constexpr,
 ):
-    batch, row = tl.program_id(0), tl.program_id(1)
+    batch, row = tl.program_id(0).to(tl.int64), tl.program_id(1)
     src = tl.load(indices + batch).to(tl.int64)
     valid = (src >= 0) & tl.load(has_initial + batch)
     cols = tl.arange(0, N)
@@ -123,7 +121,7 @@ def dequantize_ssm_state(
         state,
         state_scale,
         state_indices.contiguous(),
-        has_initial,
+        has_initial.contiguous(),
         output,
         state.stride(0),
         state_scale.stride(0),
