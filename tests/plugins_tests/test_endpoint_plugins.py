@@ -439,3 +439,27 @@ def test_endpoint_plugin_configure_app_runs_after_middleware(
     assert app.state.configure_in_place_called is True
     assert [name for name, _ in observed] == ["returning", "in_place"]
     assert all(middleware_count > 0 for _, middleware_count in observed)
+
+
+def test_endpoint_plugin_configure_app_rejects_new_app_instance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`configure_app` must mutate `app` in place; returning a different
+    `FastAPI` instance fails loudly so `app.state`, lifespan, and middleware
+    cannot be silently dropped."""
+
+    class _ReplacingPlugin(DummyAdminEndpointPlugin):
+        name = "replacing_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> FastAPI:
+            return FastAPI()
+
+    monkeypatch.setenv("VLLM_PLUGINS", "replacing_plugin")
+    monkeypatch.setattr(
+        "vllm.plugins.load_plugins_by_group",
+        _fake_loader({"replacing_plugin": _ReplacingPlugin}),
+    )
+
+    args = _build_args("--disable-endpoint-plugins", "all")
+    with pytest.raises(TypeError, match="configure the FastAPI app in place"):
+        build_app(args, supported_tasks=())

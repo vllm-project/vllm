@@ -40,7 +40,7 @@ Routes are registered before the engine exists. This means the interface has to 
 
 Because `app.state` *is* the `state` object passed to `init_app_state()`, an object stored during phase A is visible in phase B and an object stored in phase B is visible to route handlers at request time via `request.app.state`. This is the same pattern in-tree endpoints already use. `build_app()` populates `app.state.args`, `app.state.supported_tasks`, and `app.state.model_config` before phase A runs.
 
-Plugins that need to configure middleware can define `configure_app(app) -> FastAPI | None`. The frontend calls this optional hook after installing its own middleware (including CORS and `AuthenticationMiddleware`) and before initializing plugin state; returning `None` keeps the existing `app`. Middleware registered in `configure_app` wraps core middleware and therefore runs before it on incoming requests.
+Plugins that need to configure middleware can define `configure_app(app: FastAPI) -> None`. The frontend calls this optional hook after installing its own middleware (including CORS and `AuthenticationMiddleware`) and before initializing plugin state. `configure_app` must modify `app` in place (returning a different `FastAPI` instance raises `TypeError` so `app.state`, lifespan, routes, and core middleware are preserved). Middleware registered in `configure_app` wraps core middleware and therefore runs before it on incoming requests.
 
 ### Engine less servers (the render server)
 

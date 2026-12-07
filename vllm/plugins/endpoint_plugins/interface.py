@@ -237,16 +237,19 @@ def attach_endpoint_plugins(
     app.state.endpoint_plugins = endpoint_plugins
 
 
-def configure_endpoint_plugins_app(app: FastAPI) -> FastAPI:
-    """Run optional post-middleware `configure_app(app)` hooks on attached
-    endpoint plugins."""
+def configure_endpoint_plugins_app(app: FastAPI) -> None:
+    """Run optional post-middleware `configure_app(app)` hooks in place on
+    attached endpoint plugins."""
     for plugin in getattr(app.state, "endpoint_plugins", []):
         configure_app = getattr(plugin, "configure_app", None)
         if callable(configure_app):
             configured = configure_app(app)
-            if configured is not None:
-                app = configured
-    return app
+            if configured is not None and configured is not app:
+                raise TypeError(
+                    f"Endpoint plugin {plugin.name!r} configure_app() must "
+                    "configure the FastAPI app in place rather than returning "
+                    "a different instance."
+                )
 
 
 async def init_endpoint_plugins_state(

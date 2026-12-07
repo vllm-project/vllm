@@ -32,8 +32,13 @@ class SageMakerEndpointPlugin:
         model_config = getattr(app.state, "model_config", None)
         attach_sagemaker_router(app, supported_tasks, model_config)
 
-    def configure_app(self, app: FastAPI) -> FastAPI:
-        return sagemaker_standards_bootstrap(app)
+    def configure_app(self, app: FastAPI) -> None:
+        bootstrapped = sagemaker_standards_bootstrap(app)
+        if bootstrapped is not app:
+            raise TypeError(
+                "sagemaker_standards_bootstrap() must configure the FastAPI app "
+                "in place rather than returning a different instance."
+            )
 
     async def init_state(
         self, engine_client: EngineClient | None, state: State, args: Namespace

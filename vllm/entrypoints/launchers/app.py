@@ -56,5 +56,5 @@ def build_app(
 
     init_exception_handler(app)
     init_entrypoints_middleware(args, app, supported_tasks)
-    app = configure_endpoint_plugins_app(app)
+    configure_endpoint_plugins_app(app)
     return app
