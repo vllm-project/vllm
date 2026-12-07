@@ -2848,6 +2848,74 @@ def test_arc_shared_prefix_tree_does_not_treat_queued_siblings_as_cycles():
     assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
 
 
+def test_arc_shared_prefix_does_not_rescan_owners():
+    """Resuming a shared T1 key advances its owner scan without restarting."""
+
+    class CountingOwners(dict):
+        calls = 0
+        steps = 0
+
+        def items(self):
+            CountingOwners.calls += 1
+            for item in super().items():
+                CountingOwners.steps += 1
+                yield item
+
+    num_sharers = 64
+    manager = make_cpu_manager(num_chunks=num_sharers + 2, cache_policy="arc")
+    policy = manager._policy
+    assert isinstance(policy, ARCCachePolicy)
+
+    k_shared = to_key(0)
+    k_tails = to_keys(list(range(1, num_sharers + 1)))
+    k_newer = to_key(num_sharers + 1)
+
+    r0 = make_req_context("r0")
+    r0.set_offload_key_position(k_shared, 16)
+    r0.set_offload_key_position(k_tails[0], 32)
+    assert (
+        manager.prepare_store(
+            [k_shared, k_tails[0]], r0, trigger=StoreTrigger.ON_COMPUTE
+        )
+        is not None
+    )
+    manager.complete_store([k_shared, k_tails[0]], r0, trigger=StoreTrigger.ON_COMPUTE)
+
+    for i in range(1, num_sharers):
+        sharer = make_req_context(f"r{i}")
+        sharer.set_offload_key_position(k_shared, 16)
+        sharer.set_offload_key_position(k_tails[i], 32)
+        manager.prepare_load([k_shared], sharer)
+        manager.complete_load([k_shared], sharer)
+        assert (
+            manager.prepare_store([k_tails[i]], sharer, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([k_tails[i]], sharer, trigger=StoreTrigger.ON_COMPUTE)
+
+    r_newer = make_req_context("r_newer")
+    r_newer.set_offload_key_position(k_newer, 16)
+    assert (
+        manager.prepare_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+
+    policy._running[k_shared] = CountingOwners(policy._running[k_shared])
+
+    output = manager.prepare_store(
+        to_keys(list(range(1000, 1000 + num_sharers + 1))),
+        make_req_context("pressure"),
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+    assert output is not None
+    assert output.evicted_keys == [*k_tails, k_shared]
+    assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+    # Once in take_tail() (resumed via owner_iters) and once in _release_running().
+    assert CountingOwners.calls == 2
+    assert CountingOwners.steps == 2 * num_sharers
+
+
 def test_arc_sharer_finishing_promotes_shared_t1_without_corrupting_writer():
     """Sharer promoting a shared T1 key cleans all remaining running owners."""
     manager = make_cpu_manager(num_chunks=3, cache_policy="arc")

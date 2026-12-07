@@ -223,10 +223,12 @@ class ARCCachePolicy(CachePolicy):
         selected: set[OffloadKey] = set()
         # Stack of (request state, stop_pos) being drained tail-first, active
         # state ids to guard against synthetic cross-request position cycles,
-        # and per-state cursor index below which entries are unvisited.
+        # per-state cursor index below which entries are unvisited, and
+        # per-entry resume iterators over a suspended shared key's owners.
         draining: list[tuple[_RunningT1Keys, int | None]] = []
         active_states: set[int] = set()
         cursors: dict[int, int] = {}
+        owner_iters: dict[tuple[int, int], Iterator[tuple[str, int]]] = {}
 
         def next_candidate(
             entries: Iterator[tuple[OffloadKey, ChunkStatus]], retained: bool
@@ -276,16 +278,22 @@ class ARCCachePolicy(CachePolicy):
                     ):
                         owners = self._running.get(key)
                         if owners is not None and len(owners) > 1:
-                            for req_id, owner_pos in owners.items():
+                            entry_key = (state_id, next_idx)
+                            owner_iter = owner_iters.get(entry_key)
+                            if owner_iter is None:
+                                owner_iter = iter(owners.items())
+                            for req_id, owner_pos in owner_iter:
                                 owner_state = self._running_by_request[req_id]
                                 if owner_state is not state and push_draining(
                                     owner_state, owner_pos
                                 ):
+                                    owner_iters[entry_key] = owner_iter
                                     pushed = True
                                     break
                             if pushed:
                                 cursors[state_id] = idx
                                 break
+                            owner_iters.pop(entry_key, None)
                         cursors[state_id] = next_idx
                         selected.add(key)
                         return key, chunk
@@ -325,6 +333,7 @@ class ARCCachePolicy(CachePolicy):
                 draining.clear()
                 active_states.clear()
                 cursors.clear()
+                owner_iters.clear()
 
             while len(candidates) < n:
                 entry = None
