@@ -614,7 +614,7 @@ class AiterFlashAttentionMetadataBuilder(
             cls.get_cudagraph_support(vllm_config, kv_cache_spec)
             != AttentionCGSupport.UNIFORM_BATCH
             or vllm_config.parallel_config.decode_context_parallel_size > 1
-            or getattr(kv_cache_spec, "non_causal", False)
+            or vllm_config.attention_config.use_non_causal
             or rocm_aiter_ops.is_shuffle_kv_cache_enabled()
         ):
             return None

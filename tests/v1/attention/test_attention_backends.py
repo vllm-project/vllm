@@ -1757,12 +1757,12 @@ def test_aiter_fa_varlen_capability_is_bounded_and_fail_closed(monkeypatch):
     )
     config.parallel_config.decode_context_parallel_size = 1
 
-    group.kv_cache_spec = replace(spec, non_causal=True)
+    config.attention_config.use_non_causal = True
     assert unsupported([[group]], config, 1) == (
         "AiterFlashAttentionBackend",
         None,
     )
-    group.kv_cache_spec = spec
+    config.attention_config.use_non_causal = False
 
     monkeypatch.setattr(
         rocm_aiter_ops,
