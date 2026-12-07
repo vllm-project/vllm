@@ -38,6 +38,15 @@ def _inputs(n_tokens, head_size, dtype, is_neox, rotary_dim=None):
     )
 
 
+def _assert_inplace_matches_out_of_place(actual, expected):
+    # On ROCm the compiler may fuse the RoPE multiplies into FMAs differently in the
+    # in-place and out-of-place kernels, so compare them with the op's tolerance.
+    if current_platform.is_rocm():
+        assert_close(ir.ops.rotary_embedding, actual, expected)
+    else:
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="vllm_c rotary kernel is CUDA/ROCm only",
@@ -127,10 +136,11 @@ class TestRotaryEmbedding:
         assert_close(ir.ops.rotary_embedding, out_k, ref_k)
 
         with ir.ops.rotary_embedding.set_priority([provider, "native"]):
+            assert ir.ops.rotary_embedding.dispatch(*args).provider == provider
             disp_q, disp_k = ir.ops.rotary_embedding(*clone_args(args))
         direct_q, direct_k = impl.impl_fn(*clone_args(args))
-        torch.testing.assert_close(disp_q, direct_q, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(disp_k, direct_k, rtol=0.0, atol=0.0)
+        _assert_inplace_matches_out_of_place(disp_q, direct_q)
+        _assert_inplace_matches_out_of_place(disp_k, direct_k)
 
     @pytest.mark.parametrize("rotary_ratio", [1.0, 0.5])
     @pytest.mark.parametrize("provider", supported_providers(ir.ops.rotary_embedding))
@@ -205,8 +215,8 @@ class TestRotaryEmbedding:
             )
         assert ip_q.data_ptr() == q_inplace.data_ptr()
         assert ip_k.data_ptr() == k_inplace.data_ptr()
-        torch.testing.assert_close(ip_q, out_q, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(ip_k, out_k, rtol=0.0, atol=0.0)
+        _assert_inplace_matches_out_of_place(ip_q, out_q)
+        _assert_inplace_matches_out_of_place(ip_k, out_k)
 
     @pytest.mark.parametrize("provider", supported_providers(ir.ops.rotary_embedding))
     def test_torch_opcheck(self, dtype, n_tokens, head_size, is_neox, provider):

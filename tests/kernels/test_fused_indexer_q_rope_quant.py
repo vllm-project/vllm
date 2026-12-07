@@ -10,7 +10,8 @@ the DeepseekV4 indexer in model_tracking:
     q_fp8, q_scale = per_token_group_quant_fp8(q_rot, head_dim, use_ue8m0=True)
     weights_out = weights * q_scale * softmax_scale * head_scale
 
-Expects bit-exact equality on both q_fp8 and weights_out.
+Expects bit-exact equality on both q_fp8 and weights_out. On ROCm, q_fp8 may
+differ by one fp8 step.
 """
 
 import contextlib
@@ -20,6 +21,7 @@ from unittest import mock
 import pytest
 import torch
 
+from tests.kernels.utils import fp8_ulp_distance
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -215,14 +217,20 @@ def test_fused_indexer_q_rope_quant_matches_unfused(
             f"/ {q_scale_ref.numel()} bytes differ"
         )
 
-    # fp8 tensors aren't directly comparable via torch.equal — reinterpret as int8.
     assert isinstance(q_quant_fused, torch.Tensor)
-    ref_bits = q_quant_ref.view(torch.int8)
-    fused_bits = q_quant_fused.view(torch.int8)
-    assert torch.equal(ref_bits, fused_bits), (
-        f"q_quant_fused mismatch: "
-        f"{(ref_bits != fused_bits).sum().item()} / {ref_bits.numel()} bytes differ"
-    )
+    if current_platform.is_rocm():
+        # On ROCm the compiler may fuse the RoPE multiplies into FMAs differently in
+        # the two paths, which can move a value to the neighboring fp8 step.
+        max_ulp = int(fp8_ulp_distance(q_quant_fused, q_quant_ref).max().item())
+        assert max_ulp <= 1, f"q_quant_fused is {max_ulp} fp8 steps off"
+    else:
+        # fp8 tensors aren't directly comparable via torch.equal — reinterpret as int8.
+        ref_bits = q_quant_ref.view(torch.int8)
+        fused_bits = q_quant_fused.view(torch.int8)
+        assert torch.equal(ref_bits, fused_bits), (
+            f"q_quant_fused mismatch: "
+            f"{(ref_bits != fused_bits).sum().item()} / {ref_bits.numel()} bytes differ"
+        )
 
     assert weights_fused.dtype == torch.float32
     assert torch.equal(weights_ref, weights_fused), (

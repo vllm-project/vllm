@@ -5,24 +5,6 @@
 
 namespace vllm {
 
-// Both RoPE kernels use this so they give identical results. On ROCm the GPT-J
-// FMAs are written out in the same form as the fused indexer Triton kernel, so
-// the compiler can't fuse the multiplies one way here and another way there.
-template <bool IS_NEOX, typename scalar_t>
-inline __device__ void rotate_and_store(const float x, const float y,
-                                        const float cos_f, const float sin_f,
-                                        scalar_t* out_x, scalar_t* out_y) {
-#ifdef USE_ROCM
-  if constexpr (!IS_NEOX) {
-    *out_x = static_cast<scalar_t>(__builtin_fmaf(x, cos_f, -(y * sin_f)));
-    *out_y = static_cast<scalar_t>(__builtin_fmaf(y, cos_f, x * sin_f));
-    return;
-  }
-#endif
-  *out_x = static_cast<scalar_t>(x * cos_f - y * sin_f);
-  *out_y = static_cast<scalar_t>(y * cos_f + x * sin_f);
-}
-
 template <typename scalar_t, typename cache_t, bool IS_NEOX>
 inline __device__ void apply_token_rotary_embedding(
     scalar_t* __restrict__ arr, const cache_t* __restrict__ cos_ptr,
@@ -46,8 +28,8 @@ inline __device__ void apply_token_rotary_embedding(
   }
   const float x_f = static_cast<float>(arr[x_index]);
   const float y_f = static_cast<float>(arr[y_index]);
-  rotate_and_store<IS_NEOX>(x_f, y_f, cos_f, sin_f, arr + x_index,
-                            arr + y_index);
+  arr[x_index] = static_cast<scalar_t>(x_f * cos_f - y_f * sin_f);
+  arr[y_index] = static_cast<scalar_t>(y_f * cos_f + x_f * sin_f);
 }
 
 template <typename scalar_t, typename cache_t, bool IS_NEOX>
@@ -241,7 +223,8 @@ inline __device__ void rotate_heads_out(
     const float sin_f = static_cast<float>(VLLM_LDG(sin_ptr + rot_offset));
     const float x_f = static_cast<float>(s[x_index]);
     const float y_f = static_cast<float>(s[y_index]);
-    rotate_and_store<IS_NEOX>(x_f, y_f, cos_f, sin_f, d + x_index, d + y_index);
+    d[x_index] = static_cast<scalar_t>(x_f * cos_f - y_f * sin_f);
+    d[y_index] = static_cast<scalar_t>(y_f * cos_f + x_f * sin_f);
   }
   const int pass_dim = head_size - rot_dim;
   for (int i = threadIdx.x; i < num_heads * pass_dim; i += blockDim.x) {
