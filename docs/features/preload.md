@@ -430,10 +430,16 @@ Prefer the `standalone-store` topology for this use case. In `embedded` mode
 every daemon contributes `global_segment_size` of host memory to the pool,
 which is hard to justify for kilobyte-sized JSON artifacts. Compiled bundles
 are far larger (tens of MiB for a Triton cache), so size the store for them
-when a cache root is set. Note that the
-store is a trust boundary: any writer in the Mooncake cluster can influence
-the autotune tables and compiled bundles other nodes load, so only point
-daemons at a trusted deployment.
+when a cache root is set.
+
+Note that the store is a trust boundary: any writer in the Mooncake cluster
+can influence the autotune tables and compiled bundles other nodes load. A
+bundle keyed on the configuration cannot be checked against a digest the way
+a source's descriptor is, so a daemon installs whatever the store holds under
+its key, and that includes host code: Triton builds a `hip_utils` extension
+module into `TRITON_CACHE_DIR` and loads it from there when it is present, so
+a store writer reaches the daemon and engine processes, not only their GPU
+kernels. Only point daemons at a trusted deployment.
 
 ## How it works
 
