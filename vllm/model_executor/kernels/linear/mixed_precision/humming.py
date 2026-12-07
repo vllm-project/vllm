@@ -9,7 +9,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
 )
 from vllm.platforms import current_platform
-from vllm.utils.humming import create_humming_locks
+from vllm.utils.humming import keep_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
@@ -76,7 +76,9 @@ class HummingLinearKernel(MPLinearKernel):
             input_schema=input_schema,
         )
         self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
+        self.locks = keep_humming_locks(
+            getattr(self, "locks", None), layer.weight.device
+        )
 
     def apply_weights(
         self,

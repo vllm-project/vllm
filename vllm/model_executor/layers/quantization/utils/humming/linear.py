@@ -3,6 +3,7 @@
 """Prepare and execute Humming linear layers."""
 
 import json
+import weakref
 from typing import TYPE_CHECKING
 
 import torch
@@ -34,6 +35,42 @@ def _nbytes(t: torch.Tensor) -> int:
     return t.numel() * t.element_size()
 
 
+_FLAGS = ("runtime_name", "retired")
+
+
+def _flags(p: torch.Tensor | None) -> dict:
+    return {} if p is None else {k: p.__dict__[k] for k in _FLAGS if k in p.__dict__}
+
+
+def restore_source_parameters(layer: torch.nn.Module) -> None:
+    """Show a rerun of the conversion (direct reload) the parameters the first
+    run saw: same names, objects and flags. Parameters it created are set aside
+    until `replace_layer_parameters` writes them again, keeping their addresses."""
+    params = layer._parameters
+    record = layer.__dict__.get("_humming_params", {})
+    source = {n: ref and ref() for n, (ref, _) in record.items()}
+    if not record or any(
+        n not in params or params[n] is not p for n, p in source.items()
+    ):
+        # first run, or the parameters were recreated (layerwise reload)
+        layer._humming_params = {
+            n: (p if p is None else weakref.ref(p), _flags(p))
+            for n, p in params.items()
+        }
+        layer._humming_created = {}
+        return
+    kept = {id(p) for p in source.values()}
+    created = {n: p for n, p in params.items() if n not in source and id(p) not in kept}
+    for n, p in [*created.items(), *source.items()]:
+        if p is not None:
+            for k in _FLAGS:
+                p.__dict__.pop(k, None)
+            p.__dict__.update(record[n][1] if n in record else {})
+    layer._humming_created = created
+    params.clear()
+    params.update(source)
+
+
 def replace_layer_parameters(
     layer: torch.nn.Module, tensors: dict[str, torch.Tensor], names: list[str]
 ) -> None:
@@ -44,6 +81,10 @@ def replace_layer_parameters(
     one, is also registered under a new name (see `move_parameter`); any other
     keeps its data, retired."""
     params = layer._parameters
+    created = layer.__dict__.get("_humming_created", {})
+    for name in tensors:
+        if name not in params and name in created:
+            params[name] = created.pop(name)  # a rerun keeps its object and address
     replaced = {id(p) for name in tensors if (p := params.get(name)) is not None}
     leftovers = {
         name: p
@@ -159,6 +200,7 @@ def prepare_humming_linear_layer_config(
     shape_n_stacks = layer.output_partition_sizes
 
     # Step 1: convert weight and input schemas to humming standard format
+    restore_source_parameters(layer)
     source_tensors = kernel_parameters(layer)
     weight_schema, tensors = weight_schema.convert_humming(
         tensors=source_tensors,

@@ -13,7 +13,9 @@ post-load processing has the hazards found on real models:
 (f) post-load processing grows a weight (padding): a reload writes it into
     the existing storage to keep its address;
 (g) online quantization: the kernel dtype cannot hold the checkpoint tensor,
-    which its loader quantizes as it arrives.
+    which its loader quantizes as it arrives;
+(h) post-load processing looks tensors up by checkpoint name, then aliases or
+    retires them and creates new ones (Humming).
 
 Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
@@ -31,6 +33,10 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineLinearMethod,
 )
 from vllm.model_executor.layers.quantization.online.loading import quantize_on_load
+from vllm.model_executor.layers.quantization.utils.humming.linear import (
+    replace_layer_parameters,
+    restore_source_parameters,
+)
 from vllm.model_executor.model_loader.reload import direct, finish_reload, start_reload
 from vllm.model_executor.model_loader.reload.direct import (
     begin_direct_reload,
@@ -42,7 +48,11 @@ from vllm.model_executor.model_loader.reload.direct import (
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import replace_parameter, retire_parameter
+from vllm.model_executor.utils import (
+    kernel_parameters,
+    replace_parameter,
+    retire_parameter,
+)
 
 _MODEL_CONFIG = SimpleNamespace(
     word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16
@@ -143,6 +153,18 @@ def _pad(layer):  # (f): kernel layout larger than the checkpoint's
     replace_parameter(layer, "weight", torch.nn.functional.pad(layer.weight, (0, 4)))
 
 
+def _humming_like(layer):  # (h): converts by name, renames and retires
+    restore_source_parameters(layer)
+    src = kernel_parameters(layer)  # checkpoint names, live only
+    scale = src["weight_scale_inv"] * src["weight_scale_2"]
+    tensors = {
+        "weight": (src["weight"] * scale).to(torch.bfloat16),
+        "weight_scale": src["weight_scale_inv"].data,  # aliases the loaded scale
+        "input_scale": scale / 448,  # created here
+    }
+    replace_layer_parameters(layer, tensors, list(layer._parameters))
+
+
 def _quantize_int8(weight):  # (g): bf16 checkpoint tensor, int8 kernel tensor
     scale = weight.float().abs().amax() / 127
     return (weight / scale).round().to(torch.int8), scale
@@ -157,6 +179,9 @@ _SHAPES = {
     "engram.weight": ((3, 5), torch.bfloat16),
     "pad.weight": ((4, 4), torch.bfloat16),
     "online.weight": ((4, 6), torch.bfloat16),
+    "rename.weight": ((16, 32), torch.bfloat16),
+    "rename.weight_scale_inv": ((1,), torch.float32),
+    "rename.weight_scale_2": ((1,), torch.float32),
 }
 _PWAL = {
     "attn.kv_b": None,
@@ -166,6 +191,7 @@ _PWAL = {
     "engram": _pack,
     "pad": _pad,
     "online": _transpose,
+    "rename": _humming_like,
 }
 
 

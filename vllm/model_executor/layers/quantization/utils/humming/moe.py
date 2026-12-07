@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
     kernel_parameters,
     replace_layer_parameters,
+    restore_source_parameters,
 )
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     humming_is_layer_skipped,
@@ -586,6 +587,7 @@ def convert_to_humming_moe_kernel_format(
         - Sets layer.humming_configs for quant config construction
 
     """
+    restore_source_parameters(layer)
     # Build schemas from quant_config if not provided
     has_bias = layer.moe_config.has_bias
     num_experts = layer.moe_config.num_local_experts
