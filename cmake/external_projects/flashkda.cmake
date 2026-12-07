@@ -1,27 +1,3 @@
-include(FetchContent)
-
-if(DEFINED ENV{FLASH_KDA_SRC_DIR})
-  set(FLASH_KDA_SRC_DIR $ENV{FLASH_KDA_SRC_DIR})
-endif()
-
-if(FLASH_KDA_SRC_DIR)
-  FetchContent_Declare(
-    flashkda
-    SOURCE_DIR ${FLASH_KDA_SRC_DIR}
-  )
-else()
-  FetchContent_Declare(
-    flashkda
-    GIT_REPOSITORY https://github.com/vllm-project/FlashKDA.git
-    GIT_TAG a32181e2efebb75d500912a53a98b8b2a6866e03
-    GIT_PROGRESS TRUE
-    GIT_SUBMODULES cutlass
-  )
-endif()
-
-FetchContent_MakeAvailable(flashkda)
-message(STATUS "FlashKDA is available at ${flashkda_SOURCE_DIR}")
-
 cuda_archs_for_compiler(FLASH_KDA_ARCHS "${CUDA_ARCHS}"
   12.0: 9.0a
   12.9: 10.0a 10.3a 12.0a
@@ -29,6 +5,30 @@ cuda_archs_for_compiler(FLASH_KDA_ARCHS "${CUDA_ARCHS}"
 )
 
 if(FLASH_KDA_ARCHS)
+  include(FetchContent)
+
+  if(DEFINED ENV{FLASH_KDA_SRC_DIR})
+    set(FLASH_KDA_SRC_DIR $ENV{FLASH_KDA_SRC_DIR})
+  endif()
+
+  if(FLASH_KDA_SRC_DIR)
+    FetchContent_Declare(
+      flashkda
+      SOURCE_DIR ${FLASH_KDA_SRC_DIR}
+    )
+  else()
+    FetchContent_Declare(
+      flashkda
+      GIT_REPOSITORY https://github.com/vllm-project/FlashKDA.git
+      GIT_TAG a32181e2efebb75d500912a53a98b8b2a6866e03
+      GIT_PROGRESS TRUE
+      GIT_SUBMODULES cutlass
+    )
+  endif()
+
+  FetchContent_MakeAvailable(flashkda)
+  message(STATUS "FlashKDA is available at ${flashkda_SOURCE_DIR}")
+
   message(STATUS "FlashKDA CUDA architectures: ${FLASH_KDA_ARCHS}")
 
   set(FLASH_KDA_SOURCES
