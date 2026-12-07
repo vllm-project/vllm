@@ -10,6 +10,7 @@ from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.platforms import current_platform
 
 from ..utils import (
+    cuda_communicator,
     ensure_model_parallel_initialized,
     init_test_distributed_environment,
     multi_process_parallel,
@@ -37,7 +38,7 @@ def pinned_host_allreduce(monkeypatch, tp_size, pp_size, rank, distributed_init_
         init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         group = get_tp_group()
-        comm = group.device_communicator.pinned_host_ar_comm
+        comm = cuda_communicator(group).pinned_host_ar_comm
         # Needs no peer access, so it is built on any two GPUs of one node.
         assert comm is not None and not comm.disabled
         gen = torch.Generator(device=device).manual_seed(rank)
