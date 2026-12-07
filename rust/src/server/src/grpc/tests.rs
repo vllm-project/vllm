@@ -278,6 +278,7 @@ impl ChatBackend for FakeTextBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -330,6 +331,7 @@ impl ChatBackend for FakeMultimodalBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
