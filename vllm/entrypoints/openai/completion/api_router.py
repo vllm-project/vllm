@@ -41,6 +41,7 @@ def completion(request: Request) -> OpenAIServingCompletion | None:
             HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
             HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
             HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+            HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
         },
     ),
 )

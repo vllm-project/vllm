@@ -280,6 +280,8 @@ class OpenAIServingChat(GenerateBaseServing):
         self,
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
+        *,
+        eager_admission: bool = False,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
         """Chat Completion API similar to OpenAI's API.
 
@@ -299,13 +301,19 @@ class OpenAIServingChat(GenerateBaseServing):
                 )
             )
         return await self._with_kv_transfer_rejection_cleanup(
-            self._create_chat_completion(request, raw_request), request, raw_request
+            self._create_chat_completion(
+                request, raw_request, eager_admission=eager_admission
+            ),
+            request,
+            raw_request,
         )
 
     async def _create_chat_completion(
         self,
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
+        *,
+        eager_admission: bool = False,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
         # Streaming response
         tokenizer = self.renderer.tokenizer
@@ -397,7 +405,8 @@ class OpenAIServingChat(GenerateBaseServing):
                     data_parallel_rank=data_parallel_rank,
                 )
             else:
-                generator = self.engine_client.generate(
+                generator = await self._start_generate(
+                    eager_admission and request.stream,
                     engine_input,
                     sampling_params,
                     sub_request_id,
@@ -567,6 +576,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 ]
         except Exception as e:
             logger.exception("Error in parser creation.")
+            await self._close_generators((result_generator,))
             yield self.create_error_response(e)
             return
 

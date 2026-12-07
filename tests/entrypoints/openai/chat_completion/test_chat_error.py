@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import json
+from argparse import Namespace
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.entrypoints.anthropic.api_router import attach_router as attach_messages_route
+from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
+from vllm.entrypoints.openai.chat_completion.api_router import attach_router
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
     ChatCompletionRequest,
@@ -19,13 +27,18 @@ from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import GenerationError, VLLMValidationError
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.reasoning import ReasoningParserManager
+from vllm.reasoning.identity_reasoning_parser import IdentityReasoningParser
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.types import MultiModalRequestPolicy
+from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.core_client import BackgroundResources, EngineCoreClient
+from vllm.v1.executor import Executor
 
 MODEL_NAME = "openai-community/gpt2"
 MODEL_NAME_SHORT = "gpt2"
@@ -318,6 +331,8 @@ async def test_chat_error_stream(include_usage: bool, monkeypatch: pytest.Monkey
         yield request_output_2
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    # Streaming requests are admitted eagerly via generate_admitted().
+    mock_engine.generate_admitted = AsyncMock(side_effect=mock_engine.generate)
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -381,6 +396,8 @@ async def test_chat_error_stream_first_chunk(
         yield request_output
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    # Streaming requests are admitted eagerly via generate_admitted().
+    mock_engine.generate_admitted = AsyncMock(side_effect=mock_engine.generate)
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -717,3 +734,195 @@ def test_non_integer_logprobs_rejected(field_name, value):
             messages=[{"role": "user", "content": "hello"}],
             **{field_name: value},
         )
+
+
+def test_chat_streaming_admission_rejection_is_http_503(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    engine = MagicMock(spec=AsyncLLM)
+    engine.errored = False
+    engine.model_config = MockModelConfig()
+    engine.input_processor = MagicMock()
+    engine.renderer = _build_renderer(engine.model_config)
+    engine.generate_admitted = AsyncMock(side_effect=QueueOverflowError())
+
+    async def reject_lazily(*args, **kwargs):
+        raise QueueOverflowError()
+        yield
+
+    engine.generate = reject_lazily
+    serving = _build_serving_chat(engine, monkeypatch)
+
+    app = FastAPI()
+    app.state.args = Namespace(log_error_stack=False, sse_keep_alive_interval=0)
+    app.state.openai_serving_chat = serving
+    attach_router(app)
+    init_exception_handler(app)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": MODEL_NAME,
+                "messages": [{"role": "user", "content": "Test"}],
+                "stream": True,
+                "max_tokens": 1,
+            },
+        )
+
+    assert response.status_code == 503, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    error = response.json()["error"]
+    assert error["code"] == 503
+    assert "engine is currently busy" in error["message"]
+
+
+def _chat_http_app(engine: AsyncLLM, serving_cls: type[OpenAIServingChat], **kwargs):
+    model = engine.model_config
+    template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=template,
+            chat_template_content_format="string",
+        )
+    )
+    renderer = OnlineRenderer(
+        model_config=model,
+        renderer=engine.renderer,
+        request_logger=None,
+    )
+    serving = serving_cls(
+        engine,
+        OpenAIServingModels(engine_client=engine, base_model_paths=BASE_MODEL_PATHS),
+        response_role="assistant",
+        online_renderer=renderer,
+        request_logger=None,
+        **kwargs,
+    )
+    app = FastAPI()
+    app.state.args = Namespace(log_error_stack=False, sse_keep_alive_interval=0)
+    init_exception_handler(app)
+    return app, serving
+
+
+async def _wait_for_engine_output():
+    await asyncio.Event().wait()
+
+
+def _http_test_engine(monkeypatch, *, submit, abort=None):
+    # Use the real AsyncLLM and renderer, replacing only its subprocess IPC.
+    core = MagicMock(spec=EngineCoreClient)
+    core.resources = MagicMock(spec=BackgroundResources, engine_dead=False)
+    core.add_request_async.side_effect = submit
+    core.abort_requests_async.side_effect = abort
+    core.get_supported_tasks_async.return_value = ("generate",)
+    core.get_output_async.side_effect = _wait_for_engine_output
+    monkeypatch.setattr(EngineCoreClient, "make_async_mp_client", lambda **_: core)
+    config = VllmConfig(
+        model_config=ModelConfig(model=MODEL_NAME, max_model_len=100),
+        scheduler_config=SchedulerConfig(
+            runner_type="generate", max_model_len=100, is_encoder_decoder=False
+        ),
+    )
+    return AsyncLLM(config, Executor.get_class(config), log_stats=False)
+
+
+def test_chat_streaming_parser_setup_failure_reclaims_request(monkeypatch):
+    """No engine request may remain when a per-choice parser cannot be built."""
+    pending: set[str] = set()
+    parser_name = "test_choice_parser_setup_failure"
+
+    class FailingChoiceParser(IdentityReasoningParser):
+        request_instances = 0
+
+        def __init__(self, tokenizer, *args, **kwargs):
+            if kwargs.get("chat_template_kwargs") is not None:
+                type(self).request_instances += 1
+                if self.request_instances == 2:
+                    raise VLLMValidationError("choice parser setup failed")
+            super().__init__(tokenizer, *args, **kwargs)
+
+    async def add_request(request):
+        pending.add(request.request_id)
+
+    async def abort_requests(request_ids):
+        pending.difference_update(request_ids)
+
+    engine = _http_test_engine(monkeypatch, submit=add_request, abort=abort_requests)
+    ReasoningParserManager.register_module(
+        parser_name, module=FailingChoiceParser, force=False
+    )
+    try:
+        app, serving = _chat_http_app(
+            engine, OpenAIServingChat, reasoning_parser=parser_name
+        )
+        app.state.openai_serving_chat = serving
+        attach_router(app)
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": MODEL_NAME,
+                    "messages": [{"role": "user", "content": "Test"}],
+                    "stream": True,
+                    "max_tokens": 1,
+                },
+            )
+        assert "choice parser setup failed" in response.text
+        assert response.status_code == 200
+        assert "data: [DONE]" in response.text
+        assert not pending
+        assert engine.get_num_unfinished_requests() == 0
+    finally:
+        engine.shutdown()
+        ReasoningParserManager.reasoning_parsers.pop(parser_name)
+
+
+@pytest.mark.parametrize("api", ["anthropic", "cohere"])
+def test_chat_adapter_streaming_admission_rejection_stays_in_band(
+    monkeypatch: pytest.MonkeyPatch, api: str
+):
+    """The OpenAI-only status fix must not change the adapter wire formats."""
+    if api == "anthropic":
+        serving_cls = AnthropicServingMessages
+        path, state_attr = "/v1/messages", "anthropic_serving_messages"
+        attach = attach_messages_route
+    else:
+        pytest.importorskip("cohere")
+        from vllm.entrypoints.cohere.api_router import attach_router as attach
+        from vllm.entrypoints.cohere.serving import CohereServingChatV2
+
+        monkeypatch.setenv("VLLM_ENABLE_COHERE_API", "1")
+        serving_cls = CohereServingChatV2
+        path, state_attr = "/cohere/v2/chat", "cohere_serving_chat_v2"
+
+    async def reject(_request):
+        raise QueueOverflowError()
+
+    engine = _http_test_engine(monkeypatch, submit=reject)
+    try:
+        app, serving = _chat_http_app(engine, serving_cls)
+        setattr(app.state, state_attr, serving)
+        attach(app)
+        with TestClient(app) as client:
+            response = client.post(
+                path,
+                json={
+                    "model": MODEL_NAME,
+                    "messages": [{"role": "user", "content": "Test"}],
+                    "stream": True,
+                    "max_tokens": 1,
+                },
+            )
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"].startswith("text/event-stream")
+        if api == "anthropic":
+            assert "event: error" in response.text
+            assert "overloaded_error" in response.text
+        else:
+            assert '"finish_reason": "ERROR"' in response.text
+            assert "data: [DONE]" in response.text
+        assert "engine is currently busy" in response.text
+        assert engine.get_num_unfinished_requests() == 0
+    finally:
+        engine.shutdown()

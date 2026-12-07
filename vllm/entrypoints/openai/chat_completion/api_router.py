@@ -48,6 +48,7 @@ def batch_chat(request: Request) -> OpenAIServingChatBatch | None:
             HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
             HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
             HTTPStatus.NOT_IMPLEMENTED.value: {"model": ErrorResponse},
+            HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
         },
     ),
 )
@@ -61,7 +62,9 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     if handler is None:
         raise NotImplementedError("The model does not support Chat Completions API")
 
-    generator = await handler.create_chat_completion(request, raw_request)
+    generator = await handler.create_chat_completion(
+        request, raw_request, eager_admission=True
+    )
 
     if isinstance(generator, ErrorResponse):
         return JSONResponse(

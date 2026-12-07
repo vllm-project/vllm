@@ -42,6 +42,15 @@ first 256 characters of the requested model name, followed by `...` when
 truncated, to bound its size in responses and error logs. Model lookup still
 uses the complete name.
 
+## Streaming overload responses
+
+For standard sampling on `/v1/completions` and `/v1/chat/completions`, a
+request rejected by the engine's admission limits before generation starts
+returns HTTP 503 with a JSON error body, including when `stream=true`. Errors
+after the server starts sending the stream are still reported as SSE error
+events. This does not change beam-search streaming or the Anthropic and Cohere
+adapters.
+
 ## Completions API
 
 In your terminal, you can [install](../../getting_started/installation/README.md) vLLM, then start the server with the [`vllm serve`](../../configuration/serve_args.md) command. (You can also use our [Docker](../../deployment/docker.md) image.)
