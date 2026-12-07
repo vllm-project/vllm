@@ -163,6 +163,9 @@ def _humming_like(layer):  # (h): converts by name, renames and retires
         "input_scale": scale / 448,  # created here
     }
     replace_layer_parameters(layer, tensors, list(layer._parameters))
+    # a later step grows a tensor the first one created
+    grown = kernel_parameters(layer)["input_scale"].repeat(4)
+    replace_layer_parameters(layer, {"input_scale": grown}, ["input_scale"])
 
 
 def _quantize_int8(weight):  # (g): bf16 checkpoint tensor, int8 kernel tensor
@@ -337,6 +340,7 @@ class TestReloadEqualsColdStart:
             ["engram.weight"],
             ["pad.weight"],
             ["online.weight", "online.weight_scale"],
+            ["rename.weight", "rename.weight_scale_inv", "rename.input_scale"],
         ],
         ids=[
             "a-parent-derived",
@@ -346,6 +350,7 @@ class TestReloadEqualsColdStart:
             "e-not-idempotent",
             "f-grows",
             "g-online-quant",
+            "h-by-name",
         ],
     )
     def test_new_checkpoint_hazard(self, names):

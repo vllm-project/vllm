@@ -109,14 +109,6 @@ def create_humming_locks(device: torch.device | str) -> torch.Tensor:
     )
 
 
-def keep_humming_locks(
-    locks: torch.Tensor | None, device: torch.device | str
-) -> torch.Tensor:
-    """Zero held `locks` in place, else create them: a post-load rerun (direct
-    reload) must keep the address captured CUDA graphs read."""
-    return create_humming_locks(device) if locks is None else locks.zero_()
-
-
 def __getattr__(name: str) -> Any:
     spec = _EXPORTS.get(name)
     if spec is None:

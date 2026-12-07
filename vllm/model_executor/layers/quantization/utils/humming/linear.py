@@ -14,6 +14,7 @@ from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
 )
 from vllm.model_executor.utils import (
+    _in_own_storage,
     get_live_param,
     kernel_parameters,
     move_parameter,
@@ -50,7 +51,7 @@ def restore_source_parameters(layer: torch.nn.Module) -> None:
     record = layer.__dict__.get("_humming_params", {})
     source = {n: ref and ref() for n, (ref, _) in record.items()}
     if not record or any(
-        n not in params or params[n] is not p for n, p in source.items()
+        p is not None and params.get(n) is not p for n, p in source.items()
     ):
         # first run, or the parameters were recreated (layerwise reload)
         layer._humming_params = {
@@ -60,12 +61,15 @@ def restore_source_parameters(layer: torch.nn.Module) -> None:
         layer._humming_created = {}
         return
     kept = {id(p) for p in source.values()}
-    created = {n: p for n, p in params.items() if n not in source and id(p) not in kept}
+    # merged with those still set aside, in case the last rerun failed
+    created = layer._humming_created | {
+        n: p for n, p in params.items() if p is not None and id(p) not in kept
+    }
     for n, p in [*created.items(), *source.items()]:
         if p is not None:
             for k in _FLAGS:
                 p.__dict__.pop(k, None)
-            p.__dict__.update(record[n][1] if n in record else {})
+            p.__dict__.update(record[n][1] if p is source.get(n) else {})
     layer._humming_created = created
     params.clear()
     params.update(source)
@@ -84,7 +88,7 @@ def replace_layer_parameters(
     created = layer.__dict__.get("_humming_created", {})
     for name in tensors:
         if name not in params and name in created:
-            params[name] = created.pop(name)  # a rerun keeps its object and address
+            params[name] = created[name]  # a rerun keeps its object and address
     replaced = {id(p) for name in tensors if (p := params.get(name)) is not None}
     leftovers = {
         name: p
@@ -125,6 +129,9 @@ def replace_layer_parameters(
     for name in leftovers:
         retire_parameter(layer, name)
     for name, tensor in tensors.items():
+        if (p := params.get(name)) is not None and p is created.get(name):
+            # a later step may grow it again: write into its whole storage
+            tensor = p.data = _in_own_storage(p, tensor, whole_storage=True)
         set_kernel_parameter(layer, name, tensor)
 
 
@@ -256,8 +263,10 @@ def prepare_humming_linear_layer_config(
     )
     tensors.update(input_tensors)
     if "bias" in tensors:
-        zero_bias = torch.zeros_like(tensors["bias"])
-        layer.register_buffer("zero_bias", zero_bias)
+        if (zero_bias := getattr(layer, "zero_bias", None)) is None:
+            layer.register_buffer("zero_bias", torch.zeros_like(tensors["bias"]))
+        else:
+            zero_bias.zero_()  # a rerun keeps the address captured graphs read
     replace_layer_parameters(layer, tensors, list(layer._parameters))
 
     return config

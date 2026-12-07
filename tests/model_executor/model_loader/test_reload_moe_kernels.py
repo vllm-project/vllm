@@ -50,7 +50,7 @@ def _model_tensor_ptrs(worker) -> dict[str, int]:
 
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
-    reason="TRT-LLM and CuteDSL MoE kernels need SM100 (Humming is checked there too)",
+    reason="TRT-LLM and CuteDSL MoE kernels need SM100",
 )
 @pytest.mark.parametrize(
     "model,backends",
