@@ -25,10 +25,11 @@ use crate::routes::build_router;
 use crate::routes::tests::sse_json_payloads;
 
 /// The worker's gRPC server, with `worker` as its text backend and `script`
-/// as its engine, serving `vllm.Control` only with `serve_control`, and a
-/// `GrpcLlm` that generates on it.
+/// as its engine, which reports `ready`, serving `vllm.Control` only with
+/// `serve_control`, and a `GrpcLlm` that generates on it.
 async fn remote_llm<F>(
     worker: FakeTextBackend,
+    ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
 ) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
@@ -37,7 +38,7 @@ where
 {
     let (inference, control, engine_health, engine_task) = setup_grpc_service_with_engine_script(
         b"engine-remote-llm",
-        default_ready_response(),
+        ready,
         Arc::new(worker),
         None,
         script,
@@ -75,7 +76,8 @@ async fn remote_llm_app<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (llm, server_task, engine_task) = remote_llm(worker, true, script).await;
+    let (llm, server_task, engine_task) =
+        remote_llm(worker, default_ready_response(), true, script).await;
     (app_over(llm), server_task, engine_task)
 }
 
@@ -499,6 +501,7 @@ async fn remote_llm_request_ends_with_the_worker_stop_string_finish_without_cont
 async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
     let (llm, server_task, engine_task) = remote_llm(
         FakeTextBackend::default(),
+        default_ready_response(),
         serve_control,
         serve_request(hello_until_aborted, drop),
     )
@@ -648,8 +651,11 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
     ];
     let (received_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
     let num_requests = cases.len();
-    let (llm, server_task, engine_task) =
-        remote_llm(FakeTextBackend::default(), true, move |dealer, push| {
+    let (llm, server_task, engine_task) = remote_llm(
+        FakeTextBackend::default(),
+        default_ready_response(),
+        true,
+        move |dealer, push| {
             boxed_test_future(async move {
                 for _ in 0..num_requests {
                     let request = decode_add_request(&recv_engine_message(dealer).await);
@@ -667,8 +673,9 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
                     received_tx.send(request).expect("test receives the request");
                 }
             })
-        })
-        .await;
+        },
+    )
+    .await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
 
     for (sent, parsed) in cases {
@@ -1624,4 +1631,63 @@ async fn remote_llm_rejects_unsupported_fields() {
         vllm_xargs: 400 BadRequestError param="extra_args" "`extra_args` is not supported"
         kv_transfer_params: 400 BadRequestError param="extra_args" "`extra_args` is not supported"
         X-data-parallel-rank: 400 BadRequestError param="data_parallel_rank" "`data_parallel_rank` is not supported""#]].assert_eq(&lines.join("\n"));
+}
+
+/// A worker whose model is shorter than the frontend's limit rejects a prompt
+/// that the frontend accepted. The frontend answers 400, before any stream.
+///
+/// A local engine reports `param: "input_tokens"`, which doesn't reach the
+/// client over gRPC, and its message has no gRPC status prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_worker_rejection_is_a_bad_request() {
+    let ready = EngineCoreReadyResponse {
+        max_model_len: 4,
+        ..default_ready_response()
+    };
+    let (llm, server_task, engine_task) =
+        remote_llm(FakeTextBackend::default(), ready, true, |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
+    let app = app_over(llm);
+    let mut responses = Vec::new();
+    for stream in [false, true] {
+        let body = json!({
+            "model": "test-model",
+            "messages": chat_messages(),
+            "max_tokens": 8,
+            "stream": stream,
+        });
+        let (status, json) = post_json(app.clone(), "/v1/chat/completions", &body).await;
+        responses.push(json!({"status": status.as_u16(), "body": json}));
+    }
+    finish_engine(engine_task).await;
+    server_task.abort();
+
+    expect![[r#"
+        [
+          {
+            "status": 400,
+            "body": {
+              "error": {
+                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "type": "BadRequestError",
+                "param": null,
+                "code": 400
+              }
+            }
+          },
+          {
+            "status": 400,
+            "body": {
+              "error": {
+                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "type": "BadRequestError",
+                "param": null,
+                "code": 400
+              }
+            }
+          }
+        ]"#]].assert_eq(&pretty(&json!(responses)));
 }
