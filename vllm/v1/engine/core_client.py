@@ -794,17 +794,22 @@ class MPClient(EngineCoreClient):
             ]
 
             # Wait for ready messages from each engine on the input socket.
+            # There is no deadline unless one is set explicitly: the launcher
+            # already aborts startup if a local engine exits.
+            ready_timeout_ms = (
+                envs.VLLM_ENGINE_READY_TIMEOUT_S * 1000
+                if envs.is_set("VLLM_ENGINE_READY_TIMEOUT_S")
+                else None
+            )
             identities = set(self.core_engines)
             sync_input_socket = zmq.Socket.shadow(self.input_socket)
             while identities:
-                if not sync_input_socket.poll(
-                    timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
-                ):
+                if not sync_input_socket.poll(timeout=ready_timeout_ms):
                     raise TimeoutError(
                         f"Timed out waiting for engine core processes to "
                         f"start. This is often caused by slow weight loading "
                         f"for large models. Waited "
-                        f"{VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
+                        f"{envs.VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
                         f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
                         f"timeout, set the environment variable: "
                         f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
