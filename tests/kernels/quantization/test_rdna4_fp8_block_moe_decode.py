@@ -79,6 +79,11 @@ SHAPES = [
     pytest.param(8, 384, 256, 4, id="8-lanes-per-row-hidden"),
     pytest.param(8, 256, 128, 2, id="small"),
     pytest.param(4, 4096, 1536, 4, id="h4096-i1536"),
+    # 5 chunks per lane (8 or 16 lanes per row): _chunk_layout_supported
+    # accepts these, so the kernel's dispatch table must too.
+    pytest.param(8, 640, 256, 4, id="hidden-640-5-chunks-per-lane"),
+    pytest.param(8, 256, 640, 4, id="inter-640-5-chunks-per-lane"),
+    pytest.param(4, 1280, 256, 2, id="hidden-1280-5-chunks-per-lane"),
 ]
 NUM_TOKENS = [1, 2, 4, 8]
 
