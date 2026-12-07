@@ -39,7 +39,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a caller waits for an in-flight snapshot of the same rank.
 const SNAPSHOT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Snapshot state kept for one data-parallel rank when `grpc_snapshot` is on.
+/// Snapshot state kept for one data-parallel rank unless `grpc_snapshot` is off.
 struct RankSnapshot {
     blocks: Arc<Mutex<Blocks>>,
     /// Held while a snapshot is sent: each holds a copy of `blocks`.
@@ -130,8 +130,8 @@ impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
             .map_err(|error| subscribe_status(rank, error))?;
         let snapshot = self.snapshots.get(&rank).ok_or_else(|| {
             Status::failed_precondition(format!(
-                "KV cache snapshots of rank {rank} are off, as by default; turn them on with \
-                 `\"grpc_snapshot\": true` in --kv-events-config"
+                "KV cache snapshots of rank {rank} are turned off: `grpc_snapshot` is false in \
+                 --kv-events-config"
             ))
         })?;
         if !client.kv_events_connected(rank) {

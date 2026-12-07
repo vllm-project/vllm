@@ -2204,17 +2204,6 @@ class VllmConfig:
                 "to True to enable."
             )
         if (
-            self.kv_events_config is not None
-            and self.kv_events_config.grpc_snapshot
-            and not self.kv_events_config.enable_kv_cache_events
-        ):
-            logger.warning_once(
-                "KV cache snapshots are enabled, "
-                "but KV cache events are disabled. "
-                "Modify KVEventsConfig.enable_kv_cache_events "
-                "to True to enable."
-            )
-        if (
             self.ec_events_config is not None
             and self.ec_events_config.publisher != "null"
             and not self.ec_events_config.enable_ec_cache_events

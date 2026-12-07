@@ -72,11 +72,12 @@ class _KVEventsToggle:
 class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """Configuration for KV event publishing."""
 
-    grpc_snapshot: bool = False
+    grpc_snapshot: bool = True
     """Whether the Rust frontend keeps the blocks the GPU cache holds, so that
-    its gRPC `KvEvents.GetKvSnapshot` can return them. Off by default: it costs
-    frontend memory for every block held. Only the Rust frontend with a gRPC
-    port uses it.
+    its gRPC `KvEvents.GetKvSnapshot` can return them. Enabled whenever
+    `enable_kv_cache_events` is True; set to False to opt out and avoid
+    frontend memory overhead for tracked blocks. Only the Rust frontend with a
+    gRPC port uses it.
     """
 
     _frontend_endpoint: str | None = None

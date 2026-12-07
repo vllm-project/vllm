@@ -4723,11 +4723,7 @@ async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
 
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let mut publisher = MockKvEventPublisher::bind(&ipc).await;
-    let config = KvEventsConfig {
-        grpc_snapshot: true,
-        ..publisher.config.clone()
-    };
-    let (service, _engine_task) = kv_events_service(Some(config)).await;
+    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
     // The service follows the engine before any client subscribes.
     assert!(kv_snapshot(&service).await.1.complete);
     // A client subscribes before it takes a snapshot.
@@ -4778,11 +4774,7 @@ async fn kv_snapshot_is_incomplete_after_lost_batches_until_the_cache_is_cleared
 
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let mut publisher = MockKvEventPublisher::bind(&ipc).await;
-    let config = KvEventsConfig {
-        grpc_snapshot: true,
-        ..publisher.config.clone()
-    };
-    let (service, _engine_task) = kv_events_service(Some(config)).await;
+    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
     let mut live = subscribe_kv_events(&service).await.unwrap();
     publish_kv_events_until_received(&mut publisher, 0, &mut live).await;
 
@@ -4841,12 +4833,16 @@ async fn kv_snapshot_is_incomplete_after_lost_batches_until_the_cache_is_cleared
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn kv_snapshot_is_off_by_default_and_the_stream_still_works() {
+async fn kv_snapshot_can_be_opted_out_and_the_stream_still_works() {
     use pb::kv_events_server::KvEvents as _;
 
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let mut publisher = MockKvEventPublisher::bind(&ipc).await;
-    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
+    let config = KvEventsConfig {
+        grpc_snapshot: false,
+        ..publisher.config.clone()
+    };
+    let (service, _engine_task) = kv_events_service(Some(config)).await;
 
     let request = pb::GetKvSnapshotRequest {
         data_parallel_rank: 0,

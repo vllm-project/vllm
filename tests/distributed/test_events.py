@@ -599,20 +599,21 @@ def test_frontend_endpoint_carries_the_same_stream(random_port, tmp_path):
 
     from .conftest import MockSubscriber
 
+    assert KVEventsConfig().grpc_snapshot
     frontend_endpoint = f"ipc://{tmp_path}/kv"
     config = KVEventsConfig(
         enable_kv_cache_events=True,
         publisher="zmq",
         endpoint=f"tcp://*:{random_port}",
         topic="kv",
-        grpc_snapshot=True,
+        grpc_snapshot=False,
     )
     config._frontend_endpoint = frontend_endpoint
     publisher = EventPublisherFactory.create(config, DP_RANK)
     resolved = publisher.get_publisher_config()
     assert isinstance(resolved, KVEventsConfig)
     assert resolved._frontend_endpoint == frontend_endpoint
-    assert resolved.grpc_snapshot
+    assert not resolved.grpc_snapshot
 
     user = MockSubscriber(f"tcp://127.0.0.1:{random_port}", topic="kv")
     frontend = MockSubscriber(frontend_endpoint, topic="kv")

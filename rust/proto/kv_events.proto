@@ -47,7 +47,7 @@ service KvEvents {
   //
   // INVALID_ARGUMENT: the rank is not connected to this server.
   // FAILED_PRECONDITION: the engine does not publish KV cache events, or
-  //   `grpc_snapshot` is off (the default) in its KV events config.
+  //   `grpc_snapshot` is false in its KV events config.
   // UNAVAILABLE: the server has not connected to the engine's publisher yet,
   //   or is shutting down.
   // DEADLINE_EXCEEDED: the client stopped reading responses for too long.
