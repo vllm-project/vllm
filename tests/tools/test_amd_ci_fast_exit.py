@@ -133,7 +133,15 @@ def reporter(tmp_path_factory):
     lib = tmp_path_factory.mktemp("reporter") / "libamd_ci_fault_trap.so"
     source = PLUGIN_DIR / "amd_ci_fault_trap.c"
     subprocess.run(
-        [*shlex.split(cc), "-O2", "-shared", "-fPIC", "-o", str(lib), str(source)],
+        [
+            *shlex.split(cc or ""),
+            "-O2",
+            "-shared",
+            "-fPIC",
+            "-o",
+            str(lib),
+            str(source),
+        ],
         check=True,
     )
     return {"VLLM_CI_FAULT_TRAP_LIB": str(lib)}

@@ -1027,7 +1027,9 @@ def _resample_kernel(
     # Resample the rejected/bonus token.
     if WATERMARK:
         # Padded and greedy rows retain the stock draw.
-        if is_watermarked & (temp != 0.0) & ~skip_watermarking:
+        # `~` on a Triton bool is bitwise-not; `not` does not apply here.
+        not_skip_watermarking = ~skip_watermarking  # ty: ignore[deprecated]
+        if is_watermarked & (temp != 0.0) & not_skip_watermarking:
             watermark_value, idx = philox_gumbel_block_argmax(
                 residual_logits,
                 target_mask,
