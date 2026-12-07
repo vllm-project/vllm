@@ -5,13 +5,10 @@ from typing import Any
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kernels
 from vllm.utils.torch_utils import direct_register_custom_op
-
-logger = init_logger(__name__)
 
 
 def should_use_gfx1250_mx_scale_swizzle() -> bool:
@@ -63,7 +60,7 @@ def mx_scale_kwargs(scale):
     return {"weight_scale": scale}
 
 
-def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
+def _swizzle_mxfp4(quant_tensor, scale, num_warps=8, scale_kwidth=4):
     """Weight swizzle for mxfp4 moe, used for OAI mxfp4 kernel."""
     assert has_triton_kernels()
     if get_triton_kernels_version() == "3.8":
@@ -148,10 +145,18 @@ def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
         from aiter.ops.triton.utils.shuffle import shuffle_scale_moe
 
         assert (
-            scale.dim() == 3 and scale.shape[-1] % 32 == 0 and scale.shape[-2] % 4 == 0
-        ), f"GFX1250 scale swizzle needs (E,K_SCALE%4,N%32); got {tuple(scale.shape)}"
+            scale.dim() == 3
+            and scale.shape[-1] % 32 == 0
+            and scale.shape[-2] % scale_kwidth == 0
+        ), (
+            f"GFX1250 scale swizzle needs (E,K_SCALE%{scale_kwidth},N%32);"
+            f"got {tuple(scale.shape)}"
+        )
         scale = shuffle_scale_moe(
-            scale, arch="gfx1250", preshuffle_factor=32, scale_kwidth=4
+            scale,
+            arch="gfx1250",
+            preshuffle_factor=32,
+            scale_kwidth=scale_kwidth,
         )
 
     quant_tensor = convert_layout(
@@ -236,6 +241,108 @@ except AttributeError as error:
 
 def xpu_mxfp4_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops.vllm.xpu_mxfp4_quantize(x)
+
+
+# E2M1 values by 4-bit code, sign in the high bit.
+_E2M1_VALUES = (
+    *(0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0),
+    *(-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0),
+)
+_MXFP4_BLOCK_SIZE = 32
+# Bounds the fp32 staging memory of `dequantize_mxfp4_moe_weights`.
+_DEQUANT_CHUNK_BYTES = 1 << 30
+
+
+def dequantize_mxfp4_e8m0(
+    weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Dequantize MXFP4 weights `[..., K // 2]` (two E2M1 values per byte, the
+    even element in the low nibble) with E8M0 scales `[..., K // 32]` to
+    `[..., K]`. Values are scaled in fp32, then cast to `out_dtype`."""
+    raw = weight.view(torch.uint8)
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=raw.device)
+    values = torch.stack((lut[(raw & 0xF).int()], lut[(raw >> 4).int()]), dim=-1).view(
+        *scale.shape, _MXFP4_BLOCK_SIZE
+    )
+    values *= scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
+    return values.view(*raw.shape[:-1], -1).to(out_dtype)
+
+
+def dequantize_mxfp4_weight(
+    weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Dequantize OCP MXFP4 weights exactly.
+
+    Args:
+        weight: `[..., N, K // 2]` packed E2M1 values, low nibble first.
+        scale: `[..., N, K // 32]` E8M0 scales.
+        out_dtype: The dequantized dtype. bf16 and fp32 hold every value within
+            their range exactly; in fp16 the smallest values underflow to zero
+            without an error.
+
+    Returns:
+        `[..., N, K]` values, with negative zero mapped to positive zero.
+
+    Raises:
+        ValueError: If a scale is NaN or a value overflows `out_dtype`.
+
+    """
+    exponent = scale.view(torch.uint8)
+    if (exponent == 255).any():
+        raise ValueError("MXFP4 weights have NaN (0xFF) E8M0 scales.")
+    compute_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+    lut = torch.tensor(_E2M1_VALUES, dtype=compute_dtype, device=weight.device)
+    lut[8] = 0.0
+    raw = weight.view(torch.uint8)
+    codes = torch.stack((raw & 0xF, raw >> 4), dim=-1).flatten(-2)
+    values = lut[codes.long()].unflatten(-1, (-1, _MXFP4_BLOCK_SIZE))
+    factor = torch.ldexp(
+        torch.ones_like(values[..., :1]), exponent.int().unsqueeze(-1) - 127
+    )
+    result = (values * factor).flatten(-2).to(out_dtype)
+    # Only the largest scales can take a value (at most 6) past `out_dtype`.
+    may_overflow = factor > torch.finfo(out_dtype).max / 6
+    if may_overflow.any() and not result.isfinite().all():
+        raise ValueError(
+            f"MXFP4 weights overflow {out_dtype}: E8M0 scales reach "
+            f"2**{int(exponent.max()) - 127}."
+        )
+    return result
+
+
+def dequantize_mxfp4_moe_weights(
+    w13_weight: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+    """Dequantize MXFP4 MoE weights for online requantization.
+
+    Args:
+        w13_weight: `[E, N13, K // 2]` packed MXFP4 weights.
+        w13_scale: `[E, N13, K // 32]` E8M0 scales.
+        w2_weight: `[E, K, I // 2]` packed MXFP4 weights.
+        w2_scale: `[E, K, I // 32]` E8M0 scales.
+        out_dtype: The dequantized dtype.
+
+    Returns:
+        An iterator of `(experts, w13, w2)` over groups of experts, bounding the
+        staging memory.
+
+    """
+    num_experts = w13_weight.shape[0]
+    # The fp32 nibble lookups and their stacked copy, plus the `out_dtype` result.
+    expert_values = 2 * (w13_weight[0].numel() + w2_weight[0].numel())
+    expert_bytes = expert_values * (4 + 4 + out_dtype.itemsize)
+    experts_per_chunk = max(1, _DEQUANT_CHUNK_BYTES // expert_bytes)
+    for start in range(0, num_experts, experts_per_chunk):
+        experts = slice(start, min(start + experts_per_chunk, num_experts))
+        yield (
+            experts,
+            dequantize_mxfp4_e8m0(w13_weight[experts], w13_scale[experts], out_dtype),
+            dequantize_mxfp4_e8m0(w2_weight[experts], w2_scale[experts], out_dtype),
+        )
 
 
 def permute_shape(shape: tuple[int, ...], permute_order: list[int]) -> tuple[int, ...]:
@@ -551,88 +658,3 @@ def mxfp4_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     quant_tensor, scale, _ = downcast_to_mxfp(x, axis=-1)
 
     return quant_tensor, scale
-
-
-_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_DEQUANT_CHUNK_BYTES = 1 << 30
-
-
-def dequantize_mxfp4_weight(
-    weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
-) -> torch.Tensor:
-    """Dequantize OCP MXFP4 weights exactly.
-
-    Args:
-        weight: `[..., N, K // 2]` packed E2M1 values, low nibble first.
-        scale: `[..., N, K // 32]` E8M0 scales.
-        out_dtype: The dequantized dtype. bf16 and fp32 hold every value within
-            their range exactly; in fp16 the smallest values underflow to zero
-            without an error.
-
-    Returns:
-        `[..., N, K]` values, with negative zero mapped to positive zero.
-
-    Raises:
-        ValueError: If a scale is NaN or a value overflows `out_dtype`.
-
-    """
-    exponent = scale.view(torch.uint8)
-    if (exponent == 255).any():
-        raise ValueError("MXFP4 weights have NaN (0xFF) E8M0 scales.")
-    compute_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
-    lut = torch.tensor(_E2M1_VALUES, dtype=compute_dtype, device=weight.device)
-    lut = torch.cat((lut, -lut))
-    lut[8] = 0.0
-    raw = weight.view(torch.uint8)
-    codes = torch.stack((raw & 0xF, raw >> 4), dim=-1).flatten(-2)
-    values = lut[codes.long()].unflatten(-1, (-1, 32))
-    factor = torch.ldexp(
-        torch.ones_like(values[..., :1]), exponent.int().unsqueeze(-1) - 127
-    )
-    result = (values * factor).flatten(-2).to(out_dtype)
-    # Only the largest scales can take a value (at most 6) past `out_dtype`.
-    may_overflow = factor > torch.finfo(out_dtype).max / 6
-    if may_overflow.any() and not result.isfinite().all():
-        raise ValueError(
-            f"MXFP4 weights overflow {out_dtype}: E8M0 scales reach "
-            f"2**{int(exponent.max()) - 127}."
-        )
-    return result
-
-
-def dequantize_mxfp4_moe_weights(
-    w13_weight: torch.Tensor,
-    w13_scale: torch.Tensor,
-    w2_weight: torch.Tensor,
-    w2_scale: torch.Tensor,
-    out_dtype: torch.dtype,
-) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
-    """Dequantize MXFP4 MoE weights for online requantization.
-
-    Args:
-        w13_weight: `[E, num_w13_shards * I, K // 2]` packed E2M1 values.
-        w13_scale: `[E, num_w13_shards * I, K // 32]` E8M0 scales.
-        w2_weight: `[E, K, I // 2]` packed E2M1 values.
-        w2_scale: `[E, K, I // 32]` E8M0 scales.
-        out_dtype: The dequantized dtype.
-
-    Returns:
-        An iterator of `(experts, w13, w2)` over groups of experts, bounding the
-        staging memory.
-
-    """
-    num_experts = w13_weight.shape[0]
-    # int64 codes, fp32 values and the `out_dtype` result per unpacked value.
-    expert_bytes = (
-        2
-        * (w13_weight[0].numel() + w2_weight[0].numel())
-        * (8 + 4 + out_dtype.itemsize)
-    )
-    experts_per_chunk = max(1, _DEQUANT_CHUNK_BYTES // expert_bytes)
-    for start in range(0, num_experts, experts_per_chunk):
-        experts = slice(start, min(start + experts_per_chunk, num_experts))
-        yield (
-            experts,
-            dequantize_mxfp4_weight(w13_weight[experts], w13_scale[experts], out_dtype),
-            dequantize_mxfp4_weight(w2_weight[experts], w2_scale[experts], out_dtype),
-        )
