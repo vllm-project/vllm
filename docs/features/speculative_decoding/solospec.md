@@ -41,9 +41,10 @@ token that the sampler produced; it has no KV yet. Each decode step:
 
 The module docstring of `vllm/v1/worker/gpu/spec_decode/solospec/speculator.py`
 maps these steps to the code. The Nemotron-H draft pass is in
-`vllm/models/nemotron_h/`: with SoloSpec, the model builds Mamba mixers and an
-attention backend for the draft pass, and its draft model adds the adapter's
-low-rank product `(x Aᵀ) Bᵀ` to each adapted layer. Nothing in the target
+`vllm/models/nemotron_h/`: with SoloSpec, the model builds an attention backend
+for the draft pass, and its draft model adds the adapter's low-rank product
+`(x Aᵀ) Bᵀ` to each adapted layer. `MambaMixer2` runs the read-only pass when
+the layer's metadata sets `read_only_state_indices_d`. Nothing in the target
 changes at run time, and verification runs the target's own layers.
 
 ## Usage
