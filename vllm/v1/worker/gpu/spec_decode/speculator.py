@@ -413,18 +413,14 @@ class DraftModelSpeculator(BaseSpeculator):
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
-        kernel_block_sizes: list[int],
     ) -> None:
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
-        # Use the sizes the KV cache was allocated with: draft layers can share a
-        # group with target layers whose backends need smaller kernel blocks.
-        self.attn_groups, self.attn_cg_support, _ = init_attn_backend(
+        self.attn_groups, self.attn_cg_support = init_attn_backend(
             kv_cache_config,
             self.attn_vllm_config,
             self.device,
             active_layer_names=self.draft_attn_layer_names,
-            kernel_block_sizes=kernel_block_sizes,
             no_attn_metadata_layer_names=(
                 self.draft_attn_layer_names
                 if self.speculative_config.prefill_context_kv_only
@@ -800,11 +796,3 @@ class DraftModelSpeculator(BaseSpeculator):
         for groups in self.attn_groups:
             for group in groups:
                 group.update_draft_decode_metadata(attn_metadata)
-
-    def _map_kernel_block_tables(self) -> None:
-        """Refresh the persistent kernel block tables a FULL graph reads."""
-        for groups in self.attn_groups:
-            for group in groups:
-                group.map_to_kernel_block_table(
-                    self.block_tables.input_block_tables[group.kv_cache_group_id]
-                )

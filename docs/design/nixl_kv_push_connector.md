@@ -175,17 +175,11 @@ Fields in the dict:
 | ``decode_host``      | D      | D's NIXL side-channel host                                             |
 | ``decode_port``      | D      | D's NIXL side-channel port                                             |
 | ``decode_tp_size``   | D      | D's tensor-parallel size                                               |
-| ``local_block_ids``  | D      | per-group lists of D's *logical* block ids (preallocated)              |
+| ``local_block_ids``  | D      | per-group lists of D's block ids (preallocated)                        |
 | ``remote_engine_id`` | D      | P's engine id (for the existing P-side handshake)                      |
 | ``remote_host``      | D      | P's NIXL side-channel host                                             |
 | ``remote_port``      | D      | P's NIXL side-channel port                                             |
 | ``remote_tp_size``   | D      | P's tensor-parallel size                                               |
-
-D ships **logical** block ids; P expands them to physical block ids at
-WRITE-submission time using the ratio learned during the NIXL
-handshake (`remote_physical_blocks_per_logical`). This matches the
-pull-mode contract — schedulers ship logical ids, workers expand to
-physical at submission.
 
 The completion notif sent from P to D after a WRITE is the existing
 `<request_id>:<tp_size>` format used in pull mode (here ``request_id``

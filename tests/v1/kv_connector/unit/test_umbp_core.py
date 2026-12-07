@@ -121,7 +121,7 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
         BlockIdentityCodec(UMBPNamespace("lookahead")),
     )
     pool = BlockPool(8, True, 16, enable_kv_cache_events=False)
-    scheduler.bind_gpu_block_pool(pool)
+    scheduler.bind_gpu_block_pools((pool,))
     blocks = pool.get_new_blocks(2)
     block_ids = ([block.block_id for block in blocks],)
     init_none_hash(sha256)
@@ -1169,15 +1169,9 @@ def test_store_event_owns_refs_until_all_ranks_finish():
         BlockIdentityCodec(UMBPNamespace("store-refs")),
         RankTopology(tp_size=2),
     )
-    block = SimpleNamespace(block_id=4)
-    freed = []
-    scheduler.bind_gpu_block_pool(
-        SimpleNamespace(
-            blocks=[None, None, None, None, block],
-            touch=lambda blocks: None,
-            free_blocks=lambda blocks: freed.extend(blocks),
-        )
-    )
+    pool = BlockPool(8, True, 16)
+    scheduler.bind_gpu_block_pools((pool,))
+    block = pool.blocks[4]
     request = make_request(
         "store-refs",
         num_tokens=16,
@@ -1197,17 +1191,17 @@ def test_store_event_owns_refs_until_all_ranks_finish():
     )
 
     scheduler.update_connector_output(one_rank)
-    assert freed == []
+    assert block.ref_cnt == 1
     assert scheduler.has_pending_push_work()
     assert not scheduler.reset_store()
 
     scheduler.update_connector_output(one_rank)
-    assert freed == [block]
+    assert block.ref_cnt == 0
     assert not scheduler.has_pending_push_work()
     assert scheduler.reset_store()
     # A late report for a finished event releases nothing twice.
     scheduler.update_connector_output(one_rank)
-    assert freed == [block]
+    assert block.ref_cnt == 0
 
 
 def test_store_events_deduplicate_in_flight_shared_prefix_objects():
@@ -1217,14 +1211,8 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
         _SchedulerHandle([]),
         BlockIdentityCodec(UMBPNamespace("event-refs")),
     )
-    pinned, freed = [], []
-    scheduler.bind_gpu_block_pool(
-        SimpleNamespace(
-            blocks=list(range(8)),
-            touch=lambda blocks: pinned.extend(blocks),
-            free_blocks=lambda blocks: freed.extend(blocks),
-        )
-    )
+    pool = BlockPool(8, True, 16)
+    scheduler.bind_gpu_block_pools((pool,))
     events = []
     for request_id in ("first", "second"):
         request = make_request(
@@ -1242,7 +1230,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
             make_scheduler_output(new_reqs=[request], scheduled_tokens={request_id: 16})
         )
         events.append(metadata.store_event)
-    assert pinned == [4]
+    assert pool.blocks[4].ref_cnt == 1
     assert events == [0, -1]
 
     for event_id in (-1, 0):
@@ -1253,7 +1241,7 @@ def test_store_events_deduplicate_in_flight_shared_prefix_objects():
                 ),
             )
         )
-        assert len(freed) == (1 if event_id == 0 else 0)
+        assert pool.blocks[4].ref_cnt == (0 if event_id == 0 else 1)
         assert scheduler.has_pending_push_work() == (event_id != 0)
 
 

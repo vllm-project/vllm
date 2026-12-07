@@ -1212,6 +1212,8 @@ def test_mooncake_warmup_cache_store_e2e(vllm_runner, tmp_path, monkeypatch):
             # Keep the daemon's config hash identical to the engine's.
             "--max-model-len",
             "1024",
+            "--block-size",
+            "16",
             "--enforce-eager",
             "--max-num-seqs",
             "1",

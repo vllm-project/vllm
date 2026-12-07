@@ -214,17 +214,6 @@ def _make_worker_vllm_config(
     )
 
 
-def _make_compressed_kv_cache_config() -> KVCacheConfig:
-    spec = MLAAttentionSpec(
-        block_size=384,
-        num_kv_heads=1,
-        head_size=128,
-        dtype=torch.uint8,
-        tokens_per_state=8,
-    )
-    return KVCacheConfig(2, [], [make_kv_cache_group(["summary"], spec)])
-
-
 def _make_packed_mla_kv_cache_config(
     num_blocks: int, *, num_groups: int = 1
 ) -> KVCacheConfig:
@@ -390,7 +379,6 @@ async def test_build_transfer_params_separates_prefill_pp_layers():
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,
@@ -1552,30 +1540,6 @@ def test_resolve_need_send_accounts_for_remote_tp_fanout():
     assert send_meta.need_send == 2
 
 
-@pytest.mark.parametrize("kernel_block_size,raises", [(384, False), (64, True)])
-def test_mooncake_compressed_kernel_split(kernel_block_size, raises):
-    """Mooncake keeps compressed pages whole or rejects a layer-outer split."""
-    config = _make_worker_vllm_config("kv_both")
-    config.cache_config.block_size = 384
-    config.cache_config.kv_cache_layout = "LBHNC"
-    ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
-    with (
-        set_current_vllm_config(config),
-        patch_worker_dependencies(),
-        patch.object(
-            mooncake_connector,
-            "select_common_block_size",
-            return_value=kernel_block_size,
-        ),
-        ctx,
-    ):
-        worker = MooncakeConnector(
-            config, KVConnectorRole.WORKER, _make_compressed_kv_cache_config()
-        ).connector_worker
-        assert worker is not None
-        worker.shutdown()
-
-
 @pytest.mark.asyncio
 async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
     """P4/D2 must retain KV until both D stages finish, including a no-op pull."""
@@ -1583,7 +1547,6 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
     with (
         set_current_vllm_config(config),
         patch_worker_dependencies(),
-        patch.object(MooncakeConnectorWorker, "_sync_block_size_with_kernel"),
     ):
         worker = MooncakeConnector(
             config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
@@ -2843,7 +2806,6 @@ async def test_build_transfer_params_sends_packed_region_once(
     worker.kv_cache_config = _make_packed_mla_kv_cache_config(
         num_blocks=4, num_groups=len(local_ids)
     )
-    worker._physical_blocks_per_logical_kv_block = 1
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=1,
@@ -2929,7 +2891,6 @@ async def test_build_transfer_params_fragmented_block_ids(kv_block_len):
     worker.tp_size = 1
     worker.use_mla = False
     worker.kv_cache_config = _make_test_kv_cache_config()
-    worker._physical_blocks_per_logical_kv_block = 1
     worker.transfer_topo = SimpleNamespace(
         local_replicates_kv_cache=False,
         total_num_kv_heads=4,

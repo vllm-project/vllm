@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
@@ -559,20 +560,27 @@ def test_cpu_manager_stores_the_leading_keys_that_fit():
     assert output.keys_to_retry == to_keys([7])
 
 
-def test_cpu_manager_trims_a_store_by_key_position():
+@pytest.mark.parametrize("packed", [False, True])
+def test_cpu_manager_trims_a_store_by_key_position(packed):
     """The keys of the lowest positions are stored, whatever the offer order,
     so that a trimmed store covers the same tokens in every group."""
-    manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     ctx = make_req_context("two-groups")
-    keys = to_keys(range(6))
+    keys = to_keys(range(3)) + [make_offload_key(bytes([i]), 1) for i in range(3, 6)]
+    manager = CPUOffloadingManager(
+        num_chunks=2 if packed else 4,
+        cache_policy="lru",
+        slab_allocator=CPUSlabAllocator(2, {0: 2, 1: 1}) if packed else None,
+    )
     for key, position in zip(keys, [16, 32, 48, 16, 32, 48]):
         ctx.set_offload_key_position(key, position)
 
     output = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     assert output is not None
-    assert output.keys_to_store == to_keys([0, 1, 3, 4])
-    assert output.keys_to_retry == to_keys([2, 5])
+    stored = [0, 1, 3] if packed else [0, 1, 3, 4]
+    retried = [2, 4, 5] if packed else [2, 5]
+    assert output.keys_to_store == [keys[i] for i in stored]
+    assert output.keys_to_retry == [keys[i] for i in retried]
 
 
 def test_cpu_manager_reports_cache_write_and_read_usage_gauges():
@@ -2770,3 +2778,41 @@ def test_store_trigger_and_success_are_keyword_only():
             keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
         )
     manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_cpu_slab_is_reused_only_after_its_last_reader(policy):
+    manager = CPUOffloadingManager(
+        num_chunks=2,
+        cache_policy=policy,
+        slab_allocator=CPUSlabAllocator(2, {0: 2, 1: 1}),
+    )
+    ctx = make_req_context()
+    small = to_keys([1, 2])
+    large = make_offload_key(b"large", 1)
+    replacement = make_offload_key(b"replacement", 1)
+    trigger = StoreTrigger.ON_COMPUTE
+
+    verify_store_output(
+        manager.prepare_store(small, ctx, trigger=trigger),
+        ExpectedPrepareStoreOutput([1, 2], [0, 1], []),
+    )
+    manager.complete_store(small, ctx, trigger=trigger)
+    assert manager.prepare_store([large], ctx, trigger=trigger) is not None
+    manager.prepare_load(small[:1], ctx)
+
+    # Neither a slab with a reader nor a slab with an in-flight store is free.
+    blocked = manager.prepare_store([replacement], ctx, trigger=trigger)
+    assert blocked is not None and blocked.keys_to_retry == [replacement]
+    assert not blocked.keys_to_store and not blocked.evicted_keys
+    manager.complete_load(small[:1], ctx)
+    store = manager.prepare_store([replacement], ctx, trigger=trigger)
+    assert store is not None
+    assert set(store.evicted_keys) == set(small)
+    verify_load_output(store.store_spec, [0])
+    manager.complete_store([replacement], ctx, trigger=trigger, success=False)
+    assert manager.lookup(replacement, ctx) is LookupResult.MISS
+    verify_store_output(
+        manager.prepare_store(small, ctx, trigger=trigger),
+        ExpectedPrepareStoreOutput([1, 2], [0, 1], []),
+    )

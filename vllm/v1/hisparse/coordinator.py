@@ -500,27 +500,34 @@ class HiSparseCoordinator:
         )
 
     def try_preallocate_hot(
-        self, request_id: str, shortfall: int, available: int
-    ) -> bool:
-        """Fund this allocation only if Hot fits and reclaim covers the shortfall."""
+        self,
+        request_id: str,
+        shortfall: int,
+        available: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+    ) -> int | None:
+        """Return how many planned slabs Hot fulfilled, or None if it can't fit."""
         if not self.resident_managers:
-            return False
+            return None
         upfront = 0
+        fulfilled = 0
         for manager in self.hot_managers:
             missing = manager.get_num_required_blocks(request_id)
             upfront += missing
-            # A running request's ordinary estimate counts Hot only after it
-            # has been requested. Charge any additional Hot groups here.
-            if request_id not in manager.hot_required:
-                shortfall += missing
+            if manager.needs_hot(
+                request_id, total_computed_tokens, num_local_computed_tokens
+            ):
+                fulfilled += missing
         if not upfront or upfront > available:
-            return False
+            return None
+        shortfall += upfront - fulfilled
         if self.get_num_reclaimable_blocks(request_id) < shortfall:
-            return False
+            return None
         for manager in self.hot_managers:
             manager.preallocate(request_id)
         self.update_residency(request_id)
-        return True
+        return fulfilled
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
@@ -1166,5 +1173,9 @@ def get_hisparse_coordinator(
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
+    assert all(
+        manager.block_pool is kv_cache_manager.block_pool
+        for manager in (*coordinator.hot_managers, *coordinator.resident_managers)
+    )
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator

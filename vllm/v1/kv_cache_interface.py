@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_layout import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.cache import SlabSharing
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
@@ -202,8 +203,8 @@ class KVCacheSpec:
 
     block_stride_alignment: int | MultipleOf | None = field(default=None, kw_only=True)
     """Required byte alignment between physical blocks, including packed layers.
-    `MultipleOf(n)`: whole kernel blocks, when blocks are split into kernel
-    blocks of up to `n` tokens."""
+    `MultipleOf(n)`: whole kernel blocks of up to `n` tokens, when a block holds
+    several."""
 
     tokens_per_state: int | Fraction = field(default=-1, kw_only=True)
     """Tokens covered by one stored state. Ints > 1 compress multiple tokens
@@ -226,10 +227,10 @@ class KVCacheSpec:
         alignment = self.block_stride_alignment
         if not isinstance(alignment, MultipleOf):
             return alignment or 1
-        kernel_block_size = math.gcd(alignment.base, self.block_size)
-        if kernel_block_size == self.block_size:
+        page_tokens = math.gcd(alignment.base, self.block_size)
+        if page_tokens == self.block_size:
             return 1
-        return self.copy_with_new_block_size(kernel_block_size).page_size_bytes
+        return self.copy_with_new_block_size(page_tokens).page_size_bytes
 
     @property
     def num_heads(self) -> int:
@@ -260,11 +261,8 @@ class KVCacheSpec:
 
     @property
     def num_states(self) -> int:
-        return self.get_num_kernel_states(self.block_size)
-
-    def get_num_kernel_states(self, kernel_block_size: int) -> int:
         if self.tokens_per_state > 0:
-            return kernel_block_size // self.tokens_per_state
+            return self.block_size // self.tokens_per_state
         return 1
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
@@ -283,7 +281,7 @@ class KVCacheSpec:
 
         Specs without a per-layer shape keep the raw backing tensor and lay it
         out themselves. They also have no attention module of their own, so
-        they take no part in attention-backend or kernel-block selection.
+        they take no part in attention-backend or block size selection.
         """
         return True
 
@@ -306,11 +304,8 @@ class ComponentSpec(KVCacheSpec):
     contiguous run of the heads of all ranks, or a copy of the one head."""
 
     num_heads: int = 1
-    num_kernel_states: int = 1
+    num_states: int = 1
     state_content_bytes: int
-
-    def get_num_kernel_states(self, kernel_block_size: int) -> int:
-        return self.num_kernel_states
 
     @property
     def state_content_size_bytes(self) -> int:
@@ -379,11 +374,10 @@ class MultiComponentSpec(KVCacheSpec):
         views = {}
         offset = cache.storage_offset()
         for name, spec in self.components.items():
-            _, heads, states, content = compute_layer_kv_cache_shape_bytes(
-                spec, 1, tokens
-            )
+            spec = spec.copy_with_new_block_size(tokens)
+            _, heads, states, content = compute_layer_kv_cache_shape_bytes(spec, 1)
             _, *strides = compute_layout_strides(
-                spec, 1, 1, layout, tokens, (None, block_stride, None, None, None)
+                spec, 1, 1, layout, (None, block_stride, None, None, None)
             )
             views[name] = view = cache.as_strided(
                 (num_blocks, heads, states, content), strides, offset
@@ -417,33 +411,14 @@ def get_block_table_width(
     return max_num_blocks
 
 
-def group_kernel_blocks(cache: torch.Tensor, num_blocks: int) -> torch.Tensor:
-    """View a kernel-block-granular layer cache with manager blocks as dim 0.
-
-    Kernel block splitting subdivides each manager block into uniformly strided
-    kernel blocks, so grouping is a pure view: `(num_blocks * ratio, ...)`
-    """
-    if cache.shape[0] == num_blocks:
-        return cache
-    assert cache.shape[0] % num_blocks == 0
-    return cache.unflatten(0, (num_blocks, -1))
-
-
 def compute_layer_kv_cache_shape_bytes(
-    spec: KVCacheSpec,
-    num_blocks: int,
-    kernel_block_size: int | None = None,
+    spec: KVCacheSpec, num_blocks: int
 ) -> tuple[int, ...]:
     """Return the 4D logical shape `(B, H, N, C)` where C is in bytes."""
-    bs = kernel_block_size if kernel_block_size is not None else spec.block_size
-    assert spec.block_size % bs == 0, (
-        f"Kernel block size {bs} must divide KV cache block size {spec.block_size}."
-    )
-    blocks_per_page = spec.block_size // bs
     return (
-        num_blocks * blocks_per_page,
+        num_blocks,
         spec.num_heads,
-        spec.get_num_kernel_states(bs),
+        spec.num_states,
         spec.state_content_size_bytes,
     )
 
@@ -453,24 +428,15 @@ def compute_layout_strides(
     num_blocks: int,
     num_layers: int,
     layout: KVCacheLayout,
-    kernel_block_size: int | None = None,
     fixed_strides: tuple[int | None, ...] = (None,) * 5,
 ) -> tuple[int, ...]:
     """Byte strides in logical `[L, B, H, N, C]` axis order."""
     assert len(fixed_strides) == 5
     assert all(stride is None or stride > 0 for stride in fixed_strides)
-    shape = (
-        num_layers,
-        *compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size),
-    )
+    shape = (num_layers, *compute_layer_kv_cache_shape_bytes(spec, num_blocks))
     order = layout.stride_order
     padded_page_size = getattr(spec, "page_size_padded", None)
     if padded_page_size is not None:
-        blocks_per_page = shape[_DIM_B] // num_blocks
-        assert padded_page_size % blocks_per_page == 0, (
-            "Padded page size must divide into equal kernel pages."
-        )
-        padded_page_size //= blocks_per_page
         page_grid_end = max(order.index(_DIM_L), order.index(_DIM_B)) + 1
         page_grid_shape = tuple(shape[dim] for dim in order[:page_grid_end])
         assert prod(page_grid_shape) == num_layers * shape[_DIM_B], (
@@ -495,7 +461,6 @@ def create_kv_cache_views(
     num_blocks: int,
     layout: KVCacheLayout,
     kv_cache_tensor: KVCacheTensor,
-    kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
     """View a flat int8 buffer as one 4D `[B, H, N, C]` view per layer.
 
@@ -505,38 +470,13 @@ def create_kv_cache_views(
     num_layers = len(kv_cache_tensor.layers)
     layer_stride = kv_cache_tensor.layer_stride
     block_stride = kv_cache_tensor.block_stride
-    shape_bytes = compute_layer_kv_cache_shape_bytes(
-        spec, num_blocks, kernel_block_size
-    )
-    ratio = shape_bytes[0] // num_blocks
-    if ratio > 1:
-        # Distribute page padding evenly among the kernel blocks. Other
-        # layers must not sit between consecutive pages of this layer.
-        page_size = getattr(spec, "page_size_padded", None) or prod(
-            compute_layer_kv_cache_shape_bytes(spec, 1)[1:]
-        )
-        if block_stride != page_size:
-            raise ValueError(
-                f"The resolved KV cache layout ({layout.name}) does not store "
-                "blocks as contiguous pages (block stride "
-                f"{block_stride} != page {page_size}), so a manager "
-                f"block cannot be split into {ratio} kernel blocks of "
-                f"{kernel_block_size} tokens. Reduce --block-size to "
-                f"{kernel_block_size} or set VLLM_KV_CACHE_LAYOUT to a "
-                "layer-compact layout (e.g. LBNHC)."
-            )
-        assert block_stride % ratio == 0, (
-            f"Block stride {block_stride} must divide into {ratio} equal kernel blocks."
-        )
-        block_stride //= ratio
-
+    shape_bytes = compute_layer_kv_cache_shape_bytes(spec, num_blocks)
     logical_shape = (num_layers, *shape_bytes)
     strides = compute_layout_strides(
         spec,
         num_blocks,
         num_layers,
         layout,
-        kernel_block_size,
         fixed_strides=(layer_stride, block_stride, None, None, None),
     )
     dtype = getattr(spec, "dtype", None)
@@ -705,6 +645,14 @@ class MambaSpec(MultiComponentSpec):
             )
         )
 
+    @property
+    def state_content_size_bytes(self) -> int:
+        # Whole elements of every state, each viewed with its dtype across blocks.
+        return round_up(
+            super().state_content_size_bytes,
+            math.lcm(*map(get_dtype_size, self.dtypes)),
+        )
+
 
 def get_reusable_prefix_length(
     num_tokens: int,
@@ -752,7 +700,8 @@ class KVCacheTensor:
     block of all layers' pages (`layer_stride = page`, `block_stride` =
     the packed block). Tensors whose address ranges overlap
     alias the same bytes: cache groups overlay each other, which is sound
-    because a block ID is owned by one group at a time.
+    because a slab is owned by one group at a time. The layers hold
+    `blocks_per_slab` blocks for every slab of the pool.
     """
 
     size: int  # total size of the backing allocation in bytes
@@ -761,6 +710,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    blocks_per_slab: int = 1
 
 
 class KVCacheGroupRole(StrEnum):
@@ -817,6 +767,9 @@ class KVCacheGroup:
     # The whole group's distinct specs, set on a group projected onto a
     # pipeline stage.
     unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
+    # Blocks of the group in one slab, which one request takes together. They
+    # have consecutive ids: slab `s` holds blocks `s * blocks_per_slab` onwards.
+    blocks_per_slab: int = 1
 
     @classmethod
     def from_layers(
@@ -929,7 +882,7 @@ def prefix_lookup_groups(
     for i, g in enumerate(groups):
         if not g.prefix_cacheable:
             continue
-        key = (g.manager_config, g.block_size, g.dcp_sharded)
+        key = (g.manager_config, g.block_size, g.dcp_sharded, g.blocks_per_slab)
         lookup = lookups.setdefault(
             key, PrefixLookupGroup(g.manager_config, g.block_size, [])
         )
@@ -960,10 +913,12 @@ class KVCacheConfig:
     For models with only one type of attention, there is only one group that
     contains all layers.
     For models with multiple types of attention, there will be multiple groups,
-    see `_get_kv_cache_groups_uniform_page_size` for more details.
+    see `get_kv_cache_groups` for more details.
     """
     prefix_cache_retention_interval: int | None = None
     """Resolved retention policy for local prefix-cache checkpoints."""
+    slab_sharing: SlabSharing = "exclusive"
+    """Which free blocks of held slabs a new block may come from."""
     kv_cache_layout: str | None = None
     """The KV cache layout resolved by the engine core, adopted by all workers."""
     hash_block_size: int | None = None
@@ -1058,32 +1013,24 @@ class KVCacheConfig:
             if group.host_resident
         )
 
-    @cached_property
-    def block_pool_ids(self) -> tuple[int, ...]:
-        """Block pool each cache group indexes; pool 0 holds `num_blocks`.
-
-        Block IDs are unique within a pool, not across pools.
-        """
-        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
-
-    def pool_num_blocks(self, pool_id: int) -> int:
-        """Number of blocks in pool `pool_id`, null block included."""
-        if pool_id == 0:
-            return self.num_blocks
-        assert self.hisparse_host_num_blocks is not None
-        return self.hisparse_host_num_blocks
-
-    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
-        """Blocks addressable by each cache group: its pool's size, with pool 0
-        limited to `pool0_num_blocks`."""
-        return tuple(
-            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
-            for pool_id in self.block_pool_ids
-        )
+    def num_blocks_per_group(self, num_slabs: int | None = None) -> list[int]:
+        """Number of blocks in each group's cache, with the device groups
+        limited to their first `num_slabs` slabs if given."""
+        num_slabs = self.num_blocks if num_slabs is None else num_slabs
+        host_num_blocks = self.hisparse_host_num_blocks
+        return [
+            host_num_blocks
+            if group.host_resident and host_num_blocks is not None
+            else num_slabs * group.blocks_per_slab
+            for group in self.kv_cache_groups
+        ]
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        return self.pool_num_blocks(int(tensor.host_resident))
+        if not tensor.host_resident:
+            return self.num_blocks * tensor.blocks_per_slab
+        assert self.hisparse_host_num_blocks is not None
+        return self.hisparse_host_num_blocks
 
     @property
     def has_mamba_layers(self) -> bool:

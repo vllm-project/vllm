@@ -186,9 +186,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # D-side: track reqs waiting for P to push.
         for req_id, meta in metadata.reqs_to_recv.items():
-            meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                meta.local_block_ids, self._physical_blocks_per_group
-            )
             assert meta.remote is not None
             remote_engine_id = meta.remote.engine_id
             # Update last activity from this remote (same as pull), but only for
@@ -202,7 +199,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
                 req_id,
                 remote_engine_id,
-                len(meta.local_physical_block_ids),
+                len(meta.local_block_ids),
                 len(meta.remote.block_ids),
             )
             self._recving_metadata[req_id] = meta
@@ -555,18 +552,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # how pull-mode transfers touch _engine_last_active in start_load_kv.
         self._engine_last_active[decode_engine_id] = time.perf_counter()
 
-        logical_local = self._as_grouped_block_ids(local_block_ids)
-        logical_remote = self._as_grouped_block_ids(remote_block_ids)
-        physical_local = self._logical_to_kernel_block_ids(
-            logical_local, self._physical_blocks_per_group
-        )
-
         push_meta = ReqMeta(
-            local_block_ids=logical_local,
-            local_physical_block_ids=physical_local,
+            local_block_ids=self._as_grouped_block_ids(local_block_ids),
             tp_size=self.world_size,
             remote=RemoteMeta(
-                block_ids=logical_remote,
+                block_ids=self._as_grouped_block_ids(remote_block_ids),
                 host="",
                 port=0,
                 engine_id=decode_engine_id,
@@ -602,12 +592,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         engine_id = meta.remote.engine_id
         source_ranks = self.source_ranks[engine_id]
 
-        # Expand D's logical IDs using the ratio learned during the
-        # NIXL handshake. ``meta`` is freshly built by
-        # ``_do_start_push_kv`` so mutating it here is safe.
-        meta.remote.block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
-        )
         stage = self._single_remote_stage(engine_id)
         if not self._groups_match(engine_id):
             raise NotImplementedError(
@@ -635,7 +619,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             )
             handle = self._xfer_blocks(
                 remote_rank=rank,
-                local_block_ids=group_ids(meta.local_physical_block_ids, rank),
+                local_block_ids=group_ids(meta.local_block_ids, rank),
                 remote_block_ids=group_ids(meta.remote.block_ids, rank),
                 request_id=req_id,
                 dst_engine_id=engine_id,
@@ -669,7 +653,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         a request's handles atomically), or `None` if nothing was submitted.
         """
         assert self.transfer_topo is not None
-        remote_info = self.transfer_topo.get_engine_info(dst_engine_id)
         notif_id = f"{remote_request_id}:{self.world_size}".encode()
 
         if len(local_block_ids) == 0:
@@ -678,12 +661,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Prefix caching: D allocated only uncached blocks, so on a partial hit it
         # sends fewer than P's. End-trim P's blocks to that same suffix so we WRITE only
-        # the uncomputed tail into D's slots. Runs on kernel ids, post-expansion.
+        # the uncomputed tail into D's slots.
         remote_block_ids, local_block_ids = self._apply_prefix_caching(
-            decode_block_ids=remote_block_ids,
-            prefill_block_ids=local_block_ids,
-            decode_physical_per_logical=remote_info.remote_physical_blocks_per_logical,
-            prefill_physical_per_logical=self._physical_blocks_per_logical_kv_block,
+            decode_block_ids=remote_block_ids, prefill_block_ids=local_block_ids
         )
 
         local_block_ids = list(local_block_ids)

@@ -7,9 +7,11 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.config import VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -28,6 +30,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     MambaSpec,
 )
 from vllm.v1.request import Request
@@ -1151,18 +1154,17 @@ def test_get_num_blocks_to_allocate():
         KVCacheBlock(i + 1) for i in range(5)
     ]
 
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
-        )
-        == 20
+    # New blocks, then the free slabs the hits take too.
+    num_new_blocks = manager.get_num_blocks_to_allocate(
+        "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
     )
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
-        )
-        == 15
+    assert num_new_blocks == 10
+    assert block_pool.get_num_slabs_to_allocate([(10, None)], cached_blocks_1) == 20
+    num_new_blocks = manager.get_num_blocks_to_allocate(
+        "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
     )
+    assert num_new_blocks == 10
+    assert block_pool.get_num_slabs_to_allocate([(10, None)], cached_blocks_2) == 15
 
 
 def test_evictable_cached_blocks_not_double_allocated():
@@ -1193,7 +1195,11 @@ def test_evictable_cached_blocks_not_double_allocated():
     )
     # Free capacity check should count evictable cached blocks, but allocation
     # should only allocate the truly new block.
-    assert num_blocks_to_allocate == 2
+    assert num_blocks_to_allocate == 1
+    num_slabs = block_pool.get_num_slabs_to_allocate(
+        [(num_blocks_to_allocate, None)], [evictable_block]
+    )
+    assert num_slabs == 2
 
     manager.add_local_computed_blocks(
         request_id,
@@ -1226,18 +1232,17 @@ def test_chunked_local_attention_get_num_blocks_to_allocate():
         KVCacheBlock(i + 1) for i in range(5)
     ]
 
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
-        )
-        == 20
+    # New blocks, then the free slabs the hits take too.
+    num_new_blocks = manager.get_num_blocks_to_allocate(
+        "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
     )
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
-        )
-        == 15
+    assert num_new_blocks == 10
+    assert block_pool.get_num_slabs_to_allocate([(10, None)], cached_blocks_1) == 20
+    num_new_blocks = manager.get_num_blocks_to_allocate(
+        "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
     )
+    assert num_new_blocks == 10
+    assert block_pool.get_num_slabs_to_allocate([(10, None)], cached_blocks_2) == 15
 
 
 def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
@@ -1321,3 +1326,343 @@ def test_pop_blocks_for_free_trims_null_head():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+def new_slab_group(layer=None, blocks_per_slab=1):
+    layer = layer or AttentionSpec(
+        block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    return new_kv_cache_group(["layer"], layer, blocks_per_slab=blocks_per_slab)
+
+
+def new_slab_managers(*groups, num_slabs=8, slab_sharing="exclusive"):
+    pool = BlockPool(
+        num_slabs, enable_caching=True, hash_block_size=2, slab_sharing=slab_sharing
+    )
+    return [
+        group.manager_cls(
+            group,
+            block_pool=pool.slab_pool.get_block_pool(group.blocks_per_slab),
+            enable_caching=True,
+            kv_cache_group_id=i,
+            scheduler_block_size=2,
+        )
+        for i, group in enumerate(groups)
+    ]
+
+
+def block_ids(blocks):
+    return [block.block_id for block in blocks]
+
+
+def test_slab_request_takes_the_blocks_it_needs_of_whole_slabs():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
+    num_free_slabs = manager.block_pool.get_num_free_blocks()
+
+    blocks = manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+
+    # Five blocks of two slabs; the other three stay free in the second.
+    assert block_ids(blocks) == [4, 5, 6, 7, 8]
+    assert manager.req_to_blocks["a"] == blocks
+    assert manager.block_pool.get_num_free_blocks() == num_free_slabs - 2
+    assert manager.block_pool.open_slabs == {2: dict.fromkeys([9, 10, 11])}
+
+
+def test_slab_request_uses_the_blocks_it_holds_before_a_new_slab():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
+    manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+    num_free_slabs = manager.block_pool.get_num_free_blocks()
+
+    blocks = manager.allocate_new_blocks("a", num_tokens=16, num_tokens_main_model=16)
+
+    assert block_ids(blocks) == [9, 10, 11]
+    assert manager.block_pool.get_num_free_blocks() == num_free_slabs
+
+
+def test_slab_request_fits_its_block_table_row_after_a_prefix_hit():
+    group = new_slab_group(blocks_per_slab=4)
+    (manager,) = new_slab_managers(group)
+    cached = manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+
+    # Five hit blocks end mid-slab; the three more it needs are its free blocks.
+    manager.add_local_computed_blocks("b", cached[:5], 10, 0)
+    manager.allocate_new_blocks("b", num_tokens=16, num_tokens_main_model=16)
+
+    blocks = manager.req_to_blocks["b"]
+    assert block_ids(blocks) == [4, 5, 6, 7, 8, 9, 10, 11]
+    assert len(blocks) <= group.max_num_blocks_per_req(VllmConfig(), max_len=16)
+
+
+def test_slab_partial_hit_copy_comes_with_the_new_blocks():
+    """A hit ending inside a block of a slab group copies it on write into a
+    free block of the hit's slab, and frees every slab after."""
+    layer = AttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    (manager,) = new_slab_managers(new_slab_group(layer, blocks_per_slab=4))
+    pool = manager.block_pool
+    cached = manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+    num_free_slabs = pool.get_num_free_blocks()
+
+    # Six hit tokens end inside the second block, which needs one new block.
+    assert manager.get_num_blocks_to_allocate("b", 8, cached[:2], 6, 6, 8) == 1
+    manager.add_local_computed_blocks("b", cached[:2], 6, 0)
+    manager.allocate_new_blocks("b", num_tokens=8, num_tokens_main_model=8)
+
+    assert block_ids(manager.req_to_blocks["b"]) == [4, 7]
+    assert pool.get_num_free_blocks() == num_free_slabs
+    ((source, copy),) = manager.take_pending_cow_copies()
+    assert (source, copy) == (cached[1], manager.req_to_blocks["b"][1])
+    manager.free("b")
+    pool.free_blocks([source, copy])
+    manager.free("a")
+    assert pool.get_num_free_blocks() == num_free_slabs + 1
+
+
+def test_slab_blocks_stay_with_their_request():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
+    manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+
+    blocks = manager.allocate_new_blocks("b", num_tokens=2, num_tokens_main_model=2)
+
+    # The free blocks of "a"'s last slab are not "b"'s to take.
+    assert block_ids(blocks) == [12]
+    assert block_ids(manager.req_to_blocks["a"]) == [4, 5, 6, 7, 8]
+
+
+def test_slab_freeing_a_request_returns_its_slabs():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
+    num_free_slabs = manager.block_pool.get_num_free_blocks()
+    blocks = manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+
+    manager.free("a")
+
+    assert manager.block_pool.get_num_free_blocks() == num_free_slabs
+    assert not any(block.ref_cnt for block in blocks)
+
+
+def test_slab_groups_with_different_blocks_per_slab_share_slabs():
+    by_4, by_2 = new_slab_managers(
+        new_slab_group(blocks_per_slab=4),
+        new_slab_group(blocks_per_slab=2),
+        num_slabs=3,
+    )
+    pool = by_4.block_pool
+
+    # Slab 1 goes to the first group, so the second one gets slab 2.
+    assert block_ids(by_4.allocate_new_blocks("a", 2, 2)) == [4]
+    assert block_ids(by_2.allocate_new_blocks("b", 2, 2)) == [4]
+    assert pool.get_num_free_blocks() == 0
+
+    by_4.free("a")
+
+    assert block_ids(by_2.allocate_new_blocks("c", 2, 2)) == [2]
+    assert pool.get_num_free_blocks() == 0
+
+
+def test_slab_sliding_window_returns_slab_with_its_last_block():
+    layer = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=4,
+    )
+    (manager,) = new_slab_managers(
+        new_slab_group(layer, blocks_per_slab=2), num_slabs=4
+    )
+    pool = manager.block_pool
+    blocks = manager.allocate_new_blocks("a", num_tokens=8, num_tokens_main_model=8)
+    assert block_ids(blocks) == [2, 3, 4, 5]
+    num_free_slabs = pool.get_num_free_blocks()
+
+    # Tokens 0-1 leave the window: block 2 is freed, its slab is still held.
+    manager.remove_skipped_blocks("a", 5)
+    assert (blocks[0].ref_cnt, blocks[1].ref_cnt) == (0, 1)
+    assert pool.get_num_free_blocks() == num_free_slabs
+
+    # Tokens 2-3 leave too: block 3 was the slab's last referenced block.
+    manager.remove_skipped_blocks("a", 7)
+    assert pool.get_num_free_blocks() == num_free_slabs + 1
+
+
+def test_slab_admission_counts_slabs_beyond_the_free_blocks_held():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
+    pool = manager.block_pool
+
+    def num_slabs(num_tokens, num_computed_tokens):
+        num_blocks = manager.get_num_blocks_to_allocate(
+            "a", num_tokens, [], num_computed_tokens, 0, num_tokens
+        )
+        return pool.get_num_slabs_to_allocate(
+            [(num_blocks, manager.last_block("a"))], []
+        )
+
+    assert num_slabs(10, 0) == 2
+    manager.allocate_new_blocks("a", num_tokens=10, num_tokens_main_model=10)
+
+    assert num_slabs(16, 10) == 0
+    assert num_slabs(18, 10) == 1
+
+
+@pytest.mark.parametrize(
+    ("sharing", "expected"), [("exclusive", 2), ("shared", 1), ("prefer-exclusive", 1)]
+)
+def test_slab_admission_counts_hit_blocks_of_a_free_slab_once(sharing, expected):
+    (manager,) = new_slab_managers(
+        new_slab_group(blocks_per_slab=4), slab_sharing=sharing
+    )
+    pool = manager.block_pool
+    slab_blocks = pool.get_new_blocks(4)
+    pool.free_blocks(slab_blocks)
+
+    num_blocks = manager.get_num_blocks_to_allocate(
+        "b",
+        num_tokens=8,
+        new_computed_blocks=slab_blocks[:2],
+        total_computed_tokens=4,
+        num_local_computed_tokens=4,
+        num_tokens_main_model=8,
+    )
+
+    assert num_blocks == 2
+    assert (
+        pool.get_num_slabs_to_allocate([(num_blocks, None)], slab_blocks[:2])
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("slab_sharing", "expected"),
+    [
+        ("exclusive", [[4], [8, 9], [12, 13], None]),
+        ("shared", [[4], [5, 6], [7, 8], [9, 10, 11]]),
+        ("prefer-exclusive", [[4], [8, 9], [12, 13], [10, 11, 14]]),
+    ],
+)
+def test_slab_sharing_picks_free_blocks_by_mode(slab_sharing, expected):
+    """New requests take 1, 2, 2 and 3 blocks of three slabs: "shared"
+    fills held slabs fullest first, the others take new slabs, and only
+    "prefer-exclusive" takes other requests' free blocks, once no slab is
+    free. Admission lets exactly the allocations that succeed through."""
+    (manager,) = new_slab_managers(
+        new_slab_group(blocks_per_slab=4), num_slabs=4, slab_sharing=slab_sharing
+    )
+    pool = manager.block_pool
+    for num_blocks, ids in zip((1, 2, 2, 3), expected):
+        num_free_slabs = pool.get_num_free_blocks()
+        num_slabs = pool.get_num_slabs_to_allocate([(num_blocks, None)], [])
+        if ids is None:
+            assert num_slabs > num_free_slabs
+            with pytest.raises(ValueError):
+                pool.get_new_blocks(num_blocks)
+            continue
+        assert num_slabs <= num_free_slabs
+        assert block_ids(pool.get_new_blocks(num_blocks)) == ids
+
+
+def test_slab_shared_reuses_a_block_that_left_the_sliding_window():
+    layer = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=4,
+    )
+    (manager,) = new_slab_managers(
+        new_slab_group(layer, blocks_per_slab=2), num_slabs=3, slab_sharing="shared"
+    )
+    pool = manager.block_pool
+    assert block_ids(manager.allocate_new_blocks("a", 8, 8)) == [2, 3, 4, 5]
+
+    # Tokens 0-1 leave the window: block 2 is free, though no slab is.
+    manager.remove_skipped_blocks("a", 5)
+    assert pool.get_num_free_blocks() == 0
+
+    assert pool.get_num_slabs_to_allocate([(1, None)], []) == 0
+    assert block_ids(manager.allocate_new_blocks("b", 2, 2)) == [2]
+
+
+@pytest.mark.parametrize(
+    ("slab_sharing", "expected"),
+    [("exclusive", (2, 0, 0, 0, 2)), ("shared", (1, 0, 1, 0, 1))],
+)
+def test_slab_admission_is_exact_for_groups_sharing_a_pool(slab_sharing, expected):
+    """Two groups of one block pool each take one more block per step: with
+    "exclusive" each fills a slab of its own, with "shared" they fill one."""
+    spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    config = KVCacheConfig(
+        num_blocks=5,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group([name], spec, blocks_per_slab=4) for name in "xy"
+        ],
+        slab_sharing=slab_sharing,
+    )
+    coordinator = get_kv_cache_coordinator(
+        config,
+        max_model_len=64,
+        max_in_flight_tokens=64,
+        enable_caching=False,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=2,
+        hash_block_size=2,
+    )
+    pool = coordinator.single_type_managers[0].block_pool
+    for num_tokens, expected_num_slabs in zip(range(2, 12, 2), expected):
+        num_free_slabs = pool.get_num_free_blocks()
+        num_slabs = coordinator.get_num_blocks_to_allocate(
+            "a", num_tokens, ([], []), 0, num_tokens - 2, 0, num_tokens
+        )
+        coordinator.allocate_new_blocks("a", num_tokens, num_tokens)
+        assert num_slabs == expected_num_slabs
+        assert num_free_slabs - pool.get_num_free_blocks() == num_slabs
+
+
+def test_slab_unpinned_blocks_are_watched_until_their_slab_is_reused():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4), num_slabs=2)
+    pool = manager.block_pool
+    blocks = pool.get_new_blocks(4)
+    reused: list[int] = []
+
+    pool.unpin_blocks(blocks, lambda block: reused.append(block.block_id))
+    assert pool.get_num_free_blocks() == 1 and not reused
+
+    pool.get_new_blocks(1)
+    assert reused == block_ids(blocks)
+
+
+def test_slab_deprioritized_slab_is_reused_before_other_unpinned_slabs():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4), num_slabs=4)
+    pool = manager.block_pool
+    first, second = pool.get_new_blocks(4), pool.get_new_blocks(4)
+    pool.unpin_blocks(first, lambda block: None)
+    pool.unpin_blocks(second, lambda block: None)
+
+    pool.deprioritize_blocks(second)
+
+    # The never-used slab goes first, then the deprioritized one.
+    assert block_ids(pool.get_new_blocks(8)) == [12, 13, 14, 15, *block_ids(second)]
+
+
+def test_slab_admission_counts_each_free_prefix_block_once():
+    (manager,) = new_slab_managers(
+        new_slab_group(blocks_per_slab=4), num_slabs=2, slab_sharing="shared"
+    )
+    pool = manager.block_pool
+    (first,) = pool.get_new_blocks(1)
+    hit = pool.blocks[first.block_id + 1]
+    assert pool.get_num_slabs_to_allocate([(2, None)], [hit, hit]) == 0
+    pool.touch([hit, hit])
+    assert block_ids(pool.get_new_blocks(2)) == [6, 7]
+
+
+def test_slab_prefer_exclusive_borrows_from_multiple_pools_when_exhausted():
+    (first, second) = new_slab_managers(
+        new_slab_group(blocks_per_slab=4),
+        new_slab_group(blocks_per_slab=2),
+        num_slabs=3,
+        slab_sharing="prefer-exclusive",
+    )
+    pools = (first.block_pool, second.block_pool)
+    for pool in pools:
+        pool.get_new_blocks(1)
+    for pool in pools:
+        assert pool.get_num_free_blocks() == 0
+        assert pool.get_num_slabs_to_allocate([(1, None)], ()) == 0
+        assert len(pool.get_new_blocks(1)) == 1

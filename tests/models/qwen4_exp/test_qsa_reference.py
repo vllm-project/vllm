@@ -133,7 +133,7 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
 
 @requires_qsa_kernels
 def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
-    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
+    """The automatic block size must hold the 32-row ring for 16 draft tokens."""
     from transformers import Qwen4ExpTextConfig
 
     Qwen4ExpTextConfig(
@@ -152,7 +152,7 @@ def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
         str(tmp_path),
         skip_tokenizer_init=True,
         load_format="dummy",
-        block_size=48,
+        block_size=None,
         speculative_config={"method": "ngram", "num_speculative_tokens": 16},
         enable_prefix_caching=False,
         additional_config={"gdn_prefill_backend": "triton"},

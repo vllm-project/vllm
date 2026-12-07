@@ -131,6 +131,7 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            slab_sharing=kv_cache_config.slab_sharing,
         )
 
         self.single_type_managers = tuple(
@@ -138,7 +139,9 @@ class KVCacheCoordinator(ABC):
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=self.block_pool.slab_pool.get_block_pool(
+                    kv_cache_group.blocks_per_slab
+                ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -164,8 +167,9 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        slab_reservations: dict[int, int] | None = None,
     ) -> int:
-        """Get the number of device blocks needed to be allocated for the request.
+        """Get the number of free slabs allocating for the request takes.
 
         Args:
             request_id: The request ID.
@@ -189,17 +193,24 @@ class KVCacheCoordinator(ABC):
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
                 to select reusable prefill checkpoints.
+            slab_reservations: If supplied, collect the fresh slab minimum
+                for each device pool, keyed by its blocks per slab.
 
         Returns:
-            The number of blocks to allocate.
+            The number of free slabs to take.
 
         """
-        num_blocks_to_allocate = 0
+        # Each group's new blocks with its last block, and the prefix hits to
+        # touch, by block pool.
+        demand: dict[BlockPool, list[tuple[int, KVCacheBlock | None]]] = {}
+        hit_blocks: dict[BlockPool, list[KVCacheBlock]] = {}
         for i, manager in enumerate(self.single_type_managers):
+            pool = manager.block_pool
+            hits: Sequence[KVCacheBlock] = ()
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -209,7 +220,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                 )
             elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -221,15 +232,17 @@ class KVCacheCoordinator(ABC):
                     num_prompt_tokens=num_prompt_tokens,
                     retention_interval=self.retention_interval,
                 )
+                hits = manager.blocks_to_touch(
+                    new_computed_blocks[i], total_computed_tokens
+                )
+            elif (
+                reservation := manager.get_num_blocks_to_reserve(request_id, num_tokens)
+                if apply_admission_cap
+                else None
+            ) is not None:
+                num_blocks = reservation
             else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -239,7 +252,22 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-        return num_blocks_to_allocate
+                hits = manager.blocks_to_touch(
+                    new_computed_blocks[i], total_computed_tokens
+                )
+            near = manager.last_block(request_id)
+            demand.setdefault(pool, []).append((num_blocks, near))
+            hit_blocks.setdefault(pool, []).extend(hits)
+        total = 0
+        for pool, pool_demand in demand.items():
+            fresh, hit_slabs = pool.get_slab_demand(pool_demand, hit_blocks[pool])
+            total += fresh + hit_slabs
+            if (
+                slab_reservations is not None
+                and pool.slab_pool is self.block_pool.slab_pool
+            ):
+                slab_reservations[pool.blocks_per_slab] = fresh
+        return total
 
     def allocate_new_computed_blocks(
         self,
@@ -566,7 +594,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
             kv_cache_group_ids=[0],
-            block_pool=self.block_pool,
+            block_pool=self.single_type_managers[0].block_pool,
             block_size=self.group_block_size,
             manager_config=self.manager_config,
             alignment_tokens=self.block_size,
@@ -646,6 +674,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # block instead.
         self.enable_partial_hash_hits = (
             allow_partial_hash_hits
+            and kv_cache_config.cache_hit_alignment_tokens in (None, hash_block_size)
             and partial_hash_hits_enabled(
                 kv_cache_config.kv_cache_groups,
                 hash_block_size,

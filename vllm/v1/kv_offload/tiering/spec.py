@@ -358,6 +358,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         return metrics
 
+    @override
+    def _slab_geometry(self) -> tuple[int, tuple[int, ...]]:
+        # Secondary tier transfers address one entire shared row per key.
+        return 0, ()
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it

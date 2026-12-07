@@ -6,6 +6,7 @@ from itertools import chain
 from typing_extensions import override
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    GroupBlock,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -196,8 +197,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             group_sizes: list[int] = []
             block_indices: list[int] = []
             src_block_ids: list[int] = []
-            fenced_block_ids: list[int] = []
-            deferred_fence_block_ids: list[int] = []
+            fenced_block_ids: list[GroupBlock] = []
+            deferred_fence_block_ids: list[GroupBlock] = []
             for group_config, group_state, store_range in zip(
                 self._config.kv_group_configs,
                 req_status.group_states,
@@ -235,10 +236,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                         num_group_blocks += 1
                         if block_id == 0:
                             continue
+                        group_block = (group_config.group_idx, block_id)
                         if is_sliding_window:
-                            fenced_block_ids.append(block_id)
+                            fenced_block_ids.append(group_block)
                         else:
-                            deferred_fence_block_ids.append(block_id)
+                            deferred_fence_block_ids.append(group_block)
 
                 group_sizes.append(num_group_blocks)
                 block_indices.append(start_gpu_block_idx or 0)

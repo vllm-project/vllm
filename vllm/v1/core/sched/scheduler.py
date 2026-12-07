@@ -505,10 +505,10 @@ class Scheduler(SchedulerInterface):
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
-        # Request id -> (fence_seq, num_external_tokens, connector prefix cache
-        # queries, hits): async KV loads started once processed_step_seq >=
-        # fence_seq.
-        self.deferred_loads: dict[str, tuple[int, int, int, int]] = {}
+        # Request id -> (fence_seq, num_slot_tokens, num_external_tokens,
+        # connector prefix cache queries, hits): async KV loads started once
+        # processed_step_seq >= fence_seq.
+        self.deferred_loads: dict[str, tuple[int, int, int, int, int]] = {}
 
         self.perf_metrics: ModelMetrics | None = None
         if self.collect_stats and vllm_config.observability_config.enable_mfu_metrics:
@@ -620,7 +620,7 @@ class Scheduler(SchedulerInterface):
         if start >= prefill_end:
             return num_new_tokens
 
-        block_size = self.cache_config.block_size
+        block_size = self.kv_cache_manager.prefill_chunk_alignment
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
         )
@@ -1577,10 +1577,17 @@ class Scheduler(SchedulerInterface):
                         and self.defer_async_loads
                         and self.sched_step_seq > self.processed_step_seq
                     )
+                    # The connector gets the blocks of the tokens with a slot.
+                    num_slot_tokens = (
+                        num_computed_tokens
+                        + num_tokens_past_hit
+                        + effective_lookahead_tokens
+                    )
                     if defer_load:
                         request.last_sched_seq = self.sched_step_seq
                         self.deferred_loads[request_id] = (
                             self.sched_step_seq,
+                            num_slot_tokens,
                             num_external_computed_tokens,
                             connector_prefix_cache_queries,
                             connector_prefix_cache_hits,
@@ -1588,7 +1595,9 @@ class Scheduler(SchedulerInterface):
                     else:
                         self.connector.update_state_after_alloc(
                             request,
-                            self.kv_cache_manager.get_blocks(request_id),
+                            self.kv_cache_manager.get_blocks(
+                                request_id, num_slot_tokens
+                            ),
                             num_external_computed_tokens,
                         )
                     if (
@@ -1916,13 +1925,13 @@ class Scheduler(SchedulerInterface):
     ) -> KVConnectorMetadata:
         return connector.build_connector_meta(scheduler_output)
 
-    def _get_new_block_ids_to_zero(self) -> list[int] | None:
+    def _get_new_block_ids_to_zero(self) -> tuple[list[int], ...] | None:
         # Drain new attention block ids every step so the manager-side list
         # does not grow unbounded; only kv-cache zeroing consumes them.
         new_block_ids_to_zero = self.kv_cache_manager.take_new_block_ids()
-        if not self.needs_kv_cache_zeroing:
+        if not self.needs_kv_cache_zeroing or not any(new_block_ids_to_zero):
             return None
-        return new_block_ids_to_zero or None
+        return new_block_ids_to_zero
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
@@ -3540,7 +3549,7 @@ class Scheduler(SchedulerInterface):
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
-        for request_id, (fence, num_tokens, queries, hits) in list(
+        for request_id, (fence, num_slot_tokens, num_tokens, queries, hits) in list(
             self.deferred_loads.items()
         ):
             if fence > self.processed_step_seq:
@@ -3549,7 +3558,9 @@ class Scheduler(SchedulerInterface):
             assert self.connector is not None
             request = self.requests[request_id]
             self.connector.update_state_after_alloc(
-                request, self.kv_cache_manager.get_blocks(request_id), num_tokens
+                request,
+                self.kv_cache_manager.get_blocks(request_id, num_slot_tokens),
+                num_tokens,
             )
             if self.connector_prefix_cache_stats is not None and queries != 0:
                 preempted = request.num_preemptions > 0

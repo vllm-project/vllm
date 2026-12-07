@@ -929,7 +929,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             num_committed_blocks=8,
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
-            committed_views=lambda config, layout, sizes: {"device": new_device},
+            committed_views=lambda config, layout: {"device": new_device},
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
@@ -937,6 +937,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
                 SimpleNamespace(host_resident=True, layers=["host"]),
                 SimpleNamespace(host_resident=False, layers=["device"]),
             ],
+            kv_cache_groups=[],
         ),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: None),
         vllm_config=SimpleNamespace(
@@ -947,7 +948,6 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         compilation_config=SimpleNamespace(
             static_forward_context={name: layer(name) for name in names}
         ),
-        kernel_block_sizes=None,
         attn_groups=[],
         speculator=None,
         device=torch.device("cpu"),

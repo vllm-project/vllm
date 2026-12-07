@@ -128,7 +128,7 @@ def _get_mamba_block_size(llm) -> int:
     }
     assert len(block_sizes) == 1
     block_size = block_sizes.pop()
-    assert scheduler.cache_config.block_size == block_size
+    assert scheduler.block_size == block_size
     return block_size
 
 

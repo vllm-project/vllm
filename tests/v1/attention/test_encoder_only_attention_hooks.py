@@ -164,7 +164,9 @@ class _LimitBuilder(FlexAttentionMetadataBuilder):
         return _LimitMetadata(**kwargs, kv_limit=self.kv_limit)
 
 
-def _build(builder_cls, monkeypatch, configure=None):
+def _build(
+    builder_cls, monkeypatch, configure=None, attn_type=AttentionType.ENCODER_ONLY
+):
     # CPU test: build the block mask eagerly, without torch.compile.
     monkeypatch.setattr(
         flex_attention, "create_block_mask_compiled", flex_attention.create_block_mask
@@ -172,9 +174,7 @@ def _build(builder_cls, monkeypatch, configure=None):
     vllm_config = create_vllm_config(max_model_len=256, block_size=16)
     device = torch.device("cpu")
     layer_names = ["layer.0"]
-    with registered_attention_layers(
-        vllm_config, layer_names, AttentionType.ENCODER_ONLY, None
-    ):
+    with registered_attention_layers(vllm_config, layer_names, attn_type, None):
         builder = builder_cls(
             create_standard_kv_cache_spec(vllm_config),
             layer_names,
@@ -190,6 +190,9 @@ def _build(builder_cls, monkeypatch, configure=None):
                 16,
                 device,
                 arange_block_indices=True,
+            ).replace(
+                # Only the null block, as encoder-only layers have no KV cache.
+                block_table_tensor=torch.zeros(2, 1, dtype=torch.int32)
             ),
         )
 
@@ -219,6 +222,20 @@ def test_flex_builders_keep_their_own_data(monkeypatch):
         assert metadata.block_mask is not None
         allowed = metadata.block_mask.mask_mod(0, 0, q_idx, kv_idx)
         assert bool(allowed) == (kv_limit > 3)
+
+
+def test_flex_builder_sizes_paged_kv_from_the_layer_cache(monkeypatch):
+    # (num_blocks, num_kv_heads, block_size, 2 * head_size): the layer's group
+    # holds 7 blocks, not the config's num_gpu_blocks.
+    def bind(builder):
+        builder.kv_cache_layer.kv_cache = torch.empty(7, 1, 16, 2)
+
+    metadata = _build(
+        FlexAttentionMetadataBuilder, monkeypatch, bind, AttentionType.DECODER
+    )
+    assert metadata.total_cache_tokens == 7 * 16
+    assert metadata.physical_to_logical.shape[1] == 7
+    assert metadata.block_mask.seq_lengths == (13, 7 * 16)
 
 
 class _HookA(VerifyAndUpdateConfig):

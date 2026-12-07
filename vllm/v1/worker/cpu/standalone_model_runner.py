@@ -85,7 +85,7 @@ from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     clear_layer_kv_caches,
-    copy_kv_cache_blocks_inplace,
+    copy_kv_cache_group_blocks,
     get_uniform_decode_token_count,
     raise_if_nan_logits,
 )
@@ -394,7 +394,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             )
 
         with self.jit_warmup_registry.activate():
-            self.attn_groups, self.kernel_block_sizes = init_attn_backend(
+            self.attn_groups = init_attn_backend(
                 self.kv_cache_config,
                 self.vllm_config,
                 self.device,
@@ -422,15 +422,11 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 self.compilation_config.static_forward_context,
                 self.kv_cache_config,
                 self.device,
-                self.kernel_block_sizes,
                 self.vllm_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
-                attn_groups=(group for groups in self.attn_groups for group in groups),
             )
-        self.kv_caches = [
-            cache for cache in kv_caches_dict.values() if cache.device == self.device
-        ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+        self.kv_caches_by_layer = kv_caches_dict
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
@@ -440,9 +436,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.kv_block_zeroer = CPUKVBlockZeroer(
             self.device,
             attn_groups_iter=(group for groups in self.attn_groups for group in groups),
-            kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
-            num_blocks=self.kv_cache_config.num_blocks,
+            num_blocks=self.kv_cache_config.num_blocks_per_group(),
         )
 
     @torch.inference_mode()
@@ -713,9 +708,10 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
+            copy_kv_cache_group_blocks(
+                self.kv_cache_config,
+                self.kv_caches_by_layer,
+                self.device,
                 scheduler_output.kv_cache_block_copies,
             )
 
@@ -1325,8 +1321,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             self.pooling_runner.clear()
         self.pooling_runner = None
         self.kv_block_zeroer = None
-        if hasattr(self, "kv_caches"):
-            self.kv_caches.clear()
+        if hasattr(self, "kv_caches_by_layer"):
+            self.kv_caches_by_layer.clear()
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):

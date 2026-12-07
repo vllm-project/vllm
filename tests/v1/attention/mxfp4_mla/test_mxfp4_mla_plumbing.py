@@ -3,7 +3,6 @@
 """mxfp4_mla dtype selection, page sizing, and routing to the kernels that can
 read a packed cache."""
 
-import contextlib
 import types
 from typing import Any
 
@@ -60,60 +59,6 @@ def test_dtype_selects_a_packed_uint8_row(latent: int):
     spec = _layer_spec(latent=latent)
     assert spec.dtype is torch.uint8
     assert spec.page_size_bytes == 64 * (latent // 2 + latent // 32)
-
-
-def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
-    """The platform sizes the hybrid block from the same row the layer uses.
-
-    GLM-5.3-Flash at TP=4 has a 1085440-byte mamba state; the glm5_next KV
-    grouping rejects the config if that exceeds the real MLA page.
-    """
-    import vllm.config.vllm as vllm_config_mod
-    from vllm.model_executor.models import ModelRegistry
-    from vllm.platforms.interface import Platform
-
-    mamba_page = 1085440
-    model_cls = types.SimpleNamespace(
-        get_mamba_specs_from_config=lambda _: [
-            types.SimpleNamespace(page_size_bytes=mamba_page)
-        ]
-    )
-    monkeypatch.setattr(
-        ModelRegistry, "resolve_model_cls", lambda *a, **k: (model_cls, None)
-    )
-    monkeypatch.setattr(
-        vllm_config_mod, "set_current_vllm_config", lambda _: contextlib.nullcontext()
-    )
-    cache = types.SimpleNamespace(
-        cache_dtype="mxfp4_mla",
-        block_size=64,
-        mamba_block_size=None,
-        user_specified_mamba_block_size=False,
-        enable_prefix_caching=False,
-        mamba_page_size_padded=None,
-        kv_cache_dtype_skip_layers=None,
-    )
-    config = types.SimpleNamespace(
-        cache_config=cache,
-        parallel_config=None,
-        model_config=types.SimpleNamespace(
-            dtype=torch.bfloat16,
-            use_mla=True,
-            architecture="GlmMoeDsaForCausalLM",
-            get_num_kv_heads=lambda _: 1,
-            get_head_size=lambda: LATENT,
-        ),
-    )
-    backend = types.SimpleNamespace(get_supported_kernel_block_sizes=lambda: [64])
-    monkeypatch.setattr(
-        Platform, "_find_non_ssm_backends", classmethod(lambda cls, _: [backend])
-    )
-
-    Platform._align_hybrid_block_size(config, backend)
-
-    layer_page = _layer_spec(cache.block_size).page_size_bytes
-    assert layer_page >= mamba_page
-    assert cache.mamba_page_size_padded == layer_page
 
 
 @pytest.mark.parametrize("latent", LATENT_WIDTHS)

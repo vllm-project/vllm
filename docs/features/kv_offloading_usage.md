@@ -56,6 +56,10 @@ does not query any secondary tier.
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
 
+A chunk holds blocks from one KV cache group. CPU-only offloading can pack
+chunks from smaller groups into a shared slab. Tiered offloading stores one
+chunk per CPU row so secondary tiers can transfer the row as a unit.
+
 ## Hybrid attention and recurrent models
 
 With prefix caching enabled, the CPU tier can
@@ -254,9 +258,9 @@ Tier configuration labels are available during background initialization.
 | Label | Declared by | Meaning | Notes |
 | --- | --- | --- | --- |
 | `tier` | `TieringOffloadingSpec` | The tier that this series reports. | `<index>:<type>`. Index `0` is the CPU primary tier, and a secondary tier index starts at 1. `<type>` is the `type` key of the tier config, such as `1:fs`. |
-| `cpu_num_chunks` | `CPUOffloadingSpec` or `TieringOffloadingSpec` | Chunk slots in the CPU tier. | Chunks, not GPU blocks. |
+| `cpu_num_chunks` | `CPUOffloadingSpec` or `TieringOffloadingSpec` | Maximum chunk slots in the CPU tier. | With slab packing, assumes every slab holds the smallest size class. |
 | `cpu_blocks_per_chunk` | `CPUOffloadingSpec` or `TieringOffloadingSpec` | GPU blocks in one chunk. | The chunk-to-block conversion factor. Set by `blocks_per_chunk`, or derived from `block_size`. |
-| `cpu_kv_cache_size_bytes` | `CPUOffloadingSpec` or `TieringOffloadingSpec` | Size of the CPU tier in bytes. | `cpu_num_chunks` times the bytes of one chunk slot. Each slot is rounded up to the host page size, so this can include padding. |
+| `cpu_kv_cache_size_bytes` | `CPUOffloadingSpec` or `TieringOffloadingSpec` | Size of the CPU tier in bytes. | Total allocated CPU backing bytes, including host page alignment padding. |
 | `cpu_kv_cache_size_tokens` | `CPUOffloadingSpec` or `TieringOffloadingSpec` | KV tokens the tier holds for requests of `max_model_len` tokens. | Computed like the GPU `kv_cache_size_tokens`. A group with a sliding window keeps a fixed chunk count, so this value can be larger than the byte capacity suggests. Reads `None` when `max_model_len` is 0 or the model has no KV cache group. |
 
 `CPUOffloadingSpec` publishes the four `cpu_` labels on its one series. `TieringOffloadingSpec` publishes them on the `0:primary` series.
@@ -638,8 +642,10 @@ NUMA policy, for example from `--numa-bind`.
 
 `SimpleCPUOffloadConnector` accepts an optional `num_cpu_blocks` in
 `kv_connector_extra_config`. The scheduler and every worker use this exact
-number of offload blocks instead of automatic sizing from
-`cpu_bytes_to_use_per_rank` or `cpu_bytes_to_use / world_size`.
+number of offload slabs instead of automatic sizing from
+`cpu_bytes_to_use_per_rank` or `cpu_bytes_to_use / world_size`. An offload
+slab takes the bytes of a GPU KV cache slab and holds as many blocks of one
+cache group as a GPU slab does.
 Use the same positive integer on all ranks, chosen
 to fit the smallest per-worker capacity. This supports pipeline stages with
 different KV cache sizes without adding a collective during initialization.
@@ -659,7 +665,7 @@ different KV cache sizes without adding a collective during initialization.
 The example count must be adjusted for the model, KV layout, and parallelism.
 The configured byte budget remains an upper bound: startup fails if the
 requested count exceeds a worker's capacity. For the `disk` backend the count
-selects disk slots and is checked against `disk_capacity_bytes`. Omitting
+selects disk slabs and is checked against `disk_capacity_bytes`. Omitting
 `num_cpu_blocks` preserves automatic per-worker sizing. This option applies
 to `SimpleCPUOffloadConnector`, separately from `OffloadingConnector` above.
 

@@ -916,8 +916,7 @@ class MPClient(EngineCoreClient):
         num_gpu_blocks += response.num_gpu_blocks
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
 
-        # Sync block_size: may be enlarged by _align_hybrid_block_size in the
-        # worker for hybrid Mamba models.
+        # Sync block_size: the worker picks one its attention backends support.
         cache_config = vllm_config.cache_config
         cache_config.block_size = response.block_size
         cache_config.mamba_block_size = response.mamba_block_size

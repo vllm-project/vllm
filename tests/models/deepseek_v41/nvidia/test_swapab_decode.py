@@ -36,7 +36,6 @@ from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
     is_flashmla_mega_attn_supported,
 )
 from vllm.platforms import current_platform
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 HEAD_DIM, ROPE_DIM = 512, 64
 NOPE_DIM = HEAD_DIM - ROPE_DIM
@@ -585,15 +584,7 @@ def test_warmup_key_matches_launch(
 
     (kernel_block,) = layer.backend_cls.get_supported_kernel_block_sizes()
     assert isinstance(kernel_block, int)
-    spec = MLAAttentionSpec(
-        block_size=2 * kernel_block,
-        num_kv_heads=1,
-        head_size=HEAD_DIM,
-        dtype=torch.uint8,
-        tokens_per_state=compress_ratio,
-        state_content_bytes=extra_record,
-    )
-    page = spec.get_num_kernel_states(kernel_block)
+    page = kernel_block // compress_ratio
     num_tokens = 3
     compressed = (
         torch.zeros(2, page, 1, extra_record, dtype=torch.uint8),

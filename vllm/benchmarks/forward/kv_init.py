@@ -41,11 +41,7 @@ def _group_tensors(
     kv_caches: dict[str, Any], group: "AttentionGroup", num_blocks: int
 ) -> Iterator[torch.Tensor]:
     for name in group.layer_names:
-        cache = kv_caches.get(name)
-        if group.kernel_block_stride:
-            assert isinstance(cache, torch.Tensor)
-            cache = group.map_kv_cache_to_manager_blocks(cache, num_blocks)
-        yield from _tensors(cache)
+        yield from _tensors(kv_caches.get(name))
 
 
 @torch.inference_mode()
