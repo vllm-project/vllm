@@ -1485,13 +1485,8 @@ def _nemotron_dumps(value: Any) -> str:
 
 
 class NemotronDecisionPrompt:
-    """One prompt per question: `decision_template.jinja` around a JSON object
-    with the state, the question and its coded options, ending in the mask
-    token that is read. `decision.json` names the codes.
-
-    With `state_end_token_id` in `config.json`, the prompt writes that token
-    right after the state value, and a packed read shares the tokens through
-    it. Without the key the prompt is the plain JSON object."""
+    """The checkpoint's prompt of each question, which ends in the mask token.
+    With a state-end token, the prompts of a request are equal through it."""
 
     NOUL_OPTIONS = ["false", "true"]
     NOUL_MEANINGS = {
@@ -1584,8 +1579,7 @@ class NemotronDecisionPrompt:
             self._closed_state_token_ids("null", [probe])
 
     def _state_end_token(self, hf_config: Any) -> tuple[str, int] | None:
-        """The token the prompt writes right after the state value, and its
-        id: the checkpoint's `state_end_token_id`. None without the key."""
+        """The token the prompt writes right after the state value, and its id."""
         token_id = state_end_token_id(hf_config)
         if token_id is None:
             return None
@@ -1599,8 +1593,7 @@ class NemotronDecisionPrompt:
 
     def _plain(self, text: str) -> str:
         """JSON text of the same value in which no string holds an added
-        token: each one's first character is written as a \\uXXXX escape, so
-        the tokenizer reads the user's text as text."""
+        token: each one's first character is written as a \\uXXXX escape."""
         if self.controls.search(text) is None:
             return text
         return self._STRING.sub(lambda m: f'"{self._plain_string(m.group(1))}"', text)
@@ -1631,9 +1624,8 @@ class NemotronDecisionPrompt:
 
     @staticmethod
     def from_decisions(question: Question) -> tuple[str, Any]:
-        """The type and criteria of a /v1/decisions choice or score, so that
-        the model reads what it reads for the same question on /v1/systemone.
-        A choice arrives with JSON-encoded values, a score with its levels."""
+        """The /v1/systemone type and criteria of a /v1/decisions choice or
+        score. A choice arrives with JSON-encoded values."""
         options = question.options
         if question.type.name == "score":
             return "score", [
@@ -1717,9 +1709,7 @@ class NemotronDecisionPrompt:
         return text
 
     def token_ids(self, state: str, question: "CheckpointQuestion") -> list[int]:
-        """The prompt of one question. `state` is the state as JSON text."""
-        if self.state_end:
-            return self._closed_state_token_ids(state, [question])[0][0]
+        """The prompt of one question, without a state-end token."""
         ids = self.tokenizer.apply_chat_template(
             [{"role": "user", "content": ""}],
             chat_template=self.template,
@@ -1735,9 +1725,8 @@ class NemotronDecisionPrompt:
     def batch_token_ids(
         self, state: str, questions: list["CheckpointQuestion"]
     ) -> tuple[list[list[int]], int]:
-        """The prompt of each question, and the number of tokens a packed read
-        shares: those through the state-end token, or 0 for a prompt without
-        one, which is never packed."""
+        """The prompt of each question, and the number of tokens through the
+        state-end token, which a packed read shares: 0 without one."""
         if self.state_end:
             return self._closed_state_token_ids(state, questions)
         shared, *rests = self._contents(state, questions)
@@ -1757,8 +1746,7 @@ class NemotronDecisionPrompt:
         return prompts, 0
 
     def _batches(self, texts: list[str]) -> Iterator[Any]:
-        """The tokenizer's encodings of `texts`, `BATCH_CHARS` or one prompt a
-        call."""
+        """The tokenizer's encodings of `texts`, `BATCH_CHARS` or one text a call."""
         start = size = 0
         for end, text in enumerate(texts, 1):
             size += len(text)
@@ -1769,8 +1757,6 @@ class NemotronDecisionPrompt:
     def _closed_state_token_ids(
         self, state: str, questions: list["CheckpointQuestion"]
     ) -> tuple[list[list[int]], int]:
-        """The prompts whose state a token closes, and the number of tokens
-        through that token, which a packed read shares."""
         assert self.state_end is not None
         token, token_id = self.state_end
         shared, *rests = self._contents(state, questions)
@@ -1795,7 +1781,7 @@ class NemotronDecisionPrompt:
     def _remaining_prompt_ids(
         self, first_text: str, state_ids: list[int], rendered: Iterator[str]
     ) -> Iterator[list[int]]:
-        """Reuse a checked state prefix or validate each full prompt against it."""
+        """The other prompts: the state's tokens are reused or compared."""
         assert self.state_end is not None
         token, token_id = self.state_end
         start = first_text.find(token)
@@ -1841,14 +1827,8 @@ class _SerializedState(str):
 
 
 class NemotronDecisionStrategy(ReadStrategy):
-    """NemotronForDecision. With `state_sees_own_question`, each question is
-    one bidirectional forward over its own prompt, read at the trailing mask
-    token. With `state_sees_no_questions`, a packed read (see
-    `nemotron_packed_layout`), the questions of a request share one forward:
-    the tokens through the state-end token once, without the questions, then
-    what is left of each question's prompt, read at its mask. A request names
-    its layout in `read_kwargs`. The checkpoint owns the prompt, the option
-    codes and the layout of a request that names none."""
+    """NemotronForDecision: one read per question, or packed reads of the tokens
+    through the state-end token and then the rest of each question's prompt."""
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
@@ -1863,22 +1843,22 @@ class NemotronDecisionStrategy(ReadStrategy):
         #: Why this server cannot run packed reads; None when it can.
         self.cannot_pack = cannot_pack(engine_client.vllm_config)
         # The renderer's pool has a tokenizer copy for each of its threads.
-        self._token_ids = make_async(self._prompts, executor=renderer._executor)
-        # A prompt runs in one step, so a longer one is never scheduled.
+        self._token_ids = make_async(
+            self.prompt.batch_token_ids, executor=renderer._executor
+        )
+        # A prompt runs in one step, so a longer one is never scheduled, and
+        # the engine takes prompts shorter than the context.
         scheduler = engine_client.vllm_config.scheduler_config
         limits = [
             (self.prompt.max_input_tokens, "the checkpoint's max_input_tokens"),
             (scheduler.max_num_batched_tokens, "max_num_batched_tokens"),
+            (model_config.max_model_len - 1, "max_model_len - 1"),
         ]
         if scheduler.max_num_scheduled_tokens is not None:
             limits.append(
                 (scheduler.max_num_scheduled_tokens, "max_num_scheduled_tokens")
             )
         self.max_prompt_tokens, self.max_prompt_tokens_name = min(limits)
-        # The engine takes prompts shorter than the context.
-        self.max_pack_tokens = min(
-            self.max_prompt_tokens, model_config.max_model_len - 1
-        )
         # A packed read scores the codes of all but its last question at
         # prompt rows, which take at most max_logprobs token ids.
         self.max_row_codes = (
@@ -1896,9 +1876,7 @@ class NemotronDecisionStrategy(ReadStrategy):
 
     def render_state(self, state: Any) -> str:
         try:
-            return _SerializedState(
-                json.dumps(state, ensure_ascii=False, allow_nan=False)
-            )
+            return _SerializedState(_nemotron_dumps(state))
         except ValueError as e:
             raise StructuredDecisionError(f"state: {e}") from e
 
@@ -1920,15 +1898,12 @@ class NemotronDecisionStrategy(ReadStrategy):
                 f"{self.cannot_pack}"
             )
 
-    def _prompts(self, state: str, asked: list[Any]) -> tuple[list[list[int]], int]:
-        return self.prompt.batch_token_ids(state, asked)
-
     def _packs(
         self, prompts: list[list[int]], codes: Sequence[Sequence[int]], shared: int
     ) -> list[list[int]]:
-        """The questions each engine request reads, in order: as many as fit
-        a step and `MAX_KEY_ROWS`, or one each when nothing is `shared`. Only
-        a read's last question can have more than `max_row_codes` options."""
+        """The questions of each engine request: as many as fit a step and
+        `MAX_KEY_ROWS`, or one each when nothing is `shared`. Only a read's
+        last question can have more than `max_row_codes` options."""
         if not shared:
             return [[i] for i in range(len(prompts))]
         packs: list[list[int]] = []
@@ -1937,7 +1912,7 @@ class NemotronDecisionStrategy(ReadStrategy):
             rest = len(ids) - shared
             if (
                 not packs
-                or sum(lengths) + rest > self.max_pack_tokens
+                or sum(lengths) + rest > self.max_prompt_tokens
                 or key_rows([*lengths, rest]) > MAX_KEY_ROWS
                 or len(codes[packs[-1][-1]]) > self.max_row_codes
             ):
@@ -1954,12 +1929,9 @@ class NemotronDecisionStrategy(ReadStrategy):
         codes: Sequence[Sequence[int]],
         shared: int,
     ) -> tuple[list[int], SamplingParams, list[int]]:
-        """One prompt for the questions of `pack`: the `shared` tokens, then
-        the rest of each question's prompt, which ends in its mask.
-
-        Returns the token ids, the params of the read and the mask position of
-        every question but the last, whose codes are scored at that prompt
-        row. The last question's mask is read as the next token."""
+        """The token ids and params of one read of `pack`, and the mask
+        position of every question but the last: its codes are scored at that
+        prompt row, the last question's as the next token."""
         rests = [prompts[i][shared:] for i in pack]
         ids = prompts[pack[0]][:shared] + list(itertools.chain.from_iterable(rests))
         masks = list(itertools.accumulate(map(len, rests), initial=shared - 1))[1:]

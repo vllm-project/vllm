@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The layout of a packed read of NemotronForDecision: the questions of one
-request in one bidirectional forward.
-
-A packed prompt contains the shared template header and state tokens, then
-what is left of each question's prompt. The shared tokens attend to
-themselves. Each question attends to the shared tokens and to itself, never to
-another question, at the positions it has in its own prompt.
-
-A packed read is not the same computation as one read per question: there the
-shared tokens also attend to the question."""
+"""Layout of a NemotronForDecision packed read: a request's questions in one forward."""
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -24,40 +15,24 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 
+#: `extra_args` key of a packed read: the shared token count, then each question's.
 SEGMENT_LENGTHS = "segment_lengths"
-"""`SamplingParams.extra_args` key of a packed read: the number of shared
-tokens, then of each question's tokens."""
-
+#: Most key rows one attention call gathers, and one packed read in all.
 MAX_KEY_ROWS = 1 << 20
-"""Most key rows one attention call gathers, and one packed read in all (see
-`key_rows`). With the Ministral 3 default of 8 key-value heads of 128
-dimensions in bfloat16, that is 2 GiB of keys and 2 GiB of values."""
-
+#: `read_kwargs` and HF config key of the layout: `OWN_QUESTION` when absent.
 ATTENTION_LAYOUT = "decision_attention_layout"
-"""How the state attends: `OWN_QUESTION` or `NO_QUESTIONS`. A request names it
-in `read_kwargs`. The HF config attribute, in the checkpoint's `config.json`
-or in `--hf-overrides`, is the layout of a request that names none:
-`OWN_QUESTION` without the attribute."""
-
+#: One read per question: the state and the question attend to each other.
 OWN_QUESTION = "state_sees_own_question"
-"""Each question is one read of its own prompt, in which the state and the
-question attend to each other."""
-
+#: A packed read: the state attends to itself, each question to the state and itself.
 NO_QUESTIONS = "state_sees_no_questions"
-"""A packed read: the questions of a request share one state, which attends
-only to itself. Each question attends to the state and to itself."""
-
+#: Named by the checkpoint format and not served yet.
 ALL_QUESTIONS = "state_sees_all_questions"
-"""Named by the checkpoint format and not served yet."""
-
+#: HF config key: the id of the token that ends the shared tokens of a packed read.
 STATE_END_TOKEN_ID = "state_end_token_id"
-"""HF config attribute with the id of the token the prompt writes right after
-the state value. The shared tokens of a packed read end with it."""
 
 
 def attention_layout(hf_config: object) -> str:
-    """The layout of a request that names none: the checkpoint's, or
-    `OWN_QUESTION` for a checkpoint that does not name one."""
+    """The layout of a request that names none."""
     value = getattr(hf_config, ATTENTION_LAYOUT, OWN_QUESTION)
     if value == ALL_QUESTIONS:
         raise ValueError(
@@ -78,8 +53,7 @@ def packed_read(hf_config: object) -> bool:
 
 
 def state_end_token_id(hf_config: object) -> int | None:
-    """The id of the token that closes the state in the prompt. None for a
-    checkpoint without one, whose prompt is the plain JSON object."""
+    """The id of the token that closes the state in the prompt, if it has one."""
     value = getattr(hf_config, STATE_END_TOKEN_ID, None)
     if value is None:
         return None
@@ -92,9 +66,7 @@ def state_end_token_id(hf_config: object) -> int | None:
 
 
 def check_read_keys(hf_config: object) -> None:
-    """Refuse a key that is a read key but for its case or a hyphen, which
-    would be ignored, and packed reads of a prompt without a state-end token,
-    which has no place to split."""
+    """Refuse a misspelled read key, and a packed layout without a state-end token."""
     for name in sorted(vars(hf_config)):
         for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID):
             if name != key and name.lower().replace("-", "_") == key:
@@ -113,15 +85,12 @@ def check_read_keys(hf_config: object) -> None:
 
 
 def key_rows(lengths: Sequence[int]) -> int:
-    """The key rows the attention gathers for a packed read: the shared tokens
-    for themselves and once more for every question, and each question's own."""
+    """Key rows of a packed read: the shared tokens per sequence, and each question."""
     return lengths[0] * len(lengths) + sum(lengths[1:])
 
 
 def cannot_pack(vllm_config: "VllmConfig") -> str | None:
-    """Why this server cannot run packed reads, or None when it can: they split
-    the prompt at the state-end token and run on the model's FlashAttention
-    backend, which then is the backend of every read."""
+    """Why this server cannot run packed reads, or None when it can."""
     from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backends.fa_utils import (
         get_flash_attn_version,
@@ -136,6 +105,12 @@ def cannot_pack(vllm_config: "VllmConfig") -> str | None:
         return (
             "they split the prompt at a state-end token, and the checkpoint's "
             f"config.json has no {STATE_END_TOKEN_ID}"
+        )
+    # With packed reads the model's backend runs every read, and applies no window.
+    if getattr(hf_config, "sliding_window", None) is not None:
+        return (
+            "they attend without a sliding window, and the checkpoint sets "
+            "sliding_window"
         )
     # The backend the selector resolves for the layers: their kind's first.
     attention_config = vllm_config.attention_config
@@ -163,8 +138,7 @@ def cannot_pack(vllm_config: "VllmConfig") -> str | None:
 
 
 def check_segment_lengths(lengths: object) -> list[int]:
-    """The segment lengths of a packed read. Raises ValueError for anything
-    else a request sends under `SEGMENT_LENGTHS`."""
+    """The segment lengths of a packed read; ValueError for anything else."""
     if not (
         isinstance(lengths, list)
         and len(lengths) >= 2
@@ -185,8 +159,7 @@ def check_segment_lengths(lengths: object) -> list[int]:
 def segment_lengths(
     params: SamplingParams | None, prompt_token_ids: Sequence[int] | None
 ) -> list[int] | None:
-    """The segment lengths of a request that is read packed, else None: the
-    engine cannot refuse a request, so one with other lengths is a plain read."""
+    """The lengths of a request the engine reads packed, else None: a plain read."""
     extra_args = params.extra_args if params is not None else None
     if not extra_args or SEGMENT_LENGTHS not in extra_args:
         return None
@@ -200,9 +173,7 @@ def segment_lengths(
 
 
 class NemotronPackedReadValidator(LogitsProcessor):
-    """Refuses a request whose `SEGMENT_LENGTHS` are not those of a packed
-    read. The config hook registers it on a server that runs packed reads. It
-    only checks requests when they are admitted and leaves logits unchanged."""
+    """Refuses, at admission, `SEGMENT_LENGTHS` that are not those of a packed read."""
 
     @classmethod
     def validate_params(cls, sampling_params: SamplingParams) -> None:
@@ -218,8 +189,7 @@ class NemotronPackedReadValidator(LogitsProcessor):
 
 
 class NemotronPlainReadValidator(NemotronPackedReadValidator):
-    """Refuses a request with `SEGMENT_LENGTHS` on a server that cannot run
-    packed reads, which would read its prompt as one plain sequence."""
+    """Refuses `SEGMENT_LENGTHS` on a server that cannot run packed reads."""
 
     @classmethod
     def validate_params(cls, sampling_params: SamplingParams) -> None:
@@ -231,8 +201,7 @@ class NemotronPlainReadValidator(NemotronPackedReadValidator):
 
 
 def segment_positions(lengths: Sequence[int]) -> torch.Tensor:
-    """The position of every token: each question restarts after the shared
-    tokens."""
+    """Token positions: each question restarts after the shared tokens."""
     shared = lengths[0]
     return torch.cat(
         [torch.arange(shared)] + [torch.arange(shared, shared + n) for n in lengths[1:]]
@@ -242,12 +211,9 @@ def segment_positions(lengths: Sequence[int]) -> torch.Tensor:
 def packed_sequences(
     query_start_loc: Sequence[int], layouts: Sequence[Sequence[int] | None]
 ) -> tuple[list[int], list[int], np.ndarray]:
-    """The query length, key length and key rows of each attention sequence.
-
-    A request without a layout is one sequence over its rows. A packed read is
-    one sequence for its shared tokens and one per question, whose keys are the
-    shared rows followed by the question's own. The sequences' queries are the
-    step's rows in order."""
+    """Query length, key length and key rows of each attention sequence: one per
+    plain request, and for a packed read one for the shared tokens and one per
+    question, whose keys are the shared rows followed by its own."""
     q_lens: list[int] = []
     k_lens: list[int] = []
     kv_rows: list[np.ndarray] = []
@@ -271,8 +237,8 @@ def packed_sequences(
 
 
 def sequence_groups(k_lens: Sequence[int], max_key_rows: int) -> list[tuple[int, int]]:
-    """Consecutive sequences `[first, last)` for one attention call each, so
-    that a call gathers at most `max_key_rows` key rows (or one sequence)."""
+    """Consecutive sequences `[first, last)` per attention call: at most
+    `max_key_rows` key rows, or one sequence."""
     groups: list[tuple[int, int]] = []
     first = rows = 0
     for i, k_len in enumerate(k_lens):
