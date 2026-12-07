@@ -16,7 +16,9 @@ Three facts are read mechanically and shown above the thread; the model judges t
 signals of the thread (found by marker, never decided by it), the deadline of a signal that has
 passed, and the relances the thread already carries. Two are also held: a relance is refused
 without a second ask where a named pause is not closed by a passed deadline, and asked again
-where the thread already ends on two relances without an answer.
+where the thread already ends on two relances without an answer. Asked again about a field, a
+model that returns another decision is not repairing: that answer is dropped, the first triage
+stands.
 
 The thread is cut into passages with an id (T, B2, C4.1, R1). The model cites ids, never copies
 text: it locates the evidence, the harness renders the passage from the source, so a delivered
@@ -56,6 +58,8 @@ from pathlib import Path
 MIN_AGE_DAYS = 2.0          # the rule's own threshold: no progress for more than 48 h
 STALE = ["relancer", "session_deep", "pause"]
 NUDGE = ("relancer", "registre")
+NEW_DECISION = ("already_relanched",)      # the checks whose advice asks for another decision
+FORM = ("ask_closed_form", "carries_something_new")   # the draft's form: a lane writing its own message does not need it
 BALLS = ("us", "user", "other")
 FIELDS = ("decision", "ball", "ball_who", "evidence_ids", "reason", "something_new", "resume_when")
 LENGTHS = {"ball_who": 80, "reason": 500, "something_new": 900, "resume_when": 400}
@@ -432,9 +436,11 @@ def triage(unit, answer, now, max_chars=24000, lane="", repairs=0):
         record["first_decision"] = output.get("decision")      # kept apart: a repair may change the decision
         checks = prove(unit, output, now)
         record["first_pass_ok"] = all(c["ok"] for c in checks)
+        first = output, checks
         for _ in range(repairs):
             if all(c["ok"] for c in checks) or any(not c["ok"] and c["name"] not in HOW_TO_FIX for c in checks):
                 break                   # nothing left to fix, or a failure no advice can fix: the proof stands
+            asked = {c["name"] for c in checks if not c["ok"]}
             turns = turns + [dict(role="assistant", content=raw["raw"]), dict(role="user", content=feedback(checks))]
             raw = answer(unit, turns)
             record["repairs"] += 1
@@ -447,6 +453,10 @@ def triage(unit, answer, now, max_chars=24000, lane="", repairs=0):
             except ValueError:
                 continue               # the repair did not parse: the failed proof stands
             checks = prove(unit, output, now)
+            if output.get("decision") != record["first_decision"] and not asked & set(NEW_DECISION):
+                output, checks = first
+                record["repair_dropped"] = True
+                break                   # asked about a field, it triaged again: the first triage stands
         cited = cited_ids(unit, output)
         record.update(output=output, decision=output.get("decision"), proof=checks,
                       evidence=[dict(id=pid, text=text) for pid, text in passages(unit) if pid in cited])
@@ -600,10 +610,12 @@ def report(records):
             if not check["ok"]:
                 fails[check["name"]] = fails.get(check["name"], 0) + 1
     changed = sum(bool(r.get("repairs")) and r.get("first_decision") != r["decision"] for r in records)
-    print("units=%d proof_ok=%d first_pass_ok=%d repairs=%d (decision changed on %d) decisions=%s "
-          "failed_checks=%s errors=%d prompt_tokens=%d completion_tokens=%d max_latency_s=%s gate=%s" % (
+    dropped = sum(bool(r.get("repair_dropped")) for r in records)
+    print("units=%d proof_ok=%d first_pass_ok=%d repairs=%d (decision changed on %d, another decision dropped "
+          "on %d) decisions=%s failed_checks=%s errors=%d prompt_tokens=%d completion_tokens=%d "
+          "max_latency_s=%s gate=%s" % (
               len(records), sum(r["proof_ok"] for r in records), sum(bool(r.get("first_pass_ok")) for r in records),
-              sum(r.get("repairs") or 0 for r in records), changed, by, fails,
+              sum(r.get("repairs") or 0 for r in records), changed, dropped, by, fails,
               sum(r["error"] is not None for r in records),
               sum(r.get("prompt_tokens") or 0 for r in records), sum(r.get("completion_tokens") or 0 for r in records),
               max([r.get("latency_s") or 0 for r in records] or [0]), dict(gates)))
@@ -652,6 +664,11 @@ def score(args):
     print("delivered (proof held): %d/%d, agreement on delivered %d/%d = %.1f%% | evidence on the gold passage %d/%d" % (
         len(proved), len(read), agree(proved), len(proved), 100.0 * agree(proved) / max(1, len(proved)),
         sum(on_gold(r) for r in proved), len(proved)))
+    reading = [r for r in read if r["error"] is None and r.get("output")
+               and not [c for c in r["proof"] if not c["ok"] and c["name"] not in FORM]]
+    print("reading list (the draft's form aside): %d/%d, agreement %d/%d = %.1f%% | evidence on the gold passage %d/%d" % (
+        len(reading), len(read), agree(reading), len(reading), 100.0 * agree(reading) / max(1, len(reading)),
+        sum(on_gold(r) for r in reading), len(reading)))
     print("confusions (gold -> answered):", sorted(pairs.items(), key=lambda kv: -kv[1]))
     print("accepted drift (delivered triage, gold %s answered otherwise): %d %s" % (" or ".join(NUDGE), len(drift), drift))
     print("relance delivered where the gold says RAS or pause: %d %s" % (len(spam), spam))

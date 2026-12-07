@@ -452,6 +452,17 @@ def test_a_repair_that_still_fails_drops_the_unit():
     assert (record["proof_ok"], record["repairs"]) == (False, 2)
 
 
+def test_a_repair_that_returns_another_decision_is_dropped():
+    def triages_again(unit_, turns):
+        return said(answer(something_new="Rien de nouveau, je constate la situation.")) if len(turns) == 2 \
+            else said(answer("pause", resume_when="la lane hub écrit sur son dashboard"))   # measured: 3 right relances turned pause
+
+    record = s1.triage(unit(), triages_again, NOW, repairs=1)
+    assert (record["decision"], record["first_decision"], record["proof_ok"], record["repairs"]) == (
+        "relancer", "relancer", False, 1)
+    assert record["repair_dropped"] and failed(record["proof"]) == ["ask_closed_form"]
+
+
 def test_gold_replayed_as_producer_scores_perfect(tmp_path, capsys):
     marked = unit(id="o/r#2", number=2, comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body="Ce point attend le user.")])
     units = [unit(), marked, unit(id="o/r#3", number=3, state="closed")]
@@ -469,11 +480,14 @@ def test_gold_replayed_as_producer_scores_perfect(tmp_path, capsys):
     def scored(results, labels):
         capsys.readouterr()
         code = s1.score(argparse.Namespace(results=results, gold=labels, max_drift=0, max_spam=0))
-        return code, [line for line in capsys.readouterr().out.splitlines() if line.startswith("delivered")]
+        return code, [line for line in capsys.readouterr().out.splitlines()
+                      if line.startswith(("delivered", "reading list"))]
 
     assert s1.run(args) == 0
     code, lines = scored(args.out, str(tmp_path / "gold.jsonl"))
-    assert (code, lines) == (0, ["delivered (proof held): 2/2, agreement on delivered 2/2 = 100.0% | evidence on the gold passage 2/2"])
+    assert (code, lines) == (0, [
+        "delivered (proof held): 2/2, agreement on delivered 2/2 = 100.0% | evidence on the gold passage 2/2",
+        "reading list (the draft's form aside): 2/2, agreement 2/2 = 100.0% | evidence on the gold passage 2/2"])
     first = s1.read_jsonl(args.out)[0]
     assert first["evidence"] == [dict(id="B1", text=QUOTE)]
     assert s1.read_jsonl(args.out)[1]["evidence"] == [dict(id="C1", text="Ce point attend le user.")]
