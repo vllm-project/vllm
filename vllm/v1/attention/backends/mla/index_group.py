@@ -268,12 +268,10 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         prefill = attn_metadata.prefill
         staging_plan = prefill.host_staging_plan if prefill is not None else None
         assert staging_plan is not None
-        staged_cache = cache.stage_prefill_rows(
-            kv_cache, staging_plan, attn_metadata.num_decodes
-        )
+        staged_cache = cache.stage_prefill_rows(kv_cache, staging_plan)
         req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
-        if attn_metadata.num_decodes > 0:
-            req_ids = req_ids - attn_metadata.num_decodes
+        if staging_plan.first_request > 0:
+            req_ids = req_ids - staging_plan.first_request
         return staged_cache, staging_plan.block_table, req_ids
 
     def _prefill_gather_plan(
@@ -283,7 +281,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         prefill = attn_metadata.prefill
         plan = prefill.host_staging_plan if prefill is not None else None
         assert plan is not None
-        cache.ensure_prefill_gpu_sources(plan, attn_metadata.num_decodes)
+        cache.ensure_prefill_gpu_sources(plan)
         assert plan.gpu_row_ids is not None
         return plan
 

@@ -52,6 +52,18 @@ def rdna3_moe_kernel_available() -> bool:
     )
 
 
+# Token count from which the WMMA kernel beats the fdot2 one (A3B TP4 shapes:
+# 0.38 vs 0.34 ms at 256 tokens, 4.4 vs 1.5 ms at 4096).
+_WMMA_MIN_TOKENS = 256
+_WMMA_BLOCK_M = 32
+
+
+def rdna3_moe_wmma_available() -> bool:
+    return rdna3_moe_kernel_available() and hasattr(
+        torch.ops._rocm_C, "moe_q4_wmma_gemm_rdna3"
+    )
+
+
 class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
     """W4A16 experts backed by `moe_gptq_gemm_rdna3` (gfx1100).
 
@@ -178,6 +190,29 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
         gate_up_out = scratch[: rows * gate_up].view(rows, gate_up)
         act_out = scratch[rows * gate_up : rows * (gate_up + act_n)].view(rows, act_n)
 
+        if (
+            M >= _WMMA_MIN_TOKENS
+            and hidden_states.dtype == torch.float16
+            and activation == MoEActivation.SILU
+            and gate_up == 2 * act_n
+            and self.w1_scale.size(1) * 32 == K
+            and self.w2_scale.size(1) * 32 == act_n
+            and rdna3_moe_wmma_available()
+        ):
+            self._apply_wmma(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                gate_up_out,
+                global_num_experts,
+                expert_map,
+                apply_router_weight_on_input,
+            )
+            return
+
         # BLOCK_SIZE_M=1 for decode (no padding waste), 4 for prefill.
         block_size_m = 1 if M <= 4 else 4
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
@@ -232,4 +267,66 @@ class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
             block_size_m,
             not apply_router_weight_on_input,
             output_topk=top_k,
+        )
+
+    def _apply_wmma(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        gate_up_out: torch.Tensor,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        """Prefill: WMMA over 32-token tiles of one expert. GEMM-1 writes every
+        valid row; GEMM-2 applies SiLU-and-mul on load and reduces over top-k
+        into the zeroed output."""
+        top_k = topk_ids.size(1)
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids, _WMMA_BLOCK_M, global_num_experts, expert_map
+        )
+        if (
+            self._empty_topk_weights is None
+            or self._empty_topk_weights.device != hidden_states.device
+        ):
+            self._empty_topk_weights = torch.empty(
+                0, dtype=torch.float32, device=hidden_states.device
+            )
+        topk_weights_f32 = topk_weights.reshape(-1).float()
+        no_topk_weights = self._empty_topk_weights
+
+        output.zero_()
+        ops.moe_q4_wmma_gemm_rdna3(
+            hidden_states,
+            gate_up_out,
+            w1,
+            self.w1_scale,
+            self.w1_zp,
+            topk_weights_f32 if apply_router_weight_on_input else no_topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            top_k,
+            0,
+            _WMMA_BLOCK_M,
+            False,
+        )
+        ops.moe_q4_wmma_gemm_rdna3(
+            gate_up_out,
+            output,
+            w2,
+            self.w2_scale,
+            self.w2_zp,
+            no_topk_weights if apply_router_weight_on_input else topk_weights_f32,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            1,
+            top_k,
+            _WMMA_BLOCK_M,
+            False,
         )

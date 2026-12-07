@@ -51,8 +51,9 @@ def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
         data_parallel_coordinator_startup_timeout_seconds=300,
     )
 
+    coordinator = coordinator_module.DPCoordinator(parallel_config)
     with pytest.raises(RuntimeError, match="timeout=300 seconds"):
-        coordinator_module.DPCoordinator(parallel_config)
+        coordinator.wait_for_startup()
 
     assert wait.call_args.kwargs["timeout"] == 300
     shutdown.assert_called_once_with([context.Process.return_value])
