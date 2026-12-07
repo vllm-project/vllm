@@ -14,6 +14,9 @@ mod inkling;
 mod kimi_k3;
 mod muse;
 
+use std::sync::Arc;
+
+use auto_impl::auto_impl;
 pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
 pub use ergo::ErgoUnifiedParser;
@@ -233,13 +236,27 @@ mod tests {
     }
 }
 
-/// Incremental parser that extracts reasoning and tool-call events from assistant output.
-pub trait UnifiedParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static;
+/// Inputs for building one request's unified parser. Built per request:
+/// tools and the response template are borrowed, the tokenizer is an `Arc`.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn UnifiedParser>>`.
+/// [`UnifiedParser`] has only the per-stream methods, so parsers assembled
+/// from other parts need not be constructible from a context.
+pub struct UnifiedParserContext<'a> {
+    /// The request's tools.
+    pub tools: &'a [Tool],
+    /// The model's tokenizer.
+    pub tokenizer: DynTokenizer,
+    /// The checkpoint's `response_template`, or why it is unavailable.
+    pub response_template: &'a std::result::Result<Arc<ResponseTemplate>, HfTemplateError>,
+}
 
+/// Incremental parser that extracts reasoning and tool-call events from assistant output.
+#[auto_impl(Box)]
+pub trait UnifiedParser: Send {
     /// Initialize parser state from prompt token IDs before output deltas arrive.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
         Ok(())
@@ -287,13 +304,9 @@ pub trait UnifiedParser: Send {
 #[derive(Debug, Error, Macro)]
 #[thiserror_ext(macro(path = "crate::unified", mangle))]
 pub enum UnifiedParserError {
-    /// The parser is built from inputs other than tools and a tokenizer, so
-    /// [`UnifiedParser::create`] cannot construct it.
-    #[error("the `{parser}` unified parser is built from {built_from}, not by name")]
-    NoNamedConstructor {
-        parser: &'static str,
-        built_from: &'static str,
-    },
+    /// The checkpoint's `response_template` cannot drive the parser.
+    #[error(transparent)]
+    ResponseTemplate(#[from] HfTemplateError),
     #[error("tokenizer is missing unified parser token `{token}`")]
     MissingToken { token: String },
     #[error("unified parser parsing failed: {message}")]
