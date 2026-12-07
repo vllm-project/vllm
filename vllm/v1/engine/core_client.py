@@ -57,7 +57,10 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
-from vllm.v1.engine.dplb_prefill_tokens import PrefillTokenDPLB
+from vllm.v1.engine.dplb_prefill_tokens import (
+    PrefillTokenDPLB,
+    SharedPrefillTokenState,
+)
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
@@ -1587,10 +1590,11 @@ class DPAsyncMPClient(AsyncMPClient):
             renderer,
         )
 
-        # List of [waiting, running, kv_cache_usage, uncomputed_prompt_tokens]
-        # per engine. Used only by DPLBAsyncMPClient subclass.
+        # List of [waiting, running, kv_cache_usage, uncomputed_prompt_tokens,
+        # admitted_reqs, admitted_prompt_tokens] per engine. Used only by
+        # DPLBAsyncMPClient subclass.
         self.lb_engines: list[list[int | float]] = [
-            [0, 0, 0.0, 0] for _ in self.core_engines
+            [0, 0, 0.0, 0, 0, 0] for _ in self.core_engines
         ]
 
         self.eep_scaling_cache: ElasticScalingCache | None = None
@@ -1652,7 +1656,7 @@ class DPAsyncMPClient(AsyncMPClient):
                             self.engine_ranks_managed = list(range(dp_size))
                             if len(self.lb_engines) < new_engine_count:
                                 self.lb_engines += [
-                                    [0, 0, 0.0, 0]
+                                    [0, 0, 0.0, 0, 0, 0]
                                     for _ in range(
                                         new_engine_count - len(self.lb_engines)
                                     )
@@ -1701,10 +1705,19 @@ class DPAsyncMPClient(AsyncMPClient):
 
         # The engine that receives it wakes the other ranks if they are idle.
         chosen_engine = self.get_core_engine_for_request(request)
-        request = _with_packed_prompt(request)
-        await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
+        try:
+            request = _with_packed_prompt(request)
+            await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
+        except BaseException:
+            self._on_add_request_failed(chosen_engine, request)
+            raise
 
         self._ensure_output_queue_task()
+
+    def _on_add_request_failed(
+        self, chosen_engine: EngineIdentity, request: EngineCoreRequest
+    ) -> None:
+        return None
 
     def get_core_engine_for_request(self, request: EngineCoreRequest):
         return self.core_engine
@@ -1817,12 +1830,16 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
+        dplb_shared_state = SharedPrefillTokenState.from_client_addresses(
+            client_addresses
+        )
         self._prefill_token_lb: PrefillTokenDPLB | None = (
             PrefillTokenDPLB(
                 client_count,
                 max_num_batched_tokens=(
                     vllm_config.scheduler_config.max_num_batched_tokens
                 ),
+                shared_state=dplb_shared_state,
             )
             if vllm_config.parallel_config.data_parallel_lb_mode == "prefill_tokens"
             else None
@@ -1916,8 +1933,26 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self.reqs_in_flight[request.request_id] = chosen_engine
         self.engine_inflight[chosen_engine] += 1
         if self._prefill_token_lb is not None:
-            self._prefill_token_lb.on_request_dispatched(chosen_engine, request)
+            self._prefill_token_lb.on_request_dispatched(
+                chosen_engine, request, eng_index=eng_index
+            )
         return chosen_engine
+
+    def _on_add_request_failed(
+        self, chosen_engine: EngineIdentity, request: EngineCoreRequest
+    ) -> None:
+        if self.reqs_in_flight.pop(request.request_id, None) is not None:
+            self.engine_inflight[chosen_engine] = max(
+                0, self.engine_inflight[chosen_engine] - 1
+            )
+            if self._prefill_token_lb is not None:
+                try:
+                    eng_index: int | None = self.core_engines.index(chosen_engine)
+                except ValueError:
+                    eng_index = None
+                self._prefill_token_lb.on_request_dispatch_failed(
+                    chosen_engine, request, eng_index=eng_index
+                )
 
     async def call_utility_async(self, method: str, *args) -> Any:
         # Only the result from the first engine is returned.

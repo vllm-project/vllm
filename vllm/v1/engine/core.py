@@ -1455,7 +1455,7 @@ class EngineCoreProc(EngineCore):
                 and vllm_config.parallel_config.data_parallel_lb_mode
                 == "prefill_tokens"
             )
-            self.last_counts: tuple[int, int, int] = (0, 0, 0)
+            self.last_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1910,7 +1910,12 @@ class EngineCoreProc(EngineCore):
             if self.publish_dp_lb_uncomputed_tokens
             else 0
         )
-        state = (*counts, uncomputed)
+        admitted_reqs, admitted_tokens = (
+            self.scheduler.get_dp_lb_admitted_counts()
+            if self.publish_dp_lb_uncomputed_tokens
+            else (0, 0)
+        )
+        state = (*counts, uncomputed, admitted_reqs, admitted_tokens)
         if state != self.last_counts:
             self.last_counts = state
             stats = SchedulerStats(
@@ -1919,6 +1924,8 @@ class EngineCoreProc(EngineCore):
                 step_counter=step_counter,
                 current_wave=current_wave,
                 num_uncomputed_prompt_tokens=uncomputed,
+                num_admitted_reqs=admitted_reqs,
+                num_admitted_prompt_tokens=admitted_tokens,
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
