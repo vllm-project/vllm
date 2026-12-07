@@ -48,6 +48,10 @@ pub(in crate::routes) struct MessagesRequest {
 }
 
 impl MessagesRequest {
+    pub(in crate::routes) fn model(&self) -> &str {
+        &self.input.model
+    }
+
     pub(super) fn media_modalities(&self) -> impl Iterator<Item = MmModality> + '_ {
         self.input.messages.iter().filter_map(|message| {
             let InputMessage::User {
