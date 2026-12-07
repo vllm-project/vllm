@@ -229,11 +229,10 @@ warning with their number. The expert weights take twice the memory (8 instead
 of 4 bits per value).
 
 DeepSeek-V4.1 clamps its SwiGLU (`swiglu_limit`). AITER's block-FP8 MoE
-kernels apply such a clamp from AITER v0.1.30
-([ROCm/aiter#7019](https://github.com/ROCm/aiter/pull/7019)); with an older
-AITER, vLLM raises an error when it builds the model, before loading the
-weights. Exact expert-weight conversion alone does not ensure identical model
-outputs.
+kernels apply such a clamp from AITER v0.1.30; with an older AITER the experts
+run on another backend, as described in
+[Fused MoE Kernel Features](../../design/moe_kernel_features.md). Exact
+expert-weight conversion alone does not ensure identical model outputs.
 
 The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
 symmetric int4 with one scale per 32 input channels and BF16 activations. It

@@ -2,10 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MXFP4 MoE weights as a source for online block-FP8 requantization."""
 
-import sys
-from types import ModuleType
-from typing import Any
-
 import pytest
 import torch
 
@@ -15,7 +11,6 @@ from tests.quantization.utils import (
     quant_config_args,
 )
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.kernel import KernelConfig
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
@@ -139,25 +134,6 @@ def test_power_of_two_block_fp8_keeps_mxfp4_exact(
         quantized.float().view(3, 128, 2, 128) * block_scale[:, None, :, None]
     ).view(384, 256)
     assert torch.equal(restored, values.float())
-
-
-@pytest.mark.parametrize("dispatcher", [False, True])
-@pytest.mark.parametrize("stage1", [False, True])
-def test_block_fp8_silu_limit_requires_dispatch_and_ck_stage1(
-    monkeypatch: pytest.MonkeyPatch, dispatcher: bool, stage1: bool
-) -> None:
-    fused: Any = ModuleType("aiter.fused_moe")
-    # Older AITER already accepts the argument on the outer fused_moe.
-    fused.fused_moe = lambda swiglu_limit: None
-    if dispatcher:
-        fused.swiglu_limit_tag = lambda limit: str(limit)
-    ck: Any = ModuleType("aiter.ops.moe_op")
-    ck.ck_moe_stage1_fwd = (lambda swiglu_limit: None) if stage1 else (lambda: None)
-    monkeypatch.setitem(sys.modules, fused.__name__, fused)
-    monkeypatch.setitem(sys.modules, ck.__name__, ck)
-    probe = rocm_aiter_ops.supports_fp8_block_silu_limit
-    # Exercise each installed interface independently of the cached result.
-    assert probe.__wrapped__() is (dispatcher and stage1)
 
 
 # 192 is not a multiple of the 128 block: the shard is zero-padded to 256.
