@@ -24,10 +24,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     select_store_candidates,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
+    OffloadKey,
     OffloadPolicy,
     StoreTrigger,
 )
@@ -58,10 +58,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         # Skip prefix-hit chunks for block-level policy; for
         # request-level, the next stored chunk stays at 0 so all
         # chunks (including hits) are offloaded.
+        # Round down: after a partial-tail hit the last chunk is only
+        # checkpointed up to the hit, so it must still be offered.
         if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
             return
         self._next_stored_chunk_idxs[req_status.req.request_id] = [
-            cdiv(num_cached_tokens, group_config.tokens_per_chunk)
+            num_cached_tokens // group_config.tokens_per_chunk
             for group_config in self._config.kv_group_configs
         ]
 
@@ -158,7 +160,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             if store_output.keys_to_retry:
                 # Each group's range ends at its first chunk to retry, which is
                 # offered again on the next step.
-                key_chunks = dict(zip(new_offload_keys, candidates.key_chunks))
+                key_chunks = dict(
+                    zip(new_offload_keys, candidates.key_chunks, strict=True)
+                )
                 for key in store_output.keys_to_retry:
                     assert key in key_chunks, "A key to retry was not offered"
                     config_group_idx, chunk_idx = key_chunks[key]
@@ -192,31 +196,32 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             ordered_keys_to_store = tuple(dict.fromkeys(store_output.keys_to_store))
             keys_to_store = set(ordered_keys_to_store)
 
+            store_chunks: list[list[tuple[int, OffloadKey]]] = [
+                [] for _ in group_store_ranges
+            ]
+            for key, (group_idx, chunk_idx) in zip(
+                new_offload_keys, candidates.key_chunks, strict=True
+            ):
+                if key in keys_to_store:
+                    store_chunks[group_idx].append((chunk_idx, key))
+
             group_sizes: list[int] = []
             block_indices: list[int] = []
             src_block_ids: list[int] = []
             fenced_block_ids: list[int] = []
             deferred_fence_block_ids: list[int] = []
-            for group_config, group_state, store_range in zip(
+            for group_config, group_state, chunks in zip(
                 self._config.kv_group_configs,
                 req_status.group_states,
-                group_store_ranges,
+                store_chunks,
             ):
                 is_sliding_window = (
                     group_config.sliding_window_size_in_chunks is not None
                 )
-                start_chunk_idx, num_chunks = store_range
                 block_ids = group_state.block_ids
                 num_group_blocks = 0
                 start_gpu_block_idx: int | None = None
-                for idx, offload_key in enumerate(
-                    group_state.offload_keys[start_chunk_idx:num_chunks]
-                ):
-                    if offload_key not in keys_to_store:
-                        continue
-
-                    chunk_idx = start_chunk_idx + idx
-
+                for chunk_idx, offload_key in chunks:
                     self._events_tracker.record_store(
                         req, group_config, chunk_idx, offload_key
                     )
