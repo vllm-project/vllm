@@ -525,6 +525,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
             or config.model_config.is_multimodal_model
             or self.args.targets is not None
             or config.parallel_config.enable_eplb  # its expert reload is layerwise
+            # engines without weight updates keep serving with the online methods
+            or config.weight_transfer_config is None
             or not direct_reload_enabled()
         ):
             return False
