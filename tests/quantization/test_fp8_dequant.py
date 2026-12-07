@@ -231,7 +231,9 @@ def test_mla_planned_updates_in_another_dtype_fall_back(
         if plan is None:
             metas = [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in new.items()]
             plan = plan_loads(model, metas)
-            assert all(plan.get_dest(n) is None for n in new if n.endswith("weight"))
+            for n in new:
+                if n.endswith("weight"):
+                    assert "a plan cannot replay" in plan.entries[n].reason, n
         load_planned(model, plan, list(new.items()))
         finish_reload(model, model_config, _DEVICE)
         _assert_mla(model, _mla_expected(fp8))
