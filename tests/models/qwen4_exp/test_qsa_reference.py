@@ -302,24 +302,13 @@ def _qsa_mqa_paged_reference(
     page_table: torch.Tensor,
     token_to_req: torch.Tensor,
     visible_lengths: torch.Tensor,
-    row_chunk: int = 32,
 ) -> torch.Tensor:
-    # Row-chunked to bound the gathered-key footprint (wide prefill cases on
-    # 24 GB devices); the math is unchanged.
-    chunks = []
-    for start in range(0, q.shape[0], row_chunk):
-        rows = slice(start, start + row_chunk)
-        pages = page_table.index_select(0, token_to_req[rows].long()).long()
-        keys = k_cache[pages, :, 0, :].flatten(1, 2)
-        scores = torch.einsum("rhd,rnd->rnh", q[rows].float(), keys.float())
-        logits = torch.relu(scores).sum(dim=-1) / math.sqrt(q.shape[-1])
-        positions = torch.arange(keys.shape[1], device=q.device).unsqueeze(0)
-        chunks.append(
-            logits.masked_fill(
-                positions >= visible_lengths[rows].unsqueeze(1), -torch.inf
-            )
-        )
-    return torch.cat(chunks)
+    pages = page_table.index_select(0, token_to_req.long()).long()
+    keys = k_cache[pages, :, 0, :].flatten(1, 2)
+    scores = torch.einsum("rhd,rnd->rnh", q.float(), keys.float())
+    logits = torch.relu(scores).sum(dim=-1) / math.sqrt(q.shape[-1])
+    positions = torch.arange(keys.shape[1], device=q.device).unsqueeze(0)
+    return logits.masked_fill(positions >= visible_lengths.unsqueeze(1), -torch.inf)
 
 
 def _qsa_relative_topk_reference(

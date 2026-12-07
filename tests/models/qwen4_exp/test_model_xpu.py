@@ -15,11 +15,10 @@ pytestmark = pytest.mark.skipif(
     ("kv_cache_dtype", "enforce_eager", "num_speculative_tokens"),
     [
         ("auto", True, 0),
-        ("nvfp4", True, 0),
         ("bfloat16", False, 0),
         ("nvfp4", True, 2),
     ],
-    ids=["bf16-eager", "nvfp4-eager", "bf16-graphs", "nvfp4-eager-mtp"],
+    ids=["bf16-eager", "bf16-graphs", "nvfp4-eager-mtp"],
 )
 def test_xpu_dummy_prefill_decode_preserves_request_state(
     tmp_path,

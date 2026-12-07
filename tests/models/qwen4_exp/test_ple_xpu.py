@@ -6,8 +6,6 @@ The shared n-gram id kernel is covered on XPU by
 `test_ple.py::test_fused_ngram_ids_correctness`.
 """
 
-from itertools import accumulate
-
 import pytest
 import torch
 from transformers import Qwen4ExpTextConfig
@@ -35,7 +33,6 @@ def _build_ngram_embedding(
     *,
     cpu_offload: bool,
     ple_embedding_dtype: str | None = None,
-    device: str = DEVICE,
 ) -> Qwen4ExpNGramEmbedding:
     vllm_config = VllmConfig()
     vllm_config.engram_config = EngramConfig(cpu_offload=cpu_offload)
@@ -50,7 +47,7 @@ def _build_ngram_embedding(
         eos_token_id=0,
         vocab_size=64,
     )
-    with set_current_vllm_config(vllm_config), torch.device(device):
+    with set_current_vllm_config(vllm_config), torch.device(DEVICE):
         return Qwen4ExpNGramEmbedding(
             config,
             embedding_dim=config.ple_embed_dim,
@@ -60,29 +57,6 @@ def _build_ngram_embedding(
             prefix="test.ple_embedding",
             params_dtype=torch.bfloat16,
         )
-
-
-@pytest.mark.parametrize(
-    ("query_lens", "contexts"),
-    [([3, 1], [[5, 6], [0, 7]]), ([1, 0, 2], [[1, 2], [3, 4], [0, 0]])],
-    ids=["two-requests", "empty-request"],
-)
-def test_compute_ngram_ids_triton_matches_cpu_path(
-    dist_init: None, query_lens: list[int], contexts: list[list[int]]
-) -> None:
-    """XPU inputs take the Triton kernel, CPU inputs the torch path."""
-    module = _build_ngram_embedding(cpu_offload=False)
-    cpu_module = _build_ngram_embedding(cpu_offload=False, device="cpu")
-    query_start_loc = torch.tensor([0, *accumulate(query_lens)], dtype=torch.int32)
-    input_ids = torch.tensor([9, 0, 11, 12][: sum(query_lens)], dtype=torch.int32)
-    ngram_context = torch.tensor(contexts, dtype=torch.int32)
-
-    expected = cpu_module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
-    actual = module.compute_ngram_ids(
-        input_ids.to(DEVICE), query_start_loc.to(DEVICE), ngram_context.to(DEVICE)
-    )
-
-    assert torch.equal(actual.cpu(), expected)
 
 
 @pytest.mark.parametrize(

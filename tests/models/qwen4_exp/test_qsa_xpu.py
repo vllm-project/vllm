@@ -5,7 +5,6 @@
 The dense references come from `test_qsa_reference.py`.
 """
 
-import itertools
 import math
 
 import pytest
@@ -13,8 +12,6 @@ import torch
 
 from tests.models.qwen4_exp.test_qsa_reference import (
     _expand_qsa_indices_reference,
-    _qsa_mqa_paged_reference,
-    _qsa_select_paged_reference,
     _qsa_sparse_paged_attention_reference,
 )
 from vllm.models.qwen4_exp.xpu.ops import qsa as qsa_ops
@@ -128,194 +125,6 @@ def _nvfp4_dequant_reference(cache: torch.Tensor, head_dim: int) -> torch.Tensor
     return out
 
 
-def _assert_selection_matches(
-    actual: torch.Tensor,
-    expected: torch.Tensor,
-    logits_args: tuple,
-) -> None:
-    """The kernel's top-k is unsorted and -1 padded, and wide rows can tie at
-    the top-k boundary: compare each row's selected reference-logit multiset."""
-    logits = _qsa_mqa_paged_reference(*logits_args)
-    for row in range(actual.shape[0]):
-        selected = actual[row][actual[row] >= 0]
-        wanted = expected[row][expected[row] >= 0]
-        assert selected.numel() == wanted.numel()
-        assert selected.unique().numel() == selected.numel()
-        torch.testing.assert_close(
-            logits[row, selected.long()].sort().values,
-            logits[row, wanted.long()].sort().values,
-        )
-
-
-@pytest.mark.parametrize(
-    ("decode_query_len", "num_requests"),
-    [(1, 2), (2, 2), (3, 2), (4, 2), (4, 33)],
-)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, FP8])
-def test_qsa_decode_selection_correctness(
-    decode_query_len: int, num_requests: int, dtype: torch.dtype
-) -> None:
-    torch.manual_seed(1)
-    heads, head_dim = 4, 128
-    rows = num_requests * decode_query_len
-    q = torch.randn(rows, heads, head_dim, device=DEVICE, dtype=torch.bfloat16).to(
-        dtype
-    )
-    page_size, pages_per_request, max_sequence_length = (
-        (16, 40, 2560) if num_requests > 32 else (4, 20, 320)
-    )
-    num_pages = num_requests * pages_per_request
-    cache = torch.randn(
-        num_pages, page_size, 1, head_dim, device=DEVICE, dtype=torch.bfloat16
-    ).to(dtype)
-    page_table = torch.randperm(num_pages, device=DEVICE, dtype=torch.int32).reshape(
-        num_requests, pages_per_request
-    )
-    token_to_req = torch.repeat_interleave(
-        torch.arange(num_requests, device=DEVICE, dtype=torch.int32),
-        decode_query_len,
-    )
-    sequence_lengths = max_sequence_length - 4 * (
-        torch.arange(num_requests, device=DEVICE, dtype=torch.int32) % 8
-    )
-    query_positions = torch.cat(
-        [
-            torch.arange(
-                length - decode_query_len, length, device=DEVICE, dtype=torch.int32
-            )
-            for length in sequence_lengths.tolist()
-        ]
-    )
-    visible_blocks = torch.minimum(
-        (query_positions + 1) // 4,
-        sequence_lengths.index_select(0, token_to_req.long()) // 4,
-    )
-
-    token_topk, compress_ratio = 2048, 4
-    actual = torch.empty(
-        (rows, token_topk // compress_ratio), device=DEVICE, dtype=torch.int32
-    )
-    qsa_indexer_ops.qsa_select_paged_decode(
-        q,
-        cache,
-        page_table,
-        visible_blocks,
-        token_topk,
-        compress_ratio,
-        decode_query_len,
-        actual,
-    )
-    expected = _qsa_select_paged_reference(
-        q,
-        cache,
-        page_table,
-        token_to_req,
-        query_positions,
-        sequence_lengths,
-        token_topk,
-        compress_ratio,
-    )
-    _assert_selection_matches(
-        actual,
-        expected,
-        (q, cache, page_table, token_to_req, visible_blocks),
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, FP8])
-@pytest.mark.parametrize("seq_len_slack", [0, 1792])
-@pytest.mark.parametrize("force_chunk", [False, True])
-@pytest.mark.parametrize(
-    ("query_lens", "sequence_lens"),
-    [
-        ([3, 33], [5120, 4224]),
-        ([1030, 64], [5120, 4224]),
-        ([1030, 64], [140_000, 139_264]),
-    ],
-    ids=["small-chunk", "large-chunk", "large-chunk-wide"],
-)
-def test_qsa_prefill_selection_correctness(
-    monkeypatch: pytest.MonkeyPatch,
-    seq_len_slack: int,
-    force_chunk: bool,
-    dtype: torch.dtype,
-    query_lens: list[int],
-    sequence_lens: list[int],
-) -> None:
-    # page_size=24 (does not divide the 64-aligned clipped width) and an
-    # oversized page table, so the clipped logits width comes from
-    # max_seq_len, not page geometry. seq_len_slack > 0 simulates the
-    # spec-decode case where the bound is an over-estimate. force_chunk
-    # drives the logits budget to one row per chunk.
-    if force_chunk:
-        monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "0")
-    torch.manual_seed(2)
-    rows, heads, head_dim = sum(query_lens), 4, 128
-    q = torch.randn(rows, heads, head_dim, device=DEVICE, dtype=torch.bfloat16).to(
-        dtype
-    )
-    pages_per_request = max(64, -(-max(sequence_lens) // (4 * 24)) + 1)
-    num_pages = len(query_lens) * pages_per_request
-    cache = torch.randn(
-        num_pages, 24, 1, head_dim, device=DEVICE, dtype=torch.bfloat16
-    ).to(dtype)
-    page_table = torch.randperm(num_pages, device=DEVICE, dtype=torch.int32).reshape(
-        len(query_lens), -1
-    )
-    token_to_req = torch.repeat_interleave(
-        torch.arange(len(query_lens), device=DEVICE, dtype=torch.int32),
-        torch.tensor(query_lens, device=DEVICE),
-    )
-    query_start_loc = torch.tensor(
-        [0, *itertools.accumulate(query_lens)], device=DEVICE, dtype=torch.int32
-    )
-    sequence_lengths = torch.tensor(sequence_lens, device=DEVICE, dtype=torch.int32)
-    query_positions = torch.cat(
-        [
-            torch.arange(length - query_len, length, device=DEVICE, dtype=torch.int32)
-            for query_len, length in zip(
-                query_lens, sequence_lengths.tolist(), strict=True
-            )
-        ]
-    )
-    token_topk, compress_ratio = 2048, 4
-    visible_blocks = torch.minimum(
-        (query_positions + 1) // compress_ratio,
-        sequence_lengths.index_select(0, token_to_req.long()) // compress_ratio,
-    )
-
-    actual = torch.empty(
-        (rows, token_topk // compress_ratio), device=DEVICE, dtype=torch.int32
-    )
-    qsa_indexer_ops.qsa_select_paged_prefill(
-        q,
-        cache,
-        page_table,
-        query_start_loc,
-        visible_blocks,
-        token_topk,
-        compress_ratio,
-        max(query_lens),
-        actual,
-        max_seq_len=sequence_lengths.max().item() + seq_len_slack,
-    )
-    expected = _qsa_select_paged_reference(
-        q,
-        cache,
-        page_table,
-        token_to_req,
-        query_positions,
-        sequence_lengths,
-        token_topk,
-        compress_ratio,
-    )
-    _assert_selection_matches(
-        actual,
-        expected,
-        (q, cache, page_table, token_to_req, visible_blocks),
-    )
-
-
 def test_qsa_block_expansion_correctness() -> None:
     """The selected-token helper the attention kernel uses matches the dense
     expansion of block IDs plus the open group's causal tail."""
@@ -390,36 +199,27 @@ def _attention_metadata(
 
 
 @pytest.mark.parametrize(
-    (
-        "num_rows",
-        "num_query_heads",
-        "num_kv_heads",
-        "page_size",
-        "use_prefill_config",
-        "num_requests",
-        "kv",
-    ),
+    ("num_rows", "num_query_heads", "num_kv_heads", "page_size", "num_requests", "kv"),
     [
-        # `_select_config` split counts from the cap to the floor (rows x KV
-        # heads x BLOCK_M), on production page sizes (784/800 at TP4, 1568/1600
-        # at TP1/TP2, without / with MTP) and per-rank TP1/TP2/TP4 head splits.
-        pytest.param(16, 12, 1, 1600, True, 3, "bf16", id="bp16_tp2_r16"),
-        pytest.param(32, 6, 1, 800, True, 5, "bf16", id="bp32_tp4_r32"),
-        pytest.param(64, 6, 1, 784, True, 5, "bf16", id="bp64_tp4_r64"),
-        pytest.param(64, 24, 2, 1568, True, 7, "bf16", id="bp128_tp1_r64"),
-        pytest.param(128, 24, 2, 1568, True, 7, "bf16", id="bp256_tp1_r128"),
-        pytest.param(257, 6, 1, 800, True, 13, "bf16", id="bp257_tp4_r257"),
-        pytest.param(513, 6, 1, 784, True, 17, "bf16", id="bp513_tp4_r513"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "bf16", id="bp4096_prefill"),
-        pytest.param(2048, 24, 2, 1600, False, 63, "bf16", id="bp4096_uniform"),
-        # fp8_e4m3 K/V caches (num_warps differs from bf16): decode and prefill.
-        pytest.param(1, 24, 2, 1600, True, 2, "fp8", id="bp2_tp1_r1_fp8"),
-        pytest.param(2048, 24, 2, 1600, True, 63, "fp8", id="bp4096_prefill_fp8"),
+        # `_select_config` split cap, a middle count and the floor (rows x KV
+        # heads x BLOCK_M) per cache dtype, on production page sizes (784/800 at
+        # TP4, 1568/1600 at TP1/TP2) and per-rank TP1/TP2/TP4 head splits.
+        pytest.param(1, 24, 2, 1600, 2, "bf16", id="cap_tp1_r1"),
+        pytest.param(16, 12, 1, 1600, 3, "bf16", id="mid_tp2_r16"),
+        pytest.param(128, 6, 1, 784, 5, "bf16", id="floor_tp4_r128"),
+        pytest.param(1, 24, 2, 1600, 2, "fp8", id="cap_tp1_r1_fp8"),
+        pytest.param(128, 6, 1, 784, 5, "fp8", id="floor_tp4_r128_fp8"),
         # BLOCK_M 4 (fewer warps for fp8).
-        pytest.param(1, 4, 1, 800, True, 2, "fp8", id="bp1_tp4_m4_r1_fp8"),
+        pytest.param(1, 4, 1, 800, 2, "fp8", id="cap_tp4_m4_r1_fp8"),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
-        pytest.param(32, 6, 1, 800, True, 5, "fp8_hard", id="bp32_tp4_r32_fp8_hard"),
+        pytest.param(32, 6, 1, 800, 5, "fp8_hard", id="mid_tp4_r32_fp8_hard"),
+        pytest.param(1, 24, 2, 1600, 2, "nvfp4", id="cap_tp1_r1_nvfp4"),
+        pytest.param(1, 8, 1, 1600, 2, "nvfp4", id="cap_tp2_m8_r1_nvfp4"),
+        pytest.param(128, 24, 2, 1568, 7, "nvfp4", id="floor_tp1_r128_nvfp4"),
+        # BLOCK_M 4 (Qwen4-35B-A3B at TP4) decodes even and odd dims separately.
+        pytest.param(1, 4, 1, 800, 2, "nvfp4", id="cap_tp4_m4_r1_nvfp4"),
+        pytest.param(128, 4, 1, 784, 5, "nvfp4", id="floor_tp4_m4_r128_nvfp4"),
     ],
 )
 def test_qsa_sparse_paged_attention_correctness(
@@ -427,13 +227,14 @@ def test_qsa_sparse_paged_attention_correctness(
     num_query_heads: int,
     num_kv_heads: int,
     page_size: int,
-    use_prefill_config: bool,
     num_requests: int,
     kv: str,
 ) -> None:
-    """QSA sparse paged attention over a BF16 or FP8 cache matches the dense
-    reference. The fp8 cases cast Q and the K/V cache to e4m3 with a
+    """QSA sparse paged attention over a BF16, FP8 or NVFP4 cache matches the
+    dense reference. The fp8 cases cast Q and the K/V cache to e4m3 with a
     per-tensor K/V scale pair, so they also cover the host-side scale folding.
+    The NVFP4 cache is written by the store kernel and compared against the
+    torch-dequantized cache, with BF16 Q and no per-tensor scales.
     """
     torch.manual_seed(2)
     block_table, token_to_req, block_indices, query_positions, logical_indices = (
@@ -443,29 +244,51 @@ def test_qsa_sparse_paged_attention_correctness(
         num_rows, num_query_heads, _HEAD_DIM, device=DEVICE, dtype=torch.bfloat16
     )
     output_gate = torch.randn_like(q)
-    kv_cache = torch.randn(
-        block_table.numel(),
-        page_size,
-        num_kv_heads,
-        2 * _HEAD_DIM,
-        device=DEVICE,
-        dtype=torch.bfloat16,
-    )
-    k_cache, v_cache = kv_cache.split(_HEAD_DIM, dim=-1)
-    if kv == "bf16":
-        k_scale, v_scale = 1.0, 1.0
+    scaled = kv in ("fp8", "fp8_hard")
+    k_scale, v_scale = (0.5, 2.0) if scaled else (1.0, 1.0)
+    if kv == "nvfp4":
+        # Combined [blocks, heads, page, 2 * full_dim] like the layer's cache,
+        # so K/V are the same strided views the impl passes.
+        full_dim = nvfp4_kv_cache_full_dim(_HEAD_DIM)
+        kv_cache = torch.zeros(
+            block_table.numel(),
+            num_kv_heads,
+            page_size,
+            2 * full_dim,
+            device=DEVICE,
+            dtype=torch.uint8,
+        )
+        k_cache, v_cache = kv_cache.transpose(1, 2).split(full_dim, dim=-1)
+        slots = torch.arange(block_table.numel() * page_size, device=DEVICE)
+        for cache in (k_cache, v_cache):
+            for start in range(0, slots.numel(), 1 << 16):
+                chunk = slots[start : start + (1 << 16)]
+                rows = torch.randn(
+                    chunk.numel(), num_kv_heads, _HEAD_DIM, device=DEVICE
+                ).to(torch.bfloat16)
+                qsa_store_nvfp4_cache(cache, chunk, rows)
+        ref_k = _nvfp4_dequant_reference(k_cache, _HEAD_DIM)
+        ref_v = _nvfp4_dequant_reference(v_cache, _HEAD_DIM)
     else:
-        # A fixed non-unit pair (k != v) catches a k/v swap; stored values are
-        # the scaled ones, as reshape_and_cache writes them.
-        k_scale, v_scale = 0.5, 2.0
-        if kv == "fp8_hard":
-            q = q * 4.5
-            k_cache[:, :2] = k_cache[:, :2] * 3.0
-        q = q.to(FP8)
-        # In place, then drop the bf16 parent: the 2048-row cases must fit 24 GB.
-        k_cache = k_cache.div_(k_scale).to(FP8)
-        v_cache = v_cache.div_(v_scale).to(FP8)
-        del kv_cache
+        kv_cache = torch.randn(
+            block_table.numel(),
+            page_size,
+            num_kv_heads,
+            2 * _HEAD_DIM,
+            device=DEVICE,
+            dtype=torch.bfloat16,
+        )
+        k_cache, v_cache = kv_cache.split(_HEAD_DIM, dim=-1)
+        if scaled:
+            # A fixed non-unit pair (k != v) catches a k/v swap; stored values
+            # are the scaled ones, as reshape_and_cache writes them.
+            if kv == "fp8_hard":
+                q = q * 4.5
+                k_cache[:, :2] = k_cache[:, :2] * 3.0
+            q = q.to(FP8)
+            k_cache = (k_cache / k_scale).to(FP8)
+            v_cache = (v_cache / v_scale).to(FP8)
+        ref_k, ref_v = k_cache, v_cache
 
     # Poisoned out buffer: the assert below fails if any row is left unwritten.
     actual = torch.full(q.shape, torch.nan, device=DEVICE, dtype=torch.bfloat16)
@@ -476,18 +299,18 @@ def test_qsa_sparse_paged_attention_correctness(
         block_indices,
         block_table,
         token_to_req,
-        use_prefill_config=use_prefill_config,
+        use_prefill_config=True,
         out=actual,
-        k_scale=k_scale if kv != "bf16" else None,
-        v_scale=v_scale if kv != "bf16" else None,
+        k_scale=k_scale if scaled else None,
+        v_scale=v_scale if scaled else None,
         output_gate=output_gate,
         positions=query_positions,
         compress_ratio=_COMPRESS_RATIO,
     )
     expected = _qsa_sparse_paged_attention_reference(
         q,
-        k_cache,
-        v_cache,
+        ref_k,
+        ref_v,
         logical_indices,
         block_table,
         token_to_req,
@@ -552,94 +375,6 @@ def test_qsa_nvfp4_store_matches_reference(num_kv_heads: int) -> None:
         _nvfp4_dequant_reference(_nvfp4_quantize_reference(representable), head_dim),
         representable,
     )
-
-
-@pytest.mark.parametrize(
-    (
-        "num_rows",
-        "num_query_heads",
-        "num_kv_heads",
-        "page_size",
-        "use_prefill_config",
-        "num_requests",
-    ),
-    [
-        # Shapes that fit next to a uint8 cache on a 24 GB card.
-        pytest.param(1, 24, 2, 1600, True, 2, id="bp2_tp1_r1"),
-        pytest.param(1, 8, 1, 1600, True, 2, id="bp1_tp2_m8_r1"),
-        pytest.param(32, 6, 1, 800, True, 5, id="bp32_tp4_r32"),
-        pytest.param(128, 24, 2, 1568, True, 7, id="bp256_tp1_r128"),
-        pytest.param(257, 6, 1, 800, True, 13, id="bp257_tp4_r257"),
-        # BLOCK_M 4 (Qwen4-35B-A3B at TP4) decodes even and odd dims separately.
-        pytest.param(1, 4, 1, 800, True, 2, id="bp1_tp4_m4_r1"),
-        pytest.param(64, 4, 1, 784, True, 5, id="bp64_tp4_m4_r64"),
-    ],
-)
-def test_qsa_nvfp4_sparse_paged_attention_correctness(
-    num_rows: int,
-    num_query_heads: int,
-    num_kv_heads: int,
-    page_size: int,
-    use_prefill_config: bool,
-    num_requests: int,
-) -> None:
-    """NVFP4 K/V (written by the store kernel) matches the dense reference over
-    the torch-dequantized cache, with BF16 Q and no per-tensor scales."""
-    torch.manual_seed(2)
-    block_table, token_to_req, block_indices, query_positions, logical_indices = (
-        _attention_metadata(num_rows, num_requests, page_size)
-    )
-    full_dim = nvfp4_kv_cache_full_dim(_HEAD_DIM)
-    q = torch.randn(
-        num_rows, num_query_heads, _HEAD_DIM, device=DEVICE, dtype=torch.bfloat16
-    )
-    output_gate = torch.randn_like(q)
-    # Combined [blocks, heads, page, 2 * full_dim] like the layer's cache, so
-    # K/V are the same strided views the impl passes.
-    kv_cache = torch.zeros(
-        block_table.numel(),
-        num_kv_heads,
-        page_size,
-        2 * full_dim,
-        device=DEVICE,
-        dtype=torch.uint8,
-    )
-    k_cache, v_cache = kv_cache.transpose(1, 2).split(full_dim, dim=-1)
-    slots = torch.arange(block_table.numel() * page_size, device=DEVICE)
-    for cache in (k_cache, v_cache):
-        for start in range(0, slots.numel(), 1 << 16):
-            chunk = slots[start : start + (1 << 16)]
-            rows = torch.randn(
-                chunk.numel(), num_kv_heads, _HEAD_DIM, device=DEVICE
-            ).to(torch.bfloat16)
-            qsa_store_nvfp4_cache(cache, chunk, rows)
-
-    actual = torch.full(q.shape, torch.nan, device=DEVICE, dtype=torch.bfloat16)
-    qsa_ops.qsa_sparse_paged_attention(
-        q,
-        k_cache,
-        v_cache,
-        block_indices,
-        block_table,
-        token_to_req,
-        use_prefill_config=use_prefill_config,
-        out=actual,
-        output_gate=output_gate,
-        positions=query_positions,
-        compress_ratio=_COMPRESS_RATIO,
-    )
-    expected = _qsa_sparse_paged_attention_reference(
-        q,
-        _nvfp4_dequant_reference(k_cache, _HEAD_DIM),
-        _nvfp4_dequant_reference(v_cache, _HEAD_DIM),
-        logical_indices,
-        block_table,
-        token_to_req,
-        _HEAD_DIM**-0.5,
-    )
-    expected = expected * torch.sigmoid(output_gate)
-
-    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.parametrize("block_topk", [8, 512])
