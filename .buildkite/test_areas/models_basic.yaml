@@ -99,6 +99,7 @@ steps:
   - tests/models/test_muse_spark_rocm_drafter.py
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
+  - tests/models/hy_v4_flash/
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -126,6 +127,8 @@ steps:
       tests/models/test_muse_spark_rocm_drafter.py
       tests/models/hy_v4/test_dfly_config.py
       tests/models/hy_v4/test_hy_v4_mrope.py
+      tests/models/hy_v4_flash/test_sm120_sink.py
+      tests/models/hy_v4_flash/test_sm120_sink_gpu.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
@@ -388,6 +391,7 @@ steps:
       source_file_dependencies:
       - vllm/models/kimi_k3/
       - vllm/model_executor/layers/mamba/gdn/kimi_gdn_linear_attn.py
+      - vllm/model_executor/layers/mamba/ops/gather_initial_states.py
       - tests/models/kimi_k3/
       - vllm/platforms/rocm.py
       commands:
@@ -591,6 +595,24 @@ steps:
       - tests/models/qwen4_exp/test_hc_ops_amd.py
       commands:
       - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
+
+- label: ":nvidia: (DGX Spark) Qwen4 Exp NVFP4 KV SM12"
+  key: qwen4-exp-nvfp4-sm12
+  timeout_in_minutes: 20
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+  - vllm/models/qwen4_exp/nvidia/qsa.py
+  - tests/models/qwen4_exp/test_qsa_reference.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py -k nvfp4_triton
 
 - label: ":amd: (MI300) Qwen4 Exp"
   key: qwen4-exp-unit-tests-mi300

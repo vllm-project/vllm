@@ -159,6 +159,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # HYV4 also runs without torch.compile, preserving runtime-shape
         # kernel selection during graph capture.
         # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
+        # GLM DSA benefits from breakable CUDA graphs on ROCm.
         return (
             frozenset(
                 {
@@ -166,6 +167,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
                     "HYV4MTPModel",
+                    "GlmMoeDsaForCausalLM",
+                    "DeepseekV32MTPModel",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -1326,13 +1329,14 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
+        # DCP shards only the KV cache: every DCP rank routes the full batch, and
+        # rows are keyed by logical token position and DCP-scaled block hashes.
+        # PCP shards the tokens themselves, which the capturer cannot restore.
+        if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
-                "context parallelism (DCP/PCP > 1)."
+                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "does not gather PCP-sharded token rows."
             )
 
     def _verify_direct_reload_compat(self) -> None:
@@ -1770,6 +1774,7 @@ class VllmConfig:
                     "supported for MLA models."
                 )
         if self.lora_config is not None:
+            self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
             self.lora_config.verify_with_model_config(self.model_config)
 
