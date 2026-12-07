@@ -8,6 +8,8 @@ import gc
 import os
 import threading
 import time
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -103,7 +105,7 @@ class SaveHold:
         self.entered = threading.Event()
         self.wait_returned = threading.Event()
         # Read right after the held save, before a later save can rewrite the pages.
-        self.after_held = None
+        self.after_held: Callable[[], Any] | None = None
         self.snapshot = None
         # Save tasks taken off the queue and not finished yet.
         self.in_flight = 0
@@ -126,6 +128,7 @@ class SaveHold:
                     hold.holding = False
                     hold.wait_returned.wait(GATHER_DELAY_S)
                     result = handle_save_task(manager, task)
+                    assert hold.after_held is not None
                     hold.snapshot = hold.after_held()
                     return result
                 return handle_save_task(manager, task)
@@ -213,6 +216,43 @@ def _hf3fs_llm(tmp_path) -> LLM:
         )
 
 
+def _engine_parts(llm: LLM) -> tuple[Any, Any, Any]:
+    """Return the in-process scheduler, the worker's HF3FS connector and its manager.
+
+    The engine core runs in this process, so both connector roles are reachable
+    here.
+    Their public types do not declare these attributes.
+    """
+    engine_core: Any = llm.llm_engine.engine_core
+    worker: Any = get_kv_transfer_group()
+    return engine_core.engine_core.scheduler, worker, worker._async_manager
+
+
+class WatchedStream(torch.Stream):
+    """A save stream whose synchronize the test can watch or make fail.
+
+    The manager creates a generic torch.Stream, whose methods can't be patched.
+    """
+
+    synced: threading.Event
+    fail_sync: bool
+
+    def synchronize(self) -> None:
+        if self.fail_sync:
+            raise RuntimeError("injected sync failure")
+        super().synchronize()
+        self.synced.set()
+
+
+def _watch_save_stream(manager: Any) -> WatchedStream:
+    """Swap the manager's save stream for a watched one on the same device."""
+    stream = WatchedStream(device=manager._device)
+    stream.synced = threading.Event()
+    stream.fail_sync = False
+    manager._save_stream = stream
+    return stream
+
+
 def _shutdown(llm: LLM, connectors: list) -> None:
     for connector in connectors:
         atexit.unregister(connector.close)
@@ -226,9 +266,7 @@ class TestHF3FSPreemptionEndToEnd:
     def test_preempted_request_saves_its_own_kv(self, tmp_path, in_process_metadata):
         metadata = in_process_metadata
         llm = _hf3fs_llm(tmp_path)
-        scheduler = llm.llm_engine.engine_core.engine_core.scheduler
-        worker = get_kv_transfer_group()
-        manager = worker._async_manager
+        scheduler, worker, manager = _engine_parts(llm)
         connectors = [scheduler.connector, worker]
         target, other = _prompt("Target"), _prompt("Other")
         target_ids = llm.get_tokenizer().encode(target)
@@ -240,7 +278,7 @@ class TestHF3FSPreemptionEndToEnd:
         hold.after_held = functools.partial(
             _read_pages, worker, metadata, target_hashes
         )
-        seen = {
+        seen: dict[str, Any] = {
             "preempted": False,
             "target_id": None,
             "reused": set(),
@@ -295,7 +333,7 @@ class TestHF3FSPreemptionEndToEnd:
             scheduler._preempt_request = record_preempt
             scheduler.update_from_output = release_after_reuse
             wait_for_gathers = getattr(manager, "wait_for_gathers", None)
-            save_gathers = getattr(manager, "_save_gathers", None)
+            save_gathers: Any = getattr(manager, "_save_gathers", None)
             if wait_for_gathers is not None:
 
                 def release_on_wait(request_ids):
@@ -364,15 +402,11 @@ class TestHF3FSPreemptionEndToEnd:
 
     def test_failed_gather_still_fences_its_reads(self, tmp_path, in_process_metadata):
         llm = _hf3fs_llm(tmp_path)
-        scheduler = llm.llm_engine.engine_core.engine_core.scheduler
-        worker = get_kv_transfer_group()
-        manager = worker._async_manager
+        scheduler, worker, manager = _engine_parts(llm)
         connectors = [scheduler.connector, worker]
         gather_or_scatter = worker._gather_or_scatter_kv_caches
-        stream_synchronize = torch.cuda.Stream.synchronize
-        save_stream = manager._save_stream
+        save_stream = _watch_save_stream(manager)
         injected = threading.Event()
-        save_stream_synced = threading.Event()
 
         def gather_one_block_then_fail(block_ids, buffers, direction):
             if direction != "gather":
@@ -381,35 +415,24 @@ class TestHF3FSPreemptionEndToEnd:
             injected.set()
             raise RuntimeError("injected gather failure")
 
-        def record_save_stream_sync(stream):
-            stream_synchronize(stream)
-            if stream is save_stream:
-                save_stream_synced.set()
-
-        def sync_fails(stream):
-            raise RuntimeError("injected sync failure")
-
         fail_gather = patch.object(
             worker, "_gather_or_scatter_kv_caches", gather_one_block_then_fail
         )
         try:
-            watch_sync = patch.object(
-                torch.cuda.Stream, "synchronize", record_save_stream_sync
-            )
-            with fail_gather, watch_sync:
+            with fail_gather:
                 failed = manager.submit_save_operation("failed", [0, 1], ["a", "b"])
                 manager.wait_for_gathers({"failed"})
                 assert injected.is_set(), "the gather failure was not injected"
                 # The partial gather was fenced before the wait returned.
-                assert save_stream_synced.is_set(), "the wait returned before the fence"
+                assert save_stream.synced.is_set(), "the wait returned before the fence"
             assert failed.result(timeout=60) is False
             # The save thread survives the failure and serves the next save.
             assert manager.submit_save_operation("next", [2], ["c"]).result(timeout=60)
 
             # Without a working sync, the reads can't be fenced, so reuse must stop.
             injected.clear()
-            fail_sync = patch.object(torch.cuda.Stream, "synchronize", sync_fails)
-            with fail_gather, fail_sync:
+            save_stream.fail_sync = True
+            with fail_gather:
                 unfenced = manager.submit_save_operation("unfenced", [3, 4], ["d", "e"])
                 assert unfenced.result(timeout=60) is False
                 assert injected.is_set(), "the gather failure was not injected"
