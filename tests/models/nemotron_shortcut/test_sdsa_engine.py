@@ -93,6 +93,12 @@ def run(path, index_topk, **kwargs) -> tuple[list, dict]:
     """Greedy outputs for PROMPTS at TP2, with SDSA (`index_topk`) or full
     attention (None), and the engine's metrics."""
     generate = kwargs.pop("generate", None)  # outputs of other prompts
+    # The two engines must batch the prompts alike: the random-weight model
+    # amplifies batch-dependent rounding past the tolerance. With prefix
+    # caching, prefill chunks end at the Mamba blocks, whose size differs
+    # between the SDSA model (block-outer KV cache) and the full attention
+    # one; and how requests share a step depends on when they arrive.
+    kwargs = {"enable_prefix_caching": False, "max_num_seqs": 1, **kwargs}
     with VllmRunner(
         str(path),
         trust_remote_code=True,  # the checkpoint's config is remote code
