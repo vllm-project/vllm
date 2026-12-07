@@ -5,8 +5,6 @@ use thiserror::Error;
 use thiserror_ext::{Construct, Macro};
 pub use vllm_text::ErrorKind;
 
-use crate::RendererSelection;
-
 pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Error, Construct, Macro)]
@@ -58,7 +56,15 @@ pub enum Error {
     #[error(
         "--chat-template is not supported by the `{renderer}` renderer; use --tokenizer-mode hf to render a Jinja chat template"
     )]
-    UnsupportedChatTemplateOption { renderer: RendererSelection },
+    UnsupportedChatTemplateOption { renderer: String },
+    #[error(
+        "unknown renderer `{name}` (expected one of: {})",
+        .available_names.join(", ")
+    )]
+    RendererUnavailableByName {
+        name: String,
+        available_names: Vec<String>,
+    },
     #[error("multimodal input is not supported by this chat renderer")]
     UnsupportedMultimodalRenderer,
     #[error("unsupported multimodal content: {0}")]
@@ -245,6 +251,7 @@ impl Error {
             Self::MissingChatTemplate
             | Self::ChatTemplate(_)
             | Self::UnsupportedChatTemplateOption { .. }
+            | Self::RendererUnavailableByName { .. }
             | Self::MultimodalModelUnsupported { .. }
             | Self::Multimodal(_)
             | Self::IncompatibleParserSelections { .. }
