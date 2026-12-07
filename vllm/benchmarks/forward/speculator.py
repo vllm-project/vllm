@@ -20,11 +20,6 @@ class DraftBench:
                 f"Drafter timing does not support {self.method!r}; "
                 "use --exclude-drafter for target-only timing."
             )
-        if runner.vllm_config.activation_monitor_config is not None:
-            raise ValueError(
-                "Drafter timing does not support activation monitors; "
-                "use --exclude-drafter for target-only timing."
-            )
 
     def prepare(self, input_batch, context):
         runner = self.runner
@@ -64,6 +59,7 @@ class DraftBench:
             hidden, aux = output
         else:
             hidden, aux = output, None
+        aux = runner._drafter_aux_hidden_states(aux)
         draft_hidden = get_drafter_hidden_states(runner.model, hidden)
         if runner.pcp_manager is not None and aux is not None:
             aux = [runner.pcp_manager.restore_hidden_states(states) for states in aux]

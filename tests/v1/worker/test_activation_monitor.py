@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import hashlib
 import json
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import huggingface_hub
@@ -976,24 +977,54 @@ def test_speculator_gets_no_aux_hidden_states_with_a_monitor(tmp_path):
     )
 
 
-def test_drafter_timing_rejects_a_monitor():
-    """`vllm bench forward` hands the drafter the decoder's aux hidden states
-    directly, so drafter timing rejects a monitor."""
+def test_drafter_timing_hands_the_drafter_what_the_runner_would(tmp_path):
+    """`vllm bench forward` routes the decoder's aux hidden states through the
+    runner's helper, so a monitor's taps never reach the timed drafter."""
     from vllm.benchmarks.forward.speculator import DraftBench
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        architecture="linear",
+        tap_ids=["layer.1.input"],
+    )
+    proposed = []
+    unused = SimpleNamespace(gpu=None)
     runner = SimpleNamespace(
-        speculator=None,
+        speculator=SimpleNamespace(propose=lambda *args, **_: proposed.append(args[4])),
         vllm_config=SimpleNamespace(
             speculative_config=SimpleNamespace(
                 method="mtp", uses_target_hidden_states=True
-            ),
-            activation_monitor_config=None,
+            )
         ),
+        activation_monitor=ActivationMonitorRunner(
+            load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+        ),
+        use_aux_hidden_state_outputs=True,
+        model=None,
+        pcp_manager=None,
+        draft_context=contextlib.nullcontext,
+        device=CPU,
+        dp_size=1,
+        req_states=SimpleNamespace(
+            last_sampled_tokens=torch.zeros(2), next_prefill_tokens=None
+        ),
+        sampler=SimpleNamespace(
+            sampling_states=SimpleNamespace(draft_temperature=unused, seeds=unused)
+        ),
+        num_speculative_steps=1,
     )
-    DraftBench(runner)
-    runner.vllm_config.activation_monitor_config = object()
-    with pytest.raises(ValueError, match="does not support activation monitors"):
-        DraftBench(runner)
+    runner._drafter_aux_hidden_states = MethodType(
+        GPUModelRunner._drafter_aux_hidden_states, runner
+    )
+    bench = DraftBench(runner)
+    bench.prepare(
+        SimpleNamespace(num_reqs=2, num_draft_tokens_per_req=None),
+        SimpleNamespace(attn_metadata=None, slot_mapping=None),
+    )
+    bench.propose((torch.randn(2, HIDDEN), [torch.randn(2, HIDDEN)]))
+    assert proposed == [None]
 
 
 def _speculative_config(tmp_path, method, **kwargs):
