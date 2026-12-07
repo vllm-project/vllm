@@ -1521,7 +1521,7 @@ async fn responses_store_dependent_features_are_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_render_matches_the_prompt_responses_prefills() {
-    let backend = anthropic::hf_chat_backend(anthropic::REASONING_TEMPLATE).await;
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
     let body = json!({"max_output_tokens": 2048, "stream": true,
         "instructions": "Be precise.",
         "reasoning": {"effort": "high"},
