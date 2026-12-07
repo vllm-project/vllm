@@ -173,6 +173,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "qwen3_engine_reasoning_parser",
         "Qwen3ParserReasoningAdapter",
     ),
+    "qwen4": (
+        "qwen4_engine_reasoning_parser",
+        "Qwen4ParserReasoningAdapter",
+    ),
     "ripple": (
         "ripple_engine_reasoning_parser",
         "RippleParserReasoningAdapter",
