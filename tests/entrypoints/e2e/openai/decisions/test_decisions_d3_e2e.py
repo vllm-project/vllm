@@ -17,14 +17,21 @@ def d3_server():
         yield remote_server
 
 
-def test_d3_decisions_match_systemone(d3_server):
+@pytest.mark.parametrize(
+    "input,state",
+    [
+        ("The order arrived damaged and the customer has a receipt.",) * 2,
+        ("", ""),
+        ([], ""),
+    ],
+)
+def test_d3_decisions_match_systemone(d3_server, input, state):
     """A classify model answers /v1/decisions with the /v1/systemone read."""
-    text = "The order arrived damaged and the customer has a receipt."
     decision = requests.post(
         d3_server.url_for("v1/decisions"),
         json={
             "model": MODEL_NAME,
-            "input": text,
+            "input": input,
             "questions": [
                 {"type": "predicate", "instructions": "Is there a receipt?"},
                 {
@@ -39,7 +46,7 @@ def test_d3_decisions_match_systemone(d3_server):
         d3_server.url_for("v1/systemone"),
         json={
             "model": MODEL_NAME,
-            "state": text,
+            "state": state,
             "questions": {
                 "receipt": {"type": "noul", "instructions": "Is there a receipt?"},
                 "urgency": {
