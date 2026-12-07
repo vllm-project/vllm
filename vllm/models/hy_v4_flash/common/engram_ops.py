@@ -7,13 +7,16 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit(do_not_specialize=["hashes_stride", "vocab_start", "vocab_end"])
+@triton.jit(
+    do_not_specialize=["num_tokens", "hashes_stride", "vocab_start", "vocab_end"]
+)
 def _lookup_norm_kernel(
     table_ptr,
     scales_ptr,
     hashes_ptr,
     gamma_ptr,
     out_ptr,
+    num_tokens,
     hashes_stride,
     vocab_start,
     vocab_end,
@@ -24,28 +27,31 @@ def _lookup_norm_kernel(
     BLOCK_D: tl.constexpr,
     HAS_SCALES: tl.constexpr,
 ):
-    token = tl.program_id(0).to(tl.int64)
     heads = tl.arange(0, BLOCK_H)[:, None]
     lanes = tl.arange(0, BLOCK_D)[None, :]
     head_mask = heads < HEADS
     mask = head_mask & (lanes < DIM)
-
-    bucket = tl.load(
-        hashes_ptr + token * hashes_stride + heads, mask=head_mask, other=-1
-    ).to(tl.int64)
-    found = head_mask & (bucket >= vocab_start) & (bucket < vocab_end)
-    row = tl.where(found, bucket - vocab_start, 0)
-    x = tl.load(table_ptr + row * DIM + lanes, mask=mask & found, other=0.0)
-    x = x.to(tl.float32)
-    if HAS_SCALES:
-        x *= tl.load(scales_ptr + row, mask=found, other=0.0).to(tl.float32)
-    rstd = tl.rsqrt(tl.sum(x * x, axis=1) / DIM + eps)[:, None]
-    gamma = tl.load(gamma_ptr + heads * DIM + lanes, mask=mask, other=0.0)
-    tl.store(
-        out_ptr + (token * HEADS + heads) * DIM + lanes,
-        (x * rstd * gamma.to(tl.float32)).to(out_ptr.dtype.element_ty),
-        mask=mask,
+    gamma = tl.load(gamma_ptr + heads * DIM + lanes, mask=mask, other=0.0).to(
+        tl.float32
     )
+
+    for token_idx in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
+        token = tl.cast(token_idx, tl.int64)
+        bucket = tl.load(
+            hashes_ptr + token * hashes_stride + heads, mask=head_mask, other=-1
+        ).to(tl.int64)
+        found = head_mask & (bucket >= vocab_start) & (bucket < vocab_end)
+        row = tl.where(found, bucket - vocab_start, 0)
+        x = tl.load(table_ptr + row * DIM + lanes, mask=mask & found, other=0.0)
+        x = x.to(tl.float32)
+        if HAS_SCALES:
+            x *= tl.load(scales_ptr + row, mask=found, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=1) / DIM + eps)[:, None]
+        tl.store(
+            out_ptr + (token * HEADS + heads) * DIM + lanes,
+            (x * rstd * gamma).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
 
 def lookup_norm(
@@ -57,6 +63,7 @@ def lookup_norm(
     gamma: torch.Tensor,
     dtype: torch.dtype,
     out: torch.Tensor | None = None,
+    max_grid: int | None = None,
 ) -> torch.Tensor:
     """Gather, dequantize and RMS-normalize Engram table rows per head.
 
@@ -74,6 +81,8 @@ def lookup_norm(
         dtype: output dtype.
         out: Optional pre-allocated contiguous `[T, heads * dim]` output buffer
             of `dtype` (e.g. persistent staging storage for async prefetch).
+        max_grid: Optional cap on launched CTAs so background prefetch leaves
+            SMs available for concurrent main-stream work.
 
     Returns:
         `[T, heads * dim]` normalized rows.
@@ -90,12 +99,18 @@ def lookup_norm(
         assert out.dtype == dtype and out.is_contiguous()
     if num_tokens == 0 or heads == 0:
         return out.zero_()
-    _lookup_norm_kernel[(num_tokens,)](
+    if max_grid is not None:
+        assert max_grid > 0
+        grid = min(num_tokens, max_grid)
+    else:
+        grid = num_tokens
+    _lookup_norm_kernel[(grid,)](
         table,
         table if scales is None else scales,
         hashes,
         gamma,
         out,
+        num_tokens,
         hashes.stride(0),
         vocab_start,
         vocab_end,

@@ -125,9 +125,17 @@ def _patch_cpu_engram_env(
     monkeypatch.setattr(torch, "empty", _cpu_empty)
 
     def _fake_lookup_norm(
-        table, scales, hashes, vocab_start, vocab_end, gamma, dtype, out=None
+        table,
+        scales,
+        hashes,
+        vocab_start,
+        vocab_end,
+        gamma,
+        dtype,
+        out=None,
+        max_grid=None,
     ):
-        log.append(("lookup_norm", active["stream"].name, out is not None))
+        log.append(("lookup_norm", active["stream"].name, out is not None, max_grid))
         num_tokens, heads = hashes.shape
         dim = table.shape[1]
         res = (
@@ -255,11 +263,12 @@ def test_flash_engram_prefetch_stream_ordering_and_parity(
     # Inline reference (direct call without prepare_embeddings).
     inline_out = engram(hidden, hashes)
     assert log == [
-        ("lookup_norm", "main", False),
+        ("lookup_norm", "main", False, None),
         ("gated_update", "main"),
     ]
 
-    # Prefetched path.
+    # Prefetched path passes the background SM grid cap through to lookup_norm.
+    engram._prefetch_max_grid = 39
     log.clear()
     staged = engram.prepare_embeddings(hashes, hidden.dtype)
     assert staged is not None
@@ -275,7 +284,7 @@ def test_flash_engram_prefetch_stream_ordering_and_parity(
         ("wait_stream", "prefetch", "main"),
         ("record_stream", "prefetch"),
         ("enter_stream", "prefetch"),
-        ("lookup_norm", "prefetch", True),
+        ("lookup_norm", "prefetch", True, 39),
         ("record_event", "ev1", "prefetch"),
         ("decoder_layer_compute", "main"),
         ("wait_event", "main", "ev1"),
@@ -348,11 +357,53 @@ def test_flash_engram_prefetch_uses_breakable_cudagraph_eager_breaks(
         ("wait_stream", "prefetch", "main"),
         ("record_stream", "prefetch"),
         ("enter_stream", "prefetch"),
-        ("lookup_norm", "prefetch", True),
+        ("lookup_norm", "prefetch", True, None),
         ("record_event", "ev1", "prefetch"),
         ("replayed_graph_segment", "main"),
         ("wait_event", "main", "ev1"),
     ]
+
+
+def test_lookup_norm_max_grid_caps_launch_grid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.models.hy_v4_flash.common import engram_ops
+
+    launched: list[tuple[tuple[int, ...], int]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                # 6th positional arg is num_tokens.
+                launched.append((grid, args[5]))
+
+            return _launch
+
+    monkeypatch.setattr(engram_ops, "_lookup_norm_kernel", _FakeKernel())
+    monkeypatch.setattr(
+        engram_ops.triton,
+        "next_power_of_2",
+        lambda n: 1 << (n - 1).bit_length(),
+        raising=False,
+    )
+
+    table = torch.zeros(32, 16, dtype=torch.bfloat16)
+    hashes = torch.zeros(10, 4, dtype=torch.int32)
+    gamma = torch.ones(4, 16, dtype=torch.bfloat16)
+
+    engram_ops.lookup_norm(table, None, hashes, 0, 32, gamma, torch.bfloat16)
+    engram_ops.lookup_norm(
+        table, None, hashes, 0, 32, gamma, torch.bfloat16, max_grid=4
+    )
+    engram_ops.lookup_norm(
+        table, None, hashes, 0, 32, gamma, torch.bfloat16, max_grid=64
+    )
+    assert launched == [((10,), 10), ((4,), 10), ((10,), 10)]
+
+    with pytest.raises(AssertionError):
+        engram_ops.lookup_norm(
+            table, None, hashes, 0, 32, gamma, torch.bfloat16, max_grid=0
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
@@ -368,3 +419,27 @@ def test_lookup_norm_out_buffer_matches_allocated_cuda() -> None:
     out = lookup_norm(table, None, hashes, 0, 64, gamma, torch.bfloat16, out=buf[:16])
     assert out.data_ptr() == buf.data_ptr()
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # Persistent grid-stride path (max_grid < num_tokens, non-divisible).
+    capped = lookup_norm(
+        table, None, hashes, 0, 64, gamma, torch.bfloat16, out=buf[:16], max_grid=3
+    )
+    assert capped.data_ptr() == buf.data_ptr()
+    torch.testing.assert_close(capped, ref, rtol=0, atol=0)
+
+    # FP8 table + scales with capped persistent grid.
+    fp8_table = (torch.randn(64, 32, device="cuda") * 20).to(torch.float8_e4m3fn)
+    scales = (torch.rand(64, device="cuda") * 0.05).bfloat16()
+    ref_fp8 = lookup_norm(fp8_table, scales, hashes, 0, 64, gamma, torch.bfloat16)
+    capped_fp8 = lookup_norm(
+        fp8_table,
+        scales,
+        hashes,
+        0,
+        64,
+        gamma,
+        torch.bfloat16,
+        out=buf[:16],
+        max_grid=3,
+    )
+    torch.testing.assert_close(capped_fp8, ref_fp8, rtol=0, atol=0)

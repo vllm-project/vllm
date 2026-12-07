@@ -382,6 +382,7 @@ class FlashEngram(nn.Module):
         self.register_buffer("staged_rows", None, persistent=False)
         self._prefetch_stream: torch.cuda.Stream | None = None
         self._prefetch_done: torch.cuda.Event | None = None
+        self._prefetch_max_grid: int | None = None
         if storage.cpu_offload and prefetch_stream is not None:
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             # Persistent storage keeps lookup addresses stable across graph replays.
@@ -396,6 +397,11 @@ class FlashEngram(nn.Module):
             )
             self._prefetch_stream = prefetch_stream
             self._prefetch_done = torch.cuda.Event()
+            if self.proj_weight.device.type == "cuda":
+                num_sms = torch.cuda.get_device_properties(
+                    self.proj_weight.device
+                ).multi_processor_count
+                self._prefetch_max_grid = max(1, num_sms // 2)
 
     def load_weight(
         self, name: str, value: torch.Tensor
@@ -493,6 +499,7 @@ class FlashEngram(nn.Module):
                 self.lookup_norm_weight,
                 rows.dtype,
                 out=rows,
+                max_grid=self._prefetch_max_grid,
             )
         self._prefetch_done.record(stream)
 
