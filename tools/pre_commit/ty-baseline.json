@@ -1499,88 +1499,6 @@
         "lineCount": 1
       }
     ],
-    "tests/models/test_dsv41_mono_decode.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 17,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 25,
-        "lineCount": 1
-      }
-    ],
-    "tests/models/test_dsv41_mono_layers.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 16,
-        "endColumn": 33,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 34,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 34,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 22,
-        "endColumn": 37,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 12,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 15,
-        "endColumn": 24,
-        "lineCount": 1
-      }
-    ],
     "tests/models/test_dsv4_mono_decode.py": [
       {
         "rule": "missing-attribute",
@@ -15962,6 +15880,88 @@
         "rule": "missing-module-member",
         "startColumn": 18,
         "endColumn": 29,
+        "lineCount": 1
+      }
+    ],
+    "tests/models/deepseek_v41/amd/mono/test_dsv41_mono_decode.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 20,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 17,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 25,
+        "lineCount": 1
+      }
+    ],
+    "tests/models/deepseek_v41/amd/mono/test_dsv41_mono_layers.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 16,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 34,
+        "endColumn": 50,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 34,
+        "endColumn": 50,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 22,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 15,
+        "endColumn": 24,
         "lineCount": 1
       }
     ]
