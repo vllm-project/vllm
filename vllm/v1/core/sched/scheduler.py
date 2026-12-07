@@ -815,6 +815,7 @@ class Scheduler(SchedulerInterface):
         )
 
         # First, schedule the RUNNING requests.
+        encoder_cache = self.encoder_cache_manager
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -881,12 +882,10 @@ class Scheduler(SchedulerInterface):
             )
             evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
-            cached_input_ids_before: set[int] | None = None
+            cached_before = None
             if request.has_encoder_inputs:
                 if num_new_tokens > 0 and not self.is_encoder_decoder:
-                    cached_input_ids_before = (
-                        self.encoder_cache_manager.get_cached_input_ids(request).copy()
-                    )
+                    cached_before = encoder_cache.get_cached_input_ids(request).copy()
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -910,13 +909,11 @@ class Scheduler(SchedulerInterface):
             )
 
             if num_new_tokens == 0:
-                if cached_input_ids_before is not None:
+                if cached_before is not None:
                     # Undo this step's hits while retaining prior chunks' references.
-                    cached_input_ids = self.encoder_cache_manager.get_cached_input_ids(
-                        request
-                    )
-                    for input_id in cached_input_ids - cached_input_ids_before:
-                        self.encoder_cache_manager.free_encoder_input(request, input_id)
+                    cached_now = encoder_cache.get_cached_input_ids(request)
+                    for input_id in cached_now - cached_before:
+                        encoder_cache.free_encoder_input(request, input_id)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
