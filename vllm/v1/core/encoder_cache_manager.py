@@ -231,18 +231,6 @@ class EncoderCacheManager:
         self._add_cached_input_id(request.request_id, input_id, mm_hash)
         return True
 
-    def pin_cache_hit(
-        self, request: Request, input_id: int, new_cache_hits: list[int] | None
-    ) -> bool:
-        """Pin a cache hit and optionally record the newly acquired reference."""
-        if new_cache_hits is None:
-            return self.check_and_update_cache(request, input_id)
-        already_referenced = input_id in self.get_cached_input_ids(request)
-        hit = self.check_and_update_cache(request, input_id)
-        if hit and not already_referenced:
-            new_cache_hits.append(input_id)
-        return hit
-
     def get_cached_num_encoder_embeds(
         self, request: Request, input_id: int
     ) -> int | None:
