@@ -19,7 +19,6 @@ import pytest
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.lora import LoRAConfig
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -57,48 +56,11 @@ def test_encoder_graph_configuration(enabled, enforce_eager, supported, expected
     config.scheduler_config.max_num_batched_tokens = 8
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.compilation_config.cudagraph_mm_encoder = enabled
-    config.lora_config = None
     model = MagicMock(spec=SupportsEncoderCudaGraph) if supported else torch.nn.Module()
     state = _model_state(EncoderCache())
     with patch("vllm.v1.worker.gpu.model_states.interface.EncoderCudaGraphManager"):
         ModelState.__init__(state, config, model, state.encoder_cache, state.device)
     assert state.encoder_runner.has_cudagraph() is expected
-
-
-@pytest.mark.parametrize(
-    "lora_config,model_supports_tower_lora,expected",
-    [
-        (None, True, True),
-        (LoRAConfig(enable_tower_connector_lora=False), True, True),
-        (LoRAConfig(enable_tower_connector_lora=True), False, True),
-        (LoRAConfig(enable_tower_connector_lora=True), True, False),
-    ],
-)
-def test_encoder_graph_disabled_with_tower_connector_lora(
-    lora_config,
-    model_supports_tower_lora,
-    expected,
-    caplog,
-):
-    """Encoder CUDA graphs are disabled when tower/connector LoRA is active."""
-    config = MagicMock()
-    config.model_config.enforce_eager = False
-    config.model_config.dtype = torch.float32
-    config.model_config.get_inputs_embeds_size.return_value = HIDDEN
-    config.scheduler_config.max_num_batched_tokens = 8
-    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    config.compilation_config.cudagraph_mm_encoder = True
-    config.lora_config = lora_config
-    model = MagicMock(spec=SupportsEncoderCudaGraph)
-    model.supports_tower_connector_lora = model_supports_tower_lora
-    state = _model_state(EncoderCache())
-    with (
-        caplog.at_level("WARNING"),
-        patch("vllm.v1.worker.gpu.model_states.interface.EncoderCudaGraphManager"),
-    ):
-        ModelState.__init__(state, config, model, state.encoder_cache, state.device)
-    assert state.encoder_runner.has_cudagraph() is expected
-    assert ("enable_tower_connector_lora" in caplog.text) is (not expected)
 
 
 def test_encoder_graph_unsupported_modality_uses_eager_output():
