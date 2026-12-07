@@ -10,7 +10,7 @@ work-groups for decode rows.
 
 import copy
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -54,7 +54,9 @@ if current_platform.is_xpu():
 
     xpu_flash_attn_varlen_func = xpu_ops.flash_attn_varlen_func
 else:
-    xpu_flash_attn_varlen_func = None  # type: ignore[assignment]
+
+    def xpu_flash_attn_varlen_func(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("XPU_ATTN requires an Intel XPU platform.")
 
 
 # vllm_xpu_kernels implements the FlashAttention 2 interface.
