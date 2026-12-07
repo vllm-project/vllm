@@ -104,6 +104,7 @@ def test_moe_without_swiglu_limit_forwards_none(stub_heavy_ops):
     captured = stub_heavy_ops
     block = cohere.Cohere2Moe(_base_config())
     assert captured["swiglu_limit"] is None
+    assert block.shared_experts is not None
     assert isinstance(block.shared_experts.act_fn, _PlainActivation)
 
 
@@ -111,6 +112,7 @@ def test_moe_with_swiglu_limit_reaches_factory_and_shared_mlp(stub_heavy_ops):
     captured = stub_heavy_ops
     block = cohere.Cohere2Moe(_base_config(swiglu_limit=7.0))
     assert captured["swiglu_limit"] == 7.0
+    assert block.shared_experts is not None
     assert isinstance(block.shared_experts.act_fn, _ClampActivation)
     assert block.shared_experts.act_fn.swiglu_limit == 7.0
 
