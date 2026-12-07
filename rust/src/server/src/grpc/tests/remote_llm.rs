@@ -1569,3 +1569,59 @@ async fn remote_llm_maps_worker_status_to_http() {
         PermissionDenied mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
         unreachable: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null"#]].assert_eq(&lines.join("\n"));
 }
+
+/// What the frontend answers when a Chat request sets a field that `GrpcLlm`
+/// does not forward. The worker fails every call, so a request that reaches it
+/// shows up as a 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_rejects_unsupported_fields() {
+    let (mut app, server_task) =
+        scripted_worker_app(Err(Status::internal("the worker was called"))).await;
+    let base = json!({"model": "test-model", "messages": chat_messages(), "max_tokens": 8});
+    let with = |field: &str, value: serde_json::Value| {
+        let mut body = base.clone();
+        body[field] = value;
+        body
+    };
+    let cases = [
+        ("n", with("n", json!(2)), None),
+        ("vllm_xargs", with("vllm_xargs", json!({"key": 1})), None),
+        (
+            "kv_transfer_params",
+            with("kv_transfer_params", json!({"do_remote_decode": true})),
+            None,
+        ),
+        (
+            "X-data-parallel-rank",
+            base.clone(),
+            Some(("X-data-parallel-rank", "1")),
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (name, body, header) in cases {
+        let mut request = json_request("/v1/chat/completions", &body);
+        if let Some((key, value)) = header {
+            request.headers_mut().insert(key, value.parse().expect("header value"));
+        }
+        let response = app.call(request).await.expect("call app");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        let error = &json["error"];
+        let kind = error["type"].as_str().expect("error type");
+        lines.push(format!(
+            "{name}: {} {kind} param={} {}",
+            status.as_u16(),
+            error["param"],
+            error["message"],
+        ));
+    }
+    server_task.abort();
+
+    expect![[r#"
+        n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
+        vllm_xargs: 400 BadRequestError param="extra_args" "`extra_args` is not supported"
+        kv_transfer_params: 400 BadRequestError param="extra_args" "`extra_args` is not supported"
+        X-data-parallel-rank: 400 BadRequestError param="data_parallel_rank" "`data_parallel_rank` is not supported""#]].assert_eq(&lines.join("\n"));
+}
