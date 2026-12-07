@@ -557,11 +557,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
-        if current_platform.is_xpu():
-            from vllm._xpu_ops import xpu_ops
-
-            return xpu_ops.supports_bidir_mask()
-        return is_fa_version_supported(4)
+        return current_platform.is_xpu() or is_fa_version_supported(4)
 
     @classmethod
     def supports_sink(cls) -> bool:
@@ -1254,12 +1250,6 @@ class FlashAttentionImpl(AttentionImpl):
         )
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
-        if current_platform.is_xpu():
-            from vllm._xpu_ops import xpu_ops
-
-            self._xpu_supports_bidir_mask = xpu_ops.supports_bidir_mask()
-        else:
-            self._xpu_supports_bidir_mask = False
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1491,7 +1481,7 @@ class FlashAttentionImpl(AttentionImpl):
                 and not is_dynamic_causal
                 and causal is True
             ):
-                if self._xpu_supports_bidir_mask:
+                if current_platform.is_xpu():
                     bidir_kwargs["bidir_range"] = mm_prefix_query_ranges
                     bidir_kwargs["bidir_clamp"] = bool(
                         getattr(layer, "mm_prefix_clamp_sliding_window", False)

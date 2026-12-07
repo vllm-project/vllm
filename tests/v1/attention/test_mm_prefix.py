@@ -881,47 +881,27 @@ def test_composite_shared_cache_across_image_and_causal_steps(
 # --------------------------------------------------------------------------- #
 
 
-def _xpu_bidir_available() -> bool:
-    if not current_platform.is_xpu():
-        return False
-    from vllm._xpu_ops import xpu_ops
-
-    return xpu_ops.supports_bidir_mask()
-
-
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 @pytest.mark.parametrize(
-    ("supports_bidir", "selected_name", "head_size", "dtype", "expected_name"),
+    ("selected_name", "head_size", "dtype", "expected_name"),
     [
-        (True, None, 256, torch.bfloat16, "FLASH_ATTN"),
-        (True, "FLASH_ATTN", 256, torch.bfloat16, "FLASH_ATTN"),
-        (True, None, 128, torch.bfloat16, "FLASH_ATTN"),
-        (True, None, 256, torch.float32, "TRITON_ATTN"),
-        (True, "TRITON_FLASH_ATTN", 256, torch.bfloat16, "TRITON_FLASH_ATTN"),
-        (False, None, 256, torch.bfloat16, "TRITON_FLASH_ATTN"),
-        (False, None, 128, torch.bfloat16, "TRITON_ATTN"),
-        (False, "FLASH_ATTN", 256, torch.bfloat16, "FLASH_ATTN"),
+        (None, 256, torch.bfloat16, "FLASH_ATTN"),
+        ("FLASH_ATTN", 256, torch.bfloat16, "FLASH_ATTN"),
+        (None, 128, torch.bfloat16, "FLASH_ATTN"),
+        (None, 256, torch.float32, "TRITON_ATTN"),
+        ("TRITON_FLASH_ATTN", 256, torch.bfloat16, "TRITON_FLASH_ATTN"),
+        ("TRITON_ATTN", 256, torch.bfloat16, "TRITON_ATTN"),
     ],
 )
 def test_xpu_mm_prefix_backend_selection(
-    monkeypatch, supports_bidir, selected_name, head_size, dtype, expected_name
+    selected_name, head_size, dtype, expected_name
 ):
-    """XPU selects FLASH_ATTN natively when bidir_range is supported, and falls
-    back to TRITON_FLASH_ATTN / TRITON_ATTN otherwise."""
+    """XPU defaults to FLASH_ATTN for mm_prefix models."""
+    from vllm.platforms.xpu import XPUPlatform
     from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
-    if not current_platform.is_xpu():
-        pytest.skip("XPUPlatform requires vllm_xpu_kernels")
-
-    import vllm._xpu_ops as xpu_ops_mod
-    from vllm.platforms.xpu import XPUPlatform
-
-    monkeypatch.setattr(
-        xpu_ops_mod.xpu_ops,
-        "supports_bidir_mask",
-        staticmethod(lambda: supports_bidir),
-    )
     selected = AttentionBackendEnum[selected_name] if selected_name else None
     cfg = AttentionSelectorConfig(
         head_size=head_size,
@@ -932,105 +912,10 @@ def test_xpu_mm_prefix_backend_selection(
     )
     path = XPUPlatform.get_attn_backend_cls(selected, cfg)
     assert path == AttentionBackendEnum[expected_name].get_path()
-    assert FlashAttentionBackend.supports_mm_prefix() is supports_bidir
+    assert FlashAttentionBackend.supports_mm_prefix() is True
 
 
-@pytest.mark.parametrize(
-    ("sliding_window", "clamp_attr", "expected_clamp", "expected_window"),
-    [
-        (None, False, False, None),
-        (128, False, False, [127, 0]),
-        (128, True, True, [127, 0]),
-    ],
-)
-def test_xpu_flash_attn_forward_passes_bidir_kwargs(
-    monkeypatch, sliding_window, clamp_attr, expected_clamp, expected_window
-):
-    """On XPU with bidir_range support, FlashAttentionImpl.forward forwards
-    bidir_range and bidir_clamp while keeping causal=True and sliding_window."""
-    from types import SimpleNamespace
-
-    import vllm.v1.attention.backends.flash_attn as fa_mod
-    from vllm.v1.attention.backends.flash_attn import (
-        FlashAttentionImpl,
-        FlashAttentionMetadata,
-    )
-
-    captured: dict = {}
-
-    def _fake_kernel(**kwargs):
-        captured.update(kwargs)
-        return kwargs["out"]
-
-    monkeypatch.setattr(fa_mod, "_FA4_DENSE_ATTENTION_KERNEL", _fake_kernel)
-    impl = FlashAttentionImpl.__new__(FlashAttentionImpl)
-    impl.num_heads = 4
-    impl.head_size = 64
-    impl.scale = 64**-0.5
-    impl.num_kv_heads = 2
-    impl.alibi_slopes = None
-    impl.sliding_window = (
-        (sliding_window - 1, 0) if sliding_window is not None else None
-    )
-    impl.kv_cache_dtype = "auto"
-    impl.logits_soft_cap = 0.0
-    impl.sinks = None
-    impl.dcp_world_size = 1
-    impl.attn_type = fa_mod.AttentionType.DECODER
-    impl.vllm_flash_attn_version = 2
-    impl.supports_quant_query_input = False
-    impl._xpu_supports_bidir_mask = True
-
-    num_tokens = 8
-    query = torch.zeros(num_tokens, 4, 64, dtype=torch.bfloat16)
-    key = torch.zeros(num_tokens, 2, 64, dtype=torch.bfloat16)
-    value = torch.zeros(num_tokens, 2, 64, dtype=torch.bfloat16)
-    kv_cache = torch.zeros(2, 2, 16, 128, dtype=torch.bfloat16)
-    output = torch.zeros_like(query)
-    bidir_range = torch.full((num_tokens, 2), -1, dtype=torch.int32)
-    bidir_range[2:6] = torch.tensor([2, 5], dtype=torch.int32)
-
-    metadata = FlashAttentionMetadata(
-        num_actual_tokens=num_tokens,
-        max_query_len=num_tokens,
-        query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
-        max_seq_len=num_tokens,
-        seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
-        block_table=torch.zeros(1, 1, dtype=torch.int32),
-        slot_mapping=torch.arange(num_tokens, dtype=torch.int64),
-        mm_prefix_query_range_tensor=bidir_range,
-    )
-    layer = SimpleNamespace(
-        _q_scale=None,
-        _q_scale_float=1.0,
-        _k_scale=torch.tensor(1.0),
-        _k_scale_float=1.0,
-        _v_scale=torch.tensor(1.0),
-        _v_scale_float=1.0,
-        mm_prefix_clamp_sliding_window=clamp_attr,
-    )
-
-    impl.forward(layer, query, key, value, kv_cache, metadata, output=output)
-
-    assert captured["causal"] is True
-    assert captured["window_size"] == expected_window
-    assert captured["mask_mod"] is None
-    assert captured["aux_tensors"] is None
-    assert captured["bidir_range"] is bidir_range
-    assert captured["bidir_clamp"] is expected_clamp
-
-    # When mm_prefix_query_range_tensor is None, bidir_range must not be passed.
-    captured.clear()
-    metadata.mm_prefix_query_range_tensor = None
-    impl.forward(layer, query, key, value, kv_cache, metadata, output=output)
-    assert "bidir_range" not in captured
-    assert "bidir_clamp" not in captured
-
-
-@pytest.mark.skipif(
-    not _xpu_bidir_available(),
-    reason="XPU FlashAttention bidir_range requires XE2/XE3 and vllm-xpu-kernels#747",
-)
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 @pytest.mark.parametrize("clamp_window", [False, True])
 @pytest.mark.parametrize("sliding_window", [None, 128])
 def test_xpu_flash_attn_mm_prefix_matches_reference(clamp_window, sliding_window):
@@ -1089,9 +974,15 @@ def test_xpu_flash_attn_mm_prefix_matches_reference(clamp_window, sliding_window
     qs, k_fulls, v_fulls, k_ctxs, v_ctxs, new_ks, new_vs = [], [], [], [], [], [], []
     for q_len, s_len in zip(query_lens, seq_lens):
         ctx = s_len - q_len
-        qs.append(torch.randn(q_len, num_heads, head_size, dtype=DTYPE, device=xpu_device))
-        k_full = torch.randn(s_len, num_kv_heads, head_size, dtype=DTYPE, device=xpu_device)
-        v_full = torch.randn(s_len, num_kv_heads, head_size, dtype=DTYPE, device=xpu_device)
+        qs.append(
+            torch.randn(q_len, num_heads, head_size, dtype=DTYPE, device=xpu_device)
+        )
+        k_full = torch.randn(
+            s_len, num_kv_heads, head_size, dtype=DTYPE, device=xpu_device
+        )
+        v_full = torch.randn(
+            s_len, num_kv_heads, head_size, dtype=DTYPE, device=xpu_device
+        )
         k_fulls.append(k_full)
         v_fulls.append(v_full)
         k_ctxs.append(k_full[:ctx])

@@ -245,71 +245,24 @@ class XPUPlatform(Platform):
                 "backend on XPU, which implements batch-invariant kernels."
             )
             return AttentionBackendEnum.TRITON_ATTN.get_path()
-        elif attn_selector_config.use_mm_prefix:
-            from vllm._xpu_ops import xpu_ops
-
-            supports_bidir = xpu_ops.supports_bidir_mask()
-            if supports_bidir and selected_backend in (
-                None,
-                AttentionBackendEnum.FLASH_ATTN,
-            ):
-                if dtype == torch.float32:
-                    logger.warning_once(
-                        "Flash Attention on XPU does not support float32 dtype. "
-                        "Falling back to Triton Attention backend."
-                    )
-                    return AttentionBackendEnum.TRITON_ATTN.get_path()
-                return cls._get_flash_attn_path(attn_selector_config.block_size)
-
-            # On architectures or vllm-xpu-kernels builds without native
-            # bidir_range support, Flash Attention cannot apply the multimodal
-            # prefix-LM bidirectional mask. Honor an explicit Flash Attention
-            # request (for text-only workloads); otherwise use the
-            # Triton/FlashAttention composite, falling back to Triton Attention.
-            if selected_backend == AttentionBackendEnum.FLASH_ATTN:
-                logger.warning_once(
-                    "Using Flash Attention on XPU for a multimodal prefix-LM "
-                    "model because it was explicitly requested. The prefix-LM "
-                    "bidirectional mask is not supported on this XPU "
-                    "architecture or vllm-xpu-kernels version, so image/video "
-                    "inputs will produce incorrect results; only use this for "
-                    "text-only workloads."
-                )
-                return cls._get_flash_attn_path(attn_selector_config.block_size)
-            if (
-                selected_backend in (None, AttentionBackendEnum.TRITON_FLASH_ATTN)
-                and dtype != torch.float32
-            ):
-                from vllm.v1.attention.backends.triton_flash_attn import (
-                    TritonFlashAttentionBackend,
-                )
-
-                if TritonFlashAttentionBackend.supports_head_size(
-                    attn_selector_config.head_size
-                ):
-                    logger.info_once(
-                        "Using the Triton/FlashAttention composite backend on "
-                        "XPU: batches with multimodal prefix masks run Triton "
-                        "Attention, causal batches run Flash Attention."
-                    )
-                    return AttentionBackendEnum.TRITON_FLASH_ATTN.get_path()
-                if selected_backend == AttentionBackendEnum.TRITON_FLASH_ATTN:
-                    raise ValueError(
-                        "TRITON_FLASH_ATTN on XPU supports head sizes "
-                        f"{TritonFlashAttentionBackend.get_supported_head_sizes()}"
-                        f", got {attn_selector_config.head_size}."
-                    )
-            if selected_backend not in (None, AttentionBackendEnum.TRITON_FLASH_ATTN):
-                raise ValueError(
-                    f"Invalid attention backend for {cls.device_name}, "
-                    f"with use_mla: {attn_selector_config.use_mla}"
-                )
-            logger.warning_once(
-                "Flash Attention on XPU does not support multimodal prefix-LM "
-                "attention on this XPU architecture or vllm-xpu-kernels "
-                "version. Falling back to Triton Attention backend."
+        elif (
+            attn_selector_config.use_mm_prefix
+            and selected_backend == AttentionBackendEnum.TRITON_FLASH_ATTN
+            and dtype != torch.float32
+        ):
+            from vllm.v1.attention.backends.triton_flash_attn import (
+                TritonFlashAttentionBackend,
             )
-            return AttentionBackendEnum.TRITON_ATTN.get_path()
+
+            if not TritonFlashAttentionBackend.supports_head_size(
+                attn_selector_config.head_size
+            ):
+                raise ValueError(
+                    "TRITON_FLASH_ATTN on XPU supports head sizes "
+                    f"{TritonFlashAttentionBackend.get_supported_head_sizes()}"
+                    f", got {attn_selector_config.head_size}."
+                )
+            return AttentionBackendEnum.TRITON_FLASH_ATTN.get_path()
         elif dtype == torch.float32:
             logger.warning_once(
                 "Flash Attention on XPU does not support float32 dtype. "
