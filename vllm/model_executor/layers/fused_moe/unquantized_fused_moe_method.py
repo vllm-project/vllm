@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -32,11 +33,32 @@ from vllm.model_executor.utils import (
     is_weights_pre_processed,
     replace_parameter,
     set_weight_attrs,
+    storage_view,
 )
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+
+def _repad_in_own_storage(weight: torch.Tensor, num_pad: int) -> torch.Tensor:
+    """`weight` padded by `num_pad` elements per row in the storage cold-start
+    padding allocated for it, keeping `data_ptr`; `weight` itself if its
+    storage is not exactly that allocation."""
+    padded_numel = math.prod(weight.shape[:-1]) * (weight.shape[-1] + num_pad)
+    storage = weight.untyped_storage()
+    if (
+        not weight.is_contiguous()
+        or weight.storage_offset() != 0
+        or storage.nbytes() != padded_numel * weight.element_size()
+    ):
+        return weight
+    padded = F.pad(weight, (0, num_pad), "constant", 0)[..., :-num_pad]
+    view = storage_view(storage, 0, tuple(padded.shape), padded.stride(), weight.dtype)
+    view.copy_(padded)
+    del padded
+    torch.accelerator.empty_cache()
+    return view
 
 
 # --8<-- [start:unquantized_fused_moe]
@@ -147,22 +169,26 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         # can benefit from tensors located far enough from one another in memory.
         # Skip padding when EPLB is enabled because EPLB requires contiguous
         # weights for the view/rearrangement operations.
-        # Pad on the initial load only. On weight updates (e.g. RL weight sync)
-        # CUDA graphs may have captured the parameter addresses, and the
-        # parameters already carry the padded layout that the weight loaders
-        # wrote into in place, so return them unchanged.
+        # On weight updates (e.g. RL weight sync) CUDA graphs may have captured
+        # the parameter addresses and strides, so a padded weight must keep
+        # both. A layerwise reload writes into the padded layout in place,
+        # which fails the row-stride check below (a padded row is never
+        # 512-byte aligned). A direct reload views the parameter back to its
+        # dense checkpoint layout on the padded storage: re-pad it there.
         is_weight_update = self.moe_kernel is not None  # type: ignore[has-type]
         if (
-            not is_weight_update
-            and envs.VLLM_ROCM_MOE_PADDING
+            envs.VLLM_ROCM_MOE_PADDING
             and current_platform.is_rocm()
             and not self.moe.moe_parallel_config.enable_eplb
             and weight.stride(-1) == 1
             and (weight.stride(-2) * weight.element_size()) % 512 == 0
         ):
             num_pad = 256 // weight.element_size()
-            weight = F.pad(weight, (0, num_pad), "constant", 0)[..., :-num_pad]
-            torch.accelerator.empty_cache()
+            if is_weight_update:
+                weight = _repad_in_own_storage(weight, num_pad)
+            else:
+                weight = F.pad(weight, (0, num_pad), "constant", 0)[..., :-num_pad]
+                torch.accelerator.empty_cache()
 
         return weight
 
@@ -225,8 +251,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
         # row stride), so it can only take effect by rebinding `.data` to the
         # padded storage; copying it back into the original storage would
         # silently drop it. `_maybe_pad_weight` returns its input whenever it
-        # does not pad (other platforms, weight updates), so the rebind is a
-        # no-op there.
+        # does not pad (other platforms, layerwise weight updates), so the
+        # rebind is a no-op there; on a direct reload it re-pads in the
+        # parameter's own storage, which keeps `data_ptr`.
         layer.w13_weight.data = self._maybe_pad_weight(layer.w13_weight.data)
         layer.w2_weight.data = self._maybe_pad_weight(layer.w2_weight.data)
 
