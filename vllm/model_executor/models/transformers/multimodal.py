@@ -1453,7 +1453,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         bases = [b for b in bases if b is not MultiModalMixin]
 
         class LanguageModel(*bases):  # type: ignore[misc]
-            # `reserve_aux_intermediate_tensor_slots` needs `config.hidden_size`
+            # `PPHandler.allocate_intermediate_tensors` needs `config.hidden_size`
             supports_aux_hidden_states_over_pp = False
 
             def __init__(self, multimodal_model):
