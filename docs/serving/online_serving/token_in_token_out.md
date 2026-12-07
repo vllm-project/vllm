@@ -289,6 +289,6 @@ The frontend sends stop strings to a worker that has a tokenizer, and the worker
 
 For custom sampling arguments, send `vllm_xargs` in the OpenAI-compatible completion request, for example `"vllm_xargs": {"example_extension": "blue"}`. In a direct gRPC request, set `GenerateRequest.extra_args_json` to the JSON text `{"example_extension":"blue"}`.
 
-Set `--remote-lora-model-prefix lora/` on the remote frontend to let clients select adapters loaded on the worker. For example, `"model": "lora/sql"` selects the worker's `sql` adapter. Responses use the public model ID `lora/sql`. The prefix must be non-empty, and base model names must fall outside it. A missing adapter returns HTTP 404 with `param` set to `model` in the OpenAI-compatible error response.
+Set `--remote-lora-model-prefix lora/` on the remote frontend to let clients select adapters loaded on the worker. For example, `"model": "lora/sql"` selects the worker's `sql` adapter. Responses use the public model ID `lora/sql`. Use a non-empty prefix without leading or trailing whitespace. Choose base model names outside that prefix. A missing adapter returns HTTP 404 with `param` set to `model` in the OpenAI-compatible error response.
 
 `--skip-model-name-validation` lets gateway model names outside the adapter prefix select the base model.
