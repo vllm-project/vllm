@@ -469,7 +469,7 @@ def _test_backend_correctness(
     layer_v_scale: float = 1.0,
     layer_q_scale: float = 1.0,
     attention_config: AttentionConfig | None = None,
-    hf_config_override: dict | None = None,
+    head_layout: tuple[int, int, int] | None = None,
 ):
     """Test that all backends produce similar outputs to a reference implementation
     using FlexAttention or an explicit attention-sink reference.
@@ -492,8 +492,8 @@ def _test_backend_correctness(
     """
     set_random_seed(42)
 
+    hf_config_override = None
     if tensor_parallel_size > 1:
-        assert hf_config_override is None, "TP simulation sets its own head counts"
         from vllm.config import ModelConfig
 
         temp_config = ModelConfig(model=model, max_model_len=1)
@@ -518,6 +518,16 @@ def _test_backend_correctness(
         num_gpu_blocks=8192,
         hf_config_override=hf_config_override,
     )
+    if head_layout is not None:
+        # (query heads, KV heads, head size). The backends read these from
+        # model_arch_config, which is resolved when ModelConfig is built, so
+        # an hf_config override would not reach them.
+        vllm_config.model_config.model_arch_config = replace(
+            vllm_config.model_config.model_arch_config,
+            total_num_attention_heads=head_layout[0],
+            total_num_kv_heads=head_layout[1],
+            head_size=head_layout[2],
+        )
     if max_num_seqs is not None:
         vllm_config.scheduler_config.max_num_seqs = max_num_seqs
     if max_num_batched_tokens is not None:
@@ -549,6 +559,8 @@ def _test_backend_correctness(
         else None
     )
     head_size = vllm_config.model_config.get_head_size()
+    if head_layout is not None:
+        assert (num_q_heads, num_kv_heads, head_size) == head_layout
     sliding_window = vllm_config.model_config.get_sliding_window()
     dtype = _convert_dtype_to_torch(vllm_config.model_config.dtype)
     block_size = vllm_config.cache_config.block_size
@@ -2449,23 +2461,9 @@ def test_flashinfer_fa2_spec_decode_correctness(default_vllm_config, use_cuda_gr
     assert plan.call_args.kwargs["q_len_per_req"] == 4
 
 
-def _aiter_unified_attn_available() -> bool:
-    if not current_platform.is_rocm():
-        return False
-    from vllm._aiter_ops import (
-        is_aiter_found_and_supported,
-        is_aiter_found_and_supported_on_rdna,
-    )
-    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
-
-    return is_aiter_found_and_supported() or (
-        is_aiter_found_and_supported_on_rdna() and (on_gfx1151() or on_gfx1201())
-    )
-
-
 @pytest.mark.skipif(
-    not _aiter_unified_attn_available(),
-    reason="aiter unified attention requires aiter on CDNA3+, gfx1151 or gfx1201.",
+    AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN not in BACKENDS_TO_TEST,
+    reason="aiter unified attention is not available.",
 )
 @pytest.mark.parametrize("use_sinks", [False, True])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
@@ -2490,11 +2488,7 @@ def test_rocm_aiter_unified_decode_correctness(
         [AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN],
         causal_mask_mod,
         # GQA 6 at head_dim 256, as in the FlashInfer NVFP4 decode test.
-        hf_config_override={
-            "num_attention_heads": 24,
-            "num_key_value_heads": 4,
-            "head_dim": 256,
-        },
+        head_layout=(24, 4, 256),
         kv_cache_dtype=kv_cache_dtype,
         use_sinks=use_sinks,
         use_cuda_graph=use_cuda_graph,
