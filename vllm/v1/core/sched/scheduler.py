@@ -101,6 +101,9 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
+_DP_LB_MAX_WAITING_SCAN = 256
+
+
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
 
@@ -3311,17 +3314,21 @@ class Scheduler(SchedulerInterface):
         return self.kv_cache_manager.usage
 
     def get_num_uncomputed_prompt_tokens(self) -> int:
-        """Returns total uncomputed prompt tokens across running and waiting."""
-        total = 0
-        for queue in (
-            self.running,
-            self.waiting,
+        """Returns estimated uncomputed prefill tokens across running and up to
+        `_DP_LB_MAX_WAITING_SCAN` waiting requests."""
+        total = sum(
+            rem
+            for req in self.running
+            if (rem := req.num_prompt_tokens - req.num_computed_tokens) > 0
+        )
+        num_prefill_tokens = self.prefill_estimator.num_prefill_tokens
+        waiting = itertools.chain(
             self.kv_holding_waiting,
+            self.waiting,
             self.async_kv_waiting,
-        ):
-            for req in queue:
-                if (rem := req.num_prompt_tokens - req.num_computed_tokens) > 0:
-                    total += rem
+        )
+        for req in itertools.islice(waiting, _DP_LB_MAX_WAITING_SCAN):
+            total += num_prefill_tokens(req)
         return total
 
     def has_request(self, request_id: str) -> bool:
