@@ -326,7 +326,7 @@ def test_hash_factors_follow_the_adapter_factors_and_scale(tmp_path):
         folder.mkdir()
         (folder / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": MASK}))
         (folder / "adapter_config.json").write_text(json.dumps(peft | peft_change))
-        tensors = {name: torch.zeros(s) for name, s in (shapes | shape_change).items()}
+        tensors = {name: torch.zeros(s) for name, s in (shape_change or shapes).items()}
         safetensors.torch.save_file(tensors, folder / "adapter_model.safetensors")
         spec = SimpleNamespace(speculator_options={"adapter_path": str(folder)})
         factors.append(json.dumps(SoloSpecSpeculatorConfig(spec).hash_factors()))
