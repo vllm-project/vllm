@@ -73,11 +73,12 @@ At the start of each step, P can send complete cached-prefix blocks, including b
 ### Layerwise limits
 
 - Use `MooncakeConnector` directly for layerwise transfer. Composition through
-  `MultiConnector` is not supported: the pre-write hook and early completion
-  accounting are not integrated with its multi-connector save barrier.
+  `MultiConnector` is not supported: early completion accounting is not
+  integrated with its multi-connector save barrier.
   MultiConnector composition and KV-cache pooling integration are planned for
   follow-up work.
-- Layerwise P requires the GPU runner's `prepare_kv_writes` hook and one output token.
+- Layerwise cannot be combined with HiSparse. Use request mode for HiSparse.
+- Layerwise P requires one output token.
 - `wait_for_save()` and empty steps submit and poll without
   draining all sender Futures. Independent cache regions can be submitted
   while other sends are pending. Each request/destination/cache region has
@@ -93,12 +94,12 @@ At the start of each step, P can send complete cached-prefix blocks, including b
 - Normal handoffs rely on retaining source blocks until sending completes;
   no per-step block conflict scan is performed. Full-attention chunks send
   complete blocks, and Mamba/window state is sent only at the final chunk.
-  If P cancels a request, the early runner hook waits for batches containing
-  that request before any zeroing, copies or forward can reuse its blocks.
-  Unrelated batches remain asynchronous. The worker then retires the cancelled
-  request without a second global drain.
-- Preemption recovery is unsupported and stops the worker before KV
-  writes. A send failure also stops the worker rather than treating an error
+  If P cancels a request, the scheduler retains its source blocks. In
+  `start_load_kv()`, the worker waits for batches containing that request before
+  notifying D and reporting `finished_sending` to release the source blocks.
+  Unrelated batches remain asynchronous; no new runner hook is required.
+- Preemption recovery is unsupported and is rejected before dispatch to workers.
+  A send failure also stops the worker rather than treating an error
   as proof of DMA drain. Use dedicated prefill with full-input admission and
   monitor preemption metrics; the default scheduler policy does not guarantee
   that preemption cannot happen. D cancellation keeps its existing protection:

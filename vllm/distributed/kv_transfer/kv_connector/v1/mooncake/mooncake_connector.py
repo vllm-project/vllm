@@ -808,6 +808,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         # D side: lease renewals to send this step, by remote P engine.
         self.lease_heartbeats: dict[EngineId, LeaseHeartbeat] = {}
         self.requests: tuple[PushReqMeta, ...] = ()
+        self.aborted_reqs: dict[ReqId, TransferId] = {}
         self.finished_req_ids: set[str] = set()
         self.preempted_req_ids: set[str] = set()
 
@@ -877,6 +878,8 @@ def _validate_layerwise_config(
             "Layerwise P requires per-layer Python hooks and cannot use FULL "
             "CUDA graphs. Use PIECEWISE or eager mode on kv_producer."
         )
+    if kv_cache_config.hisparse_host_num_blocks is not None:
+        raise ValueError("Layerwise does not support HiSparse")
     _get_layerwise_transfer_interval(transfer)
     parallel = vllm_config.parallel_config
     if role == KVConnectorRole.WORKER and parallel.prefill_context_parallel_size > 1:
@@ -1456,13 +1459,6 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(self._connector_metadata, MooncakeConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
 
-    def prepare_kv_writes(self, kv_connector_metadata: KVConnectorMetadata) -> None:
-        assert self.connector_worker is not None
-        worker = self.connector_worker
-        if worker._layerwise and worker.is_kv_producer:
-            assert isinstance(kv_connector_metadata, MooncakeConnectorMetadata)
-            worker.prepare_kv_writes(kv_connector_metadata)
-
     def wait_for_layer_load(self, layer_name: str) -> None:
         """KV loads complete at request granularity."""
         pass
@@ -1595,6 +1591,7 @@ class MooncakeConnectorScheduler:
         if self._layerwise:
             self._prefill_requests: dict[str, Request] = {}
             self._pending_layerwise_sends: set[str] = set()
+            self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
             for index, group in enumerate(self.kv_cache_config.transfer_groups):
                 if issubclass(group.manager_cls, SlidingWindowManager):
@@ -1760,7 +1757,7 @@ class MooncakeConnectorScheduler:
 
         if not self._layerwise or not self.is_kv_producer:
             return
-        # The executor aggregates ranks; defer early reports and ignore cancelled IDs.
+        # The executor aggregates ranks; defer early reports until request finish.
         for req_id in connector_output.finished_sending or ():
             request = self._prefill_requests.get(req_id)
             if req_id in self._pending_layerwise_sends or (
@@ -1964,9 +1961,21 @@ class MooncakeConnectorScheduler:
         assert not self.is_kv_consumer
 
         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
-            # Also include the case of a P/D Prefill request with immediate
-            # block free (eg abort). Stop tracking this request.
+            # Cancel the handoff; layerwise sends may still read these blocks.
             self._reqs_not_processed.add(params["transfer_id"])
+            if (
+                self._layerwise
+                and request.request_id in self._completed_layerwise_sends
+            ):
+                # Every rank already finished; an empty step may carry no output
+                # to trigger update_connector_output again.
+                self._completed_layerwise_sends.remove(request.request_id)
+                return False, None
+            if self._layerwise and any(block_ids):
+                # Keep aborted sources allocated until the worker drains sends.
+                self._pending_layerwise_sends.add(request.request_id)
+                self._aborted_layerwise_reqs[request.request_id] = params["transfer_id"]
+                return True, None
             if self._layerwise:
                 self._completed_layerwise_sends.discard(request.request_id)
             return False, None
@@ -1990,6 +1999,11 @@ class MooncakeConnectorScheduler:
     def _build_layerwise_meta(
         self, meta: MooncakeConnectorMetadata, scheduler_output: SchedulerOutput
     ) -> None:
+        if scheduler_output.preempted_req_ids:
+            # Reject before dispatch: a reset can also reuse D's destination.
+            raise RuntimeError("Layerwise preemption recovery is not supported")
+        meta.aborted_reqs = self._aborted_layerwise_reqs
+        self._aborted_layerwise_reqs = {}
         meta.finished_req_ids = set(scheduler_output.finished_req_ids)
         meta.preempted_req_ids = set(scheduler_output.preempted_req_ids or ())
         for req_id in meta.finished_req_ids:
@@ -2298,6 +2312,30 @@ class MooncakeConnectorWorker:
 
     def shutdown(self):
         """Cleanup background threads on destruction."""
+        if self._layerwise:
+            self._shutdown_layerwise()
+            return
+        shared_engine = getattr(self, "_shared_engine", None)
+        if shared_engine is not None:
+            clear_shared_transfer_engine(shared_engine)
+        self.async_zmq_ctx.term()
+        if not self.is_kv_consumer:
+            self._sender_executor.shutdown(wait=False)
+            if self.sender_loop.is_running():
+                self.sender_loop.call_soon_threadsafe(self.sender_loop.stop)
+                self._sender_listener_t.join()
+            if should_launch_bootstrap_server(self.vllm_config) and hasattr(
+                self, "bootstrap_server"
+            ):
+                self.bootstrap_server.shutdown()
+        if not self.is_kv_producer and self.receiver_loop.is_running():
+            self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
+            self._mooncake_receiver_t.join()
+        if hasattr(self, "transfer_backend"):
+            self.transfer_backend.shutdown()
+
+    def _shutdown_layerwise(self):
+        """Cleanup background threads on destruction."""
         if getattr(self, "_shutdown", False):
             return
         self._shutdown = True
@@ -2390,7 +2428,8 @@ class MooncakeConnectorWorker:
         to a thread pool, and sends acknowledgments upon completion.
         """
         sock = self.async_zmq_ctx.socket(zmq.ROUTER)
-        sock.setsockopt(zmq.LINGER, 0)
+        if self._layerwise:
+            sock.setsockopt(zmq.LINGER, 0)
         sender_tasks: list[asyncio.Task] = []
         try:
             self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
@@ -2425,13 +2464,17 @@ class MooncakeConnectorWorker:
             logger.debug("ZMQ context terminated, exiting Mooncake sender thread.")
         except Exception as e:
             logger.error("Error in Mooncake sender thread: %s. Exiting thread.", str(e))
-            raise
+            if self._layerwise:
+                raise
         finally:
-            sock.close(linger=0)
+            if self._layerwise:
+                sock.close(linger=0)
             # Clean up worker tasks
             for task in sender_tasks:
                 task.cancel()
             await asyncio.gather(*sender_tasks, return_exceptions=True)
+            if not self._layerwise:
+                sock.close()
 
     def _decode_heartbeat(self, message: bytes) -> MooncakeLeaseHeartbeat | None:
         try:
@@ -2488,7 +2531,11 @@ class MooncakeConnectorWorker:
     ):
         if meta.protocol_version != int(self._layerwise):
             raise ValueError("Mooncake peers must use the same transfer_mode")
-        if meta.requires_draft_context_kv and not self.projects_draft_context_kv:
+        if (
+            self._layerwise
+            and meta.requires_draft_context_kv
+            and not self.projects_draft_context_kv
+        ):
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.ERROR,
                 err_msg=(
@@ -4132,6 +4179,9 @@ class MooncakeConnectorWorker:
         `send_kv_to_decode` runs on every scheduler batch. The registered
         layout does not change until the next `register_kv_caches`.
         """
+        if meta.requires_draft_context_kv and not self.projects_draft_context_kv:
+            msg = "Missing draft context KV. Configure the same drafter on prefill."
+            return [], [], msg
         cache_key = (
             meta.remote_hostname,
             meta.remote_port,
@@ -4322,7 +4372,11 @@ class MooncakeConnectorWorker:
             kv_caches_base_addr=[],
             block_lens=[],
             kv_block_lens=[],
-            requires_draft_context_kv=self.projects_draft_context_kv,
+            requires_draft_context_kv=(
+                self.projects_draft_context_kv
+                if include_layout or self._layerwise
+                else False
+            ),
         )
         if include_layout:
             meta.kv_caches_base_addr = self.kv_caches_base_addr
@@ -4449,7 +4503,6 @@ class MooncakeConnectorWorker:
         self._layerwise_transfer_interval = _get_layerwise_transfer_interval(
             self.vllm_config.kv_transfer_config
         )
-        self._prepared_metadata: MooncakeConnectorMetadata | None = None
         self._saved_layer_indices: set[int] = set()
         self.requests_to_send: dict[str, RequestState] = {}
         # Transfer IDs of requests prefilling in the current scheduler step.
@@ -4472,8 +4525,9 @@ class MooncakeConnectorWorker:
         if not self.is_kv_producer:
             return None, _drain(self.finished_recving_reqs) or None
         self._apply_lease_renewals()
+        aborted_finished = _drain(self.finished_sending_reqs)
         if self.pcp_rank != 0:
-            replica_finished: set[str] = set()
+            replica_finished: set[str] = aborted_finished
             for transfer_id, state in list(self.requests_to_send.items()):
                 if (
                     state.req_id is not None
@@ -4492,7 +4546,7 @@ class MooncakeConnectorWorker:
             task.transfer_id for tasks, _ in self._pending_sends for task in tasks
         }
         now = time.monotonic()
-        finished: set[str] = set()
+        finished: set[str] = aborted_finished
         for transfer_id, state in list(self.requests_to_send.items()):
             if transfer_id in pending_ids:
                 continue
@@ -4525,34 +4579,25 @@ class MooncakeConnectorWorker:
     def _aborted_transfer_ids(self, metadata: MooncakeConnectorMetadata) -> set[str]:
         # Normal handoffs may arrive with finished_req_ids before worker state
         # has inference_finished set. They retain their blocks and need no wait.
+        aborted = metadata.reqs_not_processed | set(metadata.aborted_reqs.values())
         finished = metadata.finished_req_ids - metadata.reqs_to_send.keys()
         if not finished:
-            return metadata.reqs_not_processed
-        return metadata.reqs_not_processed | {
+            return aborted
+        return aborted | {
             transfer_id
             for transfer_id, state in self.requests_to_send.items()
             if state.req_id in finished and not state.inference_finished
         }
 
-    def prepare_kv_writes(self, metadata: MooncakeConnectorMetadata) -> None:
-        if metadata.preempted_req_ids:
-            # Reset/retry can reuse the same D destination and transfer ID.
-            # Source fencing alone does not establish attempt isolation.
-            raise RuntimeError("Layerwise preemption recovery is not supported")
+    def _start_layerwise_step(self, metadata: MooncakeConnectorMetadata) -> None:
         aborted = self._aborted_transfer_ids(metadata)
         if aborted:
             for transfer_id in aborted:
                 if (state := self.requests_to_send.get(transfer_id)) is not None:
                     state.cancel_ack.set()
-            # Cancellation can free source blocks before this runner step.
-            # Drain its readers before zeroing, copies or forward can reuse them.
+            # The scheduler retains aborted sources until finished_sending.
+            # Drain before notifying D or allowing either side to release blocks.
             self._finish_pending_send(aborted_transfer_ids=aborted)
-        self._prepared_metadata = metadata
-
-    def _start_layerwise_step(self, metadata: MooncakeConnectorMetadata) -> None:
-        if self._prepared_metadata is not metadata:
-            raise RuntimeError("Layerwise requires the runner pre-write hook")
-        self._prepared_metadata = None
         # SendTask retains immutable block tables and its readiness event.
         # Normal prefill can advance while those source blocks remain retained.
         self._finish_pending_send()
@@ -4590,12 +4635,19 @@ class MooncakeConnectorWorker:
                 self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
             )
         # Finished requests without a normal handoff are treated as aborted.
-        for transfer_id in self._aborted_transfer_ids(metadata):
+        aborted_req_ids = {
+            transfer_id: req_id for req_id, transfer_id in metadata.aborted_reqs.items()
+        }
+        for transfer_id in aborted:
             state = self.requests_to_send.get(transfer_id)
             if state is not None:
                 state.error = "P request ended without a transferable prefill"
                 self._finish_destinations(state)
-            # Retire worker state; KV block release belongs to the scheduler.
+            if (req_id := aborted_req_ids.get(transfer_id)) is not None and (
+                state is None or not state.transfer_finished
+            ):
+                self.finished_sending_reqs.add(req_id)
+            # Retire only after drain; the scheduler releases on finished_sending.
             self._retire_request(transfer_id)
         self.prefilling_transfer_ids = ids
         if cached_prefix_available:

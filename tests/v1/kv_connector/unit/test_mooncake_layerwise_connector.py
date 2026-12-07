@@ -38,12 +38,14 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from .test_mooncake_connector import (
     _BootstrapClientStub,
     _make_test_kv_cache_config,
     _make_worker_vllm_config,
+    _remote_prefill_request,
     patch_worker_dependencies,
 )
 from .utils import create_model_runner_output, create_request, create_scheduler
@@ -276,7 +278,6 @@ async def test_layerwise_interval_batches_layers_and_flushes_each_chunk(
                 )
                 for req, blocks in (("a", (1, 2)), ("b", (3, 4)))
             )
-            worker.prepare_kv_writes(metadata)
             worker.start_load_kv(metadata)
             for i, (name, source) in enumerate(zip(names, sources)):
                 source[chunk].fill_(10 + i)
@@ -345,7 +346,6 @@ async def test_layerwise_prefix_copy_waits_for_complete_blocks_and_destination(
                 num_computed_tokens=block_size + prefix_delta,
             ),
         )
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         if not ready_before_start:
             assert not torch.any(destination)
@@ -408,7 +408,6 @@ async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(recu
                 num_computed_tokens=3 * size,
             ),
         )
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         worker._finish_pending_send(wait=True)
         assert not torch.any(destination)
@@ -437,7 +436,6 @@ async def test_layerwise_reuses_slices_across_hooks_and_refreshes_next_forward()
         metadata.requests = (
             mooncake_connector.PushReqMeta("a", "a", ((1, 2),), size, 2 * size),
         )
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         worker.save_kv_layer(names[0])
         worker._finish_pending_send(wait=True)
@@ -451,8 +449,8 @@ async def test_layerwise_reuses_slices_across_hooks_and_refreshes_next_forward()
         )
         assert reused_slice is first_slice
         worker.wait_for_save()
-        worker._process_pending_transfers(wait=True)
         assert not worker.cached_block_slices
+        worker._process_pending_transfers(wait=True)
         for destination in destinations:
             assert torch.all(destination[3] == 7)
             assert not torch.any(destination[4])
@@ -461,13 +459,12 @@ async def test_layerwise_reuses_slices_across_hooks_and_refreshes_next_forward()
         metadata.requests = (
             mooncake_connector.PushReqMeta("a", "a", ((1, 5),), 2 * size, 2 * size),
         )
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         for name in names:
             worker.save_kv_layer(name)
         worker.wait_for_save()
-        worker._process_pending_transfers(wait=True)
         assert not worker.cached_block_slices
+        worker._process_pending_transfers(wait=True)
         for destination in destinations:
             assert torch.all(destination[3] == 7)
             assert torch.all(destination[4] == 11)
@@ -498,7 +495,6 @@ async def test_layerwise_ready_at_bootstrap_publication_copies_registered_cache(
             mooncake_connector.PushReqMeta("a", "a", ((1,),), count, count),
         )
         metadata.reqs_to_send["a"] = ("a", [[1]])
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         worker.save_kv_layer(name)
         worker.wait_for_save()
@@ -546,13 +542,16 @@ def test_layerwise_early_completion_releases_blocks_before_worker_retirement(can
             ]
         ),
     )
-    if not cancel:
-        assert request.request_id in scheduler.requests  # One rank is insufficient.
+    assert request.request_id in scheduler.requests  # One rank is insufficient.
     third = scheduler.schedule()  # N+3 carries the normal retirement metadata.
-    if not cancel:
-        assert isinstance(third.kv_connector_metadata, MooncakeConnectorMetadata)
+    assert isinstance(third.kv_connector_metadata, MooncakeConnectorMetadata)
+    if cancel:
+        assert third.kv_connector_metadata.aborted_reqs == {
+            request.request_id: request.request_id
+        }
+    else:
         assert request.request_id in third.kv_connector_metadata.reqs_to_send
-        assert waiting.request_id not in third.num_scheduled_tokens
+    assert waiting.request_id not in third.num_scheduled_tokens
     # The existing executor aggregator joins reports arriving in different steps.
     scheduler.update_from_output(
         second,
@@ -565,11 +564,10 @@ def test_layerwise_early_completion_releases_blocks_before_worker_retirement(can
     )
     assert request.request_id not in scheduler.requests
     fourth = scheduler.schedule()
-    if not cancel:
-        assert waiting.request_id in fourth.num_scheduled_tokens
-        assert scheduler.kv_cache_manager.get_block_ids(waiting.request_id) == (
-            original_blocks
-        )
+    assert waiting.request_id in fourth.num_scheduled_tokens
+    assert (
+        scheduler.kv_cache_manager.get_block_ids(waiting.request_id) == original_blocks
+    )
     scheduler.update_from_output(
         third,
         create_model_runner_output(
@@ -627,7 +625,6 @@ async def test_layerwise_finished_prefill_drains_late_ready(
         destinations = [torch.zeros_like(source) for source in sources]
         for layer, source in enumerate(sources):
             source[blocks] = layer + 7
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         for name in names:
             worker.save_kv_layer(name)
@@ -637,7 +634,6 @@ async def test_layerwise_finished_prefill_drains_late_ready(
         assert scheduler.has_requests()
         empty = scheduler.schedule()
         assert empty.total_num_scheduled_tokens == 0
-        worker.prepare_kv_writes(empty.kv_connector_metadata)
         worker.start_load_kv(empty.kv_connector_metadata)
         assert worker.get_finished()[0] is None
         scheduler.update_from_output(empty, create_model_runner_output([]))
@@ -667,7 +663,6 @@ async def test_layerwise_finished_prefill_drains_late_ready(
                 else contextlib.nullcontext()
             ),
         ):
-            worker.prepare_kv_writes(empty.kv_connector_metadata)
             worker.start_load_kv(empty.kv_connector_metadata)
             worker._process_pending_transfers(wait=True)
         if write_status:
@@ -748,7 +743,6 @@ async def test_layerwise_ack_without_another_model_thread_poll(complete_before_s
         metadata.requests = (
             mooncake_connector.PushReqMeta("a", "a", ((1,),), size, size),
         )
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         try:
             worker.save_kv_layer(name)
@@ -807,7 +801,6 @@ async def test_async_layerwise_completes_unrelated_request_without_duplicate_sen
                         req_id, req_id, ((block,),), size, size
                     ),
                 )
-                worker.prepare_kv_writes(metadata)
                 worker.start_load_kv(metadata)
                 worker.save_kv_layer(names[0])
                 if req_id == "a":
@@ -825,7 +818,6 @@ async def test_async_layerwise_completes_unrelated_request_without_duplicate_sen
             metadata = MooncakeConnectorMetadata()
             metadata.reqs_to_send = {"a": ("a", [[1]]), "b": ("b", [[2]])}
             metadata.finished_req_ids = {"a", "b"}
-            worker.prepare_kv_writes(metadata)
             worker.start_load_kv(metadata)
             assert worker.get_finished()[0] is None
             assert "b" not in worker.requests_to_send
@@ -864,13 +856,14 @@ async def test_async_layerwise_cancellation_drains_recurrent_send_before_reuse(
         source[1].fill_(11)
         destination = torch.zeros_like(source)
         remote = _copy_destination_metadata(worker, [destination], {"a": (3,)})
-        await worker.send_kv_to_decode(b"decode", AsyncMock(), remote)
+        replies: queue.Queue[tuple[bytes, bytes]] = queue.Queue()
+        socket = AsyncMock(send_multipart=AsyncMock(side_effect=replies.put))
+        await worker.send_kv_to_decode(b"decode", socket, remote)
         size = worker.logical_block_size
         metadata = MooncakeConnectorMetadata()
         metadata.requests = (
             mooncake_connector.PushReqMeta("a", "a", ((1,),), size, 2 * size),
         )
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         worker.save_kv_layer(name)
         worker.wait_for_save()
@@ -881,16 +874,16 @@ async def test_async_layerwise_cancellation_drains_recurrent_send_before_reuse(
                 "a", "a", ((1,),), 2 * size, 2 * size, num_computed_tokens=size
             ),
         )
-        worker.prepare_kv_writes(metadata)
         worker.start_load_kv(metadata)
         worker.save_kv_layer(name)
         worker.wait_for_save()
         next_step = MooncakeConnectorMetadata()
         getattr(next_step, cancel_notice).add("a")
+        next_step.aborted_reqs = {"a": "a"}
 
         def overwrite():
             fence_entered.set()
-            worker.prepare_kv_writes(next_step)
+            worker.start_load_kv(next_step)
             source[1].fill_(99)
             overwritten.set()
 
@@ -900,20 +893,206 @@ async def test_async_layerwise_cancellation_drains_recurrent_send_before_reuse(
                 future = executor.submit(overwrite)
                 assert fence_entered.wait(10)
                 assert not overwritten.wait(0.1)
+                assert replies.empty()
             finally:
                 release.set()
             future.result(timeout=10)
         assert torch.all(destination[3] == 11)
         assert torch.all(source[1] == 99)
-        worker.start_load_kv(next_step)
+        response = msgspec.msgpack.decode(
+            replies.get(timeout=5)[1], type=MooncakeXferResponse
+        )
+        assert response.err_reqs == ["a"]
+        assert response.ok_reqs is None
         assert "a" not in worker.requests_to_send
+        assert worker.get_finished()[0] == {"a"}
+        assert worker.get_finished()[0] is None
 
 
-def test_async_layerwise_requires_early_hook_and_rejects_preemption():
+def test_layerwise_rejects_preemption_before_dispatch():
+    config = _make_worker_vllm_config("kv_producer", {"transfer_mode": "layerwise"})
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    config.scheduler_config.async_scheduling = False
+    scheduler = create_scheduler(config)
+    request = create_request(num_tokens=32, max_tokens=1, do_remote_decode=True)
+    scheduler.add_request(request)
+    scheduler.schedule()
+    scheduler.reset_prefix_cache(reset_running_requests=True)
+    with pytest.raises(RuntimeError, match="preemption recovery"):
+        scheduler.schedule()
+
+
+@pytest.mark.parametrize("phase", ["absent", "prefill_only", "ready_only", "completed"])
+@pytest.mark.asyncio
+async def test_layerwise_cancel_without_pending_send_releases_once(phase):
     with _layerwise_copy_worker() as worker:
-        metadata = MooncakeConnectorMetadata()
-        with pytest.raises(RuntimeError, match="runner pre-write hook"):
+        name = worker.registered_layer_names[0]
+        source = worker.device_kv_caches[name]
+        source[1].fill_(11)
+        destination = torch.zeros_like(source)
+        remote = _copy_destination_metadata(worker, [destination], {"a": (3,)})
+        replies: queue.Queue[tuple[bytes, bytes]] = queue.Queue()
+        socket = AsyncMock(send_multipart=AsyncMock(side_effect=replies.put))
+        if phase in ("ready_only", "completed"):
+            await worker.send_kv_to_decode(b"decode", socket, remote)
+        if phase in ("prefill_only", "completed"):
+            size = worker.logical_block_size
+            metadata = MooncakeConnectorMetadata()
+            metadata.requests = (
+                mooncake_connector.PushReqMeta("a", "a", ((1,),), size, size),
+            )
             worker.start_load_kv(metadata)
-        metadata.preempted_req_ids = {"a"}
-        with pytest.raises(RuntimeError, match="preemption recovery"):
-            worker.prepare_kv_writes(metadata)
+            worker.save_kv_layer(name)
+            worker.wait_for_save()
+        if phase == "completed":
+            worker._process_pending_transfers(wait=True)
+            assert worker.get_finished()[0] == {"a"}
+            response = msgspec.msgpack.decode(
+                replies.get(timeout=5)[1], type=MooncakeXferResponse
+            )
+            assert response.ok_reqs == ["a"]
+        aborted = MooncakeConnectorMetadata()
+        aborted.aborted_reqs = {"a": "a"}
+        worker.start_load_kv(aborted)
+        assert worker.get_finished()[0] == (None if phase == "completed" else {"a"})
+        assert worker.get_finished()[0] is None
+        if phase != "completed":
+            # A D-ready arriving after cancellation must not revive the transfer.
+            if phase in ("absent", "prefill_only"):
+                await worker.send_kv_to_decode(b"decode", socket, remote)
+                worker.start_load_kv(MooncakeConnectorMetadata())
+            response = msgspec.msgpack.decode(
+                replies.get(timeout=5)[1], type=MooncakeXferResponse
+            )
+            assert response.err_reqs == ["a"]
+            assert not torch.any(destination)
+            assert worker.get_finished()[0] is None
+
+
+@pytest.mark.parametrize(
+    ("num_ranks", "early_ranks"),
+    [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2), (4, 1), (4, 3), (4, 4)],
+)
+def test_layerwise_cancel_joins_early_and_late_rank_completions(num_ranks, early_ranks):
+    """Retain until every rank finishes, without requiring a duplicate report."""
+    config = _make_worker_vllm_config("kv_producer", {"transfer_mode": "layerwise"})
+    config.parallel_config = ParallelConfig(tensor_parallel_size=num_ranks)
+    config.scheduler_config.async_scheduling = True
+    config.cache_config.enable_prefix_caching = False
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    scheduler = create_scheduler(config, num_blocks=2)
+    size = config.cache_config.block_size
+    request = create_request(num_tokens=size, max_tokens=1, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = request.request_id
+    scheduler.add_request(request)
+    scheduled = scheduler.schedule()
+    original_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    aggregator = KVOutputAggregator(num_ranks)
+    completed = aggregator.aggregate(
+        [
+            create_model_runner_output(
+                [],
+                finished_sending={request.request_id} if rank < early_ranks else None,
+            )
+            for rank in range(num_ranks)
+        ]
+    )
+    assert completed is not None and completed.kv_connector_output is not None
+    assert scheduler.connector is not None
+    scheduler.connector.update_connector_output(completed.kv_connector_output)
+    assert not completed.kv_connector_output.finished_sending
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    if early_ranks == num_ranks:
+        assert request.request_id not in scheduler.requests
+    else:
+        assert request.request_id in scheduler.requests
+        assert scheduler.kv_cache_manager.get_block_ids(request.request_id) == (
+            original_blocks
+        )
+    # A single-process no-forward result omits an empty connector output.
+    empty = ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput())
+    assert empty.kv_connector_output is None
+    scheduler.update_from_output(scheduled, empty)
+    aborted_step = scheduler.schedule()
+    assert aborted_step.total_num_scheduled_tokens == 0
+    if early_ranks < num_ranks:
+        assert request.request_id in scheduler.requests
+        completed = aggregator.aggregate(
+            [
+                create_model_runner_output(
+                    [],
+                    finished_sending={request.request_id}
+                    if rank >= early_ranks
+                    else None,
+                )
+                for rank in range(num_ranks)
+            ]
+        )
+        assert completed is not None
+        scheduler.update_from_output(aborted_step, completed)
+    else:
+        scheduler.update_from_output(aborted_step, empty)
+    assert request.request_id not in scheduler.requests
+    waiting = create_request(num_tokens=size, max_tokens=1)
+    scheduler.add_request(waiting)
+    next_step = scheduler.schedule()
+    assert waiting.request_id in next_step.num_scheduled_tokens
+    assert (
+        scheduler.kv_cache_manager.get_block_ids(waiting.request_id) == original_blocks
+    )
+
+
+@pytest.mark.parametrize("mode", ["request", "layerwise"])
+@pytest.mark.parametrize("complete_before_abort", [False, True])
+def test_decode_abort_retains_blocks_until_all_ranks_finish(
+    mode, complete_before_abort
+):
+    config = _make_worker_vllm_config("kv_consumer", {"transfer_mode": mode})
+    config.parallel_config = ParallelConfig(tensor_parallel_size=2)
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.enable_prefix_caching = False
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    scheduler = create_scheduler(config)
+    request = _remote_prefill_request(100, config.cache_config.block_size)
+    scheduler.add_request(request)
+    scheduled = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    original_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    aggregator = KVOutputAggregator(2)
+
+    def report(rank):
+        output = aggregator.aggregate(
+            [
+                create_model_runner_output(
+                    [], finished_recving={request.request_id} if i == rank else None
+                )
+                for i in range(2)
+            ]
+        )
+        assert output is not None
+        step = scheduled if rank == 0 else scheduler.schedule()
+        scheduler.update_from_output(step, output)
+
+    report(0)
+    if complete_before_abort:
+        report(1)
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    if not complete_before_abort:
+        assert request.request_id in scheduler._aborted_kv_loads
+        assert scheduler.kv_cache_manager.get_block_ids(request.request_id) == (
+            original_blocks
+        )
+        report(1)
+    assert request.request_id not in scheduler.requests
+    assert request.request_id not in scheduler._aborted_kv_loads
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_layerwise_rejects_hisparse(role):
+    config = _make_worker_vllm_config(role, {"transfer_mode": "layerwise"})
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    cache = _make_test_kv_cache_config()
+    cache.hisparse_host_num_blocks = 64
+    with pytest.raises(ValueError, match="HiSparse"):
+        MooncakeConnector(config, KVConnectorRole.SCHEDULER, cache)

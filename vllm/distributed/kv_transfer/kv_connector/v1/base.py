@@ -418,15 +418,6 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
-    def prepare_kv_writes(self, kv_connector_metadata: KVConnectorMetadata) -> None:
-        """Protect outstanding transfers before any writes in a runner step.
-
-        Unlike start_load_kv, this runs before request-state updates, cache
-        zeroing, block copies and recurrent-state preprocessing. Connectors
-        can drain cancelled transfers here before their blocks are reused.
-        """
-        return
-
     @abstractmethod
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """Start loading the KV cache from the connector to vLLM's paged
@@ -508,7 +499,8 @@ class KVConnectorBase_V1(ABC):
             previously returned True from request_finished() and their ids were
             provided in this call or a prior one. A connector reporting sends
             earlier must defer their release in update_connector_output() until
-            request_finished() and discard completions for cancelled requests.
+            request_finished() and discard completions for requests whose blocks
+            have already been freed.
 
         """
         return None, None
