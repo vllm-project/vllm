@@ -130,6 +130,25 @@ def store_context_kv(
         )
 
 
+def shared_slot_mapping(
+    slot_mapping: torch.Tensor | list[torch.Tensor | None] | None,
+) -> torch.Tensor | None:
+    """The context slot mapping when every draft layer shares it, else None
+    (dummy runs, and drafts whose layers span several KV cache groups)."""
+    if slot_mapping is None or isinstance(slot_mapping, torch.Tensor):
+        return slot_mapping
+    first = slot_mapping[0]
+    if first is None or any(
+        s is None
+        or s.data_ptr() != first.data_ptr()
+        or s.shape != first.shape
+        or s.stride() != first.stride()
+        for s in slot_mapping
+    ):
+        return None
+    return first
+
+
 class ContextKVWriter:
     """`store_context_kv` into the draft layers' caches, with the cache and fp8
     scale pointer tables rebuilt only when the caches move."""
@@ -150,27 +169,17 @@ class ContextKVWriter:
         eps: float,
     ) -> None:
         """`kv` `[N, L, 2, nkv, hd]` of the `attns` (`Attention` layers),
-        `weight` `[L, hd]`, `rope` the cos/sin cache in `kv`'s dtype; one slot
-        mapping, or the same one per layer. No slot mapping stores nothing."""
-        if isinstance(slot_mapping, (list, tuple)):
-            slots = slot_mapping[0]
-            assert all(
-                s is slots
-                or (
-                    s is not None
-                    and slots is not None
-                    and s.data_ptr() == slots.data_ptr()
-                    and s.shape == slots.shape
-                    and s.stride() == slots.stride()
-                )
-                for s in slot_mapping
-            )
-        else:
-            slots = slot_mapping
+        `weight` `[L, hd]`, `rope` the full-rotary cos/sin cache in `kv`'s dtype;
+        one slot mapping, or the same one per layer. No slot mapping stores
+        nothing."""
+        slots = shared_slot_mapping(slot_mapping)
         if slots is None:
+            assert not isinstance(slot_mapping, (list, tuple)) or all(
+                s is None for s in slot_mapping
+            ), "the draft layers span several KV cache groups"
             return
         assert kv.is_contiguous() and kv.dtype == torch.bfloat16
-        assert rope.dtype == kv.dtype
+        assert rope.dtype == kv.dtype and rope.shape[-1] == kv.shape[-1]
         assert slots.stride(0) == 1
         caches = [attn.kv_cache for attn in attns]
         cache = caches[0]

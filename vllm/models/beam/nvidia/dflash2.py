@@ -425,14 +425,12 @@ class DFlash2BeamModel(nn.Module):
         kv = F.linear(normed, self._context_kv_weight).view(
             num_ctx, num_layers, 2, num_kv_heads, head_dim
         )
-        rotary = self.layers[0].self_attn.rotary_emb
-        assert rotary.rotary_dim == rotary.head_size
         self._context_kv_writer(
             [layer.self_attn.attn for layer in self.layers],
             kv,
             self._context_k_norm_weight,
             context_positions,
-            rotary.cos_sin_cache,
+            self.layers[0].self_attn.rotary_emb.cos_sin_cache,
             context_slot_mapping,
             self.layers[0].self_attn.k_norm.variance_epsilon,
         )

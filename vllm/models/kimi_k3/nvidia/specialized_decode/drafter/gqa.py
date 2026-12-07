@@ -27,12 +27,16 @@ from vllm import _custom_ops as ops
 from vllm.compilation.decorators import ignore_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.models.qwen3_dspark import (
     Qwen3DSparkForCausalLM,
     Qwen3DSparkModel,
 )
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.models.common.ops.draft_context_kv import ContextKVWriter
+from vllm.models.common.ops.draft_context_kv import (
+    ContextKVWriter,
+    shared_slot_mapping,
+)
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
 from vllm.v1.attention.backends.flashinfer import FlashInferImpl
 
@@ -66,9 +70,12 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
         self._embed: list = []  # the target embedding, aliased after the load
         self._fused_qk = all(_fusable(layer.self_attn) for layer in self.layers)
         rope = self.layers[0].self_attn.rotary_emb
+        cache_dtypes = {layer.self_attn.attn.kv_cache_dtype for layer in self.layers}
         self._context_kv_writer = (
             ContextKVWriter()
-            if self._fused_qk and rope.rotary_dim == rope.head_size
+            if self._fused_qk
+            and rope.rotary_dim == rope.head_size
+            and len(cache_dtypes) == 1
             else None
         )
 
@@ -101,7 +108,11 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
         context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
     ) -> None:
         writer = self._context_kv_writer
-        if writer is None or context_states.dtype != torch.bfloat16:
+        if (
+            writer is None
+            or context_states.dtype != torch.bfloat16
+            or shared_slot_mapping(context_slot_mapping) is None
+        ):
             super().precompute_and_store_context_kv(
                 context_states, context_positions, context_slot_mapping
             )
@@ -118,7 +129,7 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
             kv,
             self._k_norm_weights,
             context_positions,
-            self.layers[0].self_attn.rotary_emb._match_cos_sin_cache_dtype(kv),
+            self._rope_cos_sin_cache.to(kv.dtype),  # as the stock context RoPE
             context_slot_mapping,
             self._rms_norm_eps,
         )
@@ -187,6 +198,7 @@ def _fusable(attn) -> bool:
         and impl.dcp_world_size == 1
         and attn.attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
         and attn.v_scale is None
+        and type(rope).forward_cuda is RotaryEmbedding.forward_cuda
         and rope.is_neox_style
         and rope.rotary_dim % 8 == 0
         and attn.head_dim in (64, 128, 192, 256)
@@ -208,7 +220,7 @@ def _attention(attn, positions, hidden, fused: bool) -> torch.Tensor:
         qkv,
         attn.q_norm.weight,
         attn.k_norm.weight,
-        attn.rotary_emb._match_cos_sin_cache_dtype(qkv),
+        attn.rotary_emb.cos_sin_cache,  # as the stock RoPE: any dtype
         positions,
         slot_mapping,
         key_cache,
