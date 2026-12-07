@@ -847,11 +847,12 @@ cupy-cuda13x==14.2.0 \
     --hash=sha256:f9a2a55abf889f6df68b5f62cd5f3ec4a2f305ac57ed09becd52e16201edcd86 \
     --hash=sha256:ff0bdebd1b43c0c6db53095784c787c4e4eae671356cf521c4b7482ed78a1a7e
     # via lmcache
-dpcpp-cpp-rt==2026.1.2 \
-    --hash=sha256:1eeaceda2d11010a69bd891f12be08bdb4628f6ed3de9b2e53655bf6c19638d1 \
-    --hash=sha256:77396a9e5e388bc9f778ec4c1131181966ea5e31fd68ed49b2613844e869dc1c
+dpcpp-cpp-rt==2026.2.0 \
+    --hash=sha256:83dceab0d1245f40e96e61d046912d2d4ddd083645473ac00f9d5f363b2543d5 \
+    --hash=sha256:aa614528b93506075eac5d5c0f1eae74e29559156d2633bf2b091059f766c812
     # via
     #   -c requirements/test/xpu.txt
+    #   intel-pti
     #   onemkl-sycl-blas
     #   onemkl-sycl-dft
     #   onemkl-sycl-lapack
@@ -1333,6 +1334,7 @@ huggingface-hub==2.4.0 \
     # via
     #   -c requirements/common.txt
     #   -c requirements/test/xpu.txt
+    #   kernels
     #   lmcache
     #   tokenizers
     #   transformers
@@ -1346,45 +1348,38 @@ idna==3.18 \
     #   httpx2
     #   requests
     #   yarl
-impi-rt==2021.18.1 \
-    --hash=sha256:51ca89c1e64e60d86a7d40a7d6124312ba63aafc03fb6aacc140b3c66371d814 \
-    --hash=sha256:a4ec3c4b6bda016db573b2505a4d7c59ddfb0c94553eead301da917891c7b6ab
-    # via
-    #   -c requirements/test/xpu.txt
-    #   oneccl
-    #   torch
 iniconfig==2.3.0 \
     --hash=sha256:c76315c77db068650d49c5b56314774a7804df16fee4402c1f19d6d15d8c4730 \
     --hash=sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12
     # via
     #   -c requirements/test/xpu.txt
     #   pytest
-intel-cmplr-lib-rt==2026.1.2 \
-    --hash=sha256:7b15df26eb09cf7b99395a14fa3158fc62f274085eaa20f4ec4f667c379b4e30 \
-    --hash=sha256:b4a975deeb97eee26c15e7038f63635c4dacc33151506f2e5c56cc5758cbe462
+intel-cmplr-lib-rt==2026.2.0 \
+    --hash=sha256:9f713083073a820d2496a6da8e8d4f3482aba6640f74521d25ea48dcebe72748 \
+    --hash=sha256:bfeec6a2a1f032a36490cc46cb1d566813fd75fd9e068b80f231043abfb4dc98
     # via
     #   -c requirements/test/xpu.txt
     #   intel-sycl-rt
     #   torch
-intel-cmplr-lib-ur==2026.1.2 \
-    --hash=sha256:b27207f3b42d12ce88cd53ca8b3b7a7e79755aa07a84eccf1c209fcbefe468bf \
-    --hash=sha256:e2ef94d758948a5c52090f723bc113b8614a8a4187f017668d0375b72a8be653
+intel-cmplr-lib-ur==2026.2.0 \
+    --hash=sha256:0d0a5099aa2e1e38375b509c2a8182e719ed74aa656b2a800ddf6cfbd3384b80 \
+    --hash=sha256:5bbf5f18ed13c801895d6f5fc40f0ef356344345b84c3bf29cc7b57bd3df9362
     # via
     #   -c requirements/test/xpu.txt
     #   intel-openmp
     #   intel-sycl-rt
     #   torch
-intel-cmplr-lic-rt==2026.1.2 \
-    --hash=sha256:f4d8ec7bada4e21f1c16555b6a2be7ba1d28a11463dd7bbb57055e0c41c4a2fb \
-    --hash=sha256:fb8076864a666a8e646cdeb25e724ab82a6aa928abbcf8c1096cc1bba49867ec
+intel-cmplr-lic-rt==2026.2.0 \
+    --hash=sha256:3941f1f6ace10167fd90f282f709af2e426fff29d5ca13c1ff10beb05aa86d79 \
+    --hash=sha256:402d9bc7fd418ab2df7a75b0545cf447bb52e02bedf4e3af0e7d5809b66d749d
     # via
     #   -c requirements/test/xpu.txt
     #   intel-opencl-rt
     #   intel-sycl-rt
     #   torch
-intel-opencl-rt==2026.1.2 \
-    --hash=sha256:9b4da9a4e12e56c5eda5c93c22a8eb0579f5811d27a5d8cc1171303208308320 \
-    --hash=sha256:b543a09209fc157a70eb40f72338862a35cf86ad1ef4808d4e89cf0078bf8947
+intel-opencl-rt==2026.2.0 \
+    --hash=sha256:6b6215a420598b4999ee01caca6d5cbe106aa4155c46c52377619c5aafce9f67 \
+    --hash=sha256:c900767f22f2dc2b3e67b8a8f54c7a608f367949c12ee8afce729b35cb19f243
     # via
     #   -c requirements/test/xpu.txt
     #   dpcpp-cpp-rt
@@ -1394,23 +1389,23 @@ intel-opencl-rt==2026.1.2 \
     #   onemkl-sycl-rng
     #   onemkl-sycl-sparse
     #   torch
-intel-openmp==2026.1.2 \
-    --hash=sha256:4612231a3605db891265c1d8cc4af49ee66009dc55f24012770a9faf3d8ac35e \
-    --hash=sha256:c5fd1bfb8306f7a21abc7494c700ca117bf4abbde841e48b263904ac50b1d694
+intel-openmp==2026.2.0 \
+    --hash=sha256:0fcd60701d6dcf8f17cd40c9733d7046ff3b82921a0a039bea2e6a68fb12c152 \
+    --hash=sha256:2308a1a3e74718a9cd8cccf218c34d8cd80b43d3b89dfbb01b38dee205c50980
     # via
     #   -c requirements/test/xpu.txt
     #   dpcpp-cpp-rt
     #   mkl
     #   torch
-intel-pti==1.1.0 \
-    --hash=sha256:34211ebb05c6e4723c20c94c46e467a60f444365b17d659e13d3e8000f39e99a \
-    --hash=sha256:62bb374068d5e43239db7a75d19e673e21be68603092de6238522cad4ea8c9ca
+intel-pti==1.2.1 \
+    --hash=sha256:2006e55bdffc0e37f0c9fb68fef8f3e4f86dd001796bce1eec68332d799c8dee \
+    --hash=sha256:fe09facac283db7e48fc2c570629f7f6db77e59d36be35be3edaf8d8fe3f505a
     # via
     #   -c requirements/test/xpu.txt
     #   torch
-intel-sycl-rt==2026.1.2 \
-    --hash=sha256:7f1f3d92adeb135b6129bbe6f7d939c0416e584594d038213a74fb56237e619a \
-    --hash=sha256:9f4c9aff11177a29ff81bcecffd47e43b1edf54b766f97ed1dac13a820b649e6
+intel-sycl-rt==2026.2.0 \
+    --hash=sha256:16533cb8a6bc10f884201b354b8d167b041af42eeff06cc3f5af0a025bc8bac7 \
+    --hash=sha256:ad920da1ffcb43edbc03422a7c85094997e6d578f9ab534743442af70bcbfaa1
     # via
     #   -c requirements/test/xpu.txt
     #   dpcpp-cpp-rt
@@ -1422,6 +1417,63 @@ jinja2==3.1.6 \
     #   -c requirements/test/xpu.txt
     #   -c requirements/xpu.txt
     #   torch
+kernels==0.19.1 \
+    --hash=sha256:09c8bc3cc5f4a7fb959bcfc2a2e0010360474f1fa6009dcf53c1084192365ba5 \
+    --hash=sha256:0b048108bbbc2eccb23dc570501b9ad9d8aab5f8bedfb32bcbc8e461374f1a61 \
+    --hash=sha256:0b1006bc4ecd7b5ab1f458df8137f093e32eaf1085fcea929c0a241f3aff93eb \
+    --hash=sha256:134d91da324de51b4b27987270d4126e888f0dbc8f2a80fa53048d3043cbcc35 \
+    --hash=sha256:13511f9c9b7056a7b2faa49f56cace926226baa4ad77818c397e7e9b055d08cd \
+    --hash=sha256:1a460f443030fcb83dac1e47c64e23c8dff577c385fab10b9cb72a10c94437d3 \
+    --hash=sha256:1c65f6bd3dfa2376d9e667d10e1f28a2c3b337f337a5bdbd6d9586734a0040e1 \
+    --hash=sha256:1dad7611673d8ed6f0e82707e1081d55f755520925667b959e1c2fed34af634c \
+    --hash=sha256:2690906566772ee7d1e57be64a2d0c2ddf6d8f3943c24b832fac8e3ed693f45d \
+    --hash=sha256:271b08f3d7d4f0c2d8e7e8743d64e669b31429d74871c21dd3d94a46a1c1874a \
+    --hash=sha256:3540d2401f44ac31aba2e2451e373470450cf5a78e985398655f2dbf4b9c0fb0 \
+    --hash=sha256:35e90d2dc1d78d67d2caf1e14aa6b3c41b6c3c6bcc3be8f5d1884785fc50bbd5 \
+    --hash=sha256:3b2f4eddecc1e6bdd8268bc55311c813813370e8ff19e55103d2efadb474885a \
+    --hash=sha256:426c7453ad1afd8eface86b04e095830f1b9e135ac9af74712eeb88c5852d045 \
+    --hash=sha256:4842c28b354d458e6588c5482456426adbb671c98089561b5f31db533a646df8 \
+    --hash=sha256:545579f895aca11926c4a4d63d93543336e198aa81de9ee7584337fd8678d31d \
+    --hash=sha256:5714ba55371766e1182b449d28e4a80088e18a5d862762ca2e76f81551d958d5 \
+    --hash=sha256:5af5a17d7e895ccd166fc3722013ea7d96912c655884882b0b39a52b2fe49aff \
+    --hash=sha256:6014725d49f707c30679c11d5965f1105d6447cd2753c8df8eb82fc858b9ecd1 \
+    --hash=sha256:62807b368aad6050856c415236f102a0338a281b54768342337222aed9fe1f98 \
+    --hash=sha256:6356f358d3428065d625a3bdedec452758acb00aac0b695b85005283b8245d91 \
+    --hash=sha256:69f4c8295e9076cb35e424b8333b8433f486b9c0a3c386a5ff1e3d58ee0b278f \
+    --hash=sha256:6cd75b2f5cc0cad9698e28e0302f08a90344f6b3f015ebc022c68e0e35acf8c6 \
+    --hash=sha256:778c2929bc74d6d65489e9b5cd664d4b4a3c428aeb838c6a9e9519f19941aa8e \
+    --hash=sha256:867a7b9c8d1016f9f9acf29a50b561e3406e85cbe3682b1e4ce8064d3c621851 \
+    --hash=sha256:86950bdaead9890c68e9e87aed507167590f46e55994d08e9061db9150b2c173 \
+    --hash=sha256:869aad3433f8d6ea69cdb2d748bff061a57b990f26dedabf61a08dbeb6e84b30 \
+    --hash=sha256:8e178538498fe58787682f3a49e1f871eef80388f39411baf939b9a282f521ee \
+    --hash=sha256:8eec572d215891985060eb049daead5aa2bceb26f02b3cf747c1cca6ed844b6f \
+    --hash=sha256:96fd10ee949e65c3da53c0638884cfbf4bd03addc8e12230bfe652bce242ddae \
+    --hash=sha256:988d04dcc54c4210b50b1a86544a9968e8735daf90069b20a607e97de7063527 \
+    --hash=sha256:9b81d33859cd62c9a0f5686df4df8185da8f3d34e33d310a5f21dd2a0fe83ef7 \
+    --hash=sha256:9f2c0a7254f72235bb404c6cde4dfd8e49a41d92bc7e155bcc1000ec01536cc2 \
+    --hash=sha256:a57a93e16cd04bc3c74f36713ad869e71c61fa47b7a246913171a3394419ce54 \
+    --hash=sha256:a69fa15f53e72953b43e61320f314505a1ecfd68d5e4c121b7c196a5fd0f14e4 \
+    --hash=sha256:a8caf7655e2af041c58566cbae7cb932876988d18b558255411271020f5e6ba2 \
+    --hash=sha256:a8d4763dc29d05b37458067f9700d494352c011abba4ed17c10952cc6edb5129 \
+    --hash=sha256:a9202e8a0d741b1911ccb5a4f8abc41b16adc9700028909dc0f91cfea19e8d53 \
+    --hash=sha256:bc4710069ab6955a9ae46f8a3565f5cf472edc5b5025e29b88cfc7e928aa5edd \
+    --hash=sha256:c12fe88a23b688d6c3bb79fc2e9c5e92258792bf5f09186171ba036f9e8c20c4 \
+    --hash=sha256:cac1314bf738971153e43b70cd600da2422c1228ffcbf3a642e13b3f7ecbc0ab \
+    --hash=sha256:cdf7512e994c4b578e7b4a75185bc20f2f891c3e050e5c9ad2c3725b04e2c037 \
+    --hash=sha256:d1ecc0fd9b8eb79fbeeec6bd3d0c9dee3fe4795882e5e5f73b12f2d4c628c7cf \
+    --hash=sha256:dbfbf575b5525e44231716d2a958bef31a55b0d4e2ce113dc224f31409abe3e3 \
+    --hash=sha256:e0e08d194cae55be9f9384bb2a634379157be4654b5dc773ae1afb1988a31e1c \
+    --hash=sha256:e17104ea57199cac5fa61623c2dbc0a643a902e3c0acdefc574c332a57e0266c \
+    --hash=sha256:e199efcb0d39ef0071c6443b2bace48d831115a5b9e057959d6589a8be9f1518 \
+    --hash=sha256:e2ad8debe889601dc120af50123cfd905edd25817e421f37bebe0cc555d261fe \
+    --hash=sha256:e8673403ea80d735be0fe39d1b9ecea65e4e54ca289bd2bc7837bf14d2ff1443 \
+    --hash=sha256:ee301b1165faf7fa7fd88afad8488597d4d36ff312217a07fcddcd6ff2c1098e \
+    --hash=sha256:ef17f07c799993bbc6c1a92df14e252e029f9fd35b35f0bf783cc1cf100037f5 \
+    --hash=sha256:f908c9e84c567850bcf14e8e9ee800c5596792c85f672a89470fe7c226d0883f \
+    --hash=sha256:fb3ca2bcdf783e52cacc9b129cdd0e5ea8ebf3fd58b733c09a4370e7e703ecf6
+    # via
+    #   -c requirements/test/xpu.txt
+    #   transformers
 llvmlite==0.47.0 \
     --hash=sha256:003bcf7fa579e14db59c1a1e113f93ab8a06b56a4be31c7f08264d1d4072d077 \
     --hash=sha256:12a69d4bb05f402f30477e21eeabe81911e7c251cecb192bed82cd83c9db10d8 \
@@ -1633,9 +1685,9 @@ mdurl==0.1.2 \
     # via
     #   -c requirements/test/xpu.txt
     #   markdown-it-py
-mkl==2026.1.0 \
-    --hash=sha256:4d5a26449818a8aebd4b2aaf6b291831e691f9cf74b152df49b99cf48bbd5360 \
-    --hash=sha256:8194a8270d70622eff00eec84c793efc382b14848b98c3ace6bacdda42170a80
+mkl==2026.2.0 \
+    --hash=sha256:5f2c187f0dda47efa19c1922cb3c8815924b8e5ed1613d28a3a69ec2327d4045 \
+    --hash=sha256:eaab1875ce9f47ab3c66d5632cef06baf768c05781f2f28847bdbc4343500ed7
     # via
     #   -c requirements/test/xpu.txt
     #   onemkl-sycl-blas
@@ -1643,6 +1695,13 @@ mkl==2026.1.0 \
     #   onemkl-sycl-lapack
     #   onemkl-sycl-rng
     #   onemkl-sycl-sparse
+    #   torch
+modified-libfabric==2.6.13 \
+    --hash=sha256:7d40b301de67864da2473635adf59ab3ab9b1b898daf90271686fcdc1d46ad9a \
+    --hash=sha256:f96bc2f1b33967d2d9941e88c450f564c0b0fa2cecb8e8ed3870739c5f49780e
+    # via
+    #   -c requirements/test/xpu.txt
+    #   oneccl
     #   torch
 mpmath==1.3.0 \
     --hash=sha256:7a28eb2a9774d00c7bc92411c19a89209d5da7c4c9a9e227be8330a23a25b91f \
@@ -2029,53 +2088,46 @@ nvtx==0.2.17 \
     --hash=sha256:f4c7ab0ce3a021ea4a98b6ef70826d7a032bb962114544d9c35e82470ac2e078 \
     --hash=sha256:f7de44271ab1365424373ea0feeb0dc62155b985704fa58e55b844381d515f9b
     # via lmcache
-oneccl==2022.1.2 \
-    --hash=sha256:c87c28fcce5435b03b8f01f3e669ab3ec59718f28f9ab537403b49efe83f4c16
+oneccl==2022.2.1 \
+    --hash=sha256:30e30d6c1486f12392e3833989a1cf98929b4f0b0cf52e5be6540c3a6404dc3e
     # via
     #   -c requirements/test/xpu.txt
     #   oneccl-devel
     #   torch
-oneccl-devel==2022.1.2 \
-    --hash=sha256:bdf97644da971fc112b6bd53d6e22e8ff032fb8f32442bb914e98727442c229d
+oneccl-devel==2022.2.1 \
+    --hash=sha256:34ae39ae884fcdb274a38cfa5eea92056d1d241fba527b94008e058ab29b071a
     # via
     #   -c requirements/test/xpu.txt
     #   torch
-onemkl-license==2026.1.0 \
-    --hash=sha256:39fd829648af92c9e03c22ba228f07174d829aaa2fe3c5f6cd7073b8eb8a9805 \
-    --hash=sha256:425b599af279e6bc03e27319d75aa156ca7dd8645dbcd0c324ef894d3fae6be3
-    # via
-    #   -c requirements/test/xpu.txt
-    #   mkl
-    #   torch
-onemkl-sycl-blas==2026.1.0 \
-    --hash=sha256:229dd19462b4a588c156ea73bce29feaf0e96434d797a9bae38a89694fc46493 \
-    --hash=sha256:c4478971431ac022a1b8268655bdb8cc49c877c93e8700e68e18c8271be42993
+onemkl-sycl-blas==2026.2.0 \
+    --hash=sha256:a5de37bfec344e819a325ac3fd508fe19d98bd64bf5f24ffafae42ad094127b0 \
+    --hash=sha256:d4b2fd07f652f8000bdd4c0d57d7fe1f40fd115952eee8188235a9deb7949387
     # via
     #   -c requirements/test/xpu.txt
     #   onemkl-sycl-lapack
     #   onemkl-sycl-sparse
     #   torch
-onemkl-sycl-dft==2026.1.0 \
-    --hash=sha256:71bd34f8c25b6869a440a01eadd2743151601bf2d011b01c11206ec81f6de80b \
-    --hash=sha256:f57ec87c2af23dbae00f94fd3941c2443beb5330c82eec8475d8c219b13e35bc
+onemkl-sycl-dft==2026.2.0 \
+    --hash=sha256:2cb6760c7f3d2e6141e31b326a8cfa43c76c1feaf98cfc51570f92efbf61d03a \
+    --hash=sha256:9f7d713524d899dc35d0cd833e32d7685ed4165ec76ac187c056994b2c00c3ca
     # via
     #   -c requirements/test/xpu.txt
     #   torch
-onemkl-sycl-lapack==2026.1.0 \
-    --hash=sha256:97ff3626f99463e50734a85034ed2ca765601b5c5d3b0560695da7aec0b4f629 \
-    --hash=sha256:e25599ff5a23439d52021ed2f29bf0450a5bfd77495084694032d0bd8c4188ba
+onemkl-sycl-lapack==2026.2.0 \
+    --hash=sha256:7f74f2d24f363b605358f1734dbe6cf48f4d631e31054c056b1811e5903b8803 \
+    --hash=sha256:cdd3195d09328c17d0cf6015b184cfa9186c0c3482b02bd2aa21cbb121c9c036
     # via
     #   -c requirements/test/xpu.txt
     #   torch
-onemkl-sycl-rng==2026.1.0 \
-    --hash=sha256:6d24ee79da2d7fe38b99dfdf3c36e39f2dc796be0ab5c477a3e6d1c244ed5ccd \
-    --hash=sha256:fb5f168c5032777fa65022272d77e2c67ada06c4d89459a2d08cd0b2ad56c041
+onemkl-sycl-rng==2026.2.0 \
+    --hash=sha256:8cf1c4979a37f7affa098b811258efb5770c2fb49806c38d98a0c25c00fd0473 \
+    --hash=sha256:90e0954cba620210733a4f7434ee6cf007c3592cd678bb07828a300451b1d5ba
     # via
     #   -c requirements/test/xpu.txt
     #   torch
-onemkl-sycl-sparse==2026.1.0 \
-    --hash=sha256:50e6fe2cd901090d473fc572001cfa5c0d000719036745e3a4c95ea74b32f9cc \
-    --hash=sha256:b8ded2ac3a693089fa42e600b22ccd8a84c67017d2e32faf5a17272b564a1eed
+onemkl-sycl-sparse==2026.2.0 \
+    --hash=sha256:1d892afb7b043945907cb666fcc9e7243439a6281ae084fc9267a6cb1ba348eb \
+    --hash=sha256:b471c3d56b214295f320af52923a8c6b87769b2ad0d727e0a925890fdf95b9bb
     # via
     #   -c requirements/test/xpu.txt
     #   torch
@@ -2173,6 +2225,7 @@ packaging==26.3 \
     #   -c requirements/test/xpu.txt
     #   -c requirements/xpu.txt
     #   huggingface-hub
+    #   kernels
     #   pytest
     #   setuptools-scm
     #   transformers
@@ -2624,6 +2677,7 @@ pyyaml==6.0.3 \
     # via
     #   -c requirements/test/xpu.txt
     #   huggingface-hub
+    #   kernels
     #   lmcache
     #   transformers
 pyzes==0.1.3 \
@@ -2933,17 +2987,17 @@ sympy==1.14.0 \
     # via
     #   -c requirements/test/xpu.txt
     #   torch
-tbb==2023.1.0 \
-    --hash=sha256:27df1315202defc67a73800c667ba4fbd03cf8924f73949373d4a34d1443fca2 \
-    --hash=sha256:64ad35241c736a595498f5343abec8eaaa203e9fe0dbdbf4b86d37c5a3ab1d9c
+tbb==2023.2.0 \
+    --hash=sha256:7d80615b6e970f11671fa05b6eaa9483ac864fbfe525ac280271a78b37870b7c \
+    --hash=sha256:b39121cbdaff350fc61a448766cbb26807c523491d66e364838c9feeb3c6a0eb
     # via
     #   -c requirements/test/xpu.txt
     #   intel-opencl-rt
     #   mkl
     #   torch
-tcmlib==1.5.0 \
-    --hash=sha256:9d7c01cff35aae9bf5390b620680ebdf10a7d211c22d6488a27a029502e7d0aa \
-    --hash=sha256:f7b62787214083d490b39d7650f1e477eeacc875e7f86799feb9aa1fd34460d4
+tcmlib==1.6.0 \
+    --hash=sha256:46c2491988bfd18c4733eeb08aca6a386706a497b92cc51d155f37ddea003c14 \
+    --hash=sha256:7f65c0a6d56f2b1383b3022e873175f5025db00a5c7d0aaeb019300c25f5d482
     # via
     #   -c requirements/test/xpu.txt
     #   tbb
@@ -2978,21 +3032,27 @@ tokenizers==0.23.3 \
     #   -c requirements/common.txt
     #   -c requirements/test/xpu.txt
     #   transformers
-torch==2.15.0+xpu \
-    --hash=sha256:021dcbb1e2fdb0aecfe0783ce1b738bbc2a2a1b40957a2f97e3efa99d1cf0e6e \
-    --hash=sha256:1107461b7b86c8fb641792a863c7600b64866450661a334036799c4f11834521 \
-    --hash=sha256:123135368c5f4e2aaa4e87c26f67d6844b446e88a371de2fc9917486cc6ad6e9 \
-    --hash=sha256:16f89c6267e532bce5f6fc92fcbca8d3730a7271619f36063e7289e4fa688b15 \
-    --hash=sha256:18988a7744cd8126c4da7dd8bee30d6c99e6433540d66103ec158e9ee47d0ead \
-    --hash=sha256:20466bb3a6c9742d98d306c760c604834211f308e05a1fa1143318c1bcd596db \
-    --hash=sha256:402bfd4b0bdcc7ca4e56a74562aed220eea8754dba8a5b5e5b1fc6214b69706c \
-    --hash=sha256:44347b554ff6d200859d7f23656c15c48736837c542851ab5b18b2db7fef2586 \
-    --hash=sha256:7ccfe7bd112232fddafb644656e8f10045ee5bc828407678c58a73ac6b86ff58 \
-    --hash=sha256:ad293f17b1491692f215720173133bc90cfee044d47bb4abcc55caf6c039cc18 \
-    --hash=sha256:bb878319e82da2ebc7098bbbbb540f31fd2b4834cb465d2f65cb595267b61166 \
-    --hash=sha256:bce990cb4403803098011d8ce79f352181fffa283cfc4d587f98603dc41683b8 \
-    --hash=sha256:dc64841fffe57f0a3c3b658c17ddb3266ea51829dcce27d9796ed3cb2e49282e \
-    --hash=sha256:f79f5121cf3b2dd80cdc4b70149f4230bd3b9e12b3aebc658d8b90f85241b867
+tomlkit==0.15.3 \
+    --hash=sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1 \
+    --hash=sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81
+    # via
+    #   -c requirements/test/xpu.txt
+    #   kernels
+torch==2.16.0+xpu \
+    --hash=sha256:4f30b5ef7bd0972d20d564f5c0e38091f1465a9a9e8913f06d1d9d6978eabfe1 \
+    --hash=sha256:58077334ea07c13857df3ef6bfcca7d15aceae1ec49a9a17a7f8ffaecdde9347 \
+    --hash=sha256:5e63f6af77f81747fe4dc79f6ec8587b5763b9cc3b4bd80ea440f76caafcc24b \
+    --hash=sha256:6b1c956d8086c7011f66248358648fa91ab6ff840d745fb8cc78ce986960a39f \
+    --hash=sha256:77d78320e5ed9e9d4e0e5609754dcea62218b5e3a548c4870f2ffd6c760718b3 \
+    --hash=sha256:8e085473ac31cff73e5b94468f7b65f46efc4599f8504c4cbdd786f4ae7d56ed \
+    --hash=sha256:af16ec66ada2a585df27153d3d2ccfc8a3d2c358bd37b1f81479ed32597a37cc \
+    --hash=sha256:ba9ac871209525272c8c60d1ebc691b82d5c8a90f5b1db6cc2fa10b42e65caed \
+    --hash=sha256:be33b45d47c99555c240fd24744ae8fcb2c00f666ed3b6f6c85477be9b1c8838 \
+    --hash=sha256:c687bec933e15f27e1ac6feec4bb06206d148f2887841e3729dc7256b4f9fe05 \
+    --hash=sha256:ce0f67cfbff475171dc3868dd38ef247653673ad7545815f7d6165637bdb9d6e \
+    --hash=sha256:da5be88b0b82183f50b3a34dcff562848401c0e6436bb7ea5824f850cfa342c3 \
+    --hash=sha256:f5bb132393329278e16206bf96d8affe45de8aab4d27343c5706c654bbb79e72 \
+    --hash=sha256:fdcf0b08a2c9bf77b804dbbf8d592c12b2f42b251aef13ac198ad47cec5e9488
     # via
     #   -c requirements/test/xpu.txt
     #   -c requirements/xpu.txt
@@ -3004,28 +3064,22 @@ tqdm==4.70.0 \
     #   -c requirements/test/xpu.txt
     #   huggingface-hub
     #   transformers
-transformers==5.24.1 \
-    --hash=sha256:505b39d3e45a3715f3acb81b858eb245ce1a462373b7f99e26f0dcd41ed4cd0f \
-    --hash=sha256:71fae247d9ad61f553fb84de2089f427f5ff2c080686f9deb51e660487e8c270
+transformers==5.25.1 \
+    --hash=sha256:2663b9160b61c67dc4d2f37b72686bf1a9266d678632451314ff810b513f0e7c \
+    --hash=sha256:9fa2d4745d7adc0162afcd0a9b520dd8eed3b1e354c44e820c637abc1c0d821c
     # via
     #   -c requirements/common.txt
     #   -c requirements/test/xpu.txt
     #   lmcache
-triton-xpu==3.9.0 \
-    --hash=sha256:0a82fb54b0e899de3908e63521bd4beb9f8237a78e541739e0aa955d7e4b9aa6 \
-    --hash=sha256:204a01753ee75353d2f8890174af7308fa8c24b2c28538026bf734b986d59a67 \
-    --hash=sha256:2ef68477f924d9debabb3b33f58f4162aafcc8ba5749abbbdb87086b27d78256 \
-    --hash=sha256:36cdcbc9e8d2273230e1ab420d068df78a7da5ad578077c4323c71ca8996703c \
-    --hash=sha256:4ab2bef657da80d4e4c3dbfa2bd0a0fe6c4d5296d099064a5e8e1ef70ba32144 \
-    --hash=sha256:56c2e96b0afe8e392e038aee3e2835106a547e5cc64cc88aa065a245d6eddb81 \
-    --hash=sha256:9111947061f26eae582becc075e7d2c6c8f7895fabe0dfd506a03a50a6af1dc7 \
-    --hash=sha256:b434bb3c5220a13f08c199c044ae7caf6d243ffef8d0c1fd5168060a57c7e5d7 \
-    --hash=sha256:c1034ce18e9f6875a1e640bd002f81a53e4f670f3bfdfb71904e0243d3b44e89 \
-    --hash=sha256:d59ebd92cdd1c16495ba654560f5203ddcfb21972bc098b36974d7fe89370041 \
-    --hash=sha256:e0c92dd1932dad479d9ceffb050b025164d73cbc5914259e94fc678ce3c45ebb \
-    --hash=sha256:e9e47ea67b8c52aeb56607c5c46e92c5754523733de991e67021e7b338b71642 \
-    --hash=sha256:ebe19bc34c347975930de62e1bff89ceab5896addd8770d43e7313e195c80f8f \
-    --hash=sha256:f32fa285d8b225d4973e2c30640ade280f148450e498458769f6b274961f1978
+triton-xpu==3.9.1 \
+    --hash=sha256:3001d69a0c37c14c65c6221cdba60f046177f1655c53340e091451d443b689aa \
+    --hash=sha256:371dd0827684ea6ca5b6d2509948b1795e8f86a8c3d8d7b156d7755650a349b0 \
+    --hash=sha256:7dff4f588fda595bc65d159e4fe2fab0462316a8a28fa8d1e033d0e6e7c07ea3 \
+    --hash=sha256:90d2dbdc35681772bdf767b13025fd0046b309253b89f9ccc90764bd55a1d3f1 \
+    --hash=sha256:933aaa4437bbe957de3dafba8c2aba76468668f20a6270389608a8011484f6ef \
+    --hash=sha256:eb247b07eae89b71a3a0bd5f0b53ee0857a41f9fa67a63ee0a0260b624c00ca5 \
+    --hash=sha256:ef2ecb498a36524e608ee3319315f5bf7a149918d56492856039ea1092eb7964 \
+    --hash=sha256:f76ccac440a2cd7a0907e6aa8d2ad6939ddbcc7d7a1371bcdb01ea430cde6d68
     # via
     #   -c requirements/test/xpu.txt
     #   torch
@@ -3067,9 +3121,9 @@ typing-inspection==0.4.4 \
     #   -c requirements/test/xpu.txt
     #   fastapi
     #   pydantic
-umf==1.1.0 \
-    --hash=sha256:567152c5ee6b8e16cc56b29a8a9a6b918de1febf89877f71ea2e8247ef39fc32 \
-    --hash=sha256:a8c5ff84901fe6348715b6c1c85de4d195a6c69185d99ce4ebf7449b5d04011c
+umf==1.2.0 \
+    --hash=sha256:238d186fdd9e9c0fe1489da95b19b0b79045fe26c4aa98bd0a022a2a3603c195 \
+    --hash=sha256:8aab76eb1404812e753fe916de45299ed3c460b227558a41df768c31a663c11e
     # via
     #   -c requirements/test/xpu.txt
     #   intel-cmplr-lib-ur
