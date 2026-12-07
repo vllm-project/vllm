@@ -12,7 +12,7 @@ AVANT `ensure_engine`).
 
 Couvre :
   1. sans `spec`, rien ne change (le gate d'hier : clés seules) ;
-  2. `type` exact : number refuse "42" (chaîne) et true ; integer refuse true
+  2. `type` exact : number accepte "42" canonique et refuse true ; integer refuse true
      et 42.5 ; string refuse un nombre ; boolean refuse "true" ;
   3. `enum` refuse hors liste ; `pattern` exige une correspondance TOTALE ;
   4. les spec invalides sont des contrats invalides (champ hors `fields`,
@@ -96,7 +96,7 @@ def test_type_exact_par_champ():
     assert gate('{"temp": 42, "statut": "ok", "id": "A1B2C3D4"}')[0] is True
     assert gate('{"temp": 42.5, "statut": "ok", "id": "A1B2C3D4"}')[0] is True
     ok, why = gate('{"temp": "42", "statut": "ok", "id": "A1B2C3D4"}')
-    assert ok is False and "spec" in why, why
+    assert ok is True, why
     # bool n'est pas un nombre ; 42.5 n'est pas un entier
     _c, g_int, _p = gate_of(mod, spec={"temp": {"type": "integer"}})
     assert g_int('{"temp": true, "statut": "ok", "id": "A1B2C3D4"}')[0] is False
@@ -107,6 +107,34 @@ def test_type_exact_par_champ():
     _c, g_bool, _p = gate_of(mod, spec={"temp": {"type": "boolean"}})
     assert g_bool('{"temp": "true", "statut": "ok", "id": "A1B2C3D4"}')[0] is False
     assert g_bool('{"temp": true, "statut": "ok", "id": "A1B2C3D4"}')[0] is True
+
+
+def test_normalisation_nombres_canoniques():
+    scratch = tempfile.mkdtemp(prefix="vhs_")
+    mod = load_module(scratch)
+    mod.ensure_engine = lambda: (True, "")
+    mod.chat = lambda *a, **k: '{"nom": "Nakamura", "personnes": "4"}'
+    mod.duo_ready = lambda: (_ for _ in ()).throw(AssertionError("escalade"))
+    task = {"type": "extract", "data": "Réserve pour 4 personnes au nom de Nakamura",
+            "fields": ["nom", "personnes"],
+            "spec": {"nom": {"type": "string"}, "personnes": {"type": "integer"}}}
+    result = mod.run_task(task)
+    assert result["ok"] and result["stage"] == "a", result
+    assert json.loads(result["answer"]) == {"nom": "Nakamura", "personnes": 4}
+    assert type(json.loads(result["answer"])["personnes"]) is int
+
+    def verdict(value, kind, data=None):
+        _c, gate, _p = gate_of(mod, fields=["n"], data=data or f"valeur {value}",
+                               verbatim=True, spec={"n": {"type": kind}})
+        return gate(json.dumps({"n": value}))[0]
+
+    for value in ("04", "4,5", "abc", "4.5", "+4", " 4", "4e0", "1 000", "-0"):
+        assert not verdict(value, "integer"), value
+    assert verdict("-3", "integer")
+    assert verdict("0", "integer")
+    assert verdict("4.5", "number")
+    assert not verdict("999", "integer", "valeur 1250")
+    assert not verdict("4", "integer", "valeur 14")
 
 
 def test_enum_et_pattern():
