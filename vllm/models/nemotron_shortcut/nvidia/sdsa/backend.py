@@ -483,14 +483,12 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        # NVFP4 keeps K and V in separate head slots, each its packed values
-        # followed by their block scales.
+        # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
+        # of its tokens, then their V, each its values, then their block scales.
         if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
             return spec
         return replace(
-            spec,
-            num_head_slots=2 * spec.num_kv_heads,
-            state_content_bytes=nvfp4_kv_cache_full_dim(spec.head_size),
+            spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
         )
 
     # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update.
@@ -529,8 +527,7 @@ class SdsaAttentionBackend(AttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # The core reads each layer's pages as one pool of token rows, so the
-        # layer stays outermost and its pages dense. NVFP4 separates the K and
-        # V head slots and swizzles its block scales per head (HND).
+        # layer stays outermost and its pages dense.
         return (KVCacheLayout.LBHNC,)
 
 
@@ -800,8 +797,9 @@ class SdsaAttentionImpl(AttentionImpl):
         slot_mapping: torch.Tensor,
     ) -> None:
         # (B, 1, N, 2*D) -> ((B, N, 1, D), (B, N, 1, D)), as FlashAttention's;
-        # NVFP4 (B, 2, N, C) -> K and V head slots.
+        # NVFP4 (B, 1, N, 2*C) -> (B, 2, N, C): each page's K, then its V.
         if self.nvfp4_kv:
+            kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
             key_cache, value_cache = kv_cache.transpose(1, 2).chunk(2, dim=-2)
         else:
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
@@ -921,7 +919,9 @@ class SdsaAttentionImpl(AttentionImpl):
 
         block_scales = None
         if self.nvfp4_kv:
-            # (B, 2, N, C): the K and V head slots, values then block scales.
+            # (B, 1, N, 2*C) -> (B, 2, N, C): each page's K, then its V, each
+            # its values, then their block scales.
+            kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
             key_cache, value_cache = kv_cache.chunk(2, dim=1)
             key_cache, key_scales = nvfp4_split_data_scale(key_cache)
             value_cache, value_scales = nvfp4_split_data_scale(value_cache)
