@@ -288,6 +288,7 @@ class RelPosMultiHeadAttention(EncoderMultiHeadAttention):
         output = self.forward_output(output, residual, sz_b, len_q)
         return output, attn
 
+
 class ConformerConvolution(nn.Module):
     def __init__(self, d_model: int, kernel_size: int = 33):
         super().__init__()
@@ -350,6 +351,7 @@ class ConformerConvolution(nn.Module):
         out = out.transpose(1, 2)
         return out + residual
 
+
 class RelPosEmbConformerBlock(nn.Module):
     def __init__(self, d_model: int, n_head: int, kernel_size: int = 33):
         super().__init__()
@@ -381,6 +383,7 @@ class RelPosEmbConformerBlock(nn.Module):
         out = self.conv(out, pad_mask, lengths)
         out = 0.5 * out + 0.5 * self.ffn2(out)
         return self.layer_norm(out)
+
 
 class ConformerEncoder(nn.Module):
     """Conformer encoder used by FireRedASR2."""
