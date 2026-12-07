@@ -12,10 +12,15 @@ import pytest
 import torch
 from transformers import Qwen4ExpTextConfig
 
+from tests.utils import (
+    init_test_distributed_environment,
+    spawn_new_process_for_each_test,
+)
 from vllm.config import EngramConfig, VllmConfig, set_current_vllm_config
 from vllm.models.qwen4_exp.xpu.ngram_embedding import Qwen4ExpNGramEmbedding
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.xpu_model_runner import _torch_cuda_wrapper
 
 pytestmark = pytest.mark.skipif(
@@ -119,3 +124,40 @@ def test_ngram_embedding_returns_loaded_rows(
     expected = table[ngram_ids.cpu()].flatten(-2)
     assert output.dtype == weight.dtype
     assert torch.equal(output.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
+@spawn_new_process_for_each_test
+def _build_host_table_and_check_allocator_settings(expected: dict[str, str]) -> None:
+    init_test_distributed_environment(1, 1, 0, str(get_open_port()), local_rank=0)
+    module = _build_ngram_embedding(cpu_offload=True)
+    assert module.ngram_embedding.weight.is_pinned()
+    conf = torch._C._accelerator_getAllocatorSettings()
+    assert dict(field.split(":", 1) for field in conf.split(",")) == expected
+
+
+@pytest.mark.parametrize(
+    ("user_conf", "expected"),
+    [
+        (None, {"pinned_max_round_threshold_mb": "1024"}),
+        (
+            "pinned_max_round_threshold_mb:4096",
+            {"pinned_max_round_threshold_mb": "4096"},
+        ),
+        (
+            "expandable_segments:True",
+            {"expandable_segments": "True", "pinned_max_round_threshold_mb": "1024"},
+        ),
+    ],
+    ids=["default", "user_configured", "keeps_other_fields"],
+)
+def test_host_table_disables_large_pinned_rounding(
+    monkeypatch: pytest.MonkeyPatch, user_conf: str | None, expected: dict[str, str]
+) -> None:
+    """The pinned-host table sets an exact-size pinned threshold unless the user
+    set one, and keeps the other allocator fields. Runs in a fresh process
+    because the allocator config is process-wide."""
+    if user_conf is None:
+        monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    else:
+        monkeypatch.setenv("PYTORCH_ALLOC_CONF", user_conf)
+    _build_host_table_and_check_allocator_settings(expected)

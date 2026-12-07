@@ -11,6 +11,7 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm.config import get_current_vllm_config
+from vllm.device_allocator.alloc_conf import set_alloc_conf
 from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.engram_pool import EngramTable, get_engram_pool
 from vllm.logger import init_logger
@@ -56,6 +57,22 @@ __all__ = [
     "Qwen4ExpPLEUnquantizedEmbeddingMethod",
     "Qwen4ExpNGramEmbedding",
 ]
+
+
+_PINNED_ROUND_THRESHOLD = "pinned_max_round_threshold_mb"
+
+
+def _disable_large_pinned_rounding() -> None:
+    """Stop the host allocator from rounding large pinned blocks up to a power
+    of two (a 19 GiB PLE table would become a 32 GiB request that fails),
+    unless the user set the threshold. Torch resets every option missing from
+    a written config, so the current fields are written back with it."""
+    conf = torch._C._accelerator_getAllocatorSettings()
+    fields = [field.strip() for field in conf.split(",") if field.strip()]
+    if any(field.partition(":")[0] == _PINNED_ROUND_THRESHOLD for field in fields):
+        return
+    set_alloc_conf(",".join([*fields, f"{_PINNED_ROUND_THRESHOLD}:1024"]))
+    logger.info_once("Set %s:1024 for the pinned PLE table", _PINNED_ROUND_THRESHOLD)
 
 
 def _maps_entry(ptr: int) -> tuple[str, int]:
@@ -454,6 +471,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "UVA is unavailable; staging the CPU-offloaded PLE rows from host RAM."
             )
             embedding_cls = Qwen4ExpPLEHostMemoryEmbedding
+        if (
+            issubclass(embedding_cls, Qwen4ExpPLEPinnedHostEmbedding)
+            and torch.get_default_device().type != "meta"
+        ):
+            _disable_large_pinned_rounding()
         # Disk-offload state is loader-owned, and processed-weight loading cannot
         # materialize the ordinary attributes used by host staging.
         if embedding_cls in (
