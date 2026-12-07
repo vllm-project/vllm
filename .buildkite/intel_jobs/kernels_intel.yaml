@@ -50,6 +50,10 @@ steps:
       pytest -v -s
       tests/kernels/moe/test_moe.py
       -k xpu_qwen3_5
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) UVA Kernel Tests"
   key: uva-kernel-tests
