@@ -4257,7 +4257,9 @@ def test_fp8_moe_requant_env_conflicts_with_online_int4(
     tmp_path, monkeypatch, default_vllm_config
 ) -> None:
     monkeypatch.setenv("VLLM_FP8_MOE_REQUANT", "mxfp4")
-    with pytest.raises(ValueError, match="VLLM_FP8_MOE_REQUANT .* cannot be used together"):
+    with pytest.raises(
+        ValueError, match="VLLM_FP8_MOE_REQUANT .* cannot be used together"
+    ):
         _int4_moe_quant_config(tmp_path, default_vllm_config, "fp8")
 
 

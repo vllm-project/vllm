@@ -646,8 +646,7 @@ def _aiter_deferred_activation_key(
         and config.activation != MoEActivation.SITU
         and not config.use_mxfp4_w4a4_dsv4
         and (
-            backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
-            or config.use_mori_epv1_kernels
+            backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8 or config.use_mori_epv1_kernels
         )
     ):
         # MoRI quantizes the activations itself, before dispatch; the fixed-MXFP8

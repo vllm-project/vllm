@@ -87,7 +87,6 @@ from .muse_moe_runner import (
     MuseMoERunner,
     MuseSparkAiterMxfp4Experts,
     MuseSparkAiterRouteExperts,
-    MuseSparkMXFP4Method,
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )

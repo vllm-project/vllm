@@ -13,7 +13,6 @@ import torch
 
 import vllm.models.muse_spark.amd.muse_moe_runner as amd_muse_moe_runner
 from tests.kernels.moe.muse_spark_utils import run_moe
-from vllm import envs
 from vllm.config import (
     KernelConfig,
     ModelConfig,
