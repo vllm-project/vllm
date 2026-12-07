@@ -413,7 +413,6 @@ steps:
     - vllm/v1/
     - tests/v1
     - tests/watermarking
-    - examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
     - rust/src/engine-core-client/src/tests/kv_event_batch_vector.json
     - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
