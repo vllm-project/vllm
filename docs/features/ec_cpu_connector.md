@@ -35,6 +35,23 @@ vllm serve <model> --ec-transfer-config '{
 - Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
 - The region is unlinked from `/dev/shm` in `shutdown()`.
 
+### UUID image reuse with metadata-only processor caching
+
+Aggregated Python serving can keep image layout metadata in the renderer and store encoder outputs in the CPU tier. For Qwen3-VL and models that use its image processor, select `metadata_only` to bound the renderer's metadata cache with `--mm-processor-cache-gb`. The first request preprocesses the image and keeps its pixel tensor for that request.
+
+```bash
+vllm serve Qwen/Qwen3-VL-2B-Instruct \
+  --mm-processor-cache-type metadata_only \
+  --mm-processor-cache-gb 0.25 \
+  --ec-transfer-config '{
+    "ec_connector": "ECCPUConnector",
+    "ec_role": "ec_both",
+    "ec_connector_extra_config": {"ec_cpu_bytes": 1073741824}
+  }'
+```
+
+Give the image a stable UUID on its first request. On a later [UUID-only request](multimodal_inputs.md#cached-inputs), the renderer uses the cached grid to lay out the image tokens in the new prompt. The engine reuses visual prefix KV when available and otherwise loads the cached embedding. Reuse is local to the serving replica. If the descriptor is missing or the engine needs an embedding that is unavailable, the Python HTTP API returns a retryable error asking for the image. Processed pixels are available during that retry for a fresh encode.
+
 ## Usage With P2P NIXL
 
 Producer — offloads to its CPU tier and serves reads from consumers:

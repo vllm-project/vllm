@@ -19,6 +19,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.model import RunnerOption
+from vllm.config.multimodal import MMCacheType
 from vllm.config.scheduler import SchedulerPolicy
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -103,6 +104,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    mm_processor_cache_type: MMCacheType | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -130,6 +132,7 @@ def create_scheduler(
         # SchedulerConfig one, so both must agree.
         max_model_len=max_model_len,
         runner=runner,
+        mm_processor_cache_type=mm_processor_cache_type,
     )
     if mm_encoder_only:
         assert model_config.multimodal_config is not None
