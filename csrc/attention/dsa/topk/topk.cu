@@ -8,44 +8,12 @@
 #include "torch_utils.h"
 
 #include "persistent_topk.cuh"
-#include "bounded_radix_topk.cuh"
+#ifndef USE_ROCM
+  #include "bounded_radix_topk.h"
+#endif
 #include "sampled_topk.cuh"
 
 namespace {
-
-#ifndef USE_ROCM
-template <int TopK, typename InT>
-void launch_bounded_radix(const InT* input,
-                          const torch::stable::Tensor& lengths,
-                          torch::stable::Tensor& output, int64_t num_rows,
-                          int64_t stride, uint32_t max_cols,
-                          cudaStream_t stream) {
-  if (num_rows == 0) return;
-  const auto base = reinterpret_cast<uintptr_t>(input);
-  uint32_t vec_size = 1;
-  if (stride % 4 == 0 && base % (4 * sizeof(InT)) == 0)
-    vec_size = 4;
-  else if (stride % 2 == 0 && base % (2 * sizeof(InT)) == 0)
-    vec_size = 2;
-  namespace B = vllm::bounded_radix_topk;
-  if (vec_size == 4) {
-    B::bounded_radix_topk_kernel<TopK, 4, InT>
-        <<<num_rows, B::kThreads, 0, stream>>>(
-            input, lengths.const_data_ptr<int32_t>(),
-            output.mutable_data_ptr<int32_t>(), stride, max_cols);
-  } else if (vec_size == 2) {
-    B::bounded_radix_topk_kernel<TopK, 2, InT>
-        <<<num_rows, B::kThreads, 0, stream>>>(
-            input, lengths.const_data_ptr<int32_t>(),
-            output.mutable_data_ptr<int32_t>(), stride, max_cols);
-  } else {
-    B::bounded_radix_topk_kernel<TopK, 1, InT>
-        <<<num_rows, B::kThreads, 0, stream>>>(
-            input, lengths.const_data_ptr<int32_t>(),
-            output.mutable_data_ptr<int32_t>(), stride, max_cols);
-  }
-}
-#endif
 
 template <int TopK, typename InT>
 void launch_persistent_topk(const torch::stable::Tensor& logits,
@@ -92,6 +60,9 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
       max_seq_len >= vllm::sampled_topk::kMinSampledLength<TopK>;
 #endif
 #ifndef USE_ROCM
+  // bounded_radix_topk scans contiguous columns (stride(1) == 1). Non-unit
+  // column-strided FP32 views stay on the generic fallback path.
+  const bool is_col_contiguous = (logits.stride(1) == 1);
   const uint32_t bounded_max_cols = static_cast<uint32_t>(
       std::min<int64_t>(std::max<int64_t>(max_seq_len, 0), logits.size(1)));
   // For tiny batches of long rows (>= 64K) that fit inside a single multi-CTA
@@ -101,9 +72,9 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
   // 65K-139K on 188-SM RTX PRO 6000). Once rows exceed one wave, multi-CTA
   // serializes and 1-CTA-per-row bounded radix wins decisively (1.3x-7.2x).
   bool prefer_multi_cta = false;
-  if (max_smem_per_block < 128 * 1024 && max_smem_per_block >= 48 * 1024 &&
-      num_rows > 0 && num_rows <= 8 && bounded_max_cols >= 65536 &&
-      stride >= 65536) {
+  if (is_col_contiguous && max_smem_per_block < 128 * 1024 &&
+      max_smem_per_block >= 48 * 1024 && num_rows > 0 && num_rows <= 8 &&
+      bounded_max_cols >= 65536 && stride >= 65536) {
     const int cap_smem =
         (num_rows <= 4)
             ? std::min(max_smem_per_block, static_cast<int>(P::kSmemMedium))
@@ -138,10 +109,12 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     STD_TORCH_CHECK(status == cudaSuccess,
                     "FilteredTopK failed: ", cudaGetErrorString(status));
 #ifndef USE_ROCM
-  } else if (max_smem_per_block < 128 * 1024 &&
+  } else if (is_col_contiguous && max_smem_per_block < 128 * 1024 &&
              max_smem_per_block >= 48 * 1024 && !prefer_multi_cta) {
-    launch_bounded_radix<TopK, InT>(input, lengths, output, num_rows, stride,
-                                    bounded_max_cols, stream);
+    vllm::bounded_radix_topk::launch_bounded_radix_topk<TopK, InT>(
+        input, lengths.const_data_ptr<int32_t>(),
+        output.mutable_data_ptr<int32_t>(), num_rows, stride, bounded_max_cols,
+        stream);
 #endif
   } else {
     STD_TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
@@ -240,9 +213,11 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     if (needs_cooperative && total_ctas > hw_resident_cap) {
       if (max_smem_per_block < 128 * 1024) {
 #ifndef USE_ROCM
-        if (max_smem_per_block >= 48 * 1024) {
-          launch_bounded_radix<TopK, InT>(input, lengths, output, num_rows,
-                                          stride, bounded_max_cols, stream);
+        if (is_col_contiguous && max_smem_per_block >= 48 * 1024) {
+          vllm::bounded_radix_topk::launch_bounded_radix_topk<TopK, InT>(
+              input, lengths.const_data_ptr<int32_t>(),
+              output.mutable_data_ptr<int32_t>(), num_rows, stride,
+              bounded_max_cols, stream);
           return;
         }
 #endif

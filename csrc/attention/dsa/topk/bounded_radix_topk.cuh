@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "bounded_radix_topk.h"
 #include "topk_histogram_4096.cuh"
 #include "topk_histogram_4096_overflow.cuh"
 
@@ -210,6 +211,50 @@ __global__ void bounded_radix_topk_kernel(const InT* __restrict__ logits,
     }
   }
 }
+
+template <int TopK, typename InT>
+void launch_bounded_radix_impl(const InT* input, const int32_t* lengths,
+                               int32_t* output, int64_t num_rows,
+                               int64_t stride, uint32_t max_cols,
+                               cudaStream_t stream) {
+  if (num_rows == 0) return;
+  const auto base = reinterpret_cast<uintptr_t>(input);
+  uint32_t vec_size = 1;
+  if (stride % 4 == 0 && base % (4 * sizeof(InT)) == 0)
+    vec_size = 4;
+  else if (stride % 2 == 0 && base % (2 * sizeof(InT)) == 0)
+    vec_size = 2;
+  if (vec_size == 4) {
+    bounded_radix_topk_kernel<TopK, 4, InT><<<num_rows, kThreads, 0, stream>>>(
+        input, lengths, output, stride, max_cols);
+  } else if (vec_size == 2) {
+    bounded_radix_topk_kernel<TopK, 2, InT><<<num_rows, kThreads, 0, stream>>>(
+        input, lengths, output, stride, max_cols);
+  } else {
+    bounded_radix_topk_kernel<TopK, 1, InT><<<num_rows, kThreads, 0, stream>>>(
+        input, lengths, output, stride, max_cols);
+  }
+}
+
+#define VLLM_DEFINE_BOUNDED_RADIX_TOPK(TOPK)                                 \
+  namespace vllm::bounded_radix_topk {                                       \
+  void launch_bounded_radix_topk_##TOPK(const float* input,                  \
+                                        const int32_t* lengths,              \
+                                        int32_t* output, int64_t num_rows,   \
+                                        int64_t stride, uint32_t max_cols,   \
+                                        cudaStream_t stream) {               \
+    launch_bounded_radix_impl<TOPK, float>(input, lengths, output, num_rows, \
+                                           stride, max_cols, stream);        \
+  }                                                                          \
+  void launch_bounded_radix_topk_##TOPK(const __nv_bfloat16* input,          \
+                                        const int32_t* lengths,              \
+                                        int32_t* output, int64_t num_rows,   \
+                                        int64_t stride, uint32_t max_cols,   \
+                                        cudaStream_t stream) {               \
+    launch_bounded_radix_impl<TOPK, __nv_bfloat16>(                          \
+        input, lengths, output, num_rows, stride, max_cols, stream);         \
+  }                                                                          \
+  }
 
 }  // namespace bounded_radix_topk
 }  // namespace vllm

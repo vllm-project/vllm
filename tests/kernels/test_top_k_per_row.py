@@ -54,10 +54,12 @@ def _max_smem_per_block() -> int:
     )
 
 
-# BF16 persistent_topk refuses devices below 128 KiB per block (gfx942: 64 KiB).
+# BF16 persistent_topk requires 48 KiB SMEM on CUDA (bounded radix path) and
+# 128 KiB SMEM on ROCm (gfx942: 64 KiB).
+_MIN_BF16_TOPK_SMEM = 48 * 1024 if current_platform.is_cuda() else 128 * 1024
 requires_bf16_topk_smem = pytest.mark.skipif(
-    current_platform.is_cuda_alike() and _max_smem_per_block() < 128 * 1024,
-    reason="bfloat16 persistent_topk requires 128 KiB shared memory",
+    current_platform.is_cuda_alike() and _max_smem_per_block() < _MIN_BF16_TOPK_SMEM,
+    reason=f"bfloat16 persistent_topk requires {_MIN_BF16_TOPK_SMEM // 1024} KiB SMEM",
 )
 
 
@@ -3233,3 +3235,94 @@ def test_decode_chunk_budget_disabled_fitting_and_invalid():
         _decode_chunk_ranges(32, 1024, -1, 2)
     with pytest.raises(ValueError, match="16 logits rows"):
         _decode_chunk_ranges(32, 1024, 1024, 2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="bounded radix persistent_topk is CUDA-only"
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@torch.inference_mode()
+def test_persistent_topk_bounded_low_smem_variants(
+    dtype: torch.dtype, top_k: int
+) -> None:
+    """Exercise all bounded-radix (TopK x dtype x VecSize 1/2/4) instantiations,
+    single-wave multi-CTA long rows, adversarial >4096 ties, and CUDA graphs."""
+    set_random_seed(42)
+    workspace = torch.empty(
+        (RADIX_TOPK_WORKSPACE_SIZE,), dtype=torch.uint8, device="cuda"
+    )
+
+    # 1) All three vector widths (VecSize=4, 2, 1) for both FP32 and BF16.
+    for row_stride, col_offset, vis in (
+        (4096, 0, 3000),  # VecSize=4 (stride % 4 == 0, aligned base)
+        (4098, 2, 3000),  # VecSize=2 (stride % 2 == 0, 2-elem offset)
+        (4097, 1, 3000),  # VecSize=1 (odd stride + 1-elem offset)
+    ):
+        raw = torch.randn((4, row_stride), dtype=dtype, device="cuda")
+        view = raw[:, col_offset : col_offset + vis + 128]
+        lengths = torch.full((4,), vis, dtype=torch.int32, device="cuda")
+        out = torch.full((4, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.persistent_topk(
+            view, lengths, out, workspace, top_k, view.shape[1]
+        )
+        torch.accelerator.synchronize()
+        _assert_exact_topk(view.float(), out, lengths)
+
+    # 2) Dispatch regimes: single-wave multi-CTA, bounded long-context, short tail.
+    for num_rows, vis, stride in (
+        (1, 139392, 139392),
+        (2, 65536, 65536),
+        (3, 5000, 139392),
+        (16, 65536, 65536),
+        (4, 120, 4096),
+    ):
+        logits = torch.full(
+            (num_rows, stride), float("inf"), dtype=dtype, device="cuda"
+        )
+        logits[:, :vis] = torch.randn((num_rows, vis), dtype=dtype, device="cuda")
+        lengths = torch.full((num_rows,), vis, dtype=torch.int32, device="cuda")
+        out = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.persistent_topk(logits, lengths, out, workspace, top_k, stride)
+        torch.accelerator.synchronize()
+        _assert_exact_topk(logits.float(), out, lengths)
+
+    # 3) Adversarial >4096 ties, non-positive lengths, and CUDA graph replay.
+    vis = 8000
+    tie_logits = torch.full((4, 8192), 1.0, dtype=dtype, device="cuda")
+    tie_logits[:, :50] = 5.0
+    tie_logits[:, vis:] = float("inf")
+    tie_lengths = torch.tensor([vis, 0, -5, vis], dtype=torch.int32, device="cuda")
+    g_out = torch.full((4, top_k), -2, dtype=torch.int32, device="cuda")
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        torch.ops._C.persistent_topk(
+            tie_logits, tie_lengths, g_out, workspace, top_k, 8192
+        )
+    g.replay()
+    torch.accelerator.synchronize()
+    _assert_exact_topk(tie_logits.float(), g_out, tie_lengths)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="persistent_topk CUDA test requires CUDA"
+)
+@pytest.mark.parametrize("top_k", [512, 2048])
+@torch.inference_mode()
+def test_persistent_topk_strided_fp32_fallback(top_k: int) -> None:
+    """Non-unit column-strided FP32 views must not hit unit-stride bounded radix."""
+    vis = 65536
+    # Interleave increasing logical scores at even columns with +inf at odd columns;
+    # a unit-stride kernel would pick +inf indices instead of the top logical cols.
+    storage = torch.full((2 * vis,), float("inf"), dtype=torch.float32, device="cuda")
+    storage[0::2] = torch.arange(vis, dtype=torch.float32, device="cuda")
+    logits = torch.as_strided(storage, size=(1, vis), stride=(1 << 28, 2))
+    lengths = torch.tensor([vis], dtype=torch.int32, device="cuda")
+    out = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    workspace = torch.empty(
+        (RADIX_TOPK_WORKSPACE_SIZE,), dtype=torch.uint8, device="cuda"
+    )
+    torch.ops._C.persistent_topk(logits, lengths, out, workspace, top_k, vis)
+    torch.accelerator.synchronize()
+    expected = set(range(vis - top_k, vis))
+    assert set(out[0].cpu().tolist()) == expected

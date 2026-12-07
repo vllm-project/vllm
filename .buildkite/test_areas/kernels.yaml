@@ -497,9 +497,13 @@ steps:
   - vllm/model_executor/layers/attention
   - vllm/utils/flashinfer.py
   - tests/kernels/attention
+  - tests/kernels/test_top_k_per_row.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/attention
+    - >-
+      pytest -v -s
+      tests/kernels/attention
+      tests/kernels/test_top_k_per_row.py
   mirror:
     amd:
       label: ":amd: (MI300) Attention Kernels"
