@@ -711,6 +711,9 @@ class EngineArgs:
     prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
     prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
+    cache_aware_admission_max_wait_ms: int = (
+        SchedulerConfig.cache_aware_admission_max_wait_ms
+    )
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
     )
@@ -1851,6 +1854,10 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_window"],
         )
         scheduler_group.add_argument(
+            "--cache-aware-admission-max-wait-ms",
+            **scheduler_kwargs["cache_aware_admission_max_wait_ms"],
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-threshold",
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
@@ -2749,6 +2756,7 @@ class EngineArgs:
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
             prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
+            cache_aware_admission_max_wait_ms=self.cache_aware_admission_max_wait_ms,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
