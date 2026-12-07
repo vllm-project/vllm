@@ -375,7 +375,7 @@ class ModelRunnerOutput:
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
-    # ``None`` when no activation monitor is configured.
+    # ``None`` on steps where no scheduled request asked for scores.
     activation_scores: ActivationScores | None = None
 
     @staticmethod
