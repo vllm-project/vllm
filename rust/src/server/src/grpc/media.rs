@@ -302,11 +302,12 @@ fn validate_media_uri(
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::super::convert::json_to_proto_struct;
-    use super::*;
     use vllm_engine_core_client::protocol::multimodal::{
         MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmSlice, SliceSpec,
     };
+
+    use super::super::convert::json_to_proto_struct;
+    use super::*;
 
     fn preprocessed() -> pb::MediaItem {
         let kwargs = BTreeMap::from([(

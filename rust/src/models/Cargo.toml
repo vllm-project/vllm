@@ -1,0 +1,41 @@
+[package]
+name = "vllm-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+llm-multimodal.workspace = true
+ndarray.workspace = true
+serde.workspace = true
+serde-json-fmt.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+thiserror-ext.workspace = true
+time.workspace = true
+vllm-chat.workspace = true
+vllm-parser.workspace = true
+vllm-text.workspace = true
+vllm-tokenizer.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+expect-test.workspace = true
+futures.workspace = true
+half.workspace = true
+paste.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serial_test.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+vllm-chat = { workspace = true, features = ["test-util"] }
+vllm-engine-core-client.workspace = true
+vllm-llm.workspace = true
+vllm-parser = { workspace = true, features = ["test-util"] }
+vllm-tokenizer = { workspace = true, features = ["test-utils"] }
+xgrammar-structural-tag.workspace = true
+
+[lints]
+workspace = true

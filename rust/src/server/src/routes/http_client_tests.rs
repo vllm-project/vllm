@@ -169,7 +169,7 @@ impl ChatBackend for FakeChatBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
-            &crate::builtin_registry(),
+            &crate::test_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,

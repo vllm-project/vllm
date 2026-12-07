@@ -11,11 +11,7 @@ use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use vllm_text::tokenizer::DynTokenizer;
 
-use super::{
-    DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
-    ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer,
-    KimiK3ChatRenderer, Qwen4ChatRenderer,
-};
+use super::DynChatRenderer;
 use crate::error::{Error, Result};
 use crate::registry::{ModelRegistry, Registry};
 
@@ -67,19 +63,6 @@ impl ModelRegistry {
     pub fn validate_renderer_selection(&self, renderer: &RendererSelection) -> Result<()> {
         self.renderers.resolve(renderer, "", "").map(|_| ())
     }
-}
-
-/// Canonical public names for registered renderers.
-pub mod names {
-    pub const DEEPSEEK_V32: &str = "deepseek_v32";
-    pub const DEEPSEEK_V4: &str = "deepseek_v4";
-    pub const DEEPSEEK_V41: &str = "deepseek_v41";
-    pub const ERGO: &str = "ergo";
-    pub const GLM5_NEXT: &str = "glm5_next";
-    pub const HARMONY: &str = "harmony";
-    pub const INKLING: &str = "inkling";
-    pub const KIMI_K3: &str = "kimi_k3";
-    pub const QWEN4: &str = "qwen4";
 }
 
 /// Model facts a renderer is built from. Passed by value: one renderer is
@@ -149,46 +132,12 @@ impl RendererRegistry {
     }
 }
 
-/// Register the built-in renderers and their `model_type` mappings.
-pub(crate) fn register_builtin(registry: &mut RendererRegistry) {
-    registry
-        .register(names::DEEPSEEK_V32, DeepSeekV32ChatRenderer::create)
-        .auto_by_model_type("deepseek_v32", names::DEEPSEEK_V32)
-        .register(names::DEEPSEEK_V4, DeepSeekV4ChatRenderer::create)
-        .auto_by_model_type("deepseek_v4", names::DEEPSEEK_V4)
-        .register(names::DEEPSEEK_V41, DeepSeekV41ChatRenderer::create)
-        .auto_by_model_type("deepseek_v41", names::DEEPSEEK_V41)
-        .register(names::HARMONY, HarmonyChatRenderer::create)
-        .auto_by_model_type("gpt_oss", names::HARMONY)
-        .register(names::INKLING, InklingChatRenderer::create)
-        .auto_by_model_type("inkling_mm_model", names::INKLING)
-        .auto_by_model_type(super::inkling::INKLING2_MODEL_TYPE, names::INKLING)
-        .auto_by_model_type(super::inkling::INKLING2_LOOP_MODEL_TYPE, names::INKLING)
-        .register(names::KIMI_K3, KimiK3ChatRenderer::create)
-        .auto_by_model_type("kimi_k3", names::KIMI_K3)
-        .auto_by_model_type(super::kimi_k3::KIMI_K31_MODEL_TYPE, names::KIMI_K3)
-        // GLM-5.3 shares `glm_moe_dsa` with GLM-5 through GLM-5.2, whose
-        // templates differ, so only its multimodal `glm5_next` maps here.
-        .register(names::GLM5_NEXT, Glm5NextChatRenderer::create)
-        .auto_by_model_type(super::glm5_next::GLM5_NEXT_MODEL_TYPE, names::GLM5_NEXT)
-        .register(names::QWEN4, Qwen4ChatRenderer::create)
-        .auto_by_model_type("qwen4_moe", names::QWEN4)
-        .register(names::ERGO, ErgoChatRenderer::create)
-        .auto_by_model_type("ergo", names::ERGO);
-}
-
 #[cfg(test)]
 mod tests {
     use thiserror_ext::AsReport as _;
 
-    use super::{RendererRegistry, RendererSelection, register_builtin};
+    use super::{RendererRegistry, RendererSelection};
     use crate::registry::test_registry;
-
-    fn builtin() -> RendererRegistry {
-        let mut registry = RendererRegistry::default();
-        register_builtin(&mut registry);
-        registry
-    }
 
     fn resolved_name(registry: &RendererRegistry, selection: &str, model_type: &str) -> String {
         let selection = selection.parse().unwrap();
@@ -237,27 +186,6 @@ mod tests {
             resolved_name(&registry, "test_renderer", "other"),
             "test_renderer"
         );
-    }
-
-    #[test]
-    fn auto_resolves_glm5_next_from_model_type_only() {
-        // GLM-5.3 shares `glm_moe_dsa` with GLM-5 through GLM-5.2, whose
-        // templates differ, so it needs an explicit `glm5_next`.
-        assert_eq!(resolved_name(&builtin(), "auto", "glm5_next"), "glm5_next");
-        assert_eq!(resolved_name(&builtin(), "auto", "glm_moe_dsa"), "hf");
-    }
-
-    #[test]
-    fn auto_resolves_looped_inkling2_to_inkling() {
-        assert_eq!(
-            resolved_name(&builtin(), "auto", "inkling2_loop"),
-            "inkling"
-        );
-    }
-
-    #[test]
-    fn auto_resolves_ergo_from_model_type() {
-        assert_eq!(resolved_name(&builtin(), "auto", "ergo"), "ergo");
     }
 
     #[test]

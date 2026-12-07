@@ -18,8 +18,6 @@ use std::sync::Arc;
 
 use itertools::{Either, izip};
 use llm_multimodal::registry::ModelRegistryError;
-#[cfg(test)]
-use llm_multimodal::{AudioClip, VideoClip};
 use llm_multimodal::{
     AudioPreProcessor, EncoderFieldLayouts, FieldLayout, FrameSampling, MediaConnector,
     MediaConnectorConfig, MediaContentPart, MediaItemInfo, Modality, ModelMetadata,
@@ -47,17 +45,18 @@ mod expand;
 mod image;
 mod input;
 mod item;
-mod models;
 pub(crate) mod preprocessed;
 mod registry;
 mod tensor;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_util;
 mod timing;
 mod tracker;
 mod video;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
-pub(crate) use self::models::register_builtin;
 pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
@@ -518,6 +517,7 @@ fn limited_to_zero(limit_mm_per_prompt: &MmLimitPerPrompt, modality: MmModality)
 
 /// One modality's preprocessed output, ready for the shared expansion and
 /// feature-assembly tail.
+#[derive(Clone)]
 struct PreparedMedia {
     modality: Modality,
     placeholder: ResolvedPlaceholder,
@@ -1512,7 +1512,6 @@ mod tests {
     use std::sync::Arc;
 
     use expect_test::expect;
-    use llm_multimodal::TokenId;
     use serde_json::json;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
@@ -1569,6 +1568,14 @@ mod tests {
             .with_regular_token("<patch_newline>", STEP3_PATCH_NEWLINE_ID)
     }
 
+    /// The registry the tests resolve through: `llm-multimodal`'s specs plus a
+    /// model default item limit, as a model family registers one.
+    pub(super) fn test_registry() -> MultimodalRegistry {
+        let mut registry = MultimodalRegistry::default();
+        registry.set_default_item_limit("qwen3_vl", MmModality::Video, 32);
+        registry
+    }
+
     /// Resolve multimodal support as model loading does after its spec lookup
     /// succeeded.
     pub(super) fn from_context(
@@ -1578,7 +1585,7 @@ mod tests {
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
     ) -> Result<Option<MultimodalModelInfo>> {
-        let registry = models::test_helpers::builtin();
+        let registry = test_registry();
         let model_spec = context.resolve_model_spec(&registry).expect("model spec should resolve");
         MultimodalModelInfo::from_loaded(
             context,
@@ -2358,30 +2365,6 @@ mod tests {
         assert_eq!(info.placeholder_token(Modality::Video), None);
     }
 
-    // Token IDs from the Muse Spark Open checkpoint's `tokenizer_config.json`.
-    fn muse_spark_tokenizer() -> TestTokenizer {
-        TestTokenizer::new()
-            .with_regular_token("<|audio|>", 200038)
-            .with_regular_token("<|image_start|>", 200080)
-            .with_regular_token("<|image_end|>", 200081)
-            .with_regular_token("<|vid_start|>", 200082)
-            .with_regular_token("<|vid_end|>", 200083)
-            .with_regular_token("<|vid_frame_separator|>", 200087)
-            .with_regular_token("<|image|>", 200090)
-            .with_regular_token("<|video|>", 200091)
-            .with_regular_token("<|patch|>", 200092)
-            .with_regular_token("<|soft_audio_start|>", 201463)
-            .with_regular_token("<|soft_audio_end|>", 201464)
-    }
-
-    pub(super) fn muse_spark_info() -> MultimodalModelInfo {
-        let config = serde_json::json!({
-            "model_type": "muse_spark",
-            "audio_config": {"patch_sizes": [16, 6, 5, 4]},
-        });
-        test_info("muse_spark", config, muse_spark_tokenizer())
-    }
-
     #[test]
     fn model_specific_values_survive_scoped_config_merging() {
         let kwargs = serde_json::from_value(json!({
@@ -2500,142 +2483,6 @@ mod tests {
         assert_eq!(config.config["sampling_rate"], 8000);
     }
 
-    #[tokio::test]
-    async fn muse_spark_combined_processor_config_controls_media_features() {
-        use llm_multimodal::{
-            AudioSource, VideoSource,
-            audio::DecodedAudio,
-            types::{DecodedRgbFrame, DecodedRgbVideo},
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.json");
-        let processor = dir.path().join("processor_config.json");
-        fs::write(
-            &config,
-            r#"{"model_type":"muse_spark","audio_config":{"patch_sizes":[16,6,5,4]}}"#,
-        )
-        .unwrap();
-        fs::write(
-            &processor,
-            r#"{
-            "image_processor": {"patch_size":14,"merge_size":2},
-            "video_processor": {"patch_size":14,"merge_size":2,"temporal_patch_size":2},
-            "feature_extractor": {"sampling_rate":8000,"samples_per_token":80}
-        }"#,
-        )
-        .unwrap();
-        let info = MultimodalModelInfo::from_paths(
-            "generic-checkpoint".to_owned(),
-            Some("muse_spark".to_owned()),
-            MultimodalConfigFiles {
-                config: Some(&config),
-                processor_config: Some(&processor),
-                preprocessor_config: None,
-                video_preprocessor_config: None,
-            },
-            Arc::new(muse_spark_tokenizer()),
-            HashMap::new(),
-            &std::collections::HashMap::new(),
-            &MediaAccess::default(),
-            &models::test_helpers::builtin(),
-        )
-        .unwrap()
-        .unwrap();
-        let audio = Arc::new(AudioClip::new(
-            bytes::Bytes::new(),
-            DecodedAudio {
-                samples: vec![0.25; 160],
-                sample_rate: 16000,
-            },
-            AudioSource::InlineBytes,
-            "audio".to_owned(),
-        ));
-        let audio_support = info.audio.as_ref().unwrap();
-        let preprocessed = info.preprocess_audios(audio_support, &[audio]).await.unwrap();
-        let (replacements, _) = audio_support
-            .spec
-            .build_batch(
-                &info.context,
-                preprocessed,
-                vec!["content:audio".to_owned()],
-                ModelDtype::Float32,
-            )
-            .unwrap();
-        assert_eq!(replacements[0].tokens, [201463, 200038, 201464]);
-
-        let frame_len = 3 * 28 * 28;
-        let video = DecodedRgbVideo::new(
-            bytes::Bytes::from(vec![128; frame_len * 2]),
-            (0..2)
-                .map(|index| DecodedRgbFrame {
-                    width: 28,
-                    height: 28,
-                    offset: index * frame_len,
-                    len: frame_len,
-                })
-                .collect(),
-        );
-        let clip = Arc::new(VideoClip::new_rgb_with_sample_fps(
-            video,
-            bytes::Bytes::new(),
-            VideoSource::InlineBytes,
-            "video".to_owned(),
-            2.0,
-        ));
-        let (replacement, _) = info
-            .preprocess_video_item(
-                info.video.as_ref().unwrap(),
-                clip,
-                "content:video".to_owned(),
-                ModelDtype::Float32,
-            )
-            .await
-            .unwrap();
-        let token_ids = replacement.tokens.iter().map(|&id| id as u32).collect::<Vec<_>>();
-        // Two frames uniformly sampled at 2 fps with temporal_patch_size=2
-        // form one clip whose first frame is stamped at 0/2.0 = 0.00s.
-        assert_eq!(
-            info.context.tokenizer().decode(&token_ids, false).unwrap(),
-            "<|vid_start|>Time: 0.00s<|video|><|vid_end|>"
-        );
-    }
-
-    #[test]
-    fn muse_spark_resolves_all_modalities_with_model_kwarg_names() {
-        let info = muse_spark_info();
-
-        assert_eq!(info.placeholder_token(Modality::Image), Some("<|patch|>"));
-        assert_eq!(info.placeholder_token(Modality::Video), Some("<|video|>"));
-        assert_eq!(info.placeholder_token(Modality::Audio), Some("<|audio|>"));
-        let image = info.image.as_ref().unwrap();
-        assert_eq!(image.placeholder.marker_token_ids, vec![200092]);
-        assert_eq!(image.placeholder.embed_token_id, 200092); // <|patch|>
-        let video = info.video.as_ref().unwrap();
-        assert_eq!(video.placeholder.embed_token_id, 200091); // <|video|>
-        let audio = info.audio.as_ref().unwrap();
-        assert_eq!(audio.placeholder.embed_token_id, 200038); // <|audio|>
-
-        // The MuseSpark engine reads its forward kwargs under model-specific
-        // names rather than the per-modality defaults.
-        assert_eq!(image.spec.primary_key(), "images");
-        assert_eq!(video.spec.primary_key(), "videos");
-        assert_eq!(audio.spec.primary_key(), "input_features");
-    }
-
-    #[test]
-    fn muse_spark_without_audio_encoder_disables_audio_lane_only() {
-        let config = serde_json::json!({
-            "model_type": "muse_spark",
-            "audio_config": null,
-        });
-        let info = test_info("muse_spark", config, muse_spark_tokenizer());
-
-        assert_eq!(info.placeholder_token(Modality::Image), Some("<|patch|>"));
-        assert_eq!(info.placeholder_token(Modality::Video), Some("<|video|>"));
-        assert!(info.audio.is_none());
-    }
-
     fn step5_vl_info() -> MultimodalModelInfo {
         let config = serde_json::json!({"model_type": "step5_vl"});
         test_info("step5_vl", config, step3_vl_tokenizer())
@@ -2655,20 +2502,6 @@ mod tests {
         assert_eq!(image.placeholder.marker_token_ids, vec![STEP3_IM_PATCH_ID]);
         assert_eq!(image.placeholder.embed_token_id, STEP3_IM_PATCH_ID);
         assert_eq!(image.processor.model_name(), "step3_vl");
-    }
-
-    #[test]
-    fn step5_vl_declares_unlimited_image_modality_only() {
-        let info = step5_vl_info();
-        let raw = info
-            .context
-            .resolve_model_spec(&models::test_helpers::builtin())
-            .expect("step3_vl spec should resolve");
-        let limits = raw.modality_limits(&info.context.metadata()).unwrap();
-
-        assert_eq!(limits.get(&Modality::Image), Some(&usize::MAX));
-        assert_eq!(limits.get(&Modality::Video), None);
-        assert_eq!(limits.get(&Modality::Audio), None);
     }
 
     #[test]
@@ -2711,7 +2544,7 @@ mod tests {
             limit_mm_per_prompt,
             &HashMap::new(),
             &MediaAccess::default(),
-            &models::test_helpers::builtin(),
+            &test_registry(),
         )
     }
 
@@ -2834,7 +2667,7 @@ mod tests {
             tokenizer: TokenizerResolver(Arc::new(TestTokenizer::new())),
         };
         let raw = context
-            .resolve_model_spec(&models::test_helpers::builtin())
+            .resolve_model_spec(&test_registry())
             .expect("deepseek_v41 spec should resolve");
         let spec = ResolvedMultimodalSpec::new(raw, Modality::Image);
 
@@ -3143,7 +2976,7 @@ mod tests {
             tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
         };
         assert_eq!(
-            context.resolve_model_spec(&models::test_helpers::builtin()).unwrap().name(),
+            context.resolve_model_spec(&test_registry()).unwrap().name(),
             "qwen3_vl"
         );
         let path_matched = from_context(
@@ -3195,314 +3028,10 @@ mod tests {
     pub(super) const HY4_VIDEO_END_ID: u32 = 120123;
     pub(super) const HY4_VIDEO_TOKEN_ID: u32 = 120124;
 
-    const HY4_IMAGE_START_TOKEN: &str = "<｜hy_image▁start:opensource｜>";
-    const HY4_IMAGE_PAD_TOKEN: &str = "<｜hy_image▁pad:opensource｜>";
-    const HY4_IMAGE_END_TOKEN: &str = "<｜hy_image▁end:opensource｜>";
-    const HY4_VIDEO_START_TOKEN: &str = "<｜hy_video▁start:opensource｜>";
-    const HY4_VIDEO_PAD_TOKEN: &str = "<｜hy_video▁pad:opensource｜>";
-    const HY4_VIDEO_END_TOKEN: &str = "<｜hy_video▁end:opensource｜>";
     pub(super) const HY4_IMAGE_TOKEN: &str =
         "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>";
     pub(super) const HY4_VIDEO_TOKEN: &str =
         "<｜hy_video▁start:opensource｜><｜hy_video▁pad:opensource｜><｜hy_video▁end:opensource｜>";
-
-    fn hy4_vl_tokenizer() -> TestTokenizer {
-        TestTokenizer::new()
-            .with_regular_token(HY4_IMAGE_START_TOKEN, HY4_IMAGE_START_ID)
-            .with_regular_token(HY4_IMAGE_PAD_TOKEN, HY4_IMAGE_TOKEN_ID)
-            .with_regular_token(HY4_IMAGE_END_TOKEN, HY4_IMAGE_END_ID)
-            .with_regular_token(HY4_VIDEO_START_TOKEN, HY4_VIDEO_START_ID)
-            .with_regular_token(HY4_VIDEO_PAD_TOKEN, HY4_VIDEO_TOKEN_ID)
-            .with_regular_token(HY4_VIDEO_END_TOKEN, HY4_VIDEO_END_ID)
-    }
-
-    fn hy4_vl_info() -> MultimodalModelInfo {
-        // Structural ids spelled the way the real checkpoint's config.json
-        // carries them (they coincide with the spec's class defaults, so this
-        // also exercises the integer config-field resolution path).
-        let config = serde_json::json!({
-            "model_type": "hy_v4_vl",
-            "image_start_token_id": HY4_IMAGE_START_ID,
-            "image_end_token_id": HY4_IMAGE_END_ID,
-            "image_token_id": HY4_IMAGE_TOKEN_ID,
-            "video_start_token_id": HY4_VIDEO_START_ID,
-            "video_end_token_id": HY4_VIDEO_END_ID,
-            "video_token_id": HY4_VIDEO_TOKEN_ID,
-        });
-        test_info("hy_v4_vl", config, hy4_vl_tokenizer())
-    }
-
-    #[test]
-    fn hy4_vl_resolves_image_and_video_support_with_checkpoint_ids() {
-        let info = hy4_vl_info();
-
-        assert_eq!(
-            info.placeholder_token(Modality::Image),
-            Some(HY4_IMAGE_TOKEN)
-        );
-        assert_eq!(
-            info.placeholder_token(Modality::Video),
-            Some(HY4_VIDEO_TOKEN)
-        );
-        let image = info.image.as_ref().expect("image support should resolve");
-        assert_eq!(
-            image.placeholder.marker_token_ids,
-            vec![HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]
-        );
-        assert_eq!(image.placeholder.embed_token_id, HY4_IMAGE_TOKEN_ID);
-        let video = info.video.as_ref().expect("video support should resolve");
-        assert_eq!(
-            video.placeholder.marker_token_ids,
-            vec![HY4_VIDEO_START_ID, HY4_VIDEO_TOKEN_ID, HY4_VIDEO_END_ID]
-        );
-        assert_eq!(video.placeholder.embed_token_id, HY4_VIDEO_TOKEN_ID);
-        // The HY4 engine reads its forward kwargs under the reference
-        // processor's names, with the grids kept on CPU.
-        assert_eq!(image.spec.primary_key(), "pixel_values");
-        assert_eq!(video.spec.primary_key(), "pixel_values_videos");
-        assert_eq!(
-            info.video_sampling_policy(),
-            Some((FrameSampling::EvenRounded, Some(2.0)))
-        );
-    }
-
-    #[tokio::test]
-    async fn hy4_vl_preprocessing_builds_engine_features() {
-        use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
-
-        let info = hy4_vl_info();
-        let media = MediaContentPart::ImageUrl {
-            url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgAQAAAAAdquFJAAAAPUlEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgzwCX4AABS8wbSgAAAABJRU5ErkJggg==".to_string().into(),
-            detail: None,
-            uuid: None,
-            max_long_side_pixel: None,
-        };
-        let mut tokens = vec![11; 100];
-        // The chat template frames its embed marker with structural tokens;
-        // expansion must consume the complete marker without duplicating them.
-        tokens.extend([HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]);
-
-        let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
-            .await
-            .unwrap();
-
-        // The 640x480 image is already a 32-multiple inside the 512^2..2048^2
-        // pixel budget, so smart_resize keeps it: the 30x40 patch grid merges
-        // to 15 rows x (20 + 1 newline) cols = 315 embed tokens wrapped in
-        // image_start/image_end.
-        assert_eq!(features.len(), 1);
-        let feature = &features[0];
-        assert_eq!(
-            (feature.mm_position.offset, feature.mm_position.length),
-            (100, 317)
-        );
-        assert_eq!(
-            feature.mm_position.is_embed.as_ref().expect("is_embed mask").shape,
-            [317]
-        );
-        assert_eq!(tokens.len(), 417);
-        assert_eq!(tokens[100], HY4_IMAGE_START_ID);
-        assert!(tokens[101..416].iter().all(|&token| token == HY4_IMAGE_TOKEN_ID));
-        assert_eq!(tokens[416], HY4_IMAGE_END_ID);
-
-        let data = feature.data.as_ref().unwrap();
-        // Normalized f32 patches flat over the image's 30x40 grid: the
-        // frontend rescales (1/255) and CLIP-normalizes in the processor
-        // because the engine runs with `mm_device_do_normalize=False` (an
-        // IdentityInputNorm pass-through).
-        let pixels = &data["pixel_values"];
-        assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
-        let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
-            panic!("pixel_values should be a tensor");
-        };
-        assert_eq!(pixel_values.dtype.as_str(), "float32");
-        assert_eq!(pixel_values.shape, [1200, 3 * 16 * 16]);
-        let fused = |byte: u8, mean: f64, std: f64| {
-            (f32::from(byte) - mean as f32 * 255.0) / (std as f32 * 255.0)
-        };
-        let stats = PreProcessorConfig::CLIP_MEAN.iter().zip(PreProcessorConfig::CLIP_STD);
-        let min = stats.clone().map(|(&m, s)| fused(0, m, s)).fold(f32::INFINITY, f32::min);
-        let max = stats.map(|(&m, s)| fused(255, m, s)).fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            pixel_values
-                .data
-                .as_raw_view()
-                .unwrap()
-                .as_ref()
-                .chunks_exact(4)
-                .all(|bytes| (min..=max).contains(&f32::from_ne_bytes(bytes.try_into().unwrap())))
-        );
-        let grid = &data["image_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
-        let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
-            panic!("image_grid_thw should be a tensor");
-        };
-        assert_eq!(grid_tensor.shape, [3]);
-        assert_eq!(
-            grid_tensor.data.as_raw_view().unwrap().as_ref(),
-            [1_i64, 30, 40].into_iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>()
-        );
-        // The flat primary's per-item slicing sizes ride along as a
-        // keep-on-CPU companion tensor the engine ignores.
-        let counts = &data["image_patch_counts"];
-        assert!(matches!(&counts.field, MmField::Batched(field) if field.keep_on_cpu));
-    }
-
-    /// Render a HY4-VL replacement compactly: stamp-text bytes (ids in the
-    /// tokenizer's byte range) as their string, runs of a repeated token as
-    /// `id xN`, structural ids bare.
-    fn hy4_signature(tokens: &[TokenId]) -> String {
-        let mut parts = Vec::new();
-        let mut text = String::new();
-        let mut index = 0;
-        while index < tokens.len() {
-            let token = tokens[index];
-            if (0..=255).contains(&token) {
-                text.push(char::from(token as u8));
-                index += 1;
-                continue;
-            }
-            if !text.is_empty() {
-                parts.push(format!("{text:?}"));
-                text.clear();
-            }
-            let mut end = index + 1;
-            while end < tokens.len() && tokens[end] == token {
-                end += 1;
-            }
-            if end - index > 1 {
-                parts.push(format!("{token} x{}", end - index));
-            } else {
-                parts.push(token.to_string());
-            }
-            index = end;
-        }
-        if !text.is_empty() {
-            parts.push(format!("{text:?}"));
-        }
-        parts.join(" ")
-    }
-
-    /// The connector's container decode needs a real video file, so the
-    /// in-process harness feeds `preprocess_video_item` a synthesized clip
-    /// directly (the same reach the muse_spark and GLM video tests use) and
-    /// then runs the shared prompt-expansion step, covering everything but
-    /// the fetch.
-    #[tokio::test]
-    async fn hy4_vl_video_preprocessing_stamps_frames_and_builds_engine_features() {
-        use ::image::{DynamicImage, Rgb, RgbImage};
-        use llm_multimodal::VideoSource;
-        use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
-
-        let info = hy4_vl_info();
-        let frames =
-            vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, Rgb([120, 30, 200]))); 2];
-        let clip = Arc::new(VideoClip::new_with_sample_fps(
-            frames,
-            bytes::Bytes::from_static(b"video"),
-            VideoSource::InlineBytes,
-            "clip".to_string(),
-            2.0,
-        ));
-        let support = info.video.as_ref().unwrap();
-        let (replacement, item) = info
-            .preprocess_video_item(
-                support,
-                clip,
-                "content:clip".to_string(),
-                ModelDtype::Float32,
-            )
-            .await
-            .unwrap();
-        let prepared = PreparedMedia::from_preprocessed(
-            Modality::Video,
-            support.placeholder.clone(),
-            vec![replacement],
-            vec![item],
-        );
-
-        // 512x512 frames survive adaptive_resize; each frame's 32x32 patch
-        // grid merges to 16 x (16 + 1 newline) = 272 embed tokens, and the
-        // 2 fps clip stamps its frames at 0.0s and 0.5s.
-        let stamp = |text: &str| {
-            info.context
-                .tokenizer()
-                .encode(text, false)
-                .unwrap()
-                .into_iter()
-                .map(|id| id as TokenId)
-                .collect::<Vec<_>>()
-        };
-        let mut expected = vec![HY4_VIDEO_START_ID as TokenId];
-        for text in ["<0.0 seconds>", "<0.5 seconds>"] {
-            expected.extend(stamp(text));
-            expected.push(HY4_IMAGE_START_ID as TokenId);
-            expected.extend(std::iter::repeat_n(HY4_VIDEO_TOKEN_ID as TokenId, 272));
-            expected.push(HY4_IMAGE_END_ID as TokenId);
-        }
-        expected.push(HY4_VIDEO_END_ID as TokenId);
-        assert_eq!(prepared.replacements.len(), 1);
-        let replacement = &prepared.replacements[0];
-        assert_eq!(replacement.modality, Modality::Video);
-        assert_eq!(replacement.placeholder_token, HY4_VIDEO_TOKEN);
-        assert_eq!(replacement.tokens, expected);
-        expect_test::expect![[r#"120122 "<0.0 seconds>" 120118 120124 x272 120119 "<0.5 seconds>" 120118 120124 x272 120119 120123"#]]
-            .assert_eq(&hy4_signature(&replacement.tokens));
-
-        let mut prompt = vec![11; 100];
-        prompt.extend([HY4_VIDEO_START_ID, HY4_VIDEO_TOKEN_ID, HY4_VIDEO_END_ID]);
-        let mut ranges =
-            expand_prompt_token_ids(&mut prompt, std::slice::from_ref(&prepared)).unwrap();
-        let video_ranges = ranges.remove(&Modality::Video).unwrap_or_default();
-        assert_eq!(video_ranges.len(), 1);
-        assert_eq!(
-            (video_ranges[0].offset, video_ranges[0].length),
-            (100, expected.len())
-        );
-        assert_eq!(prompt.len(), 100 + expected.len());
-
-        assert_eq!(prepared.items.len(), 1);
-        let item = &prepared.items[0];
-        let pixels = &item.data["pixel_values_videos"];
-        assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
-        let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
-            panic!("pixel_values_videos should be a tensor");
-        };
-        assert_eq!(pixel_values.dtype.as_str(), "float32");
-        assert_eq!(pixel_values.shape, [2 * 32 * 32, 3 * 16 * 16]);
-
-        let grid = &item.data["video_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
-        let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
-            panic!("video_grid_thw should be a tensor");
-        };
-        assert_eq!(grid_tensor.shape, [3]);
-        assert_eq!(
-            grid_tensor.data.as_raw_view().unwrap().as_ref(),
-            [2_i64, 32, 32].into_iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>()
-        );
-
-        // One f32 timestamp per merged frame, shipped flat and kept on CPU
-        // like the reference's `flat_from_sizes` field config.
-        let timestamps = &item.data["video_timestamps"];
-        assert!(matches!(&timestamps.field, MmField::Flat(field) if field.keep_on_cpu));
-        let Some(MmKwargValue::Tensor(timestamp_tensor)) = timestamps.data.as_ref() else {
-            panic!("video_timestamps should be a tensor");
-        };
-        assert_eq!(timestamp_tensor.shape, [2]);
-        assert_eq!(
-            timestamp_tensor.data.as_raw_view().unwrap().as_ref(),
-            [0.0_f32, 0.5].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>()
-        );
-
-        for key in ["video_patch_counts", "video_timestamp_counts"] {
-            assert!(
-                matches!(&item.data[key].field, MmField::Batched(field) if field.keep_on_cpu),
-                "{key}"
-            );
-        }
-    }
 
     /// Some media hosts (e.g. Wikimedia Commons) reject requests without a
     /// `User-Agent`; Python sends `vLLM/<version>`.

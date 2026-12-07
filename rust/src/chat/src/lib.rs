@@ -35,14 +35,12 @@ pub use parser::reasoning::{
 pub use parser::tool::{ToolParser, ToolParserError, ToolParserRegistry};
 pub use parser::unified::UnifiedParserRegistry;
 pub use parser::{ParserSelection, ToolStrictLevel};
-pub use reasoning::EffortValue;
-pub use registry::{ModelRegistry, Registry, register_builtin_models};
+pub use reasoning::{EffortValue, ReasoningControl};
+pub use registry::{ModelRegistry, Registry};
 pub use renderer::hf::ChatTemplateContentFormatOption;
 pub use renderer::{
-    ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
-    DynChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
-    MediaPartSource, Qwen4ChatRenderer, RenderedPrompt, RendererContext, RendererRegistry,
-    RendererSelection,
+    ChatRenderer, DynChatRenderer, MediaPartSource, RenderedPrompt, RendererContext,
+    RendererRegistry, RendererSelection, prompt_writer, tool_call_arguments_or_empty,
 };
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
@@ -53,6 +51,14 @@ pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessag
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 pub use vllm_llm::FinishReason;
 pub use vllm_text::GenerationConfigMode;
+
+/// The built-in Hugging Face chat-template renderer, and the template tool
+/// shape native renderers share with it.
+pub mod hf {
+    pub use crate::renderer::hf::{
+        HfChatRenderer, MultimodalRenderInfo, TemplateTool, to_template_tools,
+    };
+}
 
 mod backend;
 mod beam_search;
@@ -635,29 +641,12 @@ mod tests {
     use thiserror_ext::AsReport;
 
     use super::ParserSelection;
-    use crate::parser::reasoning::names;
-    use crate::registry::{builtin, test_registry};
-
-    #[test]
-    fn validate_parser_overrides_accepts_registered_names() {
-        builtin()
-            .validate_parser_overrides(
-                &ParserSelection::Explicit("llama3_json".to_string()),
-                &ParserSelection::Explicit(names::QWEN3.to_string()),
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn validate_parser_overrides_accepts_explicit_kimi_k3() {
-        let selection = ParserSelection::Explicit("kimi_k3".to_string());
-        builtin().validate_parser_overrides(&selection, &selection).unwrap();
-    }
+    use crate::registry::test_registry;
 
     #[test]
     fn validate_parser_overrides_accepts_explicit_hf() {
         let selection = ParserSelection::Explicit("hf".to_string());
-        builtin().validate_parser_overrides(&selection, &selection).unwrap();
+        test_registry().validate_parser_overrides(&selection, &selection).unwrap();
     }
 
     #[test]

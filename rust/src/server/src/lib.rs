@@ -707,11 +707,31 @@ where
     Ok(())
 }
 
-/// The registry with the model families built into `vllm-chat`, for tests.
+/// The generic registry plus the parsers the server tests select, for tests.
+/// Model families live in `vllm-models`, which generic crates do not depend
+/// on.
 #[cfg(test)]
-pub(crate) fn builtin_registry() -> ModelRegistry {
+pub(crate) fn test_registry() -> ModelRegistry {
+    use vllm_parser::reasoning::{KimiK2ReasoningParser, Qwen3ReasoningParser};
+    use vllm_parser::tool::{
+        HermesToolParser, KimiK2ToolParser, Qwen3CoderToolParser, Qwen3JsonToolParser,
+    };
+
     let mut registry = ModelRegistry::new();
-    registry.register(vllm_chat::register_builtin_models);
+    registry
+        .tool_parsers
+        .register("hermes", HermesToolParser::create)
+        .register("kimi_k2", KimiK2ToolParser::create)
+        .register("qwen3_coder", Qwen3CoderToolParser::create)
+        .register("qwen3_json", Qwen3JsonToolParser::create)
+        .auto_by_model_id("kimi-k2", "kimi_k2")
+        .auto_by_model_id("qwen3", "qwen3_json");
+    registry
+        .reasoning_parsers
+        .register("kimi_k2", KimiK2ReasoningParser::create)
+        .register("qwen3", Qwen3ReasoningParser::create)
+        .auto_by_model_id("kimi-k2", "kimi_k2")
+        .auto_by_model_id("qwen3", "qwen3");
     registry
 }
 

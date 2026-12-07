@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+use vllm_parser::reasoning::Qwen3ReasoningParser;
+use vllm_parser::tool::Qwen3JsonToolParser;
 use vllm_server::{
     AccessLogConfig, ApiServerOptions, ChatTemplateContentFormatOption, CoordinatorMode,
     CorsConfig, EngineCoreConfig, HttpListenerMode, LlmSource, ModelRegistry, ParserSelection,
@@ -124,8 +126,17 @@ async fn main() -> Result<()> {
     let shutdown = CancellationToken::new();
     let server_config = config.clone();
     let server_shutdown = shutdown.clone();
+    // Model families live in `vllm-models`; this example registers only the
+    // Qwen3 parsers the default model selects.
     let mut registry = ModelRegistry::new();
-    registry.register(vllm_chat::register_builtin_models);
+    registry
+        .tool_parsers
+        .register("qwen3_json", Qwen3JsonToolParser::create)
+        .auto_by_model_id("qwen3", "qwen3_json");
+    registry
+        .reasoning_parsers
+        .register("qwen3", Qwen3ReasoningParser::create)
+        .auto_by_model_id("qwen3", "qwen3");
     let server_task = tokio::spawn(async move {
         Server::new(server_config, LlmSource::EngineCore(engine_core), registry)
             .serve(server_shutdown)

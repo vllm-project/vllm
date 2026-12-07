@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Multimodal test helpers and internals for the spec tests of model crates.
+test-util = []
+
 [dependencies]
 asynk-strim-attr.workspace = true
 chrono.workspace = true
@@ -27,7 +31,6 @@ strum.workspace = true
 subenum.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
-time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -49,10 +52,8 @@ anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true
-paste.workspace = true
 rmp-serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-serial_test.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true

@@ -117,7 +117,7 @@ mod tests {
 
     use super::MultimodalRegistry;
     use crate::multimodal::MmModality;
-    use crate::multimodal::models::test_helpers::TestTokenizer;
+    use crate::multimodal::test_util::TestTokenizer;
 
     /// A spec that matches one config `model_type` and serves nothing.
     struct TestSpec {

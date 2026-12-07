@@ -368,7 +368,7 @@ mod tests {
                 reasoning_parser: ParserSelection::Explicit("typo".to_string()),
                 ..render_config("test-model")
             },
-            crate::builtin_registry(),
+            crate::test_registry(),
             shutdown,
         )
         .await
@@ -407,7 +407,7 @@ mod tests {
         let model = dir.path().to_str().unwrap();
 
         // `auto` builds no parser for this model.
-        let registry = crate::builtin_registry();
+        let registry = crate::test_registry();
         build_state(&render_config(model), &registry).await.unwrap();
         let error = build_state(
             &RenderConfig {

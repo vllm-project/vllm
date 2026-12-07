@@ -6,11 +6,11 @@
 
 use std::collections::HashMap;
 
-use crate::multimodal::{self, MultimodalRegistry};
-use crate::parser::reasoning::{self, ReasoningParserRegistry};
-use crate::parser::tool::{self, ToolParserRegistry};
+use crate::multimodal::MultimodalRegistry;
+use crate::parser::reasoning::ReasoningParserRegistry;
+use crate::parser::tool::ToolParserRegistry;
 use crate::parser::unified::{self, UnifiedParserRegistry};
-use crate::renderer::{self, RendererRegistry};
+use crate::renderer::RendererRegistry;
 
 /// Named implementations of one kind and the identity keys `auto` resolves
 /// through.
@@ -152,21 +152,23 @@ impl ModelRegistry {
     }
 }
 
-/// Register every model family built into `vllm-chat`.
-pub fn register_builtin_models(registry: &mut ModelRegistry) {
-    renderer::register_builtin(&mut registry.renderers);
-    tool::register_builtin(&mut registry.tool_parsers);
-    reasoning::register_builtin(&mut registry.reasoning_parsers);
-    unified::register_builtin(&mut registry.unified_parsers);
-    multimodal::register_builtin(&mut registry.multimodal);
-}
-
-/// The registry with the built-in model families, for tests.
+/// A registered renderer that renders every request as an empty prompt, for
+/// tests that only need a renderer name.
 #[cfg(test)]
-pub(crate) fn builtin() -> ModelRegistry {
-    let mut registry = ModelRegistry::new();
-    registry.register(register_builtin_models);
-    registry
+struct TestChatRenderer;
+
+#[cfg(test)]
+impl crate::renderer::ChatRenderer for TestChatRenderer {
+    fn render(
+        &self,
+        _request: &crate::request::ChatRequest,
+    ) -> crate::Result<crate::renderer::RenderedPrompt> {
+        Ok(crate::renderer::RenderedPrompt {
+            prompt: vllm_text::Prompt::Text(String::new()),
+            media_order: None,
+            effective_template_kwargs: HashMap::new(),
+        })
+    }
 }
 
 /// A registry with one renderer and one parser of each kind under names no
@@ -176,18 +178,22 @@ pub(crate) fn test_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
     registry
         .renderers
-        .register("test_renderer", renderer::Qwen4ChatRenderer::create)
+        .register("test_renderer", |_| {
+            Ok(std::sync::Arc::new(TestChatRenderer))
+        })
         .auto_by_model_type("test_model_type", "test_renderer");
     registry
         .tool_parsers
-        .register("test_tool", tool::HermesToolParser::create)
+        .register("test_tool", vllm_parser::tool::HermesToolParser::create)
         .alias("test_tool_alias", "test_tool");
-    registry
-        .reasoning_parsers
-        .register("test_reasoning", reasoning::Qwen3ReasoningParser::create);
-    registry
-        .unified_parsers
-        .register("test_unified", unified::Gemma4UnifiedParser::create);
+    registry.reasoning_parsers.register(
+        "test_reasoning",
+        vllm_parser::reasoning::Qwen3ReasoningParser::create,
+    );
+    registry.unified_parsers.register(
+        "test_unified",
+        vllm_parser::unified::Gemma4UnifiedParser::create,
+    );
     registry
 }
 

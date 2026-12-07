@@ -173,17 +173,32 @@ async fn count_tokens_validates_input_and_ignores_generation_options() {
     }
 }
 
+/// Renders the request's `response_format` into the prompt, as native
+/// renderers such as Kimi K3's do.
+struct ResponseFormatRenderer;
+
+impl ChatRenderer for ResponseFormatRenderer {
+    fn render(&self, request: &ChatRequest) -> vllm_chat::Result<vllm_chat::RenderedPrompt> {
+        let response_format = request.chat_options.response_format.as_ref();
+        Ok(vllm_chat::RenderedPrompt {
+            prompt: Prompt::Text(format!(
+                "user: {}\n{}",
+                request.messages[0].text_content()?,
+                response_format.map(ToString::to_string).unwrap_or_default()
+            )),
+            media_order: None,
+            effective_template_kwargs: Default::default(),
+        })
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn messages_forwards_json_schema_to_engine() {
     let schema =
         json!({"type": "object", "properties": {"answer": {"const": 42}}, "required": ["answer"]});
     let expected_schema = schema.clone();
-    let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
-        Arc::new(fake_chat_tokenizer()),
-        Default::default(),
-        vllm_chat::KimiK3Variant::K3,
-    ));
+    let renderer = Arc::new(ResponseFormatRenderer);
     let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::with_chat_renderer(renderer)),
         move |request| {

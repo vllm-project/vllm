@@ -11,33 +11,10 @@ use vllm_text::Prompt;
 use crate::error::Result;
 use crate::request::ChatRequest;
 
-mod deepseek;
-pub mod deepseek_v32;
-pub mod deepseek_v4;
-pub mod deepseek_v41;
-mod ergo;
-mod glm5_next;
-pub mod harmony;
 pub mod hf;
-mod inkling;
-mod kimi_k3;
-mod prompt_writer;
-mod qwen4;
+pub mod prompt_writer;
 mod selection;
-#[cfg(test)]
-mod test_utils;
 
-pub use deepseek_v4::DeepSeekV4ChatRenderer;
-pub use deepseek_v32::DeepSeekV32ChatRenderer;
-pub use deepseek_v41::DeepSeekV41ChatRenderer;
-pub use ergo::ErgoChatRenderer;
-pub use glm5_next::Glm5NextChatRenderer;
-pub use harmony::HarmonyChatRenderer;
-pub use inkling::InklingChatRenderer;
-pub(crate) use inkling::{INKLING2_LOOP_MODEL_TYPE, INKLING2_MODEL_TYPE};
-pub use kimi_k3::{KimiK3ChatRenderer, KimiK3Variant};
-pub use qwen4::Qwen4ChatRenderer;
-pub(crate) use selection::register_builtin;
 pub use selection::{RendererContext, RendererRegistry, RendererSelection};
 
 /// Location of one multimodal content part in the source chat request.
@@ -70,7 +47,7 @@ pub struct RenderedPrompt {
 /// a string, so rejecting it would fail every later turn of the conversation.
 /// Renderers whose reference encoding defines its own handling of such strings
 /// keep it instead of calling this.
-fn tool_call_arguments_or_empty(arguments: &str) -> Map<String, Value> {
+pub fn tool_call_arguments_or_empty(arguments: &str) -> Map<String, Value> {
     let problem = match serde_json::from_str(arguments) {
         Ok(Value::Object(arguments)) => return arguments,
         Ok(Value::Null) => return Map::new(),

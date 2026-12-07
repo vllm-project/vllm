@@ -286,8 +286,9 @@ fn raw_tensor_bytes(tensor: &WireTensor) -> Result<&[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ndarray::{Array2, s};
+
+    use super::*;
 
     #[test]
     fn collect_tensors_lowering_matches_logical_order_across_layouts() {

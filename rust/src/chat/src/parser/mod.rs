@@ -10,7 +10,6 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-
 pub use vllm_parser::output_grammar::ToolStrictLevel;
 
 use crate::registry::{ModelRegistry, Registry};

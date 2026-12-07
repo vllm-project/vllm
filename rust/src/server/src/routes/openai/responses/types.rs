@@ -10,17 +10,18 @@
 
 use std::collections::HashMap;
 
+use itertools::Either;
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use vllm_chat::AllowedToolsMode;
+
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
     Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
     ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
     deserialize_text_or_list,
 };
-use itertools::Either;
-use serde::de::{self, Deserializer};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use vllm_chat::AllowedToolsMode;
 
 /// Responses API `input` field: either a plain string (single user message)
 /// or a list of input/output items.

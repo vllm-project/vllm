@@ -166,8 +166,7 @@ fn main() -> ExitCode {
 /// The model families `vllm-rs` serves.
 fn model_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
-    // TODO: assemble the families here once they move out of `vllm-chat`.
-    registry.register(vllm_chat::register_builtin_models);
+    registry.register(vllm_models::register);
     registry
 }
 

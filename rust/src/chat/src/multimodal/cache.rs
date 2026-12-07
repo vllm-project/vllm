@@ -3,7 +3,8 @@
 
 //! Prepare multimodal items using the SHM processor cache.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -147,8 +148,9 @@ pub(super) mod tests {
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmKwargValue, MmKwargsItem};
 
+    use super::super::audio::tests::qwen3_asr_info;
     use super::super::tests::{
-        QWEN3_IMAGE_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
+        QWEN3_IMAGE_PAD_ID, kimi_k3_info, nemotron_omni_info, qwen3_vl_info,
     };
     use super::*;
 
@@ -418,37 +420,57 @@ pub(super) mod tests {
     #[tokio::test]
     async fn uuid_hit_skips_fetch_and_decode_for_image_audio_and_video() {
         let shm = test_shm_cache();
-        let info = muse_spark_info();
-        let (img, img_t) = seed(&info, &shm, "uuid:img-1", Modality::Image);
-        let (vid, vid_t) = seed(&info, &shm, "uuid:vid-1@fps=1", Modality::Video);
-        let (aud, aud_t) = seed(&info, &shm, "uuid:aud-1", Modality::Audio);
-        let tokens = [1, img_t, 2, vid_t, 3, aud_t, 4];
-        let expected = [
+        let (qwen, asr) = (qwen3_vl_info(), qwen3_asr_info());
+        let (img, img_t) = seed(&qwen, &shm, "uuid:img-1", Modality::Image);
+        let (vid, vid_t) = seed(&qwen, &shm, "uuid:vid-1@fps=1", Modality::Video);
+        let (aud, aud_t) = seed(&asr, &shm, "uuid:aud-1", Modality::Audio);
+        let visual = [
             (address_of(&img), Some("uuid:img-1")),
             (address_of(&vid), Some("uuid:vid-1@fps=1")),
-            (address_of(&aud), Some("uuid:aud-1")),
         ];
+        let audio = [(address_of(&aud), Some("uuid:aud-1"))];
 
-        for parts in [
-            vec![
-                img_url("", Some("img-1")),
-                vid_url("", Some("vid-1"), Some(1.0)),
-                MediaContentPart::AudioUrl {
+        let cases = [
+            (
+                &qwen,
+                vec![
+                    img_url("", Some("img-1")),
+                    vid_url("", Some("vid-1"), Some(1.0)),
+                ],
+                &[1, img_t, 2, vid_t, 3][..],
+                &visual[..],
+            ),
+            (
+                &qwen,
+                vec![
+                    img_url("https://bad.invalid/i.png", Some("img-1")),
+                    vid_url("https://bad.invalid/v.mp4", Some("vid-1"), Some(1.0)),
+                ],
+                &[1, img_t, 2, vid_t, 3][..],
+                &visual[..],
+            ),
+            (
+                &asr,
+                vec![MediaContentPart::AudioUrl {
                     url: Arc::new(String::new()),
                     uuid: Some("aud-1".into()),
-                },
-            ],
-            vec![
-                img_url("https://bad.invalid/i.png", Some("img-1")),
-                vid_url("https://bad.invalid/v.mp4", Some("vid-1"), Some(1.0)),
-                MediaContentPart::AudioData {
+                }],
+                &[1, aud_t, 2][..],
+                &audio[..],
+            ),
+            (
+                &asr,
+                vec![MediaContentPart::AudioData {
                     data: Vec::new(),
                     mime_type: Some("audio/wav".into()),
                     uuid: Some("aud-1".into()),
-                },
-            ],
-        ] {
-            let feats = prepare_with(&info, parts, &tokens, Some(&shm)).await.unwrap();
+                }],
+                &[1, aud_t, 2][..],
+                &audio[..],
+            ),
+        ];
+        for (info, parts, tokens, expected) in cases {
+            let feats = prepare_with(info, parts, tokens, Some(&shm)).await.unwrap();
             let got: Vec<_> = feats
                 .iter()
                 .map(|f| (address_of(f.data.as_ref().unwrap()), f.mm_hash.as_deref()))
@@ -507,7 +529,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn content_hits_skip_decode_across_modalities() {
         let (shm, shm_keep) = (test_shm_cache(), test_shm_cache());
-        let (qwen, kimi, muse) = (qwen3_vl_info(), kimi_k3_info(), muse_spark_info());
+        let (qwen, kimi, asr) = (qwen3_vl_info(), kimi_k3_info(), qwen3_asr_info());
         let img_data = format!("data:image/png;base64,{INVALID_B64}");
         let vid_data = format!("data:video/mp4;base64,{INVALID_B64}");
         let raw = INVALID_BYTES;
@@ -538,7 +560,7 @@ pub(super) mod tests {
                 },
             ),
             (
-                &muse,
+                &asr,
                 &shm,
                 aud,
                 Modality::Audio,

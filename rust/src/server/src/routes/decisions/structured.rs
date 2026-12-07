@@ -366,10 +366,9 @@ fn python_str(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
+    use serde_json::json;
 
     use super::*;
-
-    use serde_json::json;
 
     fn spec(spec: Value) -> QuestionSpec {
         serde_json::from_value(spec).expect("a question spec")

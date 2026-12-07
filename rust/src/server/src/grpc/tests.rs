@@ -262,7 +262,7 @@ impl ChatBackend for FakeTextBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
-            &crate::builtin_registry(),
+            &crate::test_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -315,7 +315,7 @@ impl ChatBackend for FakeMultimodalBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
-            &crate::builtin_registry(),
+            &crate::test_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -363,7 +363,7 @@ fn qwen_multimodal_model_info(
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
         &Default::default(),
-        &crate::builtin_registry().multimodal,
+        &crate::test_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");

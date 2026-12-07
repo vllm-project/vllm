@@ -128,7 +128,7 @@ impl ChatContentPart {
 
     /// Return the text content of this part when it's a text block, or an
     /// "unsupported content" error otherwise.
-    pub(crate) fn as_text(&self) -> Result<&str> {
+    pub fn as_text(&self) -> Result<&str> {
         match self {
             Self::Text { text } => Ok(text),
             Self::ImageUrl { .. } => Err(Error::UnsupportedMultimodalContent("image_url")),
@@ -881,7 +881,8 @@ impl ChatRequest {
         }
     }
 
-    pub(crate) fn parse_template_bool(&self, key: &str) -> Result<Option<bool>> {
+    /// The boolean template kwarg `key`, or `None` when it is unset.
+    pub fn parse_template_bool(&self, key: &str) -> Result<Option<bool>> {
         match self.chat_options.template_kwargs.get(key) {
             None => Ok(None),
             Some(Value::Bool(value)) => Ok(Some(*value)),

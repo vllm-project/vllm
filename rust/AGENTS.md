@@ -14,6 +14,7 @@ Model-specific behavior lives in that model's renderer, parser, or processor mod
 | `vllm-proto` | gRPC protobuf definitions |
 | `vllm-chat` | Chat template rendering, multimodal inputs, structured assistant events, driving reasoning and tool parsers, response aggregation |
 | `vllm-parser` | Streaming reasoning and tool-call parsers and output grammars; protocol recognition only |
+| `vllm-models` | Model families: their registration rows, native renderers and multimodal specs, registered into a `ModelRegistry` |
 | `vllm-text` | Prompt text handling, tokenizer and model loading, incremental detokenization, lowering text requests into engine generate requests |
 | `vllm-tokenizer` | Tokenizer backends and incremental decoding |
 | `vllm-llm` | Token-in/token-out facade over the engine client, with request timing, metrics, and stats |

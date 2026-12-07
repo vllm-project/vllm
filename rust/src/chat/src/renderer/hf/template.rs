@@ -10,9 +10,8 @@
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::ffi::OsStr;
-use std::fs;
-use std::iter;
 use std::path::Path;
+use std::{fs, iter};
 
 use minijinja::{Environment, Error as MinijinjaError, ErrorKind, Value};
 use serde::{Deserialize, Serialize};

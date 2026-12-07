@@ -187,30 +187,21 @@ pub struct DetokenizeResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use expect_test::expect;
     use serde_json::json;
-    use vllm_chat::{ChatRenderer, ChatTool, EffortValue, KimiK3ChatRenderer, KimiK3Variant};
-    use vllm_tokenizer::{Tokenizer as _, test_utils::TestTokenizer};
+    use vllm_chat::{ChatTool, EffortValue};
 
     use super::*;
     use crate::routes::openai::utils::types::{ChatMessage, MessageContent};
 
     #[test]
-    fn tokenize_response_format_reaches_kimi_k3_prompt() {
-        let tokenizer = Arc::new(TestTokenizer::new());
-        let renderer =
-            KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K3);
-        let prompts: Vec<_> = [
+    fn tokenize_response_format_reaches_chat_request() {
+        for response_format in [
             json!({"type": "json_object"}),
             json!({"type": "json_schema", "json_schema": {
                 "name": "answer", "schema": {"type": "boolean"}, "strict": true,
             }}),
             Value::Null,
-        ]
-        .into_iter()
-        .map(|response_format| {
+        ] {
             let request: TokenizeRequest = serde_json::from_value(json!({
                 "messages": [{"role": "user", "content": "Answer"}],
                 "response_format": response_format,
@@ -221,17 +212,11 @@ mod tests {
                 panic!("expected chat tokenization");
             };
             let request = request.into_chat_request("tokenize-test".into()).unwrap();
-            let prompt = renderer.render(&request).unwrap().prompt.into_token_ids().unwrap();
-            tokenizer.decode(&prompt, false).unwrap()
-        })
-        .collect();
-        expect![[r#"
-            [
-                "<|open|>message role=\"user\"<|sep|>Answer<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"response-format\"<|sep|>The system is invoked with `response_format=json_object`.\nYour response must be raw JSON data without markdown code blocks (```json) or any additional formatting.<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>",
-                "<|open|>message role=\"user\"<|sep|>Answer<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"system\" type=\"response-format\"<|sep|>The system is invoked with `response_format=json_schema`.\nYour response must be raw JSON data without markdown code blocks (```json) or any additional formatting.\nThe JSON data must match the following schema:\n```json\n{\"type\":\"boolean\"}\n```<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>",
-                "<|open|>message role=\"user\"<|sep|>Answer<|close|>message<|sep|><|end_of_msg|><|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>",
-            ]
-        "#]].assert_debug_eq(&prompts);
+            assert_eq!(
+                request.chat_options.response_format,
+                (!response_format.is_null()).then_some(response_format)
+            );
+        }
     }
 
     #[test]
