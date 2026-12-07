@@ -39,6 +39,27 @@ class MTPSpeculator(TargetDependentARSpeculator):
         )
         return draft_model
 
+    def _prefill(self, num_reqs: int, num_tokens: int, *args, **kwargs) -> None:
+        # Draft pass 1 only: the predictor runs the post-attention work on the
+        # last token of each of the num_reqs requests. Under graph capture this
+        # is called once per captured shape, with that shape's request count.
+        predictor = self.model.model
+        # Not with prefill context parallelism or data parallelism: the MoE's
+        # DP-aware paths read per-rank row counts from the forward context,
+        # which describe every row, not the kept ones.
+        prune = (
+            self.pcp_manager is None
+            and self.dp_size == 1
+            and hasattr(predictor, "set_prefill_num_reqs")
+        )
+        if prune:
+            predictor.set_prefill_num_reqs(num_reqs)
+        try:
+            super()._prefill(num_reqs, num_tokens, *args, **kwargs)
+        finally:
+            if prune:
+                predictor.set_prefill_num_reqs(None)
+
     def on_prefill_begin(self, num_reqs: int) -> None:
         # Step 0 computes its own top-k. Unconditional, so a step that died
         # midway cannot leave reuse mode on.
