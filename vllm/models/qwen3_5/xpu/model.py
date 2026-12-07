@@ -393,7 +393,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"],
             config.hidden_size,
-            sequence_parallel=self.use_sequence_parallel,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
 
         if get_pp_group().is_last_rank:
