@@ -292,3 +292,29 @@ def test_pending_tree_follows_the_waiting_queue():
     assert len(tree.tree) == 2
     assert tree.sync([]) == ["p2", "p3"]
     assert len(tree.tree) == 0 and not tree._block_id
+
+
+def test_pending_tree_walk_only_with_shared_prefixes():
+    # With no prefix shared between waiting requests the walk would check as
+    # many paths as there are requests, so each request is probed instead.
+    scheduler = _peek_scheduler()
+    manager = scheduler.kv_cache_manager
+    probed = []
+    real_probe = manager.get_num_cached_tokens
+
+    def probe(request):
+        probed.append(request)
+        return real_probe(request)
+
+    manager.get_num_cached_tokens = probe
+    distinct = _prompt_requests([[i] * 40 for i in range(3)])
+    for r in distinct:
+        scheduler.add_request(r)
+    scheduler._reorder_waiting_peek_lpm()
+    assert len(probed) == 3
+    probed.clear()
+    (shared,) = _prompt_requests([[0] * 40 + [9] * 8])
+    shared.request_id = "shared"
+    scheduler.add_request(shared)
+    scheduler._reorder_waiting_peek_lpm()
+    assert probed == []

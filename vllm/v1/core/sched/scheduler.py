@@ -3259,7 +3259,9 @@ class Scheduler(SchedulerInterface):
         tree = self.pending_tree
         assert tree is not None
         kv_cache_manager = self.kv_cache_manager
-        if not self.pending_tree_hits:
+        # With no shared prefix to check once, the walk saves nothing and
+        # costs a Python callback per request: probe each request instead.
+        if not self.pending_tree_hits or not tree.tree.has_sharing():
             return [kv_cache_manager.get_num_cached_tokens(r) for r in reqs]
         block_size = kv_cache_manager.block_pool.hash_block_size
         cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
