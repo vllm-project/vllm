@@ -4,7 +4,7 @@ import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vllm.distributed.kv_events import MEDIUM_CPU
@@ -40,9 +40,24 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
-# Sentinel value in `MambaManager._tips` marking a cached tip that has already
-# been extended once (retained as a one-turn rollback fallback).
-_FALLBACK_TIP: Final = BlockHash(b"")
+# Default number of most-recent Mamba states retained in normal LRU along a
+# conversation's state lineage (`[P1, D1, P2, D2, ...]`). Older states are
+# deprioritized while preserving immediate rollback fallbacks (`k=2` retains
+# `[S_{t-1}, S_t]` for single-state turns and `[P_t, D_t]` when decode crosses
+# a block boundary).
+_DEFAULT_MAMBA_RETAINED_STATES: Final[int] = 2
+
+
+@dataclass(slots=True)
+class _MambaStateNode:
+    """Lineage node for a prefix-cached Mamba state in a multi-turn chain."""
+
+    block_hash: BlockHash
+    parent: "_MambaStateNode | None" = None
+    children: list["_MambaStateNode"] = field(default_factory=list)
+    same_turn_as_parent: bool = False
+    hit_count: int = 0
+    protected: bool = False
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -1975,12 +1990,13 @@ class MambaManager(SingleTypeKVCacheManager):
             # connector; a request that finishes first hands off this table
             # source directly.
             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
-            # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
-            # fallback, _FALLBACK_TIP = already extended once). Shared
-            # junctions and fork points are popped to stay in normal LRU.
-            self._tips: dict[BlockHash, BlockHash | None] = {}
+            # Tracks lineage of prefix-cached Mamba states (`[P1, D1, P2, D2, ...]`)
+            # so states older than the `num_retained_states` most-recent entries
+            # can be deprioritized while preserving shared junctions and forks.
+            self.num_retained_states: int = _DEFAULT_MAMBA_RETAINED_STATES
+            self._state_nodes: dict[BlockHash, _MambaStateNode] = {}
             self._req_hit: dict[str, BlockHash] = {}
-            self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+            self._req_tip: dict[str, dict[int, BlockHash]] = {}
 
     def add_local_computed_blocks(
         self,
@@ -2524,13 +2540,13 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         cached = super().estimate_cached_tokens(request_id)
-        if (
-            self.prefix_caching
-            and (tip := self._req_tip.get(request_id)) is not None
-            and self.block_pool.get_cached_block(tip[1], [self.kv_cache_group_id])
-            is not None
-        ):
-            return max(cached, tip[0])
+        if self.prefix_caching and (req_tips := self._req_tip.get(request_id)):
+            gids = [self.kv_cache_group_id]
+            for num_tokens, block_hash in sorted(req_tips.items(), reverse=True):
+                if num_tokens <= cached:
+                    break
+                if self.block_pool.get_cached_block(block_hash, gids) is not None:
+                    return num_tokens
         return cached
 
     def _relocate_speculative_block(
@@ -2690,16 +2706,57 @@ class MambaManager(SingleTypeKVCacheManager):
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
             return
-        prev = self._req_tip.get(request_id)
-        if prev is None or block.block_hash_num_tokens > prev[0]:
-            self._req_tip[request_id] = (
-                block.block_hash_num_tokens,
-                get_block_hash(block.block_hash),
-            )
+        self._req_tip.setdefault(request_id, {})[block.block_hash_num_tokens] = (
+            get_block_hash(block.block_hash)
+        )
+
+    def _unlink_state_node(self, node: _MambaStateNode) -> None:
+        self._state_nodes.pop(node.block_hash, None)
+        parent = node.parent
+        if parent is not None:
+            if node in parent.children:
+                parent.children.remove(node)
+            node.parent = None
+        for child in node.children:
+            child.parent = parent
+            child.same_turn_as_parent = False
+            if parent is not None:
+                parent.children.append(child)
+        node.children.clear()
+
+    def _deprioritize_abandoned_same_turn(self, node: _MambaStateNode) -> bool:
+        """Deprioritize a same-turn branch if it has no active continuations."""
+        if node.protected:
+            return False
+        for child in list(node.children):
+            if not child.same_turn_as_parent:
+                return False
+            if not self._deprioritize_abandoned_same_turn(child):
+                return False
+        self._unlink_state_node(node)
+        if stale := self.block_pool.get_cached_block(
+            node.block_hash, [self.kv_cache_group_id]
+        ):
+            self.block_pool.deprioritize_blocks(stale)
+        return True
+
+    def _deprioritize_state_node(
+        self, node: _MambaStateNode, exclude: _MambaStateNode | None = None
+    ) -> None:
+        for child in list(node.children):
+            if child is exclude:
+                continue
+            if child.same_turn_as_parent:
+                self._deprioritize_abandoned_same_turn(child)
+        self._unlink_state_node(node)
+        if stale := self.block_pool.get_cached_block(
+            node.block_hash, [self.kv_cache_group_id]
+        ):
+            self.block_pool.deprioritize_blocks(stale)
 
     def _deprioritize_superseded_state(self, request: Request) -> None:
         hit_hash = self._req_hit.pop(request.request_id, None)
-        tip = self._req_tip.pop(request.request_id, None)
+        req_tips = self._req_tip.pop(request.request_id, None)
         if request.status not in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -2709,7 +2766,7 @@ class MambaManager(SingleTypeKVCacheManager):
 
         pool = self.block_pool
         gids = [self.kv_cache_group_id]
-        tips = self._tips
+        nodes = self._state_nodes
 
         align = self.cache_hit_alignment_tokens
         j_idx = (
@@ -2720,39 +2777,87 @@ class MambaManager(SingleTypeKVCacheManager):
             if 0 <= j_idx < len(request.block_hashes)
             else None
         )
-        if junction_hash is not None:
-            tips.pop(junction_hash, None)
+        if (
+            junction_hash is not None
+            and (j_node := nodes.get(junction_hash)) is not None
+        ):
+            j_node.protected = True
 
-        tip_hash = tip[1] if tip is not None else None
-        if tip_hash is None or tip_hash in (hit_hash, junction_hash):
+        if not req_tips:
             return
 
-        if hit_hash is None or hit_hash not in tips:
-            tips[tip_hash] = None
-        elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
-            # Shared fork point: stop tracking so it stays in normal LRU.
-            tips.pop(hit_hash)
-            tips[tip_hash] = None
-        else:
-            tips[hit_hash] = _FALLBACK_TIP
-            tips[tip_hash] = hit_hash
-            if (
-                prev is not None
-                and tips.pop(prev, None) is not None
-                and (stale := pool.get_cached_block(prev, gids))
-            ):
-                pool.deprioritize_blocks(stale)
+        tip_hashes = list(
+            dict.fromkeys(
+                h
+                for _, h in sorted(req_tips.items())
+                if h not in (hit_hash, junction_hash)
+            )
+        )
+        if not tip_hashes:
+            return
 
-        if len(tips) > pool.num_gpu_blocks:
-            self._tips = {
-                h: v
-                for h, v in tips.items()
-                if pool.get_cached_block(h, gids) is not None
-            }
+        parent = nodes.get(hit_hash) if hit_hash is not None else None
+        if parent is not None:
+            parent.hit_count += 1
+            if parent.hit_count >= 2:
+                # Shared fork point: protect so it stays in normal LRU.
+                parent.protected = True
+
+        # Append this turn's cached states as a chain: parent -> C_0 -> C_1 -> ...
+        cur_parent = parent
+        for i, th in enumerate(tip_hashes):
+            existing = nodes.get(th)
+            if existing is not None:
+                cur_parent = existing
+                continue
+            node = _MambaStateNode(
+                block_hash=th,
+                parent=cur_parent,
+                same_turn_as_parent=(i > 0),
+            )
+            if cur_parent is not None:
+                cur_parent.children.append(node)
+            nodes[th] = node
+            cur_parent = node
+
+        # Retain the `num_retained_states` most-recent states along the chain;
+        # deprioritize older unprotected ancestors (oldest-first) and abandoned
+        # same-turn leaves while keeping the child on the active path intact.
+        cur: _MambaStateNode | None = cur_parent
+        child_on_path: _MambaStateNode | None = None
+        for _ in range(self.num_retained_states):
+            if cur is None:
+                break
+            child_on_path = cur
+            cur = cur.parent
+        to_deprioritize: list[tuple[_MambaStateNode, _MambaStateNode | None]] = []
+        while cur is not None:
+            prev = cur.parent
+            if cur is parent:
+                # Always keep the state this request just resumed from as
+                # the immediate one-turn rollback fallback.
+                child_on_path = cur
+                cur = prev
+                continue
+            if cur.protected:
+                break
+            to_deprioritize.append((cur, child_on_path))
+            child_on_path = cur
+            cur = prev
+        for stale_node, excluded_child in reversed(to_deprioritize):
+            self._deprioritize_state_node(stale_node, exclude=excluded_child)
+
+        if len(nodes) > pool.num_gpu_blocks:
+            for h in list(nodes):
+                if (
+                    pool.get_cached_block(h, gids) is None
+                    and (evicted := nodes.get(h)) is not None
+                ):
+                    self._unlink_state_node(evicted)
 
     def reset_prefix_cache(self) -> None:
         if self.prefix_caching:
-            self._tips.clear()
+            self._state_nodes.clear()
             self._req_hit.clear()
             self._req_tip.clear()
 
