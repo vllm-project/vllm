@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import argparse
 import json
 import multiprocessing
 import os
@@ -44,6 +45,47 @@ def update_admission_stats_worker(listen_address, sock, args, client_config):
     stats.set_num_requests(value)
     args.barrier.wait()
     args.results.put(stats.get_num_requests())
+
+
+def dplb_shm_route_worker(listen_address, sock, args, client_config):
+    from collections import Counter
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.engine.dplb_prefill_tokens import (
+        PrefillTokenDPLB,
+        SharedPrefillTokenState,
+    )
+
+    shared = SharedPrefillTokenState.from_client_addresses(client_config)
+    assert shared is not None
+    dp_size = args.data_parallel_size
+    lb = PrefillTokenDPLB(
+        client_count=client_config["client_count"],
+        max_num_batched_tokens=8192,
+        shared_state=shared,
+    )
+    engines = [bytes([i, 0]) for i in range(dp_size)]
+    inflight: Counter[bytes] = Counter()
+    stale_snap = [[0, 0, 0.0, 0, 0, 0] for _ in range(dp_size)]
+    args.barrier.wait()
+    picks = []
+    for w in range(args.waves):
+        req = EngineCoreRequest(
+            request_id=f"p{client_config['client_index']}_w{w}",
+            prompt_token_ids=[1] * 65_536,
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        idx = lb.select_engine_index(stale_snap, engines, inflight, 0, req)
+        lb.on_request_dispatched(engines[idx], req, eng_index=idx)
+        picks.append(idx)
+    args.results.put(picks)
 
 
 def _adopt_zmq_listener_worker(listen_address, sock, args, client_config):
@@ -225,6 +267,46 @@ def test_api_server_processes_share_admission_stats(api_server_args):
             assert process.exitcode == 0
 
         assert [worker_args.results.get(timeout=5) for _ in range(3)] == [6] * 3
+    finally:
+        manager.shutdown()
+        worker_args.results.close()
+        worker_args.results.join_thread()
+
+
+@pytest.mark.skip_global_cleanup
+def test_api_server_processes_share_dplb_prefill_tokens_zero_collision(
+    api_server_args,
+):
+    """Real spawned API server processes routing concurrent equal-length waves
+    via SharedPrefillTokenState must spread evenly across all DP ranks with
+    zero collisions."""
+    args = api_server_args.copy()
+    num_servers = args["num_servers"]
+    dp_size = num_servers * 2  # 6 DP ranks across 3 API server workers
+    waves = 4
+    spawn_context = multiprocessing.get_context("spawn")
+    worker_args = argparse.Namespace(
+        barrier=spawn_context.Barrier(num_servers),
+        results=spawn_context.Queue(),
+        data_parallel_size=dp_size,
+        data_parallel_lb_mode="prefill_tokens",
+        waves=waves,
+    )
+    args["args"] = worker_args
+    args["target_server_fn"] = dplb_shm_route_worker
+    manager = APIServerProcessManager(**args)
+
+    try:
+        for process in manager.processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+
+        all_picks: list[int] = []
+        for _ in range(num_servers):
+            all_picks.extend(worker_args.results.get(timeout=5))
+        expected_per_rank = (num_servers * waves) // dp_size
+        for r in range(dp_size):
+            assert all_picks.count(r) == expected_per_rank
     finally:
         manager.shutdown()
         worker_args.results.close()
