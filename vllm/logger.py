@@ -420,3 +420,4 @@ def enable_trace_function_call(log_file_path: str, root_dir: str | None = None):
         root_dir = os.path.dirname(os.path.dirname(__file__))
     sys.settrace(partial(_trace_calls, log_file_path, root_dir))
 # Staging measurement: one-line Python change (vllm#72517, do not merge).
+# Staging measurement 2: one-line Python change (vllm#72517, do not merge).
