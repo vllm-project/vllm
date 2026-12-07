@@ -234,6 +234,7 @@ class Worker(WorkerBase):
         # is available, since the engine needs a reference to the model.
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
+        self._weights_asleep = False
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
@@ -340,6 +341,7 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
+        self._weights_asleep = True
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
@@ -362,6 +364,8 @@ class Worker(WorkerBase):
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         self.sleep_mode_backend.resume(tags)
+        if tags is None or "weights" in tags:
+            self._weights_asleep = False
         wake_kv_cache = tags is None or "kv_cache" in tags
         # Back the extensible KV cache before the connector re-registers it.
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
@@ -1750,6 +1754,11 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 "start_weight_update called while a weight update is already "
                 "active. Call finish_weight_update first."
+            )
+        if self._weights_asleep:
+            raise RuntimeError(
+                "Cannot start a weight update while the weights are asleep; "
+                "wake them up first with wake_up(tags=['weights'])."
             )
 
         draft_model = self.get_draft_model() if is_draft else None

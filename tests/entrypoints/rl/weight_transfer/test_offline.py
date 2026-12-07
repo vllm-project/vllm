@@ -339,3 +339,59 @@ def test_weight_transfer_config_backend(vllm_runner):
         config = runner.llm.llm_engine.vllm_config.weight_transfer_config
         assert config is not None
         assert config.backend == "nccl"
+
+
+@create_new_process_for_each_test()
+def test_start_weight_update_guards(vllm_runner):
+    """`LLM.start_weight_update` refuses, with nothing started, while a request
+    is unfinished or the weights are asleep; asleep KV cache alone is fine."""
+    if torch.accelerator.device_count() < 1:
+        pytest.skip("Need at least 1 GPU for this test")
+
+    from vllm import SamplingParams
+
+    # Run in-process so mock.patch works (spawn won't inherit the mock)
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    # Enable insecure serialization to allow pickling functions for collective_rpc
+    os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+
+    with (
+        patch(
+            "vllm.v1.worker.gpu_worker.WeightTransferEngineFactory.create_engine",
+            mock_create_engine,
+        ),
+        vllm_runner(
+            MODEL_NAME,
+            enforce_eager=True,
+            load_format="dummy",
+            tensor_parallel_size=1,
+            enable_sleep_mode=True,
+            weight_transfer_config=WeightTransferConfig(backend="nccl"),
+        ) as runner,
+    ):
+        llm = weakref.proxy(runner.llm)
+        llm.init_weight_transfer_engine(
+            WeightTransferInitRequest(init_info={"test_param": "guards"})
+        )
+
+        def start_called(self):
+            return self.weight_transfer_engine.start_called
+
+        # A queued request blocks the update until it is aborted.
+        llm.llm_engine.add_request("pending", "Hello", SamplingParams(max_tokens=4))
+        with pytest.raises(RuntimeError, match="requests are unfinished"):
+            llm.start_weight_update()
+        llm.llm_engine.abort_request(["pending"])
+
+        # Sleeping weights block it; awake weights with the KV cache still
+        # asleep, as RL colocated with training runs it, do not.
+        llm.sleep(level=1)
+        with pytest.raises(RuntimeError, match="weights are asleep"):
+            llm.start_weight_update()
+        assert not any(llm.collective_rpc(start_called))
+
+        llm.wake_up(tags=["weights"])
+        llm.start_weight_update()
+        assert all(llm.collective_rpc(start_called))
+        llm.finish_weight_update()
+        llm.wake_up(tags=["kv_cache"])

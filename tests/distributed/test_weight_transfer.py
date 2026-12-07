@@ -3532,6 +3532,7 @@ def mx_worker(mx_client, monkeypatch):
     worker.weight_transfer_engine = _make_modelexpress_engine()
     worker.vllm_config = worker.weight_transfer_engine.vllm_config
     worker._weight_update_active = False
+    worker._weights_asleep = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
