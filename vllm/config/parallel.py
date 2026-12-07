@@ -15,7 +15,12 @@ from torch.distributed import ProcessGroup, ReduceOp, Store
 
 import vllm.envs as envs
 from vllm.config.fault_tolerance import FaultToleranceConfig
-from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.config.nccl_ep import (
+    NcclEPAlgorithmLayout,
+    NcclEPGroupConfig,
+    resolve_nccl_ep_config,
+)
+from vllm.config.utils import CompileFactors, config, get_compile_factors, replace
 from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
@@ -62,6 +67,7 @@ All2AllBackend = Literal[
     "mori",
     "nixl_ep",
     "mooncake_ep",
+    "nccl_ep",
     "allgather_reducescatter",
     "alltoall_batched",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
@@ -379,6 +385,7 @@ class ParallelConfig:
       (see `VLLM_MORI_DISPATCH_INTER_KERNEL_SWITCH_THRESHOLD`)
     - "nixl_ep": Use nixl-ep kernels
     - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
+    - "nccl_ep": Use NCCL-EP dispatch and combine
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
@@ -405,6 +412,14 @@ class ParallelConfig:
     Defaults to each backend's built-in timeout if `None`. Setting it with any
     other all2all backend is an error.
     """
+
+    nccl_ep_config: dict[str, Any] | None = None
+    """Override the NCCL-EP algorithm, layout, and per-rank Group capacities."""
+
+    resolved_nccl_ep_config: NcclEPAlgorithmLayout | None = Field(
+        default=None, init=False
+    )
+    """Validated NCCL-EP algorithm, layout, and capacities for this instance."""
 
     mori_ep_v2: bool | None = None
     """Whether the "mori" all2all backend runs MoRI EPv2. Resolved from
@@ -725,6 +740,56 @@ class ParallelConfig:
                     )
         return value
 
+    def _validate_nccl_ep(self) -> None:
+        config = resolve_nccl_ep_config(self.nccl_ep_config)
+        if (
+            config.decode is not None
+            and config.decode.uses_batched_experts != config.uses_batched_experts
+        ):
+            raise ValueError(
+                "NCCL-EP prefill and decode must use the same expert input format. "
+                "LL/EXPERT_MAJOR uses BatchedExperts. The other modes use "
+                "PaddedStandard."
+            )
+        ep_size = (
+            self.data_parallel_size
+            * self.tensor_parallel_size
+            * self.prefill_context_parallel_size
+        )
+        if not self.enable_expert_parallel or ep_size == 1:
+            raise ValueError(
+                "NCCL-EP requires expert parallelism over at least two ranks."
+            )
+        if self.use_ubatching and not self.enable_dbo:
+            raise ValueError("NCCL-EP microbatching requires --enable-dbo.")
+        self.resolved_nccl_ep_config = config
+
+    def resolve_nccl_ep_groups(
+        self, max_num_batched_tokens: int, max_decode_tokens: int
+    ) -> None:
+        """Resolve the prefill and decode Group settings for this instance."""
+        # Copies of VllmConfig can resolve "auto" again with a new token budget.
+        options = self.nccl_ep_config
+        mode = resolve_nccl_ep_config(options)
+        if (
+            "decode" not in (options or {})
+            and (mode.algorithm, mode.layout) == ("ll", "rank_major")
+            and self.tensor_parallel_size == 1
+            and self.data_parallel_size > 1
+            and self.prefill_context_parallel_size == 1
+            and not self.use_ubatching
+        ):
+            default_group = NcclEPGroupConfig(
+                algorithm=mode.algorithm, layout=mode.layout
+            )
+            mode = replace(
+                mode, prefill=mode.prefill or default_group, decode=default_group
+            )
+
+        self.resolved_nccl_ep_config = mode.resolve_group_capacities(
+            max_num_batched_tokens, max_decode_tokens
+        )
+
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
         if self._api_process_rank >= self._api_process_count:
@@ -747,6 +812,11 @@ class ParallelConfig:
             self._all2all_backend_auto_one_sided = (
                 self.all2all_backend == "flashinfer_nvlink_one_sided"
             )
+
+        if self.all2all_backend == "nccl_ep":
+            self._validate_nccl_ep()
+        elif self.nccl_ep_config is not None:
+            raise ValueError("--nccl-ep-config requires --all2all-backend nccl_ep.")
 
         if self.data_parallel_size_local > self.data_parallel_size:
             raise ValueError(
@@ -1052,6 +1122,7 @@ class ParallelConfig:
                 "mori",
                 "nixl_ep",
                 "mooncake_ep",
+                "nccl_ep",
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
@@ -1076,6 +1147,14 @@ class ParallelConfig:
                 "nixl_ep",
                 "mooncake_ep",
                 "alltoall_batched",
+                "nccl_ep",
+            )
+            and not (
+                self.all2all_backend == "nccl_ep"
+                and (
+                    self.resolved_nccl_ep_config is None
+                    or not self.resolved_nccl_ep_config.uses_batched_experts
+                )
             )
             and self.enable_expert_parallel
             and self.data_parallel_size > 1
@@ -1261,6 +1340,7 @@ class ParallelConfig:
             "_numa_bind_auto",
             # all2all_backend itself is hashed.
             "_all2all_backend_auto_one_sided",
+            "nccl_ep_config",  # Hash the resolved config, including defaults.
             "numa_bind_nodes",
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",

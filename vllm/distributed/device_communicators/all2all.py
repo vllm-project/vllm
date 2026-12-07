@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -27,6 +27,7 @@ from vllm.utils.import_utils import (
     has_deep_ep,
     has_deep_ep_v2,
     has_mori,
+    has_nccl_ep,
 )
 from vllm.utils.math_utils import round_up
 
@@ -35,6 +36,9 @@ from .base_device_communicator import All2AllManagerBase, Cache
 if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
     from flashinfer.moe_ep import NVLinkOneSidedAlltoAll, NVLinkTwoSidedAlltoAll
+
+    from .nccl_ep import NcclEPGroups
+    from .pynccl import PyNcclCommunicator
 
 
 logger = init_logger(__name__)
@@ -1317,6 +1321,81 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             for _, handle in self.handle_cache._cache.items():
                 handle.destroy()
             self.handle_cache._cache.clear()
+
+
+class NcclEPAll2AllManager(All2AllManagerBase):
+    """Share native NCCL-EP groups across MoE layers."""
+
+    def __init__(
+        self,
+        cpu_group,
+        tcp_store_group=None,
+        *,
+        pynccl_comm: "PyNcclCommunicator | None" = None,
+    ):
+        from .nccl_ep import NcclEPGroupCache
+
+        if not has_nccl_ep():
+            raise RuntimeError("NCCL-EP requires nccl4py and nccl-extensions.")
+        super().__init__(cpu_group, tcp_store_group)
+        self._group_cache = NcclEPGroupCache(
+            cpu_group, tcp_store_group, pynccl_comm=pynccl_comm
+        )
+        self._cleanup_callbacks: list[Callable[[], None]] = []
+        self._closing = False
+        self._lock = threading.Lock()
+
+    def get_handle(self, kwargs: dict[str, Any]) -> "NcclEPGroups":
+        """Return the shared Group resources for this MoE layer.
+
+        All EP ranks must request new Group configurations in the same order.
+
+        Args:
+            kwargs: `maybe_make_prepare_finalize` supplies these backend inputs.
+                Extra keys are ignored.
+
+                - `prefill` (`NcclEPGroupConfig`) supplies the resolved prefill
+                  algorithm, layout, and dispatch capacity.
+                - `decode` (`NcclEPGroupConfig | None`, optional) supplies
+                  the resolved settings for a separate decode Group.
+                - `num_experts` (`int`) is the global expert count.
+                - `num_topk` (`int`) is the number of experts selected per token.
+                - `token_bytes` (`int`) is the maximum bytes per token,
+                  including any transported scales.
+
+        Raises:
+            KeyError: A required field is missing.
+
+        """
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("NCCL-EP manager is shutting down.")
+            return self._group_cache.get_or_create(
+                prefill=kwargs["prefill"],
+                decode=kwargs.get("decode"),
+                num_experts=kwargs["num_experts"],
+                num_topk=kwargs["num_topk"],
+                token_bytes=kwargs["token_bytes"],
+            )
+
+    def register_cleanup(self, callback: Callable[[], None]) -> None:
+        """Register handle cleanup to run before releasing any group."""
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("NCCL-EP manager is shutting down.")
+            self._cleanup_callbacks.append(callback)
+
+    def destroy(self) -> None:
+        """Tear down the manager once and propagate any cleanup failure."""
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("NCCL-EP manager teardown has already started.")
+            self._closing = True
+            callbacks, self._cleanup_callbacks = self._cleanup_callbacks, []
+
+        for callback in reversed(callbacks):
+            callback()
+        self._group_cache.destroy()
 
 
 class MoonEPAll2AllManager(All2AllManagerBase):

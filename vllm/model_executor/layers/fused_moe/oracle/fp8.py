@@ -148,6 +148,15 @@ def _get_priority_backends(
         _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.CPU)
         _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.CPU_W8A8)
 
+    if moe_config.moe_parallel_config.use_nccl_ep_kernels:
+        triton = (
+            Fp8MoeBackend.BATCHED_TRITON
+            if moe_config.activation_format.is_batched
+            else Fp8MoeBackend.TRITON
+        )
+        _move_to_front(_AVAILABLE_BACKENDS, triton)
+        _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_TRTLLM)
+
     return _AVAILABLE_BACKENDS
 
 

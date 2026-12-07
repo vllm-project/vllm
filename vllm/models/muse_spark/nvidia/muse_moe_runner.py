@@ -364,8 +364,10 @@ class MusePostExpertFinalize:
             flat_idx = permuted_idx[start:end].reshape(-1)
             # EP marks remote experts with -1; read row 0 and zero it.
             rows = rows_all.index_select(0, flat_idx.clamp_min(0).to(torch.long))
-            rows = rows.masked_fill((flat_idx < 0).unsqueeze(-1), 0)
-            self._finalize_chunk(rows, weights_all[start:end], out[start:end])
+            invalid = flat_idx < 0
+            rows.masked_fill_(invalid.unsqueeze(-1), 0)
+            weights = weights_all[start:end].masked_fill(invalid.view(-1, top_k), 0)
+            self._finalize_chunk(rows, weights, out[start:end])
 
     def _chunk_size(self, top_k: int) -> int:
         rows = max(top_k, _FINALIZE_CHUNK_ELEMS // max(self._norm.hidden_size, 1))

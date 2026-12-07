@@ -535,6 +535,11 @@ def has_mooncake_ep() -> bool:
     return _has_module("mooncake") and _has_module("mooncake.ep")
 
 
+def has_nccl_ep() -> bool:
+    """Whether nccl4py and the optional nccl-extensions EP bindings are available."""
+    return _has_module("nccl.core") and _has_module("nccl.ep")
+
+
 def has_nixl_ep() -> bool:
     """Whether the optional `nixl_ep` package is available."""
     return _has_module("nixl_ep")
