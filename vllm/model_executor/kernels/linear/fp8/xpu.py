@@ -44,7 +44,7 @@ def block_fp8_to_mxfp8_(
         weight: [N, K] float8_e4m3fn weight, overwritten with the MXFP8 values.
         block_scale: [ceil(N / block_n), ceil(K / block_k)] dequantization
             scales (float32 or E8M0).
-        block_size: (block_n, block_k) of ``block_scale``.
+        block_size: (block_n, block_k) of `block_scale`.
 
     Returns:
         E8M0 scales [N, K // 32], the MXFP8 checkpoint layout.
