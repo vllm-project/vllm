@@ -111,9 +111,9 @@ class ReqContext:
     # only: a positional field here would shift `load_tier_filter`.
     session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
-    # Per-request scratch space keyed by value type, so a tier can parse
-    # kv_transfer_params and kv_hints once (in on_new_request) and read the
-    # result back on later calls for the same request.
+    # Per-request scratch space keyed by value type, used by the offloading
+    # connector. Managers and tiers keep their per-request state keyed by
+    # req_id instead.
     _state: dict[type, Any] = field(default_factory=dict, repr=False, init=False)
     # End-token position for each key in this request. The scheduler records
     # these positions so managers can recover prefix order even when store
@@ -153,6 +153,16 @@ class ReqContext:
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)
+
+    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
+        """Return the request's chunk keys ending at or before end_token, in order."""
+        positions = self._offload_key_positions
+        keys = (
+            key
+            for key, position in positions.items()
+            if end_token is None or position <= end_token
+        )
+        return sorted(keys, key=positions.__getitem__)
 
 
 class LookupResult(Enum):
