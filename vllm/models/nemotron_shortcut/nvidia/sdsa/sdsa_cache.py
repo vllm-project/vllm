@@ -109,10 +109,10 @@ def packed_sdsa_block_size(
         # indexer in a GPU group of its own, so the row holds only the cores. A
         # state group holds as many GDP layers as there are SDSA layers (fewer with
         # NVFP4 K/V, see get_state_group_layers).
-        from vllm.v1.hisparse.layout import get_state_group_layers
+        from vllm.v1.hisparse.layout import get_state_group_layers, num_state_groups
 
         target = get_state_group_layers(vllm_config, num_sdsa)
-        states = cdiv(num_gdp, cdiv(num_gdp, target)) * state_bytes
+        states = cdiv(num_gdp, num_state_groups(num_gdp, target)) * state_bytes
         return alignment * cdiv(states, alignment * num_sdsa * core_bytes_per_token)
     model_config = vllm_config.model_config
     num_mtp = num_mtp_sdsa_layers(vllm_config)

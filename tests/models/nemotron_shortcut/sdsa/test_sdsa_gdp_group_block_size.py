@@ -14,7 +14,10 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (  # noqa: E402
     SDSA_LAYER_TYPES,
     packed_sdsa_block_size,
 )
-from vllm.v1.hisparse.layout import get_state_group_layers  # noqa: E402
+from vllm.v1.hisparse.layout import (  # noqa: E402
+    get_state_group_layers,
+    num_state_groups,
+)
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -26,7 +29,12 @@ FP8_TOKEN = 2 * 256  # K and V, one head, FP8
 NVFP4_TOKEN = 2 * (256 // 2 + 256 // 16)  # K and V: packed data + block scales
 
 
-def _config(cache_dtype: str, hisparse: bool = True):
+def _config(
+    cache_dtype: str,
+    hisparse: bool = True,
+    num_sdsa: int = NUM_SDSA,
+    num_gdp: int = NUM_GDP,
+):
     return SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         speculative_config=None,
@@ -36,8 +44,8 @@ def _config(cache_dtype: str, hisparse: bool = True):
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
                 index_topk=2048,
-                layer_types=[SDSA_LAYER_TYPES[0]] * NUM_SDSA
-                + [GDP_LAYER_TYPES[0]] * NUM_GDP,
+                layer_types=[SDSA_LAYER_TYPES[0]] * num_sdsa
+                + [GDP_LAYER_TYPES[0]] * num_gdp,
             )
         ),
     )
@@ -82,3 +90,21 @@ def test_block_size(cache_dtype, token_bytes, expected):
         packed_sdsa_block_size(_config(cache_dtype), token_bytes, MAMBA_PAGE, ALIGNMENT)
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("layers", "target", "expected"),
+    [(40, 12, 4), (40, 6, 7), (14, 10, 1), (15, 10, 2), (10, 10, 1)],
+)
+def test_num_state_groups(layers, target, expected):
+    # Fewer than 1.5 times the target stays one group, as _split_regular_groups does.
+    assert num_state_groups(layers, target) == expected
+
+
+def test_block_holds_a_state_group_that_is_not_split():
+    # 14 state layers and 10 sparse layers stay one group (under 1.5x), so a row
+    # must hold all 14 states, not 7.
+    config = _config("fp8", num_sdsa=10, num_gdp=14)
+    block = packed_sdsa_block_size(config, FP8_TOKEN, MAMBA_PAGE, ALIGNMENT)
+    assert block == 1088
+    assert 10 * block * FP8_TOKEN >= 14 * MAMBA_PAGE
