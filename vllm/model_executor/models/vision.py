@@ -139,6 +139,17 @@ def get_fp8_padded_hidden_size(num_heads: int, head_dim: int) -> int | None:
     return num_heads * round_up(head_dim, 16)
 
 
+def get_padded_intermediate_size(intermediate_size: int, tp_size: int) -> int:
+    """Return the ViT MLP intermediate size padded for fast GEMMs.
+
+    A per-shard size that is not a multiple of 8 (e.g. 3420) makes the down
+    projection several times slower, so it is rounded up to a multiple of 64.
+    """
+    if intermediate_size // tp_size % 8 == 0:
+        return intermediate_size
+    return round_up(intermediate_size, 64 * tp_size)
+
+
 def is_vit_use_data_parallel(num_heads: int | None = None) -> bool:
     """Get the tensor parallel type for Vision Transformer."""
     mm_cfg = get_multimodal_config()
