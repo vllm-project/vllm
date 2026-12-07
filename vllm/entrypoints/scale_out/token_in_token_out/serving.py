@@ -23,7 +23,6 @@ from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     PerRequestMetrics,
     RequestResponseMetadata,
-    validate_request_mm_kwargs,
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
@@ -60,6 +59,7 @@ from vllm.exceptions import (
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
+from vllm.multimodal.azure_transport import AzureBlobMMReader
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -68,8 +68,10 @@ from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
+    MMTensorReader,
     MMTensorReservation,
     MMTensorTransportError,
+    MultiStoreMMReader,
     ReleasingStream,
     run_in_read_slot,
     validate_mm_tensor_request_size,
@@ -145,7 +147,12 @@ class _MMTensorRefs:
 
     def __init__(self, config: MMTensorRefsConfig) -> None:
         self.config = config
-        self.reader = S3MMReader(config)
+        readers: dict[str, MMTensorReader] = {}
+        if config.s3_allowed_uri_prefix:
+            readers["s3"] = S3MMReader(config)
+        if config.azure_allowed_uri_prefix:
+            readers["az"] = AzureBlobMMReader(config)
+        self.reader: MMTensorReader = MultiStoreMMReader(readers)
         self.read_slots = asyncio.Semaphore(config.max_concurrent_reads)
         # Own threads, so slow reads don't hold the loop's default executor.
         self.read_executor = ThreadPoolExecutor(
@@ -351,10 +358,9 @@ class ServingTokens(GenerateBaseServing):
 
         if request.content_parts:
             try:
-                validate_request_mm_kwargs(
+                self.renderer.validate_request_mm_kwargs(
                     mm_processor_kwargs=request.mm_processor_kwargs,
                     media_io_kwargs=request.media_io_kwargs,
-                    trust_request_mm_kwargs=self.online_renderer.trust_request_mm_kwargs,
                 )
             except VLLMValidationError as exc:
                 return self.create_error_response(exc)
@@ -902,6 +908,7 @@ class ServingTokens(GenerateBaseServing):
                 routed_experts=routed_experts_b64,
                 sampling_mask=sampling_mask,
                 weight_versions=output.weight_versions,
+                aux_objects=output.aux_objects,
             )
             if derender_mode:
                 derender_choice_fields.append(choice_fields)
@@ -1199,6 +1206,7 @@ class ServingTokens(GenerateBaseServing):
                         routed_experts=routed_experts_b64,
                         sampling_mask=sampling_mask,
                         weight_versions=output.weight_versions,
+                        aux_objects=output.aux_objects,
                     )
                     choice: GenerateStreamChoiceBase
                     if derender_mode:
