@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import argparse
 import json
 import math
 
@@ -9,15 +8,19 @@ import torch
 from safetensors.torch import save_file
 
 from vllm.benchmarks.draft_coverage import (
+    add_cli_args,
     char_start_ids,
     coverage_report,
+    declared_languages,
     draft_target_ids,
     is_char_start,
+    is_declared,
     load_draft,
     main,
     oracle_tokens_per_step,
     token_bytes,
 )
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 TAMIL_TA = "த".encode()  # one Tamil letter, 3 bytes: e0 ae a4
 
@@ -72,6 +75,25 @@ def test_coverage_report_ratio():
     assert math.isnan(coverage_report(seqs, {1}, set(), 3)["char_start_coverage"])
 
 
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ({"speculators_config": {"languages": ["en", "zh-Hans"]}}, ["en", "zh-Hans"]),
+        ({"speculators_config": {}}, None),  # missing: unknown, not English
+        ({}, None),
+        ({"speculators_config": {"languages": "en"}}, None),  # malformed
+        ({"speculators_config": {"languages": ["en", 3]}}, None),
+    ],
+)
+def test_declared_languages(config, expected):
+    assert declared_languages(config) == expected
+
+
+def test_is_declared_ignores_case():
+    assert is_declared("zh-hans", ["en", "zh-Hans"])
+    assert not is_declared("zh-Hant", ["en", "zh-Hans"])
+
+
 def test_load_draft_reads_d2t_and_languages(tmp_path):
     save_file({"d2t": torch.tensor([0, 2, 2])}, str(tmp_path / "model.safetensors"))
     (tmp_path / "config.json").write_text(
@@ -82,12 +104,16 @@ def test_load_draft_reads_d2t_and_languages(tmp_path):
     assert draft["languages"] == ["en"]
 
 
-def test_main_flags_language_the_draft_cannot_draft(tmp_path, capsys):
+EN = "the cat sat on the mat and the dog sat on the log"
+TA = "தமிழ் ஒரு மொழி தமிழ் ஒரு மொழி"
+
+
+@pytest.fixture
+def tiny_target(tmp_path):
+    """A byte-level BPE tokenizer trained on one English and one Tamil line."""
     tokenizers = pytest.importorskip("tokenizers")
     from transformers import PreTrainedTokenizerFast
 
-    en = "the cat sat on the mat and the dog sat on the log"
-    ta = "தமிழ் ஒரு மொழி தமிழ் ஒரு மொழி"
     tok = tokenizers.Tokenizer(tokenizers.models.BPE())
     tok.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
     tok.decoder = tokenizers.decoders.ByteLevel()
@@ -95,34 +121,64 @@ def test_main_flags_language_the_draft_cannot_draft(tmp_path, capsys):
         vocab_size=300,
         initial_alphabet=tokenizers.pre_tokenizers.ByteLevel.alphabet(),
     )
-    tok.train_from_iterator([en, ta], trainer)
+    tok.train_from_iterator([EN, TA], trainer)
     target_dir = tmp_path / "target"
     PreTrainedTokenizerFast(tokenizer_object=tok).save_pretrained(target_dir)
+    # blank and whitespace-only lines must be skipped
+    (tmp_path / "en.txt").write_text(EN + "\n\n   \n", encoding="utf-8")
+    (tmp_path / "ta.txt").write_text(TA + "\n", encoding="utf-8")
+    return target_dir, tok
 
+
+def _write_draft(path, tensors, config):
+    path.mkdir()
+    save_file(tensors, str(path / "model.safetensors"))
+    (path / "config.json").write_text(json.dumps(config))
+
+
+def _parse(argv):
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    return parser.parse_args(argv)
+
+
+def test_cli_args_defaults_and_repeated_text():
+    args = _parse(
+        ["--model", "m", "--draft", "d", "--text", "en=a.txt", "--text", "ta=b.txt"]
+    )
+    assert args.text == ["en=a.txt", "ta=b.txt"]
+    assert args.num_speculative_tokens == 3
+    assert args.warn_ratio == 0.5
+    assert args.output_json is None
+
+
+def test_text_spec_must_be_lang_equals_file(tmp_path):
+    with pytest.raises(ValueError, match="LANG=FILE"):
+        main(_parse(["--model", "m", "--draft", "d", "--text", "en.txt"]))
+
+
+def test_main_flags_language_the_draft_cannot_draft(tmp_path, capsys, tiny_target):
+    target_dir, tok = tiny_target
     # Draft vocabulary: only tokens that occur in the English text.
-    english_ids = sorted(set(tok.encode(en).ids))
+    english_ids = sorted(set(tok.encode(EN).ids))
     d2t = [tid - i for i, tid in enumerate(english_ids)]
-    draft_dir = tmp_path / "draft"
-    draft_dir.mkdir()
-    save_file({"d2t": torch.tensor(d2t)}, str(draft_dir / "model.safetensors"))
-    (draft_dir / "config.json").write_text(
-        json.dumps({"speculators_config": {"languages": ["en"]}})
+    _write_draft(
+        tmp_path / "draft",
+        {"d2t": torch.tensor(d2t)},
+        {"speculators_config": {"languages": ["EN"]}},  # tags are case-insensitive
     )
-    (tmp_path / "en.txt").write_text(en + "\n", encoding="utf-8")
-    (tmp_path / "ta.txt").write_text(ta + "\n", encoding="utf-8")
     out = tmp_path / "out.json"
-
-    args = argparse.Namespace(
-        model=str(target_dir),
-        revision=None,
-        draft=str(draft_dir),
-        draft_revision=None,
-        text=[f"en={tmp_path / 'en.txt'}", f"ta={tmp_path / 'ta.txt'}"],
-        num_speculative_tokens=3,
-        warn_ratio=0.5,
-        output_json=str(out),
-    )
-    main(args)
+    main(
+        _parse(
+            [
+                "--model", str(target_dir),
+                "--draft", str(tmp_path / "draft"),
+                "--text", f"en={tmp_path / 'en.txt'}",
+                "--text", f"ta={tmp_path / 'ta.txt'}",
+                "--output-json", str(out),
+            ]
+        )
+    )  # fmt: skip
 
     results = json.loads(out.read_text())["results"]
     assert results["en"]["token_coverage"] == 1.0
@@ -130,4 +186,27 @@ def test_main_flags_language_the_draft_cannot_draft(tmp_path, capsys):
     assert results["ta"]["ceiling_ratio"] < 0.5
     assert any("cannot draft" in f for f in results["ta"]["flags"])
     assert any("not a declared language" in f for f in results["ta"]["flags"])
-    assert "Declared languages: ['en']" in capsys.readouterr().out
+    assert "Declared languages: ['EN']" in capsys.readouterr().out
+
+
+def test_main_full_vocabulary_draft(tmp_path, capsys, tiny_target):
+    target_dir, _ = tiny_target
+    _write_draft(tmp_path / "draft", {"fc.weight": torch.zeros(2, 2)}, {})
+    out = tmp_path / "out.json"
+    main(
+        _parse(
+            [
+                "--model", str(target_dir),
+                "--draft", str(tmp_path / "draft"),
+                "--text", f"ta={tmp_path / 'ta.txt'}",
+                "--output-json", str(out),
+            ]
+        )
+    )  # fmt: skip
+
+    printed = capsys.readouterr().out
+    assert "full target vocabulary" in printed
+    assert "not declared (unknown)" in printed
+    ta = json.loads(out.read_text())["results"]["ta"]
+    assert ta["token_coverage"] == 1.0 and ta["ceiling_ratio"] == 1.0
+    assert ta["flags"] == []

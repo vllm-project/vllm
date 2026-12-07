@@ -20,8 +20,9 @@ For each language this reports, on text you provide:
 
 A low ratio proves the head cannot draft the language. A high ratio does not
 prove that it will: acceptance also depends on what the head was trained on.
-If the draft declares its languages (`speculators_config.languages`), languages
-not in that list are flagged.
+If the draft declares its languages (`speculators_config.languages`, BCP 47
+tags), languages not in that list are flagged; a draft without the field has
+unknown languages, not English.
 """
 
 import argparse
@@ -110,6 +111,23 @@ def char_start_ids(vocab: dict[str, int]) -> set[int]:
     return {i for t, i in vocab.items() if is_char_start(token_bytes(t, byte_level))}
 
 
+def declared_languages(config: dict[str, Any]) -> list[str] | None:
+    """The draft's declared training languages, or None if unknown.
+
+    Reads `speculators_config.languages`; a missing or malformed field (not a
+    list of strings) means the languages are unknown.
+    """
+    languages = (config.get("speculators_config") or {}).get("languages")
+    if isinstance(languages, list) and all(isinstance(x, str) for x in languages):
+        return languages
+    return None
+
+
+def is_declared(lang: str, declared: Sequence[str]) -> bool:
+    """Whether `lang` is a declared language; BCP 47 tags are case-insensitive."""
+    return lang.casefold() in {d.casefold() for d in declared}
+
+
 def draft_target_ids(d2t: Sequence[int]) -> set[int]:
     """Target ids of the draft vocabulary; `d2t` stores offsets (target - draft)."""
     return {i + int(off) for i, off in enumerate(d2t)}
@@ -186,7 +204,7 @@ def load_draft(name_or_path: str, revision: str | None = None) -> dict[str, Any]
 
     path = _resolve_dir(name_or_path, revision)
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
-    languages = (config.get("speculators_config") or {}).get("languages")
+    languages = declared_languages(config)
     d2t = None
     for file in sorted(path.glob("*.safetensors")):
         with safe_open(file, framework="pt") as f:
@@ -260,7 +278,7 @@ def main(args: argparse.Namespace) -> None:
         draft_ids = set(vocab.values())
     else:
         print(f"Draft vocabulary: {len(draft_ids)} of {len(vocab)} target tokens.")
-    print(f"Declared languages: {declared if declared else 'none'}")
+    print(f"Declared languages: {declared if declared else 'not declared (unknown)'}")
     starts = char_start_ids(vocab)
     k = args.num_speculative_tokens
 
@@ -273,7 +291,7 @@ def main(args: argparse.Namespace) -> None:
         flags: list[str] = []
         if r["ceiling_ratio"] < args.warn_ratio:
             flags.append("WARN: the draft vocabulary cannot draft this language")
-        if declared and lang not in declared:
+        if declared and not is_declared(lang, declared):
             flags.append("not a declared language of the draft")
         results[lang] = {**r, "flags": flags}
         print(
