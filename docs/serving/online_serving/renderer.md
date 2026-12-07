@@ -23,6 +23,8 @@ vllm serve <model> --enable-scale-out
     - Render completion requests
 - [Chat Completions Render API](renderer.md) (`/v1/chat/completions/render`)
     - Render chat completions
+- [Messages Render API](renderer.md) (`/v1/messages/render`)
+    - Render an Anthropic Messages request
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
 
