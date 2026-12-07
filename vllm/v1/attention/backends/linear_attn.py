@@ -175,7 +175,6 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
             vllm_config,
-            kv_cache_spec,
             get_kv_cache_checkpoint_alignment(vllm_config),
         )
 

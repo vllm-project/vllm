@@ -909,6 +909,24 @@ steps:
   commands:
   - pytest -v -s tests/distributed/test_elastic_ep.py
 
+- label: ":amd: (MI355) Elastic EP Scaling" # TBD
+  timeout_in_minutes: 55
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
+  dind: false
+  agent_pool: mi355_4
+  num_gpus: 4
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/distributed/
+  - vllm/engine/
+  - vllm/v1/executor/
+  - vllm/compilation/
+  - tests/distributed/
+  - vllm/platforms/rocm.py
+  commands:
+  - pytest -v -s tests/distributed/test_elastic_ep.py
+
 - label: ":amd: (MI300) RayExecutorV2" # TBD
   timeout_in_minutes: 75
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
@@ -1556,6 +1574,7 @@ steps:
   - vllm/config/model.py
   - vllm/model_executor
   - vllm/models/deepseek_v32
+  - vllm/preload/
   - tests/model_executor
   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
@@ -2923,7 +2942,8 @@ steps:
   num_gpus: 2
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/model_executor/model_loader/weight_cache/
+  - vllm/preload/
+  - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
   - vllm/model_executor/layers/fused_moe/expert_map_manager.py
   - tests/model_executor/model_loader/test_weight_cache.py
   - vllm/platforms/rocm.py
@@ -3115,6 +3135,9 @@ steps:
   - tests/models/test_muse_spark_rocm_mono.py
   - vllm/models/muse_spark/amd/
   - tests/models/test_muse_spark_rocm_ulysses_sp.py
+  - tests/models/test_muse_spark_rocm_fp8_dense.py
+  - vllm/models/muse_spark/common/ops/fused_rmsnorm.py
+  - vllm/models/muse_spark/common/layers.py
   commands:
   - pytest -v -s tests/distributed/test_context_parallel.py
   - pytest -v -s tests/v1/attention/test_rocm_mla_dcp_context.py
@@ -3131,6 +3154,7 @@ steps:
   - pytest -v -s tests/distributed/test_quick_all_reduce.py
   - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
   - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
+  - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
 
 - label: ":amd: (MI355) Distributed AgRs All2All"
   timeout_in_minutes: 30
@@ -4995,6 +5019,13 @@ steps:
   # PLE and QSA import conflicting HC registrations in a shared process.
   - pytest -v -s tests/models/qwen4_exp/test_ple.py
   - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+  # the --monokernel launches (gfx950 only, skipped elsewhere); named one by
+  # one so check_test_tethering.py sees each file
+  - >-
+    pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py
 
 - label: ":amd: (MI355 DPX) Step5"
   timeout_in_minutes: 30
@@ -6358,3 +6389,91 @@ steps:
   commands:
   - pytest -v -s tests/jit_monitor/test_no_runtime_jit_rocm.py --timeout=300
   - pytest -v -s tests/jit_monitor/test_flydsl_contract.py
+
+#####################################################################################################################################
+#                                       gfx1151 (Strix Halo) and gfx1201 (Radeon AI PRO R9700 / Navi48)                            #
+#####################################################################################################################################
+
+- label: ":amd: (Strix Halo) GPQA Eval (GPT-OSS)"
+  timeout_in_minutes: 90
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (Strix Halo) GPQA Eval (GPT-OSS) (AITER)"
+  timeout_in_minutes: 90
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (R9700) GPQA Eval (GPT-OSS)"
+  timeout_in_minutes: 90
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (R9700) GPQA Eval (GPT-OSS) (AITER)"
+  timeout_in_minutes: 90
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
