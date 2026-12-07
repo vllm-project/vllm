@@ -844,7 +844,8 @@ class SdsaPrefillPlan:
         that holds queries is, in order, a batch b of FA4: its queries start at
         batch_starts[b], its union of the rows' keys is unions[b] (core cache
         slots, carved from `out`; size in valid_counts[b]), and each query's
-        bitmask over that union is its row of `mask` (group_union_masks).
+        bitmask over that union is its row of the plan's `mask`, the first
+        layer's, which every layer's core reads (group_union_masks).
         Group g is batch group_batches[g], -1 if it holds no queries. The
         per-token cores take no masks: a token's union is its Top-K keys'
         slots (key positions if keep_positions), in Top-K order, -1 last.
@@ -953,7 +954,7 @@ class SdsaPrefillPlan:
                 self.block_table,
                 union=self.unions,
                 union_sizes=valid_counts,
-                mask=mask,
+                mask=self.mask,
                 num_keys=tiles.max_context,
             )
         tp = get_tp_group()
@@ -970,6 +971,6 @@ class SdsaPrefillPlan:
             self.unions[: len(gathered[1]), :width] = gathered[0]
             valid_counts[: len(gathered[1])] = gathered[1]
             if self.core == "union":
-                mine = mask[queries, :words].contiguous()
+                mine = self.mask[queries, :words].contiguous()
                 gathered = tp.all_gatherv(mine, sizes=self.rank_queries)
-                mask[: len(gathered), :words] = gathered
+                self.mask[: len(gathered), :words] = gathered
