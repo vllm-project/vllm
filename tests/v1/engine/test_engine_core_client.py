@@ -1599,6 +1599,22 @@ def test_ready_response_queries_executor_with_weight_transfer():
     assert response.supports_draft_weight_updates is True
 
 
+@pytest.mark.parametrize("monitor", [False, True])
+def test_ready_response_reports_activation_scores(monitor):
+    """The Rust frontend rejects score requests unless this bit is set."""
+    from vllm.v1.engine.core import EngineCoreProc
+
+    proc = MagicMock()
+    proc.vllm_config.weight_transfer_config = None
+    proc.vllm_config.lora_config = None
+    proc.vllm_config.model_config.enable_sleep_mode = False
+    proc.vllm_config.activation_monitor_config = MagicMock() if monitor else None
+
+    response = EngineCoreProc._make_ready_response(proc)
+
+    assert response.supports_activation_scores is monitor
+
+
 def test_apply_ready_response_retains_kv_event_sources():
     """Each engine's resolved publisher config is kept by DP rank; engines
     without KV events contribute nothing."""

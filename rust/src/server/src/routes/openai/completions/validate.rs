@@ -29,8 +29,6 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         );
     }
 
-    // The engine samples one token to finish a prompt-only request; its score
-    // would describe a token that is never returned.
     if request.return_activation_scores == Some(true)
         && request.echo
         && request.max_tokens == Some(0)

@@ -152,7 +152,6 @@ pub struct SamplingParams {
     /// `None` returns routing for the whole prompt.
     pub routed_experts_prompt_start: Option<u32>,
     /// Whether to return activation monitor scores for each generated token.
-    #[serde(default)]
     pub return_activation_scores: bool,
     /// Additional request parameters for custom extensions.
     ///

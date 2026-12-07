@@ -2280,6 +2280,9 @@ class EngineCoreProc(EngineCore):
             supports_prompt_logprobs=(
                 not self.vllm_config.cache_config.kv_sharing_fast_prefill
             ),
+            supports_activation_scores=(
+                self.vllm_config.activation_monitor_config is not None
+            ),
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
             ),
@@ -2302,9 +2305,6 @@ class EngineCoreProc(EngineCore):
             ),
             kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
-            supports_activation_scores=(
-                self.vllm_config.activation_monitor_config is not None
-            ),
         )
 
     def process_input_sockets(
