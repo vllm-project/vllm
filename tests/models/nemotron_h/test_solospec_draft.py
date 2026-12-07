@@ -259,9 +259,10 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
     load(merged=True)
     merged = x.float() @ layer.weight.float().T
     # BF16 rounds the layer's product, the adapter's two products and their
-    # sum: a few units in the last place of the largest output. A wrong column
-    # order moves outputs by the size of the update, far more.
-    atol = 2**-6 * merged.abs().max().item()
+    # sum, in a reduction order of the GEMM's choice: a few units in the last
+    # place of the largest output (2^-8 of it per unit). A wrong column order
+    # moves outputs by the size of the update, far more.
+    atol = 2**-5 * merged.abs().max().item()
     torch.testing.assert_close(adapted.float(), merged, rtol=0, atol=atol)
 
 
