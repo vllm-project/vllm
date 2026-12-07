@@ -215,11 +215,11 @@ def _stream_reload(worker, folder: str, planned: bool = False) -> dict:
     torch.accelerator.reset_peak_memory_stats()
 
     worker.start_weight_update()
-    if planned and getattr(worker, "_refit_plan", None) is None:
-        # one plan for every update, as the NCCL engine with `use_load_plan`
-        worker._refit_plan = plan_loads(model, _metadata(folder))
     mode = "direct" if direct_reload_active(model) else "layerwise"
     with set_current_vllm_config(worker.vllm_config):
+        if planned and getattr(worker, "_refit_plan", None) is None:
+            # one plan for every update, as the NCCL engine with `use_load_plan`
+            worker._refit_plan = plan_loads(model, _metadata(folder))
         load = model.load_weights
         if planned:
             load = partial(load_planned, model, worker._refit_plan)
