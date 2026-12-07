@@ -346,6 +346,65 @@ def test_auto_backend_falls_back_on_unsupported_schema(schema, expected_backend)
     assert params.structured_outputs._backend == expected_backend
 
 
+def _validate_structural_tag_auto(tag: dict) -> SamplingParams:
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(structural_tag=json.dumps(tag))
+    )
+    params._validate_structured_outputs(
+        _StubModelConfig(is_diffusion=False),
+        StructuredOutputsConfig(backend="auto"),
+        tokenizer=object.__new__(TokenizersBackend),
+    )
+    return params
+
+
+def _triggered_tag(schema: dict) -> dict:
+    return {
+        "type": "structural_tag",
+        "format": {
+            "type": "triggered_tags",
+            "triggers": ["<tool_call>"],
+            "tags": [
+                {
+                    "begin": "<tool_call>",
+                    "content": {"type": "json_schema", "json_schema": schema},
+                    "end": "</tool_call>",
+                }
+            ],
+        },
+    }
+
+
+def test_auto_backend_raises_xgrammar_error_for_structural_tag():
+    """Guidance cannot read the new structural tag format, so `auto` must not
+    fall back to it and hide xgrammar's error behind `KeyError: 'triggers'`."""
+    with pytest.raises(
+        VLLMValidationError, match="Invalid structural tag specification"
+    ) as exc_info:
+        _validate_structural_tag_auto(
+            _triggered_tag({"type": "string", "pattern": "[abc"})
+        )
+    # The client gets str(exc), so xgrammar's reason must be in the message.
+    assert "Regex parsing error" in str(exc_info.value)
+    assert "triggers" not in str(exc_info.value)
+
+
+def test_auto_backend_falls_back_on_legacy_structural_tag():
+    legacy_tag = {
+        "structures": [
+            {
+                "begin": "<tool_call>",
+                "schema": {"type": "string", "pattern": "[abc"},
+                "end": "</tool_call>",
+            }
+        ],
+        "triggers": ["<tool_call>"],
+    }
+    params = _validate_structural_tag_auto(legacy_tag)
+    assert params.structured_outputs is not None
+    assert params.structured_outputs._backend == "guidance"
+
+
 # ================================================
 # Test validate_structured_outputs functionality
 # ================================================
