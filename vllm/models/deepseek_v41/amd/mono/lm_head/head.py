@@ -29,10 +29,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono.lm_head import kernels as K
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
-from vllm.v1.worker.gpu.sample.logit_bias import (
-    MAX_NUM_STOP_TOKEN_IDS,
-    LogitBiasState,
-)
+from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 
 logger = init_logger(__name__)
@@ -41,6 +38,9 @@ MAX_ROWS = 48
 # Rows with a smaller top_p fall back to vLLM's sampler: the nucleus is small
 # enough that the R rejection draws may all miss it.
 MIN_TOP_P = 0.8
+# The widest min_tokens stop-id list compiled before serving (a wider one, a
+# rare case, compiles at first use: up to 128 ids, about 20 s).
+WARM_STOP_IDS = 16
 
 
 @dataclass
@@ -153,8 +153,8 @@ class MonoLmHead:
         self.num_fallback = 0
 
     def warm_up(self) -> None:
-        """Compile every kernel variant a served step can take (greedy,
-        temperature, top-p, each with min_tokens' stop ids of every width):
+        """Compile the kernel variants a served step can take (greedy,
+        temperature, top-p, each with up to WARM_STOP_IDS min_tokens stop ids):
         the startup's steps take the greedy one only."""
         sampler, dev, rows = self.sampler, self.device, self.width
         states = sampler.sampling_states
@@ -166,7 +166,7 @@ class MonoLmHead:
                 bias.min_lens.gpu,
                 1 << i,
             )
-            for i in range(MAX_NUM_STOP_TOKEN_IDS.bit_length())
+            for i in range(WARM_STOP_IDS.bit_length())
         ]
         logits = torch.empty(rows, self.local_cols, dtype=self.logits_dtype, device=dev)
         splits = K.num_splits(self.local_cols)
