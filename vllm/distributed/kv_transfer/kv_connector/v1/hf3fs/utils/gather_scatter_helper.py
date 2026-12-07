@@ -35,7 +35,7 @@ def kv_cache_scatter_kernel(
     if token_idx >= total_token_in_kvcache:
         return
 
-    block_idx = token_idx // tokens_per_block
+    block_idx = (token_idx // tokens_per_block).to(tl.int64)
     state_idx = token_idx % tokens_per_block
     hidden_size = num_heads * content_size
     for i in range(0, hidden_size, BLOCK_SIZE):
@@ -85,7 +85,7 @@ def kv_cache_gather_kernel(
     if token_idx >= total_token_in_kvcache:
         return
 
-    block_idx = token_idx // tokens_per_block
+    block_idx = (token_idx // tokens_per_block).to(tl.int64)
     state_idx = token_idx % tokens_per_block
     hidden_size = num_heads * content_size
     for i in range(0, hidden_size, BLOCK_SIZE):
