@@ -1267,6 +1267,11 @@ fn decisions_read_strategy_reaches_frontend_config() {
             .unwrap(),
         Some(DecisionsReadStrategy::NextToken)
     );
+    assert_eq!(
+        parse(r#"{"model_tag":"LiquidAI/d1-3B","decisions_read_strategy":"LiquidStrategy"}"#)
+            .unwrap(),
+        Some(DecisionsReadStrategy::Liquid)
+    );
     assert_eq!(parse(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#).unwrap(), None);
 
     // A strategy the Rust frontend does not implement fails startup, rather
@@ -1275,7 +1280,7 @@ fn decisions_read_strategy_reaches_frontend_config() {
         parse(r#"{"model_tag":"Qwen/Qwen3-0.6B","decisions_read_strategy":"SlotLMStrategy"}"#)
             .unwrap_err();
     expect![[r#"
-        error: invalid JSON arguments: decisions_read_strategy: unknown variant `SlotLMStrategy`, expected `NextTokenStrategy` at line 1 column 73
+        error: invalid JSON arguments: decisions_read_strategy: unknown variant `SlotLMStrategy`, expected `NextTokenStrategy` or `LiquidStrategy` at line 1 column 73
     "#]]
     .assert_eq(&error.to_string());
 }

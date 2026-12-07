@@ -5524,6 +5524,7 @@ dependencies = [
  "paste",
  "prost",
  "prost-types",
+ "regex",
  "rmp-serde",
  "rmpv",
  "serde",

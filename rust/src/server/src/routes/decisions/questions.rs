@@ -8,6 +8,8 @@
 //! A read's prompt must match Python's byte for byte, so the texts here are
 //! Python's.
 
+use std::ops::Range;
+
 /// A choice labels its options `A` to `Z`, in order.
 const LETTERS: [&str; 26] = [
     "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
@@ -113,6 +115,18 @@ impl Question {
     }
 }
 
+/// Score each option by its best spelling. Empty groups mean one token per option.
+pub(super) fn option_probabilities(logprobs: &[f64], groups: &[Range<usize>]) -> Vec<f64> {
+    if groups.is_empty() {
+        return label_softmax(logprobs);
+    }
+    let best: Vec<_> = groups
+        .iter()
+        .map(|g| logprobs[g.clone()].iter().copied().fold(f64::NEG_INFINITY, f64::max))
+        .collect();
+    label_softmax(&best)
+}
+
 /// Softmax of the label logprobs.
 pub(super) fn label_softmax(logprobs: &[f64]) -> Vec<f64> {
     let top = logprobs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -190,6 +204,8 @@ mod tests {
     #[test]
     fn softmax_and_argmax_follow_python() {
         let probs = label_softmax(&[0.5_f64.ln(), 0.25_f64.ln(), 0.25_f64.ln()]);
+        let grouped = option_probabilities(&[-2.5, -1.0, -1.0], &[0..2, 2..3]);
+        assert_eq!(grouped, [0.5, 0.5]);
         assert_eq!(probs.len(), 3);
         assert!((probs[0] - 0.5).abs() < 1e-12 && (probs[1] - 0.25).abs() < 1e-12);
         assert_eq!(argmax(&[0.25, 0.5, 0.5]), 1);

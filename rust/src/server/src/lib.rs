@@ -205,7 +205,7 @@ async fn build_state(
         .with_mm_processor_cache(mm_processor_cache);
 
     let decisions = match config.decisions_read_strategy {
-        Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
+        Some(strategy) => (NextTokenReads::probe(&chat, strategy))
             .inspect_err(|error| warn!("/v1/systemone and /v1/decisions are off: {error}"))
             .ok(),
         None => None,

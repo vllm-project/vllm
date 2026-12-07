@@ -17,6 +17,7 @@ use serde_json_fmt::JsonFormat;
 
 use super::next_token::{MAX_QUESTIONS, QuestionRead};
 use super::questions::{Question, QuestionOption, QuestionType, argmax};
+use crate::DecisionsReadStrategy;
 use crate::error::{ApiError, bail_invalid_request, invalid_request};
 
 /// `POST /v1/systemone` request body.
@@ -88,11 +89,14 @@ impl StructuredDecisionRequest {
         Ok(())
     }
 
-    /// The state as the model reads it: text as is, anything else as Python's
-    /// `json.dumps(state, ensure_ascii=False)`.
-    pub fn state_text(&self) -> String {
+    /// Render text verbatim and JSON with the read strategy's separators.
+    pub fn state_text(&self, strategy: DecisionsReadStrategy) -> String {
         match &self.state {
             Value::String(text) => text.clone(),
+            Value::Null if strategy == DecisionsReadStrategy::Liquid => String::new(),
+            state if strategy == DecisionsReadStrategy::Liquid => {
+                serde_json::to_string_pretty(state).expect("a JSON value serializes")
+            }
             state => JsonFormat::new()
                 .comma(", ")
                 .expect("a valid separator")
@@ -488,7 +492,7 @@ mod tests {
         .unwrap();
         // `json.dumps(state, ensure_ascii=False)`.
         assert_eq!(
-            request.state_text(),
+            request.state_text(DecisionsReadStrategy::NextToken),
             r#"{"team": "billing", "n": [1, 2.5, null, true], "é": "ü"}"#
         );
         // Python's `str()` of the same levels, but Python writes `1e-05` for `1e-5`.

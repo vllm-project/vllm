@@ -136,6 +136,8 @@ pub enum DecisionsReadStrategy {
     /// Python's `NextTokenStrategy`: each question is one request, read from
     /// the logprobs of the option labels as the reply's first token.
     NextToken,
+    /// Liquid d1's trained prompt and single-token label aliases.
+    Liquid,
 }
 
 /// Which generated outputs to log, like Python's `--enable-log-outputs` and
