@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import weakref
+from pathlib import Path
 
 import pytest
 
+from tests.utils import create_new_process_for_each_test
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
+# =============================================================================
+# Test helpers
+# =============================================================================
 
-def test_chat_uses_template_config_defaults(vllm_runner, tmp_path):
-    template_path = tmp_path / "chat_template.jinja"
+
+def _make_template_config(template_path: Path) -> ChatTemplateConfig:
     template_path.write_text(
         "{{ messages[-1].content[0].text }} {{ suffix }}"
         "{% if mode == 'auto' %} auto{% endif %}"
@@ -17,8 +23,8 @@ def test_chat_uses_template_config_defaults(vllm_runner, tmp_path):
         "{% if add_generation_prompt %} assistant{% endif %}",
         encoding="utf-8",
     )
-    config = ChatTemplateConfig(
-        chat_template=template_path,
+    return ChatTemplateConfig(
+        chat_template=str(template_path),
         chat_template_content_format="openai",
         default_chat_template_kwargs={
             "suffix": "default",
@@ -28,76 +34,137 @@ def test_chat_uses_template_config_defaults(vllm_runner, tmp_path):
             "continue_final_message": True,
         },
     )
+
+
+def _call_chat(llm, messages, params: SamplingParams | None = None, **kwargs):
+    if params is None:
+        params = SamplingParams(max_tokens=1, temperature=0)
+    (output,) = llm.chat(messages, params, **kwargs)
+    return output
+
+
+# =============================================================================
+# Offline chat template defaults and request overrides
+# =============================================================================
+
+
+@pytest.mark.skip_global_cleanup
+class TestChatTemplateDefaultsAndOverrides:
+    """Unset flags inherit defaults. Explicit request values take precedence."""
+
     messages = [
         {"role": "user", "content": "Hi"},
         {"role": "assistant", "content": "Hello"},
     ]
-    sampling_params = SamplingParams(max_tokens=1, temperature=0)
 
-    with vllm_runner(
-        "Qwen/Qwen3-0.6B", enforce_eager=True, chat_template_config=config
-    ) as runner:
-        llm = runner.llm
-        tokenizer = llm.get_tokenizer()
-        for kwargs, expected in [
-            ({}, "Hello"),
-            ({"continue_final_message": False}, "Hello default"),
-            (
-                {
-                    "continue_final_message": False,
-                    "chat_template_kwargs": {"mode": "auto", "marker": None},
-                },
-                "Hello default auto none",
+    @pytest.fixture(scope="class")
+    def llm(self, vllm_runner, tmp_path_factory):
+        template_path = tmp_path_factory.mktemp("chat_template") / "template.jinja"
+        config = _make_template_config(template_path)
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B", enforce_eager=True, chat_template_config=config
+        ) as runner:
+            yield weakref.proxy(runner.llm)
+
+    def test_omitted_flags_use_configured_defaults(self, llm):
+        output = _call_chat(llm, self.messages)
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            "Hello", add_special_tokens=False
+        )
+
+    @pytest.mark.parametrize(
+        "continue_final_message,expected",
+        [
+            pytest.param(None, "Hello", id="none-inherits-default"),
+            pytest.param(False, "Hello default", id="false-overrides-default"),
+        ],
+    )
+    def test_continuation_flag_distinguishes_unset_and_false(
+        self, llm, continue_final_message, expected
+    ):
+        output = _call_chat(
+            llm, self.messages, continue_final_message=continue_final_message
+        )
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            expected, add_special_tokens=False
+        )
+
+    @pytest.mark.parametrize(
+        "kwargs,expected",
+        [
+            pytest.param(
+                {"chat_template_kwargs": {"mode": "auto"}},
+                "Hello default auto",
+                id="literal-auto-kwarg",
             ),
-            (
-                {
-                    "add_generation_prompt": True,
-                    "continue_final_message": False,
-                    "chat_template_kwargs": {"suffix": "override"},
-                },
-                "Hello override assistant",
+            pytest.param(
+                {"chat_template_kwargs": {"marker": None}},
+                "Hello default none",
+                id="literal-none-kwarg",
             ),
-        ]:
-            (output,) = llm.chat(messages, sampling_params, **kwargs)
-            assert output.prompt_token_ids == tokenizer.encode(
-                expected, add_special_tokens=False
+            pytest.param(
+                {"add_generation_prompt": True},
+                "Hello default assistant",
+                id="enable-generation-prompt",
+            ),
+            pytest.param(
+                {"chat_template_kwargs": {"suffix": "override"}},
+                "Hello override",
+                id="override-template-kwarg",
+            ),
+        ],
+    )
+    def test_explicit_request_values_override_template_defaults(
+        self, llm, kwargs, expected
+    ):
+        output = _call_chat(llm, self.messages, continue_final_message=False, **kwargs)
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            expected, add_special_tokens=False
+        )
+
+    @pytest.mark.parametrize("method", ["chat", "enqueue_chat"])
+    def test_empty_template_override_raises_for_empty_prompt(self, llm, method):
+        chat = getattr(llm, method)
+        params = SamplingParams(max_tokens=1, temperature=0)
+        with pytest.raises(VLLMValidationError, match="decoder prompt cannot be empty"):
+            chat(self.messages, params, chat_template="", continue_final_message=False)
+
+
+# =============================================================================
+# Thinking and sampling parameter isolation
+# =============================================================================
+
+
+class TestThinkingSamplingIsolation:
+    """Thinking preserves special tokens only for the request that enables it."""
+
+    @staticmethod
+    @create_new_process_for_each_test("spawn")
+    def test_reused_sampling_params_respect_disabled_thinking(vllm_runner):
+        config = ChatTemplateConfig(
+            default_chat_template_kwargs={"enable_thinking": True}
+        )
+        messages = [{"role": "user", "content": "Hi"}]
+
+        with vllm_runner(
+            "google/gemma-4-E2B-it",
+            enforce_eager=True,
+            language_model_only=True,
+            chat_template_config=config,
+        ) as runner:
+            llm = runner.llm
+            marker = "<|channel>"
+            marker_id = llm.get_tokenizer().get_vocab()[marker]
+            params = SamplingParams(
+                max_tokens=1, temperature=0, allowed_token_ids=[marker_id]
             )
 
-        for chat in (llm.chat, llm.enqueue_chat):
-            with pytest.raises(
-                VLLMValidationError, match="decoder prompt cannot be empty"
-            ):
-                chat(
-                    messages,
-                    sampling_params,
-                    chat_template="",
-                    continue_final_message=False,
-                )
+            with_thinking = _call_chat(llm, messages, params)
+            without_thinking = _call_chat(
+                llm, messages, params, chat_template_kwargs={"enable_thinking": False}
+            )
 
-
-def test_chat_template_thinking_does_not_change_sampling_params(vllm_runner):
-    config = ChatTemplateConfig(default_chat_template_kwargs={"enable_thinking": True})
-    messages = [{"role": "user", "content": "Hi"}]
-
-    with vllm_runner(
-        "google/gemma-4-E2B-it",
-        enforce_eager=True,
-        language_model_only=True,
-        chat_template_config=config,
-    ) as runner:
-        llm = runner.llm
-        marker = "<|channel>"
-        marker_id = llm.get_tokenizer().get_vocab()[marker]
-        params = SamplingParams(
-            max_tokens=1, temperature=0, allowed_token_ids=[marker_id]
-        )
-
-        (with_thinking,) = llm.chat(messages, params)
-        (without_thinking,) = llm.chat(
-            messages, params, chat_template_kwargs={"enable_thinking": False}
-        )
-
-        assert with_thinking.outputs[0].token_ids == [marker_id]
-        assert without_thinking.outputs[0].token_ids == [marker_id]
-        assert marker in with_thinking.outputs[0].text
-        assert without_thinking.outputs[0].text == ""
+            assert with_thinking.outputs[0].token_ids == [marker_id]
+            assert without_thinking.outputs[0].token_ids == [marker_id]
+            assert marker in with_thinking.outputs[0].text
+            assert without_thinking.outputs[0].text == ""

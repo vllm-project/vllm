@@ -13,6 +13,7 @@ from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 # ============================================================================
 # Renderer construction
@@ -129,6 +130,51 @@ class TestChatTemplateConfigToChatParams:
 
     def test_none_template_forwarded_as_none(self) -> None:
         assert _make_config().to_chat_params().chat_template is None
+
+
+# ============================================================================
+# Offline template resolution
+# ============================================================================
+
+
+class TestOfflineTemplateResolution:
+    """Offline resolution loads sources and preserves literal template text."""
+
+    def test_string_path_loads_file_contents(self, tmp_path: Path) -> None:
+        template = "{{ messages }}"
+        path = tmp_path / "template.jinja"
+        path.write_text(template, encoding="utf-8")
+
+        config = _make_config(chat_template=str(path))
+        assert config.resolve_offline_template() == template
+
+    def test_inline_jinja_is_preserved(self) -> None:
+        template = "{{ messages }}"
+        config = _make_config(chat_template=template)
+        assert config.resolve_offline_template() == template
+
+    def test_builtin_name_resolves_without_changing_config(self) -> None:
+        name = "template_chatml.jinja"
+        config = _make_config(chat_template=name)
+        expected = (CHAT_TEMPLATES_DIR / name).read_text(encoding="utf-8")
+
+        assert config.resolve_offline_template() == expected
+        assert config.to_chat_params().chat_template == name
+
+    def test_path_contents_matching_builtin_name_stay_literal(
+        self, tmp_path: Path
+    ) -> None:
+        name = "template_chatml.jinja"
+        path = tmp_path / "template.jinja"
+        path.write_text(name, encoding="utf-8")
+
+        config = _make_config(chat_template=path)
+        assert config.resolve_offline_template() == name
+
+    def test_missing_string_path_raises_validation_error(self, tmp_path: Path) -> None:
+        config = _make_config(chat_template=str(tmp_path / "missing.jinja"))
+        with pytest.raises(VLLMValidationError, match="looks like a file path"):
+            config.resolve_offline_template()
 
 
 # ============================================================================

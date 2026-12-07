@@ -4,6 +4,7 @@
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -72,10 +73,15 @@ class OfflineInferenceMixin:
                 DeprecationWarning,
                 stacklevel=3,
             )
-            if chat_template_config is None:
-                chat_template_config = ChatTemplateConfig(
-                    chat_template=load_chat_template(chat_template)
-                )
+        if chat_template_config is not None:
+            chat_template_config = replace(
+                chat_template_config,
+                chat_template=chat_template_config.resolve_offline_template(),
+            )
+        elif chat_template is not None:
+            chat_template_config = ChatTemplateConfig(
+                chat_template=load_chat_template(chat_template)
+            )
 
         self.renderer = self.llm_engine.renderer
         self.renderer.set_chat_template_config(chat_template_config)

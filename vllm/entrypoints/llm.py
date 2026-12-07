@@ -104,9 +104,9 @@ class LLM(
             branch name, a tag name, or a commit id.
         chat_template: Deprecated. Use `chat_template_config` instead.
         chat_template_config: Default settings for rendering chat, including the
-            template text, message content format, and template kwargs. Pass a
-            `Path` as the template to read it from a UTF-8 file. Takes precedence
-            over `chat_template` if both are supplied.
+            template, message content format, and template kwargs. The template
+            can be inline Jinja, a file path (`str` or `Path`), or a built-in
+            template name. Takes precedence over `chat_template` if both are supplied.
         seed: The seed to initialize the random number generator for sampling.
         gpu_memory_utilization: The ratio (between 0 and 1) of GPU memory to
             reserve for the model weights, activations, and KV cache. Higher

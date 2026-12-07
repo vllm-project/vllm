@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +19,7 @@ class ChatTemplateConfig:
     trust_request_chat_template: bool
     default_chat_template_kwargs: dict[str, Any] | None
     reasoning_effort_map: dict[str, str] | None
+    _template_path: Path | None = field(init=False, repr=False, compare=False)
 
     def __init__(
         self,
@@ -28,6 +29,7 @@ class ChatTemplateConfig:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> None:
+        self._template_path = chat_template if isinstance(chat_template, Path) else None
         self.chat_template = (
             chat_template.read_text(encoding="utf-8")
             if isinstance(chat_template, Path)
@@ -37,6 +39,15 @@ class ChatTemplateConfig:
         self.trust_request_chat_template = trust_request_chat_template
         self.default_chat_template_kwargs = default_chat_template_kwargs
         self.reasoning_effort_map = reasoning_effort_map
+
+    def resolve_offline_template(self) -> str | None:
+        """Resolve a startup template source for `LLM`."""
+        if self._template_path is not None:
+            return self.chat_template
+
+        from vllm.renderers.chat_utils.chat_template import load_chat_template
+
+        return load_chat_template(self.chat_template)
 
     def resolve_reasoning_effort(self, effort: str | None) -> str | None:
         return map_reasoning_effort(effort, self.reasoning_effort_map)

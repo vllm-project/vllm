@@ -466,7 +466,7 @@ Score templates are supported for **cross-encoder** models only. If you are usin
 
 Some scoring models require a specific prompt format to work correctly. You can specify a custom score template using the `--chat-template` parameter (see [Chat Template](../../serving/online_serving/README.md#chat-template)).
 
-For offline scoring, pass a `ChatTemplateConfig` to the `LLM` constructor to set the default template for `LLM.score`. To load a UTF-8 template file, pass `ChatTemplateConfig(chat_template=Path(path))`. A `chat_template` passed to `LLM.score` overrides the configured template for that call.
+For offline scoring, pass a `ChatTemplateConfig` to the `LLM` constructor to set the default template for `LLM.score`. The `chat_template` field accepts inline Jinja, a file path as a string or `Path`, or a built-in template name. A `chat_template` passed to `LLM.score` overrides the configured template for that call.
 
 Like chat templates, the score template receives a `messages` list. For scoring, each message has a `role` attribute—either `"query"` or `"document"`. For the usual kind of point-wise cross-encoder, you can expect exactly two messages: one query and one document. To access the query and document content, use Jinja's `selectattr` filter:
 
