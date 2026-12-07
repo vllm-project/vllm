@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Sequence
 from typing import cast
 
 import torch
@@ -62,16 +61,3 @@ def _get_audio_output_lengths_from_mask(
     return _get_audio_output_lengths_from_lengths(
         audio_lengths, merge_factor, conv_params
     )
-
-
-def _group_audio_embeddings(
-    chunk_embeddings: Sequence[torch.Tensor],
-    chunk_counts: Sequence[int],
-) -> tuple[torch.Tensor, ...]:
-    grouped_embeddings = []
-    current_idx = 0
-    for count in chunk_counts:
-        audio_chunks = chunk_embeddings[current_idx : current_idx + count]
-        grouped_embeddings.append(torch.cat(audio_chunks, dim=0))
-        current_idx += count
-    return tuple(grouped_embeddings)
