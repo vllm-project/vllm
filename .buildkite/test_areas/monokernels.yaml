@@ -46,33 +46,6 @@ steps:
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
 
-# The two ModelState hooks of the gfx950 step glue against the runner code they
-# stand in for: a change to the runner, InputBatch or BlockTables re-runs them.
-- label: ':amd: (MI355) DeepSeek-V4.1 Mono Step Glue Hooks'
-  key: dsv41-mono-step-glue-hooks-amd
-  dind: false
-  device: mi355_1
-  num_devices: 1
-  timeout_in_minutes: 20
-  working_dir: /vllm-workspace/
-  depends_on:
-  - image-build-amd
-  source_file_dependencies:
-  - vllm/models/deepseek_v41/amd/model_state.py
-  - vllm/models/deepseek_v41/amd/mono/step_meta.py
-  - vllm/models/deepseek_v41/amd/mono/lm_head/bookkeeping.py
-  - vllm/models/deepseek_v41/nvidia/model_state.py
-  - vllm/v1/worker/gpu/model_runner.py
-  - vllm/v1/worker/gpu/model_states/interface.py
-  - vllm/v1/worker/gpu/input_batch.py
-  - vllm/v1/worker/gpu/block_table.py
-  - vllm/v1/worker/gpu/states.py
-  - tests/models/test_dsv41_mono_decode.py
-  commands:
-  - >-
-    pytest -v -s tests/models/test_dsv41_mono_decode.py
-    -k 'step_meta or fused_step_inputs or fused_draft_bookkeeping or step_glue_hooks'
-
 - label: ':amd: (MI355) DeepSeek-V4.1 Mono Decode Numerics TP8'
   key: dsv41-mono-decode-numerics-tp8-amd
   automatic_shard: true

@@ -156,23 +156,8 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
 ## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
 
 `DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
-these to the model state's methods. The model runner also calls
-`prepare_step_inputs` (below) and `num_drafted_and_verified` when a model state
-defines them, and runs its own code when they return None. Off gfx950, or
-without `--monokernel`, every override defers to the parent and both return
-None.
-
-- `prepare_step_inputs` (`step_meta.py`): a steady-state decode step's input
-  batch, block tables, slot mappings and Engram lookback windows in one launch,
-  in place of `GPUModelRunner.prepare_inputs` / `prepare_attn` (about a dozen
-  small launches and three host-to-device copies). The batch layout is staged
-  in pinned host slots that the kernel reads over UVA; a slot is rewritten only
-  after the event recorded behind its last reader (the warm-up decode steps
-  queue without synchronizing). Any batch with a prefill row, context
-  parallelism, LoRA, adaptive verification, fast prefill, R-SWA or mamba
-  checkpoints returns None.
-- `num_drafted_and_verified` (`lm_head/bookkeeping.py`): the per-request draft
-  counts of `GPUModelRunner._get_num_drafted_and_verified` in one launch.
+these to the model state's methods. Off gfx950, or without `--monokernel`,
+every override defers to the parent.
 
 - `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
   one launch (`swa_group_meta.py`) and makes the builders' own launches of those

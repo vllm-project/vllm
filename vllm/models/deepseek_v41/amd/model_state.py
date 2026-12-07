@@ -1,23 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ROCm model state of DeepSeek-V4.1.
-
-`DeepseekV41ModelState` plus the --monokernel step glue of gfx950, attached
-through the model state's methods: the step's inputs, block tables, slot
-mappings and engram lookback in one launch (`prepare_step_inputs`,
-`mono/step_meta.py`), the SWA metadata of all groups in one launch
-(`_build_attn_metadata`, `mono/swa_group_meta.py`), the fused LM head / sampler
-(`custom_sampler`, `compute_sample_logits`, `mono/lm_head`) and the per-step
-draft counts in one launch (`num_drafted_and_verified`,
-`mono/lm_head/bookkeeping.py`). The model runner calls `prepare_step_inputs`
-and `num_drafted_and_verified` when a model state defines them, and runs its
-own code when they are missing or return None. Off gfx950, or without
---monokernel, every override defers to the parent, so the model behaves as
-before.
+"""ROCm model state of DeepSeek-V4.1: `DeepseekV41ModelState` plus the gfx950
+--monokernel step glue, the SWA metadata of all groups in one launch
+(`mono/swa_group_meta.py`) and the fused LM head and sampler (`mono/lm_head`).
+Off gfx950, or without --monokernel, every override defers to the parent.
 """
 
 import os
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 
@@ -25,17 +15,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono import swa_group_meta
 from vllm.models.deepseek_v41.amd.mono.glue import item_enabled, step_glue_on
-from vllm.models.deepseek_v41.amd.mono.lm_head import bookkeeping
-from vllm.models.deepseek_v41.amd.mono.step_meta import FusedDecodeInputs
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
-from vllm.utils.platform_utils import is_uva_available
-from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.states import RequestState
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-    from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -48,11 +28,6 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         self._zero_replay_start: torch.Tensor | None = None
         # the batch of the step whose attention metadata was built last
         self._step_batch: Any | None = None
-        self._fused_inputs: FusedDecodeInputs | None = None
-        # the batch whose lookback windows the fused launch filled
-        self._lookback_filled_for: InputBatch | None = None
-        # the hooks that have served a step (logged once each)
-        self._served: set[str] = set()
 
     @property
     def mono_step_glue(self) -> bool:
@@ -60,50 +35,6 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         return (
             step_glue_on() and os.environ.get("VLLM_DSV41_MONO_STEP_GLUE", "1") != "0"
         )
-
-    # -- fused step inputs (mono/step_meta.py) -------------------------------
-    def prepare_step_inputs(
-        self,
-        runner: "GPUModelRunner",
-        scheduler_output: SchedulerOutput,
-        batch_req_state: "BatchReqState",
-        batch_desc: "BatchExecutionDescriptor",
-    ) -> tuple[InputBatch, tuple[torch.Tensor, ...], torch.Tensor] | None:
-        # the staging slots are pinned host memory read over UVA
-        if (
-            not self.mono_step_glue
-            or not item_enabled("step_inputs")
-            or not is_uva_available()
-        ):
-            return None
-        if self._fused_inputs is None:
-            self._fused_inputs = FusedDecodeInputs(runner.max_num_reqs)
-        fused = self._fused_inputs.prepare(
-            runner,
-            scheduler_output,
-            batch_req_state,
-            batch_desc,
-            self.lookback_token_ids,
-        )
-        if fused is not None:
-            if self.lookback_token_ids is not None:
-                self._lookback_filled_for = fused[0]
-            self._log_served("step_inputs")
-        return fused
-
-    def _log_served(self, item: str) -> None:
-        if item not in self._served:
-            self._served.add(item)
-            logger.info(
-                "DSv4.1 mono decode: step glue '%s' serves its first step.", item
-            )
-
-    def _fill_lookback(self, input_batch: InputBatch, req_states: RequestState) -> None:
-        # The fused launch of this step already filled the windows.
-        if self._lookback_filled_for is input_batch:
-            self._lookback_filled_for = None
-            return
-        super()._fill_lookback(input_batch, req_states)
 
     def _build_attn_metadata(
         self,
@@ -265,17 +196,3 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
                 # The sampler takes the head's tokens; nothing reads these logits.
                 return hidden_states.new_empty((hidden_states.shape[0], 0))
         return super().compute_sample_logits(hidden_states)
-
-    # -- fused draft bookkeeping (mono/lm_head/bookkeeping.py) ---------------
-    def num_drafted_and_verified(
-        self, input_batch: InputBatch, draft_tokens: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if not self.mono_step_glue or not item_enabled("bookkeeping"):
-            return None
-        self._log_served("bookkeeping")
-        return bookkeeping.num_drafted_and_verified(
-            draft_tokens,
-            input_batch.idx_mapping,
-            input_batch.cu_num_logits,
-            self.num_new_sampled_tokens_per_step,
-        )

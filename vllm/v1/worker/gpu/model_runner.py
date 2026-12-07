@@ -1964,21 +1964,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             assert batch_req_state is not None
-            # A model state may build the step's input batch, block tables and
-            # slot mappings itself (None: the runner builds them).
-            prepare_step_inputs = getattr(self.model_state, "prepare_step_inputs", None)
-            step_inputs = (
-                prepare_step_inputs(self, scheduler_output, batch_req_state, batch_desc)
-                if prepare_step_inputs is not None
-                else None
+            input_batch = self.prepare_inputs(
+                scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
-            if step_inputs is not None:
-                input_batch, block_tables, slot_mappings = step_inputs
-            else:
-                input_batch = self.prepare_inputs(
-                    scheduler_output, batch_req_state, batch_desc, num_active_loras
-                )
-                block_tables, slot_mappings = self.prepare_attn(input_batch)
+            block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2512,14 +2501,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
             return None, None
-        # A model state may compute the counts itself (None: computed below).
-        num_drafted_and_verified = getattr(
-            self.model_state, "num_drafted_and_verified", None
-        )
-        if num_drafted_and_verified is not None:
-            counts = num_drafted_and_verified(input_batch, self.req_states.draft_tokens)
-            if counts is not None:
-                return counts
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
