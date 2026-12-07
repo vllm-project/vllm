@@ -116,7 +116,6 @@ def test_plan_translates_cache_geometry_and_excludes_raw_state(planned_adapter):
                     block_size=16,
                     shapes=((4, 8),),
                     dtypes=(torch.bfloat16,),
-                    num_heads=4,
                 ),
             ),
         },
