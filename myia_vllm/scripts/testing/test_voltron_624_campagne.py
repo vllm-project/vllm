@@ -645,6 +645,45 @@ def test_a_gate_in_information_only_never_stops_the_load(offline, monkeypatch):
     assert report["gate"]["url"] == "http://x:2/metrics" and report["gate"]["paused_s"] == 0.0
 
 
+def _usage_reader(clock, tasks_total, monkeypatch):
+    # le banc factice du fixture rend toujours [] : on branche la VRAIE fonction de l'outil
+    from bench_voltron_contracts import usage_delta
+    monkeypatch.setattr(FakeBench, "usage_delta", staticmethod(usage_delta))
+
+    def get(self, path, timeout=20):
+        if path == "/v1/usage":
+            clock["n"] += 1
+            return {"tasks_total": tasks_total(clock["n"]), "ok": 0, "by_stage": {},
+                    "first": "2026-12-07T03:5%d:00+00:00" % clock["n"], "last": None, "readable": True}
+        return {"engine": True, "engine_url": "http://127.0.0.1:1"}
+    return get
+
+
+def test_d6_a_bookkeeping_timestamp_is_not_a_counter_move(offline, monkeypatch):
+    """Mesure 07/12 : la facade de campagne reecrit `first` a chaque ecriture de son fichier
+    d'usage ; 432 appels de sonde y laissent `tasks_total` a 0. Le driver ne doit pas
+    s'arreter sur un horodatage."""
+    tmp_path, digest = offline
+    monkeypatch.setattr(FakeClient, "get", _usage_reader({"n": 0}, lambda n: 0, monkeypatch))
+    report = run_main(tmp_path, digest, "--ns", "1", "2", "--passes", "1", "--soak-min", "0",
+                      "--limit-items", "4")
+    assert report["aborted"] is None and len(FakeClient.calls) == 8
+    assert report["usage_changed_keys_total"] == [] and report["usage_ignored_keys_total"] == ["first"]
+    assert all(r["usage_changed_keys"] == [] and r["usage_ignored_keys"] == ["first"]
+               for r in report["pass_runs"])
+
+
+def test_d6_a_real_counter_move_still_stops_the_campaign(offline, monkeypatch):
+    tmp_path, digest = offline
+    monkeypatch.setattr(FakeClient, "get",
+                        _usage_reader({"n": 0}, lambda n: 0 if n == 1 else 1, monkeypatch))
+    report = run_main(tmp_path, digest, "--ns", "1", "2", "--passes", "1", "--soak-min", "0",
+                      "--limit-items", "4")
+    assert report["aborted"] == "compteur d'adoption bouge : ['tasks_total']"
+    assert len(FakeClient.calls) == 4 and len(report["pass_runs"]) == 1
+    assert report["usage_changed_keys_total"] == ["tasks_total"]
+
+
 def test_a_gate_hold_inside_a_soak_is_removed_from_the_load_time(offline, monkeypatch):
     """Le soak tourne 2 s ; la gate suspend ~0,3 s au milieu : ok/s = appels / temps de charge.
     Le thread de fond de la gate (ici un thread de test) relit le verdict pendant que les

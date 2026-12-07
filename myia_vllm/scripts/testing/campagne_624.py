@@ -410,6 +410,20 @@ def prefix_hit_ratio(delta):
     return round(h / q, 3) if q and h is not None else None
 
 
+BOOKKEEPING_KEYS = ("first", "last", "readable")   # horodatages et drapeau : pas des compteurs
+
+
+def counted_keys(changed):
+    """Cles de COMPTAGE qui ont bouge dans /v1/usage.
+
+    `first`/`last` sont des horodatages : une facade les reecrit a chaque ecriture de son
+    fichier d'usage, appels de sonde compris (mesure 07/12 : `first` 03:53:20 -> 03:57:41
+    -> 03:58:19 alors que `tasks_total` restait a 0). Ils ne disent rien d'un consommateur
+    reel. Toute autre cle, inconnue comprise, compte : le doute arrete.
+    """
+    return [k for k in changed if k not in BOOKKEEPING_KEYS]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--base", default=BASE)
@@ -550,7 +564,9 @@ def main():
             started_utc, started_ts = utc(), time.time()          # D5 : AVANT la vague
             results, wall, peaks, delta = wave(tracked, bench, sampler, engine, items, n)
             summ, stages = account(results, wall)
-            changed = bench.usage_delta(usage0, client.get("/v1/usage"))
+            moved = bench.usage_delta(usage0, client.get("/v1/usage"))
+            changed = counted_keys(moved)
+            ignored = sorted(set(moved) - set(changed))
             if changed:
                 stop.set("compteur d'adoption bouge : %s" % changed)
             if not client.get("/health").get("engine"):
@@ -560,7 +576,8 @@ def main():
                    "gate": gate.verdict, **summ,
                    "engine_peak": {g.split(":", 1)[1]: round(v, 4) for g, v in peaks.items()},
                    "engine_delta": delta, "prefix_hit_ratio": prefix_hit_ratio(delta),
-                   "usage_changed_keys": changed, "facade_rss_kb": rss}
+                   "usage_changed_keys": changed, "usage_ignored_keys": ignored,
+                   "facade_rss_kb": rss}
             report["pass_runs"].append(run)
             print("passe %d N=%-2d [%s -> %s] | %d taches en %5.1f s | %6.2f ok/s | p50 %6.3f s "
                   "p95 %7.3f s | echec %5.1f %% | etages %s | run-peak %.0f wait-peak %.0f "
@@ -728,9 +745,12 @@ def main():
     report["gate"] = gate.summary() if args.gate_script else None
     try:
         report["usage_after"] = client.get("/v1/usage")
-        report["usage_changed_keys_total"] = bench.usage_delta(usage0, report["usage_after"])
+        moved = bench.usage_delta(usage0, report["usage_after"])
+        report["usage_changed_keys_total"] = counted_keys(moved)
+        report["usage_ignored_keys_total"] = sorted(set(moved) - set(report["usage_changed_keys_total"]))
     except Exception as exc:
         report["usage_after"], report["usage_changed_keys_total"] = None, ["illisible : %s" % type(exc).__name__]
+        report["usage_ignored_keys_total"] = []
     soak_rows = [(s["index"], s.pop("_rows")) for s in report["soaks"]]
 
     print("\n| passe | N | depart | taches | ok/s | p50 s | p95 s | echec % | etages | prefix-hit |")
