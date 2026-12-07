@@ -189,8 +189,11 @@ physical at submission.
 
 The completion notif sent from P to D after a WRITE is the existing
 `<request_id>:<tp_size>` format used in pull mode (here ``request_id``
-is D's own request id, taken from the registration), so the D-side
-accounting code is unchanged.
+is D's own request id, taken from the registration). D marks the
+request received after one notif from each P rank whose KV cache specs
+slice bytes for it, counted at the handshake. KV that several P ranks
+replicate (e.g. MLA when P TP > D TP) is written by one of them; the
+others write nothing and finish the request at once.
 
 ## Pipeline parallelism and hybrid KV caches
 
@@ -271,7 +274,9 @@ Invariants enforced when pairing:
 Decode-side PP is unsupported because completions are counted per
 consumer TP rank. Both connectors therefore require `kv_role="kv_producer"`
 under PP and reject bidirectional transfer, which would make P a receiver.
-Mamba/SSM hybrids are unsupported under PP. Packed PP push
+Mamba/SSM hybrids are supported under PP in push mode only. DCP in push
+mode requires the same DCP size on P and D, so shards pair rank to rank.
+Packed PP push
 requires MLA caches and equal P/D block sizes. MLA pages are replicated
 across TP ranks, so producer TP1 to consumer TP2 is supported.
 
