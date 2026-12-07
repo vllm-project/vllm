@@ -63,6 +63,7 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
     sort_queue_head,
 )
+from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirst
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -457,6 +458,15 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        self.shortest_prefill_first = (
+            ShortestPrefillFirst(
+                self.kv_cache_manager,
+                self.connector is not None,
+                self.scheduler_config.shortest_prefill_first_max_wait,
+            )
+            if self.policy == SchedulingPolicy.SHORTEST_PREFILL_FIRST
+            else None
+        )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -743,6 +753,12 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self.shortest_prefill_first is not None:
+            self.shortest_prefill_first.reorder(
+                self.running,
+                self.kv_holding_waiting,
+                (self.waiting, self.async_kv_waiting),
+            )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1290,6 +1306,10 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
+                    if self.shortest_prefill_first is not None:
+                        self.shortest_prefill_first.record_hit(
+                            request, num_computed_tokens
+                        )
                     # DSV41 SWA bounded replay: a KV load that carries the
                     # window is taken as is; any other hit no longer than the
                     # replayed window would be recomputed in full and save

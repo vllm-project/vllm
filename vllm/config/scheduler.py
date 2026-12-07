@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority"]
+SchedulerPolicy = Literal["fcfs", "priority", "shortest_prefill_first"]
 
 
 @config
@@ -203,7 +203,13 @@ class SchedulerConfig:
     - "fcfs" means first come first served, i.e. requests are handled in order 
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties).
+    - "shortest_prefill_first" handles requests with fewer prompt tokens left
+      to prefill (after prefix cache and KV connector hits) first. Applies to
+      prefill chunks in the running queue, requests holding KV blocks, and
+      the first waiting requests whose hit is known, each among their own
+      positions; other requests keep their place. Bounded by
+      `shortest_prefill_first_max_wait`."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -295,6 +301,13 @@ class SchedulerConfig:
     admission order without an eviction to avoid, which is a fairness cost for
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
+
+    shortest_prefill_first_max_wait: float = Field(default=120.0, ge=0.0)
+    """Under the "shortest_prefill_first" policy, seconds since arrival after
+    which a request is no longer passed over by shorter ones: such requests go
+    first, in arrival order. Lower values bound the worst-case TTFT more
+    tightly but give up more of the policy's TTFT gain under load; compare
+    TTFT p50 and p99 against "fcfs". 0 disables the bound."""
 
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
@@ -391,6 +404,7 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "shortest_prefill_first_max_wait",
             "async_scheduling",
             "stream_interval",
         }

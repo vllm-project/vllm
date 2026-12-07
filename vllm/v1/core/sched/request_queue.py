@@ -18,6 +18,7 @@ class SchedulingPolicy(Enum):
 
     FCFS = "fcfs"
     PRIORITY = "priority"
+    SHORTEST_PREFILL_FIRST = "shortest_prefill_first"
 
 
 class RequestQueue(ABC):
@@ -259,7 +260,7 @@ def create_request_queue(
     queue: RequestQueue
     if policy == SchedulingPolicy.PRIORITY:
         queue = PriorityRequestQueue()
-    elif policy == SchedulingPolicy.FCFS:
+    elif policy in (SchedulingPolicy.FCFS, SchedulingPolicy.SHORTEST_PREFILL_FIRST):
         queue = FCFSRequestQueue()
     else:
         raise ValueError(f"Unknown scheduling policy: {policy}")

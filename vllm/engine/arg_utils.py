@@ -714,6 +714,9 @@ class EngineArgs:
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
     )
+    shortest_prefill_first_max_wait: float = (
+        SchedulerConfig.shortest_prefill_first_max_wait
+    )
 
     watermark: float = SchedulerConfig.watermark
 
@@ -1855,6 +1858,10 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
         scheduler_group.add_argument(
+            "--shortest-prefill-first-max-wait",
+            **scheduler_kwargs["shortest_prefill_first_max_wait"],
+        )
+        scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
             **scheduler_kwargs["disable_hybrid_kv_cache_manager"],
         )
@@ -2750,6 +2757,7 @@ class EngineArgs:
             prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+            shortest_prefill_first_max_wait=self.shortest_prefill_first_max_wait,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,
