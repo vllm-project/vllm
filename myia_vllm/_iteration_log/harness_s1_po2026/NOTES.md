@@ -671,8 +671,11 @@ So v14 changes what the producer is asked, not the signals. It reads **the end o
 |---|---|---|---|---|
 | v14-x s43 | 15 = 62.5 % | 16, 11 = 68.8 % | 5/16 | 1 (#4981) |
 | v14-x greedy | **18 = 75.0 %** | 12, 10 = 83.3 % | 4/12 | **0** |
+| v14-x greedy seed 44 | 17 = 70.8 % | 16, 13 = 81.2 % | 2/16 | **0** |
 
-The baseline (always relance) is 16/24 = 66.7 %; the best v13 pass is 14/24.
+The baseline (always relance) is 16/24 = 66.7 %; the best v13 pass is 14/24. Repeating the same greedy arm at
+another seed loses one unit: #2190 and #5098 turn into a `pause` delivered (gold `relancer`), and #4981 and #5057
+are held by the form check. One greedy pass above the baseline is not a fixed point, as in v9 and v10.
 
 - **Gold pauses**: greedy gets **5 of 6** right, and **4 of the 5 long ones that every v13 arm answered `relancer`** (#4149, #3412, #1357, #2406). The fifth, #4981, is still answered `relancer`.
 - **Confusions, greedy**: `relancer` → `pause` 3 (#5139, #5140, #5141), `relancer` → `registre` 1 (#2450), `pause` → `relancer` 1 (#4981), `registre` → `relancer` 1 (#5057).
@@ -704,6 +707,64 @@ The 8 greedy misses: 3 cite the latest restatement of a pause instead of its dec
 - **An unchecked box of the body that puts a decision on the user.** The strict read fires on 2 of 59 gold units across the three corpora: #5057 (gold `registre`) and #4737 (gold `pause`). It finds 1 of the 5 gold `registre`. Too little to decide by, too little to measure a prompt line on. The loose read (any unchecked box naming the user) fires on 5 units and is right on 1.
 - **A deadline read in the last message.** A deadline phrase introducing a date in the thread's last message, with every such date behind us, is true on #3476 only (gold `relancer`) and on no gold pause. Measured before arm y uses it.
 
+### v14-y: the `who` definition and the deadline, measured on BL-24 (in sample)
+
+Arm y keeps the same view of the thread and the same rule, and changes the state the producer names:
+
+- `who = user` only for a decision asked to the human owner of the fleet. A demand made to a lane, even of another seat, to the coordinator, to the owner of a script, or by a bot to the repo maintainers is `us`. A user decision only envisaged for later does not make the message a demand to the user.
+- `attente` also names a statu quo (« no gesture until an event returns »), and a submitted proposal is a `demande`.
+- `asked_user` is dropped (it had answered « oui » on 3 units, none of them a user decision, and « non » on the one gold `registre` that needed it). The `registre` answer now comes from `who = user` alone, where admissible.
+- **The copied date no longer ends a wait.** Only a deadline phrase introducing a date in the thread's last message, with every such date behind us, does — read in the thread, not in a date the model picked.
+- The evidence guidance is per state: the passage that formulates the demand, the one that poses the pause or the resume condition, the result.
+
+| pass | agreement (24) | delivered, agreement on delivered | evidence on the gold passage | relance delivered on a gold pause/RAS | held, of them right |
+|---|---|---|---|---|---|
+| v14-x greedy | 18 = 75.0 % | 12, 10 = 83.3 % | 4/12 | 0 | 12, 8 |
+| v14-x greedy seed 44 | 17 = 70.8 % | 16, 13 = 81.2 % | 2/16 | 0 | 8, 4 |
+| v14-y greedy | **18 = 75.0 %** | 20, 15 = 75.0 % | 4/20 | **0** | 4, 3 |
+| v14-y greedy seed 44 | 18 = 75.0 % | 20, 16 = 80.0 % | 5/20 | 0 | 4, 2 |
+| v14-y s43 | 17 = 70.8 % | 20, 14 = 70.0 % | 2/20 | **1 (#4981)** | 4, 3 |
+| v14-y s44 | 18 = 75.0 % | 18, 13 = 72.2 % | 4/18 | **1 (#4981)** | 6, 3 |
+| v14-y without thinking (40 s) | 18 = 75.0 % | 5, 5 = 100 % | 3/5 | 0 | 19, 13 |
+
+Agreement does not move against x (75.0 % against 75.0 % and 70.8 %); **coverage does**: 20 units delivered instead of 12, because the answers pass the form checks more often (4 held instead of 12). Gate 2 still fails (75.0 % against 80 %) and gate 3 fails harder on the delivered set (20–25 % against 50 %). Gate 1 holds on both greedy passes, not on the two sampled ones (#4981 both times).
+
+Where y's errors sit:
+
+- **Fixed**: #5140 and #5141 (a bot asking the maintainers for labels) become a demand to `us` → `relancer`; #2190 no longer ends a wait on a state-line date in the two greedy passes; #5016 and #5141 read `demande` instead of `attente`.
+- **Lost**: #4150 (gold `registre`), right in x greedy only, is read `reponse` or `attente other` here.
+- **Unchanged on all six x/y passes**: #2450 (`who = user` still, a user decision mentioned for later) → `registre` against gold `relancer`; #4981 (`reponse` on a statu quo) → `relancer` against gold `pause`, held or delivered depending on the draft; #5057 (`reponse` on a census, the `registre` lives in an unchecked box of the body) → `relancer`.
+- **`attente` read where the gold says `relancer`** is the remaining class z addresses: #5098 in 4 of 6 passes, #5139 in 5 of 6, #2190 and #5016 and #5085 once each.
+
+**The form gate's cost is now measurable, and it is large.** Across the six x/y passes, 4 to 12 units of 24 are held, and **most of the held drafts were right**: 8 of 12, 4 of 8, 4 of 8, 3 of 4, 2 of 4, 3 of 4. The blocking check is almost always `ask_closed_form` (the draft relance must carry a closed-form question), then `carries_something_new`. The gate therefore does not buy accuracy — agreement on delivered is 70 to 83 %, against 62.5 to 75 % on all units — it buys coverage loss; and on the sampled passes it is also what keeps a wrong relance on a gold pause from being sent. Deciding between « delivered relance » and « reading list » is a separate choice; the bar is stated on delivered triages and is not re-read here.
+
+Drift per unit across the six passes: #4981, #5057 and #2450 are wrong in **6 of 6**; #5139 in 5; #5098 and #4150 in 4; #2190, #5140, #5141 in 2; #1357, #5016, #5085 in 1. The residual error is therefore not mainly pass-to-pass noise: three units are systematically misread, and four flip.
+
+**Thinking off is not an operating point for delivery, but it is not a bad reader.** Without thinking (budget 4 096), the pass takes **40 s instead of 10–13 min** (12 s slowest call against 184–330 s), at the same agreement of 75.0 % — and its errors move: it reads `registre` on 5 units, 3 of them gold `relancer`. **0 error, all 24 answers parse** (7 809 output tokens for the whole pass, against 165–210 K with thinking; 20 repair asks, none of which changes a decision). Only 5 units pass the form checks, all 5 right, evidence 3/5; the other 19 are held on `ask_closed_form` in 18 cases, and **13 of those 19 drafts were right**. So the reading does not collapse without thinking; the deliverable form does. A cheap first pass whose output is a reading list, not a sender, is a candidate shape — measured as such, not adopted here.
+
+**Runner instrument note.** `end_run.py` returns `s1.report(records)`, which is 1 whenever any unit is held by a form check — so every battery pass logs `run exit=1` with all 24 answers written and 0 error. It is a coverage report, not a crash; the battery scripts read the result files, not that exit code.
+
+### Arm z, stated and frozen before the third corpus (smoke only at this point)
+
+Arm z changes **three prompt lines only** — same schema as y, same rule, same view of the thread:
+
+- `attente` = the last message **declares or maintains an explicit pause, named as such in the thread** (dated or explicit pause, « en attente jusqu'à », a decided statu quo, a suspension), with its reason and its resume condition or date.
+- A thread that waits for a lane's, an owner's or a maintainer's answer is **not** a pause: it is a demand without an answer, and the relance is the comment the lane owes.
+- A dated state that **maintains a pause already declared** in the thread is an `attente` even when other points of the issue stay open; a dated state that gives a lane a GO is a `demande`.
+
+Smoke on two units (23:00Z, 2 workers): #4149 (gold `pause`) → `pause` delivered, #5139 (gold `relancer`, read `attente` by y in 5 of 6 passes) → `demande us` → `relancer` delivered. Both right. A 2-unit smoke proves the runner works, nothing about the arm; the two full greedy passes on BL-24 are in the queued battery.
+
+## C3: the third blind corpus (design and gold, frozen before any model call on it)
+
+The first two corpora are the 43 calibration units (`jsboige/vllm`, `vllm-project/vllm`) and the 12-unit out-of-sample probe (`jsboige/roo-extensions`, where v11.1 lost every gate). BL-24 is in sample for v14. C3 is a repository this record had never read: **`jsboige/Maintenance`**.
+
+- **Census** (22:36Z): 268 open artifacts, **250 dormant** (updated ≤ 2026-12-05T22:30Z) = 240 issues + 10 PRs. Comment histogram: 0–9 comments 216 (61 with none), 10–19: 28, 20–29: 4, 30s: 1, 50s: 1.
+- **Stratified seeded sample, stated before collecting**: stratum A (≤ 9 comments) 16 units, stratum B (≥ 10) 8 units, seed 20261207, per-stratum sort by number. Frozen: **24 units, 210 comments, 0 reviews**, dumps 498 KB. A: 13, 49, 51, 61, 77, 79, 86, 210, 221, 237, 429, 437, 463, 482, 532, 547. B: 6, 26, 40, 60, 66, 75, 93, 100.
+- **Gold written blind by four independent `sol` readers** (57–105 s each), given only the dumped threads and the rule text — no harness, no answers (none existed), no record. Verified mechanically against the frozen source: **24/24 quotes verbatim, 0 problem**, ids complete, vocabularies in range. Decisions: **relancer 20, pause 2 (#40, #61), registre 2 (#51, #79)**; confidence high 15 / medium 2 / **low 7**. By stratum: A relancer 13, registre 2, pause 1; B relancer 7, pause 1.
+- **Disclosure**: the fourth reader's brief carried one extra sentence restating the rule for 0-comment artifacts (the body is the whole thread); the other three did not.
+- **The constant-« relancer » baseline on C3 is 20/24 = 83.3 %** — above the 80 % agreement bar. So gate 2 alone cannot distinguish a harness from the trivial rule there; the informative measures are gate 1 on the four non-`relancer` units (#40, #61, #51, #79), agreement against 83.3 %, and the per-stratum split (A is 81 % trivially right; B is where a reader earns something).
+- **Protocol**: freeze z on BL first, then run X, Y, Z on C3 in greedy once each (`--now 2026-12-07T22:30:00Z`, one repair ask, 4 workers), then Y and Z sampled at s43. Look at C3 per-unit results only once the three greedy passes are run.
+
 ### State
 
 **S1 is not bound.** One greedy pass is above the baseline and below the 80 % and 50 % bars, on the corpus this design was derived from. **BL-24 is in sample from here**; a third blind corpus is required before any deliverability claim.
@@ -719,4 +780,4 @@ python -I myia_vllm/_iteration_log/harness_s1_po2026/end_run.py myia_vllm/script
     score <results.jsonl> --gold <gold.jsonl>
 ```
 
-No test covers this runner: it is an experiment, kept so that the measurements can be replayed. It moves into `s1_stagnation.py`, with tests, only if it wins out of sample. The file also carries arm `y`, the changes the six errors above ask for; it has no measured result at this commit.
+No test covers this runner: it is an experiment, kept so that the measurements can be replayed. It moves into `s1_stagnation.py`, with tests, only if it wins out of sample. The file also carries arm `y`, whose measurements are above.
