@@ -1822,6 +1822,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         client_index: int = 0,
         renderer: BaseRenderer | None = None,
     ):
+        if (policy := vllm_config.parallel_config.data_parallel_lb_policy) != "load":
+            raise ValueError(
+                f"--data-parallel-lb-policy {policy} is implemented only by "
+                "the Rust frontend (VLLM_USE_RUST_FRONTEND=1)."
+            )
         self.client_count = client_count
 
         # To route aborts to the correct engine.

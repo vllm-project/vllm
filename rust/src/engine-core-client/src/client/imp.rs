@@ -17,6 +17,8 @@ use tracing::{debug, info, trace, warn};
 use vllm_metrics::{LoraInfoExporter, METRICS};
 use zeromq::RouterSendHalf;
 
+use crate::client::DataParallelLbPolicy;
+use crate::client::dp_affinity::{AffinityKeys, BLOCK_TOKENS, MmItem, prompt_keys};
 use crate::client::health::HealthProbes;
 use crate::client::readiness::{Readiness, RecheckGuard};
 use crate::client::state::{
@@ -57,6 +59,8 @@ pub(crate) struct ClientInner {
     scheduler_stats_recorder: Option<SchedulerStatsRecorder>,
     iteration_metrics: BTreeMap<u32, IterationMetricHandles>,
     request_reg: Mutex<RequestRegistry>,
+    /// Requests are routed by prefix affinity, so their keys are computed.
+    prefix_affinity: bool,
     utility_reg: Mutex<UtilityRegistry>,
     health_error: ArcSwapOption<Error>,
     health_tx: watch::Sender<bool>,
@@ -79,6 +83,7 @@ impl ClientInner {
         model_name: String,
         client_index: u32,
         engine_stats_enabled: bool,
+        data_parallel_lb_policy: DataParallelLbPolicy,
         engines: &[ConnectedEngine],
     ) -> Self {
         let scheduler_stats_recorder = engine_stats_enabled
@@ -94,6 +99,11 @@ impl ClientInner {
         // Every engine reports the same `max_loras`, validated before the
         // client is built.
         let max_loras = engines[0].ready_response.max_loras;
+        let request_reg = match data_parallel_lb_policy {
+            DataParallelLbPolicy::Load => RequestRegistry::new(engines),
+            DataParallelLbPolicy::PrefixAffinity => RequestRegistry::with_affinity(engines, true),
+        };
+        let prefix_affinity = request_reg.routes_by_prefix_affinity();
         Self {
             input_send,
             handle,
@@ -105,7 +115,8 @@ impl ClientInner {
             max_loras,
             scheduler_stats_recorder,
             iteration_metrics,
-            request_reg: Mutex::new(RequestRegistry::new(engines)),
+            request_reg: Mutex::new(request_reg),
+            prefix_affinity,
             utility_reg: Mutex::new(UtilityRegistry::default()),
             health_error: ArcSwapOption::empty(),
             health_tx: watch::Sender::new(true),
@@ -128,12 +139,53 @@ impl ClientInner {
         }
     }
 
+    /// The prefix-affinity routing keys of a request (its prompt's block
+    /// hashes, salted by its cache salt and LoRA, with the hashes of its
+    /// multimodal items in the blocks their placeholders cover, and how much
+    /// of the prompt the engine may read from its prefix cache), or `None`
+    /// when the frontend balances by load only. Hashes the whole prompt, so
+    /// call it before taking a lock.
+    pub fn affinity_keys(&self, req: &EngineCoreRequest) -> Option<AffinityKeys> {
+        if !self.prefix_affinity {
+            return None;
+        }
+        let tokens = (req.prompt_token_ids.as_ref())
+            .and_then(|ids| ids.to_u32_vec())
+            .unwrap_or_default();
+        let cache_salt = req.cache_salt.as_deref().unwrap_or_default();
+        let lora_name = req.lora_request.as_ref().map_or("", |lora| lora.lora_name.as_str());
+        let salt: [&[u8]; 2] = [cache_salt.as_bytes(), lora_name.as_bytes()];
+        let mm: Vec<MmItem<'_>> = (req.mm_features.iter().flatten())
+            .map(|feature| MmItem {
+                hash: feature.identifier.as_bytes(),
+                offset: feature.mm_position.offset,
+                length: feature.mm_position.length,
+            })
+            .collect();
+        let prefix_cache_hit_limit = prefix_cache_hit_limit(req);
+        if mm.iter().any(|item| item.hash.is_empty()) {
+            // Without an item's hash, prompts with different images would get
+            // the same keys: no keys, so the request is placed as new.
+            return Some(AffinityKeys {
+                keys: Vec::new(),
+                prompt_tokens: tokens.len() as u64,
+                prefix_cache_hit_limit,
+            });
+        }
+        Some(AffinityKeys {
+            prefix_cache_hit_limit,
+            ..prompt_keys(&tokens, &salt, &mm, BLOCK_TOKENS)
+        })
+    }
+
     /// Register a newly added request. Return the selected engine id and the
     /// per-request output channel bound to its `request_id`.
     ///
     /// When `data_parallel_rank` is provided, the request is routed to that
     /// specific engine rank, bypassing load balancing. `lora_name` is the
     /// request's LoRA adapter, tracked for `vllm:lora_requests_info`.
+    /// `affinity_keys` (from [`Self::affinity_keys`]) route it by prefix
+    /// affinity when that policy is on.
     pub fn register_request(
         &self,
         request_id: String,
@@ -141,16 +193,18 @@ impl ClientInner {
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
         observer: Option<Box<dyn RequestObserver>>,
+        affinity_keys: Option<AffinityKeys>,
     ) -> Result<(EngineId, OutputReceiver)> {
         let mut registry = self.request_reg.lock();
         if registry.is_closed() {
             return Err(self.closed_error());
         }
-        let registered = registry.register(
+        let registered = registry.register_routed(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
+            affinity_keys,
         )?;
         if let Some(observer) = observer {
             registry.observe(&request_id, observer);
@@ -533,6 +587,25 @@ impl ClientInner {
     }
 }
 
+/// Leading prompt tokens the engine may read from its prefix cache for `req`
+/// (`None` = no limit); pooling params are opaque here, so pooling reads none.
+/// Mirrors `Request.get_prefix_cache_hit_limit` in `vllm/v1/request.py`.
+fn prefix_cache_hit_limit(req: &EngineCoreRequest) -> Option<u64> {
+    let Some(params) = &req.sampling_params else {
+        return req.pooling_params.as_ref().map(|_| 0);
+    };
+    let scores_prompt =
+        params.prompt_logprobs.is_some() || params.prompt_logprob_token_ids.is_some();
+    // Unset, it defaults as the engine's `SamplingParams` does on decode.
+    if params.skip_reading_prefix_cache.unwrap_or(scores_prompt) {
+        Some(0)
+    } else if scores_prompt {
+        Some(params.prompt_logprob_start.map_or(0, u64::from))
+    } else {
+        None
+    }
+}
+
 /// Background loop that listens for request IDs to abort and sends abort
 /// messages to the engine. This is used to implement the auto-abort behavior
 /// when a request stream is dropped without being properly terminated.
@@ -714,7 +787,9 @@ mod tests {
     use super::*;
     use crate::client::output_channel::output_channel;
     use crate::mock_engine::default_ready_response;
+    use crate::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
     use crate::protocol::sampling::EngineCoreSamplingParams;
+    use crate::protocol::tensor::WireNdArray;
 
     async fn test_inner() -> ClientInner {
         let mut socket = RouterSocket::new();
@@ -726,11 +801,167 @@ mod tests {
             "test-model".to_string(),
             0,
             true,
+            DataParallelLbPolicy::Load,
             &[ConnectedEngine {
                 engine_id: EngineId::from(b"engine-0"),
                 ready_response: default_ready_response(),
             }],
         )
+    }
+
+    /// A client of two engines balancing with `policy`.
+    async fn two_engine_inner(policy: DataParallelLbPolicy) -> ClientInner {
+        let mut socket = RouterSocket::new();
+        socket.bind("tcp://127.0.0.1:0").await.unwrap();
+        let (send, _) = socket.split();
+        let engines: Vec<ConnectedEngine> = (0..2u16)
+            .map(|rank| ConnectedEngine {
+                engine_id: EngineId::from_engine_index(rank),
+                ready_response: default_ready_response(),
+            })
+            .collect();
+        ClientInner::new(
+            send,
+            Handle::current(),
+            "test-model".to_string(),
+            0,
+            true,
+            policy,
+            &engines,
+        )
+    }
+
+    /// Prompt of `len` tokens of `session`: a unique first token, then
+    /// content that later turns extend.
+    fn turn(request_id: &str, session: u32, len: u32) -> EngineCoreRequest {
+        let tokens: Vec<u32> = (0..len)
+            .map(|i| {
+                if i == 0 {
+                    1_000_000 + session
+                } else {
+                    (i * 7919 + session) % 150_000
+                }
+            })
+            .collect();
+        EngineCoreRequest {
+            request_id: request_id.to_string(),
+            prompt_token_ids: Some(tokens.into()),
+            sampling_params: Some(EngineCoreSamplingParams::for_test()),
+            ..Default::default()
+        }
+    }
+
+    /// `req` with one image of hash `identifier` whose placeholder tokens
+    /// take prompt positions `offset..offset + length`.
+    fn with_image(
+        mut req: EngineCoreRequest,
+        identifier: &str,
+        offset: usize,
+        length: usize,
+    ) -> EngineCoreRequest {
+        req.mm_features = Some(vec![MmFeatureSpec {
+            data: None,
+            modality: MmModality::Image,
+            identifier: identifier.to_string(),
+            mm_position: PlaceholderRange {
+                offset,
+                length,
+                is_embed: None,
+            },
+            mm_hash: None,
+            is_metadata_only: false,
+        }]);
+        req
+    }
+
+    #[tokio::test]
+    async fn prefix_affinity_keys_come_from_the_request() {
+        // Load balancing computes no keys.
+        let load = two_engine_inner(DataParallelLbPolicy::Load).await;
+        assert_eq!(load.affinity_keys(&turn("t", 1, 600)), None);
+        let inner = two_engine_inner(DataParallelLbPolicy::PrefixAffinity).await;
+        // The prompt's blocks, seeded with the cache salt and LoRA name.
+        let text = turn("t", 1, 600);
+        let tokens = text.prompt_token_ids.as_ref().unwrap().to_u32_vec().unwrap();
+        let text_keys = prompt_keys(&tokens, &[b"", b""], &[], BLOCK_TOKENS);
+        assert_eq!(inner.affinity_keys(&text), Some(text_keys.clone()));
+        let salted = EngineCoreRequest {
+            cache_salt: Some("salt".to_string()),
+            ..turn("s", 1, 600)
+        };
+        let salted_keys = prompt_keys(&tokens, &[b"salt", b""], &[], BLOCK_TOKENS);
+        assert_eq!(inner.affinity_keys(&salted), Some(salted_keys));
+        // Each image's hash and placeholder position: the same text and
+        // layout with two images share no key from the placeholder's block.
+        let a1 = with_image(turn("a1", 1, 600), "image-a", 16, 300);
+        let b1 = with_image(turn("b1", 1, 600), "image-b", 16, 300);
+        let image_a = MmItem {
+            hash: b"image-a",
+            offset: 16,
+            length: 300,
+        };
+        let keys_a = inner.affinity_keys(&a1).unwrap();
+        assert_eq!(
+            keys_a,
+            prompt_keys(&tokens, &[b"", b""], &[image_a], BLOCK_TOKENS)
+        );
+        let keys_b = inner.affinity_keys(&b1).unwrap();
+        assert_eq!((keys_a.keys.len(), keys_b.keys.len()), (2, 2));
+        assert!(keys_a.keys.iter().all(|k| !keys_b.keys.contains(k)));
+        assert!(keys_a.keys.iter().all(|k| !text_keys.keys.contains(k)));
+        // An item without a hash gives no keys: the request is placed as a
+        // new session.
+        let keys = inner.affinity_keys(&with_image(turn("c", 1, 600), "", 300, 100)).unwrap();
+        assert_eq!((keys.keys.len(), keys.prompt_tokens), (0, 600));
+        // The prefix-cache hit limit of the request.
+        let mut scored = turn("p", 1, 600);
+        let params = scored.sampling_params.as_mut().unwrap();
+        params.prompt_logprobs = Some(0);
+        params.prompt_logprob_start = Some(300);
+        params.skip_reading_prefix_cache = Some(false);
+        let limited = AffinityKeys {
+            prefix_cache_hit_limit: Some(300),
+            ..text_keys
+        };
+        assert_eq!(inner.affinity_keys(&scored), Some(limited));
+    }
+
+    #[test]
+    fn prefix_cache_hit_limit_follows_the_engine() {
+        // (prompt_logprobs, prompt_logprob_token_ids set, prompt_logprob_start,
+        // skip_reading_prefix_cache) -> limit. Prompt logprobs skip cache
+        // reads unless the request asks for them, and then read up to the
+        // first scored row.
+        let cases = [
+            (None, false, None, None, None),
+            (None, false, None, Some(true), Some(0)),
+            (None, false, None, Some(false), None),
+            (Some(0), false, None, None, Some(0)),
+            (None, true, None, None, Some(0)),
+            (Some(5), false, Some(300), None, Some(0)),
+            (Some(5), false, Some(300), Some(false), Some(300)),
+            (Some(5), false, None, Some(false), Some(0)),
+        ];
+        for (logprobs, token_ids, start, skip, want) in cases {
+            let mut params = EngineCoreSamplingParams::for_test();
+            params.prompt_logprobs = logprobs;
+            params.prompt_logprob_token_ids =
+                token_ids.then(|| WireNdArray::from_i32(vec![1, 1], vec![5]).unwrap());
+            params.prompt_logprob_start = start;
+            params.skip_reading_prefix_cache = skip;
+            let req = EngineCoreRequest {
+                sampling_params: Some(params),
+                ..Default::default()
+            };
+            let case = (logprobs, token_ids, start, skip);
+            assert_eq!(prefix_cache_hit_limit(&req), want, "{case:?}");
+        }
+        assert_eq!(prefix_cache_hit_limit(&EngineCoreRequest::default()), None);
+        let pooling = EngineCoreRequest {
+            pooling_params: Some(rmpv::Value::Map(Vec::new())),
+            ..Default::default()
+        };
+        assert_eq!(prefix_cache_hit_limit(&pooling), Some(0));
     }
 
     #[test]
@@ -752,6 +983,7 @@ mod tests {
                 "test-model".to_string(),
                 0,
                 false,
+                DataParallelLbPolicy::Load,
                 &[ConnectedEngine {
                     engine_id: engine_id.clone(),
                     ready_response: default_ready_response(),

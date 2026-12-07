@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use itertools::Itertools;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::task::AbortOnDropHandle;
@@ -29,6 +29,7 @@ use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
+mod dp_affinity;
 mod health;
 pub(crate) mod imp;
 mod output_channel;
@@ -120,6 +121,15 @@ impl TransportMode {
         }
     }
 
+    /// Return the number of engines this frontend connects to.
+    pub fn engine_count(&self) -> usize {
+        match self {
+            Self::HandshakeOwner { engine_count, .. } | Self::Bootstrapped { engine_count, .. } => {
+                *engine_count
+            }
+        }
+    }
+
     /// Validate the transport topology before opening any sockets.
     pub fn validate(&self) -> Result<()> {
         let data_parallel_size = self.data_parallel_size();
@@ -179,6 +189,20 @@ pub enum CoordinatorMode {
     External { address: String },
 }
 
+/// How the frontend spreads requests that carry no explicit data-parallel
+/// rank over the engines (`--data-parallel-lb-policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DataParallelLbPolicy {
+    /// The least-loaded engine.
+    #[default]
+    Load,
+    /// A request that continues a prompt prefix goes to the engine that was
+    /// sent that prefix, unless that engine is overloaded; other requests go
+    /// to the engine with the fewest requests in flight.
+    PrefixAffinity,
+}
+
 /// Configuration for connecting a Rust frontend client to an already running
 /// Python `EngineCoreProc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +225,9 @@ pub struct EngineCoreClientConfig {
     /// handshake under [`TransportMode::HandshakeOwner`], so it publishes KV
     /// events to this frontend.
     pub assign_kv_event_addresses: bool,
+    /// How requests without an explicit data-parallel rank are spread over
+    /// the engines.
+    pub data_parallel_lb_policy: DataParallelLbPolicy,
 }
 
 impl EngineCoreClientConfig {
@@ -223,12 +250,26 @@ impl EngineCoreClientConfig {
             client_index: 0,
             engine_stats_enabled: true,
             assign_kv_event_addresses: false,
+            data_parallel_lb_policy: DataParallelLbPolicy::Load,
         }
     }
 
     /// Validate the client topology before opening any transport sockets.
     pub fn validate(&self) -> Result<()> {
-        self.transport_mode.validate()
+        self.transport_mode.validate()?;
+        // Prefix affinity tracks engines in a 64-bit mask; refuse more rather
+        // than balance by load in its place.
+        let engine_count = self.transport_mode.engine_count();
+        if self.data_parallel_lb_policy == DataParallelLbPolicy::PrefixAffinity
+            && engine_count > dp_affinity::MAX_ENGINES
+        {
+            bail_invalid_client_config!(
+                "--data-parallel-lb-policy prefix-affinity supports at most {} engines per \
+                 frontend, but this frontend connects to {engine_count} engines",
+                dp_affinity::MAX_ENGINES
+            );
+        }
+        Ok(())
     }
 
     /// Set the model name used by frontend-side metrics and diagnostics.
@@ -447,6 +488,7 @@ impl EngineCoreClient {
             config.model_name.clone(),
             config.client_index,
             config.engine_stats_enabled,
+            config.data_parallel_lb_policy,
             &engines,
         ));
         let input_watch_task =
@@ -816,12 +858,16 @@ impl EngineCoreClient {
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
+        // `--data-parallel-lb-policy prefix-affinity`: hash the prompt here,
+        // before the request registry's lock is taken.
+        let affinity_keys = self.inner.affinity_keys(&req);
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
             observer,
+            affinity_keys,
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.

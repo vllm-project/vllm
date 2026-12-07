@@ -51,8 +51,8 @@ use crate::test_utils::{
 };
 use crate::transport::ConnectedEngine;
 use crate::{
-    CoordinatorMode, ENGINE_CORE_DEAD_SENTINEL, EngineCoreClient, EngineCoreClientConfig, EngineId,
-    Error, TransportMode,
+    CoordinatorMode, DataParallelLbPolicy, ENGINE_CORE_DEAD_SENTINEL, EngineCoreClient,
+    EngineCoreClientConfig, EngineId, Error, TransportMode,
 };
 
 static TRACING: Once = Once::new();
@@ -340,6 +340,7 @@ fn handshake_test_config(
         client_index,
         engine_stats_enabled: true,
         assign_kv_event_addresses: false,
+        data_parallel_lb_policy: Default::default(),
     }
 }
 
@@ -372,6 +373,7 @@ fn bootstrapped_test_config(
         client_index,
         engine_stats_enabled: true,
         assign_kv_event_addresses: false,
+        data_parallel_lb_policy: Default::default(),
     }
 }
 
@@ -426,6 +428,7 @@ fn client_config_validates_bootstrapped_dp_range() {
         client_index: 0,
         engine_stats_enabled: true,
         assign_kv_event_addresses: false,
+        data_parallel_lb_policy: Default::default(),
     };
     config.validate().expect("frontend may own a subset of global DP ranks");
 
@@ -441,6 +444,36 @@ fn client_config_validates_bootstrapped_dp_range() {
         "invalid engine-core client configuration: connected engine range [1, 3) exceeds data parallel size (2)"
     ]]
     .assert_eq(&error.to_string());
+}
+
+#[test]
+fn client_config_refuses_prefix_affinity_over_64_engines() {
+    let config = |engine_count, data_parallel_lb_policy| EngineCoreClientConfig {
+        transport_mode: TransportMode::Bootstrapped {
+            input_listener_fd: -1,
+            output_listener_fd: -1,
+            engine_start_index: 0,
+            engine_count,
+            data_parallel_size: engine_count,
+            ready_timeout: Duration::from_secs(1),
+        },
+        coordinator_mode: None,
+        model_name: "test-model".to_string(),
+        client_index: 0,
+        engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
+        data_parallel_lb_policy,
+    };
+    (config(64, DataParallelLbPolicy::PrefixAffinity).validate())
+        .expect("prefix affinity routes up to 64 engines");
+    (config(65, DataParallelLbPolicy::Load).validate())
+        .expect("load balancing has no engine limit");
+    let error = (config(65, DataParallelLbPolicy::PrefixAffinity).validate())
+        .expect_err("prefix affinity with 65 engines must fail at startup");
+    expect_test::expect![[
+        "invalid engine-core client configuration: --data-parallel-lb-policy prefix-affinity supports at most 64 engines per frontend, but this frontend connects to 65 engines"
+    ]]
+    .assert_eq(&error.to_report_string());
 }
 
 #[test]

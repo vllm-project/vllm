@@ -20,7 +20,9 @@ use vllm_chat::{
 };
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
+use vllm_engine_core_client::{
+    CoordinatorMode as EngineCoreCoordinatorMode, DataParallelLbPolicy, TransportMode,
+};
 use vllm_llm::AdmissionLimits;
 use vllm_metrics::CustomHistogramBuckets;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
@@ -501,6 +503,9 @@ pub struct EngineCoreConfig {
     /// Profiler mode that registers `/start_profile` and `/stop_profile`
     /// routes when present.
     pub profiler: Option<String>,
+    /// How requests without an explicit data-parallel rank are spread over
+    /// the engines.
+    pub data_parallel_lb_policy: DataParallelLbPolicy,
 }
 
 impl ServerConfig {

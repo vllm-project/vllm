@@ -19,8 +19,8 @@ use vllm_text::backend::hf::{HfToken, ModelSource};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 use super::{
-    ArgsJsonError, BenchCommand, Cli, Command, DtypeArg, FrontendConfig, LogStatsInterval,
-    ServeArgs, SharedRuntimeArgs, parse_int_flag, parse_runtime_args_json,
+    ArgsJsonError, BenchCommand, Cli, Command, DataParallelLbPolicyArg, DtypeArg, FrontendConfig,
+    LogStatsInterval, ServeArgs, SharedRuntimeArgs, parse_int_flag, parse_runtime_args_json,
 };
 
 use super::MmProcessorCacheType;
@@ -399,6 +399,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        data_parallel_lb_policy: Load,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
@@ -1460,6 +1461,29 @@ fn args_json_reads_env_only_settings() {
     // Inside a flattened group such as `ModelArgs`, the field is named too.
     expect!["--hf-token: hf_token=false is not supported"]
         .assert_eq(&parse(r#","hf_token":false"#).unwrap_err());
+}
+
+#[test]
+fn data_parallel_lb_policy_from_args_json_and_cli() {
+    let json = r#"{"model_tag":"Qwen/Qwen3-0.6B","data_parallel_lb_policy":"prefix-affinity"}"#;
+    assert_eq!(
+        parse_runtime_args_json(json).unwrap().data_parallel_lb_policy,
+        DataParallelLbPolicyArg::PrefixAffinity
+    );
+    let serve = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--data-parallel-lb-policy",
+        "prefix-affinity",
+    ]);
+    let Command::Serve(args) = serve.unwrap().command else {
+        panic!("expected serve args");
+    };
+    assert_eq!(
+        args.runtime.data_parallel_lb_policy,
+        DataParallelLbPolicyArg::PrefixAffinity
+    );
 }
 
 /// `--log-error-stack` falls back to `VLLM_SERVER_DEV_MODE`. Python leaves the
@@ -4302,6 +4326,7 @@ fn serve_args_accept_handshake_aliases() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        data_parallel_lb_policy: Load,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
@@ -4676,6 +4701,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 disable_request_id_randomization: false,
                 manages_engine: true,
                 profiler: None,
+                data_parallel_lb_policy: Load,
             },
         }
     "#]]
@@ -4834,6 +4860,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 disable_request_id_randomization: false,
                 manages_engine: true,
                 profiler: None,
+                data_parallel_lb_policy: Load,
             },
         }
     "#]]
@@ -5102,6 +5129,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 disable_request_id_randomization: false,
                 manages_engine: false,
                 profiler: None,
+                data_parallel_lb_policy: Load,
             },
         }
     "#]]

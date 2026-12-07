@@ -117,6 +117,7 @@ async fn main() -> Result<()> {
         disable_request_id_randomization: false,
         manages_engine: false,
         profiler: None,
+        data_parallel_lb_policy: Default::default(),
     };
 
     let bind_address = format!("127.0.0.1:{port}");
