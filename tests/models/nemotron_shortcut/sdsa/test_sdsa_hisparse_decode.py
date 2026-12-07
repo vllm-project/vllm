@@ -19,6 +19,7 @@ from vllm.forward_context import set_forward_context
 from vllm.models.nemotron_shortcut.nvidia.sdsa import SdsaConfig
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE
 from vllm.utils.math_utils import cdiv
+from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.runtime import _has_hisparse_ops
 
 from .test_sdsa_backend import (  # noqa: F401  (tp_group is an autouse fixture)
@@ -38,6 +39,19 @@ pytestmark = [
 
 NUM_REQUESTS = 3
 ROW_WIDTH = 2 * HEAD
+
+
+@pytest.fixture(autouse=True)
+def _device_shared_memory_limit(monkeypatch):
+    """Read the shared-memory limit from the device properties. vLLM's
+    `get_device_attribute` caches the first attribute it is asked for whatever
+    the attribute, so an earlier test in the process can leave it returning
+    another attribute (the SM count) and fail the HiSparse residency check."""
+    if torch.cuda.is_available():
+        limit = torch.cuda.get_device_properties(0).shared_memory_per_block_optin
+        monkeypatch.setattr(
+            hisparse_runtime, "get_max_shared_memory_bytes", lambda gpu=0: limit
+        )
 
 
 class HiSparseSdsaFixture(SdsaFixture):
