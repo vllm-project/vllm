@@ -24,7 +24,14 @@ RoPE, stay stock.
 | `attention.py` | The attention layer and its SWA metadata backend |
 | `indexer.py` | The indexer layer with length-bounded candidate selection |
 
-This module holds only the platform predicate, so that the model's attention
+The package is opt-in (`--monokernel`, that is
+`additional_config={"decode_backend": "latency_specialized"}`) and serves the
+deployment it was validated on: one node of eight H100s at TP8 with DSpark.
+`specialized_decode_config` refuses any other at startup, naming what is
+missing. Without the option an SM90 GPU runs the stock path, with FlashMLA's
+decode.
+
+This module holds only the platform predicates, so that the model's attention
 selection can ask for this path without importing CuTe DSL.
 """
 
@@ -34,9 +41,21 @@ from vllm.platforms import current_platform
 HOPPER_CAPABILITY = 90
 
 
-def is_hopper() -> bool:
-    """Whether the current device is an SM90 GPU."""
+def on_sm90() -> bool:
+    """Whether the current device is an SM90 GPU, which this package's
+    kernels target."""
     if not current_platform.is_cuda():
         return False
     capability = current_platform.get_device_capability()
     return capability is not None and capability.to_int() == HOPPER_CAPABILITY
+
+
+def is_hopper() -> bool:
+    """Whether DeepSeek-V4.1 runs through this package: on an SM90 GPU, once
+    `specialized_decode_config` has accepted the deployment."""
+    if not on_sm90():
+        return False
+    # Imported here: the parent package may still be initializing.
+    from .. import platform_decode_enabled
+
+    return platform_decode_enabled()

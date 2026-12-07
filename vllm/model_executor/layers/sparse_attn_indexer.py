@@ -4,7 +4,7 @@
 
 import math
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -1381,6 +1381,10 @@ class SparseAttnIndexer(CustomOp):
     `custom_ops` in `CompilationConfig` to enable the platform specific path.
     """
 
+    # Whether the CUDA op needs DeepGEMM. A subclass whose op brings its own
+    # logits kernels sets it to False.
+    requires_deep_gemm: ClassVar[bool] = True
+
     def __init__(
         self,
         k_cache,
@@ -1459,7 +1463,11 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
+        if (
+            self.requires_deep_gemm
+            and current_platform.is_cuda()
+            and not has_deep_gemm()
+        ):
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
                 "the current vLLM environment."

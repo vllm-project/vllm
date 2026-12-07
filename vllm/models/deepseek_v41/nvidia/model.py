@@ -229,9 +229,10 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     The generic CUDA backend selector does not instantiate DSv4 layers directly,
     so map generic sparse-MLA choices to the DSv4-specialized attention class.
     Without an explicit backend: SM12 takes FlashInfer, SM100 takes mega
-    attention where the topology allows it, SM90 takes the FlashMLA layer
-    with CuTe DSL decode attention, and everything else keeps the FlashMLA
-    path.
+    attention where the topology allows it, and everything else keeps the
+    FlashMLA path. The specialized decode on SM80 and SM90 (`is_ampere`,
+    `is_hopper`) takes its own layers: SM80's sparse-MLA kernels, and on SM90
+    the FlashMLA layer with CuTe DSL decode attention.
     """
     backend = vllm_config.attention_config.backend
     if is_ampere():

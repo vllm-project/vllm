@@ -3,17 +3,18 @@
 """DeepSeek-V4.1 quantization methods on NVIDIA GPUs before SM100.
 
 `DeepseekV4FP8Config` asks this module, on CUDA only, for the methods of
-the MXFP8 linear layers and of the MXFP4 routed experts:
+the MXFP8 linear layers and of the MXFP4 routed experts. With the specialized
+decode on A100 (SM80) and H100 (SM90) (`is_ampere`, `is_hopper`):
 
-- On A100 (SM80) and H100 (SM90, except at TP1) the MXFP8 linear layers run
-  as BF16 GEMMs on weights dequantized once at load, and decode steps of a few
-  rows on an FP8 GEMV kernel that reads a packed copy of the FP8 weights.
-- On A100 and H100 the Marlin MXFP4 experts pad the per-rank intermediate
-  size to a multiple of 64 instead of 128, and leave their top-k reduction to
-  the next mHC boundary. vLLM picks the experts' backend: Marlin on A100,
-  Humming on H100 unless `--moe-backend marlin` is given.
+- The MXFP8 linear layers run as BF16 GEMMs on weights dequantized once at
+  load, and decode steps of a few rows on an FP8 GEMV kernel that reads a
+  packed copy of the FP8 weights.
+- The Marlin MXFP4 experts pad the per-rank intermediate size to a multiple
+  of 64 instead of 128, and leave their top-k reduction to the next mHC
+  boundary. vLLM picks the experts' backend: Marlin on A100, Humming on H100
+  unless `--moe-backend marlin` is given.
 
-Every other GPU gets the stock methods.
+Every other deployment gets the stock methods.
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     MarlinExperts,
@@ -37,8 +37,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
-from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
+
+from .specialized_decode.ampere import is_ampere
+from .specialized_decode.hopper import is_hopper
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
@@ -53,18 +55,14 @@ logger = init_logger(__name__)
 
 
 def mxfp8_linear_as_bf16() -> bool:
-    """Whether the MXFP8 linear layers run as BF16 GEMMs: on A100 (SM80) and
-    H100 (SM90), whose MXFP8 kernels (Marlin, Humming) are slower than cuBLAS
-    on the weights dequantized once at load at decode sizes. SM80 always does
-    (its attention reads the BF16 `wo_a` weight); SM90 only when no MXFP8
-    linear backend is requested explicitly and not at TP1, where every rank
-    holds whole dense layers and the BF16 copy and the GEMV's packed copy cost
-    12.4 GiB per GPU for DeepSeek-V4.1-Flash, against about 1% of decode time."""
-    if current_platform.is_device_capability(80):
+    """Whether the MXFP8 linear layers run as BF16 GEMMs: with the specialized
+    decode on A100 (SM80) and H100 (SM90), whose MXFP8 kernels (Marlin,
+    Humming) are slower than cuBLAS on the weights dequantized once at load at
+    decode sizes. SM80 always does (its attention reads the BF16 `wo_a`
+    weight); SM90 only when no MXFP8 linear backend is requested explicitly."""
+    if is_ampere():
         return True
-    if not current_platform.is_device_capability(90):
-        return False
-    if get_tensor_model_parallel_world_size() == 1:
+    if not is_hopper():
         return False
     kernel_config = get_current_vllm_config().kernel_config
     overrides = kernel_config.linear_backend_per_quant or {}
@@ -347,10 +345,7 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe, activation_key=activation_key)
-        if (
-            current_platform.is_device_capability(90)
-            or current_platform.is_device_capability(80)
-        ) and self.experts_cls is MarlinExperts:
+        if (is_ampere() or is_hopper()) and self.experts_cls is MarlinExperts:
             # SM90 fuses the TP all-reduce into the mHC boundaries and SM80
             # reduces at them with its own kernel; both can take the top-k
             # reduction too.
@@ -375,12 +370,7 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
 
 def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     """The method of the MXFP4 routed experts: `MarlinMxfp4MoEMethod`
-    on A100 (SM80) and H100 (SM90), the stock method elsewhere, with the
-    checkpoint's MXFP8 activation."""
-    method_cls = (
-        MarlinMxfp4MoEMethod
-        if current_platform.is_device_capability(80)
-        or current_platform.is_device_capability(90)
-        else Mxfp4MoEMethod
-    )
+    with the specialized decode on A100 (SM80) and H100 (SM90), the stock
+    method elsewhere, with the checkpoint's MXFP8 activation."""
+    method_cls = MarlinMxfp4MoEMethod if is_ampere() or is_hopper() else Mxfp4MoEMethod
     return method_cls(moe, activation_key=kMxfp8Dynamic)
