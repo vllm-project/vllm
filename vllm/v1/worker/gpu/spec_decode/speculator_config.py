@@ -377,6 +377,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+    "solospec": _builtin("solospec.config", "SoloSpecSpeculatorConfig"),
 }
 
 # Combined checkpoints need a model-specific transform before the draft's

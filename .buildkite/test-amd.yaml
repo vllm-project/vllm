@@ -1574,6 +1574,7 @@ steps:
   - vllm/config/model.py
   - vllm/model_executor
   - vllm/models/deepseek_v32
+  - vllm/models/nemotron_h
   - vllm/preload/
   - tests/model_executor
   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
@@ -3708,8 +3709,7 @@ steps:
   - vllm/model_executor/models/utils.py
   - vllm/model_executor/models/qwen3_next.py
   - vllm/model_executor/models/qwen3_next_mtp.py
-  - vllm/model_executor/models/nemotron_h.py
-  - vllm/model_executor/models/nemotron_h_mtp.py
+  - vllm/models/nemotron_h/
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
