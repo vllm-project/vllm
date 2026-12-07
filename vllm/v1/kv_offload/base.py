@@ -154,6 +154,16 @@ class ReqContext:
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)
 
+    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
+        """Return the request's chunk keys ending at or before end_token, in order."""
+        positions = self._offload_key_positions
+        keys = (
+            key
+            for key, position in positions.items()
+            if end_token is None or position <= end_token
+        )
+        return sorted(keys, key=positions.__getitem__)
+
 
 class LookupResult(Enum):
     """Result of OffloadingManager.lookup()."""
