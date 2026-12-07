@@ -1407,6 +1407,24 @@ steps:
   - pytest -v -s tests/kernels/moe/test_triton_moe_no_act_mul.py
   - pytest -v -s tests/kernels/moe/test_triton_moe_ptpc_fp8.py
 
+- label: ":amd: (MI355) MoE Split AG/RS Overlap"
+  key: amd-moe-split-ag-rs-mi355
+  dind: false
+  device: mi355_2
+  timeout_in_minutes: 15
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/model_executor/layers/fused_moe/split_ag_rs.py
+  - vllm/model_executor/layers/fused_moe/modular_kernel.py
+  - vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py
+  - vllm/distributed/device_communicators/
+  - vllm/envs.py
+  - tests/kernels/moe/test_split_ag_rs_layout.py
+  commands:
+  - pytest -v -s tests/kernels/moe/test_split_ag_rs_layout.py
+
 - label: ":amd: (MI355 DPX) Kernels"
   key: amd-kernels-mi355
   automatic_shard: true

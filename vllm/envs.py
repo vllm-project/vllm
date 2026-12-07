@@ -155,6 +155,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_MOE_SPLIT_AG_RS: bool = False
+    VLLM_ROCM_MOE_SPLIT_AG_RS_CHUNKS: int = 2
+    VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS: int | None = None
     VLLM_ROCM_USE_AITER_MOE: bool = True
     VLLM_FP8_MOE_REQUANT: Literal["none", "mxfp4"] = "none"
     VLLM_FP8_MOE_REQUANT_ACT: Literal["a8w4", "a4w4", "a16w4"] = "a8w4"
@@ -1401,9 +1403,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ["a8w4", "a4w4", "a16w4"],
         case_sensitive=False,
     ),
-    # Pipeline two routed MoE slices in eligible eager DP/EP steps.
+    # Pipeline the routed MoE in slices in eligible eager DP/EP steps.
     "VLLM_ROCM_MOE_SPLIT_AG_RS": lambda: (
         os.getenv("VLLM_ROCM_MOE_SPLIT_AG_RS", "0").lower() in ("true", "1")
+    ),
+    # Number of slices for VLLM_ROCM_MOE_SPLIT_AG_RS (at least 2).
+    "VLLM_ROCM_MOE_SPLIT_AG_RS_CHUNKS": lambda: int(
+        os.getenv("VLLM_ROCM_MOE_SPLIT_AG_RS_CHUNKS", "2")
+    ),
+    # If set, VLLM_ROCM_MOE_SPLIT_AG_RS splits layers whose token count summed
+    # over the DP ranks is at least this, instead of the default 320 MiB
+    # gathered-input gate.
+    "VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS": lambda: maybe_convert_int(
+        os.getenv("VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS")
     ),
     "VLLM_ROCM_USE_AITER_MOE": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE", "True").lower() in ("true", "1")

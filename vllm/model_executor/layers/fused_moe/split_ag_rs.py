@@ -6,6 +6,7 @@ from functools import cache
 
 import torch
 
+import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group, get_ep_group
 from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
@@ -77,12 +78,15 @@ def _split(
     rank,
     sizes,
     comm_stream,
+    chunks=2,
 ):
     metadata = get_forward_context().dp_metadata
-    assert min(sizes) >= 2 and sizes[rank] == hidden.shape[0]
-    first = [n // 2 for n in sizes]
-    parts = (first, [n - n0 for n, n0 in zip(sizes, first)])
-    rows = (slice(0, first[rank]), slice(first[rank], None))
+    assert min(sizes) >= chunks and sizes[rank] == hidden.shape[0]
+    # Slice k of a rank with n rows holds rows [n * k // chunks, n * (k + 1) //
+    # chunks), so every rank derives every slice's sizes from `sizes`.
+    bounds = [[n * k // chunks for n in sizes] for k in range(chunks + 1)]
+    parts = [[b - a for a, b in zip(lo, hi)] for lo, hi in zip(bounds, bounds[1:])]
+    rows = [slice(lo[rank], hi[rank]) for lo, hi in zip(bounds, bounds[1:])]
     compute = torch.cuda.current_stream(hidden.device)
     comm = comm_stream
     output = hidden.new_empty(
@@ -103,7 +107,9 @@ def _split(
     def expert(i, prepared):
         q, scale, token_meta, gathered_ids, gathered_weights = prepared
         private = (
-            hidden.new_empty((sum(parts[0]), output.shape[-1])) if i == 0 else None
+            hidden.new_empty((sum(parts[i]), output.shape[-1]))
+            if i < chunks - 1
+            else None
         )
         with _piece_sizes(metadata, parts[i]):
             y = kernel._fused_experts(
@@ -122,8 +128,9 @@ def _split(
                 expert_tokens_meta=token_meta,
                 output_alias=private,
             )
-            # C1 may overwrite an internal workspace while R0 still reads it.
-            # R1 is joined on the compute stream before the caller can reuse it.
+            # C(i+1) may overwrite an internal workspace while R(i) still reads
+            # it. The last R is joined on the compute stream before the caller
+            # can reuse it.
             if private is not None and y.data_ptr() != private.data_ptr():
                 return y.clone()
             return y
@@ -143,17 +150,17 @@ def _split(
 
     comm.wait_stream(compute)
     try:
-        prepared0 = gather(0)
-        compute.wait_stream(comm)
-        prepared1 = gather(1)
-        result0 = expert(0, prepared0)
-        # G1 was submitted before this wait. C1 only needs G1, not R0.
-        compute.wait_stream(comm)
-        comm.wait_stream(compute)
-        scatter(0, prepared0, result0)
-        result1 = expert(1, prepared1)
-        comm.wait_stream(compute)
-        scatter(1, prepared1, result1)
+        prepared, gathered, results = [], [], []
+        for i in range(chunks):
+            prepared.append(gather(i))
+            gathered.append(torch.cuda.Event())
+            gathered[i].record(comm)
+        for i in range(chunks):
+            # C(i) only needs G(i), not R(i-1).
+            compute.wait_event(gathered[i])
+            results.append(expert(i, prepared[i]))
+            comm.wait_stream(compute)
+            scatter(i, prepared[i], results[i])
     except BaseException:
         # A partially submitted expert may still read comm-allocated inputs.
         comm.wait_stream(compute)
@@ -174,9 +181,11 @@ def _reserve_unsplit_workspace(
         manager.get_simultaneous(((rows, width), dtype))
 
 
-def _supports_layout(sizes, width, element_bytes):
-    if len(sizes) != 4 or min(sizes) < 2:
+def _supports_layout(sizes, width, element_bytes, chunks=2, min_tokens=None):
+    if len(sizes) < 2 or chunks < 2 or min(sizes) < chunks:
         return False
+    if min_tokens is not None:
+        return sum(sizes) >= min_tokens
     # Below 320 MiB the extra expert launches have not been validated.
     return sum(sizes) * width * element_bytes >= 320 * 1024**2
 
@@ -211,7 +220,14 @@ def try_split(
     ):
         return None
     sizes = ctx.dp_metadata.local_sizes
-    if not _supports_layout(sizes, hidden.shape[-1], hidden.element_size()):
+    chunks = envs.VLLM_ROCM_MOE_SPLIT_AG_RS_CHUNKS
+    if not _supports_layout(
+        sizes,
+        hidden.shape[-1],
+        hidden.element_size(),
+        chunks,
+        envs.VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS,
+    ):
         return None
     ep = get_ep_group()
     if not isinstance(
@@ -242,4 +258,5 @@ def try_split(
         dp.rank_in_group,
         sizes,
         _make_comm_stream(hidden.device),
+        chunks,
     )
