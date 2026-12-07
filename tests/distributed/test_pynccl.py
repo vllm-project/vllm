@@ -118,6 +118,16 @@ def stream_wrappers_worker_fn():
                     result = comm.all_reduce(tensor, stream=wrapper)
                     torch.testing.assert_close(result, torch.full_like(tensor, 3))
 
+        standalone_stream = torch.Stream(device=device)
+        assert comm._comm_for(standalone_stream) is comm.comm
+        comm.bind_stream(standalone_stream)
+        assert comm._comm_for(standalone_stream) is not comm.comm
+        tensor = torch.full((4,), comm.rank + 1, device=device)
+        standalone_stream.wait_stream(torch.accelerator.current_stream(device))
+        result = comm.all_reduce(tensor, stream=standalone_stream)
+        standalone_stream.synchronize()
+        torch.testing.assert_close(result, torch.full_like(tensor, 3))
+
         with pytest.raises(TypeError, match="Unsupported stream type"):
             comm.bind_stream(object())
 
@@ -129,6 +139,22 @@ def stream_wrappers_worker_fn():
         ):
             with pytest.raises(ValueError, match="does not match communicator device"):
                 comm.bind_stream(other_stream)
+
+        peer = 1 - comm.rank
+        sent = torch.full((4,), comm.rank + 1, device=device)
+        received = torch.zeros_like(sent)
+        ops = [
+            torch.distributed.P2POp(torch.distributed.isend, sent, peer),
+            torch.distributed.P2POp(torch.distributed.irecv, received, peer),
+        ]
+        with pytest.raises(TypeError, match="Unsupported stream type"):
+            comm.batch_isend_irecv(ops, stream=object())
+
+        # A leaked group would defer this batch and leave the receive buffer unchanged.
+        accel_stream = torch.accelerator.current_stream(device)
+        comm.batch_isend_irecv(ops, stream=accel_stream)
+        accel_stream.synchronize()
+        torch.testing.assert_close(received, torch.full_like(received, peer + 1))
     finally:
         comm.destroy()
 
@@ -495,39 +521,6 @@ def send_recv_worker_fn():
 )
 def test_pynccl_send_recv():
     distributed_run(send_recv_worker_fn, 2)
-
-
-@worker_fn_wrapper
-def batch_p2p_worker_fn():
-    world_group = get_world_group()
-    device = world_group.device
-    comm = PyNcclCommunicator(world_group.cpu_group, device=device)
-    try:
-        peer = 1 - comm.rank
-        sent = torch.full((4,), comm.rank + 1, device=device)
-        received = torch.zeros_like(sent)
-        ops = [
-            torch.distributed.P2POp(torch.distributed.isend, sent, peer),
-            torch.distributed.P2POp(torch.distributed.irecv, received, peer),
-        ]
-        with pytest.raises(TypeError, match="Unsupported stream type"):
-            comm.batch_isend_irecv(ops, stream=object())
-
-        # A leaked group would defer this batch and leave the receive buffer unchanged.
-        stream = torch.accelerator.current_stream(device)
-        comm.batch_isend_irecv(ops, stream=stream)
-        stream.synchronize()
-        torch.testing.assert_close(received, torch.full_like(received, peer + 1))
-    finally:
-        comm.destroy()
-
-
-@pytest.mark.skipif(
-    torch.accelerator.device_count() < 2,
-    reason="Need at least 2 CUDA GPUs to run the test.",
-)
-def test_pynccl_batch_rejects_invalid_stream_before_group():
-    distributed_run(batch_p2p_worker_fn, 2)
 
 
 @worker_fn_wrapper

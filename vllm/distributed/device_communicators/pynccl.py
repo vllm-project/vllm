@@ -275,23 +275,26 @@ class PyNcclCommunicator:
             self.disabled = True
 
     def _stream_handle(self, stream: torch.Stream) -> int:
-        if isinstance(stream, torch.Stream):
-            stream_device = stream.device
-            if stream_device != self.device:
-                raise ValueError(
-                    f"Stream device {stream_device} does not match "
-                    f"communicator device {self.device}"
-                )
-            handle = getattr(stream, "cuda_stream", None)
-            if handle is None:
-                handle = getattr(stream, "native_handle", None)
-            if handle is not None:
-                return int(handle)
-
-        raise TypeError(
-            f"Unsupported stream type: {type(stream)}. "
-            "Expected torch.cuda.Stream or torch.Stream."
-        )
+        if not isinstance(stream, torch.Stream):
+            raise TypeError(
+                f"Unsupported stream type: {type(stream)}. "
+                "Expected torch.cuda.Stream or torch.Stream."
+            )
+        stream_device = stream.device
+        if stream_device != self.device:
+            raise ValueError(
+                f"Stream device {stream_device} does not match "
+                f"communicator device {self.device}"
+            )
+        handle = getattr(stream, "cuda_stream", None)
+        if handle is None:
+            handle = getattr(stream, "native_handle", None)
+        if handle is None:
+            raise TypeError(
+                f"Unsupported stream type: {type(stream)}. "
+                "Expected torch.cuda.Stream or torch.Stream."
+            )
+        return handle
 
     def bind_stream(self, stream: torch.Stream) -> None:
         """Give the collectives issued on `stream` their own communicator, so
@@ -304,23 +307,25 @@ class PyNcclCommunicator:
         assert self.group is not None
         self._stream_comms[stream_handle] = PyNcclCommunicator(self.group, self.device)
 
-    def _comm_for(self, stream: torch.Stream | int) -> ncclComm_t:
-        handle = stream if type(stream) is int else self._stream_handle(stream)
-        stream_comm = self._stream_comms.get(handle)
+    def _comm_for(self, stream: torch.Stream) -> ncclComm_t:
+        handle = self._stream_handle(stream)
+        stream_comm = self._stream_comms.get(handle) if self._stream_comms else None
         return self.comm if stream_comm is None else stream_comm.comm
 
     def _resolve_stream(
         self, stream: torch.Stream | None
     ) -> tuple[ncclComm_t, cudaStream_t]:
         handle = self._stream_handle(current_stream() if stream is None else stream)
-        return self._comm_for(handle), cudaStream_t(handle)
+        stream_comm = self._stream_comms.get(handle) if self._stream_comms else None
+        comm = self.comm if stream_comm is None else stream_comm.comm
+        return comm, cudaStream_t(handle)
 
     def all_reduce(
         self,
         in_tensor: torch.Tensor,
         out_tensor: torch.Tensor = None,
         op: ReduceOp = ReduceOp.SUM,
-        stream=None,
+        stream: torch.Stream | None = None,
     ) -> torch.Tensor:
         if self.disabled:
             return None
@@ -332,10 +337,10 @@ class PyNcclCommunicator:
             f"but the input tensor is on {in_tensor.device}"
         )
 
+        comm, nccl_stream = self._resolve_stream(stream)
         if out_tensor is None:
             out_tensor = torch.empty_like(in_tensor)
 
-        comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclAllReduce(
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
@@ -348,7 +353,10 @@ class PyNcclCommunicator:
         return out_tensor
 
     def all_gather(
-        self, output_tensor: torch.Tensor, input_tensor: torch.Tensor, stream=None
+        self,
+        output_tensor: torch.Tensor,
+        input_tensor: torch.Tensor,
+        stream: torch.Stream | None = None,
     ):
         if self.disabled:
             return
@@ -374,7 +382,7 @@ class PyNcclCommunicator:
         output_tensor: torch.Tensor,
         input_tensor: torch.Tensor,
         sizes: list[int],
-        stream=None,
+        stream: torch.Stream | None = None,
     ):
         if self.disabled:
             return
@@ -408,7 +416,7 @@ class PyNcclCommunicator:
         output_tensor: torch.Tensor,
         input_tensor: torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
-        stream=None,
+        stream: torch.Stream | None = None,
     ):
         if self.disabled:
             return
@@ -436,7 +444,7 @@ class PyNcclCommunicator:
         input_tensor: torch.Tensor,
         sizes: list[int],
         op: ReduceOp = ReduceOp.SUM,
-        stream=None,
+        stream: torch.Stream | None = None,
     ):
         if self.disabled:
             return
@@ -471,7 +479,7 @@ class PyNcclCommunicator:
         input_tensor: torch.Tensor,
         root: int,
         op: ReduceOp = ReduceOp.SUM,
-        stream=None,
+        stream: torch.Stream | None = None,
     ):
         if self.disabled:
             return
@@ -497,7 +505,7 @@ class PyNcclCommunicator:
         input_tensor: torch.Tensor,
         sizes: list[int],
         root: int = 0,
-        stream=None,
+        stream: torch.Stream | None = None,
     ):
         if self.disabled:
             return
@@ -529,7 +537,7 @@ class PyNcclCommunicator:
         input_tensor: torch.Tensor,
         output_split_sizes: list[int],
         input_split_sizes: list[int],
-        stream=None,
+        stream: torch.Stream | None = None,
     ):
         """All-to-all along dim 0, like `torch.distributed.all_to_all_single`:
         the next `input_split_sizes[i]` rows of `input_tensor` go to rank i, and
@@ -604,7 +612,7 @@ class PyNcclCommunicator:
             nccl_stream,
         )
 
-    def send(self, tensor: torch.Tensor, dst: int, stream=None):
+    def send(self, tensor: torch.Tensor, dst: int, stream: torch.Stream | None = None):
         if self.disabled:
             return
         comm, nccl_stream = self._resolve_stream(stream)
@@ -639,13 +647,15 @@ class PyNcclCommunicator:
             nccl_stream,
         )
 
-    def recv(self, tensor: torch.Tensor, src: int, stream=None):
+    def recv(self, tensor: torch.Tensor, src: int, stream: torch.Stream | None = None):
         if self.disabled:
             return
         comm, nccl_stream = self._resolve_stream(stream)
         self._recv(tensor, src, comm, nccl_stream)
 
-    def broadcast(self, tensor: torch.Tensor, src: int, stream=None):
+    def broadcast(
+        self, tensor: torch.Tensor, src: int, stream: torch.Stream | None = None
+    ):
         if self.disabled:
             return
         assert tensor.device == self.device, (
@@ -715,7 +725,7 @@ class PyNcclCommunicator:
         self.nccl.ncclCommResume(self.comm)
         self._suspended = False
 
-    def batch_isend_irecv(self, p2p_ops: list, stream=None):
+    def batch_isend_irecv(self, p2p_ops: list, stream: torch.Stream | None = None):
         if self.disabled:
             return
         comm, nccl_stream = self._resolve_stream(stream)
