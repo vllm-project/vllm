@@ -729,9 +729,10 @@ def test_probe_rejects_duplicate_output_names(tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA device")
 @pytest.mark.parametrize("architecture", ["linear", "mlp"])
+@pytest.mark.parametrize("normalization", ["none", "rms_norm"])
 @create_new_process_for_each_test("spawn")
 @torch.inference_mode()
-def test_probe_is_batch_invariant(tmp_path, monkeypatch, architecture):
+def test_probe_is_batch_invariant(tmp_path, monkeypatch, architecture, normalization):
     """With `VLLM_BATCH_INVARIANT=1`, unrelated rows in a batch must not change
     a token's score, eagerly or in a CUDA graph."""
     from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
@@ -753,6 +754,15 @@ def test_probe_is_batch_invariant(tmp_path, monkeypatch, architecture):
             "readout.bias": torch.zeros(1),
         }
         extra = {"compute_dtype": "bfloat16"}
+    if normalization == "rms_norm":
+        # The norm runs in aten, outside the batch-invariant kernels.
+        gain = "layers.2.gain" if architecture == "linear" else "input_norm.weight"
+        tensors[gain] = torch.rand(hidden, generator=generator)
+        extra["normalization"] = {
+            **RMS_NORM,
+            "input_dtype": "bfloat16",
+            "output_dtype": "bfloat16",
+        }
     config = _write_probe(
         tmp_path,
         tensors,
