@@ -464,8 +464,8 @@ class _HostCopy:
         for dst, src in self.pairs:
             dst.copy_(src, non_blocking=src.dtype == dst.dtype)
         for name in self.parts:
-            for w in self.plan.entries[name].writes or ():
-                mark_loaded(model, f"{w.module}.{w.tensor}" if w.module else w.tensor)
+            for tensor in self.plan.entries[name].loads:
+                mark_loaded(model, tensor)
         if self.fallbacks:
             model.load_weights(
                 [

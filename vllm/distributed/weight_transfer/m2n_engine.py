@@ -438,10 +438,7 @@ class M2NWeightTransferEngine(
                 dst = plan_destination(
                     placement, plan.get_dest(meta.name), meta, mesh, worker
                 )
-                dst.loaded = tuple(
-                    f"{write.module}.{write.tensor}" if write.module else write.tensor
-                    for write in plan.entries[meta.name].writes or ()
-                )
+                dst.loaded = plan.entries[meta.name].loads
                 destinations.append(dst)
             staging_bytes = max(
                 (

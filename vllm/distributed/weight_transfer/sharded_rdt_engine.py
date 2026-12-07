@@ -371,9 +371,7 @@ class ShardedRDTWeightTransferEngine(
             plan = plan_loads(self.model, self._metas)
             buckets = self._build_buckets(plan)
             self._written = sorted(
-                f"{w.module}.{w.tensor}" if w.module else w.tensor
-                for e in plan.entries.values()
-                for w in e.writes or ()
+                {t for e in plan.entries.values() for t in e.loads}
             )
             self._send_buckets(buckets)
             self._pin_arena(buckets)
