@@ -17,7 +17,7 @@ Three steps, three artefacts:
 
 usage:
   python -I harness_select_run.py plan --bench BENCH.py --a LABEL=PASS.jsonl --b LABEL=PASS.jsonl --out PLAN.json
-                                      [--sample-both-pass N] [--seed S]
+                                      [--sample-both-pass N] [--only STRATA] [--swap] [--seed S]
   python -I harness_select_run.py run --plan PLAN.json --out RUN.jsonl --model M --key-config CONFIG.json
                                       [--gate-url URL] [--gate-tries N] [--gate-wait S] [--max-tokens N] [--limit N]
   python -I harness_select_run.py report --plan PLAN.json --run RUN.jsonl
@@ -43,6 +43,7 @@ from pathlib import Path
 SCORED = ("code", "tools", "fr", "qa", "niah")
 # Coordinator's rule for verifier calls on the shared engine: prompts under 8K tokens.
 TOKEN_CEILING = 7500
+STRATA = ("both_pass", "a_only", "b_only", "both_fail")
 # ai-01's engine, published on the LAN; a seat that hosts it uses its own loopback.
 DEFAULT_GATE_URL = os.environ.get("SWIFT_GATE_URL", "http://192.168.0.47:5002/metrics")
 GATE_SCRIPT = Path(__file__).resolve().parents[1] / "adoption" / "swift_capacity_gate.py"
@@ -129,6 +130,9 @@ def cmd_plan(a):
     b_label, _, b_path = a.b.partition("=")
     if not a_path or not b_path:
         raise SystemExit("--a and --b take LABEL=PATH")
+    only = {s for s in a.only.split(",") if s}
+    if only - set(STRATA):
+        raise SystemExit("unknown stratum in --only: %s" % sorted(only - set(STRATA)))
     pass_a, pass_b = load_pass(a_path), load_pass(b_path)
     if set(pass_a) != set(pass_b):
         raise SystemExit("the two passes do not cover the same items")
@@ -141,7 +145,8 @@ def cmd_plan(a):
         stratum = "both_pass" if pa and pb else "a_only" if pa else "b_only" if pb else "both_fail"
         row = dict(id=item_id, section=ra["section"], stratum=stratum)
         task, _, tools = task_of(bench, ra["section"], item_id)
-        first, second = (rb, ra) if rng.random() < 0.5 else (ra, rb)
+        drawn = rng.random() < 0.5
+        first, second = (rb, ra) if drawn != a.swap else (ra, rb)  # --swap: same draw, the other order
         row["candidates"] = {
             "a": dict(label=a_label if first is ra else b_label, ok=first["ok"] is True,
                       content=first.get("content") or "", calls=transcript(first, bench)),
@@ -154,6 +159,8 @@ def cmd_plan(a):
         row["prompt_tokens_est"] = estimate
         if estimate > TOKEN_CEILING:
             row["excluded"] = "prompt about %d tokens, over the %d ceiling" % (estimate, TOKEN_CEILING)
+        if only and stratum not in only and not row.get("excluded"):
+            row["excluded"] = "stratum not selected"
         rows.append(row)
     both = [r for r in rows if r["stratum"] == "both_pass" and not r.get("excluded")]
     if a.sample_both_pass:
@@ -164,7 +171,7 @@ def cmd_plan(a):
                 seed=a.seed, max_prompt_tokens=tokens, items=rows)
     Path(a.out).write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
     counts = {s: [sum(1 for r in rows if r["stratum"] == s), sum(1 for r in rows if r["stratum"] == s and not r.get("excluded"))]
-              for s in ("both_pass", "a_only", "b_only", "both_fail")}
+              for s in STRATA}
     print(json.dumps(dict(items=len(rows), strata=counts,
                           verifier_calls=sum(1 for r in rows if not r.get("excluded")),
                           bench_sha256=plan["bench_sha256"][:12]), ensure_ascii=False))
@@ -298,7 +305,7 @@ def cmd_report(a):
     print("producer alone: %s=%d  %s=%d  oracle union=%d  items=%d" % (
         labels["a"], producer_passes(labels["a"], items.values()), labels["b"],
         producer_passes(labels["b"], items.values()), union, len(items)))
-    for stratum in ("both_pass", "a_only", "b_only", "both_fail"):
+    for stratum in STRATA:
         rows = [r for r in runs if r["stratum"] == stratum]
         if rows:
             outcomes = {}
@@ -325,6 +332,8 @@ def main(argv=None):
     p.add_argument("--b", required=True, help="LABEL=PASS.jsonl")
     p.add_argument("--out", required=True)
     p.add_argument("--sample-both-pass", type=int, default=0, help="verify only N random items of the both_pass stratum (0 = all)")
+    p.add_argument("--only", default="", help="verify only these strata (comma-separated); empty = all")
+    p.add_argument("--swap", action="store_true", help="same draw, the two candidates in the other order")
     p.add_argument("--seed", type=int, default=42)
     p.set_defaults(fn=cmd_plan)
     p = sub.add_parser("run")

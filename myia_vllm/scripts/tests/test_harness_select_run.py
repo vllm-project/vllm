@@ -119,7 +119,8 @@ def write_pass(path, results):
     path.write_text("\n".join(json.dumps(r) for r in results) + "\n", encoding="utf-8")
 
 
-def test_plan_stratifies_blinds_and_excludes_what_the_verifier_cannot_read(run, tmp_path, capsys):
+def two_passes(tmp_path):
+    """A stub bench and two recorded passes of it: c01 both pass, f01 only A, q01 only B, t01 and n01 (over the ceiling)."""
     bench = tmp_path / "bench.py"
     bench.write_text(STUB_BENCH, encoding="utf-8")
     items = ("c01", "t01", "f01", "q01", "n01")
@@ -131,6 +132,12 @@ def test_plan_stratifies_blinds_and_excludes_what_the_verifier_cannot_read(run, 
         paths[side] = tmp_path / f"pass-{side}.jsonl"
         write_pass(paths[side], [dict(id=i, section=sections[i], ok=ok[i], content=f"answer-{side}",
                                       prompt_tokens=30000 if i == "n01" else 40) for i in items])
+    return bench, paths, ok_a, ok_b
+
+
+def test_plan_stratifies_blinds_and_excludes_what_the_verifier_cannot_read(run, tmp_path, capsys):
+    bench, paths, ok_a, ok_b = two_passes(tmp_path)
+    items = ("c01", "t01", "f01", "q01", "n01")
     plan_path = tmp_path / "plan.json"
     run.main(["plan", "--bench", str(bench), "--a", "one=" + str(paths["a"]), "--b", "two=" + str(paths["b"]),
               "--out", str(plan_path)])
@@ -145,6 +152,25 @@ def test_plan_stratifies_blinds_and_excludes_what_the_verifier_cannot_read(run, 
     for i in items:  # whatever the order, each side keeps its own verdict
         sides = {rows[i]["candidates"][s]["label"]: rows[i]["candidates"][s]["ok"] for s in ("a", "b")}
         assert sides == {"one": ok_a[i], "two": ok_b[i]}
+
+
+def test_plan_swap_reverses_each_order_and_only_keeps_the_named_strata(run, tmp_path):
+    bench, paths, _, _ = two_passes(tmp_path)
+    plans = []
+    for extra in ([], ["--swap", "--only", "a_only,b_only"]):
+        plan_path = tmp_path / f"plan-{len(plans)}.json"
+        run.main(["plan", "--bench", str(bench), "--a", "one=" + str(paths["a"]), "--b", "two=" + str(paths["b"]),
+                  "--out", str(plan_path), *extra])
+        plans.append({r["id"]: r for r in json.loads(plan_path.read_text(encoding="utf-8"))["items"]})
+    for item_id, first in plans[0].items():
+        for side, other in (("a", "b"), ("b", "a")):
+            assert plans[1][item_id]["candidates"][side] == first["candidates"][other], "same draw, the other order"
+    excluded = {i: r.get("excluded") for i, r in plans[1].items()}
+    assert excluded.pop("n01").endswith("over the 7500 ceiling")  # the first reason wins
+    assert excluded == {"c01": "stratum not selected", "t01": "stratum not selected", "f01": None, "q01": None}
+    with pytest.raises(SystemExit):
+        run.main(["plan", "--bench", str(bench), "--a", "one=" + str(paths["a"]), "--b", "two=" + str(paths["b"]),
+                  "--out", str(tmp_path / "never.json"), "--only", "both_wrong"])
 
 
 def test_report_scores_an_unverified_item_as_its_producer_alone(run, tmp_path, capsys):

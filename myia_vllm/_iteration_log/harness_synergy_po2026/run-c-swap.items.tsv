@@ -1,0 +1,11 @@
+id	section	stratum	a_label	a_ok	b_label	b_ok	choice	ok	gate	prompt_tokens	completion_tokens	seconds	finish
+c19	code	b_only	mellum-mw-42	True	minicpm5-vllm-s42	False	A	True	yellow	642	831	57.98	stop
+c27	code	b_only	minicpm5-vllm-s42	False	mellum-mw-42	True	A	False	green	782	1266	78.09	stop
+f08	fr	b_only	mellum-mw-42	True	minicpm5-vllm-s42	False	A	True	green	527	556	20.09	stop
+f09	fr	b_only	mellum-mw-42	True	minicpm5-vllm-s42	False	A	True	green	338	290	11.39	stop
+f11	fr	a_only	mellum-mw-42	False	minicpm5-vllm-s42	True	B	True	green	288	347	84.03	stop
+f15	fr	a_only	minicpm5-vllm-s42	True	mellum-mw-42	False	A	True	green	403	292	103.61	stop
+n02	niah	a_only	minicpm5-vllm-s42	True	mellum-mw-42	False	A	True	green	4493	178	33.28	stop
+t05	tools	both_fail	mellum-mw-42	False	minicpm5-vllm-s42	False	B	False	green	605	471	62.44	stop
+t09	tools	a_only	minicpm5-vllm-s42	True	mellum-mw-42	False	A	True	green	510	410	33.5	stop
+t12	tools	a_only	mellum-mw-42	False	minicpm5-vllm-s42	True	B	True	green	670	250	50.62	stop
