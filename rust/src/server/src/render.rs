@@ -7,10 +7,6 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use tonic::server::NamedService;
-use tonic::transport::Server as TonicServer;
-use tonic_health::ServingStatus;
-use tonic_health::server::health_reporter;
 use tracing::info;
 use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_chat::{
@@ -25,8 +21,7 @@ use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
 use crate::{
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, GRPC_KEEPALIVE_INTERVAL, GRPC_KEEPALIVE_TIMEOUT,
-    HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig, grpc,
+    HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig,
     listener::{Listener, MaybeTlsListener},
     tls,
 };
@@ -51,8 +46,6 @@ pub struct RenderConfig {
     pub skip_model_name_validation: bool,
     pub host: String,
     pub port: u16,
-    /// Port for the gRPC Render service on `host`; `None` disables gRPC.
-    pub grpc_port: Option<u16>,
     pub tool_call_parser: ParserSelection,
     pub reasoning_parser: ParserSelection,
     pub tool_strict_level: Option<ToolStrictLevel>,
@@ -266,13 +259,6 @@ pub async fn serve_render(
         .map(tls::build_server_config)
         .transpose()
         .context("invalid TLS configuration")?;
-    // gRPC reuses the HTTP TLS config plus ALPN h2.
-    let grpc_tls_config = match (config.grpc_port, &config.tls) {
-        (Some(_), Some(tls)) => {
-            Some(tls::build_grpc_server_config(tls).context("invalid gRPC TLS configuration")?)
-        }
-        _ => None,
-    };
     let state = tokio::select! {
         result = build_state(&config, &registry) => result?,
         _ = shutdown.cancelled() => return Ok(()),
@@ -294,24 +280,6 @@ pub async fn serve_render(
         Some(context) => MaybeTlsListener::tls(listener, context),
         None => MaybeTlsListener::plain(listener),
     };
-    let grpc_listener = match config.grpc_port {
-        Some(port) => {
-            let mode = HttpListenerMode::BindTcp {
-                host: config.host.clone(),
-                port,
-            };
-            let listener = Listener::bind(&mode)
-                .await
-                .with_context(|| format!("failed to bind gRPC {}:{port}", config.host))?;
-            let address = listener.local_addr_display()?;
-            let listener = match grpc_tls_config {
-                Some(context) => MaybeTlsListener::tls(listener, context),
-                None => MaybeTlsListener::plain(listener),
-            };
-            Some((address, listener))
-        }
-        None => None,
-    };
     info!(
         %address,
         scheme,
@@ -319,63 +287,10 @@ pub async fn serve_render(
         "starting engine-free Rust render server"
     );
 
-    // If either protocol exits first, cancel the other one too.
-    let server_shutdown = shutdown.child_token();
-    let http_fut = async {
-        let result = axum::serve(listener, crate::routes::render::build_router(state.clone()))
-            .with_graceful_shutdown(server_shutdown.clone().cancelled_owned())
-            .await
-            .context("render server failed");
-        server_shutdown.cancel();
-        result
-    };
-    let grpc_fut = async {
-        let Some((address, grpc_listener)) = grpc_listener else {
-            return Ok(());
-        };
-        info!(%address, "starting engine-free Rust render gRPC server");
-        let result = serve_render_grpc(state.clone(), grpc_listener, server_shutdown.clone()).await;
-        server_shutdown.cancel();
-        result
-    };
-    let (http_result, grpc_result) = tokio::join!(http_fut, grpc_fut);
-    http_result.and(grpc_result)
-}
-
-/// Serve the gRPC Render service and its health service until `shutdown`.
-pub(crate) async fn serve_render_grpc(
-    state: Arc<RenderState>,
-    listener: MaybeTlsListener,
-    shutdown: CancellationToken,
-) -> Result<()> {
-    let (mut health_reporter, health_service) = health_reporter();
-    health_reporter.set_serving::<grpc::RenderGrpcService<RenderState>>().await;
-    let render_service = grpc::RenderGrpcService::new(grpc::RenderServiceImpl::new(state))
-        .max_decoding_message_size(DEFAULT_REQUEST_BODY_LIMIT_BYTES);
-    // Publish NOT_SERVING before the listener stops, then remove the
-    // services, including the overall server status `""` that tonic
-    // registers, so open health watches end and the drain can finish.
-    let stop = async move {
-        let services = [
-            <grpc::RenderGrpcService<RenderState> as NamedService>::NAME,
-            "",
-        ];
-        shutdown.cancelled().await;
-        for service in services {
-            health_reporter.set_service_status(service, ServingStatus::NotServing).await;
-        }
-        for service in services {
-            health_reporter.clear_service_status(service).await;
-        }
-    };
-    TonicServer::builder()
-        .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
-        .add_service(health_service)
-        .add_service(render_service)
-        .serve_with_incoming_shutdown(listener, stop)
+    axum::serve(listener, crate::routes::render::build_router(state))
+        .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
-        .context("render gRPC server failed")
+        .context("render server failed")
 }
 
 #[cfg(test)]
@@ -419,7 +334,6 @@ mod tests {
             skip_model_name_validation: false,
             host: "127.0.0.1".to_string(),
             port: 8000,
-            grpc_port: None,
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             renderer: RendererSelection::Auto,
