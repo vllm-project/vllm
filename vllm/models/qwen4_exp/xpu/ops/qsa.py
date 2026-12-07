@@ -957,14 +957,21 @@ def warmup_qsa_sparse_paged_attention(
     block_topk: int,
     compress_ratio: int,
     physical_indices: bool = False,
+    is_nvfp4: bool = False,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm the sparse attention split-K and merge kernels."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
-    head_dim = kv_cache.shape[-1] // 2
-    key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
-    cache_dtype = (
-        torch.float8_e4m3fn if kv_cache.dtype == torch.uint8 else key_cache.dtype
-    )
+    cache_dim = kv_cache.shape[-1] // 2
+    key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_dim, dim=-1)
+    if is_nvfp4:
+        # Inverse of nvfp4_kv_cache_full_dim (D/2 + D/16 bytes per row).
+        head_dim, q_dtype = cache_dim * 16 // 9, torch.bfloat16
+        cache_dtype = torch.uint8
+    else:
+        cache_dtype = (
+            torch.float8_e4m3fn if kv_cache.dtype == torch.uint8 else key_cache.dtype
+        )
+        head_dim, q_dtype = cache_dim, cache_dtype
     cache_kind = _cache_kind(cache_dtype)
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
@@ -980,10 +987,7 @@ def warmup_qsa_sparse_paged_attention(
     # bounds, so do_not_specialize lets warmup cover their different values.
     num_rows = 16
     num_requests = 16
-    q_ptr = TritonWarmupTensor(
-        cache_dtype,
-        shape=(num_rows, num_query_heads, head_dim),
-    )
+    q_ptr = TritonWarmupTensor(q_dtype, shape=(num_rows, num_query_heads, head_dim))
     k_cache_ptr = TritonWarmupTensor(
         cache_dtype,
         shape=tuple(key_cache.shape),
@@ -1081,6 +1085,8 @@ def warmup_qsa_sparse_paged_attention(
             PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
             if physical_indices
             else 0,
+            IS_NVFP4=is_nvfp4,
+            NVFP4_SPLIT_DIMS=is_nvfp4 and block_m <= 4,
             num_warps=warps,
             num_stages=2,
             launch_pdl=use_pdl,
