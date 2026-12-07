@@ -78,6 +78,13 @@ SDSA_CORE_HEAD_SIZE = 256
 # largest SDSA page under DCP ([K | V] rows; the indexer's pages reuse it).
 DCP_GATHER_PAGE_BYTES = PAGE * 2 * SDSA_CORE_HEAD_SIZE * torch.bfloat16.itemsize
 
+# Block-outer only: a block row packs every SDSA layer's core and indexer
+# pages with the GDP states, so no page is padded to a GDP state
+# (`packed_sdsa_block_size`). The SDSA kernels address 64-key pages through
+# block tables with any page stride, and the caches are written at slots of
+# those pages (`SelfAddressed`), so vLLM splits a packed block into them.
+SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC,)
+
 
 class SdsaIndexerBackend(AttentionBackend):
     """The indexer's key cache: packed NVFP4 keys and their scales."""
@@ -99,6 +106,10 @@ class SdsaIndexerBackend(AttentionBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return False
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return SDSA_KV_CACHE_LAYOUTS
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -616,9 +627,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # The core reads each layer's pages as one pool of token rows, so the
-        # layer stays outermost and its pages dense.
-        return (KVCacheLayout.LBHNC,)
+        return SDSA_KV_CACHE_LAYOUTS
 
 
 # The core kernel runs one request per CTA row of its grid (grid z <= 65535).
