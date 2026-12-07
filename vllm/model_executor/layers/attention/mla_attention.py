@@ -1290,6 +1290,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 attn_out = unshard_out(attn_out, shardq, decode_out)
 
             # correct dcp attn_out with lse.
+            pcp_output_finalized = False
             if self.impl.dcp_world_size > 1 and gathered_context is None:
                 assert lse is not None
                 assert self.dcp_manager is not None
@@ -1329,13 +1330,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         query_start_loc=query_start_loc,
                     )
                 elif num_merge_rows > 0:
-                    attn_out[:num_merge_rows] = self.dcp_manager.combine(
+                    merged_out = self.dcp_manager.combine(
                         attn_out[:num_merge_rows],
                         lse,
                         seq_lens=seq_lens,
                         query_start_loc=query_start_loc,
                     )
-                if self.use_pcp:
+                    if self.use_pcp and merged_out.shape[1] != attn_out.shape[1]:
+                        prefill_out = finalize_mla_pcp_decode(
+                            attn_out[num_merge_rows:], self.num_heads
+                        )
+                        attn_out = torch.cat((merged_out, prefill_out), dim=0)
+                        pcp_output_finalized = True
+                    else:
+                        attn_out[:num_merge_rows] = merged_out
+                if self.use_pcp and not pcp_output_finalized:
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
             # v_up projection, unless the DCP merge already applied it

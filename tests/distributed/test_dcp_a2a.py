@@ -30,6 +30,13 @@ class _FakeCPGroup:
         self.device_group = device_group
         self.rank_in_group = dist.get_rank(device_group)
 
+    def all_gather(self, input_: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+        gathered = [torch.empty_like(input_) for _ in range(self.world_size)]
+        dist.all_gather(gathered, input_, group=self.device_group)
+        return torch.cat(gathered, dim=dim)
+
 
 def _dtype_from_name(dtype_name: str) -> torch.dtype:
     return {
@@ -101,6 +108,94 @@ def _distributed_run(fn, world_size: int, extra_env: dict[str, str]) -> None:
             process.kill()
             process.join()
         assert process.exitcode == 0
+
+
+def _distributed_pcp_dcp_a2a_worker(env: dict[str, str]) -> None:
+    update_environment_variables(env)
+    local_rank = int(env["LOCAL_RANK"])
+    torch.accelerator.set_device_index(local_rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=env["DISTRIBUTED_INIT_METHOD"],
+        rank=local_rank,
+        world_size=4,
+    )
+    try:
+        from vllm.v1.attention.ops.dcp import (
+            _lse_weighted_combine,
+            dcp_pcp_a2a_lse_reduce,
+        )
+
+        rank = dist.get_rank()
+
+        def make_group(group_ranks: list[list[int]]) -> _FakeCPGroup:
+            result = None
+            for ranks in group_ranks:
+                group = dist.new_group(ranks=ranks, backend="nccl")
+                if rank in ranks:
+                    result = _FakeCPGroup(len(ranks), group)
+            assert result is not None
+            return result
+
+        tp_group = make_group([[0, 1], [2, 3]])
+        pcp_group = make_group([[0, 2], [1, 3]])
+        use_tp_scatter = env["USE_TP_SCATTER"] == "1"
+        device = torch.device(f"cuda:{local_rank}")
+        dtype = torch.bfloat16
+        batch, local_heads, head_dim = 3, 2, 32
+        num_heads = local_heads * (tp_group.world_size if use_tp_scatter else 1)
+        generator = torch.Generator(device=device)
+        generator.manual_seed(1234 + rank)
+        partial_output = torch.randn(
+            batch, num_heads, head_dim, device=device, dtype=dtype, generator=generator
+        )
+        partial_lse = torch.randn(
+            batch, num_heads, device=device, dtype=dtype, generator=generator
+        )
+        seq_lens = torch.tensor(
+            [0 if rank == 0 else 1, 1], device=device, dtype=torch.int32
+        )
+        query_start_loc = torch.tensor([0, 1, batch], device=device, dtype=torch.int32)
+        if rank == 0:
+            partial_output[0] = float("nan")
+
+        actual = dcp_pcp_a2a_lse_reduce(
+            partial_output,
+            partial_lse,
+            scatter_group=tp_group if use_tp_scatter else None,
+            reduce_group=pcp_group,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+
+        all_outputs = [torch.empty_like(partial_output) for _ in range(4)]
+        all_lses = [torch.empty_like(partial_lse) for _ in range(4)]
+        dist.all_gather(all_outputs, partial_output)
+        dist.all_gather(all_lses, partial_lse)
+        if use_tp_scatter:
+            source_ranks = range(4)
+            head_start = tp_group.rank_in_group * local_heads
+        else:
+            source_ranks = (rank % 2, rank % 2 + 2)
+            head_start = 0
+        outputs = torch.stack(
+            [
+                all_outputs[source][:, head_start : head_start + local_heads]
+                for source in source_ranks
+            ]
+        ).float()
+        lses = torch.stack(
+            [
+                all_lses[source][:, head_start : head_start + local_heads].float()
+                for source in source_ranks
+            ]
+        )
+        if rank == 0:
+            lses[0, 0] = -float("inf")
+        expected, _ = _lse_weighted_combine(outputs, lses, return_lse=True)
+        _assert_packed_a2a_close(actual, expected, dtype)
+    finally:
+        dist.destroy_process_group()
 
 
 class TestDCPCommBackendConfig:
@@ -613,6 +708,19 @@ def test_distributed_packed_a2a_matches_reference(dtype_name: str):
             "RETURN_LSE": "1",
             "LSE_BASE_E": "1",
         },
+    )
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 4, reason="Need at least 4 GPUs."
+)
+@pytest.mark.parametrize("use_tp_scatter", [False, True])
+def test_distributed_pcp_dcp_packed_a2a_matches_reference(use_tp_scatter: bool):
+    """PCP gather combines local shards, optionally after TP head scatter."""
+    _distributed_run(
+        _distributed_pcp_dcp_a2a_worker,
+        world_size=4,
+        extra_env={"USE_TP_SCATTER": str(int(use_tp_scatter))},
     )
 
 
