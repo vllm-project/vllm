@@ -8085,3 +8085,52 @@ def test_waiting_prefix_memo_scheduler_trace_equivalence(async_scheduling: bool)
     trace_on, probes_on = run_trace(enable_memo=True)
     assert trace_on == trace_off
     assert probes_on < probes_off
+
+
+def test_waiting_prefix_memo_bypasses_resumable_requests():
+    """Resumable requests bypass waiting prefix memoization.
+
+    A resumable request can have `get_num_cached_tokens` probed (e.g., PP
+    microbatch estimation) and then rebuild its `block_hashes` in place before
+    `get_computed_blocks` without changing `BlockPool.cache_invalidation_epoch`.
+    """
+    block_size = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=40),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    assert manager._waiting_prefix_memo_eligible
+
+    # Populate 4 cached blocks (64 tokens >= _MIN_WAITING_PREFIX_MEMO_BLOCKS).
+    prefix_4_blocks = list(range(4 * block_size))
+    producer = make_request("producer", prefix_4_blocks + [900], block_size, sha256)
+    _commit_prefix_request(manager, producer)
+    manager.free(producer)
+
+    hasher = get_request_block_hasher(block_size, sha256)
+    resumable_req = Request(
+        request_id="resumable-0",
+        prompt_token_ids=list(prefix_4_blocks) + [901],
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        block_hasher=hasher,
+        resumable=True,
+    )
+
+    epoch_before = manager.block_pool.cache_invalidation_epoch
+    assert manager.get_num_cached_tokens(resumable_req) == 4 * block_size
+    assert resumable_req not in manager._waiting_prefix_memos
+
+    # Simulate in-place hash rebuild for a resumable request whose 4th block
+    # changed while `BlockPool.cache_invalidation_epoch` stayed unchanged.
+    resumable_req._all_token_ids[3 * block_size] = 9999
+    resumable_req.block_hashes.clear()
+    resumable_req.update_block_hashes()
+    assert manager.block_pool.cache_invalidation_epoch == epoch_before
+
+    _, num_computed_tokens, _ = manager.get_computed_blocks(resumable_req)
+    assert num_computed_tokens == 3 * block_size
+    assert resumable_req not in manager._waiting_prefix_memos
+    assert manager.get_num_cached_tokens(resumable_req) == 3 * block_size

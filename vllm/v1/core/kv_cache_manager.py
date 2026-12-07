@@ -306,7 +306,10 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
-        if self._waiting_prefix_memo_eligible:
+        # Bypass memoization for resumable requests whose `block_hashes` can be
+        # rebuilt in place (e.g., streaming updates or lookahead hash rebuilds)
+        # without advancing `BlockPool.cache_invalidation_epoch`.
+        if self._waiting_prefix_memo_eligible and not request.resumable:
             _, num_computed_tokens, _ = self._find_longest_cache_hit_memoized(
                 request, request.num_tokens - 1
             )
@@ -382,7 +385,7 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        if self._waiting_prefix_memo_eligible:
+        if self._waiting_prefix_memo_eligible and not request.resumable:
             computed_blocks, num_new_computed_tokens, num_uncached = (
                 self._find_longest_cache_hit_memoized(request, max_cache_hit_length)
             )
