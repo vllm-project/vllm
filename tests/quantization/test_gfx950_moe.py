@@ -150,7 +150,7 @@ def mxfp4_oracle_config():
     [
         ("w4a4", "AITER_MXFP4_MXFP4"),
         ("fixed-mxfp8", "AITER_MXFP4_MXFP8"),
-        ("online-gpt-oss", "AITER_MXFP4_BF16"),
+        ("online-gpt-oss", "AITER_MXFP4_A_MIXED"),
         ("situv2", "AITER_MXFP4_BF16"),
         ("separated-a4w4", "AITER_MXFP4_BF16"),
     ],

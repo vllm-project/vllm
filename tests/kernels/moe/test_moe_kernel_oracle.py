@@ -1166,8 +1166,16 @@ def test_aiter_activation_matching_uses_the_layer_layout(
                 ),
             )
             config.use_mxfp4_w4a4_dsv4 = dsv4
-            matches = requested_key in served
+            # `AITER_MXFP4_BF16` only serves BF16 (pinned per call); MXFP8 goes
+            # to `AITER_MXFP4_MXFP8`, and A_MIXED serves no request at all.
+            matches = requested_key is None and None in served
             assert _runs_activation(backend, requested_key, config) is matches
+            assert _runs_activation(
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP8, requested_key, config
+            ) is (requested_key == kMxfp8Dynamic and kMxfp8Dynamic in served)
+            assert not _runs_activation(
+                Mxfp4MoeBackend.AITER_MXFP4_A_MIXED, requested_key, config
+            )
             selected = _filter_by_activation(
                 [backend], requested_key, config, explicit_null=requested_key is None
             )
@@ -1188,7 +1196,9 @@ def test_aiter_activation_matching_uses_the_layer_layout(
         pytest.param(
             "qwen3_moe", Mxfp4MoeBackend.AITER_MXFP4_MXFP8, id="model-defaults-mxfp8"
         ),
-        pytest.param("gpt_oss", Mxfp4MoeBackend.AITER_MXFP4_BF16, id="gpt-oss-policy"),
+        pytest.param(
+            "gpt_oss", Mxfp4MoeBackend.AITER_MXFP4_A_MIXED, id="gpt-oss-policy"
+        ),
     ],
 )
 @pytest.mark.skip_global_cleanup
