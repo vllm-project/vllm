@@ -32,7 +32,9 @@ ITEMS = ROOT / "items"
 
 # ---- load the EXISTING IFEval verifier (reuse, don't rewrite) ----
 def _load_ifeval_checker():
-    path = ROOT.parents[2] / "qwen3_benchmark" / "benchmarks" / "lmms_quality.py"
+    # resolved from this file, not from CAPABILITY_BENCH_ROOT: the items root is a scratch
+    # directory outside the repo (e.g. .tmp/inkling_bench), the checker always ships with us
+    path = Path(__file__).resolve().parents[3] / "qwen3_benchmark" / "benchmarks" / "lmms_quality.py"
     spec = importlib.util.spec_from_file_location("lmms_quality", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
