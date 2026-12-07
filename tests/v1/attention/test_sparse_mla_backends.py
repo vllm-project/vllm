@@ -58,6 +58,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
 # The sparse-backend correctness tests support CUDA, ROCm and XPU. On ROCm
@@ -2174,22 +2175,46 @@ PREFILL_BATCH_SPECS = {
     "masked_mha_chunked_context": BatchSpec(seq_lens=[448, 384], query_lens=[256, 256]),
 }
 
+PREFILL_HEAD_DIMS = {
+    "deepseek_hd192_v128": (128, 128, 64, 128),
+    "glm5_hd256_v256": (64, 192, 64, 256),
+    "glm53_flash_nope_hd256_v256": (64, 256, 0, 256),
+}
+
 
 @pytest.mark.skipif(
     current_platform.is_cuda() and torch.cuda.get_device_capability()[0] < 10,
     reason="Sparse MLA forward_mha requires SM100+ on CUDA",
 )
-@pytest.mark.parametrize("batch_name", list(PREFILL_BATCH_SPECS.keys()))
 @pytest.mark.parametrize(
     "kv_cache_dtype", (["auto", "fp8"] if current_platform.is_rocm() else ["auto"])
 )
 @pytest.mark.parametrize(
-    ("num_heads", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"),
+    (
+        "batch_name",
+        "num_heads",
+        "qk_nope_head_dim",
+        "qk_rope_head_dim",
+        "v_head_dim",
+        "fp8_cute_dsl",
+    ),
     [
-        pytest.param(128, 128, 64, 128, id="deepseek_hd192_v128"),
-        pytest.param(64, 192, 64, 256, id="glm5_hd256_v256"),
-        pytest.param(64, 256, 0, 256, id="glm53_flash_nope_hd256_v256"),
-    ],
+        pytest.param(batch, *dims, False, id=f"{shape}-{batch}")
+        for shape, dims in PREFILL_HEAD_DIMS.items()
+        for batch in PREFILL_BATCH_SPECS
+    ]
+    + (
+        [
+            pytest.param(
+                "short_context_dense_mha",
+                *PREFILL_HEAD_DIMS["deepseek_hd192_v128"],
+                True,
+                id="fp8_cute_dsl_chunked_context",
+            ),
+        ]
+        if current_platform.is_device_capability_family(100)
+        else []
+    ),
 )
 def test_sparse_backend_prefill_correctness(
     default_vllm_config,
@@ -2200,6 +2225,7 @@ def test_sparse_backend_prefill_correctness(
     qk_nope_head_dim,
     qk_rope_head_dim,
     v_head_dim,
+    fp8_cute_dsl,
     workspace_init,
     monkeypatch,
 ):
@@ -2211,6 +2237,8 @@ def test_sparse_backend_prefill_correctness(
         backend_cls = ROCMAiterMLASparseBackend
     elif is_sm120:
         backend_cls = FlashInferMLASparseSM120Backend
+    elif fp8_cute_dsl:
+        backend_cls = FlashInferMLASparseTRTLLMBackend
     else:
         backend_cls = FlashMLASparseBackend
     if current_platform.is_rocm() and (
@@ -2279,6 +2307,13 @@ def test_sparse_backend_prefill_correctness(
     if is_sm120:
         kv_cache_dtype = "fp8_ds_mla"
         vllm_config.cache_config.cache_dtype = kv_cache_dtype
+    if fp8_cute_dsl:
+        kv_cache_dtype = "fp8"
+        vllm_config.cache_config.cache_dtype = kv_cache_dtype
+        attention_config = vllm_config.attention_config
+        attention_config.mla_prefill_backend = MLAPrefillBackendEnum.TRTLLM_RAGGED
+        attention_config.trtllm_ragged_backend = "cute-dsl"
+        attention_config.use_prefill_query_quantization = True
     kv_cache_spec = create_standard_kv_cache_spec(vllm_config)
     scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
 
@@ -2288,6 +2323,11 @@ def test_sparse_backend_prefill_correctness(
         kv_lora_rank, num_heads, qk_nope_head_dim, dtype=dtype, device=device
     )
     W_UV = torch.rand(kv_lora_rank, num_heads, v_head_dim, dtype=dtype, device=device)
+    if fp8_cute_dsl:
+        # Keep the projection centered and scaled for the quantized inputs.
+        projection_scale = kv_lora_rank**-0.5
+        W_UK.sub_(0.5).mul_(projection_scale)
+        W_UV.sub_(0.5).mul_(projection_scale)
 
     seq_lens = batch_spec.seq_lens
     query_lens = batch_spec.query_lens
@@ -2389,21 +2429,24 @@ def test_sparse_backend_prefill_correctness(
         randomize_blocks=False,
         kv_cache_dtype=kv_cache_dtype,
     )
+    if fp8_cute_dsl:
+        kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
-    # The sparse builder clones the layer's dense-MHA prefill backend from
-    # static_forward_context; register a mock layer carrying one.
-    prefill_backend = get_mla_prefill_backend(vllm_config)(
-        num_heads=num_heads,
-        scale=scale,
-        kv_lora_rank=kv_lora_rank,
-        qk_nope_head_dim=qk_nope_head_dim,
-        qk_rope_head_dim=qk_rope_head_dim,
-        v_head_dim=v_head_dim,
-        vllm_config=vllm_config,
-    )
+    def make_prefill_backend():
+        return get_mla_prefill_backend(vllm_config)(
+            num_heads=num_heads,
+            scale=scale,
+            kv_lora_rank=kv_lora_rank,
+            qk_nope_head_dim=qk_nope_head_dim,
+            qk_rope_head_dim=qk_rope_head_dim,
+            v_head_dim=v_head_dim,
+            vllm_config=vllm_config,
+        )
+
+    # The sparse builder clones the layer's prefill backend.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            prefill_backend=prefill_backend,
+            prefill_backend=make_prefill_backend(),
             impl=SimpleNamespace(masked_mha_available=True),
             get_attn_backend=lambda: backend_cls,
         )
@@ -2431,6 +2474,9 @@ def test_sparse_backend_prefill_correctness(
         metadata.prefill.route = SparseMLAPrefillRoute.MASKED_MHA
     else:
         assert metadata.prefill.route is SparseMLAPrefillRoute.DENSE_MHA
+    if fp8_cute_dsl:
+        assert metadata.prefill.q_data_type == current_platform.fp8_dtype()
+        assert metadata.prefill.chunked_context is not None
 
     mock_indexer = SimpleNamespace(topk_indices_buffer=sparse_indices)
 
@@ -2473,7 +2519,7 @@ def test_sparse_backend_prefill_correctness(
         total_query_tokens, num_heads * v_head_dim, dtype=dtype, device=device
     )
 
-    with torch.inference_mode():
+    def run_prefill(output: torch.Tensor) -> None:
         impl.forward_mha(
             q=query_cat,
             kv_c_normed=kv_c_cat,
@@ -2482,12 +2528,25 @@ def test_sparse_backend_prefill_correctness(
             kv_c_and_k_pe_cache=kv_cache.squeeze(1),
             attn_metadata=metadata,
             k_scale=torch.tensor(1.0, device=device),
-            output=out_buffer,
+            output=output,
         )
+
+    with torch.inference_mode():
+        run_prefill(out_buffer)
+        if fp8_cute_dsl:
+            # Compare the context backends at the same precision.
+            vllm_config.attention_config.trtllm_ragged_backend = "trtllm-gen"
+            reference_backend = make_prefill_backend()
+            metadata.prefill.prefill_backend = reference_backend
+            reference_backend.prepare_metadata(metadata.prefill)
+            ref_output = torch.empty_like(out_buffer)
+            run_prefill(ref_output)
 
     assert out_buffer.shape == ref_output.shape
     assert torch.isfinite(out_buffer).all(), "Non-finite values in output"
-    if kv_cache_dtype.startswith("fp8"):
+    if fp8_cute_dsl:
+        torch.testing.assert_close(out_buffer, ref_output, rtol=0.02, atol=0.006)
+    elif kv_cache_dtype.startswith("fp8"):
         torch.testing.assert_close(out_buffer, ref_output, rtol=0.065, atol=0.05)
     elif batch_name == "masked_mha_chunked_context":
         # Each context-chunk merge rounds the running partial to bf16.

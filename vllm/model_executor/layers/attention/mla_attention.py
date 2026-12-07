@@ -2184,6 +2184,13 @@ def get_mla_dims(model_config: ModelConfig) -> MLADims:
     )
 
 
+_FP8_PREFILL_QUERY_BACKENDS = (
+    "FLASHINFER",
+    "TRTLLM_RAGGED",
+    "TOKENSPEED_MLA",
+)
+
+
 @functools.cache
 def backend_supports_prefill_query_quantization() -> bool:
     """Check if the selected MLA prefill backend supports query quantization.
@@ -2206,11 +2213,7 @@ def backend_supports_prefill_query_quantization() -> bool:
 
     vllm_config = get_current_vllm_config()
     backend_cls = get_mla_prefill_backend(vllm_config)
-    return backend_cls.get_name() in (
-        "FLASHINFER",
-        "TRTLLM_RAGGED",
-        "TOKENSPEED_MLA",
-    )
+    return backend_cls.get_name() in _FP8_PREFILL_QUERY_BACKENDS
 
 
 @dataclass(slots=True)
@@ -2643,15 +2646,23 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
     def determine_prefill_query_data_type(
         vllm_config: VllmConfig,
         model_dtype: torch.dtype,
+        kv_cache_dtype: str | None = None,
+        prefill_backend_name: str | None = None,
     ) -> torch.dtype:
         """Determine the query data type for prefill queries.
         Return FP8 dtype if cache is FP8 and prefill query quantization
         is enabled, else model dtype.
         """
+        cache_dtype = kv_cache_dtype or vllm_config.cache_config.cache_dtype
+        backend_supported = is_quantized_kv_cache(cache_dtype) and (
+            current_platform.is_device_capability_family(100)
+            and prefill_backend_name in _FP8_PREFILL_QUERY_BACKENDS
+            if prefill_backend_name is not None
+            else backend_supports_prefill_query_quantization()
+        )
         use_fp8 = (
-            is_quantized_kv_cache(vllm_config.cache_config.cache_dtype)
+            backend_supported
             and vllm_config.attention_config.use_prefill_query_quantization
-            and backend_supports_prefill_query_quantization()
         )
 
         if use_fp8:
@@ -2666,10 +2677,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 " backend is compatible with FP8 attention.",
             )
             return model_dtype
-        elif (
-            is_quantized_kv_cache(vllm_config.cache_config.cache_dtype)
-            and backend_supports_prefill_query_quantization()
-        ):
+        elif backend_supported:
             logger.warning_once(
                 "FP8 KV cache is enabled but prefill queries are not "
                 "quantized to FP8. For long-context workloads (ISL >= 4K), "
