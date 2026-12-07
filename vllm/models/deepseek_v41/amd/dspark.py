@@ -61,7 +61,7 @@ from .model import (
     _linear_scale_param_name,
     _use_sequence_parallel,
 )
-from .mono import draft_ctx, draft_embed
+from .mono import draft_ctx, draft_embed, glue
 from .mono.draft_ctx import shared_mxfp8_input
 from .mono_decode import flush as mono_flush
 from .mono_decode import link_layers
@@ -199,7 +199,9 @@ class DSparkDeepseekV4Model(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         embeds = (
-            draft_ctx.embed(self.embed_tokens, input_ids) if self.fused_glue else None
+            glue.fused_embedding(self.embed_tokens, input_ids)
+            if self.fused_glue
+            else None
         )
         return self.embed_tokens(input_ids) if embeds is None else embeds
 
@@ -218,16 +220,16 @@ class DSparkDeepseekV4Model(nn.Module):
         `precompute_and_store_context_kv`.
         """
         # amd_kernels route `main_proj` (gemm.mxfp8_linear)
-        proj = akr_draft.main_proj(self, aux_hidden_states)
-        if proj is None:
-            proj = self.main_proj(aux_hidden_states)
+        projected = akr_draft.main_proj(self, aux_hidden_states)
+        if projected is None:
+            projected = self.main_proj(aux_hidden_states)
         if self.fused_glue and torch.cuda.is_current_stream_capturing():
-            out = torch.empty_like(proj)
-            main_x_q = draft_ctx.norm_quant(self.main_norm, proj, out)
+            out = torch.empty_like(projected)
+            main_x_q = draft_ctx.norm_quant(self.main_norm, projected, out)
             if main_x_q is not None:
                 self._main_x_q = main_x_q
                 return out
-        return self.main_norm(proj)
+        return self.main_norm(projected)
 
     @torch.inference_mode()
     def precompute_and_store_context_kv(

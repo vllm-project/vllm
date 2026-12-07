@@ -219,13 +219,6 @@ def _gather_of(embed_tokens, input_ids: torch.Tensor) -> DraftEmbedGather | None
     return gather
 
 
-def embed_rows(embed_tokens, input_ids: torch.Tensor) -> torch.Tensor | None:
-    """`embed_tokens(input_ids)` by the gather launch, or None where vLLM's
-    lookup and all-reduce must run."""
-    gather = _gather_of(embed_tokens, input_ids)
-    return None if gather is None else gather.launch(input_ids, 0)[0]
-
-
 def embed_expanded(
     model, input_ids: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor] | None:

@@ -47,9 +47,10 @@ REPLAYS = 300
 # relative errors of the layer's parts that the whole-layer bounds cannot see
 # (`_check_layers`), 1.2-1.5x the largest seen on MI355X at TP2 / TP4 / TP8
 # the attention's share of the residual against bf16 dots: 3.3% seen with
-# fp8_ds_mla KV; plain fp8 rows round q and P to e4m3 (vLLM's plain path)
+# fp8_ds_mla KV, 5.4% with plain fp8 rows, which round q and P to e4m3 (vLLM's
+# plain path, itself 5.3-5.5% from bf16 dots)
 ATTN_SHARE = 0.045
-ATTN_SHARE_PLAIN = 0.0625
+ATTN_SHARE_PLAIN = 0.065
 SHARED_ONLY = 0.02  # the shared expert alone: 1.4% seen
 HC = 4
 

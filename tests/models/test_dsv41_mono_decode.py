@@ -210,7 +210,7 @@ def test_index_source_selects_between_the_kernels(run):
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
 def test_index_source_compressor_writes_its_main_cache_rows():
-    calls: list = []
+    calls = []
     rotary, indexer_rotary = object(), object()
 
     class Compressor:
@@ -809,9 +809,9 @@ def test_down_y_units_and_lds_budget(monkeypatch, tp, rows):
     assert tasks % 2 == 0 and tasks // 2 <= moe.DOWN_R_MAX
     assert blocks * WAVES * tasks == moe.DOWN_TASKS
     key = MoeBuild(tokens=rows, tp=tp)
-    monkeypatch.setenv("DSV41_MONO_DOWN_Y", "0")
+    monkeypatch.setenv("VLLM_DSV41_MONO_DOWN_Y", "0")
     assert not any(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
-    monkeypatch.setenv("DSV41_MONO_DOWN_Y", "1")
+    monkeypatch.setenv("VLLM_DSV41_MONO_DOWN_Y", "1")
     assert all(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
     rs = route_shape(key)
     assert moe.shared_down_units(rs) * moe.shared_down_tasks(rs) == moe.DOWN_TASKS
@@ -1227,7 +1227,7 @@ def test_gfx942_indexer_runs_vllm_op_off_decode_steps(monkeypatch, case, gfx942_
         si, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata)
     )
     monkeypatch.setattr(si, "enabled", lambda: case != "without the flag")
-    calls: list = []
+    calls = []
 
     def vllm_op(*args, **kwargs):
         calls.append(("vllm", args, kwargs))
@@ -1437,7 +1437,7 @@ def test_dspark_speculator_asks_the_draft_model_first():
     buffers, so the loop would fail here."""
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
-    calls: list = []
+    calls = []
 
     def sample_sequential(s, n, h):
         calls.append((s, n, h))
@@ -2066,6 +2066,30 @@ def test_fused_draft_bookkeeping_matches_the_runner(monkeypatch, seed, bonus):
     assert "bookkeeping" in state._served
     for a, b, what in zip(got, want, ("num_drafted", "num_verified")):
         _sm_assert_same(a, b, what)
+
+
+@needs_gpu
+def test_deferred_aux_means_keep_the_means_an_akr_seam_emitted():
+    """The deferred aux means (`glue.mean_hc`) take [T, hc, dim] streams; the
+    aux states an amd_kernels mHC seam appends are [T, dim] means already and
+    must come back as they are, in their place."""
+    from vllm.models.deepseek_v41.amd.mono import glue
+
+    g = torch.Generator().manual_seed(0)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g).to(torch.bfloat16).cuda()
+
+    streams = [rand(6, 4, 640), rand(6, 640), rand(6, 4, 640), rand(6, 4, 640)]
+    streams += [rand(6, 640), rand(6, 4, 640), rand(6, 4, 640)]
+    got = glue.mean_hc(streams)
+    assert len(got) == len(streams)
+    for s, o in zip(streams, got):
+        if s.dim() == 2:
+            assert o is s
+        else:
+            assert torch.equal(o, s.mean(dim=1))
+    assert glue.mean_hc([streams[1]])[0] is streams[1]
 
 
 @pytest.mark.parametrize(

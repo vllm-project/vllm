@@ -345,19 +345,42 @@ def stage_split(c, unit, pre=None):
     g = lane // 16
     r16 = lane % 16
     k0 = ch * ck
-    kv_len, val, qv = split_head(c, unit) if pre is None else pre
-    assert not c["fuse"] or ck >= WINDOW, "the unit's chunk holds the window"
-    if const_expr(c["fuse"]):
-        fused_in = fuse_loads(c, t)
-    qrow = d.heads * HEAD_DIM // 8
-    key = k0 + kt * 16 + r16
     if const_expr(GFX942):
-        data, sc, okv, is_c = key_rec(c, val)
+        # gfx942 keeps its first loads in place and in their order (the same
+        # ISA as before `split_head`); the loads ahead of the epoch are gfx950's
+        assert pre is None
+        if const_expr("krdy" in c):
+            await_flags(c, c["krdy"], 1, lambda u: t)
+        # the key count, this lane's key and q: independent loads, out together
+        # (the key table holds -1 past a token's keys)
+        kv_len = ld_i32(a["klen"], t, CM_DEV if const_expr("krdy" in c) else 0)
+        key = k0 + kt * 16 + r16
+        data, sc, okv, is_c = key_rec(c, key_val(c, t, key))
         # Waves past the chunk's key tiles redo a tile's scores and store
         # nothing (``SPLIT_KEYS_942``). The head tile is not wave dependent.
         owner = hgi == 0
         hgi = 0
+        qrow = d.heads * HEAD_DIM // 8
+        qv = []
+        for i in range_constexpr(cdiv(qrow, THREADS)):
+            u = fresh(tid) + THREADS * i
+            qv.append(
+                fx.Vector(
+                    bo.buffer_load(
+                        rsrc(a["q"]),
+                        (t * d.q_rows) // 2 + fx.min(u, qrow - 1) * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                    )
+                )
+            )
     else:
+        kv_len, val, qv = split_head(c, unit) if pre is None else pre
+        assert not c["fuse"] or ck >= WINDOW, "the unit's chunk holds the window"
+        if const_expr(c["fuse"]):
+            fused_in = fuse_loads(c, t)
+        qrow = d.heads * HEAD_DIM // 8
+        key = k0 + kt * 16 + r16
         data, sc, okv = key_rec(c, val)
         owner = None
     if k0 < kv_len:

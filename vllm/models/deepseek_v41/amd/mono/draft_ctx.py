@@ -33,9 +33,9 @@ seam runs (about 7 launches of torch ops and a GEMM before). It keeps the
 expression order of aiter's fused post-pre kernel, so the head hidden can
 differ from the unfused chain in a last bf16 bit.
 
-The embedding of the block's tokens is `draft_embed.py`; `embed` here is its
-fallback: one lookup kernel (this rank's vocab shard, zeros for the others) and
-the TP all-reduce.
+The embedding of the block's tokens is `draft_embed.py`; its fallback is the
+target's fused lookup (`glue.fused_embedding`: one lookup kernel, this rank's
+vocab shard with zeros for the others, and the TP all-reduce).
 """
 
 import os
@@ -78,67 +78,6 @@ def shared_mxfp8_input(
         return quantized
     values, scales = mxfp8_e4m3_quantize(x)
     return QuantizedActivation(values, scales, x.dtype, x.shape, kMxfp8Dynamic)
-
-
-@triton.jit
-def _embed_lookup_kernel(
-    ids_ptr, weight_ptr, out_ptr, start, end, hidden, BLOCK: tl.constexpr
-):
-    t = tl.program_id(0)
-    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    token = tl.load(ids_ptr + t).to(tl.int64)
-    inside = (token >= start) & (token < end)
-    row = tl.load(
-        weight_ptr + (token - start) * hidden + cols,
-        mask=(cols < hidden) & inside,
-        other=0.0,
-    )
-    tl.store(out_ptr + t * hidden + cols, row, mask=cols < hidden)
-
-
-def embed(embed_tokens: nn.Module, input_ids: torch.Tensor) -> torch.Tensor | None:
-    """`embed_tokens(input_ids)` of a vocab-parallel embedding in one lookup
-    kernel and the TP all-reduce, or None where this does not apply (a
-    quantized or extended embedding)."""
-    from vllm.distributed import tensor_model_parallel_all_reduce
-    from vllm.model_executor.layers.vocab_parallel_embedding import (
-        UnquantizedEmbeddingMethod,
-    )
-
-    idx = embed_tokens.shard_indices
-    weight = embed_tokens.weight
-    if (
-        embed_tokens.tp_size == 1
-        or input_ids.dim() != 1
-        or not isinstance(embed_tokens.quant_method, UnquantizedEmbeddingMethod)
-        or idx.added_vocab_end_index != idx.added_vocab_start_index
-        or weight.dtype != torch.bfloat16
-        or not weight.is_contiguous()
-    ):
-        return None
-    hidden = weight.shape[1]
-    out = torch.empty(
-        input_ids.shape[0], hidden, dtype=weight.dtype, device=weight.device
-    )
-    block = 1024
-    _embed_lookup_kernel[(input_ids.shape[0], triton.cdiv(hidden, block))](
-        input_ids,
-        weight,
-        out,
-        idx.org_vocab_start_index,
-        idx.org_vocab_end_index,
-        hidden,
-        BLOCK=block,
-        num_warps=4,
-    )
-    if embed_tokens.reduce_results:
-        group = embed_tokens.parallel_group
-        out = (
-            group.all_reduce(out)
-            if group is not None
-            else tensor_model_parallel_all_reduce(out)
-        )
-    return out
 
 
 def tail(
@@ -222,18 +161,16 @@ def _finish_plain_kernel(
         )  # fmt: skip
 
 
-_PLAIN_CHECKED: dict[int, bool] = {}
-
-
 def _plain_layer(attn: nn.Module) -> bool:
     """Whether `attn`'s SWA cache and KV norm are what `finish_plain` writes:
-    per-tensor fp8_e4m3 rows at unit scale."""
-    key = id(attn)
-    if key not in _PLAIN_CHECKED:
+    per-tensor fp8_e4m3 rows at unit scale. Checked at the first call (after
+    the weights and scales are loaded) and kept on the module."""
+    ok = getattr(attn, "_draft_ctx_plain", None)
+    if ok is None:
         if torch.cuda.is_current_stream_capturing():
             return False
         cache = attn.swa_cache_layer.kv_cache
-        _PLAIN_CHECKED[key] = bool(
+        ok = bool(
             cache.dtype == torch.float8_e4m3fn
             and cache.shape[-1] == KV_DIM
             and attn.head_dim == KV_DIM
@@ -242,7 +179,8 @@ def _plain_layer(attn: nn.Module) -> bool:
             and attn.rotary_emb.cos_sin_cache.shape[-1] == 64
             and float(attn._flashinfer_fp8_kv_scale) == 1.0
         )
-    return _PLAIN_CHECKED[key]
+        attn._draft_ctx_plain = ok
+    return ok
 
 
 def finish_plain(

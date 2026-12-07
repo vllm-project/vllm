@@ -76,8 +76,8 @@ straight from the peers. The target layers take the tuned paths
 (`layer.TUNED_RATIOS`) at TP2 (ratio 2), TP4 and TP8, which are bit-exact
 against the generic ones. The FP4 groups an ug task takes are per TP size and
 step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
-(`moe.run_down_y`, `moe_plan.down_y` by TP size and width; `DSV41_MONO_DOWN_Y=0`
-or `1` forces it off or on).
+(`moe.run_down_y`, `moe_plan.down_y` by TP size and width;
+`VLLM_DSV41_MONO_DOWN_Y=0` or `1` forces it off or on).
 
 ## Execution model and hand-offs
 
@@ -109,7 +109,8 @@ or `1` forces it off or on).
   sampler reads the full-vocabulary draft logits on every rank.
 - `draft_embed.py`: the block's embedding as one launch that reads each token's
   row from the owner rank's copy of its vocab shard in peer memory (no TP
-  all-reduce, no flags), writing the rows and the hc_mult streams.
+  all-reduce, no flags), writing the rows and the hc_mult streams. Where it
+  does not apply, the draft takes the target's lookup (`glue.fused_embedding`).
 - `draft_ctx.py`: `main_norm` and the MXFP8 quantization of `main_x` in one
   kernel (the FULL graph's context step; elsewhere `main_x` is quantized once
   for the three layers), the three layers' kv columns as one GEMM on stacked
@@ -155,10 +156,11 @@ or `1` forces it off or on).
 ## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
 
 `DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
-these to the model state's methods. Two of them are `ModelState` hooks that
-default to None, so the runner otherwise runs its own code: `prepare_step_inputs`
-(below) and `num_drafted_and_verified`. Off gfx950, or without `--monokernel`,
-every override defers to the parent and both hooks return None.
+these to the model state's methods. The model runner also calls
+`prepare_step_inputs` (below) and `num_drafted_and_verified` when a model state
+defines them, and runs its own code when they return None. Off gfx950, or
+without `--monokernel`, every override defers to the parent and both return
+None.
 
 - `prepare_step_inputs` (`step_meta.py`): a steady-state decode step's input
   batch, block tables, slot mappings and Engram lookback windows in one launch,
@@ -186,7 +188,8 @@ every override defers to the parent and both hooks return None.
   NaN counting, adaptive verification or FLy. Greedy ids equal vLLM's sampler;
   temperature rows reproduce `gumbel_sample`'s noise.
 - `glue.py`: the Engram masks, the aux-layer hidden-state means and the
-  embedding gather as fewer launches (`amd/model.py`).
+  embedding gather as fewer launches (`amd/model.py`). An aux state that an
+  amd_kernels mHC seam already emitted as a mean (`akr_mhc`) is kept as it is.
 
 `VLLM_DSV41_MONO_STEP_GLUE=0` turns the step glue off; `VLLM_DSV41_MONO_GLUE_OFF`
 takes a comma list of items (`step_inputs`, `swa_meta`, `glue`, `head`,

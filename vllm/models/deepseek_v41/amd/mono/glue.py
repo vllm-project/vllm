@@ -140,13 +140,18 @@ def _mean_hc_kernel(
 
 def mean_hc(streams: list[torch.Tensor]) -> list[torch.Tensor]:
     """`[s.mean(dim=1) for s in streams]` for contiguous [T, hc, dim] streams,
-    one launch per `_MAX_FUSED_MEANS` of them."""
-    outs: list[torch.Tensor] = []
-    for i in range(0, len(streams), _MAX_FUSED_MEANS):
-        chunk = streams[i : i + _MAX_FUSED_MEANS]
+    one launch per `_MAX_FUSED_MEANS` of them. An entry that is already a
+    [T, dim] mean (the aux state an amd_kernels mHC seam emits, `akr_mhc`)
+    is returned as it is, in its place."""
+    outs = list(streams)
+    todo = [i for i, s in enumerate(streams) if s.dim() == 3]
+    for k in range(0, len(todo), _MAX_FUSED_MEANS):
+        idx = todo[k : k + _MAX_FUSED_MEANS]
+        chunk = [streams[i] for i in idx]
         tokens, hc, dim = chunk[0].shape
         if not all(s.shape == chunk[0].shape and s.is_contiguous() for s in chunk):
-            outs.extend(s.mean(dim=1) for s in chunk)
+            for i, s in zip(idx, chunk):
+                outs[i] = s.mean(dim=1)
             continue
         res = [s.new_empty(tokens, dim) for s in chunk]
         if tokens:
@@ -163,7 +168,8 @@ def mean_hc(streams: list[torch.Tensor]) -> list[torch.Tensor]:
                 BLOCK=block,
                 num_warps=4,
             )
-        outs.extend(res)
+        for i, r in zip(idx, res):
+            outs[i] = r
     return outs
 
 
