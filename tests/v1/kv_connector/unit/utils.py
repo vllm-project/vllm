@@ -443,7 +443,8 @@ class ExportsKVCacheTestConnector(ExampleConnector):
 @dataclass
 class DeferredReadMetadata(KVConnectorMetadata):
     snapshot_blocks: list[int]
-    allocated_blocks: list[int]
+    reads_to_finish: list[int]
+    checks_page_zeroing: bool
 
 
 class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
@@ -462,6 +463,7 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
             self._kv_transfer_config.kv_connector_extra_config["result_path"]
         )
         self.snapshots: dict[int, torch.Tensor] = {}
+        self.pending_reads: set[int] = set()
 
     def register_kv_caches(self, kv_caches):
         self.cache = group_kernel_blocks(
@@ -475,16 +477,29 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def request_finished_all_groups(self, request, block_ids):
+        self.pending_reads.update(block_ids[self.group_id])
         return False, None
 
     def build_connector_meta(self, scheduler_output):
+        new_requests = scheduler_output.scheduled_new_reqs
+        # Any cache group can be the next owner of a released physical block.
+        reused = self.pending_reads.intersection(
+            block_id
+            for request in new_requests
+            for group_blocks in request.block_ids
+            for block_id in group_blocks
+        )
+        self.pending_reads.difference_update(reused)
         return DeferredReadMetadata(
             snapshot_blocks=[
                 block_id
-                for request in scheduler_output.scheduled_new_reqs
+                for request in new_requests
                 for block_id in request.block_ids[self.group_id]
             ],
-            allocated_blocks=scheduler_output.new_block_ids_to_zero or [],
+            reads_to_finish=sorted(reused),
+            checks_page_zeroing=not reused.isdisjoint(
+                scheduler_output.new_block_ids_to_zero or ()
+            ),
         )
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -509,13 +524,13 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
     def handle_preemptions(self, kv_connector_metadata):
         assert isinstance(kv_connector_metadata, DeferredReadMetadata)
         with gpu_sync_allowed():
-            for block_id in kv_connector_metadata.allocated_blocks:
-                expected = self.snapshots.pop(block_id, None)
-                if expected is not None:
-                    actual = self.cache[block_id].contiguous().view(torch.uint8).cpu()
-                    assert expected.any(), "the reference must contain computed KV"
-                    assert torch.equal(actual, expected), "pending KV read corrupted"
-                    self.result_path.touch()
+            for block_id in kv_connector_metadata.reads_to_finish:
+                expected = self.snapshots.pop(block_id)
+                actual = self.cache[block_id].contiguous().view(torch.uint8).cpu()
+                assert expected.any(), "the reference must contain computed KV"
+                assert torch.equal(actual, expected), "pending KV read corrupted"
+        if kv_connector_metadata.checks_page_zeroing:
+            self.result_path.touch()
 
 
 class TestExampleConnector(ExampleConnector):

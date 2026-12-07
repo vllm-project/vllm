@@ -11,9 +11,12 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.kv_connector as kv_connector_module
-import vllm.v1.worker.gpu.model_runner as model_runner_module
 from vllm.config import KVTransferConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVConnectorTransferResults,
+)
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -66,13 +69,12 @@ def _make_connector(
 
 def _scheduler_output(
     has_sync_kv_loads: bool, has_pending_kv_transfers: bool = False
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        kv_connector_metadata=object(),
-        finished_req_ids=set(),
-        has_sync_kv_loads=has_sync_kv_loads,
-        has_pending_kv_transfers=has_pending_kv_transfers,
-    )
+) -> SchedulerOutput:
+    output = SchedulerOutput.make_empty()
+    output.kv_connector_metadata = KVConnectorMetadata()
+    output.has_sync_kv_loads = has_sync_kv_loads
+    output.has_pending_kv_transfers = has_pending_kv_transfers
+    return output
 
 
 @pytest.mark.parametrize("has_sync_kv_loads", [False, True])
@@ -477,21 +479,23 @@ def test_connector_reads_old_kv_before_block_reuse(
     with vllm_runner(
         "Qwen/Qwen3.5-0.8B",
         language_model_only=True,
-        max_model_len=128,
-        max_num_batched_tokens=128,
+        max_model_len=2048,
+        max_num_batched_tokens=2048,
         max_num_seqs=1,
         num_gpu_blocks_override=8,
-        gpu_memory_utilization=0.1,
+        gpu_memory_utilization=0.4,
         enforce_eager=True,
         async_scheduling=False,
         enable_prefix_caching=False,
         disable_hybrid_kv_cache_manager=False,
         kv_transfer_config=config,
     ) as runner:
-        # More sequential requests than blocks forces real allocator reuse.
-        runner.generate_greedy([[42] * 32] * 16, max_tokens=1)
+        # Each prefill uses four attention blocks out of seven usable blocks.
+        # At least one released attention block must be cleared for the next owner.
+        runner.generate_greedy([[42] * 1920], max_tokens=1)
+        runner.generate_greedy([[43] * 1920], max_tokens=1)
 
-    assert result_path.exists(), "no pending read was checked during block reuse"
+    assert result_path.exists(), "no pending read was checked before page zeroing"
 
 
 @pytest.mark.parametrize(
@@ -535,8 +539,6 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
         output.kv_connector_metadata = None
     output.total_num_scheduled_tokens = num_tokens
     output.num_scheduled_tokens = {"new": num_tokens}
-    output.has_structured_output_spec_decode = False
-    output.skip_drafts = False
     runner = object.__new__(runner_cls)
     if isinstance(runner, MMEncoderModelRunner):
         monkeypatch.setattr(runner, "input_tensor_semaphore", nullcontext)
@@ -559,17 +561,10 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
         runner, "_merge_ec_connector_no_forward", lambda _, result: result
     )
 
-    class InputsReached(Exception):
-        pass
-
-    gather_batch_req_state = Mock(side_effect=InputsReached)
-    monkeypatch.setattr(runner, "gather_batch_req_state", gather_batch_req_state)
     expected_events = [] if disabled else ["handle"]
     if not dummy_run:
         expected_events.append("reuse")
     if dummy_run and not num_tokens:
-        gather_batch_req_state.return_value = (None, None)
-        gather_batch_req_state.side_effect = None
         runner.lora_config = None
         runner.is_encoder_decoder = False
         runner.cudagraph_manager = None
@@ -578,13 +573,15 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
         )
         runner.ubatch_runner = None
         runner.decode_query_len = 1
-        monkeypatch.setattr(
-            model_runner_module,
-            "dispatch_cg_and_sync_dp",
-            lambda *_args, **_kwargs: (SimpleNamespace(num_tokens=0), None),
-        )
-        runner.execute_model(output, dummy_run=True)
+        runner.execute_model(output, dummy_run=True, is_profile=True)
     elif num_tokens:
+
+        class InputsReached(Exception):
+            pass
+
+        monkeypatch.setattr(
+            runner, "gather_batch_req_state", Mock(side_effect=InputsReached)
+        )
         with pytest.raises(InputsReached):
             runner.execute_model(output, dummy_run=dummy_run)
     else:
