@@ -5402,7 +5402,7 @@ class rocm_aiter_ops:
     ) -> bool:
         """Whether AITER's tuned GEMM table has a hipBLASLt row for this
         device and (N, K): an fp8 x fp8 GEMM with per-token and per-channel
-        scales (``scaleAB``) and ``out_dtype`` output, at any M. Rows are keyed
+        scales (`scaleAB`) and `out_dtype` output, at any M. Rows are keyed
         on the GPU's arch and CU count, so a table tuned on one part of an
         arch is not taken on another."""
         if not current_platform.is_rocm():
