@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 import requests
 import torch
+from transformers import AutoConfig
 
 from tests.conftest import ImageTestAssets
 from tests.utils import RemoteOpenAIServer
@@ -84,6 +85,41 @@ async def test_chat_completions_with_image_embeds(
     assert chat_completion.choices[0].message.content is not None
     assert isinstance(chat_completion.choices[0].message.content, str)
     assert len(chat_completion.choices[0].message.content) > 0
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_with_mixed_image_embed_dtypes(
+    client_with_image_embeds: openai.AsyncOpenAI,
+):
+    hidden_size = AutoConfig.from_pretrained(MODEL_NAME).text_config.hidden_size
+    first = torch.zeros((1, hidden_size), dtype=torch.uint8)
+    second = tensor2base64(torch.full_like(first, 0.5, dtype=torch.bfloat16))
+
+    async def complete(first_embed: torch.Tensor):
+        return await client_with_image_embeds.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_embeds",
+                            "image_embeds": tensor2base64(first_embed),
+                        },
+                        {"type": "image_embeds", "image_embeds": second},
+                        {"type": "text", "text": "Describe these images."},
+                    ],
+                }
+            ],
+            temperature=0,
+            max_tokens=1,
+        )
+
+    # Change only the first image's storage dtype, not its shape or values.
+    control = await complete(first.bfloat16())
+    mixed = await complete(first)
+    assert control.choices[0].message.content
+    assert mixed.choices[0].message.content == control.choices[0].message.content
 
 
 @pytest.mark.asyncio

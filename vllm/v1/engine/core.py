@@ -30,6 +30,8 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -46,7 +48,7 @@ from vllm.outputs import RequestError
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
-from vllm.utils import numa_utils
+from vllm.utils import numa_utils, random_uuid
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -216,9 +218,9 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
-        if self.scheduler.connector is not None:  # type: ignore
-            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
-        if self.scheduler.ec_connector is not None:  # type: ignore
+        if self.scheduler.connector is not None:
+            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+        if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
         self.mm_receiver_cache = engine_receiver_cache_from_config(vllm_config)
@@ -1012,6 +1014,7 @@ class EngineCore:
         self,
         reset_running_requests: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> None:
         # reset_connector=True so external connectors clear alongside
         # local caches, matching the pause_generation(clear_cache=True)
@@ -1021,10 +1024,13 @@ class EngineCore:
             reset_connector=reset_connector,
         ):
             raise RuntimeError("Failed to reset the KV connector cache.")
-        self.reset_mm_cache()
+        if reset_mm_cache:
+            self.reset_mm_cache()
         self.reset_encoder_cache()
 
-    def _finish_pause(self, clear_cache: bool, reset_connector: bool) -> None:
+    def _finish_pause(
+        self, clear_cache: bool, reset_connector: bool, reset_mm_cache: bool
+    ) -> None:
         # The drain of a checkpoint prepare is complete. A failure leaves the
         # engine FAILED instead of serving, as nothing waits on this pause.
         preparing = self._checkpoint_state == CheckpointState.PREPARING
@@ -1033,10 +1039,19 @@ class EngineCore:
             # the last dummy batch an idle DP rank launches.
             self.model_executor.collective_rpc("synchronize_device")
             if clear_cache:
-                self._reset_caches(reset_connector=reset_connector)
+                self._reset_caches(
+                    reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
+                )
                 self._set_kv_cache_reclaimable(True)
+            if self.vllm_config.aux_output_config.enabled:
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
+                # The scheduler-side connector stops first and restarts last.
+                if (kv_connector := self.scheduler.get_kv_connector()) is not None:
+                    kv_connector.checkpoint_prepare()
                 self.collective_rpc("checkpoint_prepare")
                 self.collective_rpc("synchronize_device")
                 self._checkpoint_state = CheckpointState.PREPARED
@@ -1050,6 +1065,7 @@ class EngineCore:
         mode: PauseMode = "abort",
         clear_cache: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
@@ -1064,8 +1080,8 @@ class EngineCore:
         - `keep`: Set PAUSED_ALL; return a Future that completes when the
           output queue is empty.
 
-        `reset_connector` decides whether clearing caches also resets the
-        KV connector's cache.
+        `reset_connector` and `reset_mm_cache` decide whether clearing caches
+        also resets the KV connector's cache and the multimodal processor cache.
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
@@ -1086,7 +1102,7 @@ class EngineCore:
                 self.post_step(model_executed)
                 if not model_executed:
                     time.sleep(0.001)
-        self._finish_pause(clear_cache, reset_connector)
+        self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
 
         return None
 
@@ -1319,6 +1335,8 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        if self.vllm_config.aux_output_config.object_key_prefix is not None:
+            prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
@@ -1367,6 +1385,8 @@ class EngineCoreProc(EngineCore):
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
+    # Whether _report_idle() last reported the engine as idle.
+    _reported_idle = False
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1396,6 +1416,11 @@ class EngineCoreProc(EngineCore):
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
         self.reject_new_requests = False
+        # Restores suffix this id, which already has the DP rank.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._startup_kv_engine_id = (
+            kv_transfer_config.engine_id if kv_transfer_config is not None else None
+        )
 
         # Receiver for tensor IPC
         self.tensor_ipc_receiver: TensorIpcReceiver | None = None
@@ -1431,6 +1456,8 @@ class EngineCoreProc(EngineCore):
 
             self.addresses = addresses
             self.process_input_queue_block = True
+            if (kv_events_config := vllm_config.kv_events_config) is not None:
+                kv_events_config._frontend_endpoint = addresses.kv_events
             self._init_data_parallel(vllm_config)
 
             super().__init__(
@@ -1560,6 +1587,7 @@ class EngineCoreProc(EngineCore):
                 #    (client_addresses).
                 addresses.inputs = client_addresses.inputs
                 addresses.outputs = client_addresses.outputs
+                addresses.kv_events = client_addresses.kv_events
                 yield addresses
 
         # Update config which may have changed from the handshake
@@ -1886,6 +1914,7 @@ class EngineCoreProc(EngineCore):
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
+            self._report_idle(True)
             if self.input_queue.empty():
                 # Drain aborts queue; all aborts are also processed via input_queue.
                 with self.aborts_queue.mutex:
@@ -1910,6 +1939,22 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+
+        if self._reported_idle and self.has_work():
+            self._report_idle(False)
+
+    def _report_idle(self, idle: bool) -> None:
+        """Send stat loggers the scheduler stats when the engine stops or
+        resumes stepping."""
+        if idle == self._reported_idle:
+            return
+        self._reported_idle = idle
+        if (
+            self.vllm_config.observability_config.enable_logging_iteration_details
+            and (stats := self.scheduler.make_stats()) is not None
+        ):
+            stats.engine_idle = idle
+            self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()
@@ -2235,6 +2280,10 @@ class EngineCoreProc(EngineCore):
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
             ),
+            is_kv_consumer=(
+                self.vllm_config.kv_transfer_config is not None
+                and self.vllm_config.kv_transfer_config.is_kv_consumer
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
@@ -2492,6 +2541,7 @@ class EngineCoreProc(EngineCore):
         mode: PauseMode = "abort",
         clear_cache: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
@@ -2511,7 +2561,7 @@ class EngineCoreProc(EngineCore):
 
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
             try:
-                engine._finish_pause(clear_cache, reset_connector)
+                engine._finish_pause(clear_cache, reset_connector, reset_mm_cache)
             except Exception as e:
                 future.set_exception(e)
             else:
@@ -2527,7 +2577,7 @@ class EngineCoreProc(EngineCore):
         self.scheduler.set_pause_state(pause_state)
 
         if self._pause_complete():
-            self._finish_pause(clear_cache, reset_connector)
+            self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
             return None
 
         future = Future[Any]()
@@ -2539,8 +2589,12 @@ class EngineCoreProc(EngineCore):
     ) -> Future | None:
         """`pause_scheduler` for a user pause: "abort" and "wait" also reject
         new requests with a retryable error until resume, rather than queue
-        them. Other pauses (e.g. sleep) leave this policy unchanged."""
-        future = self.pause_scheduler(mode, clear_cache)
+        them. Other pauses (e.g. sleep) leave this policy unchanged.
+
+        "keep" also keeps the multimodal processor cache, which the requests it
+        keeps may still read and which does not depend on the weights.
+        `clear_cache` still clears the prefix and encoder caches."""
+        future = self.pause_scheduler(mode, clear_cache, reset_mm_cache=mode != "keep")
         self.reject_new_requests = mode != "keep"
         return future
 
@@ -2567,6 +2621,14 @@ class EngineCoreProc(EngineCore):
             return "Preparing for a checkpoint requires --enable-sleep-mode"
         if self.model_executor.is_sleeping:
             return "Preparing for a checkpoint requires an awake engine"
+        kv_connector = self.scheduler.get_kv_connector()
+        if kv_connector is not None and not kv_connector.supports_checkpoint(
+            self.vllm_config
+        ):
+            return (
+                f"{type(kv_connector).__name__} does not support process "
+                "checkpoints with this configuration"
+            )
         self._checkpoint_state = CheckpointState.PREPARING
         try:
             self.pause_generation(mode=mode, clear_cache=False)
@@ -2587,7 +2649,15 @@ class EngineCoreProc(EngineCore):
         logger.info("Restoring from a process checkpoint")
         self._checkpoint_state = CheckpointState.RESTORING
         try:
-            self.collective_rpc("checkpoint_restore")
+            args: tuple[str, ...] = ()
+            if (kv_transfer_config := self.vllm_config.kv_transfer_config) is not None:
+                # New KV engine to avoid caching on peers
+                engine_id = f"{self._startup_kv_engine_id}_{random_uuid()}"
+                kv_transfer_config.engine_id = engine_id
+                args = (engine_id,)
+            self.collective_rpc("checkpoint_restore", args=args)
+            if (kv_connector := self.scheduler.get_kv_connector()) is not None:
+                kv_connector.checkpoint_restore()
             self.wake_up(["kv_cache"])
         except Exception as e:
             self._fail_checkpoint(e)
@@ -2625,6 +2695,8 @@ class EngineCoreProc(EngineCore):
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
@@ -2921,15 +2993,24 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        scheduler_state = self.scheduler.collect_dp_state()
+        if scheduler_state is None and (
+            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
 
-        parallel_config = self.vllm_config.parallel_config
-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
-            self.dp_group,
-            has_unfinished=local_unfinished,
-            pending_pause=self.pending_pause,
+        has_unfinished, pause_consensus, scheduler_states = (
+            self.vllm_config.parallel_config.sync_dp_state(
+                self.dp_group,
+                has_unfinished=local_unfinished,
+                pending_pause=self.pending_pause,
+                scheduler_state=scheduler_state,
+            )
         )
+        if scheduler_states is not None:
+            self.scheduler.update_dp_state(
+                scheduler_states, all_idle=not has_unfinished
+            )
 
         if pause_consensus:
             self.ignore_start_dp_wave = True
