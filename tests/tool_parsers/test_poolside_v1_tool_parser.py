@@ -455,3 +455,31 @@ def test_non_streaming_matches_streaming_with_embedded_end_tag() -> None:
     non_streaming_args = json.loads(non_streaming.tool_calls[0].function.arguments)
     streaming_args = json.loads(streaming.tool_calls[0].function.arguments)
     assert non_streaming_args == streaming_args == {"content": content}
+
+
+def test_non_streaming_keeps_block_in_content_when_args_are_not_arg_pairs() -> None:
+    request = _build_weather_request(tool_choice="auto")
+    parser = _make_parser(request)
+
+    model_output = '<tool_call>get_weather\n{"city": "Paris"}</tool_call>'
+
+    result = parser.extract_tool_calls(model_output, request)
+
+    # Arguments in an unsupported (non-<arg_key>) format must not be dropped
+    # silently; the block stays part of the content, as before this change.
+    assert not result.tools_called
+    assert result.content == model_output
+
+
+def test_non_streaming_parses_whitespace_only_zero_arg_call() -> None:
+    request = _build_weather_request(tool_choice="auto")
+    parser = _make_parser(request)
+
+    model_output = "<tool_call>get_weather\n</tool_call>"
+
+    result = parser.extract_tool_calls(model_output, request)
+
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.name == "get_weather"
+    assert json.loads(result.tool_calls[0].function.arguments) == {}

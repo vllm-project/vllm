@@ -218,7 +218,10 @@ class PoolsideV1ToolParser(ToolParser):
             return None
         args_start = body.find(self.arg_key_start)
         if args_start == -1:
-            return name, ""
+            # Zero-argument call only if nothing follows the name; otherwise
+            # keep the previous behavior of leaving the block in the content
+            # (arguments in an unsupported format are not parsed).
+            return (name, "") if not body[cut:].strip() else None
         if body[cut:args_start].strip():
             return None
         return name, body[args_start:]
