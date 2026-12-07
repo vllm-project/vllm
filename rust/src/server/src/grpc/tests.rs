@@ -26,19 +26,19 @@ use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus as HealthServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::server::health_reporter;
-use tower::{ServiceExt as _, service_fn};
+use tower::service_fn;
 use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality};
 use vllm_chat::{
-    ChatBackend, ChatLlm, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatTextBackend,
-    DefaultChatOutputProcessor, DynChatOutputProcessor, DynChatRenderer,
-    NewChatOutputProcessorOptions, ParserSelection, RenderedPrompt, ResolvedParsers,
+    ChatBackend, ChatLlm, ChatRenderer, ChatRequest, ChatTextBackend, DefaultChatOutputProcessor,
+    DynChatOutputProcessor, DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection,
+    RenderedPrompt, ResolvedParsers,
 };
 use vllm_engine_core_client::mock_engine::{
     DEFAULT_MOCK_BLOCK_SIZE, DEFAULT_MOCK_MAX_MODEL_LEN, DEFAULT_MOCK_NUM_GPU_BLOCKS,
     MockEngineConfig, connect_to_bootstrapped_frontend, default_ready_response,
 };
 use vllm_engine_core_client::protocol::decode_value;
-use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
+use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig};
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
@@ -51,7 +51,6 @@ use vllm_engine_core_client::protocol::output::{
     UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
-use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
@@ -62,7 +61,7 @@ use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId
 use vllm_llm::EngineCoreLlm;
 use vllm_metrics::METRICS;
 use vllm_text::tokenizer::DynTokenizer;
-use vllm_text::{Prompt, SamplingHints, TextBackend, TextRequestProcessor};
+use vllm_text::{Prompt, SamplingHints, TextBackend};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
@@ -72,14 +71,11 @@ use super::convert::json_to_proto_struct;
 use super::health::{EngineHealth, HealthMonitor};
 use super::pb::control_client::ControlClient;
 use super::pb::inference_client::InferenceClient;
-use super::pb::render_server::Render as _;
 use super::{
     ControlServer, ControlServiceImpl, InferenceServer, InferenceServiceImpl, KvEventsServiceImpl,
-    RenderServiceImpl, pb,
+    pb,
 };
 use crate::listener::{Listener, MaybeTlsListener};
-use crate::model_names::ServedModelNames;
-use crate::render::RenderState;
 use crate::state::AppState;
 use crate::tls;
 use crate::tls_tests::{TestCerts, server_tls};
@@ -174,17 +170,6 @@ fn default_stream_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason
     ]
 }
 
-/// Chat template kwargs a render response forwards to generation, which are
-/// always sent as JSON text.
-fn gate_chat_template_kwargs(gate: pb::EngineReasoningGate) -> serde_json::Value {
-    match gate.chat_template_kwargs_encoding {
-        Some(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
-            json,
-        )) => serde_json::from_str(&json).unwrap(),
-        other => panic!("expected chat_template_kwargs_json, got {other:?}"),
-    }
-}
-
 fn ec_proto_struct(mm_hashes: &[&str]) -> prost_types::Struct {
     let ec_items: Vec<_> = mm_hashes
         .iter()
@@ -253,6 +238,8 @@ async fn recv_engine_message(dealer: &mut DealerSocket) -> Vec<bytes::Bytes> {
 struct FakeTextBackend {
     tokenizer: DynTokenizer,
     sampling_hints: SamplingHints,
+    /// Serve as with `--skip-tokenizer-init`: token IDs only.
+    skip_tokenizer_init: bool,
 }
 
 impl Default for FakeTextBackend {
@@ -260,6 +247,7 @@ impl Default for FakeTextBackend {
         Self {
             tokenizer: Arc::new(TestTokenizer::new()),
             sampling_hints: SamplingHints::default(),
+            skip_tokenizer_init: false,
         }
     }
 }
@@ -267,6 +255,10 @@ impl Default for FakeTextBackend {
 impl TextBackend for FakeTextBackend {
     fn tokenizer(&self) -> DynTokenizer {
         Arc::clone(&self.tokenizer)
+    }
+
+    fn has_tokenizer(&self) -> bool {
+        !self.skip_tokenizer_init
     }
 
     fn model_id(&self) -> &str {
@@ -293,6 +285,7 @@ impl ChatBackend for FakeTextBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -345,6 +338,7 @@ impl ChatBackend for FakeMultimodalBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -391,6 +385,7 @@ fn qwen_multimodal_model_info(
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -543,10 +538,11 @@ async fn grpc_test_server(
 
 async fn start_grpc_test_server(
     inference_service: InferenceServer<InferenceServiceImpl>,
-    control_service: ControlServer<ControlServiceImpl>,
+    control_service: impl Into<Option<ControlServer<ControlServiceImpl>>>,
     engine_health: EngineHealth,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> (Channel, tokio::task::JoinHandle<()>) {
+    let control_service = control_service.into();
     let (health_reporter, health_service) = health_reporter();
     let health_monitor = HealthMonitor::register(health_reporter, engine_health, true).await;
 
@@ -560,7 +556,7 @@ async fn start_grpc_test_server(
             .serve(shutdown, std::future::pending(), |stop| {
                 let server = TonicServer::builder()
                     .add_service(health_service)
-                    .add_service(control_service)
+                    .add_optional_service(control_service)
                     .add_service(inference_service)
                     .serve_with_incoming_shutdown(incoming, stop);
                 async move {
@@ -3340,1119 +3336,6 @@ async fn grpc_pause_withdraws_readiness_but_not_liveness() {
     }
 
     server_task.abort();
-}
-
-// ========================================================================================
-// Render service
-// ========================================================================================
-
-const RENDER_EOS_TOKEN_ID: u32 = 0xF010;
-
-/// Qwen3-like backend, so that `auto` parser selection resolves the reasoning
-/// and tool-call parsers, rendering each message as `role: text\n`.
-#[derive(Clone, Debug, Default)]
-struct FakeRenderBackend {
-    tool_call_parser: ParserSelection,
-    reasoning_parser: ParserSelection,
-}
-
-impl TextBackend for FakeRenderBackend {
-    fn tokenizer(&self) -> DynTokenizer {
-        Arc::new(
-            TestTokenizer::new()
-                .with_regular_token("<think>", 0xF001)
-                .with_regular_token("</think>", 0xF002)
-                .with_special_token("<|im_end|>", RENDER_EOS_TOKEN_ID),
-        )
-    }
-
-    fn model_id(&self) -> &str {
-        "Qwen/Qwen3-0.6B"
-    }
-}
-
-impl ChatBackend for FakeRenderBackend {
-    fn chat_renderer(&self) -> DynChatRenderer {
-        Arc::new(self.clone())
-    }
-
-    fn new_chat_output_processor(
-        &self,
-        request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions,
-    ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        let parsers = ResolvedParsers::new(
-            self.model_id(),
-            self.tokenizer(),
-            &self.tool_call_parser,
-            &self.reasoning_parser,
-        )?;
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
-            &parsers,
-            options.tool_strict_level,
-        )?))
-    }
-}
-
-impl ChatRenderer for FakeRenderBackend {
-    fn render(&self, request: &ChatRequest) -> vllm_chat::Result<RenderedPrompt> {
-        let mut prompt = String::new();
-        for message in &request.messages {
-            let mut text = message.text_content()?;
-            if let vllm_chat::ChatMessage::Assistant { content } = message {
-                for block in content {
-                    if let vllm_chat::AssistantContentBlock::ToolCall(call) = block {
-                        text.push_str(&format!(" {}({})", call.name, call.arguments));
-                    }
-                }
-            }
-            prompt.push_str(&format!("{}: {text}\n", message.role().as_str()));
-        }
-        if request.chat_options.add_generation_prompt() {
-            prompt.push_str("assistant:");
-        }
-        Ok(RenderedPrompt {
-            prompt: Prompt::Text(prompt),
-            media_order: None,
-            effective_template_kwargs: request.chat_options.template_kwargs.clone(),
-        })
-    }
-}
-
-fn render_state() -> RenderState {
-    render_state_with(FakeRenderBackend::default())
-}
-
-fn render_state_with(backend: FakeRenderBackend) -> RenderState {
-    let backend = Arc::new(backend);
-    RenderState {
-        model: "Qwen/Qwen3-0.6B".to_string(),
-        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
-        max_model_len: Some(1024),
-        text: TextRequestProcessor::new(backend.clone(), 1024),
-        chat: ChatRequestProcessor::new(backend, None, None),
-        lora_modules: Vec::new(),
-    }
-}
-
-fn render_service() -> RenderServiceImpl<RenderState> {
-    RenderServiceImpl::new(Arc::new(render_state()))
-}
-
-fn user_message(content: pb::chat_content::Content) -> pb::ChatMessage {
-    pb::ChatMessage {
-        message: Some(pb::chat_message::Message::User(pb::chat_message::User {
-            content: Some(pb::ChatContent {
-                content: Some(content),
-            }),
-        })),
-    }
-}
-
-fn user_text(text: &str) -> pb::ChatMessage {
-    user_message(pb::chat_content::Content::Text(text.to_string()))
-}
-
-fn weather_chat_request() -> pb::ChatRequest {
-    pb::ChatRequest {
-        messages: vec![user_text("Weather in Paris?")],
-        tools: vec![pb::ChatTool {
-            name: "get_weather".to_string(),
-            parameters_json: r#"{"type":"object","properties":{"city":{"type":"string"}}}"#
-                .to_string(),
-            ..Default::default()
-        }],
-        chat_template_kwargs_encoding: Some(
-            pb::chat_request::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
-                serde_json::json!({"enable_thinking": true}).to_string(),
-            ),
-        ),
-        ..Default::default()
-    }
-}
-
-fn render_token_ids(text: &str) -> Vec<u32> {
-    FakeRenderBackend::default().tokenizer().encode(text, false).expect("encode")
-}
-
-async fn render_chat(
-    service: &RenderServiceImpl<RenderState>,
-    chat: pb::ChatRequest,
-) -> pb::RenderChatResponse {
-    service
-        .render_chat(tonic::Request::new(pb::RenderChatRequest {
-            chat: Some(chat),
-            ..Default::default()
-        }))
-        .await
-        .expect("render chat")
-        .into_inner()
-}
-
-/// `parameters_json` must be a JSON object or `null`, as the HTTP tool DTO
-/// requires.
-#[tokio::test]
-async fn render_chat_rejects_non_object_tool_parameters() {
-    let service = render_service();
-    for parameters_json in [r#""schema""#, "[]", "1", "true"] {
-        let mut chat = weather_chat_request();
-        chat.tools[0].parameters_json = parameters_json.to_string();
-        let status = service
-            .render_chat(tonic::Request::new(pb::RenderChatRequest {
-                chat: Some(chat),
-                ..Default::default()
-            }))
-            .await
-            .expect_err("non-object parameters_json should be rejected");
-        assert_eq!(
-            status.code(),
-            tonic::Code::InvalidArgument,
-            "{parameters_json}"
-        );
-    }
-
-    let mut chat = weather_chat_request();
-    chat.tools[0].parameters_json = "null".to_string();
-    render_chat(&service, chat).await;
-}
-
-#[tokio::test]
-async fn render_chat_returns_rendered_prompt_and_reasoning_gate() {
-    let rendered = render_chat(&render_service(), weather_chat_request()).await;
-
-    assert_eq!(
-        rendered.prompt_token_ids,
-        render_token_ids("user: Weather in Paris?\nassistant:")
-    );
-    assert_eq!(rendered.structured_output, None);
-    // The engine's reasoning parser sees the same thinking mode as the template.
-    let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
-    assert_eq!(
-        gate_chat_template_kwargs(gate),
-        serde_json::json!({"enable_thinking": true})
-    );
-}
-
-#[tokio::test]
-async fn render_chat_truncates_prompt() {
-    let truncated = |side: pb::prompt_truncation::Side| pb::ChatRequest {
-        truncation: Some(pb::PromptTruncation {
-            limit: Some(pb::prompt_truncation::Limit::MaxTokens(4)),
-            side: side as i32,
-        }),
-        ..weather_chat_request()
-    };
-    let service = render_service();
-
-    let left = render_chat(
-        &service,
-        truncated(pb::prompt_truncation::Side::Unspecified),
-    )
-    .await;
-    let right = render_chat(&service, truncated(pb::prompt_truncation::Side::Right)).await;
-
-    assert_eq!(left.prompt_token_ids, render_token_ids("ant:"));
-    assert_eq!(right.prompt_token_ids, render_token_ids("user"));
-}
-
-/// Without a parser-built grammar, the constraint comes back as sent.
-#[tokio::test]
-async fn render_chat_echoes_structured_output_without_parsers() {
-    let structured_output = pb::StructuredOutput {
-        kind: Some(pb::structured_output::Kind::Json(
-            r#"{"type": "object", "required": ["b", "a"]}"#.to_string(),
-        )),
-    };
-    let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
-        tool_call_parser: ParserSelection::None,
-        reasoning_parser: ParserSelection::None,
-    })));
-    let chat = pb::ChatRequest {
-        tools: Vec::new(),
-        structured_output: Some(structured_output.clone()),
-        ..weather_chat_request()
-    };
-
-    let rendered = render_chat(&service, chat).await;
-
-    assert_eq!(rendered.structured_output, Some(structured_output));
-}
-
-/// Assistant blocks render in the order given, a tool call without arguments
-/// renders them as an empty object, and continuing a final message that is not
-/// an assistant's is the client's error.
-#[tokio::test]
-async fn render_chat_maps_assistant_blocks_and_generation_prompt_mode() {
-    use pb::assistant_content_block::Block;
-
-    let block = |block| pb::AssistantContentBlock { block: Some(block) };
-    let assistant = pb::ChatMessage {
-        message: Some(pb::chat_message::Message::Assistant(
-            pb::chat_message::Assistant {
-                blocks: vec![
-                    block(Block::Reasoning("think".to_string())),
-                    block(Block::Text("one ".to_string())),
-                    block(Block::ToolCall(pb::ChatToolCall {
-                        id: "call_1".to_string(),
-                        name: "get_weather".to_string(),
-                        arguments: String::new(),
-                    })),
-                    block(Block::Text("two".to_string())),
-                ],
-            },
-        )),
-    };
-    let chat = |messages, mode: pb::GenerationPromptMode| pb::ChatRequest {
-        messages,
-        generation_prompt_mode: mode as i32,
-        ..weather_chat_request()
-    };
-    let service = render_service();
-
-    let rendered = render_chat(
-        &service,
-        chat(
-            vec![user_text("Hi"), assistant],
-            pb::GenerationPromptMode::ContinueFinalAssistant,
-        ),
-    )
-    .await;
-    assert_eq!(
-        rendered.prompt_token_ids,
-        render_token_ids("user: Hi\nassistant: one two get_weather({})\n")
-    );
-
-    let status = service
-        .render_chat(tonic::Request::new(pb::RenderChatRequest {
-            chat: Some(chat(
-                vec![user_text("Hi")],
-                pb::GenerationPromptMode::ContinueFinalAssistant,
-            )),
-            ..Default::default()
-        }))
-        .await
-        .expect_err("no final assistant message");
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-}
-
-#[tokio::test]
-async fn render_chat_rejects_unknown_model() {
-    let status = render_service()
-        .render_chat(tonic::Request::new(pb::RenderChatRequest {
-            chat: Some(pb::ChatRequest {
-                model: "other-model".to_string(),
-                ..weather_chat_request()
-            }),
-            ..Default::default()
-        }))
-        .await
-        .expect_err("unknown model");
-
-    assert_eq!(status.code(), tonic::Code::NotFound);
-}
-
-#[tokio::test]
-async fn render_chat_accepts_lora_adapter_model() {
-    let service = RenderServiceImpl::new(Arc::new(RenderState {
-        lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
-        ..render_state()
-    }));
-    let chat = pb::ChatRequest {
-        model: "adapter-a".to_string(),
-        ..weather_chat_request()
-    };
-
-    let rendered = render_chat(&service, chat).await;
-
-    assert_eq!(
-        rendered.prompt_token_ids,
-        render_token_ids("user: Weather in Paris?\nassistant:")
-    );
-}
-
-#[tokio::test]
-async fn render_chat_returns_parser_grammar_for_required_tool_choice() {
-    let chat = pb::ChatRequest {
-        tool_choice: Some(pb::ChatToolChoice {
-            choice: Some(pb::chat_tool_choice::Choice::Mode(
-                pb::chat_tool_choice::Mode::Required as i32,
-            )),
-        }),
-        ..weather_chat_request()
-    };
-
-    let rendered = render_chat(&render_service(), chat).await;
-
-    let Some(pb::StructuredOutput {
-        kind: Some(pb::structured_output::Kind::StructuralTag(structural_tag)),
-    }) = rendered.structured_output
-    else {
-        panic!(
-            "expected a structural tag: {:?}",
-            rendered.structured_output
-        );
-    };
-    assert!(structural_tag.contains("get_weather"), "{structural_tag}");
-    // The grammar covers the output from its first token.
-    let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
-    assert_eq!(gate.reasoning_ended, Some(true));
-}
-
-#[tokio::test]
-async fn render_chat_composes_structured_output_into_parser_grammar() {
-    let chat = pb::ChatRequest {
-        structured_output: Some(pb::StructuredOutput {
-            kind: Some(pb::structured_output::Kind::Json(
-                r#"{"type":"object","properties":{"forecast_summary":{"type":"string"}}}"#
-                    .to_string(),
-            )),
-        }),
-        ..weather_chat_request()
-    };
-
-    let rendered = render_chat(&render_service(), chat).await;
-
-    let Some(pb::StructuredOutput {
-        kind: Some(pb::structured_output::Kind::StructuralTag(structural_tag)),
-    }) = rendered.structured_output
-    else {
-        panic!(
-            "expected a structural tag: {:?}",
-            rendered.structured_output
-        );
-    };
-    assert!(
-        structural_tag.contains("forecast_summary"),
-        "{structural_tag}"
-    );
-}
-
-/// Qwen2-VL-like backend whose renderer writes one `<|image_pad|>` per image.
-struct FakeMultimodalRenderBackend {
-    model_info: vllm_chat::multimodal::MultimodalModelInfo,
-}
-
-impl TextBackend for FakeMultimodalRenderBackend {
-    fn tokenizer(&self) -> DynTokenizer {
-        Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID))
-    }
-
-    fn model_id(&self) -> &str {
-        "test-model"
-    }
-}
-
-impl ChatBackend for FakeMultimodalRenderBackend {
-    fn chat_renderer(&self) -> DynChatRenderer {
-        Arc::new(FakeImagePadRenderer)
-    }
-
-    fn multimodal_model_info(&self) -> Option<&vllm_chat::multimodal::MultimodalModelInfo> {
-        Some(&self.model_info)
-    }
-
-    fn new_chat_output_processor(
-        &self,
-        request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions,
-    ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        let parsers = ResolvedParsers::new(
-            self.model_id(),
-            self.tokenizer(),
-            &ParserSelection::Auto,
-            &ParserSelection::Auto,
-        )?;
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
-            &parsers,
-            options.tool_strict_level,
-        )?))
-    }
-}
-
-struct FakeImagePadRenderer;
-
-impl ChatRenderer for FakeImagePadRenderer {
-    fn render(&self, request: &ChatRequest) -> vllm_chat::Result<RenderedPrompt> {
-        let mut prompt = String::new();
-        for message in &request.messages {
-            if let vllm_chat::ChatMessage::User {
-                content: vllm_chat::ChatContent::Parts(parts),
-            } = message
-            {
-                for part in parts {
-                    match part {
-                        vllm_chat::ChatContentPart::Text { text } => prompt.push_str(text),
-                        _ => prompt.push_str("<|image_pad|>"),
-                    }
-                }
-            }
-        }
-        Ok(RenderedPrompt {
-            prompt: Prompt::Text(prompt),
-            media_order: None,
-            effective_template_kwargs: Default::default(),
-        })
-    }
-}
-
-fn multimodal_render_service() -> RenderServiceImpl<RenderState> {
-    let backend = Arc::new(FakeMultimodalRenderBackend {
-        model_info: qwen_multimodal_model_info(Default::default()),
-    });
-    RenderServiceImpl::new(Arc::new(RenderState {
-        text: TextRequestProcessor::new(backend.clone(), 1024),
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
-        ..render_state()
-    }))
-}
-
-fn image_chat_request() -> pb::ChatRequest {
-    use pb::chat_content_part::Part;
-
-    pb::ChatRequest {
-        messages: vec![user_message(pb::chat_content::Content::Parts(
-            pb::ChatContentParts {
-                parts: vec![
-                    pb::ChatContentPart {
-                        part: Some(Part::ImageUrl(pb::ChatImageUrl {
-                            url: TINY_PNG_DATA_URI.to_string(),
-                            ..Default::default()
-                        })),
-                    },
-                    pb::ChatContentPart {
-                        part: Some(Part::Text("Describe".to_string())),
-                    },
-                ],
-            },
-        ))],
-        ..Default::default()
-    }
-}
-
-/// RenderChat preprocesses images into expanded placeholders plus the inline
-/// features that `Inference.Generate` accepts as preprocessed media.
-#[tokio::test]
-async fn render_chat_returns_preprocessed_media_for_generate() {
-    let rendered = render_chat(&multimodal_render_service(), image_chat_request()).await;
-
-    let [item] = rendered.media.as_slice() else {
-        panic!("expected one media item: {:?}", rendered.media);
-    };
-    let Some(pb::media_item::Source::Features(features)) = &item.source else {
-        panic!("expected preprocessed features: {item:?}");
-    };
-    let placeholder =
-        &rendered.prompt_token_ids[features.offset as usize..][..features.length as usize];
-    assert!(placeholder.len() > 1, "placeholder is expanded");
-    assert!(placeholder.iter().all(|&id| id == QWEN_IMAGE_TOKEN_ID));
-    assert!(features.mm_hash.is_some());
-
-    // The media decodes the way Inference.Generate decodes it.
-    let decoded = super::media::from_proto(rendered.media, None).expect("decode media");
-    assert!(
-        !decoded.preprocessed.is_empty(),
-        "expected preprocessed media"
-    );
-    assert!(decoded.preprocessed[0].data.is_some());
-}
-
-#[tokio::test]
-async fn render_chat_can_omit_media_kwargs() {
-    let rendered = multimodal_render_service()
-        .render_chat(tonic::Request::new(pb::RenderChatRequest {
-            chat: Some(image_chat_request()),
-            omit_media_kwargs: true,
-        }))
-        .await
-        .expect("render chat")
-        .into_inner();
-
-    let Some(pb::media_item::Source::Features(features)) = &rendered.media[0].source else {
-        panic!("expected preprocessed features");
-    };
-    assert_eq!(features.kwargs, None);
-    assert!(features.mm_hash.is_some());
-}
-
-/// Input the server cannot map is rejected rather than dropped or defaulted.
-#[tokio::test]
-async fn render_chat_rejects_unset_parts_and_unknown_enum_values() {
-    use pb::chat_content_part::Part;
-
-    let unknown = 99;
-    let with_part = |part| pb::ChatRequest {
-        messages: vec![user_message(pb::chat_content::Content::Parts(
-            pb::ChatContentParts {
-                parts: vec![pb::ChatContentPart { part }],
-            },
-        ))],
-        ..weather_chat_request()
-    };
-    let cases = [
-        ("unset part", with_part(None)),
-        (
-            "image detail",
-            with_part(Some(Part::ImageUrl(pb::ChatImageUrl {
-                url: TINY_PNG_DATA_URI.to_string(),
-                detail: unknown,
-                ..Default::default()
-            }))),
-        ),
-        (
-            "generation prompt mode",
-            pb::ChatRequest {
-                generation_prompt_mode: unknown,
-                ..weather_chat_request()
-            },
-        ),
-        (
-            "tool choice mode",
-            pb::ChatRequest {
-                tool_choice: Some(pb::ChatToolChoice {
-                    choice: Some(pb::chat_tool_choice::Choice::Mode(unknown)),
-                }),
-                ..weather_chat_request()
-            },
-        ),
-        (
-            "truncation side",
-            pb::ChatRequest {
-                truncation: Some(pb::PromptTruncation {
-                    limit: Some(pb::prompt_truncation::Limit::MaxTokens(4)),
-                    side: unknown,
-                }),
-                ..weather_chat_request()
-            },
-        ),
-    ];
-    let service = render_service();
-
-    for (case, chat) in cases {
-        let status = service
-            .render_chat(tonic::Request::new(pb::RenderChatRequest {
-                chat: Some(chat),
-                ..Default::default()
-            }))
-            .await
-            .expect_err(case);
-        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{case}");
-    }
-}
-
-/// Media that cannot be decoded is the client's error, as in HTTP render.
-#[tokio::test]
-async fn render_chat_rejects_undecodable_media_as_invalid_argument() {
-    use pb::chat_content_part::Part;
-
-    let chat = pb::ChatRequest {
-        messages: vec![user_message(pb::chat_content::Content::Parts(
-            pb::ChatContentParts {
-                parts: vec![pb::ChatContentPart {
-                    part: Some(Part::ImageUrl(pb::ChatImageUrl {
-                        url: "data:image/png;base64,bm90IGFuIGltYWdl".to_string(),
-                        ..Default::default()
-                    })),
-                }],
-            },
-        ))],
-        ..Default::default()
-    };
-
-    let status = multimodal_render_service()
-        .render_chat(tonic::Request::new(pb::RenderChatRequest {
-            chat: Some(chat),
-            ..Default::default()
-        }))
-        .await
-        .expect_err("undecodable image");
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
-}
-
-/// Tools sent while tool parsing is disabled are the client's error, as in
-/// HTTP chat completions.
-#[tokio::test]
-async fn render_chat_rejects_tools_when_tool_parsing_is_disabled() {
-    let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
-        tool_call_parser: ParserSelection::None,
-        reasoning_parser: ParserSelection::None,
-    })));
-
-    let status = service
-        .render_chat(tonic::Request::new(pb::RenderChatRequest {
-            chat: Some(weather_chat_request()),
-            ..Default::default()
-        }))
-        .await
-        .expect_err("tools need a tool parser");
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
-}
-
-async fn render_raw<S: crate::render::RenderContext>(
-    service: &RenderServiceImpl<S>,
-    request: pb::RenderRequest,
-) -> Result<pb::RenderResponse, tonic::Status> {
-    service
-        .render(tonic::Request::new(request))
-        .await
-        .map(tonic::Response::into_inner)
-}
-
-#[tokio::test]
-async fn render_raw_chat_returns_rendered_prompt_token_ids_and_reasoning_gate() {
-    let body = serde_json::json!({
-        "model": "render-model",
-        "messages": [{"role": "user", "content": "Weather in Paris?"}],
-        "chat_template_kwargs": {"enable_thinking": true}
-    });
-    let request = pb::RenderRequest {
-        api: pb::Api::Chat as i32,
-        body: serde_json::to_vec(&body).unwrap(),
-        ..Default::default()
-    };
-    let rendered = render_raw(&render_service(), request).await.expect("render raw chat");
-
-    assert_eq!(
-        rendered.prompt_token_ids,
-        render_token_ids("user: Weather in Paris?\nassistant:")
-    );
-    assert_eq!(rendered.structured_output, None);
-    let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
-    assert_eq!(
-        gate_chat_template_kwargs(gate),
-        serde_json::json!({"enable_thinking": true})
-    );
-}
-
-/// Exercise the actual HTTP route, including JSON validation and lowering.
-#[tokio::test]
-async fn render_raw_chat_parity_with_http_render_route() {
-    for response_format in [
-        None,
-        Some(serde_json::json!({
-            "type": "json_schema",
-            "json_schema": {"name": "answer", "schema": {"type": "object"}}
-        })),
-    ] {
-        let state = Arc::new(render_state());
-        let service = RenderServiceImpl::new(state.clone());
-        let mut body = serde_json::json!({
-            "model": "render-model",
-            "messages": [{"role": "user", "content": "Weather in Paris?"}],
-            "chat_template_kwargs": {"enable_thinking": true}
-        });
-        if let Some(format) = response_format {
-            body["response_format"] = format;
-        }
-        let body = serde_json::to_vec(&body).unwrap();
-        let raw = render_raw(
-            &service,
-            pb::RenderRequest {
-                api: pb::Api::Chat as i32,
-                body: body.clone(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("gRPC render");
-        let response = crate::routes::render::build_router(state)
-            .oneshot(
-                axum::http::Request::post("/v1/chat/completions/render")
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let http: serde_json::Value = serde_json::from_slice(&bytes).expect("HTTP render response");
-        let http_token_ids: Vec<u32> = http["token_ids"]
-            .as_array()
-            .expect("token_ids array")
-            .iter()
-            .map(|id| id.as_u64().expect("token id u64") as u32)
-            .collect();
-        assert_eq!(raw.prompt_token_ids, http_token_ids);
-        let structured_output: Option<StructuredOutputsParams> =
-            serde_json::from_value(http["sampling_params"]["structured_outputs"].clone()).unwrap();
-        assert_eq!(
-            raw.structured_output,
-            structured_output.as_ref().map(super::convert::structured_output_to_proto)
-        );
-        let gate = raw.engine_reasoning_gate.expect("reasoning gate");
-        assert_eq!(gate.reasoning_ended, http["reasoning_ended"].as_bool());
-        let kwargs = &http["reasoning_parser_kwargs"]["chat_template_kwargs"];
-        assert_eq!(&gate_chat_template_kwargs(gate), kwargs);
-        assert!(raw.media.is_empty());
-        assert!(http.get("features").is_none());
-    }
-}
-
-#[tokio::test]
-async fn render_raw_chat_rejects_trailing_bytes() {
-    let request = pb::RenderRequest {
-        api: pb::Api::Chat as i32,
-        body: b"{\"model\":\"render-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]} trailing".to_vec(),
-        ..Default::default()
-    };
-    let status = render_raw(&render_service(), request)
-        .await
-        .expect_err("trailing bytes should fail");
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(
-        status.message().contains("trailing characters"),
-        "{}",
-        status.message()
-    );
-}
-
-#[tokio::test]
-async fn render_raw_chat_rejects_malformed_json() {
-    let request = pb::RenderRequest {
-        api: pb::Api::Chat as i32,
-        body: b"{ invalid json ".to_vec(),
-        ..Default::default()
-    };
-    let status = render_raw(&render_service(), request)
-        .await
-        .expect_err("malformed json should fail");
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(
-        status.message().starts_with("Failed to parse the request body as JSON"),
-        "{}",
-        status.message()
-    );
-}
-
-#[tokio::test]
-async fn render_raw_chat_rejects_unsupported_api() {
-    let service = render_service();
-    let body = serde_json::to_vec(&serde_json::json!({
-        "model": "render-model",
-        "messages": [{"role": "user", "content": "Hi"}]
-    }))
-    .unwrap();
-
-    let test_cases = [
-        (
-            pb::Api::Unspecified as i32,
-            tonic::Code::InvalidArgument,
-            "api is required",
-        ),
-        (
-            pb::Api::Completions as i32,
-            tonic::Code::Unimplemented,
-            "api `API_COMPLETIONS` is not supported",
-        ),
-        (
-            pb::Api::AnthropicMessages as i32,
-            tonic::Code::Unimplemented,
-            "api `API_ANTHROPIC_MESSAGES` is not supported",
-        ),
-        (
-            pb::Api::Responses as i32,
-            tonic::Code::Unimplemented,
-            "api `API_RESPONSES` is not supported",
-        ),
-        (999, tonic::Code::InvalidArgument, "unknown api value 999"),
-    ];
-
-    for (api, expected_code, expected_msg) in test_cases {
-        let request = pb::RenderRequest {
-            api,
-            body: body.clone(),
-            ..Default::default()
-        };
-        let status = render_raw(&service, request)
-            .await
-            .expect_err(&format!("api {api} should fail"));
-        assert_eq!(status.code(), expected_code, "case: {api}");
-        assert!(
-            status.message().contains(expected_msg),
-            "case: {api}, got: {}",
-            status.message()
-        );
-    }
-}
-
-#[tokio::test]
-async fn render_raw_chat_rejects_unknown_model() {
-    let body = serde_json::json!({
-        "model": "non-existent-model",
-        "messages": [{"role": "user", "content": "Hi"}]
-    });
-    let request = pb::RenderRequest {
-        api: pb::Api::Chat as i32,
-        body: serde_json::to_vec(&body).unwrap(),
-        ..Default::default()
-    };
-    let status = render_raw(&render_service(), request)
-        .await
-        .expect_err("unknown model should fail");
-
-    assert_eq!(status.code(), tonic::Code::NotFound);
-    assert!(status.message().contains("The model `non-existent-model` does not exist."));
-}
-
-#[tokio::test]
-async fn render_raw_chat_enforces_validation_parity() {
-    let body = serde_json::json!({
-        "model": "render-model",
-        "messages": [{"role": "user", "content": "Hi"}],
-        "stream": false,
-        "stream_options": {"include_usage": true}
-    });
-    let request = pb::RenderRequest {
-        api: pb::Api::Chat as i32,
-        body: serde_json::to_vec(&body).unwrap(),
-        ..Default::default()
-    };
-    let status = render_raw(&render_service(), request)
-        .await
-        .expect_err("stream_options without stream should fail validation");
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(status.message().contains("stream_options"));
-}
-
-#[tokio::test]
-async fn render_raw_chat_accepts_lora_adapter_model() {
-    let service = RenderServiceImpl::new(Arc::new(RenderState {
-        lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
-        ..render_state()
-    }));
-    let body = serde_json::json!({
-        "model": "adapter-a",
-        "messages": [{"role": "user", "content": "Weather in Paris?"}],
-        "chat_template_kwargs": {"enable_thinking": true}
-    });
-    let request = pb::RenderRequest {
-        api: pb::Api::Chat as i32,
-        body: serde_json::to_vec(&body).unwrap(),
-        ..Default::default()
-    };
-    let rendered = render_raw(&service, request).await.expect("render raw chat lora");
-
-    assert_eq!(
-        rendered.prompt_token_ids,
-        render_token_ids("user: Weather in Paris?\nassistant:")
-    );
-}
-
-#[tokio::test]
-async fn render_raw_chat_returns_parser_grammar_for_required_tool_choice() {
-    let body = serde_json::json!({
-        "model": "render-model",
-        "messages": [{"role": "user", "content": "Weather in Paris?"}],
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
-            }
-        }],
-        "tool_choice": "required",
-        "chat_template_kwargs": {"enable_thinking": true}
-    });
-    let request = pb::RenderRequest {
-        api: pb::Api::Chat as i32,
-        body: serde_json::to_vec(&body).unwrap(),
-        ..Default::default()
-    };
-    let rendered = render_raw(&render_service(), request).await.expect("render raw chat tools");
-
-    let Some(pb::StructuredOutput {
-        kind: Some(pb::structured_output::Kind::StructuralTag(structural_tag)),
-    }) = rendered.structured_output
-    else {
-        panic!(
-            "expected a structural tag: {:?}",
-            rendered.structured_output
-        );
-    };
-    assert!(structural_tag.contains("get_weather"), "{structural_tag}");
-}
-
-/// Only the proto field selects the gRPC payload mode, even when the JSON
-/// body asks for the opposite HTTP mode.
-#[tokio::test]
-async fn render_raw_chat_uses_proto_mm_payload_only() {
-    let service = multimodal_render_service();
-    let mut reference = None;
-    for (mode, json_mode, return_mm_kwargs, includes_kwargs) in [
-        (pb::MmPayload::Unspecified, "none", false, true),
-        (pb::MmPayload::Tensors, "none", false, true),
-        (pb::MmPayload::None, "tensors", true, false),
-    ] {
-        let body = serde_json::json!({
-            "model": "render-model",
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}},
-                {"type": "text", "text": "Describe"}
-            ]}],
-            "mm_payload": json_mode,
-            "return_mm_kwargs": return_mm_kwargs
-        });
-        let rendered = render_raw(
-            &service,
-            pb::RenderRequest {
-                api: pb::Api::Chat as i32,
-                body: serde_json::to_vec(&body).unwrap(),
-                mm_payload: mode as i32,
-            },
-        )
-        .await
-        .expect("multimodal render");
-        let [item] = rendered.media.as_slice() else {
-            panic!("expected one image")
-        };
-        let Some(pb::media_item::Source::Features(features)) = &item.source else {
-            panic!("expected preprocessed features");
-        };
-        assert_eq!(features.kwargs.is_some(), includes_kwargs, "{mode:?}");
-        assert!(features.mm_hash.is_some());
-        let identity = (
-            rendered.prompt_token_ids.clone(),
-            features.mm_hash.clone(),
-            features.offset,
-            features.length,
-        );
-        if let Some(expected) = &reference {
-            assert_eq!(&identity, expected);
-        } else {
-            reference = Some(identity);
-        }
-    }
-}
-
-#[tokio::test]
-async fn render_raw_chat_rejects_unknown_mm_payload() {
-    for mm_payload in [3, 999] {
-        let status = render_raw(
-            &render_service(),
-            pb::RenderRequest {
-                api: pb::Api::Chat as i32,
-                body: br#"{"messages":[{"role":"user","content":"Hi"}]}"#.to_vec(),
-                mm_payload,
-            },
-        )
-        .await
-        .expect_err("unsupported payload mode");
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert!(status.message().contains("mm_payload"));
-    }
-}
-
-#[tokio::test]
-async fn render_raw_chat_enforces_output_token_limits() {
-    let service = render_service();
-    let body = serde_json::json!({
-        "model": "render-model",
-        "messages": [{"role": "user", "content": "Hi"}],
-        "max_completion_tokens": 1025
-    });
-    let status = render_raw(
-        &service,
-        pb::RenderRequest {
-            api: pb::Api::Chat as i32,
-            body: serde_json::to_vec(&body).unwrap(),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect_err("max_completion_tokens");
-    assert_eq!(
-        status.code(),
-        tonic::Code::InvalidArgument,
-        "status: {status}"
-    );
-}
-
-#[tokio::test]
-async fn render_raw_chat_rejects_unknown_model_with_engine_backed_state() {
-    let ipc = IpcNamespace::new().expect("create ipc namespace");
-    let handshake = ipc.handshake_endpoint();
-    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
-        handshake.clone(),
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-        |_, _| boxed_test_future(async {}),
-    ));
-    let client = EngineCoreClient::connect(
-        EngineCoreClientConfig::new_single(handshake)
-            .with_model_name("test-model")
-            .with_local_input_output_addresses(
-                Some(ipc.input_endpoint()),
-                Some(ipc.output_endpoint()),
-            ),
-    )
-    .await
-    .expect("connect client");
-    let chat = ChatLlm::from_shared_backend(
-        EngineCoreLlm::new(client),
-        Arc::new(FakeRenderBackend::default()) as Arc<dyn ChatTextBackend>,
-    )
-    .with_served_model_name("test-model");
-    let service = RenderServiceImpl::new(Arc::new(AppState::new(vec!["test-model".into()], chat)));
-    let status = render_raw(
-        &service,
-        pb::RenderRequest {
-            api: pb::Api::Chat as i32,
-            body: br#"{"model":"unknown-model","messages":[{"role":"user","content":"Hi"}]}"#
-                .to_vec(),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect_err("unknown model");
-    assert_eq!(status.code(), tonic::Code::NotFound);
-    engine_task.await.expect("mock engine shutdown");
-}
-
-/// Shutdown ends open health watches, including one on the overall server
-/// status, so the render gRPC server's drain finishes.
-#[tokio::test]
-async fn render_grpc_server_shutdown_ends_health_watches() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind grpc listener");
-    let addr = listener.local_addr().expect("local addr");
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let server = tokio::spawn(crate::render::serve_render_grpc(
-        Arc::new(render_state()),
-        MaybeTlsListener::plain(Listener::Tcp(listener)),
-        shutdown.clone(),
-    ));
-    let channel = Endpoint::from_shared(format!("http://{addr}"))
-        .expect("grpc endpoint")
-        .connect()
-        .await
-        .expect("connect grpc channel");
-    // Held until the server stops: dropping the client could close the
-    // connection and end the watch on its own.
-    let mut client = HealthClient::new(channel);
-    let mut watch = client
-        .watch(HealthCheckRequest {
-            service: String::new(),
-        })
-        .await
-        .expect("watch overall health")
-        .into_inner();
-    let first = watch.message().await.expect("watch message").expect("status");
-    assert_eq!(first.status, HealthServingStatus::Serving as i32);
-
-    shutdown.cancel();
-
-    tokio::time::timeout(Duration::from_secs(10), server)
-        .await
-        .expect("server drains")
-        .expect("server task")
-        .expect("server result");
-    drop(client);
 }
 
 type KvEventStream =
