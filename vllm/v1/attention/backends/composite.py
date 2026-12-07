@@ -116,14 +116,16 @@ class MMPrefixAttentionRouting(CompositeAttentionRouting):
 
 
 def _intersect_kernel_block_sizes(
-    first: type[AttentionBackend], second: type[AttentionBackend]
+    first: type[AttentionBackend],
+    second: type[AttentionBackend],
+    kv_cache_spec: KVCacheSpec | None = None,
 ):
     from vllm.v1.attention.backend import MultipleOf
 
     result: list[int | MultipleOf] = []
     seen: set[tuple[type, int]] = set()
-    for lhs in first.get_supported_kernel_block_sizes():
-        for rhs in second.get_supported_kernel_block_sizes():
+    for lhs in first.get_supported_kernel_block_sizes(kv_cache_spec):
+        for rhs in second.get_supported_kernel_block_sizes(kv_cache_spec):
             candidate: int | MultipleOf | None = None
             if isinstance(lhs, MultipleOf) and isinstance(rhs, MultipleOf):
                 candidate = MultipleOf(math.lcm(lhs.base, rhs.base))
@@ -252,6 +254,13 @@ def create_composite_attention_backend(
         def fused_qk_norm_rope_kvcache_supported(self):
             return self.general_impl.fused_qk_norm_rope_kvcache_supported()
 
+        def fused_v_norm_kvcache_supported(self):
+            # Either variant may run forward, so both must read V from the cache.
+            return all(
+                impl.fused_v_norm_kvcache_supported()
+                for impl in self.get_impl_variants()
+            )
+
         def do_qk_norm_rope_kvcache_update(self, *args, **kwargs):
             method = self.general_impl.do_qk_norm_rope_kvcache_update
             return method(*args, **kwargs)
@@ -294,11 +303,6 @@ def create_composite_attention_backend(
                 default=None,
             )
             self.routing = routing_policy(layer_names, vllm_config)
-
-        def set_kernel_block_size(self, kernel_block_size):
-            super().set_kernel_block_size(kernel_block_size)
-            for builder in self._builders:
-                builder.set_kernel_block_size(kernel_block_size)
 
         @classmethod
         def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
@@ -378,7 +382,9 @@ def create_composite_attention_backend(
             return CompositeAttentionMetadataBuilder
 
         @staticmethod
-        def get_supported_kernel_block_sizes():
+        def get_supported_kernel_block_sizes(
+            kv_cache_spec: KVCacheSpec | None = None,
+        ):
             if kernel_block_sizes:
                 return [
                     size
@@ -388,7 +394,9 @@ def create_composite_attention_backend(
                         for backend in (general_backend, causal_backend)
                     )
                 ]
-            return _intersect_kernel_block_sizes(general_backend, causal_backend)
+            return _intersect_kernel_block_sizes(
+                general_backend, causal_backend, kv_cache_spec
+            )
 
         @classmethod
         def supports_block_size(cls, block_size):

@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable
 
 import torch
 import torch.nn as nn
-from transformers.configuration_utils import PretrainedConfig
+from transformers.configuration_utils import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -15,10 +15,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
+    RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -31,7 +31,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
     BailingMoELinearAttention,
-    _build_rope_parameters,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
@@ -62,8 +61,6 @@ from .utils import (
     maybe_prefix,
 )
 
-logger = init_logger(__name__)
-
 
 def is_linear_layer(layer_idx, layer_group_size):
     if layer_idx is None:
@@ -79,7 +76,7 @@ class BailingMoeV25MLAAttention(nn.Module):
 
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         layer_id: int = 0,
         prefix: str = "attention",
@@ -174,11 +171,12 @@ class BailingMoeV25MLAAttention(nn.Module):
             self.q_a_layernorm = None
             self.q_b_proj = None
 
-        rope_parameters = _build_rope_parameters(config) or {}
         # MLA rotates the full qk_rope_head_dim,
         # partial_rotary_factor is for the linear-attn head only.
         rope_parameters = {
-            k: v for k, v in rope_parameters.items() if k != "partial_rotary_factor"
+            k: v
+            for k, v in (getattr(config, "rope_parameters", None) or {}).items()
+            if k != "partial_rotary_factor"
         }
         rope_parameters["rope_dim"] = self.qk_rope_head_dim
         max_position = getattr(config, "max_position_embeddings", 8192)
@@ -234,7 +232,7 @@ class BailingMoeV25(nn.Module):
 
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         layer_id: int = 0,
         prefix: str = "",
@@ -325,7 +323,7 @@ class BailingMoeV25(nn.Module):
             use_grouped_topk=self.use_grouped_topk,
             router_logits_dtype=self.router_dtype,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -349,7 +347,7 @@ class BailingMoeV25DecoderLayer(nn.Module):
 
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         vllm_config: VllmConfig,
         prefix: str = "layer",
         layer_id: int = 0,

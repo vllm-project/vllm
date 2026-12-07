@@ -2,10 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache helper for store."""
 
-from collections.abc import Iterator
-from dataclasses import dataclass
+import math
+import time
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import numpy as np
 import torch
 
 from vllm.config import (
@@ -18,12 +23,16 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_layout import _LAYER_DIM_H, _LAYER_DIM_N
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
+    from vllm.sampling_params import SamplingParams
 
 logger = init_logger(__name__)
 
@@ -31,6 +40,65 @@ EngineId = str
 # block ids as returned by the hybrid KV cache manager. list[list[int]] are allow
 # mutability and are for connector internal use only.
 BlockIds = tuple[list[int], ...] | list[list[int]]
+
+# kv_transfer_params key under which a prefill instance reports how far the
+# prompt's M-RoPE positions trail its token indices. A decode instance that gets
+# the expanded prompt without its multimodal inputs (e.g. one started with
+# --language-model-only) cannot derive this, and would otherwise place every
+# token it computes as if the prompt were plain text.
+MROPE_POSITION_DELTA_KEY = "mrope_position_delta"
+
+
+def get_transferred_mrope_position_delta(
+    vllm_config: VllmConfig, sampling_params: "SamplingParams | None"
+) -> int | None:
+    """The M-RoPE position delta the prefill instance reported for a request
+    whose KV this instance receives, or None if there is none to apply."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None or not kv_transfer_config.is_kv_consumer:
+        return None
+    if sampling_params is None or not sampling_params.extra_args:
+        return None
+    kv_transfer_params = sampling_params.extra_args.get("kv_transfer_params")
+    if not isinstance(kv_transfer_params, dict):
+        return None
+    delta = kv_transfer_params.get(MROPE_POSITION_DELTA_KEY)
+    if delta is None:
+        return None
+    # Transports that carry kv_transfer_params as a protobuf Struct turn every
+    # number into a float.
+    if isinstance(delta, float) and delta.is_integer():
+        delta = int(delta)
+    if isinstance(delta, bool) or not isinstance(delta, int):
+        logger.warning_once(
+            "Ignoring non-integer %s in kv_transfer_params: %r",
+            MROPE_POSITION_DELTA_KEY,
+            delta,
+        )
+        return None
+    return delta
+
+
+def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | None:
+    """Parse the request's offload cap, preserving zero and rejecting booleans."""
+    raw = kv_transfer_params.get("max_offload_tokens") if kv_transfer_params else None
+    if type(raw) is int and raw >= 0:
+        return raw
+    if raw is not None:
+        logger.warning(
+            "max_offload_tokens must be a non-negative int, got %r; ignoring", raw
+        )
+    return None
+
+
+def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
+    """Drop speculative scratch slots and keep only the running-state slot."""
+    if not blocks:
+        return blocks
+    # Keep at least the running-state slot, even before scratch allocation.
+    if num_scratch := min(num_spec_blocks, len(blocks) - 1):
+        blocks = blocks[:-num_scratch]
+    return blocks[-1:]
 
 
 def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
@@ -49,6 +117,20 @@ def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
     return None
 
 
+def kv_connector_may_load_foreign_kv(vllm_config: VllmConfig) -> bool:
+    """Whether the configured KV connector may load bytes that vLLM's own
+    cache writer did not produce for this KV cache layout.
+
+    Attention backends whose fast paths assume no foreign bytes (e.g. NaNs in
+    unwritten slots) reach the KV cache keep them only when this is False.
+    """
+    kv_config = vllm_config.kv_transfer_config
+    if kv_config is None:
+        return False
+    connector_cls = KVConnectorFactory.get_connector_class(kv_config)
+    return not connector_cls.only_restores_canonical_kv(kv_config)
+
+
 class KVOutputAggregator:
     """Utility class to aggregate the output of all workers into a single
     output corresponding to Rank 0 for scheduler."""
@@ -60,6 +142,8 @@ class KVOutputAggregator:
         self._send_remaining_count = dict[str, int]()
         self._failed_recving_pending = set[str]()
         self._expected_finished_count = expected_finished_count
+
+        self._salvaged_outputs: list[KVConnectorOutput] = []
 
     @classmethod
     def from_connector(cls, connector: "KVConnectorBase", world_size: int):
@@ -93,9 +177,18 @@ class KVOutputAggregator:
         aggregated_kv_connector_worker_meta = None
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
-        for model_runner_output in outputs:
-            assert model_runner_output is not None
-            kv_output = model_runner_output.kv_connector_output
+        mrope_position_deltas: dict[str, int] = {}
+
+        salvaged, self._salvaged_outputs = self._salvaged_outputs, []
+
+        kv_outputs: list[KVConnectorOutput | None] = []
+        for o in outputs:
+            assert o is not None
+            kv_outputs.append(o.kv_connector_output)
+
+        # Salvaged outputs from failed workers join this round so their
+        # transfer progress isn't lost.
+        for kv_output in chain(salvaged, kv_outputs):
             if not kv_output:
                 continue
             # Allow the worker to dynamically update the expected number of
@@ -156,6 +249,9 @@ class KVOutputAggregator:
 
             invalid_block_ids |= kv_output.invalid_block_ids
             self._failed_recving_pending |= kv_output.failed_recving
+            # Every rank computes the same deltas for the requests it adds.
+            if kv_output.mrope_position_deltas:
+                mrope_position_deltas.update(kv_output.mrope_position_deltas)
 
         failed_recving = self._failed_recving_pending & finished_recving
         self._failed_recving_pending -= failed_recving
@@ -172,10 +268,25 @@ class KVOutputAggregator:
             kv_connector_worker_meta=aggregated_kv_connector_worker_meta or None,
             invalid_block_ids=invalid_block_ids,
             failed_recving=failed_recving,
+            mrope_position_deltas=mrope_position_deltas or None,
             expected_finished_count=self._expected_finished_count,
         )
 
         return output
+
+    def ft_defer_kv_connector_outputs(
+        self, kv_connector_outputs: list[KVConnectorOutput | None]
+    ) -> None:
+        """Stash KV connector outputs from failed workers for replay at the
+        next aggregate().
+
+        kv_cache_events are dropped: replaying them could break the live
+        workers' event quorum, and a missed event only costs a cache miss.
+        """
+        for o in kv_connector_outputs:
+            if o is not None:
+                o.kv_cache_events = None
+        self._salvaged_outputs.extend(o for o in kv_connector_outputs if o)
 
 
 def _make_src_and_dst_indices(
@@ -246,8 +357,6 @@ def kv_postprocess_blksize_on_receive(cache, indices, block_size_ratio):
 
     """
     blocks_to_update = cache.index_select(0, indices)
-    # use physical order
-    blocks_to_update = blocks_to_update.permute(0, 2, 1, 3)
     n_kv_heads, block_size, head_size = blocks_to_update.shape[1:]
     remote_block_size = block_size // block_size_ratio
     n_blocks = block_size_ratio
@@ -257,56 +366,28 @@ def kv_postprocess_blksize_on_receive(cache, indices, block_size_ratio):
         .permute(0, 2, 1, 3, 4)
         .flatten(2, 3)
     )
-    permuted_blocks = permuted_blocks.permute(0, 2, 1, 3)
-    cache.index_copy_(0, indices, permuted_blocks)
-
-
-def kv_postprocess_layout_on_receive(cache, indices):
-    """Transforms the layout of received KV cache blocks to the local format.
-
-    This method corrects layout mismatches from direct memory copies by
-    permuting the tensor dimensions.
-
-    4D cache:
-    - **Source Layout:** `[num_blocks, n_kv_head, block_size, head_dim]`
-    - **Target Layout:** `[num_blocks, block_size, n_kv_head, head_dim]`
-    5D cache:
-    - **Source Layout:** `[num_blocks, kv_dim, n_kv_head, block_size, head_dim]`
-    - **Target Layout:** `[num_blocks, kv_dim, block_size, n_kv_head, head_dim]`
-
-    Implementation:
-    - x = blocks_to_update.reshape(src_shape) # view local kv with sender layout
-    - permuted_blocks = x.permute(*inv_order) # transpose n_kv_heads, block_size
-    - cache.index_copy_(0, indices, permuted_blocks) # copy permuted kv back
-
-    """
-    blocks_to_update = cache.index_select(0, indices)
-    target_shape = list(blocks_to_update.shape)
-    target_shape[0] = -1
-    inv_order = [0, 1, 3, 2, 4] if blocks_to_update.ndim == 5 else [0, 2, 1, 3]
-    src_shape = tuple(target_shape[i] for i in inv_order)
-    blocks_to_update = cache.index_select(0, indices)
-    permuted_blocks = blocks_to_update.reshape(src_shape).permute(*inv_order)
     cache.index_copy_(0, indices, permuted_blocks)
 
 
 def kv_postprocess_blksize_and_layout_on_receive(cache, indices, block_size_ratio):
     """Transforms the layout of received KV cache to the local block_size and LBHNC.
-    (Only works for local blocksize > remote blocksize)
+    (Only works for local blocksize >= remote blocksize)
 
     prefill is LBHNC, smaller block_size
     decode(local) is LBNHC, larger block_size
     """
     blocks_to_update = cache.index_select(0, indices)
 
-    block_size, n_kv_heads, head_size = blocks_to_update.shape[1:]
+    n_kv_heads, block_size, head_size = blocks_to_update.shape[1:]
     remote_block_size = block_size // block_size_ratio
     n_blocks = block_size_ratio
 
+    # View the received bytes in memory order as the remote head-major blocks.
     permuted_blocks = (
-        blocks_to_update.reshape(-1, n_blocks, n_kv_heads, remote_block_size, head_size)
-        .permute(0, 1, 3, 2, 4)
-        .flatten(1, 2)
+        blocks_to_update.transpose(1, 2)
+        .reshape(-1, n_blocks, n_kv_heads, remote_block_size, head_size)
+        .permute(0, 2, 1, 3, 4)
+        .flatten(2, 3)
     )
     cache.index_copy_(0, indices, permuted_blocks)
 
@@ -315,20 +396,20 @@ def yield_req_data(
     scheduler_output,
 ) -> Iterator[tuple[str, tuple[list[int], ...] | None, bool]]:
     """Yields:
-    (req_id, new_block_id_groups, preempted)
+    (req_id, block_id_groups, is_full_table)
 
+    `is_full_table` is True when `block_id_groups` is the request's whole
+    block table (new and resumed requests, which are both in
+    `scheduled_new_reqs`) rather than this step's additions.
     """
     # new requests
     for req_data in scheduler_output.scheduled_new_reqs:
-        yield req_data.req_id, req_data.block_ids, False
+        yield req_data.req_id, req_data.block_ids, True
 
     # cached requests
     cached_reqs = scheduler_output.scheduled_cached_reqs
-    yield from zip(
-        cached_reqs.req_ids,
-        cached_reqs.new_block_ids,
-        (req_id in cached_reqs.resumed_req_ids for req_id in cached_reqs.req_ids),
-    )
+    for req_id, block_id_groups in zip(cached_reqs.req_ids, cached_reqs.new_block_ids):
+        yield req_id, block_id_groups, False
 
 
 def get_current_attn_backends(
@@ -371,6 +452,71 @@ def get_current_attn_backends(
         ]
 
 
+def get_current_attn_backends_and_specs(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    fallback: list[type[AttentionBackend]],
+) -> tuple[
+    list[type[AttentionBackend]], list[AttentionSpec | None], list[list[str]] | None
+]:
+    """Distinct (backend, spec, query heads) groups of the transfer layers, with
+    their layer names, else `fallback` with no layer names.
+
+    The layer names let kernel block selection match the model runner's, which
+    picks per attention group. Attention caches in a block-outermost layout are
+    skipped: blocks there are never split group-wide
+    (`prepare_kernel_block_sizes`), and a cache that needs smaller kernel blocks
+    views them inside each block, so its kernel pages never split transferred
+    blocks. Compressed caches are skipped too (`check_compressed_kernel_split`
+    guards them).
+    """
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    groups: dict[
+        tuple[type[AttentionBackend], AttentionSpec | None, int], list[str]
+    ] = {}
+    has_layers = False
+    layer_type = cast(type[Any], AttentionLayerBase)
+    for group in kv_cache_config.transfer_groups:
+        layers = get_layers_from_vllm_config(vllm_config, layer_type, group.layer_names)
+        for name, layer in layers.items():
+            has_layers = True
+            group_spec = group.kv_cache_specs[name]
+            spec: AttentionSpec | None = None
+            if isinstance(group_spec, AttentionSpec):
+                if group_spec.tokens_per_state != 1 or layout.is_block_outermost:
+                    continue
+                spec = group_spec
+            key = (layer.get_attn_backend(), spec, getattr(layer, "num_heads", 0))
+            groups.setdefault(key, []).append(name)
+    if not has_layers:
+        return fallback, [None] * len(fallback), None
+    return (
+        [backend for backend, _, _ in groups],
+        [spec for _, spec, _ in groups],
+        list(groups.values()),
+    )
+
+
+def check_compressed_kernel_split(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, kernel_block_size: int
+) -> None:
+    """A layer-outer layout cannot split compressed pages into kernel blocks."""
+    if vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost:
+        return
+    for group in kv_cache_config.transfer_groups:
+        for spec in group.kv_cache_specs.values():
+            if (
+                isinstance(spec, AttentionSpec)
+                and spec.tokens_per_state > 1
+                and spec.block_size % kernel_block_size == 0
+                and spec.block_size != kernel_block_size
+            ):
+                raise NotImplementedError(
+                    "Compressed KV caches cannot be split into kernel blocks "
+                    "with a layer-outermost KV cache layout."
+                )
+
+
 def get_current_attn_backend(
     vllm_config: VllmConfig, layer_names: list[str] | None = None
 ) -> type[AttentionBackend]:
@@ -378,14 +524,230 @@ def get_current_attn_backend(
     return get_current_attn_backends(vllm_config, layer_names)[0]
 
 
+# The offset, shape and strides of a byte view in its block.
+SerializedMetaTensor = tuple[int, tuple[int, ...], tuple[int, ...]]
+# One layer's views, by component.
+SerializedLayerMetaTensors = dict[str, SerializedMetaTensor]
+
+
+def byte_view(cache: torch.Tensor) -> torch.Tensor:
+    """`cache` as bytes on the meta device, from its first element."""
+    size = cache.element_size()
+    assert cache.stride(-1) == 1
+    return torch.empty(0, dtype=torch.int8, device="meta").as_strided(
+        (*cache.shape[:-1], cache.shape[-1] * size),
+        (*(stride * size for stride in cache.stride()[:-1]), 1),
+    )
+
+
+def view_block_size_ratio(
+    views: dict[str, torch.Tensor], other_views: dict[str, torch.Tensor]
+) -> int:
+    """How many blocks of the other side a block of ours holds, from the
+    states of both sides' `KVCacheSpec.slice_for_tp_transfer` views of a
+    layer."""
+    for name, view in views.items():
+        if name in other_views:
+            num_states = other_views[name].shape[_LAYER_DIM_N]
+            if view.shape[_LAYER_DIM_N] % num_states:
+                raise NotImplementedError(
+                    f"A block of {name!r} holds {view.shape[_LAYER_DIM_N]} states "
+                    f"here, which is not a multiple of the other side's "
+                    f"{num_states}."
+                )
+            return view.shape[_LAYER_DIM_N] // num_states
+    return 1
+
+
+def serialize_layer_meta_tensors(
+    views: dict[str, torch.Tensor],
+) -> SerializedLayerMetaTensors:
+    return {
+        name: (view.storage_offset(), tuple(view.shape), tuple(view.stride()))
+        for name, view in views.items()
+    }
+
+
+def deserialize_layer_meta_tensors(
+    serialized: SerializedLayerMetaTensors,
+) -> dict[str, torch.Tensor]:
+    """The serialized byte views as tensors on the meta device."""
+    block = torch.empty(0, dtype=torch.int8, device="meta")
+    return {
+        name: block.as_strided(shape, strides, offset)
+        for name, (offset, shape, strides) in serialized.items()
+    }
+
+
+def pair_shards(
+    views: dict[str, torch.Tensor],
+    tp_size: int,
+    tp_rank: int,
+    other_views: dict[str, torch.Tensor],
+    other_tp_size: int,
+    *,
+    receiving: bool,
+) -> dict[int, list[tuple[torch.Tensor, torch.Tensor]]]:
+    """Pair a TP rank's `KVCacheSpec.slice_for_tp_transfer` views with those of
+    the ranks of another TP size: other rank -> `(shard, other shard)` pairs.
+
+    Both sides cut what TP shards of a view into shards of one length, the
+    longest that fits both, so equal TP sizes leave the views whole. Side by
+    side in rank order, the shards of a side are the whole layer:
+
+        TP 2   | rank 0          | rank 1          |   two shards to a rank
+        TP 4   | rank 0 | rank 1 | rank 2 | rank 3 |   one shard to a rank
+
+    A receiving shard takes the sending shard at the same position. A side
+    with more shards holds copies (heads replicated across ranks, Mamba2
+    groups or a state every rank holds whole), one shard to a rank: a receiver
+    takes one copy, and a sender gives to every copy.
+    """
+    pairs: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = defaultdict(list)
+    for name, view in views.items():
+        if name not in other_views:
+            raise NotImplementedError(
+                f"The other rank has no {name!r}: the two do not shard this "
+                "layer the same way."
+            )
+        other_view = other_views[name]
+        length = math.gcd(view.shape[_LAYER_DIM_H], other_view.shape[_LAYER_DIM_H])
+        shards = view.split(length, dim=_LAYER_DIM_H)
+        other_shards = other_view.split(length, dim=_LAYER_DIM_H)
+        num_shards = tp_size * len(shards)
+        other_num_shards = other_tp_size * len(other_shards)
+        copies = shards if num_shards > other_num_shards else other_shards
+        if shards[0].shape != other_shards[0].shape or (
+            num_shards != other_num_shards and len(copies) != 1
+        ):
+            raise NotImplementedError(
+                f"{name!r} is {num_shards} shards of {tuple(shards[0].shape)} here "
+                f"but {other_num_shards} of {tuple(other_shards[0].shape)} on the "
+                "other side: the two do not shard this layer the same way."
+            )
+        # The position of every shard of each side: [rank, shard of the rank].
+        ours = np.arange(num_shards).reshape(tp_size, len(shards))
+        theirs = np.arange(other_num_shards).reshape(other_tp_size, len(other_shards))
+        # Count the receiver's shards the way the sender counts its own.
+        if receiving:
+            ours = ours * other_num_shards // num_shards
+        else:
+            theirs = theirs * num_shards // other_num_shards
+        for other_rank in range(other_tp_size):
+            _, mine, others = np.intersect1d(
+                ours[tp_rank], theirs[other_rank], return_indices=True
+            )
+            for i, j in zip(mine, others):
+                pairs[other_rank].append((shards[i], other_shards[j]))
+    return pairs
+
+
+def expand_block_ids(block_ids: Sequence[int] | np.ndarray, num: int) -> np.ndarray:
+    """The ids of the `num` smaller blocks each block spans, e.g. `[1, 3]`
+    at 2 to a block is `[2, 3, 6, 7]`."""
+    ids = np.asarray(block_ids, dtype=np.int64)
+    return (ids[:, None] * num + np.arange(num)).reshape(-1)
+
+
+def transfer_block_positions(
+    num_transfer_blocks: int,
+    transfer_blocks_per_block: int,
+    *,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
+    num_computed_blocks: int = 0,
+) -> np.ndarray:
+    """Where in a request the transfer blocks of a rank sit, in the order of
+    its block ids.
+
+    A DCP rank holds every `dcp_size`-th block of a request from its
+    `dcp_rank`-th, every block without DCP; its ids start after the
+    `num_computed_blocks` of them already in its prefix cache. A block is
+    `transfer_blocks_per_block` transfer blocks. With DCP 2 and two transfer
+    blocks to a block, rank 1 holds:
+
+        block of the request    |  0  |  1  |  2  |  3  |  4  |  5  |
+        block of rank 1               |  0  |     |  1  |     |  2  |
+        position                      | 2 3 |     | 6 7 |     |10 11|
+    """
+    num_blocks = cdiv(num_transfer_blocks, transfer_blocks_per_block)
+    block = dcp_rank + (num_computed_blocks + np.arange(num_blocks)) * dcp_size
+    return expand_block_ids(block, transfer_blocks_per_block)[:num_transfer_blocks]
+
+
+def contiguous_byte_ranges(
+    pairs: Iterable[tuple[torch.Tensor, torch.Tensor]],
+) -> list[tuple[int, int, int]]:
+    """Split pairs of same-shape views into byte ranges contiguous in both.
+
+    `pairs` are the views `pair_shards` pairs up from each side's
+    `KVCacheSpec.slice_for_tp_transfer`, which may differ in physical layout.
+    Returns `(src_offset, dst_offset, num_bytes)` per range, with offsets in
+    bytes from the start of each view's storage.
+    """
+    ranges = []
+    for src, dst in pairs:
+        if src.shape != dst.shape or src.element_size() != dst.element_size():
+            raise ValueError(
+                f"Cannot pair {tuple(src.shape)} x {src.element_size()}B with "
+                f"{tuple(dst.shape)} x {dst.element_size()}B."
+            )
+        if src.numel() == 0:
+            continue
+        # Coalesce the pair: the fewest dims, outermost first, that address
+        # the same bytes of both views.
+        dims: list[tuple[int, int, int]] = []
+        for s, d, size in sorted(
+            zip(src.stride(), dst.stride(), src.shape), reverse=True
+        ):
+            if size == 1:
+                continue
+            if dims and dims[-1][:2] == (s * size, d * size):
+                size *= dims.pop()[2]
+            dims.append((s, d, size))
+        contiguous = dims.pop()[2] if dims and dims[-1][:2] == (1, 1) else 1
+
+        src_offsets = torch.tensor(
+            [src.storage_offset()], dtype=torch.int64, device="cpu"
+        )
+        dst_offsets = torch.tensor(
+            [dst.storage_offset()], dtype=torch.int64, device="cpu"
+        )
+        for s, d, size in dims:
+            idx = torch.arange(size, dtype=torch.int64, device="cpu")
+            src_offsets = (src_offsets[:, None] + idx * s).flatten()
+            dst_offsets = (dst_offsets[:, None] + idx * d).flatten()
+        elem = src.element_size()
+        ranges += [
+            (s * elem, d * elem, contiguous * elem)
+            for s, d in zip(src_offsets.tolist(), dst_offsets.tolist())
+        ]
+    return ranges
+
+
+def coalesce_byte_ranges(ranges: Iterable[tuple]) -> list[tuple]:
+    """Merge each `(offset, other_offset, num_bytes, *rest)` range into the
+    one before it when it starts where that one ends on both sides. The
+    merged range keeps the `rest` of its first."""
+    merged: list[tuple] = []
+    for src, dst, size, *rest in ranges:
+        if merged:
+            last_src, last_dst, last_size, *last_rest = merged[-1]
+            if (last_src + last_size, last_dst + last_size) == (src, dst):
+                merged[-1] = (last_src, last_dst, last_size + size, *last_rest)
+                continue
+        merged.append((src, dst, size, *rest))
+    return merged
+
+
 # ---- Per-engine transfer info ----
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EngineTransferInfo:
     """Common per-remote-engine transfer state, computed at handshake.
 
-    Stored per ``(engine_id, pp_rank)`` inside ``TransferTopology._engines``.
+    Stored per `(engine_id, pp_rank)` inside `TransferTopology._engines`.
     """
 
     remote_tp_size: int
@@ -473,8 +835,8 @@ class TransferTopology:
     def dcp_rank(self) -> int:
         """This rank's DCP coverage rank.
 
-        with ``dcp_size in (1, tp_size)`` enforced at the connector boundary, a
-        rank's DCP identity is always exactly ``tp_rank % dcp_size``.
+        with `dcp_size in (1, tp_size)` enforced at the connector boundary, a
+        rank's DCP identity is always exactly `tp_rank % dcp_size`.
         """
         return self.tp_rank % self.dcp_size
 
@@ -486,7 +848,7 @@ class TransferTopology:
         """Calculate the tensor parallel ratio between local and remote TP.
 
         Positive when local_tp >= remote_tp (local workers read from the
-        same remote worker in groups of size ``tp_ratio``).  Negative when
+        same remote worker in groups of size `tp_ratio`).  Negative when
         remote_tp > local_tp (ratio is flipped).
         """
         if self.tp_size >= remote_tp_size:
@@ -531,69 +893,73 @@ class TransferTopology:
         """Whether the local engine's KV cache is replicated."""
         return self.is_mla or self.tp_size > self.total_num_kv_heads
 
-    def dcp_source_ranks(self, remote_tp_size: int, remote_dcp_size: int) -> list[int]:
-        """Remote ranks whose DCP slice overlaps mine (MLA, ``remote_dcp_size > 1``).
-
-        Shared by ``handshake_target_ranks`` (who to query metadata from) and
-        ``compute_tp_mapping`` (who to actually read from) — for MLA the two
-        questions have the identical answer, since DCP sharding is the only
-        thing keeping a remote rank from being interchangeable with any other.
-        """
-        local_dcp_size = self.dcp_size
-        local_dcp_rank = self.dcp_rank
-        if local_dcp_size <= remote_dcp_size:
-            # Keep every remote rank whose slice sits inside mine. When
-            # local_dcp_size == 1 (replicated locally), local_dcp_rank == 0 reduces to
-            # every remote rank, since no single one holds the whole sequence.
-            return [
-                r for r in range(remote_tp_size) if r % local_dcp_size == local_dcp_rank
-            ]
-        # Local finer-grained: exactly one remote rank covers my whole slice
-        return [local_dcp_rank % remote_dcp_size]
-
     def handshake_target_ranks(
         self, remote_tp_size: int, remote_dcp_size: int = 1
     ) -> list[int]:
-        """Pre-registration: compute which remote TP ranks to handshake with.
+        """The remote TP ranks this rank handshakes with: those holding some
+        of what it holds. Pure math on the TP and DCP sizes of the two
+        sides; the remote engine need not be registered yet.
 
-        Pure math based on local/remote TP (and DCP, when the remote shards
-        its KV cache) sizes — does not require the remote engine to be
-        registered yet.
+        DCP: a DCP rank holds every `dcp_size`-th block of a request from
+        its `dcp_rank`-th, so two ranks hold blocks in common when their
+        DCP ranks agree modulo `shared`, the greatest common divisor of the
+        DCP sizes.
 
-        DCP support is scoped to ``dcp_size in (1, tp_size)`` on each side
-        and DCP sizes that divide one another: neither side ever has a
-        partially-duplicated, partially-sharded KV cache. When the
-        remote is not sharded (``remote_dcp_size == 1``) this reduces
-        exactly to the DTP>=PTP case, since a sharded local side
-        already has ``tp_size == dcp_size``.
+        TP: the ranks of a DCP group hold the same shards of a layer, so
+        along what TP shards the remote counts as its DCP groups (as its
+        ranks, without DCP). Our ranks holding blocks in common with a
+        remote rank are every `shared`-th of ours, and each talks to the
+        groups at its place among those, so that every remote rank hears
+        from one. With two such ranks and four remote groups:
+
+            every `shared`-th of ours  | 0                 | 1                 |
+            remote DCP groups          | group 0 | group 1 | group 2 | group 3 |
         """
-        if remote_dcp_size > 1:
-            return self.dcp_source_ranks(remote_tp_size, remote_dcp_size)
+        if remote_tp_size % remote_dcp_size:
+            raise NotImplementedError(
+                f"A remote of tensor parallel size {remote_tp_size} cannot have "
+                f"DCP size {remote_dcp_size}."
+            )
+        num_dcp_groups = remote_tp_size // remote_dcp_size
+        shared = math.gcd(self.dcp_size, remote_dcp_size)
+        place, num_places = self.tp_rank // shared, self.tp_size // shared
+        assert num_places % num_dcp_groups == 0 or num_dcp_groups % num_places == 0, (
+            f"Local tensor parallel size {self.tp_size} and remote tensor "
+            f"parallel size {remote_tp_size} are not divisible by one another."
+        )
+        dcp_groups = range(
+            place * num_dcp_groups // num_places,
+            cdiv((place + 1) * num_dcp_groups, num_places),
+        )
+        return [
+            rank
+            for dcp_group in dcp_groups
+            for rank in range(
+                dcp_group * remote_dcp_size, (dcp_group + 1) * remote_dcp_size
+            )
+            if self.shares_blocks(rank, remote_dcp_size)
+        ]
 
-        tp_ratio = self.tp_ratio(remote_tp_size)
-        if tp_ratio > 0:
-            return [self.tp_rank // tp_ratio]
-        abs_ratio = -tp_ratio
-        return [self.tp_rank * abs_ratio + i for i in range(abs_ratio)]
+    def shares_blocks(self, remote_rank: int, remote_dcp_size: int) -> bool:
+        """Whether a remote rank holds blocks of a request that this rank
+        holds too."""
+        shared = math.gcd(self.dcp_size, remote_dcp_size)
+        return (remote_rank % remote_dcp_size - self.dcp_rank) % shared == 0
 
     def dcp_consumer_count(self, remote_tp_size: int, remote_dcp_size: int) -> int:
         """How many local ranks (in aggregate) read from a given remote rank.
 
         Used by the producer side to know how many reader notifications to
-        wait for before freeing a request's blocks. Reuses ``tp_ratio``
-        whenever the remote isn't sharded — a sharded local side already
-        has ``tp_size == dcp_size``, so the existing TP-ratio formula is
-        already correct there unmodified.
+        wait for before freeing a request's blocks.
         """
-        if remote_dcp_size > 1:
-            if self.dcp_size == 1:
-                # Replicated locally: every local rank reads every shard.
-                return self.tp_size
-            # Both sharded, different degrees.
-            return max(1, self.dcp_size // remote_dcp_size)
-        # Remote replicated: `tp_ratio` local ranks share each remote rank
-        # when local_tp >= remote_tp, else each remote rank has one reader.
-        return max(1, self.tp_ratio(remote_tp_size))
+        remote_rank = self.handshake_target_ranks(remote_tp_size, remote_dcp_size)[0]
+        return sum(
+            remote_rank
+            in replace(self, tp_rank=tp_rank).handshake_target_ranks(
+                remote_tp_size, remote_dcp_size
+            )
+            for tp_rank in range(self.tp_size)
+        )
 
     def target_remote_ranks(
         self, remote_engine_id: EngineId, remote_pp_rank: int = 0
@@ -603,12 +969,7 @@ class TransferTopology:
         multiple remote ranks.
         """
         info = self._engines[(remote_engine_id, remote_pp_rank)]
-        tp_ratio = self.tp_ratio(info.remote_tp_size)
-        if tp_ratio > 0:
-            return [self.tp_rank // tp_ratio]
-        # remote TP > local TP: read from |tp_ratio| remote workers
-        abs_ratio = -tp_ratio
-        return [self.tp_rank * abs_ratio + i for i in range(abs_ratio)]
+        return self.handshake_target_ranks(info.remote_tp_size)
 
     def describe(self, remote_engine_id: EngineId, remote_pp_rank: int = 0) -> str:
         """One-line summary of transfer config for logging."""
@@ -625,3 +986,54 @@ class TransferTopology:
             f"local_rank={self.tp_rank}, "
             f"remote_block_len={info.remote_block_len})"
         )
+
+
+class CircuitBreaker:
+    """Opens for `cooldown_s` after `failure_threshold` consecutive
+    failures; callers skip requests while it is open. After the cooldown,
+    `allow()` admits a single probe and holds others for `probe_window_s`:
+    a failed probe reopens the breaker, a success closes it, and a probe that
+    never reports back lets the next request probe once the window passes."""
+
+    def __init__(
+        self,
+        name: str,
+        cooldown_s: float,
+        failure_threshold: int,
+        probe_window_s: float,
+    ):
+        assert cooldown_s > 0 and failure_threshold > 0 and probe_window_s > 0
+        self.name = name
+        self.cooldown_s = cooldown_s
+        self.failure_threshold = failure_threshold
+        self.probe_window_s = probe_window_s
+        self._failures = 0
+        self._open_until = 0.0
+
+    @property
+    def is_open(self) -> bool:
+        return time.monotonic() < self._open_until
+
+    def allow(self) -> bool:
+        now = time.monotonic()
+        if now < self._open_until:
+            return False
+        if self._failures >= self.failure_threshold:
+            self._open_until = now + self.probe_window_s
+        return True
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._failures >= self.failure_threshold:
+            self._open_until = time.monotonic() + self.cooldown_s
+            logger.warning(
+                "%s circuit breaker opened after %d consecutive failures; "
+                "skipping requests for %s seconds",
+                self.name,
+                self._failures,
+                self.cooldown_s,
+            )
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._open_until = 0.0

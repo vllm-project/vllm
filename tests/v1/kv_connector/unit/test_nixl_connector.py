@@ -2,28 +2,45 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import dataclasses
 import inspect
 import os
 import queue
+import socket
+import sys
 import tempfile
 import textwrap
+import threading
 import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import msgspec
 import numpy as np
 import pytest
 import ray
 import torch
+from transformers import DeepseekV2Config
 
 from tests.v1.attention.utils import dense_kv_cache_views
+from tests.v1.core.utils import new_kv_cache_group, uniform_spec
+from tests.v1.kv_connector.unit.utils import (
+    KVCacheGroupSpec,
+    make_kv_cache_group,
+)
+from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
-from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.config import (
+    KVTransferConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineTransferInfo,
     KVOutputAggregator,
@@ -47,8 +64,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlConnectorWorker,
     NixlHandshakePayload,
     NixlKVConnectorStats,
+    NixlPushConnector,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    _LocalDescs,
+    serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    HeartbeatInfo,
+    RemoteMeta,
+    ReqMeta,
     compute_nixl_compatibility_hash,
 )
 from vllm.distributed.kv_transfer.kv_transfer_state import (
@@ -60,14 +85,18 @@ from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheLayout,
+    KVQuantMode,
+    MambaSpec,
     MLAAttentionSpec,
     compute_layer_kv_cache_shape_bytes,
 )
@@ -79,8 +108,18 @@ from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    expand_strided_descs,
     make_kv_cache_config,
+    maybe_update_block_size,
+    region_pairs_by_index,
+    remote_stage,
 )
+
+
+def _kv_transfer_config(config: VllmConfig) -> KVTransferConfig:
+    transfer_config = config.kv_transfer_config
+    assert transfer_config is not None
+    return transfer_config
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -111,7 +150,7 @@ def get_default_xfer_telemetry(
     class AttributeDict(dict):
         __slots__ = ()
         __getattr__ = dict.__getitem__
-        __setattr__ = dict.__setitem__  # type: ignore[assignment]
+        __setattr__ = dict.__setitem__
 
     # We can't instantiate nixlXferTelemetry because it's read only and
     # ray env does not have NIXL, so we must fake it
@@ -140,6 +179,9 @@ class FakeNixlWrapper:
     def __init__(self, agent_name: str, *args, **kwargs):
         self._cycles_before_xfer_done = 0
         self._check_xfer_state_cycles: defaultdict[int, int] = defaultdict(lambda: 0)
+        self.invalid_remote_agents: set[str] = set()
+        # Prepared desc lists by handle, as (addr, len, dev, stride, count).
+        self.dlists: dict[int, np.ndarray] = {}
 
     def get_reg_descs(self, caches_data, memory_type: str) -> list:
         return [str(uuid.uuid4()) for _ in caches_data]
@@ -153,13 +195,18 @@ class FakeNixlWrapper:
     def get_xfer_descs(self, blocks_data, memory_type: str) -> list:
         return [str(uuid.uuid4()) for _ in blocks_data]
 
-    def prep_xfer_dlist(self, agent_name: str, descs: list) -> int:
-        return uuid.uuid4().int
+    def prep_xfer_dlist(
+        self, agent_name: str, descs, mem_type: str | None = None
+    ) -> int:
+        handle = uuid.uuid4().int
+        self.dlists[handle] = np.asarray(descs)
+        return handle
 
     def get_agent_metadata(self) -> bytes:
         return self.AGENT_METADATA
 
     def add_remote_agent(self, agent_metadata: bytes) -> str:
+        self.invalid_remote_agents.discard(self.REMOTE_AGENT_NAME)
         return self.REMOTE_AGENT_NAME
 
     def get_new_notifs(self) -> dict[str, list[bytes]]:
@@ -180,6 +227,9 @@ class FakeNixlWrapper:
 
     def remove_remote_agent(self, agent: str) -> None:
         pass
+
+    def check_remote_metadata(self, agent: str) -> bool:
+        return agent not in self.invalid_remote_agents
 
     def send_notif(self, agent_name: str, notif_msg: bytes) -> None:
         pass
@@ -338,6 +388,7 @@ def test_abort_immediately_remote_prefill_enqueues_empty_recv():
     assert set(meta.reqs_to_recv) == {request.request_id}
     req_meta = meta.reqs_to_recv[request.request_id]
     assert req_meta.local_block_ids == []
+    assert req_meta.remote is not None
     assert req_meta.remote.request_id == f"prefill-{42}"
     # do_remote_prefill is consumed by request_finished to prevent re-issuing.
     assert request.kv_transfer_params["do_remote_prefill"] is False
@@ -409,10 +460,11 @@ def test_kv_transfer_handshake(dist_init):
     # Test setup, we creates a scheduler that contains a NixlConnector
     # of role SCHEDULER, and expect it to be serving NixlAgentMetadata from
     # all workers of the instance.
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
     # in case the test runs on non-GPU machine
-    vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
+    _kv_transfer_config(vllm_config).kv_buffer_device = "cpu"
     scheduler = create_scheduler(vllm_config)
 
     with set_current_vllm_config(vllm_config):
@@ -424,8 +476,8 @@ def test_kv_transfer_handshake(dist_init):
         kv_cache_groups = [
             KVCacheGroupSpec(
                 ["layer0", "layer1", "layer2"],
-                FullAttentionSpec(
-                    block_size=16,
+                AttentionSpec(
+                    block_size=block_size,
                     num_kv_heads=4,
                     head_size=16,
                     dtype=torch.float16,
@@ -439,7 +491,7 @@ def test_kv_transfer_handshake(dist_init):
             vllm_config, KVConnectorRole.WORKER, kv_cache_config
         )
         kv_cache_spec = cast(
-            AttentionSpec, kv_cache_config.kv_cache_groups[0].kv_cache_spec
+            AttentionSpec, uniform_spec(kv_cache_config.kv_cache_groups[0])
         )
         raw = torch.zeros(
             kv_cache_spec.page_size_bytes * kv_cache_config.num_blocks * 3,
@@ -460,6 +512,7 @@ def test_kv_transfer_handshake(dist_init):
         # Simulate EngineCore initialization that would gather connector
         # metadata from all workers
         metadata = prefill_connector.get_handshake_metadata()
+        assert isinstance(metadata, NixlHandshakePayload)
 
         # metadata is a NixlHandshakePayload, decode it to get NixlAgentMetadata
         decoder = msgspec.msgpack.Decoder(NixlAgentMetadata)
@@ -468,6 +521,7 @@ def test_kv_transfer_handshake(dist_init):
         # The scheduler connector expects metadata keyed by
         # (pp_rank, tp_rank).
         scheduler_connector = scheduler.get_kv_connector()
+        assert isinstance(scheduler_connector, NixlConnector)
         scheduler_connector.set_xfer_handshake_metadata_pp_aware({(0, 0): metadata})
 
         # Simulate a request that finishes prefill, which returns
@@ -483,12 +537,11 @@ def test_kv_transfer_handshake(dist_init):
             do_remote_decode=True,
         )
         request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-        delay, kv_connector_metadata = (
-            scheduler.get_kv_connector().request_finished_all_groups(
-                request, ([0, 1, 2],)
-            )
+        delay, kv_connector_metadata = scheduler_connector.request_finished_all_groups(
+            request, ([0, 1, 2],)
         )
         assert delay
+        assert kv_connector_metadata is not None
         # Pull connector advertises its transfer mode in kv_transfer_params so
         # an external router can distinguish it from a push producer.
         assert kv_connector_metadata["transfer_mode"] == "pull"
@@ -502,6 +555,7 @@ def test_kv_transfer_handshake(dist_init):
         # Here we are testing the retrieval of NIXLAgentMetadata.
         # Knowing the implementation detail, we override the add_remote_agent
         # to validate the metadata received is the same as the one in prefill_connector.
+        assert decode_connector.connector_worker is not None
         with patch.object(
             decode_connector.connector_worker, "add_remote_agent"
         ) as mock_add_remote_agent:
@@ -524,25 +578,29 @@ def test_kv_transfer_handshake(dist_init):
 
 
 class FakeNixlConnectorWorker(NixlConnectorWorker):
+    transfer_topo: TransferTopology
     REMOTE_ENGINE_ID = "remote_engine"
 
     def __init__(
         self,
-        *args,
+        vllm_config: VllmConfig,
+        engine_id: str,
+        *,
         hand_shake_latency: float = 1.8,
         kv_cache_layout="LBHNC",
-        kv_cache_config=None,
-        **kwargs,
+        kv_cache_config: KVCacheConfig | None = None,
     ):
         if kv_cache_config is None:
-            kv_cache_config = make_kv_cache_config(block_size=16)
-        super().__init__(*args, kv_cache_config=kv_cache_config, **kwargs)
+            kv_cache_config = make_kv_cache_config(
+                block_size=vllm_config.cache_config.block_size
+            )
+        super().__init__(vllm_config, engine_id, kv_cache_config)
         self._hand_shake_latency = hand_shake_latency
         self.kv_cache_layout = kv_cache_layout
         # Mock register_kv_caches attributes needed for tests that do not call it.
-        self.src_xfer_handles_by_block_size = {self.block_size: 1}
-        self.src_blocks_data = np.empty((0, 3), dtype=np.uint64)
-        rep_spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = [0x1000]
+        self.region_mem_types = [self.nixl_memory_type]
+        rep_spec = uniform_spec(self.kv_cache_config.kv_cache_groups[0])
         test_shape = compute_layer_kv_cache_shape_bytes(rep_spec, 1)
         self.transfer_topo = TransferTopology(
             tp_rank=self.tp_rank,
@@ -573,8 +631,18 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         # Mimic slow _nixl_handshake, as well as bypass zmq communication.
         time.sleep(self._hand_shake_latency)
         # These should've been done in register_kv_caches(), called by
-        # gpu_model_runner. Here we just hardcode some dummy values.
-        slot_size_bytes = 4096
+        # gpu_model_runner. Here we just hardcode some dummy values, with a
+        # layer spec paging them: 3072 bytes split evenly across the heads of
+        # every TP size the tests use.
+        slot_size_bytes = 3072
+        local_heads = self.transfer_topo.local_physical_heads
+        layer0 = self._layer_specs["layer0"]
+        assert isinstance(layer0, AttentionSpec)
+        self._layer_specs["layer0"] = dataclasses.replace(
+            layer0,
+            num_kv_heads=local_heads,
+            state_content_bytes=slot_size_bytes // local_heads,
+        )
         self.slot_size_per_layer = [slot_size_bytes]
         self.block_len_per_layer = [slot_size_bytes * self.block_size]
         self.num_blocks = self.kv_cache_config.num_blocks
@@ -583,10 +651,9 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         self.region_num_blocks = [self.num_blocks]
         self.region_group_ids = [0]
         self.region_mem_types = [self.nixl_memory_type]
+        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = [0x1000]
         self.dst_num_blocks[self.engine_id] = self.num_blocks
-        self.dst_region_num_blocks[self.engine_id] = self.region_num_blocks
-        self.dst_region_group_ids[self.engine_id] = self.region_group_ids
-        self.dst_region_mem_types[self.engine_id] = self.region_mem_types
+        self._set_region_layers([["layer0"]])
 
         assert expected_engine_id == self.REMOTE_ENGINE_ID
 
@@ -596,7 +663,6 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         remote_block_lens = list(self.block_len_per_layer)
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
         total_kv = self.transfer_topo.total_num_kv_heads
-        local_heads = self.transfer_topo.local_physical_heads
         remote_heads = max(1, total_kv // remote_tp_size)
         if remote_tp_size != self.world_size:
             remote_block_lens = [
@@ -607,6 +673,7 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         # When remote tp_size > local tp_size, handshake with multiple
         # remote ranks.
         num_handshakes = 1 if tp_ratio > 0 else -tp_ratio
+        self._fake_remote_kv_heads = {self.REMOTE_ENGINE_ID: {"layer0": remote_heads}}
         remote_agents: dict[tuple[int, int], str] = {}
         for remote_tp_rank in range(num_handshakes):
             remote_agent_name = self.add_remote_agent(
@@ -620,12 +687,12 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
                     block_strides=remote_block_lens,
                     kv_cache_layout="LBHNC",
                     block_size=self.block_size,
-                    ssm_sizes=(0, 0),
                     attn_backend_name=self.backend_name,
-                    physical_blocks_per_logical_kv_block=1,
+                    physical_blocks_per_group=[1],
                     region_num_blocks=self.region_num_blocks,
                     region_group_ids=self.region_group_ids,
                     region_mem_types=self.region_mem_types,
+                    region_members=self.region_members,
                 ),
                 remote_tp_rank=remote_tp_rank,
                 remote_tp_size=remote_tp_size,
@@ -633,6 +700,111 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
             remote_agents[(0, remote_tp_rank)] = remote_agent_name
         # Handshake bypasses zmq, so report a zero clock offset to the peer.
         return remote_agents, 0.0
+
+    def add_remote_agent(self, *args, **kwargs) -> str:
+        # Tests that skip register_kv_caches set only the regions' block_len:
+        # give each region dense blocks of its own.
+        num_regions = len(self.block_len_per_layer)
+        bases = self.kv_caches_base_addr[self.engine_id]
+        if len(bases.get(self.tp_rank, ())) != num_regions:
+            bases[self.tp_rank] = [0x1000 * (i + 1) for i in range(num_regions)]
+        if len(self.block_stride_per_layer) != num_regions:
+            self.block_stride_per_layer = list(self.block_len_per_layer)
+        if len(self.region_num_blocks) != num_regions:
+            self.region_num_blocks = [self.num_blocks] * num_regions
+        return super().add_remote_agent(*args, **kwargs)
+
+
+def _remote_dlist(worker, rank: int) -> np.ndarray:
+    """The remote engine's desc list prepared for `rank`, one row per block."""
+    engine_id = FakeNixlConnectorWorker.REMOTE_ENGINE_ID
+    handle = remote_stage(worker, engine_id).xfer_side_handles[rank]
+    return expand_strided_descs(worker.nixl_wrapper.dlists[handle])
+
+
+def _whole_block_descs(worker) -> np.ndarray:
+    """The strided descs moving every registered region's blocks whole."""
+    regions = list(
+        zip(
+            worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank],
+            worker.block_len_per_layer,
+            worker.block_stride_per_layer,
+            worker.region_num_blocks,
+        )
+    )
+    ranges = [(r, 0, length, 1) for r, length in enumerate(worker.block_len_per_layer)]
+    descs, _, _ = worker._byte_range_descs(ranges, regions, worker.device_id)
+    return descs
+
+
+def _use_mla_spec(worker, layer_name: str, block_len: int) -> None:
+    """Make `layer_name` an MLA layer whose latent blocks hold `block_len`
+    bytes."""
+    worker._layer_specs[layer_name] = MLAAttentionSpec(
+        block_size=worker.block_size,
+        num_kv_heads=1,
+        head_size=block_len // worker.block_size,
+        dtype=torch.int8,
+        max_tp_shards=1,
+    )
+
+
+def _block_run_descs(worker) -> tuple[np.ndarray, int]:
+    """Strided descs of every contiguous byte run a block of each region holds.
+    A block is several runs when its heads are apart in memory (BHLNC/LHBNC)."""
+    bases = worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank]
+    regions = list(
+        zip(
+            bases,
+            worker.block_len_per_layer,
+            worker.block_stride_per_layer,
+            worker.region_num_blocks,
+        )
+    )
+    ranges = []
+    for region, names in enumerate(worker.region_members):
+        base = regions[region][0]
+        cache = worker.device_kv_caches[names[0]]
+        if cache.ndim == 1:
+            # A flat shared byte view: blocks of this layer abut.
+            ranges.append((region, 0, worker.block_len_per_layer[region], 1))
+            continue
+        addrs = sorted(element_byte_addrs(cache[0]))
+        start = addrs[0]
+        for prev, cur in zip(addrs, addrs[1:] + [None]):
+            if cur is None or cur != prev + 1:
+                ranges.append((region, start - base, prev + 1 - start, 1))
+                start = cur
+    descs, _, _ = worker._byte_range_descs(ranges, regions, worker.device_id)
+    return descs, len(ranges)
+
+
+def _advertise_one_layer_per_region(worker, *metas: NixlAgentMetadata) -> None:
+    """Give the worker and its peers one layer per region, as registration does,
+    so their regions pair in order. The layers' specs match the block lengths the
+    test registers, and each remote advertises the KV heads its blocks hold."""
+    layer_names = list(worker.kv_cache_config.transfer_group_index_by_layer)
+    num_regions = len(metas[0].kv_caches_base_addr)
+    assert num_regions <= len(layer_names)
+    region_layers = [[name] for name in layer_names[:num_regions]]
+    worker._set_region_layers(region_layers)
+    worker.region_mem_types = [worker.nixl_memory_type] * num_regions
+    for (name,), block_len in zip(region_layers, worker.block_len_per_layer):
+        spec = worker._layer_specs[name]
+        if isinstance(spec, AttentionSpec) and spec.page_size_bytes != block_len:
+            worker._layer_specs[name] = dataclasses.replace(
+                spec, state_content_bytes=block_len // spec.num_heads // spec.num_states
+            )
+    worker._fake_remote_kv_heads = {}
+    for meta in metas:
+        meta.region_members = region_layers
+        worker._fake_remote_kv_heads[meta.engine_id] = {
+            name: max(1, worker._layer_specs[name].num_kv_heads * remote // local)
+            for (name,), local, remote in zip(
+                region_layers, worker.block_len_per_layer, meta.block_lens
+            )
+            if isinstance(worker._layer_specs[name], AttentionSpec)
+        }
 
 
 class TestNixlHandshake:
@@ -661,11 +833,13 @@ class TestNixlHandshake:
         pcp_size,
         dcp_size,
         expected_tracked,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         """Replicated PCP is canonicalized; PCP-DCP publishes every shard."""
         from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 
-        vllm_config = create_vllm_config(kv_role="kv_producer")
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
         vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
         vllm_config.parallel_config.decode_context_parallel_size = dcp_size
         with (
@@ -683,7 +857,7 @@ class TestNixlHandshake:
             connector = NixlConnector(
                 vllm_config,
                 KVConnectorRole.WORKER,
-                make_kv_cache_config(block_size=16),
+                make_kv_cache_config(block_size=block_size),
             )
 
         worker = connector.connector_worker
@@ -697,6 +871,7 @@ class TestNixlHandshake:
         metadata = NixlConnectorMetadata()
         metadata.reqs_in_batch.add(req_id)
         metadata.reqs_to_send[req_id] = time.perf_counter() + 10
+        assert isinstance(worker, NixlConnectorWorker)
         worker.start_load_kv(metadata)
         assert (req_id in worker._reqs_to_process) == expected_tracked
         assert (req_id in worker._reqs_to_send) == expected_tracked
@@ -704,8 +879,10 @@ class TestNixlHandshake:
         payload = MagicMock(spec=NixlHandshakePayload)
         worker.xfer_handshake_metadata = payload
         worker.transfer_topo = MagicMock()
-        worker._get_new_notifs = MagicMock(
-            side_effect=lambda: {"sent"} if expected_tracked else set()
+        monkeypatch.setattr(
+            worker,
+            "_get_new_notifs",
+            MagicMock(side_effect=lambda: {"sent"} if expected_tracked else set()),
         )
 
         expected_payload = payload if expected_tracked else None
@@ -716,8 +893,12 @@ class TestNixlHandshake:
         if not expected_tracked:
             assert connector.get_finished(set()) == (set(), set())
 
-        worker.get_transfer_results = MagicMock(
-            return_value=KVConnectorTransferResults(finished_sending={"sent"})
+        monkeypatch.setattr(
+            worker,
+            "get_transfer_results",
+            MagicMock(
+                return_value=KVConnectorTransferResults(finished_sending={"sent"})
+            ),
         )
         results = connector.get_transfer_results(set())
         assert results.finished_sending == ({"sent"} if expected_tracked else set())
@@ -737,12 +918,13 @@ class TestNixlHandshake:
         This test triggers the connector to load remote KV for the same
         `request_id`.
         """
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
 
         request_id = "req_id"
 
         # Test worker role in decode server.
-        kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
+        kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=10)
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
@@ -753,9 +935,9 @@ class TestNixlHandshake:
         assert isinstance(connector.connector_worker.nixl_wrapper, FakeNixlWrapper)
         worker = connector.connector_worker
         # simulate handshake
-        worker.dst_xfer_side_handles = {
-            FakeNixlConnectorWorker.REMOTE_ENGINE_ID: {0: 1}
-        }
+        remote_stage(
+            worker, FakeNixlConnectorWorker.REMOTE_ENGINE_ID
+        ).xfer_side_handles = {0: 1}
         worker.kv_cache_layout = "LBHNC"
         num_xfers = 4
         while True:
@@ -828,12 +1010,15 @@ class TestNixlHandshake:
         prefill_tp_size,
     ):
         """Test that NixlConnector's start_load_kv should be non-blocking."""
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
         vllm_config.parallel_config.tensor_parallel_size = decode_tp_size
 
         # Test worker role in decode server.
         connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
         )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config, connector.engine_id
@@ -890,26 +1075,27 @@ class TestNixlHandshake:
             lambda: local_tp_size,
         )
 
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
 
-        connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
-        )
+        # num_blocks=1 keeps the fake handshake's region_num_blocks consistent
+        # with the minimal single-block registration below.
+        kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=1)
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
-            vllm_config, connector.engine_id, hand_shake_latency=0
+            vllm_config,
+            connector.engine_id,
+            hand_shake_latency=0,
+            kv_cache_config=kv_cache_config,
         )
         worker = connector.connector_worker
+        assert worker is not None
 
         # Minimal local registration params used by add_remote_agent
         worker.slot_size_per_layer = [4096]
         worker.block_len_per_layer = [4096 * worker.block_size]
         worker.num_blocks = 1
         worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
-        worker.src_blocks_data = np.array(
-            [(0, worker.block_len_per_layer[0], worker.tp_rank)],
-            dtype=np.uint64,
-        )
-        worker.num_descs = len(worker.src_blocks_data)
 
         def check_handshake(remote_tp_size: int):
             tp_ratio = remote_tp_size // local_tp_size
@@ -919,14 +1105,15 @@ class TestNixlHandshake:
             remote_info = worker.transfer_topo.get_engine_info(remote_engine_id)
             assert remote_info.remote_tp_size == remote_tp_size
             assert -tp_ratio == worker.transfer_topo.tp_ratio(remote_tp_size)
-            # ensure src_xfer_handles_by_tp_ratio is populated with tpratio chunks
-            split_key = (-tp_ratio, worker.block_size)
-            assert split_key in worker.src_xfer_handles_by_tp_ratio
-            assert len(worker.src_xfer_handles_by_tp_ratio[split_key]) == tp_ratio
-            assert remote_engine_id in worker.dst_xfer_side_handles
-            assert set(worker.dst_xfer_side_handles[remote_engine_id].keys()) == set(
-                range(tp_ratio)
-            )
+            # One local desc list holds a head slice of the block per source.
+            local_descs = remote_stage(worker, remote_engine_id).local_descs
+            assert local_descs is not None
+            local = local_descs.handle
+            assert len(worker.nixl_wrapper.dlists[local]) == tp_ratio
+            assert remote_engine_id in worker._remote_stages
+            assert set(
+                remote_stage(worker, remote_engine_id).xfer_side_handles.keys()
+            ) == set(range(tp_ratio))
 
         remote_agents, _ = worker._nixl_handshake(
             host="localhost",
@@ -958,16 +1145,21 @@ class TestNixlHandshake:
         """Verify remote TP > local TP handshake succeeds with different
         remote configurations for an MLA model.
         """
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
         d_tp_size = 1
         p_tp_size = 2
 
         # Build two separate connectors/workers to emulate P TP=2 ranks.
         conn_p0 = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
         )
         conn_p1 = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
         )
         conn_p0.connector_worker = FakeNixlConnectorWorker(
             vllm_config, conn_p0.engine_id, hand_shake_latency=0
@@ -1000,10 +1192,10 @@ class TestNixlHandshake:
         # D0-0->P0 notif
         conn_p0.connector_worker.nixl_wrapper.get_new_notifs = lambda: {
             "agent": [notif]
-        }  # type: ignore[method-assign]
+        }
         conn_p1.connector_worker.nixl_wrapper.get_new_notifs = lambda: {
             "agent": [notif]
-        }  # type: ignore[method-assign]
+        }
 
         # Trigger notification processing via get_finished().
         done_sending0, _ = conn_p0.get_finished(finished_req_ids=set())
@@ -1018,7 +1210,6 @@ class TestNixlHandshake:
 
         out0 = ModelRunnerOutput(
             req_ids=[req_id],
-            req_id_to_index={req_id: 0},
             sampled_token_ids=[[0]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1030,7 +1221,6 @@ class TestNixlHandshake:
         )
         out1 = ModelRunnerOutput(
             req_ids=[req_id],
-            req_id_to_index={req_id: 0},
             sampled_token_ids=[[0]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1061,11 +1251,14 @@ class TestNixlHandshake:
         dist_init,
     ):
         """Test that multiple start_load_kv calls should occur concurrently."""
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
 
         # Test worker role in decode server.
         connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
         )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config, connector.engine_id
@@ -1114,17 +1307,26 @@ class TestNixlHandshake:
                     return
         raise TimeoutError("Took too long to complete async handshake.")
 
+    @pytest.mark.parametrize(
+        ("kv_cache_layout", "enable_permute_local_kv"),
+        # enable_permute_local_kv only covers a local LBNHC cache.
+        [("LBHNC", False), ("BLHNC", True)],
+    )
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
         FakeNixlWrapper,
     )
     def test_handshake_fails_on_kv_cache_layout_mismatch(
-        self, default_vllm_config, dist_init
+        self, default_vllm_config, dist_init, kv_cache_layout, enable_permute_local_kv
     ):
         """Verify that adding a remote agent fails if kv_cache_layout differs.
         This test is only relevant for heterogeneous TP.
         """
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(
+            enable_permute_local_kv=enable_permute_local_kv,
+            block_size=block_size,
+        )
 
         # Mock TP world size to 2 to force heterogeneous TP when
         # remote_tp_size=1
@@ -1134,12 +1336,18 @@ class TestNixlHandshake:
         ):
             # Initialize connector and worker (with fake NIXL wrapper)
             connector = NixlConnector(
-                vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+                vllm_config,
+                KVConnectorRole.WORKER,
+                make_kv_cache_config(block_size=block_size),
             )
             connector.connector_worker = FakeNixlConnectorWorker(
-                vllm_config, connector.engine_id, hand_shake_latency=0
+                vllm_config,
+                connector.engine_id,
+                hand_shake_latency=0,
+                kv_cache_layout=kv_cache_layout,
             )
             worker = connector.connector_worker
+            assert worker is not None
 
             # Minimal local registration params used by add_remote_agent
             worker.slot_size_per_layer = [4096]
@@ -1161,12 +1369,12 @@ class TestNixlHandshake:
                 block_strides=worker.block_len_per_layer,
                 kv_cache_layout=mismatched_layout,
                 block_size=worker.block_size,
-                ssm_sizes=(0, 0),
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_logical_kv_block=1,
+                physical_blocks_per_group=[1],
             )
+            _advertise_one_layer_per_region(worker, meta)
 
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match="same kv_cache_layout"):
                 # mismatched layout is expected to fail
                 worker.add_remote_agent(meta, remote_tp_size=2)
                 worker.add_remote_agent(meta, remote_tp_size=1)
@@ -1181,7 +1389,10 @@ class TestNixlHandshake:
         """Verify that adding a remote agent fails if kv_cache_layout differs.
         This test is only relevant for heterogeneous TP.
         """
-        vllm_config = create_vllm_config(enable_permute_local_kv=True)
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(
+            enable_permute_local_kv=True, block_size=block_size
+        )
 
         # Mock TP world size to 2 to force heterogeneous TP when
         # remote_tp_size=1
@@ -1191,7 +1402,9 @@ class TestNixlHandshake:
         ):
             # Initialize connector and worker (with fake NIXL wrapper)
             connector = NixlConnector(
-                vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+                vllm_config,
+                KVConnectorRole.WORKER,
+                make_kv_cache_config(block_size=block_size),
             )
             connector.connector_worker = FakeNixlConnectorWorker(
                 vllm_config,
@@ -1200,6 +1413,7 @@ class TestNixlHandshake:
                 kv_cache_layout="LBNHC",
             )
             worker = connector.connector_worker
+            assert worker is not None
 
             # Minimal local registration params used by add_remote_agent
             worker.slot_size_per_layer = [2048]
@@ -1220,10 +1434,10 @@ class TestNixlHandshake:
                 block_strides=remote_block_lens,
                 kv_cache_layout="LBHNC",
                 block_size=worker.block_size,
-                ssm_sizes=(0, 0),
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_logical_kv_block=1,
+                physical_blocks_per_group=[1],
             )
+            _advertise_one_layer_per_region(worker, meta)
 
             # We don't check layout for homogeneous TP and MLA for now, as the
             # whole block is moved.
@@ -1237,32 +1451,18 @@ class TestNixlHandshake:
         self, default_vllm_config, dist_init
     ):
         worker = FakeNixlConnectorWorker(
-            create_vllm_config(), "engine", hand_shake_latency=0
+            create_vllm_config(block_size=maybe_update_block_size(16)),
+            "engine",
+            hand_shake_latency=0,
         )
 
         remote_block_len = 2048
         local_block_len = remote_block_len // 2
         worker.block_len_per_layer = [local_block_len]
-        worker._region_is_mla = [False]
         worker.num_blocks = 1
         worker.num_regions = 1
         worker._has_mamba = True
-        worker._mamba_ssm_size = (128, 256)
-        worker.transfer_topo = TransferTopology(
-            tp_rank=1,
-            tp_size=2,
-            block_size=worker.block_size,
-            engine_id=worker.engine_id,
-            is_mla=False,
-            is_mamba=True,
-            total_num_kv_heads=2,
-            attn_backends=worker.attn_backends,
-            tensor_shape=None,
-        )
-        plan = MagicMock(
-            source_ranks_per_group=((0,), (0,)),
-            rank_offset_factor=1,
-        )
+        worker.transfer_tp_size, worker.transfer_tp_rank = 2, 1
         meta = NixlAgentMetadata(
             engine_id=FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
             agent_metadata=FakeNixlWrapper.AGENT_METADATA,
@@ -1271,16 +1471,18 @@ class TestNixlHandshake:
             num_blocks=1,
             block_lens=[remote_block_len],
             block_strides=[remote_block_len],
-            kv_cache_layout="HND",
+            kv_cache_layout="LBHNC",
             block_size=worker.block_size,
-            ssm_sizes=(0, 0),
             attn_backend_name=worker.backend_name,
-            physical_blocks_per_logical_kv_block=1,
+            physical_blocks_per_group=[1],
             region_num_blocks=None,
         )
+        _advertise_one_layer_per_region(worker, meta)
 
-        assert worker._build_fa_remote(plan, meta, block_size_ratio=1).tolist() == [
-            [0x1000 + local_block_len, local_block_len, 0]
+        # TP 2 rank 1 reads the second half of the TP 1 rank's heads.
+        regions = [(0, 0)]
+        assert worker._tp_byte_ranges(meta, regions, 1, 1, receiving=True) == [
+            {0: [(0, local_block_len, local_block_len)]}
         ]
 
     @patch(
@@ -1289,38 +1491,36 @@ class TestNixlHandshake:
     )
     def test_handshake_mixed_fa_mla_hetero_tp(self, default_vllm_config, dist_init):
         """Mixed full-attn (SPLIT) + MLA (REPLICATE) single KV group under
-        heterogeneous TP must NOT raise (previously a NotImplementedError),
-        and the per-region gate must still reject a wrong block_len.
+        heterogeneous TP must NOT raise (previously a NotImplementedError).
         """
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
         with patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.get_tensor_model_parallel_world_size",  # noqa: E501
             return_value=2,
         ):
             connector = NixlConnector(
-                vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+                vllm_config,
+                KVConnectorRole.WORKER,
+                make_kv_cache_config(block_size=block_size),
             )
             connector.connector_worker = FakeNixlConnectorWorker(
                 vllm_config, connector.engine_id, hand_shake_latency=0
             )
             worker = connector.connector_worker
+            assert worker is not None
 
             # Region 0: full-attn (SPLIT). Region 1: MLA (REPLICATE).
             fa_len = 4096 * worker.block_size
             idx_len = 512 * worker.block_size
             worker.slot_size_per_layer = [4096, 512]
             worker.block_len_per_layer = [fa_len, idx_len]
-            worker._region_is_mla = [False, True]
+            _use_mla_spec(worker, "layer2", idx_len)
             worker.num_blocks = 1
+            worker.region_num_blocks = [1, 1]
             worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
-            worker.src_blocks_data = np.array(
-                [
-                    (0, fa_len, worker.tp_rank),
-                    (0, idx_len, worker.tp_rank),
-                ],
-                dtype=np.uint64,
-            )
-            worker.num_descs = len(worker.src_blocks_data)
+            worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank] = [0, 0]
+            worker.block_stride_per_layer = list(worker.block_len_per_layer)
 
             # D_TP=2, P_TP=1 -> tp_ratio=2. SPLIT region scales by tp_ratio;
             # REPLICATE region is unchanged.
@@ -1335,39 +1535,166 @@ class TestNixlHandshake:
                 block_strides=[fa_len * tp_ratio, idx_len],
                 kv_cache_layout=worker.kv_cache_layout,
                 block_size=worker.block_size,
-                ssm_sizes=(0, 0),
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_logical_kv_block=1,
+                physical_blocks_per_group=[1],
             )
+            _advertise_one_layer_per_region(worker, meta)
             worker.add_remote_agent(meta, remote_tp_size=1)
-            assert (
-                FakeNixlConnectorWorker.REMOTE_ENGINE_ID in worker.dst_xfer_side_handles
+            assert FakeNixlConnectorWorker.REMOTE_ENGINE_ID in worker._remote_stages
+
+    @staticmethod
+    def _mla_target_with_gqa_draft(tp_size: int, tp_rank: int, remote_tp_size: int):
+        """Worker for an MLA target region plus a GQA draft region with 8 KV
+        heads, and the prefill metadata it pairs with."""
+        base_worker = "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker"
+        with (
+            patch(
+                f"{base_worker}.get_tensor_model_parallel_world_size",
+                return_value=tp_size,
+            ),
+            patch(
+                f"{base_worker}.get_tensor_model_parallel_rank", return_value=tp_rank
+            ),
+        ):
+            worker = FakeNixlConnectorWorker(
+                create_vllm_config(block_size=maybe_update_block_size(16)),
+                "engine",
+                hand_shake_latency=0,
             )
-            # Gate rejects an MLA region wrongly scaled by tp_ratio.
-            worker2 = FakeNixlConnectorWorker(
-                vllm_config, connector.engine_id, hand_shake_latency=0
+        worker.use_mla = True
+        worker.transfer_topo = TransferTopology(
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            block_size=worker.block_size,
+            engine_id=worker.engine_id,
+            is_mla=True,
+            is_mamba=False,
+            total_num_kv_heads=1,
+            attn_backends=worker.attn_backends,
+            tensor_shape=None,
+        )
+        mla_len = 576 * worker.block_size
+        draft_len = 128 * worker.block_size
+        worker.slot_size_per_layer = [576, 128]
+        worker.block_len_per_layer = [mla_len, draft_len]
+        worker.block_stride_per_layer = [mla_len, draft_len]
+        _use_mla_spec(worker, "layer0", mla_len)
+        draft_heads = max(1, 8 // tp_size)
+        worker._layer_specs["layer2"] = AttentionSpec(
+            block_size=worker.block_size,
+            num_kv_heads=draft_heads,
+            head_size=64 // draft_heads,
+            dtype=torch.int8,
+        )
+        worker.num_blocks = 1
+        worker.region_num_blocks = [1, 1]
+        worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+        worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank] = [0, 0]
+        worker.block_stride_per_layer = list(worker.block_len_per_layer)
+
+        remote_draft_len = (
+            draft_len * max(1, 8 // remote_tp_size) // max(1, 8 // tp_size)
+        )
+        meta = NixlAgentMetadata(
+            engine_id=FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
+            agent_metadata=FakeNixlWrapper.AGENT_METADATA,
+            kv_caches_base_addr=[0x10000, 0x20000],
+            device_id=0,
+            num_blocks=1,
+            block_lens=[mla_len, remote_draft_len],
+            block_strides=[mla_len, remote_draft_len],
+            kv_cache_layout=worker.kv_cache_layout,
+            block_size=worker.block_size,
+            attn_backend_name=worker.backend_name,
+            physical_blocks_per_group=[1],
+        )
+        _advertise_one_layer_per_region(worker, meta)
+        return worker, meta, mla_len, draft_len
+
+    @patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+        FakeNixlWrapper,
+    )
+    @pytest.mark.parametrize(
+        "tp_rank,remote_tp_size,draft_slice", [(3, 1, 3), (5, 2, 1)]
+    )
+    def test_handshake_mla_target_reads_draft_head_slice(
+        self, default_vllm_config, dist_init, tp_rank, remote_tp_size, draft_slice
+    ):
+        """A GQA draft under an MLA target is head-sharded even though the
+        target is replicated: at D_TP=8 each rank owns one draft head, so the
+        handshake must accept the larger prefill draft block and each rank
+        must read its own slice of it, while the MLA region stays at offset 0.
+        """
+        worker, meta, mla_len, draft_len = self._mla_target_with_gqa_draft(
+            tp_size=8, tp_rank=tp_rank, remote_tp_size=remote_tp_size
+        )
+        for rank in range(remote_tp_size):
+            worker.add_remote_agent(
+                meta, remote_tp_rank=rank, remote_tp_size=remote_tp_size
             )
-            worker2.block_len_per_layer = [fa_len, idx_len]
-            worker2._region_is_mla = [False, True]
-            worker2.num_blocks = 1
-            worker2.dst_num_blocks[worker2.engine_id] = worker2.num_blocks
-            bad_meta = NixlAgentMetadata(
-                engine_id=FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
-                agent_metadata=FakeNixlWrapper.AGENT_METADATA,
-                kv_caches_base_addr=[0, 0],
-                device_id=0,
-                num_blocks=1,
-                # WRONG: MLA region scaled by tp_ratio (it should be replicated).
-                block_lens=[fa_len * tp_ratio, idx_len * tp_ratio],
-                block_strides=[fa_len * tp_ratio, idx_len * tp_ratio],
-                kv_cache_layout=worker2.kv_cache_layout,
-                block_size=worker2.block_size,
-                ssm_sizes=(0, 0),
-                attn_backend_name=worker2.backend_name,
-                physical_blocks_per_logical_kv_block=1,
-            )
-            with pytest.raises(AssertionError):
-                worker2.add_remote_agent(bad_meta, remote_tp_size=1)
+
+        engine_id = FakeNixlConnectorWorker.REMOTE_ENGINE_ID
+        source = min(set().union(*worker.source_ranks[engine_id]))
+        assert _remote_dlist(worker, source).tolist() == [
+            [0x10000, mla_len, 0],
+            [0x20000 + draft_slice * draft_len, draft_len, 0],
+        ]
+
+    @patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+        FakeNixlWrapper,
+    )
+    def test_handshake_mla_target_reads_draft_head_slice_block_outermost(
+        self, default_vllm_config, dist_init
+    ):
+        """With a block-outermost layout (BLHNC) one page holds every layer of a
+        block, so the region stride is the page, not the region's block_len. The
+        draft head slice must still land inside the draft layer of each page."""
+        tp_rank = 3
+        worker, meta, mla_len, draft_len = self._mla_target_with_gqa_draft(
+            tp_size=8, tp_rank=tp_rank, remote_tp_size=1
+        )
+        remote_draft_len = meta.block_lens[1]
+        local_page = mla_len + draft_len
+        remote_page = mla_len + remote_draft_len
+        remote_page_base = 0x100000
+        num_blocks = 3
+
+        worker.kv_cache_layout = "BLHNC"
+        worker.block_stride_per_layer = [local_page, local_page]
+        worker.num_blocks = num_blocks
+        worker.dst_num_blocks[worker.engine_id] = num_blocks
+        meta.kv_cache_layout = "BLHNC"
+        meta.num_blocks = num_blocks
+        meta.kv_caches_base_addr = [remote_page_base, remote_page_base + mla_len]
+        meta.block_strides = [remote_page, remote_page]
+        worker.add_remote_agent(meta, remote_tp_size=1)
+
+        pages = [remote_page_base + b * remote_page for b in range(num_blocks)]
+        assert _remote_dlist(worker, 0).tolist() == [
+            *([page, mla_len, 0] for page in pages),
+            *([page + mla_len + tp_rank * draft_len, draft_len, 0] for page in pages),
+        ]
+
+    @patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+        FakeNixlWrapper,
+    )
+    def test_handshake_mla_target_reads_draft_from_every_prefill_rank(
+        self, default_vllm_config, dist_init
+    ):
+        """With P_TP > D_TP the MLA latent comes whole from one prefill rank,
+        while each prefill rank sends its slice of the draft heads."""
+        worker, meta, mla_len, draft_len = self._mla_target_with_gqa_draft(
+            tp_size=1, tp_rank=0, remote_tp_size=8
+        )
+        worker.add_remote_agent(meta, remote_tp_size=8)
+
+        mla_ranges, draft_ranges = remote_stage(worker, meta.engine_id).byte_ranges
+        assert mla_ranges == {0: [(0, 0, mla_len)]}
+        head = draft_len // 8
+        assert draft_ranges == {rank: [(rank * head, 0, head)] for rank in range(8)}
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
@@ -1385,7 +1712,8 @@ class TestNixlHandshake:
         expected local_block_len * tp_ratio and rejected the valid
         handshake.
         """
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
 
         with patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.get_tensor_model_parallel_world_size",  # noqa: E501
@@ -1394,15 +1722,18 @@ class TestNixlHandshake:
             connector = NixlConnector(
                 vllm_config,
                 KVConnectorRole.WORKER,
-                make_kv_cache_config(block_size=16),
+                make_kv_cache_config(block_size=block_size),
             )
             connector.connector_worker = FakeNixlConnectorWorker(
                 vllm_config, connector.engine_id, hand_shake_latency=0
             )
             worker = connector.connector_worker
+            assert worker is not None
 
-            worker.transfer_topo.total_num_kv_heads = 8
-            worker.transfer_topo.local_physical_heads = 1
+            # 8 KV heads over 16 ranks: one replicated head per rank.
+            layer0 = worker._layer_specs["layer0"]
+            assert isinstance(layer0, AttentionSpec)
+            worker._layer_specs["layer0"] = dataclasses.replace(layer0, num_kv_heads=1)
             worker.kv_cache_layout = "LBHNC"
 
             worker.slot_size_per_layer = [4096]
@@ -1422,10 +1753,10 @@ class TestNixlHandshake:
                 block_strides=list(worker.block_len_per_layer),
                 kv_cache_layout="LBHNC",
                 block_size=worker.block_size,
-                ssm_sizes=(0, 0),
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_logical_kv_block=1,
+                physical_blocks_per_group=[1],
             )
+            _advertise_one_layer_per_region(worker, meta)
 
             # Must validate cleanly (used to raise AssertionError).
             worker.add_remote_agent(meta, remote_tp_size=8)
@@ -1437,11 +1768,12 @@ class TestNixlHandshake:
     def test_handshake_rejects_wrong_block_len_without_gqa_replication(
         self, default_vllm_config, dist_init
     ):
-        """Ensure the head-ratio validation still rejects genuinely wrong
-        block_lens when GQA replication is NOT in effect (32 KV heads,
-        D_TP=4, P_TP=2: head_ratio=4, both sides have >1 head/rank).
+        """A remote whose blocks hold too few KV heads for its TP size is
+        refused when GQA replication is NOT in effect (32 KV heads, D_TP=4,
+        P_TP=2: head_ratio=4, both sides have >1 head/rank).
         """
-        vllm_config = create_vllm_config()
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
 
         with patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.get_tensor_model_parallel_world_size",  # noqa: E501
@@ -1450,15 +1782,20 @@ class TestNixlHandshake:
             connector = NixlConnector(
                 vllm_config,
                 KVConnectorRole.WORKER,
-                make_kv_cache_config(block_size=16),
+                make_kv_cache_config(block_size=block_size),
             )
             connector.connector_worker = FakeNixlConnectorWorker(
                 vllm_config, connector.engine_id, hand_shake_latency=0
             )
             worker = connector.connector_worker
+            assert worker is not None
 
-            worker.transfer_topo.total_num_kv_heads = 32
-            worker.transfer_topo.local_physical_heads = 8  # 32 // 4
+            layer0 = worker._layer_specs["layer0"]
+            assert isinstance(layer0, AttentionSpec)
+            worker._layer_specs["layer0"] = dataclasses.replace(
+                layer0,
+                num_kv_heads=8,  # 32 // 4
+            )
             worker.kv_cache_layout = "LBHNC"
 
             slot_size = 4096
@@ -1480,13 +1817,113 @@ class TestNixlHandshake:
                 block_strides=list(worker.block_len_per_layer),
                 kv_cache_layout="LBHNC",
                 block_size=worker.block_size,
-                ssm_sizes=(0, 0),
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_logical_kv_block=1,
+                physical_blocks_per_group=[1],
             )
+            # A peer advertises its block geometry through its layer views. Give
+            # it twice the heads in the same bytes, as a P_TP=2 peer holding 16
+            # heads would: its per-rank shard (8 heads) is not ours (2 heads).
+            worker._physical_blocks_per_group = [1]
+            layer0 = worker._layer_specs["layer0"]
+            assert isinstance(layer0, AttentionSpec)
+            remote_spec = dataclasses.replace(layer0, num_kv_heads=16)
+            layout = KVCacheLayout[bad_meta.kv_cache_layout].layer_view_order
+            remote_block = worker._transfer_block(
+                remote_spec, 0, worker.block_len_per_layer[0], layout
+            )
+            bad_meta.layer_meta_tensors = {
+                "layer0": serialize_layer_meta_tensors(
+                    remote_spec.slice_for_tp_transfer(remote_block)
+                )
+            }
+            _advertise_one_layer_per_region(worker, bad_meta)
 
-            with pytest.raises(AssertionError):
+            with pytest.raises(NotImplementedError, match="do not shard this layer"):
                 worker.add_remote_agent(bad_meta, remote_tp_size=2)
+
+    @pytest.mark.parametrize(
+        ("kv_quant_mode", "local_tp", "remote_tp", "num_kv_heads", "ranges_per_block"),
+        [
+            (KVQuantMode.NVFP4, 2, 1, 8, 4),
+            (KVQuantMode.NVFP4, 1, 2, 8, 4),
+            (KVQuantMode.NVFP4, 2, 2, 8, 1),
+            # Both sides hold one replicated head per rank: no head split.
+            (KVQuantMode.NVFP4, 16, 8, 8, 1),
+            (KVQuantMode.NONE, 2, 1, 8, 1),
+        ],
+    )
+    @patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+        FakeNixlWrapper,
+    )
+    def test_handshake_reads_nvfp4_kv_head_split_as_runs(
+        self,
+        default_vllm_config,
+        dist_init,
+        kv_quant_mode,
+        local_tp,
+        remote_tp,
+        num_kv_heads,
+        ranges_per_block,
+    ):
+        """FlashInfer's NVFP4 blocks keep all heads' data before all heads'
+        scales, so its spec slices a KV head range into K/V data and scale
+        ranges of the block, each moved with its own descriptor.
+        """
+        pytest.importorskip("flashinfer")
+        from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(block_size=block_size)
+        spec = FlashInferBackend.customize_spec(
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=max(1, num_kv_heads // local_tp),
+                head_size=16,
+                dtype=torch.uint8,
+                kv_quant_mode=kv_quant_mode,
+            )
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=1,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["layer0"], spec)],
+        )
+        with patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.get_tensor_model_parallel_world_size",  # noqa: E501
+            return_value=local_tp,
+        ):
+            worker = FakeNixlConnectorWorker(
+                vllm_config,
+                "engine",
+                hand_shake_latency=0,
+                kv_cache_config=kv_cache_config,
+            )
+        local_len = spec.page_size_bytes
+        remote_len = local_len * max(1, num_kv_heads // remote_tp) // spec.num_kv_heads
+        worker.block_len_per_layer = [local_len]
+        worker.num_blocks = 1
+        worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+        meta = NixlAgentMetadata(
+            engine_id=FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
+            agent_metadata=FakeNixlWrapper.AGENT_METADATA,
+            kv_caches_base_addr=[0],
+            device_id=0,
+            num_blocks=1,
+            block_lens=[remote_len],
+            block_strides=[remote_len],
+            kv_cache_layout=worker.kv_cache_layout,
+            block_size=worker.block_size,
+            attn_backend_name=worker.backend_name,
+            physical_blocks_per_group=[1],
+        )
+        _advertise_one_layer_per_region(worker, meta)
+
+        worker.add_remote_agent(meta, remote_tp_size=remote_tp)
+        (ranges_by_rank,) = remote_stage(worker, meta.engine_id).byte_ranges
+        assert ranges_by_rank and all(
+            len(ranges) == ranges_per_block for ranges in ranges_by_rank.values()
+        )
 
 
 # NOTE: resource cleanup in mp backend is a bit finicky, so the order in which
@@ -1498,11 +1935,14 @@ class TestNixlHandshake:
 )
 def test_kv_connector_stats(default_vllm_config, dist_init):
     """Test that KV transfer stats are properly recorded and retrieved."""
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
 
     # Test worker role in decode server.
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config, connector.engine_id, hand_shake_latency=0
@@ -1578,14 +2018,18 @@ def test_reqs_to_send_deadline_rebased_to_worker_clock(default_vllm_config, dist
     remote read pulls another request's data (silent accuracy corruption).
     The worker must anchor the remaining TTL to its own clock.
     """
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config, connector.engine_id, hand_shake_latency=0
     )
     worker = connector.connector_worker
+    assert worker is not None
 
     req_id = "req-lease-clock"
     ttl = 480.0
@@ -1650,7 +2094,6 @@ def test_kv_connector_stats_aggregation():
     for i, worker_stats in enumerate([worker1_stats, worker2_stats, worker3_stats]):
         output = ModelRunnerOutput(
             req_ids=[f"req_{i}"],
-            req_id_to_index={f"req_{i}": 0},
             sampled_token_ids=[[123]],  # dummy token
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1669,6 +2112,8 @@ def test_kv_connector_stats_aggregation():
 
     # Use the real aggregation mechanism (like MultiprocExecutor.execute_model)
     aggregated_output = aggregator.aggregate(worker_outputs, output_rank=0)
+    assert aggregated_output is not None
+    assert aggregated_output.kv_connector_output is not None
     kv_connector_stats = aggregated_output.kv_connector_output.kv_connector_stats
     assert isinstance(kv_connector_stats, NixlKVConnectorStats)
     # Number of total transfers across all workers.
@@ -1695,6 +2140,8 @@ def test_kv_connector_stats_failure_grouping():
     stats.record_failed_handshake()
     stats.record_failed_notification()
     stats.record_kv_expired_req()
+    stats.record_notification_after_expiry()
+    stats.record_declined_expired_read()
     assert not stats.is_empty()
 
     # No successful transfers: latency stats are zero but the failure
@@ -1703,6 +2150,8 @@ def test_kv_connector_stats_failure_grouping():
     assert reduced["Num successful transfers"] == 0
     assert reduced["Num failed transfers"] == 3
     assert reduced["Num KV expired reqs"] == 1
+    assert reduced["Num notifs after expiry"] == 1
+    assert reduced["Num declined expired reads"] == 1
 
 
 def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
@@ -1747,6 +2196,8 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     stats.record_failed_handshake()
     stats.record_failed_notification()
     stats.record_kv_expired_req()
+    stats.record_notification_after_expiry()
+    stats.record_declined_expired_read()
     prom.observe(stats.data, engine_idx=0)
 
     def counter_value(name: str) -> float:
@@ -1758,6 +2209,38 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
 
     assert counter_value("vllm:nixl_num_failed_transfers_total") == 3.0
     assert counter_value("vllm:nixl_num_kv_expired_reqs_total") == 1.0
+    assert counter_value("vllm:nixl_num_notifications_after_expiry_total") == 1.0
+    assert counter_value("vllm:nixl_num_declined_expired_reads_total") == 1.0
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_notification_after_expiry_is_counted(default_vllm_config, dist_init):
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    connector = NixlConnector(
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
+    )
+    connector.connector_worker = FakeNixlConnectorWorker(
+        vllm_config, connector.engine_id, hand_shake_latency=0
+    )
+    worker = connector.connector_worker
+    assert worker is not None
+    worker._reqs_to_process.add("known")
+    worker._reqs_to_send["known"] = time.perf_counter() + 10
+    worker.nixl_wrapper.get_new_notifs = MagicMock(
+        return_value={"decode-agent": [b"known:1", b"unknown:1"]}
+    )
+
+    assert worker._get_new_notifs() == {"known"}
+
+    stats = connector.get_kv_connector_stats()
+    assert isinstance(stats, NixlKVConnectorStats)
+    assert stats.data["num_notifications_after_expiry"] == [1]
 
 
 def test_multi_kv_connector_stats_aggregation():
@@ -1782,7 +2265,8 @@ def test_multi_kv_connector_stats_aggregation():
         def is_empty(self) -> bool:
             return self.data["num_foo_transfers"] == 0
 
-        def aggregate(self, other: "FooKVConnectorStats") -> "FooKVConnectorStats":
+        def aggregate(self, other: KVConnectorStats) -> "FooKVConnectorStats":
+            assert isinstance(other, FooKVConnectorStats)
             if not other.is_empty():
                 self.data["num_foo_transfers"] += other.data["num_foo_transfers"]
             return self
@@ -1809,7 +2293,6 @@ def test_multi_kv_connector_stats_aggregation():
         stats = make_multi_stats(nixl_count, foo)
         output = ModelRunnerOutput(
             req_ids=[f"req_{i}"],
-            req_id_to_index={f"req_{i}": 0},
             sampled_token_ids=[[123]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1823,6 +2306,8 @@ def test_multi_kv_connector_stats_aggregation():
         worker_outputs.append(output)
 
     aggregated_output = aggregator.aggregate(worker_outputs, output_rank=0)
+    assert aggregated_output is not None
+    assert aggregated_output.kv_connector_output is not None
     kv_connector_stats = aggregated_output.kv_connector_output.kv_connector_stats
     assert isinstance(kv_connector_stats, MultiKVConnectorStats)
 
@@ -1837,7 +2322,7 @@ def test_multi_kv_connector_stats_aggregation():
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_scheduler_kv_connector_stats_aggregation():
+def test_scheduler_kv_connector_stats_aggregation(monkeypatch: pytest.MonkeyPatch):
     """Test scheduler and worker KV connector stats aggregation."""
     from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -1859,13 +2344,15 @@ def test_scheduler_kv_connector_stats_aggregation():
     )
 
     # Mock the scheduler connector's stats method
-    scheduler.connector.get_kv_connector_stats = lambda: MultiKVConnectorStats(
-        data={"NixlConnector": scheduler_stats}
+    assert scheduler.connector is not None
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_kv_connector_stats",
+        lambda: MultiKVConnectorStats(data={"NixlConnector": scheduler_stats}),
     )
 
     model_output = ModelRunnerOutput(
         req_ids=["req_0"],
-        req_id_to_index={"req_0": 0},
         sampled_token_ids=[[123]],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1883,16 +2370,16 @@ def test_scheduler_kv_connector_stats_aggregation():
         total_num_scheduled_tokens=1,
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[0],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
 
     engine_core_outputs = scheduler.update_from_output(scheduler_output, model_output)
 
-    final_stats = next(
-        iter(engine_core_outputs.values())
-    ).scheduler_stats.kv_connector_stats
+    scheduler_stats_output = next(iter(engine_core_outputs.values())).scheduler_stats
+    assert scheduler_stats_output is not None
+    final_stats = scheduler_stats_output.kv_connector_stats
+    assert final_stats is not None
     # The scheduler stats payload carries serialized per-connector dicts.
     nixl_stats = final_stats["NixlConnector"]
     assert len(nixl_stats["transfer_duration"]) == 2
@@ -1966,9 +2453,10 @@ class RequestIdMapper:
     def __init__(self, output_processor: OutputProcessor):
         self.req_id_mapping: dict[str, str] = {}
         self.original_add_request = output_processor.add_request
-        output_processor.add_request = self._add_request
+        output_processor.add_request = self._add_request  # type: ignore[method-assign]
 
     def _add_request(self, request: EngineCoreRequest, *args, **kwargs):
+        assert request.external_req_id is not None
         self.req_id_mapping[request.external_req_id] = request.request_id
         return self.original_add_request(request, *args, **kwargs)
 
@@ -1992,7 +2480,10 @@ def _run_abort_timeout_test(llm: LLM, timeout: int):
         max_tokens=1,
         extra_args={"kv_transfer_params": remote_prefill_opts},
     )
-    scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+    engine_core_client = llm.llm_engine.engine_core
+    assert isinstance(engine_core_client, InprocClient)
+    scheduler = engine_core_client.engine_core.scheduler
+    assert isinstance(scheduler, Scheduler)
     req_to_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
         0
     ].req_to_blocks
@@ -2031,46 +2522,52 @@ def _run_abort_timeout_test(llm: LLM, timeout: int):
 
 def test_mixed_memory_local_descriptors_split_by_memory_type():
     worker = object.__new__(NixlConnectorWorker)
-    worker.transfer_topo = MagicMock()
-    worker.block_size = 16
     worker.engine_id = "local"
     worker.tp_rank = 0
     worker.device_id = 3
     worker.kv_caches_base_addr = {"local": {0: [100, 200]}}
-    worker._has_mamba = False
-    worker._mixed_mem_types = True
-    worker.region_mem_types = ["DRAM", "VRAM"]
+    worker.block_len_per_layer = worker.block_stride_per_layer = [10, 10]
     worker.region_num_blocks = [2, 2]
-    worker._desc_is_dram_by_block_size = {}
-    worker._desc_pos_by_block_size = {}
-    worker._dram_src_handles_by_block_size = {}
+    worker._mixed_mem_types = True
+    worker._skip_dram_xfer = False
+    worker.region_mem_types = ["DRAM", "VRAM"]
     worker.nixl_memory_type = "VRAM"
-    worker._build_fa_local = MagicMock(  # type: ignore[method-assign]
-        return_value=np.array(
-            [
-                [100, 10, 3],
-                [110, 10, 3],
-                [200, 10, 3],
-                [210, 10, 3],
-            ]
-        )
-    )
+    # Both regions move whole 10-byte blocks with remote rank 0.
+    worker._group_spec_types = (AttentionSpec,)
+    stage = remote_stage(worker, "P")
+    stage.pairs = region_pairs_by_index(2)
+    stage.byte_ranges = [{0: [(0, 0, 10)]}] * 2
+    stage.region_num_blocks = [2, 2]
+    worker._remote_block_splits = {}
+    worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
-    worker.nixl_wrapper.get_xfer_descs.side_effect = lambda blocks, memory_type: (
-        memory_type,
-        blocks,
+    worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
+    remote = SimpleNamespace(
+        engine_id="P",
+        kv_caches_base_addr=[500, 600],
+        block_lens=[10, 10],
+        block_strides=[10, 10],
+        region_mem_types=["VRAM", "VRAM"],
+        device_id=0,
     )
-    worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22]
 
-    handle, blocks = worker.register_local_xfer_handler(worker.block_size)
+    worker._prep_descs(remote, 0, "P-agent", 1, stage)
 
-    assert handle == 22
-    assert worker._dram_src_handles_by_block_size[worker.block_size] == 11
-    assert [block[2] for block in blocks] == [0, 0, 3, 3]
-    memory_types = [
-        call.args[1] for call in worker.nixl_wrapper.get_xfer_descs.call_args_list
+    descs = stage.local_descs
+    assert descs is not None
+    assert (descs.handle, descs.dram_handle) == (22, 11)
+    # DRAM runs are re-homed to device 0; the per-descriptor maps consumed by
+    # the mixed READ path still cover every block.
+    assert descs.desc_is_dram is not None
+    assert descs.desc_is_dram.tolist() == [True, True, False, False]
+    assert descs.desc_pos is not None
+    assert descs.desc_pos.tolist() == [0, 1, 0, 1]
+    dlist_calls = worker.nixl_wrapper.prep_xfer_dlist.call_args_list[:2]
+    assert [call.kwargs["mem_type"] for call in dlist_calls] == ["DRAM", "VRAM"]
+    assert [call.args[1].tolist() for call in dlist_calls] == [
+        [[100, 10, 0, 10, 2]],
+        [[200, 10, 3, 10, 2]],
     ]
-    assert memory_types == ["DRAM", "VRAM"]
 
 
 @pytest.fixture
@@ -2083,21 +2580,35 @@ def recv_worker():
         remote_block_size=16, remote_physical_blocks_per_logical=1
     )
     worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_group = [1]
     worker._recving_metadata = {"request": MagicMock(local_block_ids=([1, 2, 3],))}
+    worker._engine_clock_offset = {}
+    worker._remote_leases = {}
     worker._recving_transfers = defaultdict(list)
     worker._failed_recv_reqs = queue.Queue()
     worker._recv_failures = set()
+    worker._handshake_lock = threading.RLock()
+    worker._handshake_futures = {}
+    worker._remote_agents = {}
+    worker._engine_by_address = {}
+    worker._failed_remote_engines = set()
+    worker._disconnected_remote_engines = set()
+    worker._invalid_remote_engines = set()
+    worker._remote_registration_generations = {}
     worker._replicated_pcp_done_sending = set()
+    worker._expired_send_reqs = set()
     worker._invalid_block_ids = queue.Queue()
     worker._pending_recv_notifs = {}
     worker._reqs_to_send = {}
     worker._replicated_pcp_done_sending = set()
     worker._is_hma_required = False
+    worker._report_invalid_block_ids = True
     worker._has_mamba = False
     worker.use_host_buffer = False
     worker.enable_permute_local_kv = False
     worker.enable_heterogeneous_attn_post_process = False
     worker.tp_rank = 0
+    worker._skip_dram_xfer = False
     worker._log_failure = MagicMock()  # type: ignore[method-assign]
     worker.xfer_stats = NixlKVConnectorStats()
     worker.nixl_wrapper = MagicMock()
@@ -2107,17 +2618,15 @@ def recv_worker():
 
 def test_mixed_memory_read_notifies_after_both_transfers_finish(recv_worker):
     worker = recv_worker
-    worker._desc_is_dram_by_block_size = {16: np.array([True, True, False, False])}
-    worker._desc_pos_by_block_size = {16: np.array([0, 1, 0, 1])}
-    worker._dram_src_handles_by_block_size = {16: 10}
+    local_descs = _LocalDescs(
+        20, {}, 10, np.array([True, True, False, False]), np.array([0, 1, 0, 1])
+    )
     worker.nixl_wrapper.make_prepped_xfer.side_effect = [101, 102]
     worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
 
     worker._read_blocks_mixed(
         request_id="request",
-        local_block_size_key=16,
-        local_device_handle=20,
-        local_dram_handle=10,
+        local_descs=local_descs,
         remote_xfer_side_handle=30,
         local_block_descs_ids=np.array([0, 2]),
         remote_block_descs_ids=np.array([5, 7]),
@@ -2153,6 +2662,96 @@ def test_mixed_memory_read_failure_does_not_notify_producer(recv_worker):
 
     assert "request" not in worker._pending_recv_notifs
     worker.nixl_wrapper.send_notif.assert_not_called()
+
+
+def test_hisparse_dram_rank0_only_read_keeps_device_part(recv_worker):
+    worker = recv_worker
+    worker.tp_rank = 1
+    worker._skip_dram_xfer = True
+    local_descs = _LocalDescs(
+        20, {}, None, np.array([True, True, False, False]), np.array([0, 1, 0, 1])
+    )
+    worker.nixl_wrapper.make_prepped_xfer.side_effect = [102]
+    worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
+
+    worker._read_blocks_mixed(
+        request_id="request",
+        local_descs=local_descs,
+        remote_xfer_side_handle=30,
+        local_block_descs_ids=np.array([0, 2]),
+        remote_block_descs_ids=np.array([5, 7]),
+        notif_agent="prefill",
+        notif_id=b"request:1",
+    )
+
+    (device_read,) = worker.nixl_wrapper.make_prepped_xfer.call_args_list
+    assert device_read.args[:2] == ("READ", 20)
+    np.testing.assert_array_equal(device_read.args[2], [0])
+    np.testing.assert_array_equal(device_read.args[4], [7])
+
+    assert worker.get_finished() == (set(), {"request"})
+    worker.nixl_wrapper.send_notif.assert_called_once_with(
+        "prefill", notif_msg=b"request:1"
+    )
+
+
+def test_hisparse_dram_rank0_only_dram_only_read_completes(recv_worker):
+    """With nothing left to read, the request still completes and notifies."""
+    worker = recv_worker
+    worker.tp_rank = 1
+    worker._skip_dram_xfer = True
+    local_descs = _LocalDescs(
+        20, {}, None, np.array([True, True, False, False]), np.array([0, 1, 0, 1])
+    )
+
+    worker._read_blocks_mixed(
+        request_id="request",
+        local_descs=local_descs,
+        remote_xfer_side_handle=30,
+        local_block_descs_ids=np.array([0, 1]),
+        remote_block_descs_ids=np.array([5, 6]),
+        notif_agent="prefill",
+        notif_id=b"request:1",
+    )
+
+    worker.nixl_wrapper.make_prepped_xfer.assert_not_called()
+    assert worker.get_finished() == (set(), {"request"})
+    worker.nixl_wrapper.send_notif.assert_called_once_with(
+        "prefill", notif_msg=b"request:1"
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("nnodes", [1, 2, 4])
+def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
+    """Multi-node TP has one shared HiSparse host pool per node, so each node's
+    host leader must register and READ its DRAM part; otherwise the other
+    nodes' pools are never filled and decode reads stale host KV."""
+    tp_size = 8
+    vllm_config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp_size,
+            nnodes=nnodes,
+            distributed_executor_backend="mp",
+        )
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[],
+        hisparse_shared_host_pool=True,
+    )
+    dram_readers = []
+    for tp_rank in range(tp_size):
+        worker = object.__new__(NixlConnectorWorker)
+        worker.vllm_config = vllm_config
+        worker.kv_cache_config = kv_cache_config
+        worker._mixed_mem_types = True
+        worker.tp_rank = tp_rank
+        if not worker._leaves_dram_xfer_to_host_leader():
+            dram_readers.append(tp_rank)
+
+    assert dram_readers == list(range(0, tp_size, tp_size // nnodes))
 
 
 def element_byte_addrs(view: torch.Tensor) -> list[int]:
@@ -2196,10 +2795,13 @@ def test_register_kv_caches(
     This test verifies:
     1. nixl_wrapper.get_reg_descs() is called with caches_data containing
        tensor metadata
-    2. nixl_wrapper.get_xfer_descs() is called with blocks_data containing
-       block layout info
+    2. nixl_wrapper.prep_xfer_dlist() is called with strided block runs whose
+       expansion covers exactly the registered blocks
     """
-    vllm_config = create_vllm_config(attention_backend=attn_backend)
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(
+        attention_backend=attn_backend, block_size=block_size
+    )
     vllm_config.cache_config.kv_cache_layout = layout
 
     # Import the appropriate backend based on the parameter
@@ -2224,12 +2826,11 @@ def test_register_kv_caches(
         patch(f"{nixl_worker}.get_current_attn_backends") as mock_get_attn_backends,
     ):
         mock_get_attn_backends.return_value = [backend_cls]
-        block_size = 16
         num_blocks = 8
         num_heads = 4
         head_size = 16
 
-        kv_cache_spec = FullAttentionSpec(
+        kv_cache_spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_heads,
             head_size=head_size,
@@ -2311,9 +2912,10 @@ def test_register_kv_caches(
             assert size == raw.nbytes
             assert base_addr == raw.data_ptr()
 
-        # Verify get_xfer_descs was called with blocks_data
-        assert mock_wrapper_instance.get_xfer_descs.called
-        blocks_data, _ = mock_wrapper_instance.get_xfer_descs.call_args[0]
+        # Every contiguous byte run a block of each region holds, expanded to
+        # per-block windows for the layout-blind checks below.
+        block_runs, num_runs = _block_run_descs(connector.connector_worker)
+        blocks_data = expand_strided_descs(block_runs)
 
         # Layout-blind contract: whatever regions the worker carves out,
         # transferring "block b" must move exactly logical block b's bytes for
@@ -2337,22 +2939,65 @@ def test_register_kv_caches(
             covered[owners.pop()].update(window)
         assert covered == block_bytes
 
-        # Region bases are exactly the block-0 window starts, one per region.
+        # A region's base is the first byte of its block 0, so one of the
+        # block-0 run starts.
         base_addrs = connector.connector_worker.kv_caches_base_addr[
             connector.connector_worker.engine_id
         ][0]
         if layout == "BLHNC":
             assert len(base_addrs) == 3
-        assert set(base_addrs) == {
+        assert set(base_addrs) <= {
             start for start, _len, _tp in blocks_data if owner[start] == 0
         }
-        assert len(blocks_data) == num_blocks * len(base_addrs)
+        assert len(blocks_data) == num_blocks * num_runs
 
-        assert connector.connector_worker.block_size == 16
+        assert connector.connector_worker.block_size == block_size
 
 
-def test_register_packed_dsv4_mla_cache_as_single_region(
-    default_vllm_config, dist_init
+def _dsv4_mla_spec(record_bytes: int, alignment: int, tokens_per_state: int):
+    return MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+        tokens_per_state=tokens_per_state,
+        alignment=alignment,
+        model_version="deepseek_v4",
+        state_content_bytes=record_bytes,
+    )
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        # V4 record: padded pages, so a layer view is not a contiguous page.
+        pytest.param([(_dsv4_mla_spec(584, 576, 4), 4)], id="v4-padded-pages"),
+        # V4.1 MXFP8 record: unpadded pages in rows that the compressed caches
+        # and a compressor-state ring alias.
+        pytest.param(
+            [
+                (_dsv4_mla_spec(528, 512, 2), 2),
+                (_dsv4_mla_spec(528, 512, 2), 2),
+                (
+                    CircularBufferManager.layer_config(
+                        AttentionSpec(
+                            block_size=8,
+                            num_kv_heads=1,
+                            head_size=8448,
+                            head_size_v=0,
+                            dtype=torch.uint8,
+                        )
+                    ),
+                    2,
+                ),
+            ],
+            id="v41-aliased-groups",
+        ),
+    ],
+)
+def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
+    default_vllm_config, dist_init, groups
 ):
     from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 
@@ -2365,27 +3010,21 @@ def test_register_packed_dsv4_mla_cache_as_single_region(
     ):
         mock_backends.return_value = [TritonAttentionBackend]
         num_blocks = 2
-        num_layers = 4
-        block_size = 256
-        spec = MLAAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=512,
-            dtype=torch.uint8,
-            cache_dtype_str="fp8_ds_mla",
-            tokens_per_state=4,
-            alignment=576,
-            model_version="deepseek_v4",
-            state_content_bytes=584,
-        )
-        layer_names = [f"layer{idx}" for idx in range(num_layers)]
+        specs = [getattr(layer, "spec", layer) for layer, _ in groups]
+        group_layers = [
+            [f"group{group_idx}.layer{idx}" for idx in range(num_layers)]
+            for group_idx, (_, num_layers) in enumerate(groups)
+        ]
         kv_cache_config = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(layer_names, spec)],
+            kv_cache_groups=[
+                make_kv_cache_group(layer_names, layer)
+                for layer_names, (layer, _) in zip(group_layers, groups)
+            ],
         )
         vllm_config = create_vllm_config(attention_backend="TRITON_ATTN")
-        vllm_config.cache_config.block_size = block_size
+        vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.kv_cache_layout = "BLHNC"
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
@@ -2399,26 +3038,40 @@ def test_register_packed_dsv4_mla_cache_as_single_region(
         connector.connector_worker.nixl_wrapper = wrapper
         wrapper.get_agent_metadata.return_value = b"fake_agent_metadata"
         mock_thread.return_value.is_alive.return_value = False
+        connector.connector_worker.use_mla = True
 
+        # Every group interleaves its layers' pages in the same blocks.
+        (packed_block_len,) = {
+            len(layer_names) * spec.page_size_bytes
+            for layer_names, spec in zip(group_layers, specs)
+        }
         raw = torch.zeros(
-            spec.page_size_bytes * num_blocks * num_layers,
+            packed_block_len * num_blocks,
             dtype=torch.int8,
             device=current_platform.device_type,
         )
-        views = dense_kv_cache_views(
-            raw, spec, num_blocks, num_layers, KVCacheLayout.BLHNC
-        )
-        connector.register_kv_caches(dict(zip(layer_names, views)))
+        kv_caches: dict[str, torch.Tensor] = {}
+        for layer_names, spec in zip(group_layers, specs):
+            views = dense_kv_cache_views(
+                raw, spec, num_blocks, len(layer_names), KVCacheLayout.BLHNC
+            )
+            kv_caches.update(zip(layer_names, views))
+        connector.register_kv_caches(kv_caches)
 
-        blocks_data, _ = wrapper.get_xfer_descs.call_args[0]
-        packed_block_len = num_layers * spec.page_size_bytes
-        assert connector.connector_worker.kv_caches_base_addr[
-            connector.connector_worker.engine_id
-        ][0] == [raw.data_ptr()]
-        assert blocks_data.tolist() == [
-            [raw.data_ptr() + block_idx * packed_block_len, packed_block_len, 0]
-            for block_idx in range(num_blocks)
+        # Each layer is a region of its own pages, whichever groups alias them.
+        worker = connector.connector_worker
+        expected = [
+            [kv_caches[name].data_ptr(), spec.page_size_bytes]
+            for layer_names, spec in zip(group_layers, specs)
+            for name in layer_names
         ]
+        assert sorted(worker.kv_caches_base_addr[worker.engine_id][0]) == sorted(
+            addr for addr, _ in expected
+        )
+        assert sorted(_whole_block_descs(worker).tolist()) == sorted(
+            [addr, page_size, 0, packed_block_len, num_blocks]
+            for addr, page_size in expected
+        )
 
 
 class FakePlatform(Platform):
@@ -2449,9 +3102,10 @@ def test_kv_buffer_to_nixl_memory_types(
     """Test that register_kv_caches() passes the correct memory types from the
     config to the nixl_wrapper.
     """
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
     # Override the default memory types in the config
-    vllm_config.kv_transfer_config.kv_buffer_device = kv_buffer_device
+    _kv_transfer_config(vllm_config).kv_buffer_device = kv_buffer_device
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
         _NIXL_SUPPORTED_DEVICE,
     )
@@ -2479,10 +3133,13 @@ def test_kv_buffer_to_nixl_memory_types(
     ):  # noqa: E501
         # Create connector and replace its worker with a fake one for isolation
         connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
         )
 
         # Verify get_reg_descs was called with the correct memory_type
+        assert connector.connector_worker is not None
         assert connector.connector_worker.kv_buffer_device == kv_buffer_device
         assert connector.connector_worker.nixl_memory_type == nixl_memory_type
 
@@ -2493,17 +3150,18 @@ def test_kv_buffer_to_nixl_memory_types(
 )
 def test_shutdown_cleans_up_resources(default_vllm_config, dist_init):
     """Test that shutdown() properly cleans up all resources."""
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
 
     scheduler = NixlConnectorScheduler(
         vllm_config,
-        vllm_config.kv_transfer_config.engine_id,
-        make_kv_cache_config(block_size=16),
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(block_size=block_size),
     )
     worker = NixlConnectorWorker(
         vllm_config,
-        vllm_config.kv_transfer_config.engine_id,
-        make_kv_cache_config(block_size=16),
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(block_size=block_size),
     )
     nixl_wrapper = worker.nixl_wrapper
 
@@ -2516,16 +3174,17 @@ def test_shutdown_cleans_up_resources(default_vllm_config, dist_init):
         patch.object(nixl_wrapper, "deregister_memory") as mock_dereg,
     ):
         worker._recving_transfers = {"req1": [123]}
-        # Mock register_kv_cache which registers local handle
-        worker.src_xfer_handles_by_block_size = {worker.block_size: 455}
-        # P TP = 2 * D TP case, we should register 2 local handles
-        worker.src_xfer_handles_by_tp_ratio = {(-2, 16): [456, 457]}
-        worker.dst_xfer_side_handles = {"engine1": {0: 789}}
+        # Local desc lists prepared for remote engines, one with a host part.
+        worker._local_desc_lists = {
+            ("a",): _LocalDescs(455, {}),
+            ("b",): _LocalDescs(456, {}, dram_handle=457),
+        }
+        remote_stage(worker, "engine1").xfer_side_handles = {0: 789}
         worker._remote_agents = {"engine1": {(0, 0): "agent1"}}
         # _cleanup_remote_engine (called by shutdown) also clears these:
         worker.kv_caches_base_addr["engine1"] = {0: [0xABC]}
         worker.dst_num_blocks["engine1"] = 50
-        worker.tp_mappings["engine1"] = MagicMock()
+        worker.source_ranks["engine1"] = MagicMock()
         worker._engine_last_active["engine1"] = time.perf_counter()
         worker._registered_descs = ["desc1", "desc2"]
 
@@ -2547,14 +3206,235 @@ def test_shutdown_cleans_up_resources(default_vllm_config, dist_init):
 
         mock_rel_xfer.assert_called_once_with(123)
         assert mock_rel_dlist.call_count == 4
-        mock_rel_dlist.assert_any_call(455)  # src handle (whole region)
-        mock_rel_dlist.assert_any_call(456)  # src handle (1st chunk)
-        mock_rel_dlist.assert_any_call(457)  # src handle (2nd chunk)
+        mock_rel_dlist.assert_any_call(455)  # local list
+        mock_rel_dlist.assert_any_call(456)  # local device list
+        mock_rel_dlist.assert_any_call(457)  # local host list
         mock_rel_dlist.assert_any_call(789)  # dst handle
         mock_rem_agent.assert_called_once_with("agent1")
         assert mock_dereg.call_count == 2
         mock_dereg.assert_any_call("desc1")
         mock_dereg.assert_any_call("desc2")
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_sleep_unregisters_and_restores_kv_caches(dist_init):
+    """Sleep drops everything built on the KV cache registration; wake-up
+    registers the same memory again and publishes the new agent metadata."""
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    _kv_transfer_config(vllm_config).kv_buffer_device = "cpu"
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector.register_kv_caches({"layer0": cache})
+    worker = connector.connector_worker
+    assert worker is not None
+    nixl = worker.nixl_wrapper = MagicMock(wraps=worker.nixl_wrapper)
+    worker._remote_agents["remote"] = {(0, 0): "agent"}
+    descs = list(worker._registered_descs)
+
+    connector.unregister_kv_caches()
+    connector.unregister_kv_caches()  # a discard, then a sleep
+    assert nixl.deregister_memory.call_args_list == [call(d) for d in descs]
+    assert not worker._remote_agents
+
+    nixl.get_agent_metadata.return_value = b"re-registered"
+    connector.restore_kv_caches()
+    connector.restore_kv_caches()
+    assert nixl.register_memory.call_count == len(descs)
+    payload = worker.xfer_handshake_metadata
+    assert payload is not None
+    agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
+    assert agent.agent_metadata == b"re-registered"
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("prepare_on_startup", [True, False])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
+    dist_init, prepare_on_startup
+):
+    """A restored worker gets a new agent without the old agent's peers and
+    advertises the restored engine id."""
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    vllm_config.model_config.checkpoint_prepare_on_startup = prepare_on_startup
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    _kv_transfer_config(vllm_config).kv_buffer_device = "cpu"
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector.register_kv_caches({"layer0": cache})
+    worker = connector.connector_worker
+    assert worker is not None
+    assert bool(worker._registered_descs) != prepare_on_startup
+    source_agent = getattr(worker, "nixl_wrapper", None)
+
+    connector.unregister_kv_caches()
+    if source_agent is not None:
+        # A handshake that finished after the KV cache was released.
+        worker._remote_agents["late-peer"] = {(0, 0): "late-agent"}
+    _kv_transfer_config(vllm_config).engine_id = "restored"
+    connector.checkpoint_restore()
+    connector.restore_kv_caches()
+    assert worker.nixl_wrapper is not source_agent
+    assert not worker._remote_agents
+    assert set(worker.dst_num_blocks) == {"restored"}
+    assert worker._registered_descs
+    payload = worker.xfer_handshake_metadata
+    assert payload is not None
+    agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
+    assert agent.engine_id == "restored"
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "source,source_eth0,restored_eth0,expected",
+    [
+        (
+            "10.0.0.5",
+            [(socket.AF_INET, "10.0.0.5")],
+            [(socket.AF_INET, "10.0.9.7")],
+            "10.0.9.7",
+        ),
+        (
+            "fd00::5",
+            [(socket.AF_INET6, "fd00::5")],
+            [(socket.AF_INET6, "fe80::1%eth0"), (socket.AF_INET6, "fd00::7")],
+            "fd00::7",
+        ),
+        (
+            "prefill.ns.svc",
+            [(socket.AF_INET, "10.0.0.5")],
+            [(socket.AF_INET, "10.0.9.7")],
+            "prefill.ns.svc",
+        ),
+        (
+            "10.0.0.5",
+            [(socket.AF_INET, "10.0.0.5")],
+            [(socket.AF_INET, "10.0.9.7"), (socket.AF_INET, "10.0.0.5")],
+            "10.0.0.5",
+        ),
+    ],
+    ids=["ipv4", "ipv6", "name", "in-place"],
+)
+def test_checkpoint_restore_moves_the_side_channel_to_the_new_pod(
+    source, source_eth0, restored_eth0, expected
+):
+    """A restored listener moves to the new pod's routable address on the same
+    interface. A name, or an address the pod still has, is kept."""
+
+    def interfaces(eth0):
+        return {
+            "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1")],
+            "eth0": [SimpleNamespace(family=f, address=a) for f, a in eth0],
+        }
+
+    vllm_config = create_vllm_config()
+    scheduler = NixlConnectorScheduler(
+        vllm_config,
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(16),
+    )
+    scheduler.side_channel_host = source
+    with patch("psutil.net_if_addrs", return_value=interfaces(source_eth0)):
+        scheduler.checkpoint_prepare()
+    _kv_transfer_config(vllm_config).engine_id = "restored"
+    with patch("psutil.net_if_addrs", return_value=interfaces(restored_eth0)):
+        scheduler.checkpoint_restore()
+    request = create_request(request_id=0, num_tokens=40, do_remote_decode=True)
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    params = scheduler.request_finished(request, ([0, 1, 2],))[1]
+    assert params is not None
+    assert params["remote_host"] == expected
+    assert params["remote_engine_id"] == "restored"
+    assert not scheduler._stop_event.is_set()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.timeout(60)
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_handshake_listener_bind_failure_raises():
+    """A listener that cannot bind its side-channel address must fail the
+    caller, such as a checkpoint restore, instead of hanging it."""
+    import zmq
+
+    vllm_config = create_vllm_config()
+    scheduler = NixlConnectorScheduler(
+        vllm_config,
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(16),
+    )
+    payload = NixlHandshakePayload(compatibility_hash="h", agent_metadata_bytes=b"a")
+    ctx = zmq.Context()
+    taken = ctx.socket(zmq.ROUTER)
+    try:
+        scheduler.side_channel_host = "127.0.0.1"
+        scheduler.side_channel_port = taken.bind_to_random_port("tcp://127.0.0.1")
+        with pytest.raises(RuntimeError, match="failed to bind"):
+            scheduler.set_xfer_handshake_metadata({(0, 0): payload})
+        # A later call tries to bind again.
+        assert scheduler._nixl_handshake_listener_t is None
+    finally:
+        taken.close(linger=0)
+        ctx.term()
+
+
+def test_registration_generation_bumps_on_changed_payload(
+    default_vllm_config, dist_init
+):
+    """Requests tell decoders to handshake again only when the published
+    registration changed."""
+    vllm_config = create_vllm_config()
+    scheduler = NixlConnectorScheduler(
+        vllm_config,
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(16),
+    )
+    scheduler._nixl_handshake_listener_t = MagicMock()  # already serving
+    generations: list[int] = []
+    for i, agent in enumerate((b"old", b"old", b"new")):  # startup, same, changed
+        payload = NixlHandshakePayload(
+            compatibility_hash="h", agent_metadata_bytes=agent
+        )
+        scheduler.set_xfer_handshake_metadata({(0, 0): payload})
+        request = create_request(request_id=i, num_tokens=40, do_remote_decode=True)
+        request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        params = scheduler.request_finished(request, ([0, 1, 2],))[1]
+        assert params is not None
+        generations.append(params["remote_registration_generation"])
+    assert generations[0] == generations[1] < generations[2]
 
 
 # ── TTL-based remote engine eviction tests ──────────────────────────
@@ -2564,21 +3444,23 @@ def _setup_worker_with_remote_engine(
     engine_ttl: float = 10.0,
 ) -> tuple[Any, str]:
     """Create a worker with one remote engine registered."""
+    block_size = maybe_update_block_size(16)
     vllm_config = create_vllm_config(
+        block_size=block_size,
         kv_connector_extra_config={"engine_ttl": engine_ttl},
     )
     worker = NixlConnectorWorker(
         vllm_config,
-        vllm_config.kv_transfer_config.engine_id,
-        make_kv_cache_config(block_size=16),
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(block_size=block_size),
     )
 
     engine_id = "remote-engine-1"
     worker._remote_agents[engine_id] = {(0, 0): "agent_0", (0, 1): "agent_1"}
-    worker.dst_xfer_side_handles[engine_id] = {0: 100, 1: 200}
+    remote_stage(worker, engine_id).xfer_side_handles = {0: 100, 1: 200}
     worker.kv_caches_base_addr[engine_id] = {0: [0xABC]}
     worker.dst_num_blocks[engine_id] = 50
-    worker.tp_mappings[engine_id] = MagicMock()
+    worker.source_ranks[engine_id] = MagicMock()
     worker._engine_last_active[engine_id] = time.perf_counter()
 
     worker.transfer_topo = MagicMock()
@@ -2605,10 +3487,10 @@ def test_engine_ttl_eviction(default_vllm_config, dist_init):
         worker._evict_stale_engines()
 
         assert engine_id not in worker._remote_agents
-        assert engine_id not in worker.dst_xfer_side_handles
+        assert engine_id not in worker._remote_stages
         assert engine_id not in worker.kv_caches_base_addr
         assert engine_id not in worker.dst_num_blocks
-        assert engine_id not in worker.tp_mappings
+        assert engine_id not in worker.source_ranks
         assert engine_id not in worker._engine_last_active
         worker.transfer_topo.unregister_remote_engine.assert_called_with(engine_id)
 
@@ -2651,7 +3533,7 @@ def test_engine_with_inflight_transfer_is_not_evicted(default_vllm_config, dist_
         worker._evict_stale_engines()
 
         assert engine_id in worker._remote_agents
-        assert engine_id in worker.dst_xfer_side_handles
+        assert engine_id in worker._remote_stages
         mock_rel.assert_not_called()
         mock_rem.assert_not_called()
 
@@ -2661,6 +3543,51 @@ def test_engine_with_inflight_transfer_is_not_evicted(default_vllm_config, dist_
 
         assert engine_id not in worker._remote_agents
         assert mock_rem.call_count == 2
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_heartbeated_engine_is_not_evicted(default_vllm_config, dist_init, monkeypatch):
+    """Heartbeats keep a remote engine's NIXL state alive.
+
+    Requests waiting in the D scheduler issue no reads, but their engine is
+    heartbeated through its remote agents. If the TTL expires anyway, the
+    next heartbeat evicts the engine and starts a new handshake, which loads
+    every remote agent again.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+
+    worker, engine_id = _setup_worker_with_remote_engine(engine_ttl=10.0)
+    nixl_wrapper = worker.nixl_wrapper
+
+    now = {"t": 1000.0}
+    monkeypatch.setattr(base_worker.time, "perf_counter", lambda: now["t"])
+    worker._engine_last_active[engine_id] = now["t"]
+
+    metadata = NixlConnectorMetadata()
+    metadata.heartbeat_by_engine = {
+        engine_id: HeartbeatInfo(
+            req_ids={"remote-req"}, host="localhost", port=1234, tp_size=2
+        )
+    }
+
+    with (
+        patch.object(nixl_wrapper, "send_notif") as mock_send,
+        patch.object(nixl_wrapper, "remove_remote_agent") as mock_rem,
+        patch.object(worker, "_handshake_initiation_executor") as mock_executor,
+    ):
+        # One heartbeat every 5 s for twice the TTL, and no reads.
+        for _ in range(4):
+            now["t"] += 5.0
+            worker._send_heartbeats(metadata)
+
+    assert engine_id in worker._remote_agents
+    mock_rem.assert_not_called()
+    mock_executor.submit.assert_not_called()
+    # Every heartbeat reached both remote agents.
+    assert mock_send.call_count == 8
 
 
 @patch(
@@ -2678,7 +3605,460 @@ def test_engine_ttl_disabled(default_vllm_config, dist_init):
 
     # Nothing should be evicted.
     assert engine_id in worker._remote_agents
-    assert engine_id in worker.dst_xfer_side_handles
+    assert engine_id in worker._remote_stages
+
+
+@pytest.mark.cpu_test
+class TestPeerReplacement:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+        block_size = maybe_update_block_size(16)
+
+        config = create_vllm_config(
+            kv_connector_extra_config={"engine_ttl": 0}, block_size=block_size
+        )
+        _kv_transfer_config(config).kv_buffer_device = "cpu"
+        platform = SimpleNamespace(
+            device_type="cpu",
+            discover_numa_topology=lambda: [],
+            get_nixl_memory_type=lambda: "DRAM",
+            is_rocm=lambda: False,
+        )
+        with (
+            patch.object(bw, "NixlWrapper", FakeNixlWrapper),
+            patch.object(bw, "current_platform", platform),
+            patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+            patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+            patch.object(
+                bw, "get_current_attn_backends", return_value=[FlashAttentionBackend]
+            ),
+        ):
+            self.worker = FakeNixlConnectorWorker(config, "local", hand_shake_latency=0)
+            self.nixl = self.worker.nixl_wrapper
+            self.transport = MagicMock(wraps=self.nixl)
+            self.worker.nixl_wrapper = self.transport
+            monkeypatch.setattr(
+                self.worker._handshake_initiation_executor,
+                "submit",
+                lambda *args: Future(),
+            )
+            self._connect("old")
+            yield
+            self.worker.shutdown()
+
+    def _connect(self, engine_id="new", host="localhost", port=1234):
+        future = self.worker._ensure_handshake(engine_id, host, port, 1)
+        assert future is not None
+        self.worker.REMOTE_ENGINE_ID = engine_id
+        self.nixl.REMOTE_AGENT_NAME = engine_id
+        future.set_result(self.worker._nixl_handshake(host, port, 1, engine_id))
+
+    def _request(self, engine_id="new", blocks=(1,), awaiting_kvs=True, req_id=None):
+        metadata = NixlConnectorMetadata()
+        metadata.reqs_to_recv[req_id or f"{engine_id}-req"] = ReqMeta(
+            local_block_ids=(blocks,),
+            local_physical_block_ids=(blocks,),
+            tp_size=1,
+            remote=RemoteMeta(
+                ([2],), "localhost", 1234, engine_id, f"{engine_id}-prefill"
+            ),
+            awaiting_kvs=awaiting_kvs,
+        )
+        return metadata
+
+    def _results(self):
+        # Peers are released by the next step's start_load_kv().
+        result = self.worker.get_transfer_results()
+        self.worker._step_housekeeping()
+        return result
+
+    def _fail_old_peer(self):
+        self.worker.start_load_kv(self._request("old"))
+        self.nixl.invalid_remote_agents.add("old")
+        self.transport.check_xfer_state.return_value = "ERR"
+
+    def test_expired_send_lease_reaped_per_step(self):
+        """Leases are reaped in start_load_kv(), not by (possibly polled)
+        get_transfer_results(), which reports them next."""
+        self.worker._reqs_to_process.add("sent")
+        self.worker._reqs_to_send["sent"] = time.perf_counter() - 1
+        assert not self.worker.get_transfer_results().finished_sending
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert self.worker.get_transfer_results().finished_sending == {"sent"}
+        assert not self.worker.get_transfer_results().finished_sending
+
+    def test_cleans_old_peer_after_confirmed_handshake(self):
+        self._connect("healthy", host="other-host")
+        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        self.worker.start_load_kv(self._request())
+        self._results()
+        self.transport.remove_remote_agent.assert_not_called()
+
+        self._connect()
+        self._results()
+        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        assert set(self.worker._remote_agents) == {"new", "healthy"}
+        assert self.worker._engine_by_address == {
+            ("localhost", 1234): "new",
+            ("other-host", 1234): "healthy",
+        }
+        with pytest.raises(KeyError):
+            self.worker.transfer_topo.get_engine_info("old")
+
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert self._results().finished_recving == {"new-req"}
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    @pytest.mark.parametrize("host,port", [("other-host", 1234), ("localhost", 5678)])
+    def test_preserves_other_addresses(self, host, port):
+        self._connect(host=host, port=port)
+        self._results()
+        assert "old" in self.worker._remote_agents
+        self.transport.remove_remote_agent.assert_not_called()
+
+    def test_preserves_old_peer_when_handshake_fails(self):
+        self.worker.start_load_kv(self._request())
+        self.worker._handshake_futures["new"].set_exception(
+            RuntimeError("handshake failed")
+        )
+        assert self._results().failed_recving == {"new-req"}
+        assert "old" in self.worker._remote_agents
+        assert self.worker._engine_by_address == {("localhost", 1234): "old"}
+        self.transport.remove_remote_agent.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "states,failed",
+        [
+            (["PROC", "DONE"], False),
+            (["ERR", "PROC", "DONE"], True),
+            (["ERR", "PROC", "ERR"], True),
+        ],
+        ids=["healthy", "failed-sibling-completes", "failed-sibling-fails"],
+    )
+    @pytest.mark.parametrize("invalidated", [False, True])
+    def test_waits_for_reads_before_cleanup_and_failure_reporting(
+        self, states, failed, invalidated
+    ):
+        if invalidated:
+            self.nixl.invalid_remote_agents.add("old")
+        self.worker._recving_metadata.update(self._request("old").reqs_to_recv)
+        self.worker._recving_transfers["old-req"] = [1, 2] if failed else [1]
+        self.transport.check_xfer_state.side_effect = states
+        self._connect()
+
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == set()
+        assert self.worker.get_block_ids_with_load_errors() == set()
+        self.transport.remove_remote_agent.assert_not_called()
+
+        result = self._results()
+        assert result.finished_recving == {"old-req"}
+        assert result.failed_recving == ({"old-req"} if failed else set())
+        assert self.worker.get_block_ids_with_load_errors() == (
+            {1} if failed else set()
+        )
+        assert self.transport.release_xfer_handle.call_count == (2 if failed else 1)
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        assert not self.worker._invalid_remote_engines
+
+    def test_waits_for_queued_notification(self):
+        metadata = self._request("old", blocks=())
+        self.worker._recving_metadata.update(metadata.reqs_to_recv)
+        self.worker._background_nixl_handshake(
+            "old-req", "old", metadata.reqs_to_recv["old-req"]
+        )
+        self._connect()
+        self._results()
+        self.transport.remove_remote_agent.assert_not_called()
+
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self.transport.send_notif.assert_called_once_with(
+            "old", notif_msg=b"old-prefill:1"
+        )
+        result = self._results()
+        assert result.finished_recving == {"old-req"}
+        assert result.failed_recving == set()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    @pytest.mark.parametrize("invalidated", [False, True])
+    def test_waits_for_other_handshakes(self, invalidated):
+        if invalidated:
+            self._fail_old_peer()
+        else:
+            self._connect()
+        self.worker._ensure_handshake("other", "other-host", 1234, 1)
+        self._results()
+        self.transport.remove_remote_agent.assert_not_called()
+        self.transport.check_remote_metadata.assert_not_called()
+
+        self._connect("other", host="other-host")
+        self._results()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    @pytest.mark.parametrize("invalidated", [False, True])
+    def test_rehandshakes_queued_request_for_released_engine(self, invalidated):
+        # A request queued after its engine's handshake, but drained only after
+        # that engine was replaced and released, must not read from it.
+        if invalidated:
+            self._fail_old_peer()
+        metadata = self._request("old", blocks=(), awaiting_kvs=False)
+        self.worker._ready_requests.put(("old-req", metadata.reqs_to_recv["old-req"]))
+        if not invalidated:
+            self._connect()
+        self._results()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert "old" in self.worker._handshake_futures
+        self.transport.send_notif.assert_not_called()
+
+    @pytest.mark.parametrize("missing", [False, True, RuntimeError("probe failed")])
+    def test_recovery_requires_confirmed_missing_metadata(self, missing):
+        self._fail_old_peer()
+        # A missing rank suffices even if another rank still has metadata.
+        self.worker._remote_agents["old"][(0, 1)] = "old-other-rank"
+        self.nixl.invalid_remote_agents.clear()
+        if missing is True:
+            self.nixl.invalid_remote_agents.add("old-other-rank")
+        elif isinstance(missing, Exception):
+            self.transport.check_remote_metadata.side_effect = missing
+
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        assert self.worker.get_block_ids_with_load_errors() == {1}
+        assert ("old" not in self.worker._remote_agents) is (missing is True)
+        assert self.transport.release_dlist_handle.call_count == (missing is True)
+
+    @pytest.mark.parametrize("disconnected", [False, True])
+    def test_lost_connection_invalidates_peer_with_metadata(
+        self, disconnected, monkeypatch
+    ):
+        # NIXL keeps a peer's metadata after its connection is gone, so the
+        # metadata probe cannot see it; the transfer error has to.
+        class RemoteDisconnectError(RuntimeError):
+            pass
+
+        monkeypatch.setattr(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker."
+            "nixlRemoteDisconnectError",
+            RemoteDisconnectError,
+        )
+        error = (
+            RemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT")
+            if disconnected
+            else RuntimeError("transient")
+        )
+        self.worker.start_load_kv(self._request("old"))
+        self.transport.check_xfer_state.side_effect = error
+
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        assert ("old" not in self.worker._remote_agents) is disconnected
+        assert self.transport.release_dlist_handle.call_count == disconnected
+        if disconnected:
+            self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    @pytest.mark.parametrize("handshake_fails", [False, True])
+    def test_recovery_rehandshakes_same_id_with_fresh_descriptors(
+        self, handshake_fails
+    ):
+        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        self._fail_old_peer()
+        self._results()
+        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        assert not self.worker._engine_by_address
+        with pytest.raises(KeyError):
+            self.worker.transfer_topo.get_engine_info("old")
+        self.transport.make_prepped_xfer.reset_mock()
+
+        self.worker.start_load_kv(self._request("old", req_id="next"))
+        self.transport.make_prepped_xfer.assert_not_called()
+        if handshake_fails:
+            self.worker._handshake_futures["old"].set_exception(
+                RuntimeError("handshake failed")
+            )
+            result = self._results()
+            assert result.failed_recving == result.finished_recving == {"next"}
+            assert "old" not in self.worker._remote_agents
+            assert self.worker._ready_requests.empty()
+            return
+
+        self._connect("old")
+        fresh_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        assert fresh_handle != old_handle
+        assert self.worker._engine_by_address == {("localhost", 1234): "old"}
+        self.transport.check_xfer_state.return_value = "DONE"
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert self.transport.make_prepped_xfer.call_args.args[3] == fresh_handle
+        result = self._results()
+        assert result.finished_recving == {"next"} and not result.failed_recving
+        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+
+    def test_recovery_drains_reads_and_rejects_new_ones_without_harming_other_peers(
+        self,
+    ):
+        self._connect("healthy", host="other-host")
+        self.worker._recving_metadata.update(self._request("old").reqs_to_recv)
+        self.worker._recving_metadata.update(self._request("healthy").reqs_to_recv)
+        self.worker._recving_transfers.update(
+            {"old-req": [10, 11], "healthy-req": [12]}
+        )
+        self.nixl.invalid_remote_agents.add("old")
+        self.transport.check_xfer_state.side_effect = lambda h: (
+            "ERR" if h == 10 else "PROC"
+        )
+        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+
+        result = self._results()
+        assert not result.finished_recving and not result.failed_recving
+        self.transport.release_dlist_handle.assert_not_called()
+        self.worker.start_load_kv(self._request("old", req_id="blocked"))
+        self.transport.make_prepped_xfer.assert_not_called()
+
+        self.transport.check_xfer_state.side_effect = lambda h: (
+            "DONE" if h == 11 else "PROC"
+        )
+        result = self._results()
+        assert (
+            result.finished_recving == result.failed_recving == {"old-req", "blocked"}
+        )
+        assert set(self.worker._remote_agents) == {"healthy"}
+        assert self.worker._recving_transfers == {"healthy-req": [12]}
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        calls = self.transport.mock_calls
+        assert calls.index(call.release_xfer_handle(11)) < calls.index(
+            call.release_dlist_handle(old_handle)
+        )
+
+    def test_repeated_invalidation_backs_off_before_rehandshake(self):
+        # A peer that is invalidated again soon after recovery (eg a persistent
+        # RDMA fault) must not re-handshake on every request.
+        self._fail_old_peer()
+        self._results()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
+        self._connect("old")
+        self._fail_old_peer()
+        assert self._results().failed_recving == {"old-req"}
+        assert "old" in self.worker._remote_agents
+
+        self.transport.make_prepped_xfer.reset_mock()
+        self.worker.start_load_kv(self._request("old", req_id="next"))
+        assert self._results().failed_recving == {"next"}
+        self.transport.make_prepped_xfer.assert_not_called()
+        assert "old" not in self.worker._handshake_futures
+        self.transport.remove_remote_agent.assert_called_once()
+
+        backoff, release_at = self.worker._invalid_engine_backoff["old"]
+        assert backoff == 1.0
+        self.worker._invalid_engine_backoff["old"] = (backoff, release_at - backoff)
+        self._results()
+        assert self.transport.remove_remote_agent.call_count == 2
+        assert "old" not in self.worker._remote_agents
+
+    def test_recovery_waits_until_failed_handle_can_be_released(self):
+        self._fail_old_peer()
+        with patch.object(
+            self.transport, "release_xfer_handle", side_effect=RuntimeError("in use")
+        ):
+            result = self._results()
+            assert not result.finished_recving and not result.failed_recving
+            assert self.worker._recving_transfers["old-req"]
+            self.transport.release_dlist_handle.assert_not_called()
+
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    @pytest.mark.parametrize("expired", [False, True])
+    def test_success_and_expiry_do_not_probe_metadata(self, expired):
+        metadata = self._request("old")
+        if expired:
+            metadata.reqs_to_recv["old-req"].remote.blocks_expiry_time = 0.0
+        with (
+            patch.object(self.worker.xfer_stats, "record_failed_transfer") as failure,
+            patch.object(
+                self.worker.xfer_stats, "record_declined_expired_read"
+            ) as expiry,
+        ):
+            self.worker.start_load_kv(metadata)
+            result = self._results()
+            assert result.finished_recving == {"old-req"}
+            assert result.failed_recving == ({"old-req"} if expired else set())
+            assert expiry.call_count == int(expired)
+            failure.assert_not_called()
+        self.transport.check_remote_metadata.assert_not_called()
+        self.transport.remove_remote_agent.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "completed_at,renewed_deadline,lapsed",
+        [(1001.0, None, False), (1006.0, None, True), (1006.0, 1020.0, False)],
+        ids=["in-lease", "lapsed-mid-read", "renewed"],
+    )
+    def test_read_completing_past_lease_deadline_fails(
+        self, monkeypatch, completed_at, renewed_deadline, lapsed
+    ):
+        """A read observed complete after the remote may have released the
+        blocks fails, unless our heartbeats renewed the lease."""
+        now = {"t": 1000.0}
+        monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
+        self.worker._engine_clock_offset["old"] = 0.0
+        metadata = self._request("old")
+        metadata.reqs_to_recv["old-req"].remote.blocks_expiry_time = 1010.0
+        if renewed_deadline is not None:
+            self.worker._remote_leases[("old", "old-prefill")] = renewed_deadline
+        with patch.object(
+            self.worker.xfer_stats, "record_declined_expired_read"
+        ) as declined:
+            self.worker.start_load_kv(metadata)
+            now["t"] = completed_at
+            result = self._results()
+        assert result.finished_recving == {"old-req"}
+        assert result.failed_recving == ({"old-req"} if lapsed else set())
+        assert declined.call_count == int(lapsed)
+
+    @pytest.mark.parametrize("awaiting_kvs", [False, True])
+    def test_invalid_peer_empty_recv_is_reported_only_when_awaited(self, awaiting_kvs):
+        self._fail_old_peer()
+        self.worker._recving_transfers["old-req"].append(11)
+        self.transport.check_xfer_state.side_effect = lambda h: (
+            "PROC" if h == 11 else "ERR"
+        )
+        self._results()
+        self.transport.make_prepped_xfer.reset_mock()
+
+        self.worker.start_load_kv(
+            self._request("old", blocks=(), awaiting_kvs=awaiting_kvs, req_id="empty")
+        )
+        result = self._results()
+        expected = {"empty"} if awaiting_kvs else set()
+        assert result.finished_recving == result.failed_recving == expected
+        self.transport.make_prepped_xfer.assert_not_called()
+        self.transport.send_notif.assert_not_called()
+        self.transport.remove_remote_agent.assert_not_called()
+
+    def test_eviction_clears_pending_recovery(self):
+        self.worker._failed_remote_engines.add("old")
+        self.worker._invalid_remote_engines.add("old")
+        self.worker._engine_ttl = 1
+        self.worker._engine_last_active["old"] = time.perf_counter() - 10
+        self.worker._evict_stale_engines()
+        self._results()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        assert not self.worker._failed_remote_engines
+        assert not self.worker._invalid_remote_engines
+
+    def test_rehandshakes_re_registered_peer(self):
+        metadata = self._request("old")
+        metadata.reqs_to_recv["old-req"].remote.registration_generation = 1
+        self.worker.start_load_kv(metadata)
+        self.transport.make_prepped_xfer.assert_not_called()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        assert "old" in self.worker._handshake_futures
 
 
 def test_transfer_topology_unregister():
@@ -2722,12 +4102,15 @@ def test_aborted_request_removed_from_worker_in_batch(default_vllm_config, dist_
     the real scheduler, then simulate an abort (request not in next scheduler
     iteration) and verify the worker no longer tracks it as in-batch.
     """
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
 
     scheduler = create_scheduler(vllm_config)
     # KVConnector Worker in P
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config, connector.engine_id, hand_shake_latency=0
@@ -2851,7 +4234,7 @@ def test_empty_recv_is_reported_only_when_awaited(
     request is named in neither _recving_transfers nor _failed_recv_reqs and
     never reaches finished_recving. The scheduler has no other way to release a
     WAITING_FOR_REMOTE_KVS request, and there is no timeout, so it sits in
-    skipped_waiting holding its blocks for the life of the process.
+    kv_holding_waiting holding its blocks for the life of the process.
 
     Notify-only (awaiting_kvs=False): request_finished seeding an empty recv to
     free P's blocks for a request aborted before it was scheduled, or a readback
@@ -2862,9 +4245,12 @@ def test_empty_recv_is_reported_only_when_awaited(
     A failed notification changes neither: the KV is local either way, and the
     producer frees its own blocks on a timeout.
     """
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config,
@@ -2911,6 +4297,7 @@ def test_handshake_failure_reports_only_awaited_recvs(
     """A failed cleanup handshake must not complete an already-aborted request."""
     worker = recv_worker
     worker._is_hma_required = is_hma
+    worker._report_invalid_block_ids = not is_hma
     worker._recving_metadata.clear()
     worker._remote_agents = {}
     worker._handshake_lock = contextlib.nullcontext()
@@ -2982,12 +4369,13 @@ def test_transfer_failure_logging(
     """
     import logging
 
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
 
     connector = NixlConnector(
         vllm_config,
         KVConnectorRole.WORKER,
-        make_kv_cache_config(block_size=16, swa_enabled=enable_hma),
+        make_kv_cache_config(block_size=block_size, swa_enabled=enable_hma),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config,
@@ -3112,10 +4500,13 @@ def test_transfer_failure_logging(
 )
 def test_handshake_failure_returns_finished(default_vllm_config, dist_init):
     """Test that handshake failures mark blocks invalid and return via get_finished."""
-    vllm_config = create_vllm_config()
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
 
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config, connector.engine_id, hand_shake_latency=0.1
@@ -3164,20 +4555,40 @@ def test_handshake_failure_returns_finished(default_vllm_config, dist_init):
     FailingNixlWrapper,
 )
 @pytest.mark.parametrize("is_hma", [False, True])
+@pytest.mark.parametrize("multiple_kv_cache_groups", [False, True])
 def test_transfer_setup_failure_returns_finished(
-    default_vllm_config, dist_init, is_hma
+    default_vllm_config, dist_init, is_hma, multiple_kv_cache_groups
 ):
-    """Setup failures report the request; only non-HMA reports block IDs."""
-    vllm_config = create_vllm_config()
+    """Setup failures report the request; block IDs only with one group."""
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
 
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
+    kv_cache_config = make_kv_cache_config(block_size=block_size)
+    if multiple_kv_cache_groups:
+        # HiSparse adds groups that take no part in the transfer.
+        group = kv_cache_config.kv_cache_groups[0]
+        kv_cache_config.kv_cache_groups.append(
+            dataclasses.replace(
+                group,
+                kv_cache_specs={"hisparse0": next(iter(group.kv_cache_specs.values()))},
+                enable_kv_transfer=False,
+            )
+        )
     connector.connector_worker = FakeNixlConnectorWorker(
-        vllm_config, connector.engine_id, hand_shake_latency=0
+        vllm_config,
+        connector.engine_id,
+        hand_shake_latency=0,
+        kv_cache_config=kv_cache_config,
     )
     connector.connector_worker.nixl_wrapper.fail_transfer_setup = True
-    connector.connector_worker._is_hma_required = is_hma
+    if is_hma:
+        connector.connector_worker._is_hma_required = True
+        connector.connector_worker._report_invalid_block_ids = False
 
     request_id = "test_transfer_fail"
     metadata = NixlConnectorMetadata()
@@ -3212,7 +4623,8 @@ def test_transfer_setup_failure_returns_finished(
     assert request_id in results.finished_recving
     assert results.failed_recving == {request_id}
     invalid_blocks = connector.get_block_ids_with_load_errors()
-    assert invalid_blocks == (set() if is_hma else {7, 8, 9})
+    reports_blocks = not is_hma and not multiple_kv_cache_groups
+    assert invalid_blocks == ({7, 8, 9} if reports_blocks else set())
 
 
 class _ScriptedXferWrapper(FakeNixlWrapper):
@@ -3240,12 +4652,15 @@ class _ScriptedXferWrapper(FakeNixlWrapper):
 def _make_split_read_connector(vllm_config, request_id, states):
     """Seed a request with scripted in-flight xfer handles + recv metadata."""
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=vllm_config.cache_config.block_size),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config, connector.engine_id, hand_shake_latency=0
     )
     worker = connector.connector_worker
+    assert worker is not None
     wrapper = _ScriptedXferWrapper("agent")
     worker.nixl_wrapper = wrapper
     metadata = NixlConnectorMetadata()
@@ -3282,7 +4697,7 @@ def test_split_read_failure_defers_report_until_last_handle(
     request_id = "split_read_partial_failure"
     err_handle, live_handle = 11, 22
     connector, worker, wrapper = _make_split_read_connector(
-        create_vllm_config(),
+        create_vllm_config(block_size=maybe_update_block_size(16)),
         request_id,
         {err_handle: ["ERR"], live_handle: ["PROC", "PROC", "DONE"]},
     )
@@ -3358,10 +4773,15 @@ def test_failed_request_skips_kv_postprocessing(
     # Use enable_permute_local_kv=True so that
     # post_process_device_kv_on_receive would be called on the success path,
     # making the assertion meaningful (not trivially true).
-    vllm_config = create_vllm_config(enable_permute_local_kv=True)
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(
+        enable_permute_local_kv=True, block_size=block_size
+    )
 
     connector = NixlConnector(
-        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config,
@@ -3369,6 +4789,7 @@ def test_failed_request_skips_kv_postprocessing(
         hand_shake_latency=0.1 if failure_mode == "handshake" else 0,
     )
     worker = connector.connector_worker
+    assert worker is not None
     setattr(worker.nixl_wrapper, _WRAPPER_CONFIG[failure_mode], True)
 
     request_id = f"test_{failure_mode}_skip_postprocess"
@@ -3494,14 +4915,13 @@ def _set_test_speculative_config(
         code_revision=code_revision,
         hf_config=SimpleNamespace(eagle_aux_hidden_state_layer_ids=auxiliary_layer_ids),
     )
-    vllm_config.speculative_config = SimpleNamespace(
+    vllm_config.speculative_config = fake_speculative_config(
         method=method,
         draft_model_config=draft_model_config,
         num_speculative_tokens=num_speculative_tokens,
         parallel_drafting=parallel_drafting,
         kv_cache_dtype=kv_cache_dtype,
         attention_backend=attention_backend,
-        use_eagle=lambda: True,
     )
 
 
@@ -3605,6 +5025,35 @@ def test_transfer_mode_changes_compatibility_hash():
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
+def test_mamba_checkpoint_backoff_compatibility_hash(mode):
+    # Push mode registers D's blocks at the cut D mirrors before P computes, so
+    # the handshake must reject a P and D that disagree on the Mamba checkpoint
+    # backoff. Pull mode follows P's count, and the default leaves the hash as
+    # it was.
+    default_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(), "FLASH_ATTN", transfer_mode=mode
+    )
+    off_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": False}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+    on_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+
+    assert off_hash == default_hash
+    assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mode", ["pull", "push"])
 @pytest.mark.parametrize(
     "tp_size,pcp_size,dcp_size,transfer_tp_size",
     [(1, 1, 1, 1), (4, 1, 1, 4), (4, 1, 4, 4), (1, 4, 1, 1), (1, 4, 4, 4)],
@@ -3627,9 +5076,12 @@ def test_scheduler_advertises_transfer_topology(
     cls = NixlPullConnectorScheduler if mode == "pull" else NixlPushConnectorScheduler
     scheduler = cls(config, "prefiller", make_kv_cache_config(block_size=16))
     request = create_request(request_id=1, num_tokens=32, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = "xfer-1"
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
     try:
         delay, params = scheduler.request_finished(request, ([0, 1],))
+        assert params is not None
         assert delay
         assert params["transfer_mode"] == mode
         assert params["tp_size"] == transfer_tp_size
@@ -3675,8 +5127,7 @@ def test_compatibility_hash_validation(
 ):
     """Test NIXL compatibility hash validation during handshake.
 
-    Parameters
-    ----------
+    Args:
         mismatch_type: description of what is being tested
         config_overrides: dict of config to override for the remote instance
         version_override: version dict e.g. {"vllm_version": "0.6.1"}
@@ -3684,20 +5135,22 @@ def test_compatibility_hash_validation(
         enforce_handshake_compat: whether to enforce compatibility checking
 
     """
+    block_size = maybe_update_block_size(16)
     local_vllm_config = create_vllm_config(
         model="facebook/opt-125m",
-        block_size=16,
+        block_size=block_size,
         kv_connector_extra_config={
             "enforce_handshake_compat": enforce_handshake_compat
         },
     )
-    kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=2)
+    kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=2)
     decode_connector = NixlConnector(
         local_vllm_config, KVConnectorRole.WORKER, kv_cache_config
     )
     decode_worker = decode_connector.connector_worker
+    assert decode_worker is not None
     kv_cache_spec = cast(
-        AttentionSpec, kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        AttentionSpec, uniform_spec(kv_cache_config.kv_cache_groups[0])
     )
     shape = compute_layer_kv_cache_shape_bytes(
         kv_cache_spec, kv_cache_config.num_blocks
@@ -3717,7 +5170,7 @@ def test_compatibility_hash_validation(
 
     remote_config_params: dict[str, Any] = {
         "model": "facebook/opt-125m",
-        "block_size": 16,
+        "block_size": block_size,
         **config_overrides,
     }
     remote_vllm_config = create_vllm_config(**remote_config_params)
@@ -3740,7 +5193,7 @@ def test_compatibility_hash_validation(
             decode_worker.backend_name,
         )
 
-    prefill_block_size = config_overrides.get("block_size", 16)
+    prefill_block_size = remote_vllm_config.cache_config.block_size
     prefill_block_lens = [4096 * prefill_block_size]
     prefill_metadata = NixlAgentMetadata(
         engine_id=FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
@@ -3752,9 +5205,8 @@ def test_compatibility_hash_validation(
         block_strides=prefill_block_lens,
         kv_cache_layout="LBHNC",
         block_size=prefill_block_size,
-        ssm_sizes=(0, 0),
         attn_backend_name=decode_worker.backend_name,
-        physical_blocks_per_logical_kv_block=1,
+        physical_blocks_per_group=[1],
     )
     handshake_payload = NixlHandshakePayload(
         compatibility_hash=remote_hash,
@@ -3816,17 +5268,21 @@ def test_handshake_decode_errors(default_vllm_config, dist_init, error_scenario)
     - NixlHandshakePayload decoder
     - NixlAgentMetadata decoder
     """
+    block_size = maybe_update_block_size(16)
     local_vllm_config = create_vllm_config(
         model="facebook/opt-125m",
-        block_size=16,
+        block_size=block_size,
     )
     decode_connector = NixlConnector(
-        local_vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        local_vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
     )
     decode_worker = decode_connector.connector_worker
+    assert decode_worker is not None
 
     backend = get_current_attn_backend(local_vllm_config)
-    probe_spec = decode_worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+    probe_spec = uniform_spec(decode_worker.kv_cache_config.kv_cache_groups[0])
     test_shape = compute_layer_kv_cache_shape_bytes(probe_spec, 1)
     decode_worker.transfer_topo = TransferTopology(
         tp_rank=decode_worker.tp_rank,
@@ -3884,70 +5340,95 @@ def test_handshake_decode_errors(default_vllm_config, dist_init, error_scenario)
                 expected_engine_id=FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
             )
 
-    @patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
-        FakeNixlWrapper,
+
+@pytest.mark.cpu_test
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_mla_broadcast_notif_uses_remote_request_id(
+    default_vllm_config, dist_init, tmp_path
+):
+    """Pure MLA reads one replica but notifies every other prefill rank
+    using the prefill request ID, not the local decode request ID.
+    """
+    decode_tp_size = 1
+    prefill_tp_size = 4
+    block_size = maybe_update_block_size(16)
+    model_path = tmp_path / "mla-model"
+    DeepseekV2Config(
+        architectures=["DeepseekV2ForCausalLM"],
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_key_value_heads=16,
+        num_hidden_layers=1,
+        max_position_embeddings=16384,
+        kv_lora_rank=512,
+        q_lora_rank=None,
+    ).save_pretrained(model_path)
+    vllm_config = create_vllm_config(
+        model=str(model_path),
+        block_size=block_size,
+        attention_backend="CPU_MLA" if current_platform.is_cpu() else None,
     )
-    def test_mla_broadcast_notif_uses_remote_request_id(
-        self, default_vllm_config, dist_init
-    ):
-        """MLA + remote TP > local TP: the broadcast notification sent to
-        non-read prefill ranks must be keyed by the prefill-side request
-        id (``meta.remote.request_id``), not the local decode request id.
+    spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=vllm_config.model_config.get_head_size(),
+        dtype=vllm_config.model_config.dtype,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    )
+    with contextlib.ExitStack() as cleanup:
+        if current_platform.is_cpu() and sys.platform == "linux":
+            cleanup.callback(os.sched_setaffinity, 0, os.sched_getaffinity(0))
+        worker = NixlConnectorWorker(vllm_config, "decode_engine", kv_cache_config)
+        cleanup.callback(worker.shutdown)
+        shape = compute_layer_kv_cache_shape_bytes(spec, kv_cache_config.num_blocks)
+        cache = torch.zeros(
+            *shape, dtype=torch.int8, device=current_platform.device_type
+        ).view(spec.dtype)
+        worker.register_kv_caches({"layer0": cache})
+        assert worker.use_mla
+        assert worker.transfer_topo is not None and worker.transfer_topo.is_mla
+        assert worker.world_size == decode_tp_size
+        assert worker.block_size == block_size
 
-        Prefill ranks key ``_reqs_to_send`` by their own request id, so a
-        broadcast keyed by the decode id is rejected in
-        ``_get_new_notifs`` with "Potentially invalid KV blocks for
-        unrecognized request" and the blocks only release via the abort
-        timeout. See ``_read_blocks_for_req`` in
-        ``vllm/distributed/kv_transfer/kv_connector/v1/nixl/worker.py``.
-        """
-        decode_tp_size = 1
-        prefill_tp_size = 4
-
-        vllm_config = create_vllm_config()
-        vllm_config.parallel_config.tensor_parallel_size = decode_tp_size
-
-        connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        # Replicated MLA peers advertise the same registered cache geometry.
+        # Only the external peer identities differ; registration and planning
+        # are performed by the real worker, not installed by the fixture.
+        local_payload = worker.xfer_handshake_metadata
+        assert local_payload is not None
+        local_agent_meta = msgspec.msgpack.decode(
+            local_payload.agent_metadata_bytes, type=NixlAgentMetadata
         )
-        connector.connector_worker = FakeNixlConnectorWorker(
-            vllm_config, connector.engine_id, hand_shake_latency=0
-        )
-        worker = connector.connector_worker
+        remote_engine_id = "prefill_engine"
+        replies = []
+        for rank in range(prefill_tp_size):
+            remote_agent_meta = replace(
+                local_agent_meta,
+                engine_id=remote_engine_id,
+                agent_metadata=f"agent_p{rank}".encode(),
+            )
+            payload = NixlHandshakePayload(
+                compatibility_hash=local_payload.compatibility_hash,
+                agent_metadata_bytes=msgspec.msgpack.encode(remote_agent_meta),
+            )
+            replies.append(
+                [
+                    msgspec.msgpack.encode(payload),
+                    msgspec.msgpack.encode(time.perf_counter()),
+                ]
+            )
+        socket = MagicMock()
+        socket.recv_multipart.side_effect = replies
 
-        # Force the MLA path; only `self.use_mla` gates the branches we
-        # exercise inside `_read_blocks_for_req`.
-        worker.use_mla = True
-
-        # Manually register the remote (P) engine and pre-populate the
-        # per-rank state the handshake would normally fill in. The real
-        # `_nixl_handshake` is unnecessary here — we only need
-        # `transfer_topo` to know `remote_tp_size`, and `_remote_agents`
-        # / `dst_xfer_side_handles` to be keyed by remote rank.
-        remote_engine_id = "remote_engine"
-        worker.transfer_topo.register_remote_engine(
-            remote_engine_id=remote_engine_id,
-            remote_tp_size=prefill_tp_size,
-            remote_block_size=worker.block_size,
-            remote_block_len=worker.block_size * 4096,
-            remote_physical_blocks_per_logical=1,
-            local_block_len=worker.block_size * 4096,
-        )
-        worker._remote_agents[remote_engine_id] = {
-            (0, rank): f"agent_p{rank}" for rank in range(prefill_tp_size)
-        }
-        worker.dst_xfer_side_handles = {
-            remote_engine_id: {rank: 100 + rank for rank in range(prefill_tp_size)}
-        }
-        # Sanity: D TP=1, P TP=4 => tp_ratio = -4 (P > D).
-        assert worker.transfer_topo.tp_ratio(prefill_tp_size) == -prefill_tp_size
-
-        # Distinct ids on each side — that's the whole point of the bug.
         decode_req_id = "decode-req-AAAA"
         prefill_req_id = "prefill-req-BBBB"
         assert decode_req_id != prefill_req_id
-
         metadata = NixlConnectorMetadata()
         metadata.add_new_req_to_recv(
             request_id=decode_req_id,
@@ -3958,49 +5439,76 @@ def test_handshake_decode_errors(default_vllm_config, dist_init, error_scenario)
                 "remote_request_id": prefill_req_id,
                 "remote_host": "localhost",
                 "remote_port": 1234,
-                "remote_tp_size": prefill_tp_size,
+                "tp_size": prefill_tp_size,
             },
         )
-        meta = metadata.reqs_to_recv[decode_req_id]
+        # Fake only ZMQ and the NIXL transport boundary. The real asynchronous
+        # handshake, read_spec planning, descriptor selection and _read_blocks
+        # must run, including the READ's automatic completion notification.
+        with (
+            patch.object(nixl.base_worker, "zmq_ctx") as zmq_ctx,
+            patch.object(
+                worker.nixl_wrapper,
+                "add_remote_agent",
+                side_effect=lambda agent_metadata: agent_metadata.decode(),
+            ),
+            patch.object(
+                worker.nixl_wrapper,
+                "make_prepped_xfer",
+                wraps=worker.nixl_wrapper.make_prepped_xfer,
+            ) as make_prepped_xfer,
+            patch.object(worker.nixl_wrapper, "send_notif") as send_notif,
+            # Join before restoring any transport patches, also on failure.
+            worker._handshake_initiation_executor,
+        ):
+            zmq_ctx.return_value.__enter__.return_value = socket
+            worker.start_load_kv(metadata)
+            deadline = time.monotonic() + 10
+            while True:
+                worker.start_load_kv(NixlConnectorMetadata())
+                done_sending, done_recving = worker.get_finished()
+                assert not done_sending
+                if done_recving:
+                    assert done_recving == {decode_req_id}
+                    break
+                assert time.monotonic() < deadline, "NIXL receive did not complete"
+                time.sleep(0.01)
 
-        # Capture broadcast send_notif calls; stub `_read_blocks` so we
-        # don't need a working xfer path. Real `_read_blocks` emits its
-        # auto-notif via `make_prepped_xfer`, not via `send_notif`, so
-        # any captured `send_notif` here is a broadcast.
-        send_notif_calls: list[tuple[str, bytes]] = []
-        worker.nixl_wrapper.send_notif = (  # type: ignore[method-assign]
-            lambda agent_name, notif_msg: send_notif_calls.append(
-                (agent_name, notif_msg)
-            )
-        )
-        worker._read_blocks = MagicMock()  # type: ignore[method-assign]
+        assert socket.recv_multipart.call_count == prefill_tp_size
+        assert [
+            msgspec.msgpack.decode(c.args[0]) for c in socket.send.call_args_list
+        ] == [
+            [nixl.base_worker.GET_META_MSG, 0, rank] for rank in range(prefill_tp_size)
+        ]
+        assert worker.transfer_topo.tp_ratio(prefill_tp_size) == -prefill_tp_size
 
-        worker._read_blocks_for_req(decode_req_id, meta)
-
-        # MLA: read once from rank 0 and broadcast to the other ranks.
-        worker._read_blocks.assert_called_once()
-        assert worker._read_blocks.call_args.kwargs["remote_rank"] == 0
+        make_prepped_xfer.assert_called_once()
+        read_call = make_prepped_xfer.call_args
+        assert read_call.args[0] == "READ"
+        # The local side's block desc list is the stage's, not a per-block-size map.
+        remote_descs = worker._remote_stages[remote_engine_id][0].local_descs
+        assert remote_descs is not None
+        assert read_call.args[1] == remote_descs.handle
+        np.testing.assert_array_equal(read_call.args[2], [0, 1, 2])
         assert (
-            worker._read_blocks.call_args.kwargs["remote_request_id"] == prefill_req_id
+            read_call.args[3]
+            == worker._remote_stages[remote_engine_id][0].xfer_side_handles[0]
         )
+        np.testing.assert_array_equal(read_call.args[4], [10, 11, 12])
 
-        # Broadcast goes to ranks {1, 2, 3} only, never to the read target.
-        expected_recipients = {
-            worker._remote_agents[remote_engine_id][(0, r)]
-            for r in range(1, prefill_tp_size)
+        # Exactly one notification per non-read rank; none to rank 0.
+        assert send_notif.call_count == prefill_tp_size - 1
+        assert {c.args[0] for c in send_notif.call_args_list} == {
+            f"agent_p{rank}" for rank in range(1, prefill_tp_size)
         }
-        assert {agent for agent, _ in send_notif_calls} == expected_recipients
-
-        # Every broadcast notif must be keyed by the prefill request id.
-        # Pre-fix this used the *decode* request id, which prefill ranks
-        # didn't recognize.
         expected_notif = f"{prefill_req_id}:{decode_tp_size}".encode()
         bad_notif = f"{decode_req_id}:{decode_tp_size}".encode()
-        for agent, notif in send_notif_calls:
+        assert read_call.kwargs["notif_msg"] == expected_notif
+        for notif_call in send_notif.call_args_list:
+            notif = notif_call.kwargs["notif_msg"]
             assert notif == expected_notif, (
-                f"Broadcast notif to {agent!r} must use prefill_req_id; "
-                f"got {notif!r} (expected {expected_notif!r}, "
-                f"buggy form would be {bad_notif!r})"
+                f"Broadcast to {notif_call.args[0]!r} must use prefill_req_id; "
+                f"got {notif!r}, not {expected_notif!r} (local ID: {bad_notif!r})"
             )
 
 
@@ -4014,7 +5522,8 @@ def test_kv_both_deprecation_warning(default_vllm_config, dist_init):
 
     _print_warning_once.cache_clear()
 
-    vllm_config = create_vllm_config(kv_role="kv_both")
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(kv_role="kv_both", block_size=block_size)
 
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector.logger"
@@ -4023,7 +5532,7 @@ def test_kv_both_deprecation_warning(default_vllm_config, dist_init):
         NixlConnector(
             vllm_config,
             KVConnectorRole.WORKER,
-            make_kv_cache_config(block_size=16),
+            make_kv_cache_config(block_size=block_size),
         )
 
     mock_logger.warning_once.assert_called_once()
@@ -4039,17 +5548,241 @@ def test_kv_both_deprecation_warning(default_vllm_config, dist_init):
 def test_explicit_kv_role_no_deprecation_warning(default_vllm_config, dist_init):
     """kv_role='kv_consumer' or 'kv_producer' should NOT emit a warning."""
     for role in ("kv_consumer", "kv_producer"):
-        vllm_config = create_vllm_config(kv_role=role)
+        block_size = maybe_update_block_size(16)
+        vllm_config = create_vllm_config(kv_role=role, block_size=block_size)
         with patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector.logger"
         ) as mock_logger:
             NixlConnector(
                 vllm_config,
                 KVConnectorRole.WORKER,
-                make_kv_cache_config(block_size=16),
+                make_kv_cache_config(block_size=block_size),
             )
 
         (
             mock_logger.warning_once.assert_not_called(),
             (f"kv_role={role!r} should not emit deprecation warning"),
         )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize("connector_role", list(KVConnectorRole))
+@pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_pp_rejects_receiving_roles(
+    default_vllm_config, dist_init, connector_cls, connector_role, kv_role
+):
+    """Reject decode PP before stages can report TP-only read completions."""
+    block_size = maybe_update_block_size(16)
+    config = create_vllm_config(kv_role=kv_role, block_size=block_size)
+    config.parallel_config.pipeline_parallel_size = 2
+
+    with pytest.raises(NotImplementedError, match="NIXL connectors.*kv_producer"):
+        connector_cls(
+            config,
+            connector_role,
+            make_kv_cache_config(block_size=block_size),
+        )
+
+
+def _mamba_group(block_size: int):
+    return make_kv_cache_group(
+        ["mamba0"],
+        MambaSpec(
+            block_size=block_size,
+            shapes=((16, 3), (2, 4, 4)),
+            dtypes=(torch.float16, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.MAMBA2,
+        ),
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "connector_cls, ssm_only, match",
+    [
+        (NixlConnector, False, "NixlConnector.*Mamba/SSM"),
+        (NixlPushConnector, True, "NixlPushConnector.*attention layer"),
+        (NixlPushConnector, False, None),
+    ],
+)
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_pp_mamba_is_push_only_and_needs_attention(
+    default_vllm_config, dist_init, connector_cls, ssm_only, match, monkeypatch
+):
+    """Under PP, Mamba/SSM hybrids are push-only, and a push stage must hold an
+    attention layer besides its SSM layers."""
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    block_size = maybe_update_block_size(16)
+    config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
+    config.parallel_config.pipeline_parallel_size = 2
+    cache = make_kv_cache_config(block_size=block_size)
+    cache = KVCacheConfig(
+        num_blocks=cache.num_blocks,
+        kv_cache_tensors=cache.kv_cache_tensors,
+        kv_cache_groups=[
+            *([] if ssm_only else cache.kv_cache_groups),
+            _mamba_group(block_size),
+        ],
+    )
+
+    if match is None:
+        connector_cls(config, KVConnectorRole.WORKER, cache)
+        return
+    with pytest.raises(NotImplementedError, match=match):
+        connector_cls(config, KVConnectorRole.WORKER, cache)
+
+
+class _BackendRecordingNixlWrapper(FakeNixlWrapper):
+    def __init__(self, agent_name: str, config=None, *args, **kwargs):
+        super().__init__(agent_name, *args, **kwargs)
+        self.config = config
+        self.created_backends: list[tuple[str, dict[str, str]]] = []
+
+    def create_backend(self, backend: str, init_params: dict[str, str]) -> None:
+        self.created_backends.append((backend, dict(init_params)))
+
+
+@pytest.mark.parametrize(
+    "extra_config, agent_backends, created_backends",
+    [
+        # No UCX params: the agent config creates the backends, as before.
+        ({}, ["UCX"], []),
+        (
+            {"ucx_backend_params": {"ucx_error_handling_mode": "none"}},
+            [],
+            [("UCX", {"num_threads": "4", "ucx_error_handling_mode": "none"})],
+        ),
+        (
+            {
+                "backends": ["UCX", "LIBFABRIC"],
+                "ucx_backend_params": {"ucx_error_handling_mode": "none"},
+            },
+            [],
+            [("UCX", {"ucx_error_handling_mode": "none"}), ("LIBFABRIC", {})],
+        ),
+        # UCX not selected: the params have nothing to apply to.
+        (
+            {
+                "backends": ["LIBFABRIC"],
+                "ucx_backend_params": {"ucx_error_handling_mode": "none"},
+            },
+            ["LIBFABRIC"],
+            [],
+        ),
+    ],
+)
+def test_ucx_backend_params(dist_init, extra_config, agent_backends, created_backends):
+    """kv_connector_extra_config.ucx_backend_params reaches UCX's create_backend."""
+
+    def agent_config(backends=None, num_threads=0, capture_telemetry=False):
+        return SimpleNamespace(
+            backends=["UCX"] if backends is None else backends,
+            num_threads=num_threads,
+        )
+
+    vllm_config = create_vllm_config(kv_connector_extra_config=extra_config)
+    with (
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+            _BackendRecordingNixlWrapper,
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.nixl_agent_config",
+            agent_config,
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        )
+    assert connector.connector_worker is not None
+    wrapper = connector.connector_worker.nixl_wrapper
+    assert wrapper.config.backends == agent_backends
+    assert wrapper.created_backends == created_backends
+
+
+@pytest.mark.parametrize("transfer_mode", ["pull", "push"])
+def test_agent_is_synchronized(dist_init, transfer_mode):
+    """Handshake threads load remote agents while other threads post, so the
+    agent locks in both modes. Push posts from its writer thread with no UCX
+    thread pool, whose posting waits on the pool's threads."""
+    rw = object()
+
+    def agent_config(**kwargs):
+        return SimpleNamespace(**{"backends": ["UCX"], **kwargs})
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    connector_cls = NixlPushConnector if transfer_mode == "push" else NixlConnector
+    with (
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+            _BackendRecordingNixlWrapper,
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.nixl_agent_config",
+            agent_config,
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.nixl_thread_sync_t",
+            SimpleNamespace(NIXL_THREAD_SYNC_RW=rw),
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        connector = connector_cls(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
+        )
+        assert connector.connector_worker is not None
+        config = connector.connector_worker.nixl_wrapper.config
+        connector.shutdown()
+    assert config.num_threads == (0 if transfer_mode == "push" else 4)
+    assert config.sync_mode is rw
+
+
+@pytest.mark.cpu_test
+def test_restored_agent_creates_the_startup_backends(dist_init):
+    """The agent a checkpoint restore creates gets the backends and UCX
+    params of the agent created at startup."""
+
+    def agent_config(backends=None, num_threads=0, capture_telemetry=False):
+        return SimpleNamespace(backends=["UCX"] if backends is None else backends)
+
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config={
+            "ucx_backend_params": {"ucx_error_handling_mode": "none"}
+        }
+    )
+    vllm_config.model_config.enable_sleep_mode = True
+    with (
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+            _BackendRecordingNixlWrapper,
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.nixl_agent_config",
+            agent_config,
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        )
+    worker = connector.connector_worker
+    assert worker is not None
+    ucx_params = {
+        "num_threads": "4",
+        "engine_config": "RCACHE_ENABLE=n,TLS=^cuda_ipc",
+        "ucx_error_handling_mode": "none",
+    }
+    assert worker.nixl_wrapper.created_backends == [("UCX", ucx_params)]
+    assert worker._create_nixl_wrapper().created_backends == [("UCX", ucx_params)]

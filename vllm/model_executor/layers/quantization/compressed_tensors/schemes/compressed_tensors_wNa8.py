@@ -147,8 +147,6 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         layer.output_size_per_partition = output_size_per_partition
         layer.output_partition_sizes = output_partition_sizes
         layer.params_dtype = params_dtype
-        if not hasattr(layer, "has_bias"):
-            layer.has_bias = False
 
         mp_config = MPLinearLayerConfig(
             full_weight_shape=(input_size, output_size),
@@ -164,7 +162,7 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
 
         kernel_type = choose_mp_linear_kernel(mp_config)
         if kernel_type.__name__ not in self._kernel_backends_being_used:
-            logger.info("Using %s for CompressedTensorsWNA8Int", kernel_type.__name__)
+            logger.debug("Using %s for CompressedTensorsWNA8Int", kernel_type.__name__)
             self._kernel_backends_being_used.add(kernel_type.__name__)
 
         input_quant_config = self._build_input_quant_config()
