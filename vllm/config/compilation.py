@@ -986,6 +986,7 @@ class CompilationConfig:
         "vllm::gdn_attention_core_xpu",
         "vllm::olmo_hybrid_gdn_full_forward",
         "vllm::nemotron_shortcut_gdp",
+        "vllm::nemotron_shortcut_gdp_plan",
         "vllm::nemotron_shortcut_sdsa_indexer",
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",

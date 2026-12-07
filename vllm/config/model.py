@@ -2333,6 +2333,11 @@ class ModelConfig:
         return self._model_info.supports_replayssm
 
     @property
+    def is_gated_delta_product(self) -> bool:
+        """Whether the model has Gated DeltaProduct layers."""
+        return getattr(self.hf_text_config, "gdp_num_heads", None) is not None
+
+    @property
     def use_mla(self) -> bool:
         if envs.VLLM_MLA_DISABLE:
             return False
