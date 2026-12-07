@@ -83,7 +83,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   automatic_shard: true
   _raw_old_commands:
   - pytest -v -s tests/v1/e2e/spec_decode/eagle/ -k "not deepseek_eagle and not qwen3_eagle3"
@@ -163,7 +163,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   automatic_shard: true
   _raw_old_commands:
   - pytest -v -s tests/v1/e2e/spec_decode/mtp/gemma4/
@@ -226,7 +226,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   automatic_shard: true
   _raw_old_commands:
   - pytest -v -s tests/v1/e2e/spec_decode/mtp/qwen3_5/
@@ -258,7 +258,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   automatic_shard: true
   _raw_old_commands:
   - pytest -v -s tests/v1/e2e/spec_decode/speculators/
