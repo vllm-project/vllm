@@ -792,8 +792,7 @@ def _filter_by_activation(
     default_variants = [
         b
         for b in backends
-        if _backend_activation_key(b) is None
-        or b == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
+        if _backend_activation_key(b) is None or b == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
     ]
     return default_variants if default_variants else backends
 
