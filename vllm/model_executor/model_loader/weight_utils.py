@@ -1293,9 +1293,15 @@ def fastsafetensors_weights_iterator(
     from fastsafetensors.parallel_loader import ParallelLoader
 
     distributed = torch.distributed.is_initialized()
+    world_size = torch.distributed.get_world_size() if distributed else 1
     # Other pipeline stages do not load a model built as a single stage, so
     # collectives that include their ranks would hang.
-    if distributed and not in_single_pp_stage():
+    use_world_group = distributed and not in_single_pp_stage()
+    # Own multi-rank groups so their NCCL buffers can be released after loading.
+    temporary_pg = use_world_group and world_size > 1
+    if temporary_pg:
+        pg = torch.distributed.new_group(ranks=list(range(world_size)))
+    elif use_world_group:
         pg = torch.distributed.group.WORLD
     else:
         pg = SingleGroup()
@@ -1306,7 +1312,7 @@ def fastsafetensors_weights_iterator(
     # Use nogds=True for TP > 1 to avoid cuFileDriverOpen() which
     # initializes the GDS DMA subsystem for all visible GPUs, creating
     # unwanted CUDA contexts on every device.
-    nogds = distributed and torch.distributed.get_world_size() > 1
+    nogds = distributed and world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
@@ -1349,6 +1355,8 @@ def fastsafetensors_weights_iterator(
     finally:
         if pl is not None:
             pl.close()
+        if temporary_pg:
+            torch.distributed.destroy_process_group(pg)
 
 
 _ENGRAM_WEIGHT_RE = re.compile(
