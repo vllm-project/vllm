@@ -520,6 +520,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )
         .unwrap();
         Self {
@@ -543,6 +544,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &tool_call_parser,
             &reasoning_parser,
+            &crate::builtin_registry(),
         )
         .unwrap();
         self
@@ -712,6 +714,7 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -769,6 +772,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("step5_vl multimodal info is registered");
@@ -3211,11 +3215,12 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             files,
             "glm-test".into(),
             vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Glm5Next,
+                renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
                 language_model_only: true,
                 ..Default::default()
             },
             Arc::new(tokenizer.clone()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     );
