@@ -127,6 +127,7 @@ from .ops.mhc import (
     supports_ampere_all_reduce,
     supports_ampere_mhc_overlap,
     supports_mhc_all_reduce,
+    supports_mhc_boundary,
     supports_mhc_overlap,
     use_ampere_mhc,
 )
@@ -526,6 +527,14 @@ class DeepseekV4DecoderLayer(nn.Module):
                         hc_mult=self.hc_mult,
                         **variant,
                     )
+            if supports_mhc_boundary(self.hidden_size, self.hc_mult):
+                from .ops.mhc_boundary import MHC_BOUNDARY_KERNEL
+
+                MHC_BOUNDARY_KERNEL.register_warmup(
+                    hidden=self.hidden_size,
+                    sinkhorn_iters=self.hc_sinkhorn_iters,
+                    max_tokens=max_tokens,
+                )
         mix_hc = (2 + self.hc_mult) * self.hc_mult
         hc_dim = self.hc_mult * self.hidden_size
         self.hc_attn_fn = nn.Parameter(
