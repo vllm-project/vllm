@@ -55,7 +55,6 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
     store_lookup_hints: dict[str, bool] = field(default_factory=dict)
     store_loads: dict[str, StoreLoadSpec] = field(default_factory=dict)
-    store_load_releases: set[str] = field(default_factory=set)
 
 
 @dataclass

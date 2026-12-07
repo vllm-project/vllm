@@ -605,9 +605,7 @@ class ECMooncakeScheduler:
             if request_id not in preempted
         }
         if self._store_loading is not None:
-            (meta.store_loads, meta.store_load_releases) = (
-                self._store_loading.metadata()
-            )
+            meta.store_loads = self._store_loading.metadata()
             for spec in meta.store_loads.values():
                 tag = self._lookup_requests.get(spec.request_id)
                 if tag is not None:
