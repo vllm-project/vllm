@@ -8,8 +8,12 @@ from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from starlette.requests import ClientDisconnect
 
 from examples.disaggregated.disaggregated_encoder import (
     disagg_epd_proxy as proxy_module,
@@ -222,6 +226,111 @@ def test_extract_mm_items_finds_media_across_messages():
         ]
     }
     assert extract_mm_items(req) == [IMAGE_ITEM, IMAGE_ITEM]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("role", "status", "body", "expected_detail"),
+    [
+        (PREFILL, 429, b"rate limited", "rate limited"),
+        (PREFILL, 503, b"\xff", "<unable to read upstream error body>"),
+        (PD, 503, b"unavailable", "unavailable"),
+        (PD, 429, b"\xff", "<unable to read upstream error body>"),
+        (PD, 500, b"\xff", "<unable to read upstream error body>"),
+    ],
+)
+async def test_chat_preserves_upstream_error(
+    monkeypatch, stream, role, status, body, expected_detail
+):
+    calls = 0
+
+    async def fail(request):
+        nonlocal calls
+        calls += 1
+        return web.Response(status=status, body=body, content_type="text/plain")
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/v1/chat/completions", fail)
+    async with TestServer(upstream_app) as upstream, ClientSession() as session:
+        url = str(upstream.make_url("/")).rstrip("/")
+        app = build_app()
+        registry = app.state.proxy.registry
+        registry.register(InstanceRecord(role, url))
+        if role == PREFILL:
+            registry.register(InstanceRecord(DECODE, url + "/decode"))
+        monkeypatch.setattr(proxy_module, "prefill_session", session)
+        monkeypatch.setattr(proxy_module, "decode_session", session)
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://proxy",
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [], "stream": stream},
+            )
+
+    assert response.status_code == status
+    detail = response.json()["detail"]
+    if role == PREFILL:
+        detail = detail["message"]
+    assert detail == expected_detail
+    assert calls == (proxy_module.DECODE_RETRIES + 1 if status == 500 else 1)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.asyncio
+async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
+    decode_closed = asyncio.Event()
+
+    async def decode(request):
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        try:
+            await response.write(b"data: first\n\n")
+            await asyncio.Future()
+        finally:
+            decode_closed.set()
+
+    upstream_app = web.Application()
+    upstream_app.router.add_post("/v1/chat/completions", decode)
+    async with TestServer(upstream_app) as upstream, ClientSession() as session:
+        app = build_app()
+        url = str(upstream.make_url("/")).rstrip("/")
+        app.state.proxy.registry.register(InstanceRecord(PD, url))
+        monkeypatch.setattr(proxy_module, "decode_session", session)
+        messages = iter(
+            [
+                {
+                    "type": "http.request",
+                    "body": msgspec.json.encode({"messages": [], "stream": True}),
+                }
+            ]
+        )
+
+        async def receive():
+            message = next(messages, None)
+            if message is not None:
+                return message
+            await asyncio.Future()
+
+        async def send(message):
+            assert message["type"] == "http.response.start"
+            assert message["status"] == 200
+            raise OSError("client disconnected")
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [],
+        }
+        with pytest.raises(ClientDisconnect):
+            await asyncio.wait_for(app(scope, receive, send), timeout=5)
+        await asyncio.wait_for(decode_closed.wait(), timeout=5)
 
 
 @pytest.mark.asyncio
