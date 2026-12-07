@@ -86,6 +86,9 @@ class SdsaConfig:
     prefill_fused: bool | tuple[int, int] | Literal["auto"] = "auto"
     """Which prefill requests take the fused selector: all, none, or those with
     context in [lo, hi). "auto" fuses all."""
+    mtp_include_draft_tokens: bool = True
+    """Include causal draft keys during MTP index sharing, filling unused slots
+    before evicting the oldest selected key. Requires index sharing."""
 
     # FA4's tile holds 128 query rows; trtllm-gen's token-sparse tile 64 heads.
     # Packed NVFP4 K/V is converted to FP8 per selected token, so only the token
@@ -171,6 +174,11 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
         decode_fused=getattr(text_config, "sdsa_decode_fused", "auto"),
         prefill_core=getattr(text_config, "sdsa_prefill_core", "auto"),
         prefill_fused=getattr(text_config, "sdsa_prefill_fused", "auto"),
+        mtp_include_draft_tokens=getattr(
+            text_config,
+            "sdsa_mtp_include_draft_tokens",
+            SdsaConfig.mtp_include_draft_tokens,
+        ),
     )
     logger.info_once(
         "SDSA: %s; k cache + indexer dot product dtype from %s",
@@ -698,6 +706,25 @@ class GroupUnionMasksKernel(VllmJitKernel["GroupUnionMasksKernel.CompileKey"]):
 GROUP_UNION_MASKS_KERNEL = GroupUnionMasksKernel()
 
 
+@triton.jit
+def _store_logical_topk(
+    positions,
+    query_rows,
+    output,
+    POSITION_STRIDE: tl.constexpr,
+    OUTPUT_STRIDE: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    """Retain each query's logical keys before converting selections to unions."""
+    row = tl.program_id(0).to(tl.int64)
+    query = tl.load(query_rows + row).to(tl.int64)
+    if query < 0:
+        return
+    column = tl.arange(0, TOP_K)
+    key = tl.load(positions + row * POSITION_STRIDE + column)
+    tl.store(output + query * OUTPUT_STRIDE + column, key)
+
+
 class SdsaPrefillPlan:
     """Tile layout for one scheduler step; `run` is called once per layer.
     `block_table` holds the planned requests' pages of PAGE tokens in order,
@@ -836,6 +863,7 @@ class SdsaPrefillPlan:
         valid_counts: torch.Tensor,
         mask: torch.Tensor,
         topk_workspace: torch.Tensor,
+        logical_topk: torch.Tensor | None = None,
     ) -> None:
         """Select each row's Top-K keys, given the query in tiled rows (row r
         is query query_rows[r]) and the keys, both in the config's indexer
@@ -844,8 +872,10 @@ class SdsaPrefillPlan:
         that holds queries is, in order, a batch b of FA4: its queries start at
         batch_starts[b], its union of the rows' keys is unions[b] (core cache
         slots, carved from `out`; size in valid_counts[b]), and each query's
-        bitmask over that union is its row of the plan's `mask`, the first
-        layer's, which every layer's core reads (group_union_masks).
+        row of the plan's mask marks which keys of that union it selected
+        (group_union_masks). The plan keeps the mask buffer of the layer that
+        planned the step. Every layer writes its rows to that buffer, also an
+        MTP head with buffers of its own, because every core reads them there.
         Group g is batch group_batches[g], -1 if it holds no queries. The
         per-token cores take no masks: a token's union is its Top-K keys'
         slots (key positions if keep_positions), in Top-K order, -1 last.
@@ -853,8 +883,9 @@ class SdsaPrefillPlan:
 
         Initial and cached prefill are one pipeline: cached context is just
         more keys before the row's causal end. Panels of whole 128-row query
-        tiles of one selector run in turn, in one panel scratch; a fused panel
-        first gathers its requests' threshold samples into the arena."""
+        tiles of one selector run in turn in one panel scratch. A fused panel
+        first gathers its requests' threshold samples into the arena.
+        `logical_topk` retains each query's logical keys for MTP index sharing."""
         from flashinfer.sdsa import indexer_scores
         from flashinfer.token_sparse import group_union_masks
 
@@ -933,6 +964,15 @@ class SdsaPrefillPlan:
                     self.config,
                     first_request=requests.start,
                 )
+            if logical_topk is not None:
+                _store_logical_topk[(len(positions),)](
+                    positions,
+                    self.query_rows[rows],
+                    logical_topk,
+                    positions.stride(0),
+                    logical_topk.stride(0),
+                    positions.shape[1],
+                )
             if self.core != "union":  # each token's Top-K keys as its slots
                 _token_slots(
                     positions,
@@ -974,3 +1014,8 @@ class SdsaPrefillPlan:
                 mine = self.mask[queries, :words].contiguous()
                 gathered = tp.all_gatherv(mine, sizes=self.rank_queries)
                 self.mask[: len(gathered), :words] = gathered
+            if logical_topk is not None:
+                gathered = tp.all_gatherv(
+                    logical_topk[queries].contiguous(), sizes=self.rank_queries
+                )
+                logical_topk[: len(gathered)] = gathered
