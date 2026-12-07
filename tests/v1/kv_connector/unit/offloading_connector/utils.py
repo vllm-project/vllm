@@ -421,6 +421,13 @@ class RequestRunner:
         kv_caches: dict[str, torch.Tensor] = {}
         for group in kv_cache_groups:
             spec = uniform_spec(group)
+            if isinstance(spec, MambaSpec):
+                # One flat state page per block: (num_blocks, page_size_bytes).
+                for layer_name in group.layer_names:
+                    kv_caches[layer_name] = torch.empty(
+                        num_gpu_blocks, spec.page_size_bytes, dtype=torch.int8
+                    )
+                continue
             assert isinstance(spec, AttentionSpec)
             for layer_name in group.layer_names:
                 # Shape follows FlashAttention layout:

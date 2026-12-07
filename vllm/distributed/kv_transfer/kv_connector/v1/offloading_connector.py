@@ -45,6 +45,7 @@ from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -73,6 +74,20 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler
 
+    @cached_property
+    def _offloads_align_mamba(self) -> bool:
+        """Whether an offloaded group holds align-mode Mamba state.
+
+        Such a group's boundary states reach the tier via the aligned
+        boundary store jobs, so a load can restore the recurrent state at
+        a resumed boundary.
+        """
+        groups = self._kv_cache_config.kv_cache_groups
+        return any(
+            is_mamba_prefix_caching_group(groups[gid])
+            for gid in get_offloading_group_ids(self._kv_cache_config)
+        )
+
     @property
     def requires_kv_delivery(self) -> bool:
         # Runs as kv_both, but is a best-effort cache: a dropped save is just a
@@ -87,6 +102,17 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def has_unordered_loads(self) -> bool:
         # Loads wait for the compute stream before writing to the device.
         return False
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        # The scheduler-role lookup anchors at the deepest local
+        # full-attention hit and requires the resumed boundary's recurrent
+        # state to hit the tier (the Mamba group's window-1 lookup of its
+        # boundary key), and the load writes that state into the freshly
+        # allocated slot at cdiv(boundary, block) - 1. Without tier backing
+        # the lookup returns 0 and the scheduler reconciles to the boundary
+        # every group agrees on.
+        return self._offloads_align_mamba
 
     def __init__(
         self,
