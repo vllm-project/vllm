@@ -78,16 +78,15 @@ def _num_dispatched_tokens() -> int | None:
 
 def _use_mxfp4_dispatch(
     a1: torch.Tensor,
-    quant_config: FusedMoEQuantConfig,
     defer_input_quant: bool,
+    token_window: tuple[int, int],
 ) -> bool:
     """Whether to quantize to MXFP4 before the all-gather for experts that
-    would quantize the gathered rows themselves (ROCm AITER, see
+    would quantize the gathered rows to MXFP4 themselves (ROCm AITER, see
     `use_mxfp4_dispatch`)."""
     if not (
         current_platform.is_rocm()
         and defer_input_quant
-        and quant_config.use_mxfp4_w4a4
         and a1.dtype == torch.bfloat16
         and a1.dim() == 2
     ):
@@ -99,7 +98,7 @@ def _use_mxfp4_dispatch(
         use_mxfp4_dispatch,
     )
 
-    return use_mxfp4_dispatch(num_tokens, a1.shape[1])
+    return use_mxfp4_dispatch(num_tokens, a1.shape[1], token_window)
 
 
 def _unwrap_scale_and_prepare_for_moe(
@@ -135,9 +134,11 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
-        # Set by the modular kernel when the experts are AITER's fused MoE, the
-        # only experts that take MXFP4 rows quantized before the all-gather.
-        self.mxfp4_dispatch = False
+        # Set by the modular kernel when the experts are AITER's fused MoE and
+        # quantize their input to MXFP4, the only experts that take MXFP4 rows
+        # quantized before the all-gather: the dispatched token counts
+        # (exclusive min, inclusive max) for which they do.
+        self.mxfp4_dispatch_tokens: tuple[int, int] | None = None
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -231,9 +232,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
         mxfp4_dtypes: tuple[torch.dtype, torch.dtype] | None = None
         if (
-            self.mxfp4_dispatch
+            self.mxfp4_dispatch_tokens is not None
             and self._lora_context is None
-            and _use_mxfp4_dispatch(a1, quant_config, defer_input_quant)
+            and _use_mxfp4_dispatch(a1, defer_input_quant, self.mxfp4_dispatch_tokens)
         ):
             from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
                 quantize_mxfp4_for_dispatch,

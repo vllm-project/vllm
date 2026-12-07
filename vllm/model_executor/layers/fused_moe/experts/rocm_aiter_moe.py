@@ -111,28 +111,79 @@ def init_aiter_topK_meta_data(
     aiter_topK_meta_data = (total_topk_weights, total_topk_ids)
 
 
-# AITER's fused MoE picks its kernels by the next power of two of the token
-# count. Up to 128 tokens it runs block_m 16 kernels that read BF16
-# activations and cannot take pre-quantized MXFP4 input; from 256 to 2048
-# tokens it runs block_m >= 32 kernels with MXFP4 activations, which skip the
-# quantization when the input already is MXFP4 and only sort the scales.
-_MXFP4_DISPATCH_MIN_TOKENS = 128  # exclusive
-_MXFP4_DISPATCH_MAX_TOKENS = 2048
+def quantizes_input_to_mxfp4(
+    quant_config: FusedMoEQuantConfig, moe_config: FusedMoEConfig
+) -> bool:
+    """Whether AITER's fused MoE quantizes these experts' activations to MXFP4
+    (per 1x32) itself, so a dispatch can hand it pre-quantized MXFP4 instead:
+    MXFP4 W4A4, or W4A16 weights with the DeepSeek-V4.1 a4w4 override
+    (`use_mxfp4_w4a4_dsv4`, `q_dtype_a` fp4x2 in `mxfp4_w4a16_extra_kwargs`).
+    Independent of how the activations are dispatched."""
+    return quant_config.use_mxfp4_w4a4 or (
+        quant_config.use_mxfp4_w4a16 and moe_config.use_mxfp4_w4a4_dsv4
+    )
 
 
-def use_mxfp4_dispatch(num_dispatched_tokens: int, hidden_size: int) -> bool:
+# AITER's fused MoE looks its kernels up by the next power of two of the token
+# count (one bucket for 32768..131071 tokens). Where it selects block_m 16
+# "_f16in" stage 1 kernels, they read BF16 and cannot take pre-quantized MXFP4
+# (AITER only skips its input quantization for block_m != 16; fp4 input there
+# faults). The block_m >= 32 MXFP4-activation kernels skip the quantization
+# when the input already is MXFP4 and only sort the scales. Token windows
+# (exclusive min, inclusive max) of the dispatched (gathered) rows where the
+# dispatch may send MXFP4:
+# - MXFP4 W4A4 (GLM-5.2-MXFP4): block_m 16 up to 128 tokens, MXFP4 kernels from
+#   256; validated up to 2048.
+# - DeepSeek-V4.1 a4w4: AITER's dsv41_fp4_tuned_fmoe.csv selects block_m 16 up
+#   to the 512 bucket and block_m 32-128 MXFP4 kernels from 1024 through the
+#   32768 tier (no rows for the 131072 tier), for the shapes below. Other
+#   shapes fall back to AITER's untuned heuristics, so they keep the BF16
+#   dispatch.
+_MXFP4_W4A4_DISPATCH_TOKENS = (128, 2048)
+_DSV4_A4W4_DISPATCH_TOKENS = (512, 131071)
+# (hidden, intermediate per partition, local experts, top-k) tuned in AITER's
+# dsv41_fp4_tuned_fmoe.csv with the above kernels: the target MoE and the
+# DSpark draft MoE with the MoE split over two ranks without expert
+# parallelism (AITER v0.1.30.post2).
+_DSV4_A4W4_TUNED_SHAPES = frozenset({(5120, 1152, 384, 6), (5120, 1152, 128, 3)})
+
+
+def mxfp4_dispatch_token_window(
+    quant_config: FusedMoEQuantConfig, moe_config: FusedMoEConfig
+) -> tuple[int, int] | None:
+    """Dispatched token counts (exclusive min, inclusive max) for which these
+    experts take MXFP4 rows quantized before the dispatch; None when they do
+    not quantize their input to MXFP4 or the window is not known."""
+    if quant_config.use_mxfp4_w4a4:
+        return _MXFP4_W4A4_DISPATCH_TOKENS
+    shape = (
+        moe_config.hidden_dim,
+        moe_config.intermediate_size_per_partition,
+        moe_config.num_local_experts,
+        moe_config.experts_per_token,
+    )
+    if (
+        quantizes_input_to_mxfp4(quant_config, moe_config)
+        and shape in _DSV4_A4W4_TUNED_SHAPES
+    ):
+        return _DSV4_A4W4_DISPATCH_TOKENS
+    return None
+
+
+def use_mxfp4_dispatch(
+    num_dispatched_tokens: int, hidden_size: int, token_window: tuple[int, int]
+) -> bool:
     """Whether a naive DP dispatch of `num_dispatched_tokens` rows (summed over
     the ranks, so every rank decides the same) should quantize to MXFP4 before
-    the all-gather. The caller checks that the experts are MXFP4 W4A4 and
-    quantize their own input."""
+    the all-gather, for experts taking it in `token_window`
+    (`mxfp4_dispatch_token_window`)."""
+    min_tokens, max_tokens = token_window
     return (
         bool(rocm_aiter_ops.is_fused_moe_fp4_dispatch_enabled())
         # The packed values (K / 2 bytes) and e8m0 scales (K / 32 bytes) are
         # gathered as BF16 views.
         and hidden_size % 64 == 0
-        and _MXFP4_DISPATCH_MIN_TOKENS
-        < num_dispatched_tokens
-        <= _MXFP4_DISPATCH_MAX_TOKENS
+        and min_tokens < num_dispatched_tokens <= max_tokens
     )
 
 
@@ -658,12 +709,13 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         # MoRI and the MXFP4 naive DP dispatch (`use_mxfp4_dispatch`) send
         # MXFP4 activations packed two per byte, so K is half the hidden size
         # there.
-        packed_fp4_input = self.quant_config.use_mxfp4_w4a4 and (
-            self.moe_config.use_mori_epv1_kernels
-            or (
-                bool(rocm_aiter_ops.is_fused_moe_fp4_dispatch_enabled())
-                and self.moe_config.hidden_dim == K * 2
-            )
+        packed_fp4_input = quantizes_input_to_mxfp4(
+            self.quant_config, self.moe_config
+        ) and (
+            # MoRI quantizes MXFP4 W4A4 input during its dispatch.
+            (self.quant_config.use_mxfp4_w4a4 and self.moe_config.use_mori_epv1_kernels)
+            # Any dispatch handing over packed rows, e.g. the naive DP one.
+            or self.moe_config.hidden_dim == K * 2
         )
         output = (M, K * 2 if packed_fp4_input else K)
         return (workspace1, workspace2, output)
