@@ -330,7 +330,14 @@ class FlashEngram(nn.Module):
         ("unified_pre_gamma", ""): "unified_pre_gamma",
     }
 
-    def __init__(self, vllm_config, layout, layer_id, prefix):
+    def __init__(
+        self,
+        vllm_config,
+        layout,
+        layer_id,
+        prefix,
+        prefetch_stream: torch.cuda.Stream | None = None,
+    ):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         index = layout.layer_ids.index(layer_id)
@@ -371,6 +378,24 @@ class FlashEngram(nn.Module):
         }
         for name, shape in shapes.items():
             setattr(self, name, nn.Parameter(torch.empty(shape), requires_grad=False))
+        self.staged_rows: torch.Tensor | None
+        self.register_buffer("staged_rows", None, persistent=False)
+        self._prefetch_stream: torch.cuda.Stream | None = None
+        self._prefetch_done: torch.cuda.Event | None = None
+        if storage.cpu_offload and prefetch_stream is not None:
+            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            # Persistent storage keeps lookup addresses stable across graph replays.
+            self.register_buffer(
+                "staged_rows",
+                torch.empty(
+                    (max_tokens, self.stop - self.start),
+                    dtype=self.proj_weight.dtype,
+                    device=self.proj_weight.device,
+                ),
+                persistent=False,
+            )
+            self._prefetch_stream = prefetch_stream
+            self._prefetch_done = torch.cuda.Event()
 
     def load_weight(
         self, name: str, value: torch.Tensor
@@ -428,18 +453,76 @@ class FlashEngram(nn.Module):
         parameter.copy_(value)
         return target, index
 
-    def forward(self, hidden, hashes):
+    def prepare_embeddings(
+        self, hashes: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor | None:
+        """Prefetch host-offloaded table rows on the auxiliary stream.
+
+        Returns the staged `[T, local_width]` view when prefetching is launched,
+        or `None` when this layer should run `lookup_norm` inline in `forward`.
+        """
+        if (
+            self._prefetch_stream is None
+            or self.staged_rows is None
+            or dtype != self.staged_rows.dtype
+            or hashes.shape[0] > self.staged_rows.shape[0]
+        ):
+            return None
+        rows = self.staged_rows[: hashes.shape[0]]
+        self._start_prefetch(hashes, rows)
+        return rows
+
+    @eager_break_during_capture
+    def _start_prefetch(self, hashes: torch.Tensor, rows: torch.Tensor) -> None:
+        # Eager boundaries let the lookup span breakable CUDA graph segments.
+        current = torch.cuda.current_stream()
+        stream = self._prefetch_stream
+        assert stream is not None and self._prefetch_done is not None
+        stream.wait_stream(current)
+        # Keep temporary hash storage alive until the side-stream lookup finishes.
+        hashes.record_stream(stream)
         local = self.multi_head_embedding
         table, scales = local.tables()
-        x = lookup_norm(
-            table,
-            scales,
-            hashes[:, local.head_start : local.head_end],
-            local.vocab_start,
-            local.vocab_end,
-            self.lookup_norm_weight,
-            hidden.dtype,
-        )
+        with torch.cuda.stream(stream):
+            lookup_norm(
+                table,
+                scales,
+                hashes[:, local.head_start : local.head_end],
+                local.vocab_start,
+                local.vocab_end,
+                self.lookup_norm_weight,
+                rows.dtype,
+                out=rows,
+            )
+        self._prefetch_done.record(stream)
+
+    @eager_break_during_capture
+    def _finish_prefetch(self, event: torch.cuda.Event) -> None:
+        # Wait for this layer's lookup only, not for later layers on the stream.
+        torch.cuda.current_stream().wait_event(event)
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        hashes: torch.Tensor,
+        prefetched_x: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        local = self.multi_head_embedding
+        if prefetched_x is not None:
+            assert self._prefetch_done is not None
+            self._finish_prefetch(self._prefetch_done)
+            x = prefetched_x
+        else:
+            table, scales = local.tables()
+            x = lookup_norm(
+                table,
+                scales,
+                hashes[:, local.head_start : local.head_end],
+                local.vocab_start,
+                local.vocab_end,
+                self.lookup_norm_weight,
+                hidden.dtype,
+            )
         proj = F.linear(x, self.proj_weight.flatten(0, 1), self.proj_bias.flatten())
         if local.tp_size > 1:
             proj = tensor_model_parallel_all_reduce(proj)

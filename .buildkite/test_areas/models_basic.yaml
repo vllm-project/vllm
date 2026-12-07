@@ -127,6 +127,7 @@ steps:
       tests/models/test_muse_spark_rocm_drafter.py
       tests/models/hy_v4/test_dfly_config.py
       tests/models/hy_v4/test_hy_v4_mrope.py
+      tests/models/hy_v4_flash/test_engram_prefetch.py
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
   mirror:

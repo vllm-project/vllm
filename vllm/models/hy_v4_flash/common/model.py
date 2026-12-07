@@ -39,7 +39,13 @@ class HYV4FlashModelMixin(nn.Module):
     layers: Any
     get_expert_mapping: Callable[[], list[tuple[str, str, int, str]]]
 
-    def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
+    def init_engram(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        *,
+        engram_prefetch_stream: torch.cuda.Stream | None = None,
+    ) -> None:
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash: FlashNgramHashState | None = None
         self.local_engram_layer_ids = [
@@ -52,11 +58,17 @@ class HYV4FlashModelMixin(nn.Module):
                 self.config, dummy=loads_dummy_weights(vllm_config)
             )
             for layer_id in self.local_engram_layer_ids:
+                # Only layers preceded by at least one local decoder layer can
+                # overlap host-offloaded lookups with earlier layer compute.
+                layer_prefetch_stream = (
+                    engram_prefetch_stream if layer_id - 1 > self.start_layer else None
+                )
                 self.layers[layer_id - 1].engram_layer = FlashEngram(
                     vllm_config,
                     self.engram_hash.layout,
                     layer_id,
                     f"{prefix}.layers.{layer_id - 1}.engram_layer",
+                    prefetch_stream=layer_prefetch_stream,
                 )
         self.token_lookback_depth = (
             self.config.engram_max_ngram_size - 1 if self.config.engram_layer_ids else 0

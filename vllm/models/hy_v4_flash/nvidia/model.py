@@ -85,7 +85,21 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.init_engram(vllm_config, prefix)
+        engram_config = vllm_config.engram_config
+        has_prefetchable_engram = any(
+            self.start_layer < layer_id - 1 < self.end_layer
+            for layer_id in self.config.engram_layer_ids or ()
+        )
+        engram_prefetch_stream = (
+            torch.cuda.Stream()
+            if has_prefetchable_engram
+            and engram_config is not None
+            and engram_config.cpu_offload
+            else None
+        )
+        self.init_engram(
+            vllm_config, prefix, engram_prefetch_stream=engram_prefetch_stream
+        )
         local_layers = list(islice(self.layers, self.start_layer, self.end_layer))
         # SWA and sparse layers rotate with different thetas, and each rotary
         # module holds its own per-forward rows for the fused RoPE kernels.
@@ -152,6 +166,15 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)
         }
+        prefetched_engram: dict[int, torch.Tensor | None] = {}
+        for layer_id in self.local_engram_layer_ids:
+            layer_idx = layer_id - 1
+            if layer_idx > self.start_layer:
+                prefetched_engram[layer_idx] = self.layers[
+                    layer_idx
+                ].engram_layer.prepare_embeddings(
+                    hashes[hash_indices[layer_idx]], hidden.dtype
+                )
         fused = self.uses_fused_ihc()
         carry: IHCCarry | None = None
         for index in range(self.start_layer, self.end_layer):
@@ -161,7 +184,11 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
                     hidden = self.layers[index - 1].hc_mlp_layer.post(*carry)
                     carry = None
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
-                hidden = layer.engram_layer(hidden, hashes[hash_indices[index]])
+                hidden = layer.engram_layer(
+                    hidden,
+                    hashes[hash_indices[index]],
+                    prefetched_x=prefetched_engram.get(index),
+                )
             if fused:
                 carry = layer.forward_ihc_fused(positions, hidden, carry)
             else:
