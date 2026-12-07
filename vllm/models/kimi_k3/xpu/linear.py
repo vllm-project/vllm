@@ -13,7 +13,6 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -90,8 +89,6 @@ from vllm.v1.worker.workspace import (
     is_workspace_manager_initialized,
 )
 
-logger = init_logger(__name__)
-
 
 class KimiMLP(nn.Module):
     def __init__(
@@ -139,12 +136,8 @@ class KimiMLP(nn.Module):
         return get_input_quant_key(self.gate_up_proj)
 
     def forward(self, x):
-        if (
-            not isinstance(x, torch.Tensor)
-            or x.shape[-1] == self.gate_up_proj.input_size
-        ):
-            gate_up, _ = self.gate_up_proj(x)
-            x = self.act_fn(gate_up)
+        gate_up, _ = self.gate_up_proj(x)
+        x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -153,7 +146,7 @@ class KimiRoutedOutputTransform(nn.Module):
     def __init__(
         self,
         norm: RMSNorm | None,
-        up_proj: ReplicatedLinear | ColumnParallelLinear,
+        up_proj: ReplicatedLinear,
     ) -> None:
         super().__init__()
         self.norm = norm
@@ -210,7 +203,6 @@ class KimiMoE(nn.Module):
         config: KimiLinearConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        layer_idx: int = 0,
     ):
         super().__init__()
         hidden_size = config.hidden_size
@@ -232,7 +224,6 @@ class KimiMoE(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_shared_experts = config.num_shared_experts
-        self.layer_idx = layer_idx
         self.padded_moe_intermediate_size = moe_intermediate_size
         min_moe_intermediate_per_partition = getattr(
             config, "min_moe_intermediate_per_partition", 256
@@ -282,7 +273,7 @@ class KimiMoE(nn.Module):
 
         self.routed_expert_down_proj: ReplicatedLinear | None
         self.routed_expert_norm: RMSNorm | None
-        self.routed_expert_up_proj: ReplicatedLinear | ColumnParallelLinear | None
+        self.routed_expert_up_proj: ReplicatedLinear | None
         self.routed_output_transform: KimiRoutedOutputTransform | None
         if self.use_latent_moe:
             # The checkpoint stores this projection in BF16; only an explicit
@@ -375,7 +366,6 @@ class KimiMLAAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        **kwargs,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -471,8 +461,7 @@ class KimiMLAAttention(nn.Module):
                 prefix=f"{prefix}.g_proj",
             )
 
-        # TODO: Remove this mypy workaround once the K3 PR is fully merged.
-        mla_modules = MLAModules(  # type: ignore[call-arg]
+        mla_modules = MLAModules(
             kv_a_layernorm=self.kv_a_layernorm,
             kv_b_proj=self.kv_b_proj,
             rotary_emb=None,
@@ -531,7 +520,6 @@ class KimiDecoderLayer(nn.Module):
 
         self.is_moe = config.is_moe
         layer_idx = self.layer_idx
-        model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
 
@@ -578,12 +566,10 @@ class KimiDecoderLayer(nn.Module):
                 )
             else:
                 self.self_attn = KimiMLAAttention(
-                    layer_idx=layer_idx,
                     hidden_size=self.hidden_size,
                     num_heads=config.num_attention_heads,
                     quant_config=quant_config,
                     cache_config=cache_config,
-                    model_config=model_config,
                     prefix=f"{prefix}.self_attn",
                     config=config,
                     qk_nope_head_dim=qk_nope_head_dim,
@@ -604,7 +590,6 @@ class KimiDecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.block_sparse_moe",
-                layer_idx=layer_idx,
             )
             self.mlp = self.block_sparse_moe
         else:
@@ -648,16 +633,6 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp_res_proj",
             )
 
-    def _run_self_attn(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor | QuantizedActivation,
-    ) -> torch.Tensor:
-        return self.self_attn(
-            hidden_states=hidden_states,
-            positions=positions,
-        )
-
     def forward(
         self,
         positions: torch.Tensor,
@@ -683,7 +658,7 @@ class KimiDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-        hidden_states = self._run_self_attn(positions, hidden_states)
+        hidden_states = self.self_attn(hidden_states=hidden_states, positions=positions)
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
@@ -718,7 +693,7 @@ class KimiDecoderLayer(nn.Module):
         if self.is_block_write_layer:
             prefix_sum = None
 
-        hidden_states = self._run_self_attn(positions, hidden_states)
+        hidden_states = self.self_attn(hidden_states=hidden_states, positions=positions)
 
         if prefix_sum is None:
             prefix_sum = hidden_states
@@ -1072,9 +1047,6 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 if name_mapped not in params_dict:
                     continue
                 name = name_mapped
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
                 if is_pp_missing_parameter(name, self):
                     continue
                 param = params_dict[name]
@@ -1159,10 +1131,8 @@ class KimiLinearForCausalLM(
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # raises for an unsupported deployment before any weight is allocated
-        decode_config = specialized_decode_config(vllm_config)
+        specialized_decode_config(vllm_config)
         super().__init__()
-        self.specialized_decode_config = decode_config
-        self.specialized_decode = None
         self.model_config = vllm_config.model_config
         self.vllm_config = vllm_config
         self.config = self.model_config.hf_config
@@ -1204,10 +1174,9 @@ class KimiLinearForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
-        hidden_states = self.model(
+        return self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
         )
-        return hidden_states
 
     @classmethod
     def get_mamba_state_dtype_from_config(

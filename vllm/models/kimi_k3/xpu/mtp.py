@@ -9,7 +9,6 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -31,8 +30,6 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from ..common.mtp import fused_mtp_input
 from .linear import KimiDecoderLayer, get_spec_layer_idx_from_weight_name
 
-logger = init_logger(__name__)
-
 
 class SharedHead(nn.Module):
     def __init__(
@@ -49,9 +46,6 @@ class SharedHead(nn.Module):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, "head"),
         )
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.norm(hidden_states)
 
 
 class KimiK3MultiTokenPredictorLayer(nn.Module):
@@ -85,13 +79,10 @@ class KimiK3MultiTokenPredictorLayer(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.Tensor,
         positions: torch.Tensor,
         previous_hidden_states: torch.Tensor,
-        inputs_embeds: torch.Tensor | None = None,
-        spec_step_index: int = 0,
+        inputs_embeds: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert inputs_embeds is not None
         hidden_states = self.eh_proj(
             fused_mtp_input(
                 positions,
@@ -157,11 +148,9 @@ class KimiK3MultiTokenPredictor(nn.Module):
             inputs_embeds = self.embed_tokens(input_ids)
         current_step_idx = spec_step_idx % self.num_mtp_layers
         return self.layers[str(self.mtp_start_layer_idx + current_step_idx)](
-            input_ids,
             positions,
             previous_hidden_states,
             inputs_embeds,
-            current_step_idx,
         )
 
     def compute_logits(
