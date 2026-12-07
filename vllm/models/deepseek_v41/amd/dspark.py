@@ -223,7 +223,11 @@ class DSparkDeepseekV4Model(nn.Module):
         projected = akr_draft.main_proj(self, aux_hidden_states)
         if projected is None:
             projected = self.main_proj(aux_hidden_states)
-        if self.fused_glue and torch.cuda.is_current_stream_capturing():
+        if (
+            self.fused_glue
+            and torch.cuda.is_current_stream_capturing()
+            and draft_ctx.plain_layers([layer.attn for layer in self.layers])
+        ):
             out = torch.empty_like(projected)
             main_x_q = draft_ctx.norm_quant(self.main_norm, projected, out)
             if main_x_q is not None:
@@ -252,32 +256,29 @@ class DSparkDeepseekV4Model(nn.Module):
         """
         # the quantization of main_x that the norm which made it did, if any
         main_x_q, self._main_x_q = self._main_x_q, None
+        attns = [layer.attn for layer in self.layers]
         if (
             self.fused_glue
             and context_slot_mappings is not None
             and all(m is not None for m in context_slot_mappings)
+            and draft_ctx.plain_layers(attns)
         ):
             # Every layer projects the same main_x: quantize it once.
-            gemm_in = shared_mxfp8_input(
-                [layer.attn.fused_wqa_wkv for layer in self.layers], main_x, main_x_q
+            linears = [a.fused_wqa_wkv for a in attns]
+            gemm_in = shared_mxfp8_input(linears, main_x, main_x_q)
+            # the kv columns of all three layers' GEMMs as one GEMM
+            kv = (
+                draft_ctx.stacked_kv(linears, gemm_in)
+                if isinstance(gemm_in, QuantizedActivation)
+                else None
             )
-            attns = [layer.attn for layer in self.layers]
-            if isinstance(gemm_in, QuantizedActivation) and draft_ctx.plain_layers(
-                attns
-            ):
-                # the kv columns of all three layers' GEMMs as one GEMM
-                kv = draft_ctx.stacked_kv([a.fused_wqa_wkv for a in attns], gemm_in)
-                if kv is not None and draft_ctx.finish_plain(
-                    attns,
-                    [kv] * 3,
-                    context_positions,
-                    context_slot_mappings,
-                    koffs=[0, 512, 1024],
-                ):
-                    return
-            qr_kvs = [a.fused_wqa_wkv(gemm_in)[0] for a in attns]
+            qr_kvs = [kv] * 3 if kv is not None else [m(gemm_in)[0] for m in linears]
             if draft_ctx.finish_plain(
-                attns, qr_kvs, context_positions, context_slot_mappings
+                attns,
+                qr_kvs,
+                context_positions,
+                context_slot_mappings,
+                koffs=[0, 512, 1024] if kv is not None else None,
             ):
                 return
         all_kv = self.context_wkv_proj(main_x).view(
