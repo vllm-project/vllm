@@ -490,6 +490,7 @@ def _dspark_run(vllm_runner, model, prompts, draft_sample_method):
             SamplingParams(
                 max_tokens=24,
                 temperature=1.0 if draft_sample_method == "probabilistic" else 0,
+                seed=0,
                 ignore_eos=True,
                 detokenize=False,
                 logprobs=5,

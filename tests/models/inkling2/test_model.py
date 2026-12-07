@@ -537,6 +537,9 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
 
 
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@pytest.mark.skipif(
+    current_platform.is_xpu(), reason="the routing reference hooks the nvidia/ modules"
+)
 @pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
 def test_tiny_loop_model_routed_experts_objects(
     tmp_path, enable_pickle, monkeypatch, async_scheduling
