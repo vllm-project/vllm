@@ -1050,7 +1050,9 @@ class RoutedExperts(PluggableLayer):
                         f"Router bias shape {loaded_weight.shape} does not match "
                         f"{bias.shape} for {self.layer_name}"
                     )
-                copy_weight_(bias, loaded_weight)
+                # Routing simulation uses a zero, non-persistent buffer.
+                if not isinstance(bias, torch.nn.Buffer):
+                    copy_weight_(bias, loaded_weight)
                 yield expert_name
                 continue
             qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"

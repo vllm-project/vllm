@@ -19,14 +19,13 @@ def _make_model(
     explicit_router: bool = False,
     distinct_router_bias: bool = False,
     num_experts: int = 4,
+    bias_as_tensor: bool = False,
 ):
-    bias = (
-        torch.nn.Parameter(
-            torch.zeros(num_experts, dtype=torch.float32), requires_grad=False
-        )
-        if with_bias
-        else None
-    )
+    bias = None
+    if with_bias:
+        bias = torch.zeros(num_experts, dtype=torch.float32)
+        if not bias_as_tensor:
+            bias = torch.nn.Parameter(bias, requires_grad=False)
     router = None
     if explicit_router:
         router_bias = (
@@ -147,3 +146,34 @@ def test_distinct_router_bias_is_not_reported_as_loaded(dist_init):
     assert "experts.router.e_score_correction_bias" not in loaded
     with pytest.raises(ValueError, match="router.e_score_correction_bias"):
         DefaultModelLoader(LoadConfig()).track_weights_loading(root, loaded)
+
+
+def test_simulated_bias_buffer_is_not_overwritten(monkeypatch, dist_init):
+    import vllm.envs as envs
+
+    monkeypatch.setitem(
+        envs.environment_variables,
+        "VLLM_MOE_ROUTING_SIMULATION_STRATEGY",
+        lambda: "uniform_random",
+    )
+    root, bias = _make_model()
+    value = torch.tensor([0.25, -0.5, 1.5, -2.0])
+
+    loaded = AutoWeightsLoader(root).load_weights(_checkpoint(value))
+
+    simulated_bias = root.experts.routed_experts.e_score_correction_bias
+    assert isinstance(simulated_bias, torch.nn.Buffer)
+    torch.testing.assert_close(simulated_bias.cpu(), torch.zeros(4), rtol=0, atol=0)
+    torch.testing.assert_close(bias.cpu(), torch.zeros(4), rtol=0, atol=0)
+    assert "experts.routed_experts.e_score_correction_bias" in loaded
+    DefaultModelLoader(LoadConfig()).track_weights_loading(root, loaded)
+
+
+def test_plain_tensor_bias_is_loaded(dist_init):
+    root, bias = _make_model(bias_as_tensor=True)
+    value = torch.tensor([0.25, -0.5, 1.5, -2.0])
+
+    loaded = AutoWeightsLoader(root).load_weights(_checkpoint(value))
+
+    torch.testing.assert_close(bias, value, rtol=0, atol=0)
+    assert "experts.routed_experts.e_score_correction_bias" in loaded
