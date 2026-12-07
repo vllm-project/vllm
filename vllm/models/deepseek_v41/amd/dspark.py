@@ -97,8 +97,7 @@ class DSparkDeepseekV4Model(nn.Module):
         )
         # Whether forward() returned the head hidden already normed (`tail`).
         self.tail_normed = False
-        # main_x's MXFP8 quantization from `combine_hidden_states` (the FULL
-        # graph's context step), for the next `precompute_and_store_context_kv`
+        # main_x's MXFP8 quantization, for `precompute_and_store_context_kv`.
         self._main_x_q: QuantizedActivation | None = None
 
         self.num_dspark_layers = (
@@ -178,10 +177,8 @@ class DSparkDeepseekV4Model(nn.Module):
 
     @functools.cached_property
     def fused_glue(self) -> bool:
-        """--monokernel on gfx950: the embedding, the context step and the head
-        tail run as fewer launches (mono/draft_embed.py, mono/draft_ctx.py).
-        The tail returns the normed head hidden, which the confidence head
-        (adaptive verification) cannot take."""
+        """Whether the fused draft glue (mono/draft_embed.py, mono/draft_ctx.py)
+        runs: --monokernel on gfx950, without adaptive verification."""
         from vllm.platforms.rocm import get_cdna_version
 
         from .ops import monokernel_cdna3_or_4
@@ -213,9 +210,8 @@ class DSparkDeepseekV4Model(nn.Module):
 
         `aux_hidden_states` is [T, hidden_size * len(target_layer_ids)].
 
-        With the draft glue, in the FULL graph's context step (the speculator
-        then stores the same rows' context KV), main_norm and the MXFP8
-        quantization of main_x are one kernel, and the quantization is kept for
+        With the fused glue during graph capture, main_norm and the MXFP8
+        quantization run as one kernel; the quantization is kept for
         `precompute_and_store_context_kv`.
         """
         # amd_kernels route `main_proj` (gemm.mxfp8_linear)
@@ -253,7 +249,7 @@ class DSparkDeepseekV4Model(nn.Module):
         place draft layers in different groups). `None` (or a `None` entry)
         runs the projection to reserve workspace but writes nothing (profiling).
         """
-        # the quantization of main_x that the norm which made it did, if any
+        # main_x's MXFP8 quantization from `combine_hidden_states`, if any
         main_x_q, self._main_x_q = self._main_x_q, None
         attns = [layer.attn for layer in self.layers]
         if (
@@ -306,8 +302,7 @@ class DSparkDeepseekV4Model(nn.Module):
         if inputs_embeds is None and self.fused_glue:
             embedded = draft_embed.embed_expanded(self, input_ids)
         if embedded is not None:
-            # The rows and their hc_mult copies from one launch; the first layer
-            # takes the rows as `first_row`.
+            # The first layer takes the un-expanded rows as `first_row`.
             hidden_states = embedded[1]
             hidden_states.first_row = embedded[0]
         else:
@@ -460,8 +455,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         return draft_lm_head.compute_logits(self.logits_processor, self.lm_head, normed)
 
     def compute_draft_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """This rank's vocab shard of the base logits (`compute_logits` without
-        its all-gather), for the sharded Markov chain (mono/draft_head.py)."""
+        """This rank's vocab shard of the base logits (no all-gather)."""
         return self.lm_head.quant_method.apply(
             self.lm_head, self.model.head_norm(hidden_states)
         )
@@ -493,10 +487,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         head_hidden: torch.Tensor,
     ) -> bool:
         """DSparkSpeculator._sample_sequential asks this first. With
-        --monokernel on gfx950, greedy drafts run the 5 Markov positions as one
-        vocab-sharded launch (mono/draft_head.py). With --monokernel on gfx942
-        or gfx950, probabilistic drafts run one launch a position
-        (ops/fused_markov.py). Either way this returns True. For a step that
+        --monokernel, greedy drafts on gfx950 use mono/draft_head.py, others
+        ops/fused_markov.py, and this returns True. For a step that
         these launches do not take, it returns False, having done nothing,
         and the speculator runs its own loop."""
         from vllm.platforms.rocm import get_cdna_version
@@ -506,7 +498,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
 
         if draft_head.sample_sequential(speculator, num_reqs, head_hidden):
             return True
-        # gfx950: the sampled rows without the gather where they are consecutive
+        # gfx950: slice the sampled rows instead of gathering where possible
         rows = (
             draft_head.sampled_rows(speculator, num_reqs, head_hidden)
             if get_cdna_version() == 4

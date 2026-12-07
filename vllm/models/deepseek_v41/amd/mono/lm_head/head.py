@@ -2,21 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The fused LM head / sampling / verify path of the mono decode steps.
 
-`MonoLmHead.serve` runs on a decode step (see `eligible`): vLLM's local-shard
-GEMM, one kernel over the shard's logits (`kernels.local_pick`), one tiny
-all-gather of the per-row words across the TP group, and one kernel that
-reduces them and verifies the drafts of every request (`kernels.verify`). The
-logits are never gathered, and vLLM's logits-stats, rejection, resample and
-bookkeeping kernels do not run. A step that is not eligible takes vLLM's own
-sampler untouched.
-
-Numerics: greedy rows pick the lowest id of the largest bf16 logit, as vLLM's
-argmax does. Rows with temperature draw with vLLM's own Gumbel noise
-(`gumbel_sample`: same seed, position and token id), so a temperature row's
-draw equals vLLM's on the same logits; top-p rows draw by rejection sampling
-of the nucleus (see `kernels`). Drafts are verified by match (accepted iff
-equal to the target's pick), or by vLLM's synthetic acceptance rates with its
-own random numbers (same accepted lengths as `_rejection_kernel`).
+On an eligible decode step, `MonoLmHead.serve` runs the local-shard GEMM,
+`kernels.local_pick`, one small all-gather across TP and `kernels.verify`; the
+logits are never gathered. Other steps use vLLM's own sampler.
 """
 
 from dataclasses import dataclass
@@ -38,8 +26,7 @@ MAX_ROWS = 48
 # Rows with a smaller top_p fall back to vLLM's sampler: the nucleus is small
 # enough that the R rejection draws may all miss it.
 MIN_TOP_P = 0.8
-# The widest min_tokens stop-id list compiled before serving (a wider one, a
-# rare case, compiles at first use: up to 128 ids, about 20 s).
+# Widest min_tokens stop-id list compiled at warm-up; wider ones compile on use.
 WARM_STOP_IDS = 16
 
 
@@ -66,9 +53,8 @@ def custom_processors(sampler) -> bool:
 
 
 def unsupported_reason(sampler, req_idx: int, sampling_params) -> str | None:
-    """Why a request may not be served by the fused path, from its params (the
-    step also checks what depends on the batch), or None. Requests with
-    min_tokens are served: the head masks their stop tokens as vLLM does."""
+    """Why the fused path cannot serve a request, or None (batch-level checks
+    are in `MonoLmHead.ineligible`)."""
     states = sampler.sampling_states
     if states.seeds_set[req_idx]:
         return "a per-request seed"
@@ -134,9 +120,8 @@ class MonoLmHead:
         self.synthetic = (
             rejection.synthetic_conditional_rates if rejection is not None else None
         )
-        # temperature rows are served when no draft distribution is needed for
-        # a distribution-preserving acceptance test; block verification keeps
-        # vLLM's rejection sampler for them (greedy rows: a match either way)
+        # Temperature rows need vLLM's rejection sampler with probabilistic
+        # drafts or block verification.
         self.sample_ok = (
             spec is None
             or self.synthetic is not None
@@ -153,9 +138,7 @@ class MonoLmHead:
         self.num_fallback = 0
 
     def warm_up(self) -> None:
-        """Compile the kernel variants a served step can take (greedy,
-        temperature, top-p, each with up to WARM_STOP_IDS min_tokens stop ids):
-        the startup's steps take the greedy one only."""
+        """Compile the kernel variants a served step can take."""
         sampler, dev, rows = self.sampler, self.device, self.width
         states = sampler.sampling_states
         bias = _state(sampler, LogitBiasState)
@@ -310,8 +293,7 @@ class MonoLmHead:
         return True
 
     def _stop_ids(self, ib) -> "K.StopIds | None":
-        """The stop tokens min_tokens masks, when a request of the batch has
-        any (the rows past min_tokens compare and mask nothing)."""
+        """The min_tokens stop ids of the batch, or None when it has none."""
         bias = _state(self.sampler, LogitBiasState)
         num = bias.num_stop_token_ids.np[ib.idx_mapping_np[: ib.num_reqs]]
         width = int(num.max())
@@ -328,8 +310,7 @@ class MonoLmHead:
         if self.tp == 1:
             return x
         if x.dtype == torch.int32:
-            # The words travel as float32 bits: AITER's all-gather (about
-            # 5 us) takes float dtypes only, NCCL's takes about 12 us.
+            # Sent as float32 bits: AITER's all-gather takes float dtypes only.
             rows = x.shape[0]
             gathered = get_tp_group().all_gather(
                 x.view(rows, -1).view(torch.float32), dim=0

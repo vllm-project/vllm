@@ -39,15 +39,11 @@ def _spin(load_all, pending):
 
 @traced
 def _spin_first(load_all, pending, between):
-    """`_spin` with `between()` (other loads) issued after the first pass and
-    before its check: vmcnt counts in issue order, so the first check waits
-    for the first pass alone, not for `between`'s loads. The first check stays
-    out of the retry loop (a loop phi of a load still in flight waits for
-    every load). -> (values, `between()`'s result). Adapted from ROCm/ATOM
-    (97359d6 / 0d1da623, MIT) kernels/mailbox.py `_spin_first`."""
+    """`_spin` with `between()` issued after the first pass: vmcnt counts in
+    issue order, so the first check waits for the first pass alone.
+    -> (values, `between()`'s result)."""
     v = load_all()
-    # side-effecting empty asm on both sides of `between`: the scheduler moves
-    # no load across it
+    # scheduling barriers: no load moves across `between`
     llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
     extra = between()
     llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
@@ -142,9 +138,8 @@ class Mailbox:
         all of one space.
 
         All pairs are re-loaded together while any tag is stale, so a batch costs
-        one round trip after its last producer lands. Returns the value words;
-        with `between` (one batch) also its result: its loads issued after the
-        first pass (`_spin_first`)."""
+        one round trip after its last producer lands. Returns the value words
+        (with `between`, also its result: `_spin_first`)."""
         assert between is None or 0 < len(specs) <= batch
         if const_expr(len(specs) == 0):
             return []

@@ -54,22 +54,16 @@ HC = 4
 MAX_ARG_BLOCKS = 1024
 
 # FP4 groups (32 intermediate columns) an ug task takes, by TP size and step
-# rows, for the target's runner: 2 groups halve the tasks (fewer, longer ones),
-# 1 doubles them, which ends the CTAs' ug closer together where an expert's
-# slice on a rank is narrow (TP8: 288 columns, 9 groups). The outputs are the
-# same to the bit either way (a group's columns are independent). Rows not
-# listed take UG_GROUPS_DEFAULT. TP2's tuned builds need 2 (`MonoBuild.tuned`).
+# rows, for the target's runner (bit-exact either way). TP2's tuned builds need 2.
 UG_GROUPS_DEFAULT = 2
 UG_GROUPS_AT: dict[int, dict[int, int]] = {
-    # measured on the tuned builds (TP8: 288 columns a rank, 9 FP4 groups): 12
-    # rows -2.2 us a layer with 1 group, 18 rows and up +1.4 .. +5.5
     8: {12: 1},
 }
 
 
 def ug_groups_at(tp: int, rows: int) -> int:
     """The target runner's FP4 groups an ug task at step width `rows`."""
-    if GFX942:  # gfx942 keeps the fixed 2 groups
+    if GFX942:
         return UG_GROUPS_DEFAULT
     return UG_GROUPS_AT.get(tp, {}).get(rows, UG_GROUPS_DEFAULT)
 
@@ -407,10 +401,8 @@ class DSV41MonoLayer:
     def index_qx(
         self, tokens: int, b: MonoBuild, scratch: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """An index source's MXFP8 qr, as K1 quantized it for its own wq_b: e4m3
-        data [tokens, Q_RANK] and its E8M0 scale bytes [tokens, Q_RANK / 32],
-        views of the scratch (K1 of an index build writes the bytes, QX8B). The
-        bytes of vLLM's own quantization of qr (a test compares them)."""
+        """An index source's MXFP8 qr as K1 wrote it: scratch views of the e4m3
+        data [tokens, Q_RANK] and E8M0 scales [tokens, Q_RANK / 32] (QX8B)."""
         key = (tokens, b.tuned, b.tuned_front)
         views = self._qx_views.get(key)
         if views is None:

@@ -117,8 +117,7 @@ class BackBuild:
     timeline: bool = False
     tuned: bool = False  # a tuned build's paths (``layer.MonoBuild.tuned``)
     plain_fp8_kv: bool = False  # plain fp8 KV rows and fp8 q (`stage_split_plain`)
-    # a window layer's keys fit one split chunk: its split unit also merges
-    # (the sink folded in) and quantizes, with no combine stage after it
+    # the window fits one split chunk: the split unit also combines (no combine)
     fuse: bool = False
 
 
@@ -190,9 +189,7 @@ def key_val(c, t, k):
 
 def key_rec(c, val):
     """(data address, scale address, valid) of a key from its key table entry
-    `val` (`key_val`): slot | 1 << 31 for a compressed row, a window slot
-    otherwise, -1 for none (it reads a zero record: its scores are masked, its
-    values zeros)."""
+    `val` (`key_val`); -1 reads a zero record (scores masked, values zeros)."""
     a, ratio = c["args"], c["ratio"]
     ok = val != fx.Int32(-1)
     slot = ok.select(val & fx.Int32(0x7FFFFFFF), fx.Int32(0))
@@ -306,10 +303,8 @@ def split_head(c, unit):
 
 
 def split_rows(c, unit, head):
-    """`stage_split_plain`'s key rows (8 x 16 B a lane) issued ahead of its
-    other work, from `split_head`'s key table entry: (valid, rows).
-    `unit`: this CTA's split unit, which may be past the last one (it then
-    loads the zero record, as one without a live chunk does)."""
+    """`stage_split_plain`'s key rows (8 x 16 B a lane) from `split_head`'s
+    entry: (valid, rows). A `unit` past the last loads the zero record."""
     lane, d, s = c["lane"], c["d"], c["S"]
     kv_len, val, _ = head
     nchunk = c["nchunk"]
@@ -329,8 +324,7 @@ def stage_split(c, unit, pre=None):
     every head of the rank -> the chunk's partial and (max, sum) per head. Wave
     (head group hg, key tile kt): keys 16 kt .. of the chunk (loaded and
     dequantized once) against the group's head tiles; then dims 64 w .. of the
-    PV over every key and head. `pre` (`split_head`): the first loads, issued
-    by the caller ahead of the launch's epoch."""
+    PV over every key and head. `pre`: the first loads (`split_head`)."""
     tid, lane, wave, d, s = c["tid"], c["lane"], c["wave"], c["d"], c["S"]
     a, sl = c["args"], c["sl"]
     nchunk = c["nchunk"]
@@ -346,8 +340,7 @@ def stage_split(c, unit, pre=None):
     r16 = lane % 16
     k0 = ch * ck
     if const_expr(GFX942):
-        # gfx942 keeps its first loads in place and in their order (the same
-        # ISA as before `split_head`); the loads ahead of the epoch are gfx950's
+        # gfx942 issues its first loads here (not via `split_head`)
         assert pre is None
         if const_expr("krdy" in c):
             await_flags(c, c["krdy"], 1, lambda u: t)
@@ -633,9 +626,7 @@ def store_partial(c, accs, t, ch, dbase, g, r16):
                     )
 
                 if const_expr(d.heads < d.heads_pad):
-                    # TP8: the padded rows of the head tile are not stored (they
-                    # would land in the next chunk's rows, and past the last one
-                    # in the regions behind the partials)
+                    # TP8: padded head rows would overwrite the next chunk's rows
                     if hh < d.heads:
                         store_row()
                 else:
@@ -691,8 +682,8 @@ def stage_split_plain(c, unit, pre=None, rows=None):
     chunk's largest p is e4m3's largest value. The published max is the
     chunk's less P_SHIFT, which makes the combine's merge undo the scaling;
     the cache's per-tensor scale is applied to the scores here and to the
-    values in the combine. `pre` (`split_head`) and `rows` (`split_rows`): the
-    loads, issued by the caller ahead of the launch's epoch."""
+    values in the combine. `pre` (`split_head`), `rows` (`split_rows`): the
+    first loads, issued by the caller."""
     tid, lane, wave, d, s = c["tid"], c["lane"], c["wave"], c["d"], c["S"]
     a, sl = c["args"], c["sl"]
     nchunk = c["nchunk"]
@@ -894,9 +885,8 @@ COMB_HEADS = WAVES  # heads a combine unit: a wave each
 
 
 def fuse_loads(c, t):
-    """`fuse_finish`'s inputs from memory (the token's position, its rope table
-    row, the sinks): issued with the unit's first loads, so they are in
-    registers when the PV ends."""
+    """`fuse_finish`'s loads (rope table row, sinks), issued with the unit's
+    first loads."""
     lane, wave, d = c["lane"], c["wave"], c["d"]
     a = c["args"]
     g, r16 = lane // 16, lane % 16
@@ -926,11 +916,8 @@ def fuse_loads(c, t):
 
 @traced
 def fuse_finish(c, t, accs, nkt, loaded):
-    """`stage_combine` of the split unit's one live chunk, from its registers:
-    every head's PV partial rounded to bf16 as its store would, the sink folded
-    in, the inverse RoPE, MXFP8 of each 32 dims -> XO, published (a flag a
-    (token, head group)). A lane holds 16 contiguous dims of a head (the
-    partial's layout), a 32-dim group is two lanes."""
+    """`stage_combine` of the unit's one live chunk from registers: bf16 PV
+    partial (as its store rounds), sink, inverse RoPE, MXFP8 -> XO, published."""
     lane, wave, d, s = c["lane"], c["wave"], c["d"], c["S"]
     st = c["sl"]["st"]
     lst = st + d.heads_pad * nkt

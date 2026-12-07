@@ -191,9 +191,8 @@ def front_scratch(s: int, d: Dims, tuned: bool = False) -> dict:
 
 
 def index_qx_bytes(s: int) -> int:
-    """The bytes of an index source's QX8B region (placed last in the scratch, so
-    no other region moves): QX8's group codes as bytes, row-major [s, Q_RANK /
-    32], the E8M0 scales vLLM's indexer wq_b reads with QX8 as its input."""
+    """The bytes of an index source's QX8B region: QX8's E8M0 group codes,
+    row-major [s, Q_RANK / 32]."""
     return s * Q_RANK // 32
 
 

@@ -56,12 +56,9 @@ from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
-# The compress ratios of the target layers that take the tuned paths, by TP
-# size (`MonoBuild.tuned`): the paths were built for TP2's ratio 2 and measured
-# to pay at TP4 / TP8 for every ratio (-4 us a layer at 6 rows, -9 us at 24).
+# compress ratios of the target layers on the tuned paths, by TP size
 TUNED_RATIOS = {2: (2,), 4: (0, 1, 2), 8: (0, 1, 2)}
-# The routed experts and top-k of the DSpark draft's layers (V4.1-Flash): they
-# take the tuned paths too (-0.5 .. -5.4 us a layer at TP4 / TP8, bit-exact).
+# routed experts and top-k of the DSpark draft's layers, also on the tuned paths
 DRAFT_ROUTING = (128, 3)
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
@@ -71,7 +68,6 @@ SLICES = seam.SLICES  # 160
 # word is never a tag to one launch and data to another
 SHARED_REGIONS = ("x8", "x8s")
 # the MoE's ug queue, down arrival count and down unit queue, a word a slot
-# (gfx942 has no down unit queue: its counters are the two of before)
 COUNTERS = ("ugq", "dq") if GFX942 else ("ugq", "dq", "dnq")
 COUNTER_WORDS = len(COUNTERS) * 256
 # the epoch buffer, in words: the epoch, a mark a CTA (back.EPOCH_MARKS), then on
@@ -114,8 +110,7 @@ class MonoBuild:
     # plain fp8 KV rows (--kv-cache-dtype fp8_e4m3) and fp8 q, with fp8 MFMAs in
     # the attention (`back.stage_split_plain`), instead of fp8_ds_mla records
     plain_fp8_kv: bool = False
-    # the FFN launch's build (the attention runs in vLLM): it writes the generic
-    # scratch layout, so its MoE is never tuned
+    # the FFN-only launch's build: generic scratch layout, never tuned
     ffn_only: bool = False
 
     @property
@@ -210,8 +205,7 @@ def _back_key(key: MonoBuild):
         key.timeline,
         key.tuned,
         key.plain_fp8_kv,
-        # the window's keys in one split chunk: no combine stage (TP4 / TP8 on
-        # gfx950, where a chunk holds 128 keys)
+        # the window's keys in one split chunk: no combine stage
         fuse=not GFX942
         and key.ratio == 0
         and not key.index
@@ -306,8 +300,7 @@ def _epoch(epoch):
 
 
 class _Once:
-    """`f()` on the first call, the same value after: K2 reads the epoch where
-    it first needs it, after its first loads are out."""
+    """`f()` on the first call, the same value after."""
 
     def __init__(self, f):
         self.f, self.value, self.done = f, None, False
@@ -375,8 +368,7 @@ def _k1_tasks(key: MonoBuild):
 
 
 def _rls(tp: int) -> int:
-    """The LDS row stride of the seam's `rl` / `fl` (gfx950 TP4 / TP8: odd, no
-    bank conflicts; everywhere else the row's own width)."""
+    """The LDS row stride of the seam's `rl` / `fl`."""
     return seam.RL_STRIDE if tp in (4, 8) and not GFX942 else seam.KT
 
 
@@ -956,8 +948,7 @@ def run_ffn(
         # the MoE counter slot 128 launch pairs ahead: its last use long
         # done, its next use far off
         slot = (ep + 128) & 255
-        # every build clears every counter: a launch without the down queue
-        # (`RouteShape.down_y`) still clears the slot a later one with it uses
+        # clear every counter, also those this build does not use
         for region in COUNTERS:
             gstore(cb[region].value + fx.Int64(slot * 4), fx.Int32(0), words=1)
 
@@ -1001,12 +992,8 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
     blayout = {
         n: layout[n] for n in back_scratch(s, Dims(tp), start=0, tuned=key.tuned)
     }
-    # A vLLM-written key table lets the split unit's first loads (its key table
-    # entry, q, its key rows) go out ahead of the epoch's and the peers' table:
-    # their wait would hold the loads' issue back by a round trip. A unit a CTA
-    # at most.
-    # (TP2, whose K2 is compute bound, measured the plain order faster; gfx942
-    # keeps the plain order and its code as before.)
+    # the split unit's first loads go out ahead of the epoch and peer table
+    # loads (gfx950 TP4 / TP8)
     ahead = not GFX942 and tp in (4, 8)
     pre = rows = None
     if const_expr(not ahead):
@@ -1078,8 +1065,7 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
     mb_back.run_back(c, bkey, bid, pre, rows)
     gpu.barrier()
     if const_expr(ahead):
-        # after the first loads: the mark's store, its ack awaited before a
-        # later load reuses its data register, held them back
+        # after the first loads, which the mark's store would hold back
         mb_back.epoch_begin(c, A["epoch"], ep)
 
     ffn = {

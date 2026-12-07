@@ -245,8 +245,7 @@ def sample_sequential(
 ) -> bool:
     """DSparkSpeculator._sample_sequential with the fused launches. Returns
     False, having done nothing, when this step takes vLLM's loop.
-    `sample_hidden`: the rows `head_hidden[spec.sample_indices]` where the
-    caller has them."""
+    `sample_hidden`: optional precomputed `head_hidden[spec.sample_indices]`."""
     if not monokernel_cdna3_or_4():
         return False
     why = _why_not(spec, num_reqs)

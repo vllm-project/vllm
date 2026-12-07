@@ -1,17 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The compressor and indexer launches an index layer runs between mono's K1
-and K2 (`select`).
+"""Compressor and indexer launches an index layer runs between mono's K1 and K2.
 
-An index source's work is two independent chains on K1's outputs: the keys
-(compressor, the main cache rows, the indexer's key store) read `normed`, and
-the queries (`weights_proj`, `wq_b`, the query quantizer) read `normed` and
-`qr`. Inside a FULL graph capture the query chain forks onto a side stream, so
-the chains become parallel graph branches that join before the indexer op, as
-vLLM's own CSA forward does (`DeepseekV41ROCMAiterMLAAttention.
-_forward_csa2_full`). Elsewhere, and where a layer has no side streams, they
-run one after the other. Every kernel and its inputs are those of the serial
-order, so the outputs are bit-identical.
+The key and query chains fork onto a side stream inside a FULL graph capture
+(as `_forward_csa2_full` does) and run serially otherwise; outputs are
+bit-identical either way.
 """
 
 from typing import TYPE_CHECKING
@@ -29,8 +22,7 @@ if TYPE_CHECKING:
 
 
 def _side_streams(attn) -> list[torch.cuda.Stream] | None:
-    """The layer's side streams when this launch is a graph capture, where a
-    fork and join are static graph edges. Only the MXFP4 indexer (CDNA4)
+    """The layer's side streams during a graph capture; only the MXFP4 indexer
     forks."""
     streams = getattr(attn, "aux_stream_list", None)
     if streams is None or not getattr(attn.indexer.k_cache, "rocm_mxfp4", False):
@@ -42,8 +34,7 @@ def _side_streams(attn) -> list[torch.cuda.Stream] | None:
 
 
 def _takes_mxfp8_qr(indexer) -> bool:
-    """Whether the indexer's wq_b reads a pre-quantized MXFP8 activation with
-    row-major E8M0 scales as is (decided once, as the model is built)."""
+    """Whether the indexer's wq_b takes a pre-quantized MXFP8 activation (cached)."""
     taken = getattr(indexer, "_mono_takes_mxfp8_qr", None)
     if taken is None:
         from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
@@ -56,8 +47,7 @@ def _takes_mxfp8_qr(indexer) -> bool:
 def _mxfp8_qr(
     qr: torch.Tensor, data: torch.Tensor, scale: torch.Tensor
 ) -> QuantizedActivation:
-    """K1's MXFP8 qr as the activation the indexer's wq_b takes pre-quantized
-    (row-major E8M0 scales, the layout of `kMxfp8Dynamic`)."""
+    """Wrap K1's MXFP8 qr (row-major E8M0 scales) as a `kMxfp8Dynamic` input."""
     return QuantizedActivation(
         data=data,
         scale=scale,
@@ -74,13 +64,8 @@ def select(
     qr: torch.Tensor,
     qx: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
-    """An index layer's compressor and top-k selection from K1's normed input
-    and bf16 qr: `_forward_csa2_full` / `_forward_csa2_reindex` and the indexer
-    op. An index source writes its keys (`keys`); every index layer scores
-    with its queries (`queries`). `qx` is K1's MXFP8 form of qr (e4m3 data and
-    row-major E8M0 bytes, the bytes of the indexer wq_b's own input
-    quantization): the projection takes it as its input, as vLLM's CSA forward
-    hands it the fused norm and quant kernel's."""
+    """Compressor and top-k selection of an index layer from K1's `normed` and
+    `qr`. `qx` is K1's MXFP8 (data, scale) form of qr, used as wq_b's input."""
     attn = layer.attn
     comp, indexer = attn.compressor, attn.indexer
     assert indexer is not None

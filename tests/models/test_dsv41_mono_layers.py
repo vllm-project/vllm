@@ -257,14 +257,10 @@ class MonoProbe:
         lengths, all distinct; a row's request is the longest prompt not past
         its position.
 
-        With `pin` (vLLM's path) it also keeps, under the same keys, each
-        row's FFN output under every routing within its tie band: the experts
-        whose biased score is within `tie` (2.5e-3 at layer 0) of the 6th / 7th
-        midpoint, the same number of them taken, so a flip needs a 6th / 7th
-        gap under 2 * `tie`. Each replay runs the whole step with the band's
-        biases pushed by +-100, so the scores and routing weights stay vLLM's;
-        vLLM's own routing is replayed too. A band of more than MAX_ROUTINGS
-        routings is not replayed (a flip there fails)."""
+        With `pin` (vLLM's path) it also keeps each row's FFN output under
+        every routing of its tie band (the experts whose biased score is within
+        `tie`, 2.5e-3 at layer 0, of the 6th / 7th midpoint), set by pushing
+        the band's biases by +-100; bands of over MAX_ROUTINGS are skipped."""
         from vllm.distributed import get_tp_group
         from vllm.forward_context import get_forward_context
 
@@ -609,8 +605,7 @@ def _decode(
     ) as runner:
         eager = graph_sizes is None
         if eager:
-            # past layer 0 a flip needs a 6th / 7th gap under 1e-2, 2e-2 where
-            # the inputs differ more (gfx942, fp8_e4m3 KV)
+            # a wider tie band where the inputs differ more
             tie = 1e-2 if arch == "gfx942" or kv == "fp8_e4m3" else 5e-3
             runner.llm.collective_rpc(
                 "capture_steps", args=([len(p) for p in prompts], not mono, tie)
@@ -630,11 +625,9 @@ def _decode(
     return decodes, probe
 
 
-# The upper quartile, by layer, of each compared token's error (x, then the
-# residual stream) on CDNA4, by (tensor parallel size, rows, KV cache dtype):
-# the largest of several runs on MI355X. The weights, prompts and so the
-# numerics are the same every run; only which tokens are compared moves them
-# a little (by under 5%).
+# The upper quartile by layer of the compared tokens' errors (x, then the
+# residual) on CDNA4 by (TP size, rows, KV cache dtype): the largest of
+# several MI355X runs.
 CLEAN_UPPER_QUARTILES: dict[tuple[int, int, str], tuple[tuple[float, ...], ...]] = {
     (2, 8, "auto"): (
         (0.0153, 0.0307, 0.0353, 0.0377, 0.0409),

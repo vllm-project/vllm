@@ -1,22 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused launches for the glue around the mono decode layers in the target graph.
+"""Fused Triton launches for the glue around the mono decode layers.
 
-Each helper replaces a few small torch launches of `DeepseekV4Model.forward`
-with one Triton launch and returns the same values bit for bit (copies, compares
-and zero fills), except `mean_hc`, which sums the hc copies in the order of
-torch's `mean(dim=1)` of a contiguous [tokens, hc, dim] tensor (sequential,
-fp32, then * 1/hc, rounded once).
-
-- `engram_masks`: the image-span mask, its negation and the lookback mask
-  (3 elementwise launches).
-- `mean_hc`: the mean over hc of every aux hidden-state layer's reconstructed
-  stream (one launch per layer).
-- `embed_ids`: the vocab-shard embedding lookup (mask, index_select,
-  masked_fill) before the TP all-reduce.
-
-All of them run only with --monokernel on gfx950 (`step_glue_on()`); the
-caller falls back to the torch ops otherwise.
+`engram_masks`, `mean_hc` and `embed_ids` each replace a few torch launches of
+`DeepseekV4Model.forward` with identical results; `mean_hc` sums in the order of
+torch's `mean(dim=1)`. They run only when `step_glue_on()`.
 """
 
 import torch
@@ -27,9 +15,8 @@ _MAX_FUSED_MEANS = 4
 
 
 def step_glue_on() -> bool:
-    """The step glue exists on gfx950 only: --monokernel on a CDNA4 GPU. Not
-    cached here: `ops.record_monokernel` resets the --monokernel flag when a
-    model is created."""
+    """--monokernel on a CDNA4 (gfx950) GPU. Not cached: `ops.record_monokernel`
+    resets the flag when a model is created."""
     from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
     from vllm.platforms.rocm import get_cdna_version
 
@@ -128,10 +115,8 @@ def _mean_hc_kernel(
 
 
 def mean_hc(streams: list[torch.Tensor]) -> list[torch.Tensor]:
-    """`[s.mean(dim=1) for s in streams]` for contiguous [T, hc, dim] streams,
-    one launch per `_MAX_FUSED_MEANS` of them. An entry that is already a
-    [T, dim] mean (the aux state an amd_kernels mHC seam emits, `akr_mhc`)
-    is returned as it is, in its place."""
+    """`[s.mean(dim=1) for s in streams]`, one launch per `_MAX_FUSED_MEANS`
+    streams; 2-D entries are already means and are returned unchanged."""
     outs = list(streams)
     todo = [i for i, s in enumerate(streams) if s.dim() == 3]
     for k in range(0, len(todo), _MAX_FUSED_MEANS):
@@ -190,10 +175,8 @@ def embed_ids(
     vocab_start: int,
     vocab_end: int,
 ) -> torch.Tensor:
-    """The rows of this TP rank's vocab shard `weight` ([vocab_end -
-    vocab_start (+ padding), dim]) for `input_ids`, zero for ids it does not
-    own: `VocabParallelEmbedding.forward` before the all-reduce, for a shard
-    without added vocabulary."""
+    """`VocabParallelEmbedding.forward` of this rank's shard before the
+    all-reduce: zero rows for ids it does not own."""
     assert input_ids.ndim == 1 and weight.stride(1) == 1
     n, dim = input_ids.numel(), weight.shape[1]
     out = torch.empty(n, dim, dtype=weight.dtype, device=weight.device)
@@ -216,8 +199,7 @@ def embed_ids(
 
 def fused_embedding(layer, input_ids: torch.Tensor) -> torch.Tensor | None:
     """`layer(input_ids)` of a TP-sharded bf16 `VocabParallelEmbedding` with one
-    gather launch before the all-reduce, or None where the torch ops stay
-    (one rank, quantized or padded-with-added-vocab weights, no reduce)."""
+    gather launch, or None when unsupported."""
     from vllm.distributed import tensor_model_parallel_all_reduce
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,

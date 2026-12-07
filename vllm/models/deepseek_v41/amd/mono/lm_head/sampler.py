@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The sampler and rejection sampler the DeepSeek-V4.1 ROCm model state hands
-to the runner (`ModelState.custom_sampler`). On a step the fused LM head
-served (`MonoLmHead.serve`, called from `compute_sample_logits`) they return
-its tokens; on every other step they are vLLM's own sampler and rejection
-sampler. They share the state of the samplers they wrap, so the runner's
-request bookkeeping is unchanged."""
+"""Sampler and rejection sampler wrappers that return the fused LM head's tokens
+on steps it served and defer to the wrapped vLLM samplers (sharing their state)
+otherwise."""
 
 from vllm.models.deepseek_v41.amd.mono.lm_head.head import (
     MonoLmHead,

@@ -351,9 +351,8 @@ def test_index_consumer_has_one_chain(select):
 @pytest.mark.parametrize("tuned", [False, True])
 @pytest.mark.parametrize("rows", [6, 24, 48])
 def test_index_qx_bytes_sit_last_in_the_scratch(tp, tuned, rows):
-    """K1's QX8B region (an index source's E8M0 qr scale bytes) is placed after
-    every other region, so no region moves where it is not used, and it is
-    disjoint from them."""
+    """K1's QX8B region (an index source's E8M0 qr scale bytes) sits after
+    every other region."""
     from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
 
     layout = scratch_layout(rows, tp, tuned=tuned, front=tuned)
@@ -765,10 +764,9 @@ def test_decode_step_runs_ffn_launch(run, mode):
 @pytest.mark.parametrize("tp", [4, 8])
 @pytest.mark.parametrize("draft", [False, True])
 def test_merge_widths_cover_every_step_width(tp, draft):
-    """K2 of a layer and K1 of the next run as one launch at every step width
-    of 1..8 requests (6 rows a request, 5 for the draft's layers), and at the
-    one and two request widths of 6 drafts (7 and 14 rows, 6 and 12 for the
-    draft's layers)."""
+    """The merged K2 + K1 launch covers every step width of 1..8 requests (6
+    rows a request, 5 for the draft's layers) and the one and two request
+    widths of 6 drafts."""
     from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
     from vllm.models.deepseek_v41.amd.mono.layer import SLICES
 
@@ -1547,8 +1545,7 @@ def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
     monkeypatch, change, reason
 ):
     """The gfx950 fused LM head serves no step of an engine whose sampler does
-    work the head does not do (it skips `Sampler.__call__` on the steps it
-    serves), nor of a batch-sharded one (the runner then samples itself)."""
+    work the head does not, nor of one with batch-sharded sampling."""
     import vllm.envs as envs
     import vllm.platforms as platforms
     from vllm.models.deepseek_v41.amd import model_state as ms
@@ -1603,9 +1600,8 @@ def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
 
 @needs_gpu
 def test_deferred_aux_means_keep_the_means_an_akr_seam_emitted():
-    """The deferred aux means (`glue.mean_hc`) take [T, hc, dim] streams; the
-    aux states an amd_kernels mHC seam appends are [T, dim] means already and
-    must come back as they are, in their place."""
+    """`glue.mean_hc` averages [T, hc, dim] streams and returns the [T, dim]
+    means an amd_kernels mHC seam already emitted as they are, in place."""
     from vllm.models.deepseek_v41.amd.mono import glue
 
     g = torch.Generator().manual_seed(0)

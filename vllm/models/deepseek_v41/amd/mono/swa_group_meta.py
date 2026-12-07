@@ -3,16 +3,9 @@
 """The decode SWA metadata of every SWA group of a --monokernel decode step in
 one launch (gfx950).
 
-`DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build` writes the decode metadata
-of one SWA KV cache group at a time (4 groups a step, 3 more for the DSpark
-draft's block). `prelaunch_swa` writes the metadata of all the target's groups
-with one launch ahead of the builders, from `DeepseekV41RocmModelState`'s
-`_build_attn_metadata`; while the builders then run, `skip_builders_launch`
-makes their own `swa_decode_meta.launch` of an already written group return, so
-`ops/swa_decode_meta.py` is used as it is. Every output is that of the builders'
-launch: the engine cases of `tests/models/test_dsv41_mono_layers.py` run it on
-the --monokernel side and compare every decoder layer's outputs with the
-builders' metadata on the other side.
+`prelaunch_swa` writes all target groups ahead of the metadata builders, with the
+same outputs as their `swa_decode_meta.launch`; `skip_builders_launch` then makes
+the builders' launch of an already written group return.
 """
 
 from contextlib import contextmanager
@@ -24,8 +17,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.metadata import _token_request
 
-# One program holds all rows of the batch in registers, as a ROWS x WIDTH tile
-# of int32. 32 rows of a 128 wide window are 16 values per thread.
+# One program holds the batch as a ROWS x WIDTH int32 tile in registers.
 GROUPS_MAX_ROWS = 32
 TAIL_BLOCK = 1024
 
@@ -60,9 +52,7 @@ def _decode_swa_meta_body(
     rows = tl.arange(0, ROWS)
     cols = tl.arange(0, BLOCK)
     in_batch = rows < num_tokens
-    # A token is valid when it has a KV slot. Padded tokens have slot -1.
-    # The request index is loaded at the same time, and only the loads below
-    # that use it wait for the slot.
+    # A token is valid when it has a KV slot; padded tokens have slot -1.
     slot = tl.load(slot_mapping_ptr + rows, mask=in_batch, other=-1)
     if SEARCH_REQ:
         # The request of each token, as `compute_token_to_req_indices` finds it.
@@ -77,15 +67,13 @@ def _decode_swa_meta_body(
     seq_len = tl.load(seq_lens_ptr + req, mask=valid, other=0)
     prefix_len = seq_len - (q_end - q_start)
     if NONCAUSAL:
-        # The DSpark draft block, as ComputeDSparkNoncausalSWAIndicesKernel
-        # builds it: every token of the block sees the window_size positions
-        # before the block and the whole block, including later tokens.
+        # DSpark draft block, as ComputeDSparkNoncausalSWAIndicesKernel: the
+        # window before the block plus the whole block.
         start = tl.maximum(prefix_len - window_size, 0)
         swa_len = tl.where(valid, seq_len - start, 0)
     else:
-        # The same window as _compute_swa_indices_and_lens_kernel without
-        # images: the last window_size positions up to the token, but not
-        # below the request's replay start.
+        # As _compute_swa_indices_and_lens_kernel without images, clamped to
+        # the request's replay start.
         pos = prefix_len + rows - q_start
         start = tl.maximum(pos - (window_size - 1), 0)
         start = tl.maximum(start, tl.load(replay_start_ptr + req, mask=valid, other=0))
@@ -94,8 +82,7 @@ def _decode_swa_meta_body(
 
     p = start[:, None] + cols[None, :]
     inside = (cols[None, :] < swa_len[:, None]) & (cols[None, :] < WIDTH)
-    # inside is false in every row that is not valid, so the request index of
-    # a padded token is never used for an address.
+    # inside is false for invalid rows, so a padded token's req is unused.
     block = tl.load(
         block_table_ptr + req[:, None] * block_table_stride + p // block_size,
         mask=inside,
@@ -108,9 +95,8 @@ def _decode_swa_meta_body(
         mask=in_batch[:, None] & (cols[None, :] < WIDTH),
     )
 
-    # The ragged form keeps, in order, the entries of each row that are inside
-    # its length and not negative, as build_ragged_indices_from_dense does.
-    # indptr[r + 1] is the number of entries kept in rows 0 to r.
+    # Ragged form as build_ragged_indices_from_dense: the non-negative entries
+    # inside each row's length, in order.
     keep = inside & (slots >= 0)
     counts = tl.sum(keep.to(tl.int32), axis=1)
     ends = tl.cumsum(counts, axis=0)
@@ -119,8 +105,7 @@ def _decode_swa_meta_body(
     rank = tl.cumsum(keep.to(tl.int32), axis=1) - 1
     tl.store(ragged_ptr + (ends - counts)[:, None] + rank, slots, mask=keep)
 
-    # Set the lengths of all rows after the batch to 0, as
-    # DeepseekSparseSWAMetadataBuilder.build does.
+    # Zero the lengths past the batch, as DeepseekSparseSWAMetadataBuilder.
     for i in range(num_tokens, lens_size, TAIL):
         offs = i + tl.arange(0, TAIL)
         tl.store(lens_ptr + offs, 0, mask=offs < lens_size)
@@ -145,10 +130,9 @@ def _decode_swa_meta_groups_kernel(
     TAIL: tl.constexpr,
     FIELDS: tl.constexpr,
 ):
-    """The decode metadata of the SWA groups of a step, program g for
-    the row g of the table of int64 fields: slot_mapping, is_valid, indices,
-    indices_stride, lens, lens_size, ragged, indptr, block_table,
-    block_table_stride, replay_start, window_size, block_size."""
+    """Program g writes the group of table row g (int64 fields: slot_mapping,
+    is_valid, indices, indices_stride, lens, lens_size, ragged, indptr,
+    block_table, block_table_stride, replay_start, window_size, block_size)."""
     row = table_ptr + tl.program_id(0) * FIELDS
     _decode_swa_meta_body(
         tl.load(row).to(tl.pointer_type(tl.int64)),
@@ -195,10 +179,8 @@ class SwaGroup:
 
 
 def launch_groups(groups, query_start_loc, seq_lens, num_tokens):
-    """Write the decode metadata of several SWA groups in one launch, as
-    `launch` does for each of them. All groups have the same index width. The
-    request of each token is found from query_start_loc, as
-    `compute_token_to_req_indices` does."""
+    """Write the decode metadata of several SWA groups (same index width) in
+    one launch, as `launch` does for each."""
     width = groups[0].indices.shape[-1]
     rows = tuple(
         (
@@ -246,9 +228,8 @@ def prelaunch_swa(
     ubatch_idx: int,
     model_specific_attn_metadata: Any | None,
 ) -> set[int]:
-    """Write the decode SWA metadata of every group of a decode batch in one
-    launch ahead of the builders; the index buffers (`data_ptr`) of the groups
-    written, for `skip_builders_launch` (empty when the batch is not taken)."""
+    """Write every group's decode SWA metadata in one launch; return the index
+    buffer `data_ptr`s written (empty when the batch is not taken)."""
     from vllm.config.compilation import CUDAGraphMode
     from vllm.models.deepseek_v41.amd.rocm import (
         DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
@@ -311,8 +292,7 @@ def prelaunch_swa(
 
 @contextmanager
 def skip_builders_launch(written: set[int]):
-    """While the builders run: `swa_decode_meta.launch` returns at once for a
-    group whose index buffer (`data_ptr`) is in `written`."""
+    """Make `swa_decode_meta.launch` return for index buffers in `written`."""
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
     original = swa_decode_meta.launch

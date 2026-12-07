@@ -84,11 +84,7 @@ def _routed_inter_942() -> int:
 
 
 # Step widths whose K2 of one layer and K1 of the next run as one launch
-# (``DSV41MonoLayer.merges``), by (TP size, draft layers). A step is 6 rows a
-# request (the token and 5 drafts) for the target's layers, 5 for the DSpark
-# draft's, up to 8 requests; and, as before, the one and two request steps of 6
-# drafts (7 and 14 target rows, 6 and 12 draft rows). Every width compiles
-# (resources: the compile matrix) where ``SLICES + 2 * rows <= BLOCKS``.
+# (``DSV41MonoLayer.merges``): up to 8 requests of 5 drafts, and 1 or 2 of 6.
 def _merge_widths(draft: bool) -> tuple[int, ...]:
     five = 5 if draft else 6  # rows a request of 5 drafts
     six = five + 1  # and of 6 drafts

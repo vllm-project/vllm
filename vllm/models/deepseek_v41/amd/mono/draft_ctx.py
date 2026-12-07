@@ -1,41 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DSpark draft's context step and glue with fewer launches (`dspark.py`
-calls it).
+"""Fused kernels for the DSpark draft's context step and tail (`dspark.py`).
 
-Per draft step the three draft layers write the step's context rows (the
-target's last verify rows) into their SWA caches: each layer projects the same
-`main_x` with its `fused_wqa_wkv` (the q half of the output is discarded),
-norms the kv half, and inserts it with RoPE and quantization. Run layer by
-layer, with `main_proj` and `main_norm` before, that is about 22 launches. Here
-
-* `main_norm` and the MXFP8 quantization of `main_x` are one kernel
-  (`norm_quant`) in the FULL graph's context step, whose output the layers'
-  GEMMs read as a `QuantizedActivation` (the quantization is that of
-  `mxfp8_e4m3_quantize` on the normed rows; the normed rows can differ from
-  `main_norm`'s in a rare last bf16 bit of the fp32 sum order); elsewhere
-  `main_x` is quantized once for the three layers (`shared_mxfp8_input`: the
-  same function on the same input);
-* the layers' kv columns are one GEMM on their weights' kv rows stacked
-  (`stacked_kv`; the layers' GEMM shape and config, so the same bits);
-* the per-layer insert is vLLM's own `_insert_context_kv`
-  (`fused_deepseek_v4_kv_rope_insert`, the KV half of the fused op);
-* on per-tensor fp8_e4m3 caches (`--kv-cache-dtype fp8_e4m3`) the kv_norm, RoPE
-  and insert of the three layers are one launch, `finish_plain`: the norm and
-  the RoPE keep the rounding points of the kernels they replace (bf16 norm
-  output, unrotated-pair fp32 RoPE with the insert op's multiply-adds,
-  unit-scale saturating e4m3), and the cache bytes agree but for a rare last
-  bit of the norm's fp32 sum order. fp8_ds_mla caches keep the per-layer path.
-
-After the last draft layer, the mHC post block, the hc collapse and the final
-RMSNorm are the one kernel `mhc_post_collapse_rms_norm_triton` that vLLM's own
-seam runs (about 7 launches of torch ops and a GEMM before). It keeps the
-expression order of aiter's fused post-pre kernel, so the head hidden can
-differ from the unfused chain in a last bf16 bit.
-
-The embedding of the block's tokens is `draft_embed.py`; its fallback is the
-target's fused lookup (`glue.fused_embedding`: one lookup kernel, this rank's
-vocab shard with zeros for the others, and the TP all-reduce).
+Provides `norm_quant` (main_norm + MXFP8 quantization), `stacked_kv` (the three
+layers' kv projections as one GEMM), `finish_plain` (kv_norm + RoPE + fp8_e4m3
+insert for three layers) and `tail` (mHC post + collapse + RMSNorm). Outputs
+match vLLM's path except for a rare last bf16 bit from fp32 sum order.
 """
 
 import torch
@@ -59,9 +29,8 @@ def shared_mxfp8_input(
     x: torch.Tensor,
     quantized: QuantizedActivation | None = None,
 ) -> torch.Tensor | QuantizedActivation:
-    """`x` quantized to MXFP8 once for `linears`, which all project it, when
-    each of them reads a quantized input as is; else `x` itself. `quantized`:
-    that quantization of `x` where the caller has it (`norm_quant`)."""
+    """`x` quantized to MXFP8 once for all `linears` when each takes a quantized
+    input, else `x`. `quantized`: an existing quantization of `x`."""
     if (
         not x.is_contiguous()
         or x.dim() != 2
@@ -82,9 +51,8 @@ def tail(
     res_mix: torch.Tensor,
     pre_mix: torch.Tensor,
 ) -> torch.Tensor:
-    """The head hidden after the last draft layer: its mHC post block applied
-    to `residual`, the streams collapsed with `pre_mix` and `norm` applied,
-    in one kernel."""
+    """The head hidden after the last draft layer: mHC post, hc collapse and
+    `norm` in one kernel."""
     _, normed = mhc_post_collapse_rms_norm_triton(
         residual, x, post_mix, res_mix, pre_mix, norm.weight, norm.variance_epsilon
     )
@@ -100,12 +68,8 @@ def _finish_row(
     row, qkv, qkv_stride, koff, norm_w, cache, page, slots, pos_ptr, cos_sin,
     block, eps,
 ):  # fmt: skip
-    """One context row of one layer: kv_norm (bf16), then RoPE of the last 64
-    columns in fp32 (GPT-J pairs, no bf16 rounding of the rotated pair) and the
-    unit-scale saturating e4m3 cast, stored as the row of the layer's plain
-    fp8_e4m3 SWA cache at its slot. The rounding points of the kernels it
-    replaces: vLLM's RMSNorm (bf16 out) and `fused_deepseek_v4_kv_rope_insert`
-    (the rotation's multiply-adds contracted as there)."""
+    """One context row of one layer: kv_norm, RoPE and unit-scale e4m3 insert.
+    Keeps the rounding points of RMSNorm and `fused_deepseek_v4_kv_rope_insert`."""
     slot = tl.load(slots + row)
     pair = tl.arange(0, 256)
     col = pair * 2
@@ -156,9 +120,8 @@ def _finish_plain_kernel(
 
 
 def _plain_layer(attn: nn.Module) -> bool:
-    """Whether `attn`'s SWA cache and KV norm are what `finish_plain` writes:
-    per-tensor fp8_e4m3 rows at unit scale. Checked at the first call (after
-    the weights and scales are loaded) and kept on the module."""
+    """Whether `attn`'s SWA cache is per-tensor fp8_e4m3 at unit scale (cached
+    on the module)."""
     ok = getattr(attn, "_draft_ctx_plain", None)
     if ok is None:
         if torch.cuda.is_current_stream_capturing():
@@ -184,11 +147,9 @@ def finish_plain(
     slot_mappings: list[torch.Tensor],
     koffs: list[int] | None = None,
 ) -> bool:
-    """The kv_norm + RoPE + e4m3 insert of the context rows of three draft
-    layers in one launch (the module docstring's kernel). `qr_kvs[i]` is layer
-    i's `fused_wqa_wkv` output, kv in its last 512 columns (or from column
-    `koffs[i]`). False, having done nothing, where the layers are not three
-    per-tensor fp8_e4m3 layers."""
+    """kv_norm + RoPE + e4m3 insert of the context rows of three draft layers in
+    one launch. `qr_kvs[i]` holds layer i's kv in its last 512 columns (or from
+    `koffs[i]`). Returns False, having done nothing, if not applicable."""
     if len(attns) != 3 or not all(_plain_layer(a) for a in attns):
         return False
     n = slot_mappings[0].shape[0]
@@ -231,9 +192,8 @@ def _norm_quant_kernel(
     x_ptr, w_ptr, h_ptr, xq_ptr, s_ptr, eps, TINY, FP8_MAX,
     K: tl.constexpr, GP: tl.constexpr,
 ):  # fmt: skip
-    """One row: RMSNorm (bf16 out, one rounding as the aiter kernel) into `h`,
-    then `_mxfp8_quant_triton_kernel`'s quantization of that bf16 row (the
-    scale of a 32-group puts its amax at the top of the e4m3 range)."""
+    """One row: RMSNorm (bf16) into `h`, then `_mxfp8_quant_triton_kernel`'s
+    quantization of that row."""
     row = tl.program_id(0)
     g = tl.arange(0, GP)[:, None]
     offs = g * 32 + tl.arange(0, 32)[None, :]
@@ -255,11 +215,8 @@ def _norm_quant_kernel(
 def norm_quant(
     norm: nn.Module, x: torch.Tensor, out: torch.Tensor
 ) -> QuantizedActivation | None:
-    """`out = norm(x)` and the MXFP8 quantization of `out` (the same bytes
-    `mxfp8_e4m3_quantize(out)` makes) in one kernel; None, having done nothing,
-    where this does not apply. `out` can differ from `norm(x)` in a rare last
-    bf16 bit (the order of the fp32 sum of squares); it feeds only the draft's
-    context KV."""
+    """`out = norm(x)` and `mxfp8_e4m3_quantize(out)` in one kernel, or None if
+    not applicable. `out` may differ from `norm(x)` in a rare last bf16 bit."""
     k = x.shape[-1]
     if (
         x.dim() != 2
@@ -304,14 +261,10 @@ def plain_layers(attns: list[nn.Module]) -> bool:
 
 
 def _kv_stack(linears: list[nn.Module]):
-    """The kv rows of the layers' fused wq_a|wkv weights and scales stacked
-    into one [N, K] weight, N the layers' own: 3 * 512 kv rows, then the first
-    layer's first rows as padding, so the GEMM is the shape AITER has tuned rows
-    for. None where the layers are not 32x32 block-scaled MXFP8 linears on
-    AITER's preshuffled-weight GEMM (`RocmDotScaledMxfp8LinearKernel`). The
-    (16, 16)-shuffled weight is [N / 16, 16 * K] row groups and the scales
-    [N / 32, K / 32] row blocks, so whole groups cut and stack as they are; built
-    at the first call outside a graph capture, rebuilt when a weight moved."""
+    """The layers' kv weight rows and scales stacked into one [N, K] weight of
+    the layers' own shape (3 * 512 kv rows, then padding), or None if the layers
+    are not preshuffled MXFP8 `RocmDotScaledMxfp8LinearKernel` linears. Cached;
+    rebuilt when a weight moves."""
     key = tuple(
         (m.weight_preshuffled.data_ptr(), m.weight_scale.data_ptr())
         if getattr(m, "weight_preshuffled", None) is not None
@@ -355,10 +308,8 @@ def _kv_stack(linears: list[nn.Module]):
 
 
 def stacked_kv(linears: list[nn.Module], x: QuantizedActivation) -> torch.Tensor | None:
-    """The kv columns of the layers' fused wq_a|wkv GEMMs for the quantized
-    input `x` as one GEMM: [rows, N], layer i's kv at columns 512 i, then
-    padding (the same GEMM as one layer's own, so the same bits); None where
-    the weights are not stackable."""
+    """The layers' kv projections of `x` as one GEMM ([rows, N], layer i's kv at
+    columns 512 * i), bit-identical to the per-layer GEMMs; None if not stackable."""
     from vllm.model_executor.kernels.linear.mxfp8.rocm_block32_gemm import (
         rocm_mxfp8_block32_gemm,
     )

@@ -44,14 +44,11 @@ PLAIN_ROW = 512  # a plain fp8 KV row (--kv-cache-dtype fp8_e4m3)
 # all, shows (vLLM's default scales are 1)
 KV_SCALE, Q_SCALE = 0.5, 0.25
 REPLAYS = 300
-# relative errors of the layer's parts that the whole-layer bounds cannot see
-# (`_check_layers`), 1.2-1.5x the largest seen on MI355X at TP2 / TP4 / TP8
-# the attention's share of the residual against bf16 dots: 3.3% seen with
-# fp8_ds_mla KV, 5.4% with plain fp8 rows, which round q and P to e4m3 (vLLM's
-# plain path, itself 5.3-5.5% from bf16 dots)
-ATTN_SHARE = 0.045
-ATTN_SHARE_PLAIN = 0.065
-SHARED_ONLY = 0.02  # the shared expert alone: 1.4% seen
+# bounds on the layer parts the whole-layer bounds cannot see (`_check_layers`),
+# 1.2-1.5x the largest error on MI355X
+ATTN_SHARE = 0.045  # the attention's share of the residual, against bf16 dots
+ATTN_SHARE_PLAIN = 0.065  # over plain fp8 rows, which round q and P to e4m3
+SHARED_ONLY = 0.02  # the shared expert alone
 HC = 4
 
 
@@ -569,9 +566,8 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         swa_ref = s["swa_cache"].clone()
         # the step's rows are new: the reference's insert changed the cache
         assert not torch.equal(swa_pre.view(torch.uint8), swa_ref.view(torch.uint8))
-        # vLLM's attention, then, over plain rows, with bf16 dots where vLLM's
-        # plain path runs fp8 ones: the reference of the attention's share
-        # below (this rank's wo_b output of each)
+        # this rank's wo_b output of vLLM's attention and, over plain rows, of
+        # the same with bf16 dots: the reference of the attention's share below
         parts = []
         for dots in ("fp8", "bf16") if plain_fp8_kv else (None,):
             attn = torch.empty(M, H, HEAD_DIM, dtype=bf, device=device)
@@ -654,10 +650,8 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 got[:M].view_as(want), want, rtol=1e-4, atol=1e-5
             )
         same_in = moe_out(normed)
-        # The attention's own share of the residual (its output, mixed in by
-        # post), which is about 12% of it: a key or head missed, a scale off
-        # by a few percent hides in the 1% below. Against bf16 dots it is off
-        # by the kernels' own rounding (fp8_ds_mla: 3.3%).
+        # the attention's own share of the residual, against bf16 dots: its
+        # errors hide in the 1% bound below
         r0 = seam("ffn", res, torch.zeros_like(a), post, comb, attn_pre)[0].float()
         res_hi = seam("ffn", res, a_hi, post, comb, attn_pre)[0].float()
         share = _rel(o[1].float() - r0, res_hi - r0)
@@ -696,10 +690,8 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         torch.testing.assert_close(normed, xf, rtol=2**-7, atol=1e-6)
         # TODO: back to 0.9999 / 0.015 with the one above (ROCm/aiter#6548)
         assert _cos(f[0], out) > 0.9998 and _rel(f[0], out) < 0.02, tag
-        # The shared expert alone, the routed experts' output scaled to
-        # nothing (their down-projection scales at 2^-37) on both paths: it is
-        # under a tenth of the MoE's output, so a shared expert or its sum off
-        # by a few percent hides in the 2% above.
+        # the shared expert alone (routed down-projection scales at 2^-37 on
+        # both paths): its errors hide in the 2% bound above
         routed_scales = [
             t
             for name, t in moe.experts.named_parameters()

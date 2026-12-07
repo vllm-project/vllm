@@ -58,21 +58,8 @@ def polled_tile(tile_first, tiles, j):
 
 
 def down_y(tp, tokens, experts):
-    """Whether a build's down stage runs by queue units (`moe.run_down_y`): the
-    MID rows and each pick's bf16 contribution as tagged pairs, units of (slot,
-    hidden block) from a queue, no UGF flags. gfx950 only (the gfx942 stages
-    keep their contributions in LDS). By the layer bench's (graph of 16 layers, merged
-    K2 + K1 launches and tuned paths of the integrated tree) result, us a
-    layer, down_y on against off:
-      target  TP2: every width -1..-7% (measured before the tuned TP4 / TP8 paths)
-              TP4: 6 rows -4.8, 12 -2.4, 18 -0.4, 24 +-0.5, 30 +0.6..+3.4,
-                   36 -0.3..+1.2, 48 +4.3..+5.6 (on the tuned paths the gain is
-                   gone above 24 rows)
-              TP8: 6 rows -1.7, 12 rows -0.9 (plain) / +0.5 (merged), 24 rows +1.7
-      draft (128 experts)  TP2: -2..-5% to 20 rows, 40 rows +-0.1%
-              TP4: 5 / 10 / 20 / 40 rows -2.7 / -2.1 / -0.2 / +0.1 us
-              TP8: 5 rows +5%, 20 rows +1%, 40 rows +3% (before the tuned paths)
-      draft on the tuned paths  TP8: 5 / 10 / 20 rows +2.4 / -2.2 / +0.6 us"""
+    """Whether a build's down stage runs by queue units (`moe.run_down_y`):
+    MID and each pick's contribution as tagged pairs, no UGF flags. gfx950 only."""
     if GFX942:
         return False
     if experts > 128:

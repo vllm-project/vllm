@@ -396,9 +396,8 @@ def stage_qkv(c, t):
     code = mx_code(butterfly(amax, (1, 2), fx.max))
     mul = mx_mul(code)
     if const_expr(c.get("qx", False)):
-        # the 4 neighbouring groups' codes as one dword of row-major E8M0 bytes
-        # (QX8B), lane 16 j of each 16-lane row storing it: vLLM's indexer
-        # wq_b reads QX8 / QX8B as its input, so it need not quantize qr again
+        # 4 groups' E8M0 codes as one dword (QX8B), the scales of the indexer's
+        # MXFP8 input
         word = butterfly(code << (((tt >> 2) & 3) * 8), (4, 8))
         if mine & (tt * 8 < Q_RANK) & ((tt & 15) == 0):
             bo.buffer_store(

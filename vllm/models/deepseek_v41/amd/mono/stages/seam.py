@@ -70,8 +70,7 @@ LOG2E = 1.0 / math.log(2.0)
 COLS = 32  # hidden columns a slice task
 SLICES = HIDDEN // COLS  # 160
 KT = HC * COLS  # projection columns a slice task
-RL_STRIDE = KT + 1  # an LDS row of `rl` / `fl`: odd, so the 16 tokens (rows) one MFMA
-# operand load reads fall in 16 banks, not one
+RL_STRIDE = KT + 1  # odd LDS row stride of `rl` / `fl`: no bank conflicts
 PART = MIX + 1  # a slice's partials a token: the mixes, then the sum of squares
 GATE_BLOCK = 8  # slices a gate thread sums
 
@@ -138,8 +137,7 @@ def slice_input(c, task, idx):
 
 
 def rl_row(c, t):
-    """Offset of row t of the LDS `rl` (`[token][KT]`) or `fl` (`[mix][KT]`):
-    rows `c["rls"]` floats apart (gfx950 TP4 / TP8: RL_STRIDE, else KT)."""
+    """Offset of row t of the LDS `rl` or `fl` (row stride `c["rls"]`)."""
     return t * c.get("rls", KT)
 
 
@@ -303,10 +301,8 @@ def stage_reduce_slice(c, task, reduce=True):
         e = fx.min(tid + THREADS * i, MIX * KT - 1)
         j, o = e // KT, (e % KT) // COLS
         fs.append(ld_f32(a["hc_fn"], j * K_MIX + o * HIDDEN + c0 + e % COLS))
-    # the fn weights as the original's two bf16 MFMAs take them: hi = bf16(fn),
-    # lo = bf16(fn - hi), their sum exact in fp32. K2 (TP4 / TP8): staged while
-    # the TP partials are in flight; K1 has no wait for them and takes them
-    # after the layer input.
+    # the fn weights as bf16 hi + lo (exact sum in fp32); with `early_fl`
+    # staged while the TP partials are in flight
     early = reduce and c.get("early_fl", False)
     if const_expr(early):
         stage_fl(c, fs)

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ROCm model state of DeepSeek-V4.1: `DeepseekV41ModelState` plus the gfx950
---monokernel step glue, the SWA metadata of all groups in one launch
-(`mono/swa_group_meta.py`) and the fused LM head and sampler (`mono/lm_head`).
-Off gfx950, or without --monokernel, every override defers to the parent.
+"""ROCm model state of DeepSeek-V4.1: the gfx950 --monokernel step glue (fused
+SWA metadata, fused LM head and sampler). Otherwise every override defers to the
+parent.
 """
 
 from typing import Any
@@ -80,9 +79,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             )
 
     def _upload_replay_start(self, values: Any, num_reqs: int) -> Any:
-        # No request replays (every decode step): skip the host-to-device copy.
-        # The replay layers read the returned tensor only on a replay batch,
-        # which a step without replaying request does not make.
+        # No replaying request: skip the host-to-device copy (unread then).
         if step_glue_on() and not values.any():
             if self._zero_replay_start is None:
                 self._zero_replay_start = torch.zeros_like(self._replay_start)
@@ -146,9 +143,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         ):
             return "PP/DP/PCP/DCP"
         if par.enable_batch_sharded_sampling:
-            # the runner samples batch-sharded logits itself (it never calls
-            # compute_sample_logits) and asserts that a custom rejection
-            # sampler is not handed sharded draft logits
+            # the runner samples these without compute_sample_logits
             return "batch-sharded sampling"
         if getattr(cfg, "watermark_config", None) is not None:
             return "watermarking"

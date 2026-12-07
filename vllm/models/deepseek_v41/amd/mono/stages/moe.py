@@ -242,9 +242,8 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         "dq": TAGS // 2,
     }
     if rs.down_y:
-        # down by queue units (`run_down_y`): the unit queue, each pick's bf16
-        # contribution [pick][HIDDEN] and the shared expert's rows
-        # [task][token][16] as tagged pairs
+        # down by queue units: the unit queue, DY [pick][HIDDEN] and SDO
+        # [task][token][16] (tagged pairs)
         pairs["dnq"] = TAGS // 2
         pairs["dy"] = rs.picks * HIDDEN // 2
         pairs["sdo"] = DOWN_TASKS * tokens * ROWS // 2
@@ -1267,8 +1266,7 @@ def ug_epilogue(c, part0, idx, first, count):
             # 4 threads' bytes -> one word
             word = fp8_pack4(q8, *nb)
             if const_expr(rs.down_y):
-                # tagged pairs: a down unit polls its slot's rows themselves
-                # (`run_down_y`), no flag and no store drain before one
+                # tagged pairs: the down unit polls the rows, no flag (`run_down_y`)
                 if (umod(i, 4, tuned) == 0) & (t < count):
                     at = row * d.mid_words + part * 8 + udiv(i, 4, tuned)
                     c["put_words"](c["mid"], at, [word])
@@ -2336,20 +2334,13 @@ def contrib_load_942(c, j, pick, r):
 
 
 # ------------------------------------------------------- down by queue units
-# (`RouteShape.down_y`; the scheme of ROCm/ATOM 0d1da623 kernels/moe.py
-# `run_down_y`, MIT): MID as tagged pairs, the down in queue units of (slot of
-# U, block of hidden rows), each waiting on its own slot's MID rows only, each
-# pick's bf16 contribution as tagged pairs (DY), then a combine that polls
-# them. vLLM's arithmetic: bf16(v w) per pick, summed in top-k order with a
-# bf16 rounding at every add, then the shared expert's row, one more.
-# The shared expert's down projection is a queue unit as well
-# (`shared_down_unit`), its intermediate tile loaded once; where the rank's
-# share is narrow (`shared_down_wide`) 256 rows a unit, the queue's first.
+# (`RouteShape.down_y`; adapted from ROCm/ATOM 0d1da623 kernels/moe.py
+# `run_down_y`, MIT): MID and each pick's bf16 contribution (DY) as tagged
+# pairs; queue units of (slot, hidden block) and the shared expert's down.
 SHARED_DOWN_TASKS_TILE = 16
 SHARED_DOWN_TASKS = 2
 SHARED_DOWN_AHEAD = 4
-# a shared expert share a rank narrower than this: its 2-task units' fixed cost
-# outweighs their bytes (the down there is bound by hand-off latency)
+# shared expert shares a rank narrower than this run as wide units
 SHARED_DOWN_WIDE_BELOW = 512
 # a routed unit's weight tiles a wave holds (a 16-row task's K steps each)
 DOWN_Y_WAVE_TILES = 20
@@ -2443,13 +2434,8 @@ def take_down_rank_unit(c):
 
 @traced
 def run_down_y(c, tasks, unit):
-    """Down by queue units: every unit from the launch's queue (DNQ) -- each
-    slot's (slot, hidden block) units (`down_y_unit`) and the shared expert's
-    (`shared_down_unit`), in `down_y_run`'s order -- by the CTAs as they reach
-    down, so a CTA whose ug ended last finds the queue empty, from `unit` (this
-    CTA's first take, `take_down_rank_unit`); then the combine of this CTA's
-    `tasks` (`down_y_combine`). A unit's next is taken after it: one taken
-    ahead let the first CTAs to arrive claim two units each and the last none."""
+    """Down units from the launch's queue (DNQ), starting at `unit` (this
+    CTA's first take), then the combine of this CTA's `tasks` (`down_y_combine`)."""
     blocks = down_y_unit_blocks(c["d"])
     rs, tab = c["rs"], c["tab"]
     n_union = rs.n_union(tab, c["S"])
@@ -2470,10 +2456,8 @@ def run_down_y(c, tasks, unit):
 
 @traced
 def down_y_run(c, unit, sl, routed, shared):
-    """Unit `unit` of `run_down_y`: with wide shared units
-    (`shared_down_wide`) the shared expert's `shared` first (from the CTAs
-    that reach down first, while the slots' MID is still being written), then
-    the slots' `routed`; else the slots' first."""
+    """Unit `unit` of `run_down_y`: the shared expert's units first when wide
+    (`shared_down_wide`), else the slots' units first."""
     if const_expr(shared_down_wide(c["rs"])):
         if unit < shared:
             shared_down_unit(c, unit)
@@ -2488,17 +2472,10 @@ def down_y_run(c, unit, sl, routed, shared):
 
 @traced
 def down_y_unit(c, unit, sl):
-    """Down unit `unit` (slot `unit // down_y_unit_blocks` of U, a hidden
-    block): a wave its `down_y_wave_tasks` adjacent 16-row tasks -- the slot's
-    MID rows polled into LDS (`load_mid_rows`: tagged, no flag), the poll's
-    first pass issued before the scale blocks and every task's weights and
-    checked after them -- the chains over K, then each pick's contribution
-    bf16(v w) to DY as tagged pairs (`down_store_y`).
-
-    vmcnt counts loads and stores in issue order: a poll issued behind the
-    weights waits for them, and a weight wait issued behind a task's DY stores
-    waits for their acks (-16 us/step in ROCm/ATOM only with all three orders of
-    this and `shared_down_unit`, none alone)."""
+    """Down unit `unit` (slot `unit // down_y_unit_blocks`, a hidden block):
+    the slot's MID rows polled into LDS, each wave's tasks, then bf16(v w) to DY.
+    vmcnt counts in issue order: the poll's first pass goes before the weight
+    loads, and the DY stores after every task's chains."""
     tab, d, a, rs = c["tab"], c["d"], c["args"], c["rs"]
     n_tasks, blocks = down_y_wave_tasks(d), down_y_unit_blocks(d)
     task0 = (unit % blocks * WAVES + c["wave"]) * n_tasks
@@ -2546,13 +2523,9 @@ def down_y_unit(c, unit, sl):
 
 @traced
 def load_mid_rows(c, first, count, between=None):
-    """The MID rows of a slot's picks first .. first + count into LDS rows 0 ..
-    of `dml` / `dmsl` at the `lds_row` stride: what ug wrote, polled (tagged
-    pairs) -- a row's words of the real width (two a spec) and its real
-    groups' codes (`mid_code_index` puts a padding group's among them) -- and
-    the padding to `inter` (ug writes none) zeroed: a zero weight does not mask
-    a NaN byte. `between`: loads issued after the poll's first pass and before
-    its check (`Mailbox.poll`), their values returned."""
+    """The MID rows of picks first .. first + count polled into LDS `dml` /
+    `dmsl`, the padding to `inter` zeroed (a zero weight does not mask a NaN).
+    `between`: loads issued after the poll's first pass (`Mailbox.poll`)."""
     d, tid = c["d"], c["tid"]
     words, real_words = d.mid_words, d.inter_real // 4
     groups, steps = d.inter // 32, d.inter // 128
@@ -2607,9 +2580,7 @@ def load_mid_rows(c, first, count, between=None):
 
 
 def mid_lds_operands(c, count, nst):
-    """`mid_operands`' B operands of the picks in LDS (`load_mid_rows`): column
-    lane % 16 the pick (past the slot's, the last), each K step's two 16-byte
-    halves and its group's code (`mid_code_index`' order)."""
+    """`mid_operands`' B operands from the picks in LDS (`load_mid_rows`)."""
     lane, d = c["lane"], c["d"]
     j = lane // 16
     row = fx.min(lane % 16, count - 1)
@@ -2650,14 +2621,9 @@ def down_store_y(c, accs, task, first, count):
 
 @traced
 def shared_down_unit(c, k):
-    """Down tasks `shared_down_tasks` k .. of the shared expert's down
-    projection (its MXFP8 intermediate, `load_smid_tile`) for every token, bf16
-    -> SDO `[task][token][16 rows]` as tagged pairs, the intermediate loaded once
-    for them. Every task's weights in flight first; wide units
-    (`shared_down_wide`) `SHARED_DOWN_AHEAD` tasks' at a time, the next issued
-    before this one's MFMAs. A task's SDO word is held and stored at the unit's
-    end: a later task's weight wait would else wait for its store's ack (vmcnt
-    counts in issue order; `down_y_unit`)."""
+    """The shared expert's down tasks `shared_down_tasks` k .. for every token,
+    bf16 -> SDO as tagged pairs. The SDO stores are held to the unit's end, so
+    no weight wait waits for their acks (vmcnt counts in issue order)."""
     s, tid, red, d = c["S"], c["tid"], c["red"], c["d"]
     a = c["args"]
     per = shared_down_tasks(c["rs"])
@@ -2694,11 +2660,9 @@ def shared_down_unit(c, k):
 
 @traced
 def down_y_combine(c, tasks, idx):
-    """`run_down_y`'s combine, pair `idx`: rows 2 rp, 2 rp + 1 of one of this
-    CTA's `tasks` for one token, its top-k picks' contributions polled from DY
-    and summed in top-k order with a bf16 rounding at every add, then the shared
-    expert's (SDO), one more, pushed to every rank -- `down_combine`'s
-    arithmetic."""
+    """`run_down_y`'s combine, pair `idx`: DY summed in top-k order with a bf16
+    rounding at every add, then SDO, pushed to every rank (`down_combine`'s
+    arithmetic)."""
     s = c["S"]
     topk = c["rs"].topk
     per_task = s * (ROWS // 2)
@@ -2852,9 +2816,7 @@ def stage_lds(s, rs):
         "down": wsl + shared_xl + shared_xsl + contrib + 2 * s * ROWS,
     }
     if rs.down_y:
-        # down by queue units (`run_down_y`): the waves' scale blocks, the
-        # shared expert's intermediate tile (`load_smid_tile`), and a slot's
-        # MID rows and codes (`load_mid_rows`), one unit at a time
+        # down by queue units: scale blocks, shared tile, a slot's MID rows
         dml = TILE * lds_row(d.mid_words)
         dmsl = TILE * lds_row(d.inter // 32)
         base = wsl + shared_xl + shared_xsl

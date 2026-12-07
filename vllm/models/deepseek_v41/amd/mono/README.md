@@ -53,8 +53,7 @@ new, reading vLLM's KV records and weights as loaded.
         attention front (attention/front.py): wqkv, q / kv norms + KV insert,
         wq_b + RoPE -> Q
     K2  attention back (attention/back.py): split attention, combine + inverse
-        RoPE (a window-only layer on TP4 / TP8, whose keys fit one split chunk,
-        merges, applies the sink and quantizes in the split unit itself:
+        RoPE (a window-only layer on TP4 / TP8 finishes in the split unit:
         `fuse_finish`), wo_a, wo_b; the bf16 wo_b partial pushed to every rank
         FFN seam: reduce (the ranks' partials summed in rank order, fp32 ->
         bf16: the attention output), slice, gate, norm -> the MoE input (a
@@ -72,9 +71,7 @@ A layer's K2 and the next layer's K1 run as one launch (`layer.build_mono_k2k1`)
 at every step width of 1..8 requests (6 rows a request, 5 for the draft's
 layers; `mono_decode.MERGE_WIDTHS`, TP4 and TP8): the K2 body without its
 reduce stage, then the K1 body, whose seam slice takes the MoE's partials
-straight from the peers. The target layers take the tuned paths
-(`layer.TUNED_RATIOS`) at TP2 (ratio 2), TP4 and TP8, which are bit-exact
-against the generic ones. The FP4 groups an ug task takes are per TP size and
+straight from the peers. The FP4 groups an ug task takes are per TP size and
 step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
 (`moe.run_down_y`, `moe_plan.down_y` by TP size and width).
 
@@ -89,10 +86,9 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   flags, at device scope. The tag is the launch pair's epoch (K1 `2e + 1`,
   K2 or the FFN launch `2e + 2`), a device word their CTA 0 moves on once every
   CTA has marked the launch done: no clearing between steps, no host step hook, every argument
-  a fixed device pointer (graph-safe). K2 reads the epoch after its first split
-  loads are out (`split_head` / `split_rows`: a vLLM-written key table, q, the key rows) and marks
-  it done after the attention back stage: its first loads do not wait on the epoch /
-  peers round trip or on the mark store's ack.
+  a fixed device pointer (graph-safe). K2 issues its first split loads
+  (`split_head` / `split_rows`) before it reads the epoch, and marks the launch
+  done after the attention back stage.
 - Across ranks: one symmetric uncached buffer a rank (aiter `UncachedIpcHeap`),
   every rank holding every peer's address; pushes are system-scope stores of
   (value, tag) pairs. Every rank runs the same launches, so the epochs agree;
@@ -103,18 +99,17 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
 
 - `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded
   in one Triton launch (each rank's lm_head shard, the bias of the previous
-  token, a cross-rank argmax by tagged words in peer memory; no logits
-  all-gather). Probabilistic drafts keep `ops/fused_markov.py`: the rejection
-  sampler reads the full-vocabulary draft logits on every rank.
+  token, a cross-rank argmax by tagged words in peer memory). Probabilistic
+  drafts keep `ops/fused_markov.py`.
 - `draft_embed.py`: the block's embedding as one launch that reads each token's
-  row from the owner rank's copy of its vocab shard in peer memory (no TP
-  all-reduce, no flags), writing the rows and the hc_mult streams. Where it
-  does not apply, the draft takes the target's lookup (`glue.fused_embedding`).
+  row from the owner rank's vocab shard in peer memory, writing the rows and
+  the hc_mult streams. Where it does not apply, the draft takes the target's
+  lookup (`glue.fused_embedding`).
 - `draft_ctx.py`: `main_norm` and the MXFP8 quantization of `main_x` in one
-  kernel (the FULL graph's context step; elsewhere `main_x` is quantized once
-  for the three layers), the three layers' kv columns as one GEMM on stacked
-  weights, kv_norm + RoPE + insert of the three layers in one launch on fp8_e4m3 caches, and mHC
-  post + collapse + final norm as one kernel.
+  kernel (the FULL graph's context step), the three layers' kv columns as one
+  GEMM on stacked weights, kv_norm + RoPE + insert of the three layers in one
+  launch on fp8_e4m3 caches, and mHC post + collapse + final norm as one
+  kernel.
 
 ## Numerics (the vLLM path each stage reproduces)
 
@@ -125,16 +120,16 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   row-major e4m3 [N, K] with [N/32, K/32] E8M0 scales (one shared copy); KV
   records as vLLM's insert writes them (dims 0..447 e4m3 with a UE8M0 per 64,
   RoPE dims bf16, 584 B), or plain fp8 rows (below); keys = the sliding window
-  plus the top-k compressed rows, softmax in base 2 with the attention sink folded in.
+  plus the top-k compressed rows, softmax in base 2 with the attention sink
+  folded in.
 - Attention over plain fp8 rows: rows and q as vLLM's full-cache insert writes
   them (all 512 dims e4m3 under the per-tensor KV / q scales, RoPE in fp32 with
   no bf16 rounding before the quant); the split runs fp8 MFMAs throughout like
   aiter's Gluon `sparse_mla_fp8` (e4m3 q x keys, P scaled by 2^log2(448) to
   e4m3, P x values), each 128-key step one 16x16x128 scaled MFMA. A split
   knows its chunk's exact max before the exponent, so P has no lazy-rescale
-  headroom to leave. The merged launch, the tuned builds, the fused window
-  split (`fuse_finish`, which applies the KV scale as the combine does) and the
-  loads ahead of the epoch (`split_head` / `split_rows`) take plain rows too.
+  headroom to leave. The merged launch, the tuned builds, `fuse_finish` and
+  `split_head` / `split_rows` take plain rows too.
 - MoE: vLLM's router (bf16 gate GEMV, f32 logits, `topk_hash_softplus_sqrt`)
   and AITER a8w4 `fused_moe` (interleaved gate / up, swiglu limit 10, weights
   in aiter's (16, 16) shuffle and `shuffle_scale` order); the shared expert as
@@ -157,8 +152,7 @@ these to the model state's methods. Off gfx950, or without `--monokernel`,
 every override defers to the parent.
 
 - `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
-  one launch (`swa_group_meta.py`) and makes the builders' own launches of those
-  groups return.
+  one launch (`swa_group_meta.py`) in place of the builders' own launches.
 - `custom_sampler` / `compute_sample_logits`: the fused LM head. On a decode
   step it runs vLLM's local-shard GEMM, `lm_head/kernels.local_pick` (greedy
   pick, vLLM's keyed Gumbel draw, or R draws for the top-p rejection test), one
@@ -170,5 +164,5 @@ every override defers to the parent.
   NaN counting, adaptive verification or FLy. Greedy ids equal vLLM's sampler;
   temperature rows reproduce `gumbel_sample`'s noise.
 - `glue.py`: the Engram masks, the aux-layer hidden-state means and the
-  embedding gather as fewer launches (`amd/model.py`). An aux state that an
-  amd_kernels mHC seam already emitted as a mean (`akr_mhc`) is kept as it is.
+  embedding gather as fewer launches (`amd/model.py`); an aux state that an
+  amd_kernels mHC seam already emitted as a mean is kept as it is.

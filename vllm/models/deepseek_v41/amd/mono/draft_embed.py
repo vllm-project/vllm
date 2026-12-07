@@ -2,23 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The DSpark draft's token embedding in one launch, without a TP all-reduce.
 
-vLLM looks the block's tokens up in this rank's vocab shard (zeros for the
-other ranks' tokens), all-reduces the [T, hidden] rows over the TP group, and
-copies them into the hc_mult streams the draft's first layer takes: about 6
-launches.
-
-The embedding is a table that does not change while serving, so each rank keeps
-a copy of its vocab shard in peer memory (`PeerBuffer`) and every rank reads the
-rows it needs straight from the owner's copy, writing the [T, hidden] rows and
-the [T, hc, hidden] streams. No rank waits for another: no flags, no epoch, one
-read hop.
-
-The rows are the same bits as the all-reduce's (a row plus zeros). A token
-outside the vocabulary is zeros, as in vLLM's masked lookup. The copy is made at
-the first call (outside a CUDA graph capture, on every rank at the same point:
-the handshake is collective) and is kept on the embedding module, so a target
-model that aliases it shares it; a weight that changed afterwards makes the
-step take vLLM's lookup.
+Each rank keeps its vocab shard in peer memory and reads rows from the owner's
+copy; results are bit-identical to vLLM's masked lookup plus all-reduce.
 """
 
 import torch
@@ -143,8 +128,8 @@ class DraftEmbedGather:
 
 
 def _why_not(embed_tokens, input_ids: torch.Tensor) -> str | None:
-    """Why this embedding takes vLLM's lookup, or None. Reads only what every
-    TP rank holds alike."""
+    """Why this embedding takes vLLM's lookup, or None. Must agree on every TP
+    rank."""
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
     )
@@ -174,10 +159,8 @@ def _why_not(embed_tokens, input_ids: torch.Tensor) -> str | None:
 
 
 def _gather_of(embed_tokens, input_ids: torch.Tensor) -> DraftEmbedGather | None:
-    """The embedding's gather (built at the first call, outside a CUDA graph
-    capture, on every rank at the same point; kept on the embedding, so the
-    target and the draft that alias it share one copy), or None where vLLM's
-    lookup must run (`_why_not`, a weight that changed)."""
+    """The embedding's cached gather, or None where vLLM's lookup must run.
+    Built on first call outside graph capture, collectively on every rank."""
     why = _why_not(embed_tokens, input_ids)
     if why is not None:
         logger.debug_once("DSpark embedding gather off for a step: %s", why)
@@ -217,7 +200,7 @@ def _gather_of(embed_tokens, input_ids: torch.Tensor) -> DraftEmbedGather | None
 def embed_expanded(
     model, input_ids: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """`(embed_tokens(input_ids), the same rows repeated hc_mult times)` by the
-    gather launch, or None where vLLM's path must run."""
+    """`(embed_tokens(input_ids), rows repeated hc_mult times)`, or None where
+    vLLM's path must run."""
     gather = _gather_of(model.embed_tokens, input_ids)
     return None if gather is None else gather.launch(input_ids, model.hc_mult)

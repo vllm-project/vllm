@@ -1,40 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernels of the fused LM head / sampling / verify path of the
-DeepSeek-V4.1 mono decode (PLAN_V2 M8, G3).
+DeepSeek-V4.1 mono decode.
 
-The vocabulary is sharded over the TP ranks. Instead of all-gathering the
-logits ([rows, 129280] bf16) and running vLLM's logits-stats, rejection and
-resample kernels, each rank reduces its own [rows, V / tp] logits to a few
-words a row (`local_pick`), the ranks exchange those words (one tiny
-all-gather), and one kernel per step (`verify`) reduces them across ranks and
-verifies the drafts of every request.
-
-Each (row, column split of the shard) is one program, so a 16160-column shard
-row is read by 8 programs at once; the partials (one per split) are reduced
-by `verify` together with the ranks', all in one 2D tile. Per partial, the
-words (`W = 4 + 3 R`, int32 holding fp32 bit patterns) are
-
-    0 m      max of z = logit / T over the split          (top-p rows)
-    1 s      sum exp(z - m) over the split                (top-p rows)
-    2 l_max  largest logit of the split
-    3 id     its id (lowest on ties)
-    4 + 3 r  score_r, id_r, logit_r of the split's best token of the r-th
-             Gumbel race z + g_r (r = 0 is the row's draw; r > 0 only for
-             top-p rows)
-
-The Gumbel noise is vLLM's own (`murmur3_uniform32` keyed (request seed,
-position of the row, global token id)), so a temperature row's draw equals
-`gumbel_sample`'s on the same logits. Race r > 0 salts the seed with
-`spec_step_seed(seed, r)`.
-
-Top-p rows (nucleus sampling by rejection): the R races give R independent
-draws y_r of softmax(z). A draw is inside the nucleus iff the probability
-mass of the tokens with a larger logit is below top_p; the first draw inside
-is a sample of the nucleus distribution (rejection sampling of p restricted
-to the nucleus). If none of the R draws is inside, the greedy token is taken
-(probability (1 - top_p) ** R at most). `mass` computes that mass per draw
-over the shard.
+`local_pick` reduces each (row, split) of a rank's vocab shard to W = 4 + 3 R int32
+words: max z = logit / T, sum exp(z - max), max logit, its id, then score, id and
+logit of the split's winner of each Gumbel race r. After an all-gather, `verify`
+reduces them across ranks and verifies the drafts. The Gumbel noise is vLLM's
+(`murmur3_uniform32`), so a temperature row's draw equals `gumbel_sample`'s. Top-p
+rows sample the nucleus by rejection over R races (`mass`), else take the greedy id.
 """
 
 import functools
@@ -58,9 +32,8 @@ _NEG_INF = tl.constexpr(float("-inf"))
 
 
 class StopIds:
-    """The per-request stop tokens that min_tokens masks (vLLM's
-    LogitBiasState: [reqs, 128] ids, their counts, the lengths below which
-    they are masked). `width` is the ids a row compares against."""
+    """Per-request stop token ids that min_tokens masks (from LogitBiasState).
+    `width` is the number of ids a row compares against."""
 
     def __init__(self, ids, num, min_lens, width: int) -> None:
         self.ids, self.num, self.min_lens = ids, num, min_lens
@@ -84,8 +57,8 @@ def _launch(kernel, grid, warmup: bool):
 @triton.jit
 def _stop_ids(stop_ids_ptr, stop_stride, num_stop_ptr, min_lens_ptr, req_state, pos,
               STOP_N: tl.constexpr):  # fmt: skip
-    """The token ids of the row's request that min_tokens masks at this
-    position (-1 when none): as vLLM's `_bias_kernel` applies them."""
+    """Stop ids min_tokens masks at this position (-1 when none), as
+    `_bias_kernel`."""
     num_stop = tl.load(num_stop_ptr + req_state)
     min_len = tl.load(min_lens_ptr + req_state)
     on = (num_stop > 0) & (pos + 1 < min_len)
@@ -483,10 +456,8 @@ def _verify_kernel(
     TOPP: tl.constexpr,
     SYNTHETIC: tl.constexpr,
 ):
-    """Per request: the picks of all its rows at once from the gathered
-    partials of the ranks, then, in order, verification by match (or by the
-    synthetic acceptance rates) of its drafts: the sampled tokens, num_sampled
-    and num_rejected."""
+    """Per request: the picks of its rows from the gathered partials, then
+    in-order verification of its drafts (by match or synthetic rates)."""
     req = tl.program_id(0)
     req_state = tl.load(idx_mapping_ptr + req).to(tl.int64)
     start = tl.load(cu_num_logits_ptr + req)

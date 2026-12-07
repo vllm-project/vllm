@@ -1,48 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DSpark draft's greedy Markov chain, vocab-sharded across the TP ranks, in
-one launch.
+"""The DSpark draft's greedy Markov chain, vocab-sharded across TP ranks, in one
+launch.
 
-vLLM's greedy draft all-gathers the draft head's base logits of the block's
-positions over the whole vocabulary and then, position by position, adds the
-Markov bias of the previous token and takes the argmax: about 9 kernels a
-position, each over the whole 129280-token vocabulary on every rank (`markov_w2`
-alone is 66 MB). Here every rank keeps its own vocab shard of the lm_head
-logits (no all-gather) and one persistent launch of `T` CTAs a rank runs the
-chain, each CTA owning a tile of the shard's ids::
+Each rank keeps its lm_head logit shard; per position every CTA computes
+`argmax(bf16(base[v] + bf16(W1[prev] . W2[v])))` over its tile and pushes a
+tagged (epoch, position) best word to every rank's peer mailbox, then polls for
+all `tp * T` words. All `T` CTAs must be co-resident; the poll is bounded so
+the GPU cannot hang. The bias may differ from vLLM's GEMV in a last bf16 bit.
 
-    x_j = argmax_v ( bf16( base_j[v] + bf16( W1[x_{j-1}] . W2[v] ) ) )
-
-(`x_{-1}`: the request's anchor token; the lowest id among equal maxima, NaN
-counted as -inf, as `greedy_argmax`). A position is one round: a CTA computes
-the bias of its tile for every request (one bf16 MFMA GEMM, fp32 accumulation,
-rounded to bf16 as vLLM's bias GEMV output) and its best (value, id); it pushes
-the best to every rank's mailbox as one tagged 8-byte word (the launch's epoch
-and the position as the tag, the bf16 value as an order-preserving 16-bit key,
-the id as 17 bits: the larger word is the better candidate, ties to the lower
-id); every CTA of every rank polls the `tp * T` words of each request in its own
-mailbox and reduces them to the same id, the next position's previous token. A
-word of an earlier launch never carries the current tag, so nothing is cleared.
-The epoch (a device word) moves on in the last CTA to finish, so a CUDA graph
-replays it unchanged, and every rank, running the same launches, agrees on the
-tags. A rank cannot write the next launch's words before its peers read this
-launch's: every position needs a word from every rank.
-
-All `T` CTAs must be resident at once (they wait for each other): `T <= the
-CUs`, one CTA a CU is enough. The poll is bounded: a launch that never gets its
-words (a rank that did not launch) returns garbage ids, so the GPU cannot hang
-forever.
-
-Numerics: the base logits are the lm_head shard's GEMM output, the same bits as
-the slice of vLLM's all-gathered logits. The bias is a sum of 256 exact bf16
-products in fp32 rounded to bf16, as vLLM's bias GEMV, in another summation
-order, so a bias can differ in its last bf16 bit and two candidates within that
-rounding can be ordered differently (as in `ops/fused_markov.py`). The draft
-only proposes: the target verifies every token.
-
-The design follows ATOM's DSpark draft head (ROCm/ATOM
-`atom/models/deepseek_v41/mono/kernels/draft_head.py`, MIT); this is an
-independent Triton implementation, and no ATOM code is used.
+The design follows ATOM's DSpark draft head (ROCm/ATOM, MIT); this is an
+independent Triton implementation and no ATOM code is used.
 """
 
 import torch
@@ -60,7 +28,7 @@ _WORDS_PER_REQUEST = 512
 MAX_CTAS = 128
 # Token ids of a tile of a CTA (a CTA runs `sub` of them in turn).
 TILE = 256
-# Polls of a position before the launch gives up (about a second).
+# Polls of a position before the launch gives up.
 _MAX_POLLS = 1 << 22
 NUM_WARPS = 8
 
@@ -70,11 +38,8 @@ MAX_PEERS = 8
 
 @triton.jit
 def push_to_peers(p0, p1, p2, p3, p4, p5, p6, p7, TP: tl.constexpr, at, value, mask):
-    """Store the 1-D `value` at word offsets `at` (where `mask`) of each of the
-    TP ranks' mailboxes (base addresses p0 .. p7, kernel arguments: a loaded
-    address is a dependent memory load) with one store instruction: a
-    write-through store to another GPU is waited for before the next
-    instruction, so a store a peer in turn costs TP acknowledgements."""
+    """Store `value` at word offsets `at` (where `mask`) of every TP rank's
+    mailbox (base addresses p0 .. p7) with one write-through store."""
     peer = tl.arange(0, TP)
     base = tl.zeros([TP], dtype=tl.int64) + p0
     if TP > 1:
@@ -112,8 +77,7 @@ def _order_key(value):
 
 @triton.jit
 def _tile_best(acc, base, gid, vmask):
-    """The best (key, inverted id) word of each request lane over a tile:
-    `acc` the fp32 bias sums [TILE, 16], `base` the bf16 base logits."""
+    """The best (key, inverted id) word of each request lane over a tile."""
     bias = acc.to(tl.bfloat16).to(tl.float32)
     # vLLM adds the two bf16 tensors: fp32 sum, one rounding to bf16
     logits = (base.to(tl.float32) + bias).to(tl.bfloat16).to(tl.float32)
@@ -168,8 +132,7 @@ def _markov_head_kernel(
     mail = mail_ptr.to(tl.pointer_type(tl.int64))
     anchor = tl.load(anchor_ptr + lane, mask=live, other=0)
     prev = tl.load(input_ids_ptr + anchor, mask=live, other=0).to(tl.int64)
-    # One tile a CTA (SUB == 1, rank 256): its W2 rows are loaded once, and
-    # the next position's base logits while this position waits for its peers.
+    # One tile per CTA: W2 rows stay resident; next base logits prefetched.
     RESIDENT: tl.constexpr = SUB == 1 and RANK == 4 * KC
     if RESIDENT:
         v = t * TILE + lanes_v
@@ -256,18 +219,16 @@ def _markov_head_kernel(
 
 
 def geometry(tp: int, nvalid: int) -> tuple[int, int]:
-    """(CTAs a rank, tiles a CTA) for a shard of `nvalid` token ids: every CTA
-    of every rank is polled by every CTA, so `tp * CTAs` words a request is a
-    power of two (a Triton arange) and CTAs stay one a CU."""
+    """(CTAs per rank, tiles per CTA) for a shard of `nvalid` token ids;
+    `tp * CTAs` is a power of two."""
     assert tp >= 2 and _WORDS_PER_REQUEST % tp == 0, tp
     ctas = min(MAX_CTAS, _WORDS_PER_REQUEST // tp)
     return ctas, triton.cdiv(nvalid, ctas * TILE)
 
 
 class ShardedMarkovHead:
-    """The launch's state: this rank's mailbox and the peers' addresses, the
-    epoch and done words. One per draft model and process; built at the same
-    point on every TP rank (the peer-memory handshake is collective)."""
+    """This rank's mailbox, the peers' addresses and the epoch/done words. Built
+    at the same point on every TP rank (the handshake is collective)."""
 
     def __init__(
         self,
@@ -350,9 +311,8 @@ class ShardedMarkovHead:
 
 # ---------------------------------------------------------------- the hook
 def _why_not(spec, num_reqs: int) -> str | None:
-    """Why this speculator's step takes vLLM's own sampling, or None when the
-    sharded chain computes the same. Reads only what every TP rank holds alike
-    (the launches wait for each other's words)."""
+    """Why this step takes vLLM's own sampling, or None. Must agree on every TP
+    rank, since the launches wait for each other."""
     from vllm.distributed import get_tensor_model_parallel_world_size
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
@@ -367,8 +327,7 @@ def _why_not(spec, num_reqs: int) -> str | None:
     if head is None:
         return "no Markov head"
     if spec.draft_logits is not None:
-        # The rejection sampler reads the draft's full-vocabulary logits: the
-        # probabilistic path keeps ops/fused_markov.py (module docstring).
+        # The rejection sampler needs full-vocabulary draft logits.
         return "probabilistic drafts"
     tp = get_tensor_model_parallel_world_size()
     if tp not in (2, 4, 8):
@@ -435,11 +394,8 @@ def _build(spec) -> ShardedMarkovHead:
 
 
 def sampled_rows(spec, num_reqs: int, head_hidden: torch.Tensor) -> torch.Tensor:
-    """`head_hidden[spec.sample_indices[:rows]]` without the gather where the
-    sampled rows are consecutive (`_prepare_dflash_inputs_kernel`): in the
-    anchor-first layout every query row of a request is sampled, so they are the
-    first `rows`; in the fill-in layout one request's are the block's last
-    n_spec."""
+    """`head_hidden[spec.sample_indices[:rows]]`, as a slice where the sampled
+    rows are consecutive."""
     n_spec = spec.num_speculative_steps
     anchor = getattr(spec, "sample_from_anchor", None)
     if anchor and spec.num_query_per_req == n_spec:
@@ -450,9 +406,8 @@ def sampled_rows(spec, num_reqs: int, head_hidden: torch.Tensor) -> torch.Tensor
 
 
 def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
-    """`DSparkSpeculator._sample_sequential` for greedy drafts with the
-    sharded chain. Returns False, having done nothing, when this step takes
-    vLLM's own sampling."""
+    """`DSparkSpeculator._sample_sequential` for greedy drafts with the sharded
+    chain. Returns False, having done nothing, when vLLM's sampling must run."""
     why = _why_not(spec, num_reqs)
     if why is not None:
         logger.debug_once("DSpark sharded Markov head off for a step: %s", why)
@@ -460,8 +415,7 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
     head = getattr(spec, "_sharded_markov", None)
     if head is None:
         if torch.cuda.is_current_stream_capturing():
-            # the peer handshake is collective and eager: vLLM's warm-up
-            # before the capture builds it
+            # the collective peer handshake cannot run inside graph capture
             logger.warning_once(
                 "DSpark sharded Markov head first reached inside a CUDA graph "
                 "capture: this step keeps vLLM's sampling"
