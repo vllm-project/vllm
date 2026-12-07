@@ -55,7 +55,6 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
 )
@@ -140,8 +139,6 @@ from .ops.fused_qk_norm_rope_kv import (
     fused_qk_norm_rope_kv_insert,
     supports_fused_kv_insert,
 )
-
-logger = init_logger(__name__)
 
 # Larger batches keep the unfused path: the bypassed prefill re-reads K/V.
 MAX_FUSED_KV_INSERT_TOKENS = 256
@@ -689,10 +686,6 @@ class Qwen3_5ForCausalLMBase(
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
 
     def forward(
         self,
