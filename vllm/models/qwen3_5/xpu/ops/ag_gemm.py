@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import lru_cache
+
 import torch
 
 from vllm.model_executor.layers.linear import (
@@ -12,6 +14,15 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_all_gather_matmul,
 )
+
+
+@lru_cache
+def _has_fused_all_gather_matmul() -> bool:
+    try:
+        import torch.distributed._symmetric_memory  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
 
 
 class AgGemm:
@@ -40,6 +51,7 @@ class BF16AgGemm(AgGemm):
         return (
             super().can_run(linear)
             and type(linear.quant_method) is UnquantizedLinearMethod
+            and _has_fused_all_gather_matmul()
         )
 
     def should_run(self, x: torch.Tensor, linear: LinearBase) -> bool:
