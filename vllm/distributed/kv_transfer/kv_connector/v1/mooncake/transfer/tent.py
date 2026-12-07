@@ -33,28 +33,28 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-# How long one transfer may stay unsettled. The engine keeps the batch alive
-# after the deadline, so the wait is bounded and the ranges are reported in
-# flight when the engine has not stopped touching them.
+# Wait bound for one transfer in seconds. On expiry, TENT cancels queued work
+# and drains in-flight RDMA descriptors before returning terminal states (or
+# raising InternalError if descriptors remain pending).
 DEFAULT_TRANSFER_TIMEOUT_S = 60.0
 
-# Both errors below report a missing TENT installation, so they share the fix.
+# Both errors below report a missing or outdated TENT build, so they share the fix.
 _TENT_BUILD_HINT = (
-    "Build Mooncake v0.3.14 or later from source with -DUSE_TENT=ON; the "
-    "PyPI wheels ship no top-level 'tent' module."
+    "Build Mooncake from source with -DUSE_TENT=ON at commit e136fcf "
+    "(kvcache-ai/Mooncake#5882) or later; the PyPI wheels ship no "
+    "top-level 'tent' module."
 )
 
 SHUTDOWN_TIMEOUT_S = 5.0
-POLL_INTERVAL_MIN_S = 0.00002
-POLL_INTERVAL_MAX_S = 0.00005
 
 
 class TentTransferBackend(TransferBackend):
-    """Moves KV blocks through TENT's batch submission and blocking wait.
+    """Moves KV blocks through TENT's synchronous array transfer binding.
 
-    Each transfer submits one batch and then waits for it, so the backend keeps
-    no batch state of its own. The segment to one peer is opened once and shared
-    by every transfer to that peer.
+    Each transfer passes its ranges in one `transfer_sync_arrays` call with a
+    bounded `timeout_ms`, so the backend keeps no batch state of its own. The
+    segment to one peer is opened once and shared by every transfer to that
+    peer.
     """
 
     def __init__(
@@ -113,43 +113,14 @@ class TentTransferBackend(TransferBackend):
             for member in self._tent.TransferStatusEnum.__members__.values()
         }
         self._completed = int(self._tent.TransferStatusEnum.COMPLETED)
-        missing = [
-            name
-            for name in (
-                "allocate_transfer_batch",
-                "submit_transfer",
-                "get_transfer_status_overall",
-                "get_transfer_status_list",
-                "free_transfer_batch",
-            )
-            if not callable(getattr(self._engine, name, None))
-        ]
-        if missing:
+        sync_arrays = getattr(self._engine, "transfer_sync_arrays", None)
+        if not callable(sync_arrays) or not _supports_timeout_ms(sync_arrays):
             raise RuntimeError(
-                "This Mooncake build does not expose "
-                f"{', '.join(missing)}, which the TENT backend needs. "
+                "This Mooncake build does not expose transfer_sync_arrays with "
+                "timeout_ms support, which the TENT backend needs. "
                 f"{_TENT_BUILD_HINT}"
             )
-        self._pending = int(self._tent.TransferStatusEnum.PENDING)
-        # Prefer the single-call array binding when it honors transfer_timeout_s.
-        self._sync_arrays = None
-        self._sync_arrays_timed = False
-        sync_arrays = getattr(self._engine, "transfer_sync_arrays", None)
-        if callable(sync_arrays):
-            timed = _supports_timeout_ms(sync_arrays)
-            if timed or self._timeout_ms == 0:
-                self._sync_arrays = sync_arrays
-                self._sync_arrays_timed = timed
-            else:
-                logger.warning(
-                    "This Mooncake build exposes transfer_sync_arrays without "
-                    "timeout_ms; using batch submission so transfer_timeout_s=%.3gs "
-                    "remains enforced. Set transfer_timeout_s=0 or build Mooncake "
-                    "with kvcache-ai/Mooncake#5882 to use the array binding.",
-                    self._timeout_s,
-                )
-        wait_transfer = getattr(self._engine, "wait_transfer", None)
-        self._wait_transfer = wait_transfer if callable(wait_transfer) else None
+        self._sync_arrays = sync_arrays
         self._segment_lock = threading.Lock()
         self._segments: dict[str, Any] = {}
         self._open_locks: dict[str, threading.Lock] = {}
@@ -317,64 +288,20 @@ class TentTransferBackend(TransferBackend):
             self._inflight += 1
         try:
             segment = self._segment(peer)
-            if self._sync_arrays is not None:
-                args = (local_addrs, remote_addrs, lengths, segment, self._opcodes[op])
-                if self._sync_arrays_timed:
-                    states = self._sync_arrays(*args, self._timeout_ms)
-                else:
-                    states = self._sync_arrays(*args)
-                return np.asarray(states, dtype=np.uint8)
-            return self._submit_lists(segment, op, local_addrs, remote_addrs, lengths)
+            states = self._sync_arrays(
+                local_addrs,
+                remote_addrs,
+                lengths,
+                segment,
+                self._opcodes[op],
+                self._timeout_ms,
+            )
+            return np.asarray(states, dtype=np.uint8)
         finally:
             with self._drain:
                 self._inflight -= 1
                 if self._inflight == 0:
                     self._drain.notify_all()
-
-    def _submit_lists(
-        self,
-        segment: Any,
-        op: TransferOp,
-        local_addrs: NDArray[np.uint64],
-        remote_addrs: NDArray[np.uint64],
-        lengths: NDArray[np.uint64],
-    ) -> NDArray[np.uint8]:
-        count = int(local_addrs.size)
-        batch = self._engine.allocate_transfer_batch(count)
-        if batch <= 0:
-            raise RuntimeError("TENT could not allocate a transfer batch")
-        try:
-            requests = [
-                self._tent.Request(
-                    self._opcodes[op],
-                    int(local_addrs[index]),
-                    segment,
-                    int(remote_addrs[index]),
-                    int(lengths[index]),
-                )
-                for index in range(count)
-            ]
-            self._engine.submit_transfer(batch, requests)
-            if self._wait_transfer is not None:
-                statuses = self._wait_transfer(batch, self._timeout_ms)
-            else:
-                statuses = self._poll_batch(batch)
-        finally:
-            self._engine.free_transfer_batch(batch)
-        return np.asarray([int(item.state) for item in statuses], dtype=np.uint8)
-
-    def _poll_batch(self, batch: Any) -> list[Any]:
-        deadline = time.monotonic() + self._timeout_s if self._timeout_s > 0 else None
-        delay = POLL_INTERVAL_MIN_S
-        while True:
-            overall = self._engine.get_transfer_status_overall(batch)
-            if int(overall.state) != self._pending:
-                break
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            time.sleep(delay)
-            delay = min(delay * 2, POLL_INTERVAL_MAX_S)
-        return self._engine.get_transfer_status_list(batch)
 
     def _segment(self, peer: str) -> Any:
         with self._segment_lock:
@@ -398,11 +325,12 @@ class TentTransferBackend(TransferBackend):
 
 def _supports_timeout_ms(fn: Any) -> bool:
     try:
-        if "timeout_ms" in inspect.signature(fn).parameters:
-            return True
+        return "timeout_ms" in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         pass
-    return "timeout_ms" in (getattr(fn, "__doc__", "") or "")
+    doc = getattr(fn, "__doc__", "") or ""
+    signature_block = doc.split("\n\n", 1)[0]
+    return "timeout_ms" in signature_block
 
 
 def _format_peer_address(hostname: str, port: int) -> str:

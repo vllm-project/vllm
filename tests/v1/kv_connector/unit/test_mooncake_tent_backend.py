@@ -53,13 +53,10 @@ class Engine:
     def __init__(self, config_path: str) -> None:
         self.config = json.loads(Path(config_path).read_text())
         self.registered: list[tuple[int, int]] = []
-        self.unregistered: list[tuple[int, int]] = []
+        self.unregistered: list[tuple[int, int | None]] = []
         self.opened: list[str] = []
         self.closed: list[str] = []
-        self.requests: list[object] = []
-        self.batch_size = 0
-        self.freed = 0
-        self.overall = Status.PENDING
+        self.array_calls: list[tuple[int, str, object, int]] = []
         self.statuses: list[int] = []
         self.submit_error: Exception | None = None
         self._available = Engine.next_available
@@ -87,87 +84,49 @@ class Engine:
     def close_segment(self, segment: Segment) -> None:
         self.closed.append(segment.peer)
 
-    def allocate_transfer_batch(self, count: int) -> int:
-        self.batch_size = count
-        return 7
-
-    def submit_transfer(self, batch: int, requests) -> None:
-        if self.submit_error is not None:
-            raise self.submit_error
-        self.requests = list(requests)
-
-    def get_transfer_status_overall(self, batch: int):
-        return types.SimpleNamespace(state=self.overall, bytes=0)
-
-    def get_transfer_status_list(self, batch: int):
-        return [
-            types.SimpleNamespace(state=Status(int(state)), bytes=0)
-            for state in self.statuses
-        ]
-
-    def free_transfer_batch(self, batch: int) -> None:
-        self.freed = batch
-
-
-class Request:
-    def __init__(self, opcode, source, segment, offset, length) -> None:
-        self.opcode = opcode
-        self.source = source
-        self.segment = segment
-        self.offset = offset
-        self.length = length
-
-
-class MissingStatusEngine(Engine):
-    get_transfer_status_list = None
-
-
-class ArrayEngine(Engine):
-    def __init__(self, config_path: str) -> None:
-        super().__init__(config_path)
-        self.array_calls: list[tuple[int, str, object]] = []
-
-    def transfer_sync_arrays(self, src, dst, lengths, target_id, opcode):
-        self.array_calls.append((len(src), target_id.peer, opcode))
-        return np.asarray(self.statuses, dtype=np.uint8)
-
-
-class TimedArrayEngine(Engine):
-    def __init__(self, config_path: str) -> None:
-        super().__init__(config_path)
-        self.array_calls: list[tuple[int, str, object, int]] = []
-
     def transfer_sync_arrays(
         self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
     ):
+        if self.submit_error is not None:
+            raise self.submit_error
         self.array_calls.append((len(src), target_id.peer, opcode, timeout_ms))
         return np.asarray(self.statuses, dtype=np.uint8)
 
 
-class WaitEngine(Engine):
-    def __init__(self, config_path: str) -> None:
-        super().__init__(config_path)
-        self.waited: tuple[int, int] | None = None
-
-    def wait_transfer(self, batch, timeout_ms):
-        self.waited = (batch, timeout_ms)
-        return self.get_transfer_status_list(batch)
+class MissingArraysEngine(Engine):
+    transfer_sync_arrays = None  # type: ignore[assignment]
 
 
-class UntimedArrayAndWaitEngine(ArrayEngine, WaitEngine):
-    pass
+class UntimedArraysEngine(Engine):
+    def transfer_sync_arrays(self, src, dst, lengths, target_id, opcode):  # type: ignore[override]
+        return np.asarray(self.statuses, dtype=np.uint8)
+
+
+def _make_pybind_callable(doc: str, impl):
+    """Emulate a pybind11 method whose Python signature cannot be inspected."""
+
+    class PybindMethod:
+        __doc__ = doc
+
+        @property
+        def __signature__(self):
+            raise ValueError("no signature")
+
+        def __call__(self, *args, **kwargs):
+            return impl(*args, **kwargs)
+
+    return PybindMethod()
 
 
 def fake_tent_module(engine_cls: type[Engine] = Engine) -> Any:
     module: Any = types.ModuleType("tent")
     module.TransferEngine = engine_cls
-    module.Request = Request
     module.OpCode = OpCode
     module.TransferStatusEnum = Status
     return module
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def engine(monkeypatch) -> None:
     Engine.instances = []
     Engine.next_available = True
@@ -190,9 +149,53 @@ def two_ranges() -> list[RangeRequest]:
     ]
 
 
-def test_missing_status_binding_is_rejected(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(MissingStatusEngine))
-    with pytest.raises(RuntimeError, match="get_transfer_status_list"):
+def test_missing_or_untimed_arrays_binding_is_rejected(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(MissingArraysEngine))
+    with pytest.raises(RuntimeError, match="Mooncake#5882"):
+        make_backend()
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(UntimedArraysEngine))
+    with pytest.raises(RuntimeError, match="timeout_ms"):
+        make_backend(timeout=5.0)
+    with pytest.raises(RuntimeError, match="timeout_ms"):
+        make_backend(timeout=0)
+
+
+def test_docstring_timeout_probe_for_pybind_callable(monkeypatch) -> None:
+    calls: list[tuple[int, str, object, int]] = []
+
+    class DocProbedEngine(Engine):
+        def __init__(self, config_path: str) -> None:
+            super().__init__(config_path)
+
+            def _sync_arrays(src, dst, lengths, target_id, opcode, timeout_ms=0):
+                calls.append((len(src), target_id.peer, opcode, timeout_ms))
+                return np.asarray(self.statuses, dtype=np.uint8)
+
+            self.transfer_sync_arrays = _make_pybind_callable(  # type: ignore[method-assign]
+                "transfer_sync_arrays(src, dst, lengths, target_id, opcode, "
+                "timeout_ms: int = 0) -> numpy.ndarray",
+                _sync_arrays,
+            )
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(DocProbedEngine))
+    backend = make_backend(timeout=2.5)
+    backend._engine.statuses = [Status.COMPLETED, Status.COMPLETED]
+    events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert [event.state for event in events] == [TransferState.COMPLETED] * 2
+    assert calls == [(2, "peer", OpCode.WRITE, 2500)]
+
+    class OldDocEngine(Engine):
+        def __init__(self, config_path: str) -> None:
+            super().__init__(config_path)
+            self.transfer_sync_arrays = _make_pybind_callable(  # type: ignore[method-assign]
+                "transfer_sync_arrays(src, dst, lengths, target_id, opcode) "
+                "-> numpy.ndarray\n\nThis build does not support timeout_ms.",
+                lambda *_args: np.asarray([], dtype=np.uint8),
+            )
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(OldDocEngine))
+    with pytest.raises(RuntimeError, match="timeout_ms"):
         make_backend()
 
 
@@ -204,23 +207,20 @@ def test_unavailable_engine_is_rejected(engine) -> None:
 
 def test_transfer_reports_completed_ranges(engine) -> None:
     backend = make_backend()
-    backend._engine.overall = Status.COMPLETED
     backend._engine.statuses = [Status.COMPLETED] * 2
     events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
     assert [event.state for event in events] == [TransferState.COMPLETED] * 2
-    assert backend._engine.batch_size == 2
-    assert len(backend._engine.requests) == 2
-    assert backend._engine.freed == 7
+    assert backend._engine.array_calls == [(2, "peer", OpCode.WRITE, 5000)]
 
 
 def test_transfer_reports_failed_ranges(engine) -> None:
     backend = make_backend()
-    backend._engine.overall = Status.FAILED
     backend._engine.statuses = [Status.COMPLETED, Status.FAILED]
     events = backend.transfer("peer", TransferOp.READ, two_ranges())
     assert events[0].state is TransferState.COMPLETED
     assert events[1].state is TransferState.FAILED
     assert "FAILED" in (events[1].error or "")
+    assert backend._engine.array_calls == [(2, "peer", OpCode.READ, 5000)]
 
 
 def test_empty_ranges_skip_the_engine(engine) -> None:
@@ -235,12 +235,11 @@ def test_empty_ranges_skip_the_engine(engine) -> None:
     )
     assert result.state is TransferState.COMPLETED
     assert result.num_ranges == 0
-    assert backend._engine.batch_size == 0
+    assert backend._engine.array_calls == []
 
 
 def test_transfer_sync_arrays_reports_overall_result(engine) -> None:
     backend = make_backend()
-    backend._engine.overall = Status.COMPLETED
     backend._engine.statuses = [Status.COMPLETED] * 2
     result = backend.transfer_sync_arrays(
         "peer",
@@ -251,11 +250,11 @@ def test_transfer_sync_arrays_reports_overall_result(engine) -> None:
     )
     assert result.state is TransferState.COMPLETED
     assert result.num_ranges == 2
+    assert backend._engine.array_calls == [(2, "peer", OpCode.WRITE, 5000)]
 
 
 def test_transfer_sync_arrays_reports_failures(engine) -> None:
     backend = make_backend()
-    backend._engine.overall = Status.FAILED
     backend._engine.statuses = [Status.TIMEOUT, Status.FAILED]
     result = backend.transfer_sync_arrays(
         "peer",
@@ -307,90 +306,51 @@ def test_transfer_sync_arrays_rejects_invalid_columns(engine) -> None:
 
 def test_segment_is_reused(engine) -> None:
     backend = make_backend()
-    backend._engine.overall = Status.COMPLETED
     backend._engine.statuses = [Status.COMPLETED] * 2
     backend.transfer("peer", TransferOp.WRITE, two_ranges())
     backend.transfer("peer", TransferOp.WRITE, two_ranges())
     assert backend._engine.opened == ["peer"]
 
 
-def test_segment_survives_submit_error(engine) -> None:
+def test_engine_error_preserves_segment_and_releases_inflight(engine) -> None:
     backend = make_backend()
-    backend._engine.submit_error = RuntimeError("submit failed")
-    with pytest.raises(RuntimeError, match="submit failed"):
+    backend._engine.submit_error = RuntimeError(
+        "waitTransfer timed out after 5000 ms; do not reuse them"
+    )
+    with pytest.raises(RuntimeError, match="do not reuse them"):
         backend.transfer("peer", TransferOp.WRITE, two_ranges())
     assert backend._engine.closed == []
+    backend.shutdown()
+    assert backend._engine.closed == ["peer"]
 
 
-def test_timed_arrays_binding_skips_batch_lifecycle(engine, monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(TimedArrayEngine))
-    backend = make_backend(timeout=5.0)
-    backend._engine.statuses = [Status.COMPLETED, Status.FAILED]
-    events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
-    assert [event.state for event in events] == [
-        TransferState.COMPLETED,
-        TransferState.FAILED,
-    ]
-    assert backend._engine.array_calls == [(2, "peer", OpCode.WRITE, 5000)]
-    assert backend._engine.freed == 0
-
-
-def test_untimed_arrays_binding_requires_zero_timeout(engine, monkeypatch) -> None:
-    monkeypatch.setitem(
-        sys.modules, "tent", fake_tent_module(UntimedArrayAndWaitEngine)
-    )
-    bounded = make_backend(timeout=5.0)
-    bounded._engine.statuses = [Status.COMPLETED, Status.COMPLETED]
-    events = bounded.transfer("peer", TransferOp.WRITE, two_ranges())
-    assert [event.state for event in events] == [TransferState.COMPLETED] * 2
-    assert bounded._engine.array_calls == []
-    assert bounded._engine.waited == (7, 5000)
+def test_timeout_conversion_and_validation(engine) -> None:
+    sub_ms = make_backend(timeout=0.0004)
+    sub_ms._engine.statuses = [Status.COMPLETED, Status.COMPLETED]
+    sub_ms.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert sub_ms._engine.array_calls == [(2, "peer", OpCode.WRITE, 1)]
 
     unbounded = make_backend(timeout=0)
     unbounded._engine.statuses = [Status.COMPLETED, Status.COMPLETED]
-    events = unbounded.transfer("peer", TransferOp.WRITE, two_ranges())
-    assert [event.state for event in events] == [TransferState.COMPLETED] * 2
-    assert unbounded._engine.array_calls == [(2, "peer", OpCode.WRITE)]
-    assert unbounded._engine.freed == 0
-
-
-def test_sub_millisecond_timeout_rounds_up_and_invalid_timeouts_fail(
-    engine, monkeypatch
-) -> None:
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(WaitEngine))
-    backend = make_backend(timeout=0.0004)
-    backend._engine.statuses = [Status.COMPLETED, Status.COMPLETED]
-    backend.transfer("peer", TransferOp.WRITE, two_ranges())
-    assert backend._engine.waited == (7, 1)
+    unbounded.transfer("peer", TransferOp.WRITE, two_ranges())
+    assert unbounded._engine.array_calls == [(2, "peer", OpCode.WRITE, 0)]
 
     for bad_timeout in (-1.0, float("nan"), float("inf"), True):
         with pytest.raises(RuntimeError, match="finite non-negative"):
             make_backend(timeout=bad_timeout)
 
 
-def test_request_error_still_frees_allocated_batch(monkeypatch) -> None:
-    module = fake_tent_module()
-
-    def broken_request(*_args):
-        raise ValueError("bad request")
-
-    module.Request = broken_request
-    monkeypatch.setitem(sys.modules, "tent", module)
-    backend = make_backend()
-    with pytest.raises(ValueError, match="bad request"):
-        backend.transfer("peer", TransferOp.WRITE, two_ranges())
-    assert backend._engine.freed == 7
-
-
 def test_concurrent_transfers_to_same_peer_overlap(monkeypatch) -> None:
     barrier = threading.Barrier(2)
 
-    class BarrierWaitEngine(WaitEngine):
-        def wait_transfer(self, batch, timeout_ms):
+    class BarrierEngine(Engine):
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
             barrier.wait(timeout=2.0)
-            return [types.SimpleNamespace(state=Status.COMPLETED, bytes=0)] * 2
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
 
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(BarrierWaitEngine))
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(BarrierEngine))
     backend = make_backend()
     results: list[list[TransferState]] = []
     errors: list[Exception] = []
@@ -416,13 +376,15 @@ def test_shutdown_drains_inflight_before_closing_segments(monkeypatch) -> None:
     entered = threading.Event()
     release = threading.Event()
 
-    class BlockingWaitEngine(WaitEngine):
-        def wait_transfer(self, batch, timeout_ms):
+    class BlockingEngine(Engine):
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
             entered.set()
             assert release.wait(timeout=2.0)
-            return [types.SimpleNamespace(state=Status.COMPLETED, bytes=0)] * 2
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
 
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(BlockingWaitEngine))
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(BlockingEngine))
     backend = make_backend()
     transfer_thread = threading.Thread(
         target=backend.transfer, args=("peer", TransferOp.WRITE, two_ranges())
@@ -450,13 +412,15 @@ def test_shutdown_skips_closing_segments_when_drain_times_out(monkeypatch) -> No
     entered = threading.Event()
     release = threading.Event()
 
-    class BlockingWaitEngine(WaitEngine):
-        def wait_transfer(self, batch, timeout_ms):
+    class BlockingEngine(Engine):
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
             entered.set()
             release.wait(timeout=2.0)
-            return [types.SimpleNamespace(state=Status.COMPLETED, bytes=0)] * 2
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
 
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(BlockingWaitEngine))
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(BlockingEngine))
     backend = make_backend()
     transfer_thread = threading.Thread(
         target=backend.transfer, args=("peer", TransferOp.WRITE, two_ranges())
@@ -470,16 +434,6 @@ def test_shutdown_skips_closing_segments_when_drain_times_out(monkeypatch) -> No
     finally:
         release.set()
         transfer_thread.join(timeout=2.0)
-
-
-def test_wait_transfer_replaces_polling(engine, monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(WaitEngine))
-    backend = make_backend()
-    backend._engine.statuses = [Status.COMPLETED, Status.COMPLETED]
-    backend._engine.overall = Status.PENDING
-    events = backend.transfer("peer", TransferOp.READ, two_ranges())
-    assert [event.state for event in events] == [TransferState.COMPLETED] * 2
-    assert backend._engine.waited == (7, 5000)
 
 
 def test_transfers_are_rejected_after_shutdown(engine) -> None:
@@ -508,13 +462,12 @@ def test_nvlink_follows_the_rdma_protocol(engine) -> None:
     assert sleeping._engine.config["transports"]["nvlink"] == {"enable": False}
 
 
-def test_short_status_list_fails_every_range(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(TimedArrayEngine))
+def test_short_status_list_fails_every_range(engine) -> None:
     backend = make_backend()
     backend._engine.statuses = [Status.COMPLETED]
     events = backend.transfer("peer", TransferOp.WRITE, two_ranges())
     assert [event.state for event in events] == [TransferState.FAILED] * 2
-    assert "terminal states" in events[0].error
+    assert "terminal states" in (events[0].error or "")
 
 
 def test_register_and_unregister_delegate(engine) -> None:
@@ -525,22 +478,8 @@ def test_register_and_unregister_delegate(engine) -> None:
     assert backend._engine.unregistered == [(1, None)]
 
 
-def test_timeout_stops_polling(engine) -> None:
-    backend = make_backend(timeout=0.01)
-    backend._engine.overall = Status.PENDING
-    backend._engine.statuses = [Status.PENDING]
-    events = backend.transfer(
-        "peer",
-        TransferOp.WRITE,
-        [RangeRequest(local_addr=1, remote_addr=2, length=16)],
-    )
-    assert events[0].state is TransferState.FAILED
-    assert "PENDING" in (events[0].error or "")
-
-
 def test_shutdown_closes_open_segments(engine) -> None:
     backend = make_backend()
-    backend._engine.overall = Status.COMPLETED
     backend._engine.statuses = [Status.COMPLETED]
     backend.transfer(
         "peer",
