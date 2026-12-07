@@ -172,15 +172,16 @@ def _merge_embeds(
             )
             # Concatenation hides per-item sizes, so check them against the
             # metadata-derived slices.
-            if (
-                isinstance(field, MultiModalFlatField)
-                and field.slices
-                and [data_merged[key][s].shape for s in field.slices]
-                != [item[key].shape for item in data_items]
-            ):
-                raise VLLMValidationError(
-                    f"Each item's {key} must match the size given by its metadata."
-                )
+            if isinstance(field, MultiModalFlatField) and field.slices:
+                slices = [
+                    s if isinstance(s, slice) else s[field.dim] for s in field.slices
+                ]
+                if [s.stop - s.start for s in slices] != [
+                    item[key].shape[field.dim] for item in data_items
+                ]:
+                    raise VLLMValidationError(
+                        f"Each item's {key} must match the size given by its metadata."
+                    )
     except VLLMValidationError:
         raise
     except Exception:
