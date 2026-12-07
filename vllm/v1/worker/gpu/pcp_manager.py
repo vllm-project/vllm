@@ -12,6 +12,8 @@ from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
@@ -24,6 +26,26 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
+PCP_RECURRENT_METADATA_KEY = "pcp_recurrent_batch"
+
+
+def uses_qwen35_hybrid_pcp(vllm_config: VllmConfig) -> bool:
+    return (
+        vllm_config.parallel_config.prefill_context_parallel_size > 1
+        and vllm_config.model_config.architecture
+        in ("Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration")
+    )
+
+
+@dataclass(slots=True)
+class PCPRecurrentBatch(AttentionMetadata):
+    """Global request order and cache metadata for replicated recurrent layers."""
+
+    batch: InputBatch
+    restore_indices: torch.Tensor
+    local_indices: torch.Tensor
+    block_tables: tuple[torch.Tensor, ...] | None = None
+    slot_mappings: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +60,7 @@ class PCPBatchMetadata:
     global_seq_lens_cpu_upper_bound_np: np.ndarray
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    recurrent_batch: PCPRecurrentBatch | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +96,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        replicate_recurrent_layers: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -81,6 +105,7 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        self.replicate_recurrent_layers = replicate_recurrent_layers
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -163,6 +188,33 @@ class PCPManager:
         model_config = vllm_config.model_config
         pcp_size = parallel_config.prefill_context_parallel_size
         if pcp_size <= 1:
+            return
+
+        if uses_qwen35_hybrid_pcp(vllm_config):
+            if (
+                not current_platform.is_cuda()
+                or supports_mm_inputs
+                or model_config.enable_prompt_embeds
+                or not model_config.enforce_eager
+                or model_config.quantization is not None
+                or parallel_config.tensor_parallel_size != 1
+                or parallel_config.pipeline_parallel_size != 1
+                or parallel_config.data_parallel_size != 1
+                or parallel_config.decode_context_parallel_size != 1
+                or parallel_config.enable_expert_parallel
+                or vllm_config.cache_config.enable_prefix_caching
+                or vllm_config.speculative_config is not None
+                or vllm_config.lora_config is not None
+                or vllm_config.kv_transfer_config is not None
+                or vllm_config.attention_config.backend
+                not in (None, AttentionBackendEnum.FLASH_ATTN)
+            ):
+                raise NotImplementedError(
+                    "Qwen3.5 hybrid PCP requires text-only NVIDIA eager execution "
+                    "with FlashAttention, unquantized weights, TP=PP=DP=DCP=1, "
+                    "and no APC, speculative decoding, LoRA, EP, prompt embeds, "
+                    "or KV transfer."
+                )
             return
 
         if not model_config.use_mla:
@@ -569,6 +621,14 @@ class PCPManager:
             rank_token_start : rank_token_start + num_local_tokens_padded
         ]
         self._local_gather_idx = local_gather_idx
+        recurrent_batch = None
+        if self.replicate_recurrent_layers:
+            assert self._hidden_restore_idx is not None
+            recurrent_batch = PCPRecurrentBatch(
+                batch=global_batch,
+                restore_indices=self._hidden_restore_idx,
+                local_indices=local_gather_idx,
+            )
         torch.index_select(
             global_batch.input_ids,
             0,
@@ -707,6 +767,7 @@ class PCPManager:
                     local_to_global_batch_req_idx_np
                 ],
                 dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+                recurrent_batch=recurrent_batch,
             ),
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
@@ -775,6 +836,16 @@ class PCPManager:
             out_ptrs=self._local_block_table_ptrs,
         )
         slot_mappings = self.prepare_slot_mappings()
+        if input_batch.pcp is not None and input_batch.pcp.recurrent_batch is not None:
+            recurrent = input_batch.pcp.recurrent_batch
+            batch = recurrent.batch
+            recurrent.block_tables = self._block_tables.gather_block_tables(
+                batch.idx_mapping, batch.num_reqs_after_padding
+            )
+            assert self._global_batch_slot_mappings is not None
+            recurrent.slot_mappings = self._global_batch_slot_mappings[
+                :, : batch.num_tokens
+            ]
         return block_tables, slot_mappings
 
     def prepare_slot_mappings(self) -> torch.Tensor:
@@ -935,4 +1006,5 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        replicate_recurrent_layers=uses_qwen35_hybrid_pcp(vllm_config),
     )

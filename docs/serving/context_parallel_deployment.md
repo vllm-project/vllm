@@ -16,6 +16,27 @@ Depending on the use case, there are two possible strategies:
 
 Both approaches are under active development.
 
+### Qwen3.5 on NVIDIA
+
+Dense Qwen3.5 supports experimental text-only PCP with Model Runner V2.
+
+```bash
+vllm serve Qwen/Qwen3.5-0.8B \
+  --language-model-only \
+  --attention-backend FLASH_ATTN \
+  --prefill-context-parallel-size 2 \
+  --no-enable-prefix-caching \
+  --enforce-eager
+```
+
+FlashAttention computes rank-local queries against replicated KV. Each rank
+evaluates the Gated DeltaNet layers in full request order to preserve the
+convolution and recurrent states across prefill chunks.
+
+This configuration requires unquantized weights and TP=PP=DP=DCP=1. Prefix
+caching, speculative decoding, LoRA, expert parallelism, prompt embeddings, and
+KV transfer are outside the scope of this experimental configuration.
+
 ### DeepSeek-V4.1-Flash on ROCm
 
 ROCm supports eager prefill context parallelism for the text-only
