@@ -4072,12 +4072,6 @@ def test_transfer_engine_init_restores_worker_device(monkeypatch):
     )
 
     selected = [3]
-    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: selected[0])
-    monkeypatch.setattr(
-        module.current_platform,
-        "set_device",
-        lambda device: selected.__setitem__(0, device.index),
-    )
 
     def initialize(*args):
         selected[0] = 0
@@ -4085,7 +4079,19 @@ def test_transfer_engine_init_restores_worker_device(monkeypatch):
 
     monkeypatch.setattr(FakeMooncakeWrapper, "initialize", initialize)
     config = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_consumer")
-    with set_current_vllm_config(config), patch_worker_dependencies():
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        monkeypatch.context() as worker_patch,
+    ):
+        worker_patch.setattr(
+            torch.accelerator, "current_device_index", lambda: selected[0]
+        )
+        worker_patch.setattr(
+            module.current_platform,
+            "set_device",
+            lambda device: selected.__setitem__(0, device.index),
+        )
         worker = MooncakeConnectorWorker(
             config, "test-engine", _make_test_kv_cache_config()
         )

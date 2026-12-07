@@ -132,9 +132,7 @@ def test_plan_translates_cache_geometry(planned_adapter):
 
 def test_plan_rejects_mixed_cache_before_backend_allocation(planned_adapter):
     config, spec, calls = planned_adapter
-    state = MambaSpec(
-        block_size=16, shapes=((4, 8),), dtypes=(torch.bfloat16,), num_heads=4
-    )
+    state = MambaSpec(block_size=16, shapes=((4, 8),), dtypes=(torch.bfloat16,))
     with pytest.raises(ValueError, match="full-attention layers"):
         adapter.build_memory_plan(
             config,
