@@ -96,8 +96,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && rocm-sdk init
 
 SHELL ["/bin/bash", "-c"]
-# Install PyTorch wheels (nightly for latest torch, release as fallback) together
-# with the AMD-compiled device code for every arch in PYTORCH_ROCM_ARCH:
+# Install PyTorch wheels, with the triton TheRock's torch pins, together with the
+# AMD-compiled device code for every arch in PYTORCH_ROCM_ARCH:
 # gfx90a (MI210/250), gfx942 (MI300), gfx950 (MI350), gfx1100 (7900XTX),
 # gfx1101 (7800XT), gfx1200 (9070XT), gfx1201 (9070), gfx1150/1151 (Strix APU)
 ARG TORCH_VERSION
@@ -108,10 +108,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     EXTRAS=$(echo "${PYTORCH_ROCM_ARCH}" | tr ';' '\n' | sed 's/^/device-/' | paste -sd, -) \
     && pip install \
     --index-url ${ROCM_RELEASE_WHEELS_MULTIARCH_URL} \
-    --extra-index-url ${ROCM_NIGHTLY_WHEELS_MULTIARCH_URL} \
     "torch[${EXTRAS}]==${TORCH_VERSION}" \
     "torchaudio==${TORCHAUDIO_VERSION}" \
     "torchvision[${EXTRAS}]==${TORCHVISION_VERSION}" \
+    "triton==${TRITON_VERSION}" \
     "rocm[${EXTRAS}]==${ROCM_SDK_VERSION}"
 
 # Remove gfx90a xnack kpacks (ASAN artifacts that cause hipErrorInvalidImage on MI250)
