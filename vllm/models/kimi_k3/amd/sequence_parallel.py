@@ -34,6 +34,7 @@ token-wise math is unchanged. Collectives run on a high-priority side stream.
 """
 
 import contextlib
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -94,6 +95,11 @@ class _SPState:
             tp.device_group.group_name, self.rank, self.world, max_rows, self.dev
         )
         self.side = torch.cuda.Stream(priority=-1)
+        # rs_pipelined: 0 sums chunk j-1 right after its push, beside chunk j's
+        # GEMM, instead of inside chunk j's push (after that GEMM).
+        self.rs_pipelined_defer = (
+            os.environ.get("VLLM_K3_SP_RS_PIPELINED_DEFER_SUM", "1") != "0"
+        )
 
     def on_side(self, fn) -> torch.cuda.Event:
         """Run fn on the side stream after all work issued so far. Tensors it
@@ -147,7 +153,7 @@ class _SPState:
             parts.append(part)  # read on the side stream until the wait below
             ev = self.on_side(
                 lambda part=part, j=j: self.comm.rs_chunk(
-                    part, "p", _CTAS, j, _CHUNKS, R, out
+                    part, "p", _CTAS, j, _CHUNKS, R, out, self.rs_pipelined_defer
                 )
             )
         torch.cuda.current_stream().wait_event(ev)
@@ -544,6 +550,7 @@ def forward(
         mnbt = get_current_vllm_config().scheduler_config.max_num_batched_tokens
         _state = _SPState(cdiv(max(mnbt, rows), _ROW_ALIGN) * _ROW_ALIGN)
     sp = _state
+    sp.comm.begin_forward()
     assert rows <= sp.max_rows, (rows, sp.max_rows)
     R = rows // sp.world
     Cr = R // _CHUNKS

@@ -25,6 +25,7 @@ pytestmark = pytest.mark.skipif(
 
 ROWS = 1024  # padded rows, a multiple of world x 8
 VALID = 1000  # rows the producer actually has
+TAIL_CR = 768  # rs_chunk's _TAIL_MIN_CR: own rows per chunk that split the tail
 
 
 def _close(got: torch.Tensor, want: torch.Tensor) -> None:
@@ -39,7 +40,8 @@ def _worker(rank: int, world: int, port: int) -> None:
     dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)
     from vllm.models.kimi_k3.amd.ops.sp_collectives import SPCollectives
 
-    comm = SPCollectives(dist.group.WORLD.group_name, rank, world, ROWS, dev)
+    tail_rows = TAIL_CR * 2 * world
+    comm = SPCollectives(dist.group.WORLD.group_name, rank, world, tail_rows, dev)
     R = ROWS // world
     own = slice(rank * R, (rank + 1) * R)
     gen = torch.Generator(device=dev).manual_seed(rank)
@@ -89,8 +91,81 @@ def _worker(rank: int, world: int, port: int) -> None:
     for j in range(k):
         comm.ag_pull("x", got, j, k, R, 64)
     assert torch.equal(got, want)
+    _rs_chunk_sequences(comm, rank, world, dev, gen, tail_rows)
     torch.cuda.synchronize()
     dist.destroy_process_group()
+
+
+def _rs_chunk_sequences(comm, rank, world, dev, gen, tail_rows):
+    """rs_chunk paths the single sequence above misses, each checked against
+    the reduced sum, with the barriers each sequence runs counted: the tail
+    split (Cr >= TAIL_CR), the chunk-0 barrier skip after a same-key sequence
+    and its absence after another key, another collective or begin_forward,
+    the fallback path (ctas % world != 0), defer_sum=False, and a captured
+    sequence replayed after an eager one of another key."""
+    k = 2
+    barriers = []
+    barrier = comm._barrier
+    comm._barrier = lambda b: (barriers.append(b), barrier(b))
+
+    def make(rows, valid):
+        x = torch.randn(valid, 7168, device=dev, generator=gen).bfloat16()
+        full = torch.zeros(rows, 7168, device=dev)
+        full[:valid] = x.float()
+        dist.all_reduce(full)
+        C, Cr = rows // k, rows // k // world
+        want = torch.cat(
+            [full[j * C + rank * Cr : j * C + (rank + 1) * Cr] for j in range(k)]
+        )
+        out = torch.empty(rows // world, 7168, device=dev, dtype=torch.bfloat16)
+        return x, want, out
+
+    def run(rows, x, out, ctas=64, defer_sum=True):
+        C, n = rows // k, len(barriers)
+        for j in range(k):
+            part = x[j * C : min((j + 1) * C, x.shape[0])]
+            comm.rs_chunk(part, "p", ctas, j, k, rows // world, out, defer_sum)
+        return len(barriers) - n
+
+    def seq(rows, valid, **kw):
+        x, want, out = make(rows, valid)
+        n = run(rows, x, out, **kw)
+        _close(out, want)
+        return n
+
+    # Entry barrier (unless skipped), one per chunk, one more for the tail.
+    comm.begin_forward()
+    assert seq(tail_rows, tail_rows - 40) == 4
+    assert seq(tail_rows, tail_rows - 40) == 3  # same key: no entry barrier
+    assert seq(ROWS, VALID) == 3  # another R
+    assert seq(ROWS, VALID) == 2
+    comm.begin_forward()
+    assert seq(ROWS, VALID) == 3  # a new forward
+    assert seq(ROWS, VALID, ctas=63) == 2  # fallback path, same key
+    assert seq(ROWS, VALID, defer_sum=False) == 2
+    assert seq(tail_rows, tail_rows - 40, defer_sum=False) == 3  # no tail split
+    comm.rs_rows(torch.zeros(VALID, 7168, device=dev).bfloat16(), "p", 64, ROWS)
+    assert seq(ROWS, VALID) == 3  # another collective used the buffer
+
+    # The path is fixed at chunk 0: a fast sequence cannot fall back midway.
+    x, _, out = make(ROWS, VALID)
+    comm.rs_chunk(x[: ROWS // k], "p", 64, 0, k, ROWS // world, out)
+    with pytest.raises(AssertionError):
+        comm.rs_chunk(x[ROWS // k :], "p", 63, 1, k, ROWS // world, out)
+
+    # Captured after begin_forward, the graph holds the entry barrier, so a
+    # replay after an eager sequence of another key still waits for peers.
+    x, want, out = make(ROWS, VALID)
+    run(ROWS, x, out)  # leaves the ROWS tag, which begin_forward must drop
+    comm.begin_forward()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        assert run(ROWS, x, out) == 3
+    seq(tail_rows, tail_rows - 40)
+    out.zero_()
+    g.replay()
+    _close(out, want)
+    comm._barrier = barrier
 
 
 @multi_gpu_test(num_gpus=2)
