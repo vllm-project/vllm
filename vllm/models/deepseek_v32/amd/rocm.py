@@ -3,6 +3,7 @@
 
 from typing import cast
 
+import regex as re
 import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
@@ -33,12 +34,34 @@ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 
+def _is_mtp_draft_layer(vllm_config, prefix: str) -> bool:
+    """Whether `prefix` is an MTP draft layer: the model being built is an MTP
+    model, or the layer index is past the target's decoder layers."""
+    model_config = vllm_config.model_config
+    if any("MTP" in arch for arch in model_config.architectures or ()):
+        return True
+    num_layers = getattr(model_config.hf_text_config, "num_hidden_layers", None)
+    m = re.search(r"layers\.(\d+)\.", prefix)
+    return num_layers is not None and m is not None and int(m.group(1)) >= num_layers
+
+
+def _uses_mxfp4_indexer_cache(vllm_config, prefix: str) -> bool:
+    """MXFP4 indexer cache for this layer: selected by `indexer_kv_dtype`, except
+    for MTP draft layers when `draft_indexer_kv_dtype` is "fp8"."""
+    if not dsa_indexer_uses_fp4(vllm_config):
+        return False
+    return not (
+        vllm_config.attention_config.draft_indexer_kv_dtype == "fp8"
+        and _is_mtp_draft_layer(vllm_config, prefix)
+    )
+
+
 class DeepseekV32ROCmIndexerCache(DeepseekV32IndexerCache):
     def __init__(
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
     ):
         vllm_config = get_current_vllm_config()
-        mxfp4 = dsa_indexer_uses_fp4(vllm_config)
+        mxfp4 = _uses_mxfp4_indexer_cache(vllm_config, prefix)
         if mxfp4:
             # Packed e2m1 values, then one e8m0 byte per 32 of them.
             dim = vllm_config.model_config.hf_text_config.index_head_dim
