@@ -871,6 +871,7 @@ class NemotronHForCausalLM(
                     module.in_proj_groups, mixer_name=name
                 ).items()
             }
+            assert self.hf_to_vllm_mapper is not None
             self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
                 orig_to_new_stacked=stacked
             )
