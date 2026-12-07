@@ -3,7 +3,6 @@
 
 import dataclasses
 from collections.abc import Iterable
-from dataclasses import fields, replace
 from typing import Any, cast
 
 import torch
@@ -77,8 +76,6 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
-    KVCacheSpec,
-    MLAAttentionSpec,
     SparseCacheRole,
     is_quantized_kv_cache,
 )
@@ -120,21 +117,6 @@ def _include_mtp_draft_token(
             tl.store(indices + slot, position)
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class SelfAddressedMLASpec(MLAAttentionSpec):
-    """An MLA-style cache written at slots that already address its kernel blocks:
-    under HiSparse its blocks are packed with other layers' pages, so the worker
-    splits them into kernel blocks and maps the slots to match."""
-
-    @property
-    def uses_slot_mapping(self) -> bool:
-        return False
-
-    @classmethod
-    def from_spec(cls, spec: KVCacheSpec) -> "SelfAddressedMLASpec":
-        return cls(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
-
-
 class SdsaIndexerCache(DeepseekV32IndexerCache):
     """The indexer's key cache, a key's value and scale bytes per key. It shares the
     core's KV cache group, but has its own pages in each block row, so its own
@@ -150,14 +132,6 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         key_bytes = sum(INDEXER_FORMATS[sdsa_config.indexer_dtype][1:])
         super().__init__(key_bytes, torch.uint8, prefix, cache_config)
         self.sdsa_config = sdsa_config
-
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
-        layer_config = super().get_kv_cache_config(vllm_config)
-        if vllm_config.attention_config.hisparse_config is None:
-            return layer_config
-        return replace(
-            layer_config, spec=SelfAddressedMLASpec.from_spec(layer_config.spec)
-        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return SdsaIndexerBackend
