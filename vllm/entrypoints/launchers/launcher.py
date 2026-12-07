@@ -67,6 +67,7 @@ class NoSignalServer(uvicorn.Server):
         self.peer_loads = peer_loads
         self._accept_tasks: set[asyncio.Task] = set()
         self._connecting = 0
+        self.engine_errored = False
 
     @contextlib.contextmanager
     def capture_signals(self) -> Generator[None, None, None]:
@@ -267,6 +268,9 @@ async def serve_http(
     async def dummy_shutdown() -> None:
         pass
 
+    async def errored_shutdown() -> None:
+        raise SystemExit(1)
+
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
         app.state.draining = True
@@ -299,6 +303,20 @@ async def serve_http(
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task
+        engine_died = not shutdown_event.is_set() and (
+            getattr(server, "engine_errored", False)
+            or (
+                engine_client is not None
+                and getattr(engine_client, "errored", False)
+                and not getattr(engine_client, "is_running", True)
+                and not (
+                    envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+                    or getattr(engine_client, "should_keep_api_server_alive", False)
+                )
+            )
+        )
+        if engine_died:
+            return errored_shutdown()
         return dummy_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]
@@ -344,6 +362,10 @@ def terminate_if_errored(server: uvicorn.Server, engine: EngineClient):
         envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
     )
     if not keep_alive and engine_errored:
+        logger.error_once(
+            "Engine has errored; shutting down API server with non-zero exit code."
+        )
+        server.engine_errored = True  # type: ignore[attr-defined]
         server.should_exit = True
 
 
