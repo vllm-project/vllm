@@ -74,7 +74,8 @@ class OfflineInferenceMixin:
                 chat_template_config = ChatTemplateConfig(chat_template=chat_template)
             elif chat_template_config.chat_template is None:
                 chat_template_config = replace(
-                    chat_template_config, chat_template=chat_template
+                    chat_template_config,
+                    chat_template=ChatTemplateConfig(chat_template).chat_template,
                 )
             else:
                 warning += (
