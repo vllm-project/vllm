@@ -93,7 +93,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.cache import LRUCache
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
 from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
@@ -796,19 +795,6 @@ class Qwen2_5_VisionTransformer(nn.Module):
         )
         self._rope_by_thw_cache[cache_key] = result
         return result
-
-    def compute_attn_mask_seqlen(
-        self,
-        cu_seqlens: torch.Tensor,
-    ) -> torch.Tensor:
-        max_seqlen = torch.zeros([], device=cu_seqlens.device)
-        if self.attn_backend in {
-            AttentionBackendEnum.FLASH_ATTN,
-            AttentionBackendEnum.ROCM_AITER_FA,
-            AttentionBackendEnum.TRITON_ATTN,
-        }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-        return max_seqlen
 
     @staticmethod
     def invert_permutation(perm: torch.Tensor) -> torch.Tensor:

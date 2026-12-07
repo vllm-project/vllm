@@ -127,7 +127,9 @@ message DecodingParameters {
   // Omitted means the model default; 0.0 means no penalty.
   optional float presence_penalty = 1;
   optional float frequency_penalty = 2;
-  float repetition_penalty = 3;  // Default (0.0) means no penalty
+  // Omitted means the model default; 1.0 means no penalty. Zero is out of
+  // range, as in the HTTP API.
+  optional float repetition_penalty = 3;
   map<uint32, float> logit_bias = 4;
   repeated uint32 allowed_token_ids = 5;
 
