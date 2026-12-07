@@ -57,7 +57,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -110,8 +109,6 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
-
-logger = init_logger(__name__)
 
 
 def _text_config(config):
