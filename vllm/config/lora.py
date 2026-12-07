@@ -217,6 +217,12 @@ class LoRAConfig:
                 "Consider increasing max_num_batched_tokens or "
                 "decreasing num_speculative_tokens"
             )
+        if speculative_config.enable_adaptive_verification:
+            # The per-token LoRA mapping is built from CPU placeholder boundaries,
+            # while the trimmed batch's true boundaries are decided on the GPU.
+            raise ValueError(
+                "Adaptive verification is not currently compatible with LoRA"
+            )
 
     def verify_with_model_config(self, model_config: ModelConfig):
         # Speculative decoding drafters don't run LoRA adapters.
