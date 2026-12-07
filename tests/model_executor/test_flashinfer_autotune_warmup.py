@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import os
 import sys
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -915,6 +916,39 @@ def test_cutedsl_bf16_autotune_is_one_bounded_dummy_run(
         ),
         call.exit(),
     ]
+
+
+@pytest.mark.parametrize("preset,expected", [(None, "4"), ("1", "1")])
+def test_cutedsl_bf16_autotune_compiles_in_parallel(monkeypatch, preset, expected):
+    """Four CuTe-DSL compile workers by default, set before tuning starts; an
+    explicit FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS is kept."""
+    name = "FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS"
+    if preset is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, preset)
+    runner = _make_runner([])
+    runner.vllm_config.kernel_config.linear_backend = "auto"
+    runner._dummy_run = Mock()
+    seen = []
+
+    @contextmanager
+    def autotune(**kwargs):
+        seen.append(os.environ.get(name))
+        yield
+
+    monkeypatch.setattr(
+        fi_utils, "is_flashinfer_cutedsl_bf16_gemm_supported", lambda: True
+    )
+    monkeypatch.setattr(fi_utils, "autotune", autotune)
+    monkeypatch.setattr(
+        fi_utils, "flashinfer_get_hybrid_num_tokens_buckets", lambda n: (1, n)
+    )
+
+    warmup._run_flashinfer_cutedsl_bf16_autotune(runner)
+
+    assert seen == [expected]
+    runner._dummy_run.assert_called_once()
 
 
 @pytest.mark.parametrize(

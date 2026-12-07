@@ -7,6 +7,7 @@ happen during model execution.
 
 import gc
 import json
+import os
 import sys
 import time
 from collections.abc import Generator
@@ -590,6 +591,9 @@ def _run_flashinfer_cutedsl_bf16_autotune(runner: "GPUModelRunner") -> None:
         _FLASHINFER_CUTEDSL_BF16_MAX_M, runner.scheduler_config.max_num_batched_tokens
     )
     tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(num_tokens)
+    # Compile the CuTe-DSL tactics in parallel (FlashInfer v0.7.7rc2); an
+    # explicit user setting wins.
+    os.environ.setdefault("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4")
     start = time.perf_counter()
     with fi_utils.autotune(tuning_buckets=tuning_buckets, round_up=True):
         runner._dummy_run(
