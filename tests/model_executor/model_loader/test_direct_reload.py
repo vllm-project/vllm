@@ -19,6 +19,8 @@ Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
 """
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -540,6 +542,17 @@ def test_shared_tensor_with_changed_layout_refused():
         begin_direct_reload(draft)
     assert "_direct_reload_begun" not in draft.__dict__
     _assert_same(_state(target), before, addresses=True)
+
+
+def test_modules_dropped_after_cold_start_are_freed():
+    # a drafter drops its own embed_tokens for the target's after cold start
+    draft = _cold_start(_checkpoint())
+    dropped = weakref.ref(draft.attn.kv_b)
+    draft.attn.kv_b = _cold_start(_checkpoint()).attn.kv_b
+    gc.collect()
+    assert dropped() is None
+    _reload(draft, _checkpoint(1.01))
+    assert set(_runs(draft).values()) == {2}
 
 
 @pytest.mark.parametrize(

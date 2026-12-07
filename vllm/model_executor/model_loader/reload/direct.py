@@ -22,6 +22,7 @@ a tensor shared with another model (draft and target) is zeroed only by its
 owner's `begin`.
 """
 
+import weakref
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
@@ -274,8 +275,9 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
         for name, p in model.named_parameters(remove_duplicate=False)
         if hasattr(p, "_ckpt")
     )
-    # reruns skip modules added after cold start (LoRA wrappers)
-    model._ckpt_modules = list(model.named_modules())
+    # reruns skip modules added after cold start (LoRA wrappers); weak, so
+    # those dropped since (a drafter's own embed_tokens) are freed
+    model._ckpt_modules = weakref.WeakValueDictionary(model.named_modules())
 
 
 def _check_params_kept(model: torch.nn.Module) -> None:
