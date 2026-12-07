@@ -592,6 +592,9 @@ class Mllama4MultiModalDataParser(MultiModalDataParser):
                 ):
                     raise ValueError(f"image_embeds must have shape ({rows}, hidden)")
             required, optional = self.embedding_field_sets("image")
+            # Any other field would make the item look locally encodable.
+            if extra := data.keys() - required - optional:
+                raise ValueError(f"Unexpected image embedding fields: {sorted(extra)}")
             return DictEmbeddingItems(
                 data,
                 modality="image",

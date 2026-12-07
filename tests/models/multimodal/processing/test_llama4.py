@@ -200,6 +200,31 @@ def test_image_metadata_only_rejects_invalid_aspect_ratios(aspect_ratios):
         )
 
 
+@pytest.mark.parametrize("allow_missing_embeds", [False, True])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"patches_per_image": torch.tensor(7)},
+        {"pixel_values": torch.zeros(7, 3, 336, 336)},
+    ],
+)
+def test_image_metadata_only_rejects_encoder_inputs(extra, allow_missing_embeds):
+    """Client-supplied encoder inputs must not make an item locally encodable."""
+    ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 1})
+    mm_config = ctx.model_config.multimodal_config
+    mm_config.enable_mm_embeds = True
+    mm_config.allow_missing_mm_embeddings = allow_missing_embeds
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, Mllama4ProcessingInfo)
+    item = {"aspect_ratios": [2, 3], **extra}
+    if not allow_missing_embeds:
+        rows = 7 * info.get_patch_per_chunk(info.get_hf_config().vision_config)
+        item["image_embeds"] = torch.zeros(rows, ctx.model_config.get_hidden_size())
+    with pytest.raises(ValueError, match="Unexpected image embedding fields"):
+        info.parse_mm_data({"image": _get_embeds_data("image", [item], processor)})
+
+
 def test_image_metadata_only_rejects_misshaped_embeds():
     """Packed embedding rows must match the total size of the tile grids."""
     ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 2})
