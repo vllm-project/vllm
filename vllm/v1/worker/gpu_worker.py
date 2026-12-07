@@ -1606,11 +1606,10 @@ class Worker(WorkerBase):
 
     @property
     def randomize_dummy_inputs(self) -> bool:
+        # All-zero dummy input_ids route every token to the same experts, so
+        # idle DP ranks would pile their padding onto a few EP ranks.
         # Not cached: elastic EP rewrites parallel_config in place on reconfigure.
-        return (
-            envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS
-            and self.parallel_config.data_parallel_size > 1
-        )
+        return self.parallel_config.data_parallel_size > 1
 
     @time_dummy_batch  # returns the iteration records that have completed
     def execute_dummy_batch(self) -> None:

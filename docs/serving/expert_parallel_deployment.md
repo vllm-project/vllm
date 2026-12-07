@@ -370,7 +370,7 @@ For multi-node deployment, add these EPLB flags to each node's command. We recom
 
 ### Benchmarking
 
-- Use simulator flags `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=uniform_random` and `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=1` so token routing is balanced across EP ranks.
+- Use the simulator flag `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=uniform_random` so token routing is balanced across EP ranks. With data parallelism, the dummy batches of idle DP ranks always use random token ids, so they do not concentrate on a few experts.
 
 ## Disaggregated Serving (Prefill/Decode Split)
 
