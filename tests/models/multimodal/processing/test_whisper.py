@@ -146,3 +146,38 @@ def test_generation_prompt_decoder_layout(model_id: str, use_async: bool) -> Non
         SOT_SEQUENCE, add_special_tokens=False
     )
     assert decoder_prompt_token_ids == expected
+
+
+@pytest.mark.parametrize("model_id", ["openai/whisper-large-v3-turbo"])
+def test_metadata_only_render_keeps_the_full_enc_dec_input(model_id: str) -> None:
+    """Encoder-decoder models have no metadata-only hook, so a render that asks
+    for metadata only still gets the audio features and the same prompt."""
+    model_config = ModelConfig(model=model_id, max_model_len=448)
+    renderer = HfRenderer(
+        VllmConfig(model_config=model_config),
+        cached_tokenizer_from_config(model_config),
+    )
+    prompt = parse_model_prompt(model_config, _with_audio(SOT_SEQUENCE))
+
+    async def render(mm_metadata_only: bool):
+        dict_prompts = await renderer.render_prompts_async([prompt])
+        [tok_prompt] = await renderer.tokenize_prompts_async(
+            dict_prompts, renderer.default_cmpl_tok_params
+        )
+        return await renderer.process_for_engine_async(
+            tok_prompt, 0.0, skip_mm_cache=True, mm_metadata_only=mm_metadata_only
+        )
+
+    try:
+        full = asyncio.run(render(False))
+        metadata = asyncio.run(render(True))
+    finally:
+        renderer.shutdown()
+
+    assert metadata["type"] == full["type"] == "enc_dec"
+    full_dec, metadata_dec = full["decoder_prompt"], metadata["decoder_prompt"]
+    assert metadata_dec["prompt_token_ids"] == full_dec["prompt_token_ids"]
+    assert metadata_dec["mm_hashes"] == full_dec["mm_hashes"]
+    assert metadata_dec["mm_placeholders"] == full_dec["mm_placeholders"]
+    features = metadata_dec["mm_kwargs"].get_data()["input_features"]
+    assert torch.equal(features, full_dec["mm_kwargs"].get_data()["input_features"])

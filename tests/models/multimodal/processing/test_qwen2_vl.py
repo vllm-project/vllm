@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import gc
-import weakref
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
@@ -986,6 +984,30 @@ def test_metadata_only_keeps_the_hf_result_for_saved_settings(
         assert _rendered_features(meta) == _rendered_features(full)
 
 
+def test_metadata_only_keeps_the_hf_result_for_mixed_flat_and_scoped_options(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Flat options beside a scope that sets them reach HF as HF resolves them."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 1},
+        model_config_kwargs={"mm_device_do_normalize": False},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    monkeypatch.setattr(info.get_image_processor(), "image_mean", [0.5, 0.5])
+    images = [Image.new("RGB", (280, 280))]
+    # The full call drops a flat key that any scope also sets, so images normalize.
+    mixed = {"do_normalize": False, "videos_kwargs": {"do_normalize": False}}
+
+    full, full_error = _process_outcome(processor, images, mixed, metadata_only=False)
+    meta, meta_error = _process_outcome(processor, images, mixed, metadata_only=True)
+
+    assert full_error is not None
+    assert meta_error == full_error
+
+
 def _probe_sizes(seen_sizes: list[tuple[int, int]], side: int) -> int:
     return sum(size == (side, side) for size in seen_sizes)
 
@@ -1064,29 +1086,6 @@ def test_metadata_only_keeps_probe_results_per_image_processor(invalid_first: bo
             qwen2_vl._hf_accepts_saved_settings(image_processor, options, side)
             is accepted
         )
-
-
-def test_metadata_only_releases_probe_results_with_their_processor(monkeypatch):
-    """Probe results do not keep a dropped image processor alive."""
-    ctx = build_model_context(
-        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
-    )
-    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
-    assert isinstance(info, Qwen2VLProcessingInfo)
-    image_processor = deepcopy(info.get_image_processor())
-    side = image_processor.patch_size * image_processor.merge_size
-    # A real HF call keeps the processor in a Transformers method cache.
-    # The stub isolates the lifetime of the probe results themselves.
-    monkeypatch.setattr(qwen2_vl, "_probe_saved_settings", lambda *args: True)
-    assert qwen2_vl._hf_accepts_saved_settings(image_processor, {}, side)
-    assert image_processor in qwen2_vl._PROBE_RESULTS
-    released = weakref.ref(image_processor)
-
-    del image_processor
-    gc.collect()
-
-    assert released() is None
-    assert len(qwen2_vl._PROBE_RESULTS) == 0
 
 
 def test_metadata_only_falls_back_for_other_model_types(

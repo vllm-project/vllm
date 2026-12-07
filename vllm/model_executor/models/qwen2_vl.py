@@ -1363,8 +1363,19 @@ def image_grids_from_sizes(
 
     try:
         merged_kwargs = info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)
+        mm_config = info.ctx.model_config.get_multimodal_config()
+        flat_keys = {
+            key
+            for key, value in mm_config.merge_mm_processor_kwargs(hf_kwargs).items()
+            if not isinstance(value, Mapping)
+        }
+        hf_call_kwargs = info.ctx.get_merged_mm_kwargs(hf_kwargs)
     except Exception:
         # Let the HF processor path report malformed options.
+        return None
+    # The HF call drops a flat option that any scope also sets, so its images may
+    # see different options from the ones resolved above.
+    if flat_keys - set(hf_call_kwargs):
         return None
     # Other scopes, such as `common_kwargs`, may also reach the image processor.
     if set(merged_kwargs) - {"images_kwargs", "videos_kwargs"}:
