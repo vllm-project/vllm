@@ -791,6 +791,26 @@ class MultiModalConfig:
             and VIDEO_LOADER_REGISTRY.backend_requires_gpu(codec_backend)
         )
 
+    def uses_gpu_image_decoding(self) -> bool:
+        """Return whether JPEGs are decoded on the GPU with torchcodec. The
+        torchcodec backend is only used when images are converted to RGB."""
+        from vllm.multimodal.image import gpu_image_decoding_available
+
+        image_kwargs = self.media_io_kwargs.get("image", {})
+        return (
+            image_kwargs.get("image_backend") == "torchcodec"
+            and self._is_cuda_device(image_kwargs.get("device"))
+            and image_kwargs.get("image_mode", "RGB") == "RGB"
+            and gpu_image_decoding_available()
+        )
+
+    @staticmethod
+    def _is_cuda_device(device: object) -> bool:
+        try:
+            return torch.device(device).type == "cuda"  # type: ignore[arg-type]
+        except (RuntimeError, TypeError):
+            return False
+
     def is_multimodal_pruning_enabled(self):
         return self.get_video_pruning_spec() is not None
 

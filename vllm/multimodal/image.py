@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import ctypes
 import struct
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -10,15 +12,54 @@ from PIL import Image, ImageOps
 
 from vllm.logger import init_logger
 from vllm.utils.import_utils import PlaceholderModule, has_torchcodec_image_decoding
+from vllm.utils.mem_constants import GiB_bytes
 
 if has_torchcodec_image_decoding():
     from torchcodec.decoders import decode_image as torchcodec_decode_image
+    from torchcodec.decoders import decode_jpeg as torchcodec_decode_jpeg
 else:
     torchcodec_decode_image = PlaceholderModule("torchcodec").placeholder_attr(  # type: ignore[assignment]
         "decoders.decode_image"
     )
+    torchcodec_decode_jpeg = PlaceholderModule("torchcodec").placeholder_attr(  # type: ignore[assignment]
+        "decoders.decode_jpeg"
+    )
 
 logger = init_logger(__name__)
+
+# GPU memory of the API-server process that decodes JPEGs with nvJPEG. Measured with
+# torchcodec 0.17 on H200.
+# Its CUDA context, after the first decode (0.55 GiB).
+NVJPEG_CUDA_CONTEXT_BYTES = int(0.6 * GiB_bytes)
+# Reserved from the KV cache for each API-server process: the context, and the decoders
+# of the 8 default media-loading threads with images up to 20 megapixels.
+NVJPEG_GPU_MEMORY_PER_API_SERVER_BYTES = int(2 * GiB_bytes)
+
+
+@lru_cache(maxsize=1)
+def nvjpeg_hardware_decoder_available() -> bool:
+    """Whether nvJPEG can use its hardware decoder, which takes the driver's
+    `libnvcuvid.so.1`. That decoder leaves the pixels of the part of an image it
+    cannot decode unwritten, so they show whatever its output buffer held before,
+    which is pixels of an image decoded earlier."""
+    try:
+        ctypes.CDLL("libnvcuvid.so.1")
+    except OSError:
+        return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def gpu_image_decoding_available() -> bool:
+    """Whether JPEGs can be decoded on the GPU in this process."""
+    from vllm.platforms import current_platform
+
+    return (
+        current_platform.is_cuda()
+        and has_torchcodec_image_decoding()
+        and not nvjpeg_hardware_decoder_available()
+    )
+
 
 # Formats accepted by Image.open for untrusted multimodal media.
 #
@@ -199,3 +240,95 @@ def decode_image_torchcodec(data: bytes) -> torch.Tensor | None:
             type(e).__name__,
         )
         return None
+
+
+def jpeg_is_complete(data: bytes) -> bool:
+    """Whether `data` ends with the JPEG end-of-image marker, allowing for
+    NUL padding after it. nvJPEG decodes an image whose scan data is
+    truncated, unlike Pillow, which rejects it."""
+    return data.rstrip(b"\x00").endswith(b"\xff\xd9")
+
+
+_SOF_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+
+
+def jpeg_header_matches(data: bytes, size: tuple[int, int]) -> bool:
+    """Whether the markers before the first scan of the JPEG `data` hold exactly
+    one frame header, and it gives the (width, height) `size` that Pillow read.
+
+    nvJPEG allocates its output from its own reading of the frame header, which
+    must describe the same image as the one whose limits were checked."""
+    if not data.startswith(b"\xff\xd8"):
+        return False
+    pos, frames = 2, 0
+    for _ in range(256):
+        if pos + 2 > len(data) or data[pos] != 0xFF:
+            return False
+        marker = data[pos + 1]
+        if marker == 0xFF:  # fill byte
+            pos += 1
+            continue
+        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+            pos += 2
+            continue
+        if pos + 4 > len(data):
+            return False
+        (length,) = struct.unpack_from(">H", data, pos + 2)
+        if length < 2 or pos + 2 + length > len(data):
+            return False
+        if marker == 0xDA:  # start of scan: the header is over
+            return frames == 1
+        if marker in _SOF_MARKERS:
+            frames += 1
+            if length < 8 or struct.unpack_from(">HH", data, pos + 5) != (
+                size[1],
+                size[0],
+            ):
+                return False
+        pos += 2 + length
+    return False
+
+
+def decode_jpeg_nvjpeg(
+    data: bytes, device: str, size: tuple[int, int]
+) -> torch.Tensor | None:
+    """Decode the JPEG `data`, of the (width, height) `size` read from its
+    header, on the CUDA `device` with nvJPEG, applying the EXIF orientation
+    like `normalize_image`, and copy the result to the host. The pixels differ
+    from Pillow's by rounding: the two decoders use different IDCT
+    implementations.
+
+    Returns None if nvJPEG fails or decodes another size, so the caller can
+    fall back to Pillow."""
+    try:
+        tensor = torchcodec_decode_jpeg(data, mode="RGB", device=device)
+    except Exception as e:
+        logger.warning_once(
+            "nvJPEG failed to decode an image on %s (%s: %s); falling back to Pillow.",
+            device,
+            type(e).__name__,
+            str(e)[:200],
+        )
+        return None
+    # The EXIF orientation may swap width and height.
+    if tensor.shape[-2:] not in (size, size[::-1]):
+        logger.warning_once(
+            "nvJPEG decoded an image with a size other than the one in its header; "
+            "falling back to Pillow."
+        )
+        return None
+    try:
+        # Copying into pinned memory is several times faster than `Tensor.cpu()`,
+        # which stages the pixels through pageable memory.
+        host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+        host.copy_(tensor, non_blocking=True)
+        torch.cuda.current_stream(tensor.device).synchronize()
+    except Exception as e:
+        logger.warning_once(
+            "nvJPEG decoded an image but its result could not be copied to the host "
+            "(%s: %s); falling back to Pillow.",
+            type(e).__name__,
+            str(e)[:200],
+        )
+        return None
+    return host

@@ -169,6 +169,9 @@ def reserve_mm_ipc_gpu_memory(
       reservation scales with its configured `hw_decoders` value, and the
       entire decoder reservation scales with `api_process_count` because
       these resources are not shared between processes.
+    * For GPU image decoding, a fixed upper bound for each API process's CUDA
+      context and nvJPEG decoder state, which scales with `api_process_count`
+      for the same reason.
 
     Args:
         available_kv_cache_memory_bytes: KV-cache capacity before reserving
@@ -189,6 +192,7 @@ def reserve_mm_ipc_gpu_memory(
         return available_kv_cache_memory_bytes
 
     from vllm import envs
+    from vllm.multimodal.image import NVJPEG_GPU_MEMORY_PER_API_SERVER_BYTES
     from vllm.multimodal.video_decoders import (
         PYNVVIDEOCODEC_DEFAULT_HW_DECODERS,
         PYNVVIDEOCODEC_VIDEO_BACKEND,
@@ -236,7 +240,14 @@ def reserve_mm_ipc_gpu_memory(
         if mm_config.use_gpu_video_backend()
         else 0
     )
-    reserved_bytes = raw_frame_reserved_bytes + decoder_reserved_bytes
+    image_reserved_bytes = (
+        num_api_servers * NVJPEG_GPU_MEMORY_PER_API_SERVER_BYTES
+        if mm_config.uses_gpu_image_decoding()
+        else 0
+    )
+    reserved_bytes = (
+        raw_frame_reserved_bytes + decoder_reserved_bytes + image_reserved_bytes
+    )
     if reserved_bytes <= 0:
         return available_kv_cache_memory_bytes
 
@@ -246,22 +257,24 @@ def reserve_mm_ipc_gpu_memory(
             f"frontend multimodal GPU decoding reserves "
             f"{format_gib(reserved_bytes)} GiB "
             f"({format_gib(raw_frame_reserved_bytes)} GiB raw-frame budget, "
-            f"{format_gib(decoder_reserved_bytes)} GiB decoder cache budget), "
+            f"{format_gib(decoder_reserved_bytes)} GiB video decoder cache "
+            f"budget, {format_gib(image_reserved_bytes)} GiB image decoding), "
             f"but only {format_gib(available_kv_cache_memory_bytes)} GiB is "
             "available for the KV cache. Reduce mm_ipc_gpu_memory_gb or "
-            "hw_decoders, use a different video backend, or increase "
-            "gpu_memory_utilization."
+            "hw_decoders, use a different video backend, stop decoding images "
+            "on the GPU, or increase gpu_memory_utilization."
         )
     logger.info_once(
         "Reserving %s GiB of GPU memory for frontend multimodal decoding "
-        "(%s GiB raw-frame semaphore budget, %s GiB decoder+CUDA-context "
-        "across %d API server(s) @ %s GiB/server); "
+        "(%s GiB raw-frame semaphore budget, %s GiB video decoder+CUDA-context "
+        "across %d API server(s) @ %s GiB/server, %s GiB image decoding); "
         "KV cache memory reduced to %s GiB.",
         format_gib(reserved_bytes),
         format_gib(raw_frame_reserved_bytes),
         format_gib(decoder_reserved_bytes),
         num_api_servers,
         format_gib(per_server_decoder_bytes),
+        format_gib(image_reserved_bytes),
         format_gib(remaining),
     )
     return remaining

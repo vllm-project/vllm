@@ -91,6 +91,44 @@ def test_use_gpu_video_backend_from_media_io_kwargs(backend_arg: str):
     assert config.use_gpu_video_backend()
 
 
+@pytest.mark.parametrize(
+    ("image_kwargs", "decodable_on_gpu", "expected"),
+    [
+        ({"image_backend": "torchcodec", "device": "cuda"}, True, True),
+        ({"image_backend": "torchcodec", "device": "cuda:1"}, True, True),
+        ({"image_backend": "torchcodec", "device": "cuda"}, False, False),
+        ({"image_backend": "torchcodec"}, True, False),
+        ({"image_backend": "torchcodec", "device": "cpu"}, True, False),
+        (
+            {"image_backend": "torchcodec", "device": "cuda", "image_mode": None},
+            True,
+            False,
+        ),
+        (
+            {"image_backend": "torchcodec", "device": "cuda", "image_mode": "RGBA"},
+            True,
+            False,
+        ),
+        ({"device": "cuda"}, True, False),
+    ],
+)
+def test_uses_gpu_image_decoding_from_media_io_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+    image_kwargs: dict[str, object],
+    decodable_on_gpu: bool,
+    expected: bool,
+):
+    """Memory is only reserved for image decoding where it runs: on the
+    torchcodec backend, which is used for RGB images, on a GPU that can."""
+    monkeypatch.setattr(
+        "vllm.multimodal.image.gpu_image_decoding_available",
+        lambda: decodable_on_gpu,
+    )
+    config = MultiModalConfig(media_io_kwargs={"image": image_kwargs})
+
+    assert config.uses_gpu_image_decoding() is expected
+
+
 def test_mm_encoder_fp8_scale_path_requires_fp8():
     with pytest.raises(ValueError, match="mm_encoder_attn_dtype"):
         MultiModalConfig(mm_encoder_fp8_scale_path="/tmp/scales.json")

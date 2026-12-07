@@ -1187,6 +1187,44 @@ Images with transparency, CMYK or 16-bit images, animated images and
     (e.g. InternVL, DeepSeek-VL2, DeepSeek-OCR, Step3-VL and Kimi-VL) and do
     not support this backend yet.
 
+#### GPU Image Decoding with nvJPEG
+
+Images are decoded on the host by default. To decode JPEGs with nvJPEG on the
+GPU, add `"device": "cuda"` to the `torchcodec` backend:
+
+```bash
+vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
+  --media-io-kwargs '{"image": {"image_backend": "torchcodec", "device": "cuda"}}'
+```
+
+The decoded images are copied back to host memory for the image processor, so
+this works with every model that supports the `torchcodec` backend. Other
+formats still decode on the host. `device` can only be set at startup, and it
+does not apply to a request that selects another image backend with
+`media_io_kwargs`. GPU decoding lowers the time to first token and the CPU time
+of the API server for large images; with small images and a GPU that is busy
+generating, it makes little difference.
+
+Decoding runs in the API server process, which keeps a CUDA context on the
+GPU. vLLM reserves 2 GiB of GPU memory per API server process for it, and
+decodes on the GPU only the images that fit in what is reserved: with the
+default 8 media-loading threads, JPEGs up to 20 megapixels. Larger ones are
+decoded on the host unless `--mm-ipc-gpu-memory-gb` reserves more for them.
+Each decode is then also admitted against that budget, like a GPU video decode.
+
+nvJPEG and Pillow round pixels differently, so the pixel values are close to,
+but not identical with, those of the other backends. A JPEG that nvJPEG cannot
+decode is decoded with Pillow instead.
+
+Images are decoded on the GPU only where nvJPEG's hardware decoder cannot be
+used. For a truncated image, that decoder returns the contents of reused GPU
+memory for the part it cannot decode, which can be pixels of an image from
+another request. It needs the driver's `libnvcuvid.so.1`, which a container has
+with the `video`
+[NVIDIA driver capability](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/driver-capabilities.html).
+When that library can be loaded, images are decoded on the host and vLLM logs
+a warning.
+
 ### Audio Inputs
 
 Audio input is supported according to [OpenAI Audio API](https://platform.openai.com/docs/guides/audio?audio-generation-quickstart-example=audio-in).
