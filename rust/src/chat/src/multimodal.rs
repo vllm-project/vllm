@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use itertools::{Either, izip};
@@ -21,7 +21,7 @@ use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{
     AsyncMultiModalTracker, AudioClip, AudioPreProcessor, EncoderFieldLayouts, FieldLayout,
     FrameSampling, ImageFrame, MediaConnector, MediaConnectorConfig, MediaContentPart,
-    MediaItemInfo, Modality, ModelMetadata, ModelProcessorSpec, PreProcessorConfig,
+    MediaItemInfo, MediaSource, Modality, ModelMetadata, ModelProcessorSpec, PreProcessorConfig,
     PreprocessedEncoderInputs, PromptReplacement, Tokenizer as TokenResolver, TrackedMedia,
     TransparencyPolicy, VideoClip, VisionPreProcessor, VisionPreprocessingContext,
 };
@@ -62,6 +62,17 @@ pub use self::timing::{mm_request_span, mm_timing_layer};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<(MmKwargsItem, Arc<PromptReplacement>)>;
+
+/// Which media sources a request may name besides inline data.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct MediaAccess {
+    /// Hosts media URLs may name, every redirect hop included; `None` is any
+    /// host.
+    pub allowed_domains: Option<Vec<String>>,
+    /// Directory whose files `file:` URLs may name; `None` refuses every
+    /// `file:` URL.
+    pub allowed_local_media_path: Option<PathBuf>,
+}
 
 /// Resolved multimodal support for one loaded model.
 #[derive(Clone)]
@@ -531,6 +542,7 @@ impl MultimodalModelInfo {
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+        media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let config = match files.config {
@@ -606,6 +618,7 @@ impl MultimodalModelInfo {
                 "audio_kwargs",
             )?,
             limit_mm_per_prompt,
+            media_access,
             registry,
         )
     }
@@ -619,6 +632,7 @@ impl MultimodalModelInfo {
         video_preprocessor_config: PreProcessorConfig,
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
+        media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let (image, video) = Self::resolve_vision_lanes(
@@ -675,7 +689,19 @@ impl MultimodalModelInfo {
             return Ok(None);
         }
 
-        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig::default())?);
+        if let Some(path) = &media_access.allowed_local_media_path
+            && !path.is_dir()
+        {
+            bail_multimodal!(
+                "--allowed-local-media-path {} is not an existing directory",
+                path.display()
+            );
+        }
+        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig {
+            allowed_domains: media_access.allowed_domains.clone(),
+            allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            ..MediaConnectorConfig::default()
+        })?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -1071,6 +1097,20 @@ fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
     )?)
 }
 
+/// The path a `file:` URL names, or `None` for any other URL. A `file:` URL
+/// with a host other than `localhost` names no local path and is refused as
+/// one outside the allowed directory.
+fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
+    if !url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+        return Ok(None);
+    }
+    let path = reqwest_0_13::Url::parse(url)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .ok_or_else(|| llm_multimodal::MediaConnectorError::DisallowedLocalPath(url.to_string()))?;
+    Ok(Some(path))
+}
+
 /// Wrap OpenAI base64 audio in a data URL consumed by `MediaConnector`.
 fn input_audio_data_url(data: &str, format: Option<InputAudioFormat>) -> String {
     let mime_type = match format {
@@ -1362,6 +1402,43 @@ impl MultimodalModelInfo {
         ))
     }
 
+    /// A part naming a `file:` URL, read into a data part through the
+    /// connector, which refuses a path outside `--allowed-local-media-path`
+    /// (every path without one) and bounds the read; the tracker fetches only
+    /// network and `data:` URLs. Other parts come back unchanged.
+    async fn read_local_file(&self, part: MediaContentPart) -> Result<MediaContentPart> {
+        let url = match &part {
+            MediaContentPart::ImageUrl { url, .. }
+            | MediaContentPart::VideoUrl { url, .. }
+            | MediaContentPart::AudioUrl { url, .. } => url,
+            _ => return Ok(part),
+        };
+        let Some(path) = local_file_path(url)? else {
+            return Ok(part);
+        };
+        let source = MediaSource::File(path);
+        let connector = &self.media_connector;
+        Ok(match part {
+            MediaContentPart::ImageUrl { detail, uuid, .. } => MediaContentPart::ImageData {
+                data: connector.fetch_image_bytes(source).await?.bytes.into(),
+                mime_type: None,
+                uuid,
+                detail,
+            },
+            MediaContentPart::VideoUrl { uuid, .. } => MediaContentPart::VideoData {
+                data: connector.fetch_video_bytes(source).await?.bytes.into(),
+                mime_type: None,
+                uuid,
+            },
+            MediaContentPart::AudioUrl { uuid, .. } => MediaContentPart::AudioData {
+                data: connector.fetch_audio_bytes(source).await?.bytes.into(),
+                mime_type: None,
+                uuid,
+            },
+            part => part,
+        })
+    }
+
     /// Fetch all connector-backed media parts and split them per modality,
     /// preserving their request-order UUID metadata.
     #[tracing::instrument(
@@ -1386,7 +1463,8 @@ impl MultimodalModelInfo {
                 .with_video_frame_sampling(sampling)
                 .with_default_video_sample_fps(default_fps);
         }
-        for mut part in media_parts {
+        for part in media_parts {
+            let mut part = self.read_local_file(part).await?;
             apply_video_fps(
                 &mut part,
                 video_sampling_policy.map(|(sampling, _)| sampling),
@@ -1570,6 +1648,7 @@ mod tests {
             video_preprocessor_config,
             audio_preprocessor_config,
             limit_mm_per_prompt,
+            &MediaAccess::default(),
             &registry,
         )
     }
@@ -2487,6 +2566,7 @@ mod tests {
             Arc::new(muse_spark_tokenizer()),
             HashMap::new(),
             &std::collections::HashMap::new(),
+            &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
         .unwrap()
@@ -2645,6 +2725,7 @@ mod tests {
             Arc::new(qwen3_vl_tokenizer()),
             limit_mm_per_prompt,
             &HashMap::new(),
+            &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
     }
