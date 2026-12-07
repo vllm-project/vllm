@@ -947,8 +947,6 @@ class NemotronH_Nano_VL_V2(
     SupportsReplaySSM,
 ):
     supports_mm_device_do_normalize = True
-    requires_sequential_video_encoding = True
-    """Temporarily needed for dynamic res video w/ conv3d, doesn't support bs>1 yet"""
 
     # LoRA covers the language model only
     is_non_gated_moe = NemotronHForCausalLM.is_non_gated_moe
@@ -1805,16 +1803,6 @@ class NemotronH_Nano_VL_V2(
         )
 
         return RadioModel(config=radio_config)
-
-    def copy_inputs_before_cuda_graphs(self, input_buffers, **kwargs):
-        return self.language_model.mamba_cache.copy_inputs_before_cuda_graphs(
-            input_buffers, **kwargs
-        )
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
-            batch_size
-        )
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: "VllmConfig"):
