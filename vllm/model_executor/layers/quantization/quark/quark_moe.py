@@ -258,7 +258,7 @@ class QuarkMoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def get_moe_method(
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         module: RoutedExperts,
         method_cls: type["QuarkMoEMethod"],
         weight_quant_key: QuantKey | None,
@@ -334,7 +334,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
         weight_config: dict[str, Any],
         pack_method: str,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig | None" = None,  # type: ignore # noqa F821
+        quant_config: "QuarkConfig | None" = None,  # noqa F821
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
 
@@ -1831,6 +1831,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_bias=w2_bias,
                 w13_input_scale=layer.w13_input_scale,
                 w2_input_scale=layer.w2_input_scale,
+                activation=self.moe.activation,
             )
         else:
             converted_weights = convert_weight_to_mxfp4_moe_kernel_format(
@@ -1909,6 +1910,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 gemm1_beta=getattr(layer, "swiglu_beta", None),
                 swiglu_limit=getattr(layer, "swiglu_limit", None),
                 layer=layer,
+                moe_config=self.moe,
+                activation_key=self.activation_quant_key,
             )
 
         # Emulation and other schemes
@@ -2204,7 +2207,7 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
     def __init__(
         self,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         activation_quant_key: QuantKey | None,
     ):
         super().__init__(moe, kNvfp4Static, activation_quant_key)

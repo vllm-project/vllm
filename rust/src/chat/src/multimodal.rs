@@ -48,12 +48,15 @@ mod input;
 mod item;
 mod models;
 pub(crate) mod preprocessed;
+mod registry;
 mod tensor;
 mod timing;
 mod video;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
+pub(crate) use self::models::register_builtin;
+pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 
@@ -145,10 +148,12 @@ impl MultimodalModelContext {
 
     /// Resolve a static model processor spec for one loaded model.
     ///
-    /// Local model support ([`models`]) is consulted before the
-    /// `llm-multimodal` registry.
-    fn resolve_model_spec(&self) -> Option<&'static dyn ModelProcessorSpec> {
-        models::lookup_spec(&self.metadata())
+    /// Specs in `registry` are consulted before the `llm-multimodal` registry.
+    fn resolve_model_spec(
+        &self,
+        registry: &MultimodalRegistry,
+    ) -> Option<&'static dyn ModelProcessorSpec> {
+        registry.lookup_spec(&self.metadata())
     }
 
     /// Build a vision preprocessor for one loaded model and modality.
@@ -526,6 +531,7 @@ impl MultimodalModelInfo {
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+        registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let config = match files.config {
             Some(path) => {
@@ -567,7 +573,7 @@ impl MultimodalModelInfo {
             tokenizer: TokenizerResolver(tokenizer),
         };
 
-        let Some(model_spec) = context.resolve_model_spec() else {
+        let Some(model_spec) = context.resolve_model_spec(registry) else {
             // Every limit at 0 is Python's `--language-model-only`.
             let media_disabled = [MmModality::Image, MmModality::Video, MmModality::Audio]
                 .into_iter()
@@ -600,6 +606,7 @@ impl MultimodalModelInfo {
                 "audio_kwargs",
             )?,
             limit_mm_per_prompt,
+            registry,
         )
     }
 
@@ -612,6 +619,7 @@ impl MultimodalModelInfo {
         video_preprocessor_config: PreProcessorConfig,
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
+        registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let (image, video) = Self::resolve_vision_lanes(
             &context,
@@ -667,13 +675,7 @@ impl MultimodalModelInfo {
             return Ok(None);
         }
 
-        let media_connector = Arc::new(MediaConnector::new(
-            // The connector finishes the build (forcing its redirect policy
-            // and DNS resolver). llm-multimodal enables no reqwest TLS
-            // backend; this workspace's `native-tls` feature provides it.
-            reqwest_0_13::Client::builder(),
-            MediaConnectorConfig::default(),
-        )?);
+        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig::default())?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -691,7 +693,7 @@ impl MultimodalModelInfo {
             .map(|modality| {
                 let limit = (limit_mm_per_prompt.get(&modality))
                     .and_then(MmLimitSpec::count)
-                    .or_else(|| models::default_item_limit(&context.metadata(), modality))
+                    .or_else(|| registry.default_item_limit(&context.metadata(), modality))
                     .unwrap_or(DEFAULT_MM_ITEMS_PER_PROMPT);
                 (modality, limit)
             })
@@ -1057,6 +1059,16 @@ fn extract_media_parts(
 pub enum InputAudioFormat {
     Wav,
     Mp3,
+}
+
+fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
+    Ok(MediaConnector::new(
+        // The connector finishes the build (forcing its redirect policy
+        // and DNS resolver). llm-multimodal enables no reqwest TLS
+        // backend; this workspace's `native-tls` feature provides it.
+        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::VERSION)),
+        config,
+    )?)
 }
 
 /// Wrap OpenAI base64 audio in a data URL consumed by `MediaConnector`.
@@ -1549,7 +1561,8 @@ mod tests {
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
     ) -> Result<Option<MultimodalModelInfo>> {
-        let model_spec = context.resolve_model_spec().expect("model spec should resolve");
+        let registry = models::test_helpers::builtin();
+        let model_spec = context.resolve_model_spec(&registry).expect("model spec should resolve");
         MultimodalModelInfo::from_loaded(
             context,
             model_spec,
@@ -1557,6 +1570,7 @@ mod tests {
             video_preprocessor_config,
             audio_preprocessor_config,
             limit_mm_per_prompt,
+            &registry,
         )
     }
 
@@ -2473,6 +2487,7 @@ mod tests {
             Arc::new(muse_spark_tokenizer()),
             HashMap::new(),
             &std::collections::HashMap::new(),
+            &models::test_helpers::builtin(),
         )
         .unwrap()
         .unwrap();
@@ -2580,7 +2595,10 @@ mod tests {
     #[test]
     fn step5_vl_declares_unlimited_image_modality_only() {
         let info = step5_vl_info();
-        let raw = info.context.resolve_model_spec().expect("step3_vl spec should resolve");
+        let raw = info
+            .context
+            .resolve_model_spec(&models::test_helpers::builtin())
+            .expect("step3_vl spec should resolve");
         let limits = raw.modality_limits(&info.context.metadata()).unwrap();
 
         assert_eq!(limits.get(&Modality::Image), Some(&usize::MAX));
@@ -2627,6 +2645,7 @@ mod tests {
             Arc::new(qwen3_vl_tokenizer()),
             limit_mm_per_prompt,
             &HashMap::new(),
+            &models::test_helpers::builtin(),
         )
     }
 
@@ -2748,7 +2767,9 @@ mod tests {
             config: serde_json::json!({"model_type": "deepseek_v41"}),
             tokenizer: TokenizerResolver(Arc::new(TestTokenizer::new())),
         };
-        let raw = context.resolve_model_spec().expect("deepseek_v41 spec should resolve");
+        let raw = context
+            .resolve_model_spec(&models::test_helpers::builtin())
+            .expect("deepseek_v41 spec should resolve");
         let spec = ResolvedMultimodalSpec::new(raw, Modality::Image);
 
         assert_eq!(spec.primary_key(), "patches");
@@ -3055,7 +3076,10 @@ mod tests {
             config,
             tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
         };
-        assert_eq!(context.resolve_model_spec().unwrap().name(), "qwen3_vl");
+        assert_eq!(
+            context.resolve_model_spec(&models::test_helpers::builtin()).unwrap().name(),
+            "qwen3_vl"
+        );
         let path_matched = from_context(
             context,
             PreProcessorConfig::default(),
@@ -3399,5 +3423,46 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// Some media hosts (e.g. Wikimedia Commons) reject requests without a
+    /// `User-Agent`; Python sends `vLLM/<version>`.
+    #[tokio::test]
+    async fn media_fetch_sends_vllm_user_agent() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut user_agent = None;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > "\r\n".len() {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("user-agent")
+                {
+                    user_agent = Some(value.trim().to_owned());
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .unwrap();
+            user_agent
+        });
+
+        let connector = new_media_connector(MediaConnectorConfig {
+            allow_private_hosts: true,
+            ..MediaConnectorConfig::default()
+        })
+        .unwrap();
+        connector
+            .fetch_image_bytes(llm_multimodal::MediaSource::Url(Arc::new(url)))
+            .await
+            .unwrap();
+
+        let expected = format!("vLLM/{}", vllm_build_info::VERSION);
+        assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
     }
 }
