@@ -20,6 +20,8 @@ faithful model of the worker's slot accounting.
 
 import pytest
 
+from vllm.config import LoRAConfig
+from vllm.lora.request import LoRARequest
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -208,3 +210,242 @@ def test_reset_prefix_cache_same_step_resume_purges_then_re_adds():
     # it. No overflow, A still occupies its single slot afterward.
     slots.apply(out)
     assert slots.occupied == {"A"}
+
+
+def test_resumed_streaming_session_keeps_worker_slot_against_lora_skip():
+    """Regression for #69139: a resumed streaming session skipped on a LoRA
+    limit still holds its worker slot, so another request must not take it."""
+    STOP_TOKEN = 7
+    scheduler = create_scheduler(max_num_seqs=2, lora_config=LoRAConfig(max_loras=1))
+    slots = WorkerSlots(max_num_reqs=2)
+
+    (session,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        req_ids=["session"],
+        stop_token_ids=[STOP_TOKEN],
+        max_tokens=16,
+    )
+    session.resumable = True
+    session.lora_request = LoRARequest("lora-2", 2, "/path/2")
+    scheduler.add_request(session)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    scheduler.update_from_output(out, _model_runner_output(["session"], [[STOP_TOKEN]]))
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    (req_a,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=["a"], ignore_eos=True, max_tokens=100
+    )
+    req_a.lora_request = LoRARequest("lora-1", 1, "/path/1")
+    scheduler.add_request(req_a)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    scheduler.update_from_output(out, _model_runner_output(["a"], [[42]]))
+    assert req_a.status == RequestStatus.RUNNING
+
+    # Resuming S moves it from WAITING_FOR_STREAMING_REQ to WAITING while it
+    # still holds its worker slot.
+    (session_update,) = create_requests(
+        num_requests=1, num_tokens=2, req_ids=["session"], max_tokens=16
+    )
+    session_update.resumable = True
+    scheduler.add_request(session_update)
+    assert session.status == RequestStatus.WAITING
+
+    # Request B arrives without a LoRA; S is skipped on max_loras=1, and B must
+    # NOT be admitted into S's occupied worker slot.
+    (req_b,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=["b"], ignore_eos=True, max_tokens=100
+    )
+    scheduler.add_request(req_b)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert "b" not in [r.req_id for r in out.scheduled_new_reqs]
+    assert req_b in scheduler.waiting
+
+
+def test_resumed_session_runs_when_it_holds_the_only_slot():
+    """A resumed streaming session must be allowed to re-enter running in the
+    worker slot it already owns, even when max_num_seqs is full."""
+    STOP_TOKEN = 7
+    scheduler = create_scheduler(max_num_seqs=1)
+    slots = WorkerSlots(max_num_reqs=1)
+
+    (session,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        req_ids=["session"],
+        stop_token_ids=[STOP_TOKEN],
+        max_tokens=16,
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    scheduler.update_from_output(out, _model_runner_output(["session"], [[STOP_TOKEN]]))
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    (update,) = create_requests(
+        num_requests=1, num_tokens=2, req_ids=["session"], max_tokens=16
+    )
+    update.resumable = True
+    scheduler.add_request(update)
+    assert session.status == RequestStatus.WAITING
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert set(out.num_scheduled_tokens) == {"session"}
+    assert slots.occupied == {"session"}
+
+
+def test_resumed_session_runs_ahead_of_loaded_request_waiting_for_slot():
+    """When all worker slots are occupied by a resumed session, a KV-holding
+    waiting request ahead of it must be skipped while the resumed session runs
+    in its own slot."""
+    STOP_TOKEN = 7
+    scheduler = create_scheduler(max_num_seqs=1)
+    slots = WorkerSlots(max_num_reqs=1)
+
+    (session,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        req_ids=["session"],
+        stop_token_ids=[STOP_TOKEN],
+        max_tokens=16,
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    scheduler.update_from_output(out, _model_runner_output(["session"], [[STOP_TOKEN]]))
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    # Place a non-slot-holding KV-loaded request ahead of the session in
+    # kv_holding_waiting (e.g. a completed async KV load waiting for a slot).
+    (loaded,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=["loaded"], max_tokens=16
+    )
+    loaded.num_computed_tokens = 2
+    scheduler.requests["loaded"] = loaded
+    scheduler.kv_holding_waiting.prepend_request(loaded)
+
+    (update,) = create_requests(
+        num_requests=1, num_tokens=2, req_ids=["session"], max_tokens=16
+    )
+    update.resumable = True
+    scheduler.add_request(update)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert set(out.num_scheduled_tokens) == {"session"}
+    assert loaded in scheduler.kv_holding_waiting
+    assert slots.occupied == {"session"}
+
+
+def test_session_resumed_by_queued_input_keeps_worker_slot_until_aborted():
+    """When the next streaming input is already queued before the stop token
+    arrives, _handle_stopped_request transitions the session directly to
+    WAITING; its worker slot must stay reserved until scheduled or aborted."""
+    STOP_TOKEN = 7
+    scheduler = create_scheduler(max_num_seqs=1)
+    slots = WorkerSlots(max_num_reqs=1)
+
+    (session,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        req_ids=["session"],
+        stop_token_ids=[STOP_TOKEN],
+        max_tokens=16,
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+
+    # Queue the next input chunk WHILE session is still RUNNING.
+    (queued_update,) = create_requests(
+        num_requests=1, num_tokens=2, req_ids=["session"], max_tokens=16
+    )
+    queued_update.resumable = True
+    scheduler.add_request(queued_update)
+
+    # Stop token arrives: _handle_stopped_request consumes queued_update and
+    # puts session straight into WAITING without ever parking.
+    scheduler.update_from_output(out, _model_runner_output(["session"], [[STOP_TOKEN]]))
+    assert session.status == RequestStatus.WAITING
+    assert "session" in scheduler.held_streaming_slot_req_ids
+
+    # Simulate the resumed session being skipped on the next step (e.g.
+    # waiting on deliverable stale output or LoRA capacity) while req_b waits.
+    session.num_stale_output_tokens = 1
+    session.drop_stale_output = False
+    (req_b,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=["b"], ignore_eos=True, max_tokens=100
+    )
+    scheduler.add_request(req_b)
+
+    out = scheduler.schedule()
+    # Before the fix, req_b over-admits the single worker slot ("No free indices").
+    slots.apply(out)
+    assert "b" not in [r.req_id for r in out.scheduled_new_reqs]
+    assert req_b in scheduler.waiting
+
+    # Aborting session releases its held worker slot so req_b can be admitted.
+    scheduler.finish_requests("session", RequestStatus.FINISHED_ABORTED)
+    assert "session" not in scheduler.held_streaming_slot_req_ids
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["b"]
+    assert slots.occupied == {"b"}
+
+
+def test_session_parked_after_preemption_reserves_no_slot():
+    """If a running streaming session is preempted while a step is in flight
+    and that step's stop token then parks it, the worker already freed its
+    slot on preemption, so it must not block another waiting request."""
+    STOP_TOKEN = 7
+    scheduler = create_scheduler(max_num_seqs=1, enable_prefix_caching=True)
+    slots = WorkerSlots(max_num_reqs=1)
+
+    (session,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        req_ids=["session"],
+        stop_token_ids=[STOP_TOKEN],
+        max_tokens=16,
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+
+    # Preempt the session while step 1 is still in flight (freeing its slot).
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert session.status == RequestStatus.PREEMPTED
+
+    # Step 1's output arrives with a stop token (simulate non-dropped stale
+    # output from an async preemption) and parks the session.
+    session.drop_stale_output = False
+    scheduler.update_from_output(out, _model_runner_output(["session"], [[STOP_TOKEN]]))
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert "session" not in scheduler.held_streaming_slot_req_ids
+
+    # Another request arrives and must be admitted into the free slot.
+    (other,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=["other"], max_tokens=16
+    )
+    scheduler.add_request(other)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert set(out.num_scheduled_tokens) == {"other"}
+    assert slots.occupied == {"other"}
