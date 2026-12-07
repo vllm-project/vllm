@@ -85,7 +85,7 @@ Réponds avec un seul objet JSON, sans texte autour :
 - decision : une des valeurs permises listées plus bas.
 - ball : "us" (une lane de la flotte doit agir), "user" (le user doit arbitrer), ou "other" (quelqu'un hors de la flotte : un mainteneur amont, un relecteur étranger, un bot).
 - ball_who : qui doit agir, en clair ; requis seulement si ball vaut "other".
-- evidence_ids : de 1 à 3 identifiants de passages du fil, recopiés tels qu'ils sont affichés entre crochets (T, B2, C4.1, R1). Ce sont les passages qui justifient la décision : les plus récents, ceux qui disent qui attend quoi.
+- evidence_ids : de 1 à 3 identifiants de passages du fil, recopiés tels qu'affichés entre crochets (T, B2, C4.1, R1) : ceux qui justifient la décision.
 - reason : phrases simples, 500 caractères au plus.
 - something_new : pour relancer et registre seulement : ce qui se passe, ce qui est demandé (une question à laquelle on répond par oui/non, ou un choix a/b/c), ce qui arrive sans réponse ; 900 caractères au plus ; sinon "".
 - resume_when : pour pause seulement, la condition de reprise ; sinon ""."""
@@ -221,6 +221,7 @@ def prompt_parts(unit, now, max_chars=24000, lane=""):
     """The prompt in three pieces: the system text, the metadata head, the passages shown."""
     allow = allowed_decisions(unit, now)
     head = ["Artefact : %s %s -- %s" % (unit["kind"], unit["id"], clip(unit.get("title") or "", 300)),
+            "Aujourd'hui : %s (UTC)." % now.strftime("%Y-%m-%d"),
             "État : %s%s. Auteur : %s. Créé : %s. Dernière activité : %s (il y a %.1f j)." % (
                 unit["state"], " (fusionnée)" if unit.get("merged") else "", unit.get("author"),
                 unit["created_at"], unit["updated_at"], age_days(unit, now)),

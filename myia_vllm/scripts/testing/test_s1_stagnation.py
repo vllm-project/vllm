@@ -171,6 +171,7 @@ def test_the_prompt_keeps_the_end_of_the_thread_within_its_budget():
     assert user.endswith(s1.REMINDER)
     assert system == s1.SYSTEM                                          # the contract is the system message, never dropped
     assert "Décisions permises : relancer, session_deep, pause." in user and "« us » = cette lane" in user
+    assert "Aujourd'hui : 2026-12-07 (UTC)." in user                         # an expiry test needs today's date
 
 
 def test_a_resume_condition_is_surfaced_without_the_harness_deciding():
