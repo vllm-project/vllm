@@ -496,16 +496,8 @@ class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
 @pytest.mark.parametrize("vocab_size", [512, 32000, 64000, 128000])
 @pytest.mark.parametrize("stage", STAGES)
 @pytest.mark.parametrize("embed_scale", [None, 16.0])
-@pytest.mark.parametrize("batched_input", [False, True])
 def test_embeddings(
-    default_vllm_config,
-    dist_init,
-    num_loras,
-    device,
-    vocab_size,
-    stage,
-    embed_scale,
-    batched_input,
+    default_vllm_config, dist_init, num_loras, device, vocab_size, stage, embed_scale
 ) -> None:
     # For multi-GPU testing of Triton kernel, we must explicitly set the CUDA
     # device, see: https://github.com/triton-lang/triton/issues/2925
@@ -563,9 +555,6 @@ def test_embeddings(
         )
 
         input_ids = torch.cat(inputs)
-        if batched_input:
-            input_ids = input_ids.unsqueeze(0)
-        lora_result = lora_embedding(input_ids).view(-1, 256)
 
         expected_results: list[torch.Tensor] = []
         for input_, lora_id in zip(inputs, prompt_mapping):
@@ -580,8 +569,13 @@ def test_embeddings(
             expected_results.append(result)
         expected_result = torch.cat(expected_results)
 
-        rtol, atol = TOLERANCES[lora_result.dtype]
-        torch.testing.assert_close(lora_result, expected_result, rtol=rtol, atol=atol)
+        for input_, expected in (
+            (input_ids, expected_result),
+            (input_ids.unsqueeze(0), expected_result.unsqueeze(0)),
+        ):
+            lora_result = lora_embedding(input_)
+            rtol, atol = TOLERANCES[lora_result.dtype]
+            torch.testing.assert_close(lora_result, expected, rtol=rtol, atol=atol)
 
         # Check that resetting the lora weights succeeds
 
@@ -604,13 +598,15 @@ def test_embeddings(
         )
 
         input_ids = torch.cat(inputs)
-        if batched_input:
-            input_ids = input_ids.unsqueeze(0)
-        lora_result = lora_embedding(input_ids).view(-1, 256)
-        expected_result = embedding(torch.cat(inputs))
+        expected_result = embedding(input_ids)
 
-        rtol, atol = TOLERANCES[lora_result.dtype]
-        torch.testing.assert_close(lora_result, expected_result, rtol=rtol, atol=atol)
+        for input_, expected in (
+            (input_ids, expected_result),
+            (input_ids.unsqueeze(0), expected_result.unsqueeze(0)),
+        ):
+            lora_result = lora_embedding(input_)
+            rtol, atol = TOLERANCES[lora_result.dtype]
+            torch.testing.assert_close(lora_result, expected, rtol=rtol, atol=atol)
 
 
 @torch.inference_mode()
