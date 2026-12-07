@@ -527,3 +527,75 @@ def test_grouped_topk_single_group_nonfinite_scores(
 
     torch.testing.assert_close(actual_ids, expected_ids)
     torch.testing.assert_close(actual_values, expected_values, atol=2e-5, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("num_experts", [256, 384, 512])
+@pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
+@pytest.mark.parametrize("renormalize", [True, False])
+def test_grouped_topk_single_group_batch_invariance_1024_boundary(
+    num_experts: int, scoring_func: str, renormalize: bool
+):
+    """Single-group block (<=1024 tokens) and warp (>1024 tokens) kernels must
+    produce bit-identical routing weights and expert indices for the same rows."""
+    set_random_seed(0)
+    logits = torch.randn((1025, num_experts), dtype=torch.float32, device="cuda")
+    bias = torch.randn((num_experts,), dtype=torch.float32, device="cuda")
+
+    values_1024, ids_1024 = _run_single_group_topk(
+        logits[:1024].contiguous(),
+        bias,
+        8,
+        scoring_func=scoring_func,
+        renormalize=renormalize,
+    )
+    values_1025, ids_1025 = _run_single_group_topk(
+        logits,
+        bias,
+        8,
+        scoring_func=scoring_func,
+        renormalize=renormalize,
+    )
+
+    assert torch.equal(ids_1024, ids_1025[:1024])
+    assert torch.equal(values_1024, values_1025[:1024])
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize(
+    "num_experts,num_tokens", [(128, 16), (256, 1024), (256, 1025)]
+)
+def test_grouped_topk_single_group_warp_no_bias_cancellation(
+    num_experts: int, num_tokens: int
+):
+    """Recomputing unbiased scores in single_group_topk_warp_kernel avoids
+    (unbiased + bias) - bias cancellation when bias dominates sigmoid(logit)."""
+    logits = torch.full(
+        (num_tokens, num_experts), -20.0, dtype=torch.float32, device="cuda"
+    )
+    logits[:, :8] = -18.0
+    bias = torch.zeros((num_experts,), dtype=torch.float32, device="cuda")
+    bias[:8] = 10.0
+
+    actual_values, actual_ids = _run_single_group_topk(
+        logits,
+        bias,
+        8,
+        scoring_func="sigmoid",
+        renormalize=True,
+    )
+
+    expected_ids = (
+        torch.arange(8, dtype=torch.int32, device="cuda")
+        .unsqueeze(0)
+        .expand(num_tokens, -1)
+    )
+    expected_values = torch.full(
+        (num_tokens, 8), 1.0 / 8, dtype=torch.float32, device="cuda"
+    )
+    assert torch.equal(actual_ids, expected_ids)
+    torch.testing.assert_close(actual_values, expected_values, atol=1e-6, rtol=0)
