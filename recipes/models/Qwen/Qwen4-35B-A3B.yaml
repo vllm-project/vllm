@@ -314,6 +314,21 @@ guide: |
   and peaked at 30,044 MiB with 56,880 KV tokens. Both options keep the QSA
   indexer in FP8.
 
+  For a single 128K request with FP8 main KV, replace `--max-model-len 32768`
+  in the RTX 5090 command with the two arguments below. This applies 128×128
+  block FP8 only to the GDN QKV/Z input projections. The GDN output
+  projections stay in BF16 and the routed experts stay in NVFP4.
+
+  ```bash
+  --max-model-len 131072 \
+  --quantization-config '{"targets":{"re:^(?:language_model\\.model|model\\.language_model|model)\\.layers\\.(?:[0-9]|[1-3][0-9])\\.linear_attn\\.(?:in_proj_qkvz|in_proj_qkv|in_proj_z)$":"fp8_per_block"}}'
+  ```
+
+  At the same 0.92 GPU memory budget, the baseline failed to start at 128K
+  with BF16 GDN inputs (2.02 GiB of KV cache required, 1.76 GiB usable).
+  With block FP8 inputs, all three requests completed with 131,008 input
+  tokens and 64 output tokens each. Every response contained the expected code.
+
   ## Client usage
 
   - **Thinking:** set `reasoning_effort` to `xhigh`, `high` (default),
