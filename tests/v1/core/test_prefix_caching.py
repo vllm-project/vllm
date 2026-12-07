@@ -659,7 +659,9 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     connector = object.__new__(OffloadingConnector)
     connector._kv_cache_config = manager.kv_cache_config
     connector.connector_scheduler = SimpleNamespace(
-        get_num_new_matched_tokens=lookup, bind_gpu_block_pools=lambda _: None, bind_core_block_ids=lambda _: None
+        get_num_new_matched_tokens=lookup,
+        bind_gpu_block_pools=lambda _: None,
+        bind_core_block_ids=lambda _: None,
     )
     if nested:
         for _ in range(2):

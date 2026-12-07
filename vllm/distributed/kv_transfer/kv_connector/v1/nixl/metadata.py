@@ -70,10 +70,11 @@ HB_NOTIF_PREFIX = "HB:"
 #      physical_blocks_per_logical_kv_block, ssm_sizes and ple_block_len with
 #      physical_blocks_per_group, and layer_num_kv_heads with each layer's
 #      slice_for_tp_transfer views
-#  19: Replace num_blocks with the now required per-region region_num_blocks,
+#  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
+#  20: Replace num_blocks with the now required per-region region_num_blocks,
 #      remove physical_blocks_per_group
 #
-NIXL_CONNECTOR_VERSION: int = 19
+NIXL_CONNECTOR_VERSION: int = 20
 
 
 @dataclass(slots=True)

@@ -1535,6 +1535,7 @@ class OffloadingConnectorScheduler:
             self._sliding_window_groups
             and self._current_batch_write_candidate_block_ids
         ):
+            blocks_per_chunk = self.config.blocks_per_chunk
             for req_id, req_status in self._req_status.items():
                 ends = new_block_ids_end.get(req_id)
                 limit = (
@@ -1553,11 +1554,10 @@ class OffloadingConnectorScheduler:
                             (idx for idx in first_live_idxs if idx is not None),
                             default=0,
                         )
-                        * self.config.blocks_per_chunk
+                        * blocks_per_chunk
                     )
                     end = ends[i] if ends is not None else len(group_state.block_ids)
                     if limit is not None:
-                        group_config = self.config.kv_group_configs[config_group_idx]
                         limit_chunks = limit // group_config.tokens_per_chunk
                         end = min(end, limit_chunks * blocks_per_chunk)
                     for j in range(start, end):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -141,7 +141,9 @@ class SlabPool:
         self.allocation_budget: SlabAllocationBudget | None = None
 
     @contextmanager
-    def limit_allocations(self, reserved: dict[int, int], extra: int) -> Iterator[None]:
+    def limit_allocations(
+        self, reserved: dict[int, int], extra: int
+    ) -> Generator[None]:
         """Reserve each pool's minimum and let all pools use the remainder."""
         assert self.allocation_budget is None
         self.allocation_budget = SlabAllocationBudget(reserved, extra)

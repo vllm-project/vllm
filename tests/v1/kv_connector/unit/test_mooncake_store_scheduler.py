@@ -66,7 +66,6 @@ from vllm.v1.request import Request, RequestStatus
 
 
 class _TestMooncakeStoreScheduler(MooncakeStoreScheduler):
-    _gpu_block_pools: tuple[BlockPool, ...]
     _store_coord: MooncakeStoreCoordinator
 
 

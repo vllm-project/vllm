@@ -96,7 +96,7 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self._attn_group_ids: list[int] = [0]
         self._num_ssm_scratch_blocks = 0
         self._mamba_align_block_size = None
-        self._failed_read_block_ids_to_zero: set[int] = set()
+        self._failed_read_block_ids_to_zero: set[tuple[int, int]] = set()
         self._mamba_block_size = 16
         self._is_hma_required = False
         self.kv_cache_config = SimpleNamespace(
