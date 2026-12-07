@@ -26,6 +26,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _uses_adaptive_verification(vllm_config: VllmConfig) -> bool:
+    spec = vllm_config.speculative_config
+    return spec is not None and spec.enable_adaptive_verification
+
+
 @dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
     """Per-step metadata of a PCP rank-local batch."""
@@ -181,6 +186,18 @@ class PCPManager:
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
         speculative_config = vllm_config.speculative_config
+        adaptive = _uses_adaptive_verification(vllm_config)
+        if adaptive and not (
+            current_platform.is_cuda()
+            and model_config.hf_text_config.model_type == "deepseek_v41"
+            and speculative_config is not None
+            and speculative_config.use_dspark()
+            and parallel_config.decode_context_parallel_size == 1
+        ):
+            raise NotImplementedError(
+                "MRV2 PCP with adaptive verification requires DeepSeek-V4.1 "
+                "DSpark on CUDA with DCP=1."
+            )
         if speculative_config is not None and (
             reason := speculative_config.speculator_config.pcp_unsupported_reason(
                 parallel_config
@@ -197,16 +214,19 @@ class PCPManager:
             is_sparse_mla
             and parallel_config.decode_context_parallel_size == 1
             and cudagraph_mode != CUDAGraphMode.NONE
+            and not adaptive
             and getattr(model_config.hf_text_config, "model_type", None)
             not in ("deepseek_v32", "glm_moe_dsa")
         ):
             raise NotImplementedError(
                 "MRV2 sparse MLA PCP supports CUDA graphs only for DeepSeek-V3.2 "
-                "and GLM-5.2/5.3. Set -cc.cudagraph_mode=NONE."
+                "and GLM-5.2/5.3, or DeepSeek-V4.1 with adaptive verification. "
+                "Set -cc.cudagraph_mode=NONE for other configurations."
             )
         if (
             cudagraph_mode.has_full_cudagraphs()
             and not cudagraph_mode.separate_routine()
+            and not adaptive  # Adaptive verification resolves to a decode routine.
         ):
             raise NotImplementedError(
                 "MRV2 PCP supports full CUDA graphs for decode-only routines. "
@@ -342,9 +362,14 @@ class PCPManager:
         padded_num_tokens: int | None = None,
     ) -> tuple[list[list[RankSegment]], list[int]]:
         replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
+        replicate_batch = (
+            not self.shard_decode_requests
+            and not is_prefilling.any()
+            and int(query_start_loc_np[-1]) == num_scheduled_tokens.sum()
+        )
         segments_by_rank = []
         per_rank_num_tokens = []
-        for rank in range(self.pcp_world_size):
+        for rank in range(1 if replicate_batch else self.pcp_world_size):
             segments = self._get_rank_segments(
                 rank,
                 num_scheduled_tokens,
@@ -354,6 +379,9 @@ class PCPManager:
             num_rank_tokens = sum(segment.num_tokens for segment in segments)
             segments_by_rank.append(segments)
             per_rank_num_tokens.append(num_rank_tokens)
+        if replicate_batch:
+            segments_by_rank *= self.pcp_world_size
+            per_rank_num_tokens *= self.pcp_world_size
 
         # PCP=2 example:
         #   global batch:       [A B C D E F G]
@@ -372,6 +400,23 @@ class PCPManager:
                 f"batch: {padded_num_tokens} < {max(per_rank_num_tokens)}."
             )
         num_expanded_tokens = padded_num_tokens * self.pcp_world_size
+        if replicate_batch:
+            num_tokens = per_rank_num_tokens[0]
+            hidden_restore_idx = np.arange(num_tokens, dtype=np.int64)
+            local_gather_idx = np.zeros(padded_num_tokens, dtype=np.int64)
+            local_gather_idx[:num_tokens] = hidden_restore_idx
+            self._hidden_restore_idx = async_tensor_h2d(
+                hidden_restore_idx, device=self.device
+            )
+            self._padded_gather_idx = async_tensor_h2d(
+                np.tile(local_gather_idx, self.pcp_world_size), device=self.device
+            )
+            write_mask = np.zeros(num_expanded_tokens, dtype=np.bool_)
+            write_mask[:num_tokens] = True
+            self._gathered_kv_write_mask = async_tensor_h2d(
+                write_mask, device=self.device
+            )
+            return segments_by_rank, per_rank_num_tokens
         padded_gather_idx = np.zeros(num_expanded_tokens, dtype=np.int64)
         gathered_kv_write_mask = np.zeros(num_expanded_tokens, dtype=np.bool_)
         for rank, segments in enumerate(segments_by_rank):
@@ -423,6 +468,8 @@ class PCPManager:
         is_prefilling: np.ndarray,
     ) -> int:
         """Return the largest real rank-local batch before graph padding."""
+        if not self.shard_decode_requests and not is_prefilling.any():
+            return int(num_scheduled_tokens.sum())
         return max(
             sum(
                 chunk_len
@@ -431,6 +478,22 @@ class PCPManager:
                 )
             )
             for rank in range(self.pcp_world_size)
+        )
+
+    def get_num_tokens_for_adaptive_dispatch(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        num_admitted_tokens: int,
+    ) -> int:
+        assert not self.shard_decode_requests
+        if not is_prefilling.any():
+            return num_admitted_tokens
+        # Only replicated decode rows change length after dispatch.
+        dropped = int(num_scheduled_tokens.sum()) - num_admitted_tokens
+        return (
+            self.get_num_tokens_for_dispatch(num_scheduled_tokens, is_prefilling)
+            - dropped
         )
 
     @staticmethod
@@ -471,6 +534,20 @@ class PCPManager:
         num_scheduled_tokens = global_batch.num_scheduled_tokens
         num_computed_tokens = global_batch.num_computed_tokens_np
         is_prefilling = global_batch.is_prefilling_np
+        variable_decode_reqs = 0
+        if num_scheduled_tokens.sum() != global_batch.num_tokens:
+            # The placeholder layout has the correct total for the leading
+            # verification requests. Preserve that span on every rank and
+            # use the device boundaries inside it.
+            assert not self.shard_decode_requests
+            assert global_batch.num_draft_tokens_per_req is not None
+            variable_decode_reqs = np.count_nonzero(
+                global_batch.num_draft_tokens_per_req
+            )
+            assert not is_prefilling[:variable_decode_reqs].any()
+            num_scheduled_tokens = np.diff(
+                global_batch.query_start_loc_np[: global_batch.num_reqs + 1]
+            )
 
         padded_num_tokens = None
         padded_num_reqs = None
@@ -595,6 +672,10 @@ class PCPManager:
         local_query_start_loc = input_buffers.query_start_loc[
             : num_reqs_after_padding + 1
         ]
+        if variable_decode_reqs:
+            local_query_start_loc[:variable_decode_reqs].copy_(
+                global_batch.query_start_loc[:variable_decode_reqs]
+            )
 
         local_to_global_req_idx = async_tensor_h2d(
             local_to_global_req_idx_np, device=self.device
@@ -659,6 +740,15 @@ class PCPManager:
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
             local_start_pos_np + local_num_scheduled_tokens
         )
+        max_query_len = None
+        if variable_decode_reqs:
+            seq_lens_cpu_upper_bound_np[:variable_decode_reqs] = (
+                global_batch.seq_lens_cpu_upper_bound[:variable_decode_reqs].numpy()
+            )
+            max_query_len = max(
+                int(global_batch.num_scheduled_tokens[:variable_decode_reqs].max()),
+                int(local_num_scheduled_tokens.max()),
+            )
         dcp_local_seq_lens_cpu_upper_bound = None
         if self.dcp_world_size > 1:
             # The largest DCP shard of each row's whole request, identical on
@@ -713,6 +803,7 @@ class PCPManager:
             num_computed_prefill_tokens_np=local_num_computed_prefill_tokens_np,
             is_prefilling_np=local_is_prefilling_np,
             max_seq_len_np=None,
+            max_query_len=max_query_len,
             has_prefill=local_has_prefill,
             decode_graph_eligible=not local_has_prefill,
             prefill_runs_as_decode_np=None,
@@ -827,6 +918,15 @@ class PCPManager:
     def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._hidden_restore_idx is None:
             return hidden_states
+        if (
+            current_platform.is_cuda()
+            and not self.shard_decode_requests
+            and not self.global_batch.has_prefill
+        ):
+            # The replica already has the canonical row order.
+            return get_pcp_group().broadcast(
+                hidden_states[: self.global_batch.num_tokens].contiguous(), src=0
+            )
         gathered = get_pcp_group().all_gather(hidden_states, dim=0)
         return gathered[self._hidden_restore_idx]
 
@@ -926,7 +1026,12 @@ def maybe_build_pcp_manager(
         pcp_world_size=pcp_size,
         pcp_rank=pcp_rank,
         device=device,
-        shard_decode_requests=parallel_config.pcp_shard_decode_requests,
+        shard_decode_requests=(
+            parallel_config.pcp_shard_decode_requests
+            and not (
+                current_platform.is_cuda() and _uses_adaptive_verification(vllm_config)
+            )
+        ),
         max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
         max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
         block_tables=block_tables,

@@ -105,6 +105,96 @@ def test_pcp_generates_with_pipeline_or_data_parallelism(pp_size, dp_size):
             assert response.usage.completion_tokens == 8
 
 
+def _cap_verification_at_four_tokens(worker):
+    manager = worker.model_runner.adaptive_verification
+    assert manager is not None
+    manager.set_cost_curves([(1, 0.0), (8, 0.0)], [(4, 1.0), (5, 1e6)])
+
+
+@pytest.mark.distributed(num_gpus=4)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or current_platform.device_count() < 4,
+    reason="Requires four CUDA GPUs",
+)
+def test_pcp_adaptive_dspark_matches_target(vllm_runner, enable_pickle):
+    """Exercise variable-length decode graphs and chunked prefill on real weights."""
+    from tests.models.utils import check_logprobs_close
+    from tests.v1.e2e.spec_decode.utils import get_spec_decode_metric_value
+    from vllm import SamplingParams
+
+    model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    options = dict(
+        language_model_only=True,
+        tokenizer_mode="deepseek_v41",
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        distributed_executor_backend="mp",
+        attention_backend="FLASHMLA_SPARSE_DSV41",
+        moe_backend="marlin",
+        engram_config={"cpu_offload": True},
+        kv_cache_dtype="fp8_ds_mla",
+        block_size=64 if current_platform.is_device_capability_family(90) else 128,
+        max_model_len=2048,
+        max_num_batched_tokens=256,
+        max_num_seqs=8,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        swa_bounded_replay=False,
+    )
+    prompts = [
+        "Give a short definition of a lighthouse.",
+        "The lighthouse on the headland guided sailing ships. " * 70
+        + "What was the lighthouse used for?",
+    ]
+    sampling = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=5)
+    with vllm_runner(model, **options, enforce_eager=True) as runner:
+        reference = runner.generate_w_logprobs(prompts, sampling, use_tqdm=False)
+    with vllm_runner(
+        model,
+        **options,
+        disable_log_stats=False,
+        compilation_config={
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [4, 8, 16, 32],
+        },
+        speculative_config={
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "enable_adaptive_verification": True,
+        },
+    ) as runner:
+        runner.collective_rpc(_cap_verification_at_four_tokens)
+        outputs = runner.generate_w_logprobs(prompts, sampling, use_tqdm=False)
+        metrics = runner.llm.get_metrics()
+        drafted = get_spec_decode_metric_value(
+            metrics, "vllm:spec_decode_num_draft_tokens"
+        )
+        verified = get_spec_decode_metric_value(
+            metrics, "vllm:spec_decode_num_verified_tokens"
+        )
+        assert 0 < verified < drafted
+    check_logprobs_close(
+        outputs_0_lst=reference,
+        outputs_1_lst=outputs,
+        name_0="PCP target",
+        name_1="PCP adaptive DSpark",
+    )
+    for ref, out in zip(reference, outputs, strict=True):
+        assert len(ref[0]) == len(out[0]) == sampling.max_tokens
+        assert ref[2] is not None and out[2] is not None
+        for ref_id, out_id, ref_lp, out_lp in zip(
+            ref[0], out[0], ref[2], out[2], strict=True
+        ):
+            assert out_lp[ref_id].logprob == pytest.approx(
+                ref_lp[ref_id].logprob, rel=0.05, abs=0.25
+            )
+            # After a near tie picks a different token, the prefixes differ.
+            if ref_id != out_id:
+                break
+
+
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     """The KV-only source publishes the same rank-major payload as attention."""
@@ -279,8 +369,7 @@ def test_pcp_replay_gathers_compacted_routing_ids(monkeypatch):
     torch.testing.assert_close(run_layers.call_args.args[3], values.repeat(2))
 
 
-@pytest.mark.parametrize("method,adaptive", [("mtp", False), ("dspark", True)])
-def test_pcp_rejects_speculation_other_than_fixed_length_dspark(method, adaptive):
+def test_pcp_rejects_mtp():
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
         quant_config=None,
@@ -292,11 +381,10 @@ def test_pcp_rejects_speculation_other_than_fixed_length_dspark(method, adaptive
             use_ubatching=False,
         ),
         speculative_config=SimpleNamespace(
-            use_dspark=lambda: method == "dspark",
-            enable_adaptive_verification=adaptive,
+            use_dspark=lambda: False,
         ),
     )
-    with pytest.raises(NotImplementedError, match="fixed-length DSpark"):
+    with pytest.raises(NotImplementedError, match="requires DSpark"):
         model_module.DeepseekV4Model(vllm_config=config)
 
 

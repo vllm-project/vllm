@@ -562,7 +562,9 @@ class DeepseekV41ModelState(DefaultModelState):
             # Every trimmed request spans all ranks, so each rank can derive
             # the same global kept count from its local request segments.
             global_dropped_lens = np.where(
-                keeps_rows, 0, np.maximum(pcp.global_query_lens_np - layers.window, 0)
+                keeps_rows | ~prefilling,
+                0,
+                np.maximum(pcp.global_query_lens_np - layers.window, 0),
             )
             kv_floor = np.where(
                 global_dropped_lens > 0,

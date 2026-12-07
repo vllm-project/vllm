@@ -255,6 +255,7 @@ steps:
   - tests/evals/gsm8k/configs/GLM-5.2-NVFP4-TP1-PCP4-DCP4-EP.yaml
   - tests/evals/gsm8k/configs/models-pcp.txt
   - tests/distributed/test_deepseek_v41_multimodal_pcp.py
+  - tests/models/test_deepseek_v41_pcp.py
   - vllm/model_executor/layers/quantization
   - vllm/config/parallel.py
   - vllm/distributed/parallel_state.py
@@ -264,8 +265,10 @@ steps:
   - vllm/model_executor/layers/sparse_attn_indexer.py
   - vllm/v1/attention/backends/mla/flashmla_sparse.py
   - vllm/v1/attention/backends/mla/indexer.py
+  - vllm/v1/core/sched/scheduler.py
   - vllm/v1/worker/gpu/model_runner.py
   - vllm/v1/worker/gpu/pcp_manager.py
+  - vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
   - vllm/v1/worker/gpu/mm/
   - vllm/v1/worker/gpu/model_states/default.py
   - vllm/models/deepseek_v41/
@@ -274,6 +277,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-pcp.txt
   - pytest -v -s tests/distributed/test_deepseek_v41_multimodal_pcp.py
+  - pytest -v -s tests/models/test_deepseek_v41_pcp.py -k pcp_adaptive_dspark
   mirror:
     amd:
       label: ":amd: (MI355) LM Eval PCP"

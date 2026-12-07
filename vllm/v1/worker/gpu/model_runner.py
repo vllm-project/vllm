@@ -1912,7 +1912,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
-            if self.pcp_manager is not None:
+            if (
+                self.pcp_manager is not None
+                and self.adaptive_verification is not None
+                and self.adaptive_verification.pcp_group is not None
+            ):
+                num_toks = self.pcp_manager.get_num_tokens_for_adaptive_dispatch(
+                    batch_req_state.num_scheduled_tokens,
+                    batch_req_state.is_prefilling_np,
+                    num_toks,
+                )
+            elif self.pcp_manager is not None:
                 num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
                     batch_req_state.num_scheduled_tokens,
                     batch_req_state.is_prefilling_np,

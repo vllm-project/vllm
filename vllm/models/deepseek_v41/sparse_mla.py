@@ -65,9 +65,17 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         super().__init__(*args, **kwargs)
         self.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        spec = self.vllm_config.speculative_config
+        self.replicate_decode = spec is not None and spec.enable_adaptive_verification
         if self.pcp_size > 1:
             self.no_replay_start = self.no_replay_start.new_zeros(
                 2 * self.vllm_config.scheduler_config.max_num_seqs + 1
+            )
+            self.cache_positions = torch.empty(
+                self.pcp_size
+                * self.vllm_config.scheduler_config.max_num_batched_tokens,
+                dtype=torch.int64,
+                device=self.device,
             )
         compress_ratios = getattr(
             self.vllm_config.model_config.hf_config, "compress_ratios", None
@@ -84,14 +92,34 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         replay_start: torch.Tensor | None = None,
     ) -> DeepseekSparseSWAMetadata:
         cm = common_attn_metadata
-        if self.pcp_size > 1:
-            local_slots = cm.slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
+        # DSpark uses the same builder with unexpanded query slots.
+        gathered_slots = (
+            self.pcp_size > 1
+            and cm.positions is not None
+            and cm.slot_mapping.numel() == self.pcp_size * cm.positions.numel()
+        )
+        if gathered_slots:
+            slots_by_rank = cm.slot_mapping.chunk(self.pcp_size)
+            local_slots = slots_by_rank[self.pcp_rank]
+            if self.replicate_decode and self.pcp_rank != 0:
+                # A replicated query is valid on every rank even though only
+                # rank 0 contributes its KV write.
+                assert cm.is_prefilling is not None
+                num_decodes = cm.num_reqs - int(cm.is_prefilling.sum())
+                end = int(cm.query_start_loc_cpu[num_decodes])
+                if num_decodes == cm.num_reqs:
+                    local_slots = slots_by_rank[0]
+                elif end:
+                    local_slots = torch.cat((slots_by_rank[0][:end], local_slots[end:]))
             cm = cm.replace(slot_mapping=local_slots)
         metadata = super().build(common_prefix_len, cm, fast_build, replay_start)
-        if self.pcp_size > 1:
+        if gathered_slots:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
             assert cm.positions is not None
-            metadata.cache_positions = get_pcp_group().all_gather(cm.positions, dim=0)
+            gathered = get_pcp_group().all_gather(cm.positions, dim=0)
+            metadata.cache_positions = self.cache_positions[: gathered.numel()].copy_(
+                gathered
+            )
         return metadata
 
 
@@ -210,6 +238,12 @@ class DeepseekV4SparseMLAMetadataBuilder(
             self.compressed_slot_mapping_buffer = torch.empty(
                 max_num_batched_tokens, dtype=torch.int64, device=device
             )
+            if self.pcp_size > 1:
+                self.gathered_slot_mapping_buffer = torch.empty(
+                    max_num_batched_tokens * self.pcp_size,
+                    dtype=torch.int64,
+                    device=device,
+                )
 
     def build(
         self,
@@ -236,9 +270,12 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 out=self.compressed_slot_mapping_buffer,
             )
             if self.pcp_size > 1:
-                slot_mapping = get_pcp_group().all_gather(
+                gathered = get_pcp_group().all_gather(
                     self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
                 )
+                slot_mapping = self.gathered_slot_mapping_buffer[
+                    : gathered.numel()
+                ].copy_(gathered)
 
         return DeepseekV4FlashMLAMetadata(
             num_reqs=cm.num_reqs,

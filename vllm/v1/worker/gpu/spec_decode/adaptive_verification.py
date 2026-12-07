@@ -11,8 +11,13 @@ import torch
 
 import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_pcp_group,
+    get_tp_group,
+)
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -233,8 +238,10 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        pcp_group: GroupCoordinator | None = None,
     ):
         self.req_states = req_states
+        self.pcp_group = pcp_group
         self.num_speculative_steps = req_states.num_speculative_steps
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
@@ -363,6 +370,10 @@ class AdaptiveVerificationManager:
         draft_curve, verify_curve = get_tp_group().broadcast_object(
             (draft_curve, verify_curve), src=0
         )
+        if self.pcp_group is not None:
+            draft_curve, verify_curve = self.pcp_group.broadcast_object(
+                (draft_curve, verify_curve), src=0
+            )
         if not draft_curve or not verify_curve:
             raise RuntimeError(
                 "Adaptive verification could not profile step costs. Pass "
@@ -384,6 +395,11 @@ class AdaptiveVerificationManager:
         """Publish this step's raw confidences for the ranking kernel and start
         copying them to the CPU, where a later step's budget reads them."""
         num_reqs = input_batch.num_reqs
+        active_confidences = confidence_probs[:num_reqs]
+        if self.pcp_group is not None:
+            # Use the same PCP source as the proposed tokens. Both host budget
+            # selection and device ranking then start from identical inputs.
+            self.pcp_group.broadcast(active_confidences, src=0)
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
@@ -394,7 +410,7 @@ class AdaptiveVerificationManager:
         # overwrites the slot they were reading before.
         self._stale_idx, write_idx = ready_idx, self._stale_idx
 
-        self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
+        self._confidence_probs[input_batch.idx_mapping] = active_confidences
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
 
@@ -656,4 +672,12 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        pcp_group=(
+            get_pcp_group()
+            if (
+                current_platform.is_cuda()
+                and vllm_config.parallel_config.prefill_context_parallel_size > 1
+            )
+            else None
+        ),
     )
