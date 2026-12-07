@@ -1242,9 +1242,11 @@ class EplbState:
                 )
 
     def _all_ranks_result_ready(self, model_state: EplbModelState) -> bool:
+        # The fatal error goes first: a retry clears a recoverable error, but
+        # not the fatal one. Both are set if the worker thread ends before the
+        # FT reset that follows a recoverable error.
         error = self.async_worker_fatal_error
-        recoverable = self.async_worker_recoverable_error
-        if error is None and recoverable is not None:
+        if error is None and (recoverable := self.async_worker_recoverable_error):
             recoverable_error, reset_epoch = recoverable
             if reset_epoch == self.ft_reset_epoch:
                 error = recoverable_error
