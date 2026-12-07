@@ -84,9 +84,15 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
                 .map_err(Status::invalid_argument)?,
         )
     };
+    let data = crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?;
+    // The wire has no metadata-only flag. The encoder input is never kept on
+    // the CPU, so a payload of only `keep_on_cpu` fields, possibly none, has
+    // none. With a multimodal processor, the model's encoder-input key
+    // decides instead.
+    let is_metadata_only = data.values().all(|elem| elem.field.keep_on_cpu());
     Ok(MmFeatureSpec {
         modality,
-        data: Some(crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?),
+        data: Some(data),
         identifier: feature.identifier,
         mm_hash: feature.mm_hash,
         mm_position: PlaceholderRange {
@@ -94,7 +100,7 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             length,
             is_embed,
         },
-        is_metadata_only: false,
+        is_metadata_only,
     })
 }
 
@@ -408,6 +414,35 @@ mod tests {
                 "media_io_kwargs cannot change preprocessed media features",
             ]
         "#]].assert_debug_eq(&messages);
+    }
+
+    /// A payload of only `keep_on_cpu` fields, or none, is metadata-only.
+    #[test]
+    fn features_without_gpu_fields_decode_as_metadata_only() {
+        let feature = |fields: &[(&str, bool)]| {
+            let kwargs: BTreeMap<_, _> = fields
+                .iter()
+                .map(|&(key, keep_on_cpu)| {
+                    let elem = MmFieldElem {
+                        data: Some(MmKwargValue::Int(1)),
+                        field: MmField::Batched(MmBatchedField { keep_on_cpu }),
+                    };
+                    (key, elem)
+                })
+                .collect();
+            let mut item = preprocessed();
+            let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
+                unreachable!()
+            };
+            feature.kwargs = Some(rmp_serde::to_vec_named(&kwargs).unwrap());
+            feature_from_proto(item).unwrap().is_metadata_only
+        };
+        assert!(feature(&[]));
+        assert!(feature(&[("image_grid_thw", true)]));
+        assert!(!feature(&[
+            ("image_grid_thw", true),
+            ("pixel_values", false)
+        ]));
     }
 
     #[test]

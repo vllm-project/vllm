@@ -1120,7 +1120,8 @@ async fn generate_prompt_info(
 /// An encoder instance returns the media features it submitted with only
 /// their CPU kwargs; sent back with the expanded prompt, they reach an EC or
 /// KV consumer engine as the same features without the encoder inputs, while
-/// transfer params pass through untouched.
+/// transfer params pass through untouched. A language-model-only consumer,
+/// which has no multimodal processor, takes them too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn prompt_media_round_trips_to_an_ec_or_kv_consumer() {
@@ -1264,6 +1265,11 @@ async fn prompt_media_round_trips_to_an_ec_or_kv_consumer() {
         let mut ready = default_ready_response();
         ready.allow_missing_mm_embeddings = true;
         let expected_features: Vec<_> = features.iter().map(MmFeatureSpec::cpu_subset).collect();
+        let lm_only = (
+            consumer_request.clone(),
+            token_ids.clone(),
+            expected_features.clone(),
+        );
         let (inference_service, control_service, engine_health, engine_task) =
             setup_grpc_service_with_ready(
                 b"engine-grpc-epd-consumer",
@@ -1296,6 +1302,35 @@ async fn prompt_media_round_trips_to_an_ec_or_kv_consumer() {
             .expect("consumer generate");
         engine_task.await.expect("mock engine task");
         consumer_task.abort();
+
+        let (lm_only_request, token_ids, expected_features) = lm_only;
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = true;
+        ready.is_kv_consumer = true;
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-epd-lm-only-consumer",
+                ready,
+                default_stream_output_specs(),
+                Arc::new(FakeTextBackend::default()),
+                move |request| {
+                    assert_eq!(decode_prompt_token_ids(request), Some(token_ids));
+                    assert_eq!(request.mm_features, Some(expected_features));
+                },
+            )
+            .await;
+        let (channel, lm_only_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        generate_prompt_info(&mut InferenceClient::new(channel), lm_only_request, stream)
+            .await
+            .expect("language-model-only consumer generate");
+        engine_task.await.expect("mock engine task");
+        lm_only_task.abort();
     }
 }
 
