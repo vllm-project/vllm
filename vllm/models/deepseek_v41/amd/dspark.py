@@ -50,6 +50,7 @@ from vllm.models.deepseek_v4.common.spec_decode import (
     context_wkv_quant_config,
     duplicate_context_wkv_weights,
 )
+from vllm.models.deepseek_v41.amd import akr_draft, akr_hooks, akr_sample
 
 from .model import (
     DeepseekV4DecoderLayer,
@@ -171,7 +172,11 @@ class DSparkDeepseekV4Model(nn.Module):
 
         `aux_hidden_states` is [T, hidden_size * len(target_layer_ids)].
         """
-        return self.main_norm(self.main_proj(aux_hidden_states))
+        # amd_kernels route `main_proj` (gemm.mxfp8_linear)
+        projected = akr_draft.main_proj(self, aux_hidden_states)
+        if projected is None:
+            projected = self.main_proj(aux_hidden_states)
+        return self.main_norm(projected)
 
     @torch.inference_mode()
     def precompute_and_store_context_kv(
@@ -349,9 +354,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         """Base logits U_k = lm_head(norm(head_hidden))."""
         # On gfx942 with --monokernel, the 5 rows of one request take the
         # torch GEMM instead of wvSplitK (ops/draft_lm_head.py).
-        return draft_lm_head.compute_logits(
-            self.logits_processor, self.lm_head, self.model.norm(hidden_states)
-        )
+        normed = self.model.norm(hidden_states)
+        # amd_kernels route `lm_head` (gemm.bf16_gemm), on the target's head
+        logits = akr_draft.lm_head_logits(self.logits_processor, self.lm_head, normed)
+        if logits is not None:
+            return logits
+        return draft_lm_head.compute_logits(self.logits_processor, self.lm_head, normed)
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Full-vocab draft: base logits, no d2t scatter.
@@ -387,6 +395,32 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         from .ops import fused_markov
 
         return fused_markov.sample_sequential(speculator, num_reqs, head_hidden)
+
+    def sample_markov_chain(
+        self,
+        speculator: "DSparkSpeculator",
+        base_logits: torch.Tensor,
+        prev: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        out_tokens: torch.Tensor,
+        *,
+        prev_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """All Markov steps of `DSparkSpeculator._sample_markov_chain` in one
+        amd_kernels launch, or None, having done nothing, for the speculator's
+        own loop."""
+        # amd_kernels route `markov` (sampling.markov_chain)
+        return akr_sample.markov_chain(
+            speculator,
+            self,
+            base_logits,
+            prev,
+            idx_map,
+            sample_pos,
+            out_tokens,
+            prev_indices,
+        )
 
     # --- Weight loading ----------------------------------------------------
 
@@ -507,6 +541,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
     def process_weights_after_loading(self) -> None:
         if self.use_mega_moe:
             finalize_mega_moe_weights(self)
+        akr_hooks.run_post_load(self)
 
     def _remap_dspark_name(self, name: str) -> str | None:
         """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.

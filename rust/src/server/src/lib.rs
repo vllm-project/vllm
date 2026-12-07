@@ -465,9 +465,6 @@ async fn serve(
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
-        let render_service =
-            grpc::RenderGrpcService::new(grpc::RenderServiceImpl::new(state.clone()))
-                .max_decoding_message_size(message_limit);
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
@@ -475,8 +472,7 @@ async fn serve(
             .add_service(health_service)
             .add_optional_service(control_service)
             .add_service(inference_service)
-            .add_optional_service(kv_events_service)
-            .add_service(render_service);
+            .add_optional_service(kv_events_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {
         None
