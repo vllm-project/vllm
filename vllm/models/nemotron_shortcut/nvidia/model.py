@@ -45,6 +45,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.models.interfaces import IsHybrid, SupportsPP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -576,7 +577,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
 
 def check_sdsa_indexer_loaded(model: nn.Module, loaded: set[str]) -> None:
     """Refuse to serve SDSA layers whose indexer the checkpoint did not provide."""
-    if getattr(model, "_sdsa_indexer_validated", False):
+    if weight_update_active() or getattr(model, "_sdsa_indexer_validated", False):
         return
     has_sparse = any(
         isinstance(m, NemotronShortcutSparseAttention) for m in model.modules()
@@ -798,6 +799,9 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     @classmethod
     def get_mamba_state_dtype_from_config(
