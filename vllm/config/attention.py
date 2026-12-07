@@ -103,7 +103,8 @@ class AttentionConfig:
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen"
     """Kernel backend for cached-context TRTLLM_RAGGED MLA prefill.
     CuTe DSL requires FP8 queries for head dimension 192 and does not support
-    head dimension 256. New-token prefill always uses TRTLLM."""
+    head dimension 256. Inputs unsupported by CuTe DSL fall back to trtllm-gen
+    without changing their dtype. New-token prefill always uses TRTLLM."""
 
     indexer_kv_dtype: IndexerKVDType | str = "auto"
     """Data type for the sparse-attention indexer K cache. "auto" picks the

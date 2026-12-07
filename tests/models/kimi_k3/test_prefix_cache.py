@@ -21,6 +21,7 @@ from prometheus_client.parser import text_string_to_metric_families
 
 from tests.models.utils import check_logprobs_close
 from tests.utils import RemoteOpenAIServer, multi_gpu_marks
+from vllm.config import ModelConfig
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
@@ -412,6 +413,63 @@ def _check_resend_reuses_prompt_checkpoint(
 )
 def test_dspark_exact_resend_reuses_prompt_checkpoint(prompt_len: int) -> None:
     _check_resend_reuses_prompt_checkpoint(DEPLOYMENTS["plain"], prompt_len)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="TRTLLM_RAGGED requires the SM100 family",
+)
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_cute_dsl_context_prefill_matches_recompute(
+    kv_cache_dtype: str, tmp_path
+) -> None:
+    """DSA context prefill keeps BF16 queries even with an FP8 KV cache."""
+    config = ModelConfig(model=MODEL, trust_remote_code=True).hf_config.to_dict()
+    config["text_config"]["dsa_config"] = {
+        "dsa_layers": [4, 8],
+        "index_head_dim": 128,
+        "index_num_heads": 32,
+        "index_k_norm_type": "layernorm",
+    }
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config))
+    args = Instance().args(Mode(128, False)) + [
+        "--hf-config-path",
+        str(tmp_path),
+        "--kv-cache-dtype",
+        kv_cache_dtype,
+        "--enforce-eager",
+        "--max-model-len",
+        "4096",
+        "--max-num-batched-tokens",
+        "2048",
+        "--attention-config",
+        json.dumps(
+            {
+                "mla_prefill_backend": "TRTLLM_RAGGED",
+                "trtllm_ragged_backend": "cute-dsl",
+                "use_prefill_query_quantization": True,
+            }
+        ),
+    ]
+    rng = random.Random(0)
+    # Stay within DSA's top-k while extending by more than its decode threshold.
+    prompt = [rng.randint(1000, 150000) for _ in range(2048)]
+    with RemoteOpenAIServer(MODEL, args, max_wait_seconds=STARTUP_TIMEOUT) as server:
+        cold = _complete(
+            server.url_root, prompt[: 640 + UNALIGNED_TAIL], "cute", max_tokens=1
+        )
+        extend = _complete(server.url_root, prompt, "cute", max_tokens=1)
+        recompute = _complete(server.url_root, prompt, "recompute", max_tokens=1)
+
+    assert _cached(cold) == _cached(recompute) == 0
+    assert _cached(extend) == 640
+    check_logprobs_close(
+        outputs_0_lst=[_tokens_text_logprobs(recompute)],
+        outputs_1_lst=[_tokens_text_logprobs(extend)],
+        name_0="recompute",
+        name_1="cute-dsl",
+    )
 
 
 @pytest.fixture

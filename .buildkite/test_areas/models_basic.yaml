@@ -415,6 +415,8 @@ steps:
   device: b200-k8s
   num_devices: 4
   source_file_dependencies:
+  - vllm/config/attention.py
+  - vllm/v1/attention/backends/mla/prefill/
   - vllm/models/kimi_k3/
   - vllm/v1/core/
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/

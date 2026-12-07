@@ -51,9 +51,6 @@ from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
 from vllm.v1.attention.backends.mla.prefill.selector import (
     MLAPrefillSelectorConfig,
 )
-from vllm.v1.attention.backends.mla.prefill.trtllm_ragged import (
-    is_cute_dsl_mla_prefill_supported,
-)
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.ops.flashmla import is_flashmla_dense_supported
 from vllm.v1.kv_cache_interface import (
@@ -2592,23 +2589,13 @@ def test_chunked_context_backend_correctness(
     use_prefill_query_quantization: bool,
     batch_spec_name: str,
 ):
-    """Split, packed, and context-free requests match the SDPA reference."""
+    """Context prefill, including CuTe fallbacks, matches the SDPA reference."""
     if prefill_backend != MLAPrefillBackendEnum.TRTLLM_RAGGED and (
         trtllm_ragged_backend == "cute-dsl" or use_prefill_query_quantization
     ):
         pytest.skip("TRTLLM ragged-specific test configuration")
     if use_prefill_query_quantization and kv_cache_dtype == "auto":
         pytest.skip("FP8 prefill queries require an FP8 KV cache")
-    if trtllm_ragged_backend == "cute-dsl":
-        query_dtype = (
-            current_platform.fp8_dtype()
-            if use_prefill_query_quantization
-            else torch.bfloat16
-        )
-        if not is_cute_dsl_mla_prefill_supported(
-            qk_nope_head_dim + 64, v_head_dim, query_dtype
-        ):
-            pytest.skip("Unsupported CuTe DSL prefill dimensions or query dtype")
     if (
         batch_spec_name == "context_free_prefill"
         and prefill_backend != MLAPrefillBackendEnum.ROCM_AITER_FLYDSL_FP8
