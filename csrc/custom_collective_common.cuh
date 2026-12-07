@@ -295,7 +295,7 @@ DINLINE void barrier_at_start_release(const RankSignals& sg, Signal* self_sg,
                             flag, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     while (__scoped_atomic_load_n(&self_sg->start[blockIdx.x][threadIdx.x],
                                   __ATOMIC_ACQUIRE,
-                                  __MEMORY_SCOPE_DEVICE) < flag);
+                                  __MEMORY_SCOPE_SYSTEM) < flag);
   }
   __syncthreads();
   if (threadIdx.x == 0) self_sg->_flag[blockIdx.x] = flag;
