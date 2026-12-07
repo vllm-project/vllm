@@ -5056,6 +5056,39 @@ def test_fusion_pass_op_priority():
     assert cfg4.compilation_config.pass_config.fuse_norm_quant
 
 
+@pytest.mark.parametrize(
+    "all2all_backend,enforce_eager,should_raise",
+    [
+        ("deepep_v2", False, True),
+        ("deepep_v2", True, False),
+        ("deepep_low_latency", False, False),
+    ],
+)
+def test_deepep_v2_cpu_sync_requires_eager(
+    monkeypatch, all2all_backend, enforce_eager, should_raise
+):
+    kernel_config = KernelConfig(deepep_v2_do_cpu_sync=True)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["Qwen3ForCausalLM"], enforce_eager=enforce_eager
+        ),
+        parallel_config=SimpleNamespace(
+            all2all_backend=all2all_backend, use_all2all=True
+        ),
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "get_default_ir_op_priority",
+        lambda _: IrOpPriorityConfig(),
+    )
+
+    if should_raise:
+        with pytest.raises(ValueError, match="Pass --enforce-eager"):
+            kernel_config.set_platform_defaults(vllm_config)
+    else:
+        kernel_config.set_platform_defaults(vllm_config)
+
+
 def test_scheduler_config_init():
     with pytest.raises(ValidationError):
         # Positional InitVars missing
@@ -5340,6 +5373,94 @@ def test_draft_sample_method_probabilistic_is_accepted():
         draft_sample_method="probabilistic",
     )
     assert speculative_config.draft_sample_method == "probabilistic"
+
+
+@pytest.fixture
+def draft_temperature_config(tmp_path):
+    from transformers import LlamaConfig
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    ).save_pretrained(tmp_path)
+    target = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="float32",
+        max_model_len=128,
+    )
+
+    def make_config(**kwargs):
+        return SpeculativeConfig(
+            method="draft_model",
+            model=str(tmp_path),
+            num_speculative_tokens=1,
+            target_model_config=target,
+            target_parallel_config=ParallelConfig(),
+            **kwargs,
+        )
+
+    return make_config
+
+
+@pytest.mark.parametrize("scale", [None, 0.0, 0.5, 1.0, 1.5])
+@pytest.mark.skip_global_cleanup
+def test_draft_temperature_scale_controls_proposal_sampling(
+    scale, draft_temperature_config
+):
+    config = draft_temperature_config(
+        draft_sample_method="probabilistic",
+        draft_temperature_scale=scale,
+    )
+    assert config.draft_temperature_scale == scale
+    assert config.draft_sample_method == ("greedy" if scale == 0.0 else "probabilistic")
+
+
+@pytest.mark.parametrize("scale", [-0.1, float("inf"), float("nan")])
+@pytest.mark.skip_global_cleanup
+def test_invalid_draft_temperature_scale_is_rejected(scale):
+    with pytest.raises(ValidationError, match="draft_temperature_scale"):
+        SpeculativeConfig(
+            method="draft_model",
+            draft_sample_method="probabilistic",
+            draft_temperature_scale=scale,
+        )
+
+
+@pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
+@pytest.mark.skip_global_cleanup
+def test_zero_draft_temperature_scale_logs_override(
+    draft_sample_method, draft_temperature_config, caplog_vllm
+):
+    with caplog_vllm.at_level(logging.INFO, logger="vllm"):
+        draft_temperature_config(
+            draft_sample_method=draft_sample_method, draft_temperature_scale=0.0
+        )
+    assert (
+        "draft_temperature_scale=0 selects greedy drafting" in caplog_vllm.text
+    ) == (draft_sample_method == "probabilistic")
+
+
+@pytest.mark.skip_global_cleanup
+def test_positive_draft_temperature_scale_requires_probabilistic_sampling():
+    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+        SpeculativeConfig(method="draft_model", draft_temperature_scale=0.5)
+
+
+@pytest.mark.parametrize("method", ["ngram", "suffix"])
+@pytest.mark.skip_global_cleanup
+def test_draft_temperature_scale_requires_a_draft_model(method):
+    with pytest.raises(ValueError, match="draft_temperature_scale is not supported"):
+        SpeculativeConfig(
+            method=method,
+            num_speculative_tokens=1,
+            draft_sample_method="probabilistic",
+            draft_temperature_scale=0.5,
+        )
 
 
 @pytest.mark.parametrize(
