@@ -3273,8 +3273,8 @@ def test_arc_overwrite_store_of_a_ghost_key_adapts():
 def test_arc_compute_store_of_a_ghost_key_stays_in_t1():
     """The eager store path does not change."""
     manager, policy, ghost, other = _make_arc_ghost((StoreTrigger.ON_COMPUTE,))
-    for key in (ghost, other, ghost):
-        ctx = make_req_context(str(key))
+    for i, key in enumerate((ghost, other, ghost)):
+        ctx = make_req_context(f"req-{i}")
         assert manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
         manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
