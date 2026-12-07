@@ -146,6 +146,7 @@ InTreeMoEBackend = Literal[
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_flydsl_mxfp4_bf16",
     "aiter_triton_mxfp8_mxfp8",
     "flydsl",
     "hpc",
@@ -299,6 +300,63 @@ RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
 
 
 @config
+class AmdKernelsConfig:
+    """Routes that run `amd_kernels` (FlyDSL kernels for ROCm gfx950,
+    https://github.com/Inferact/amd-kernels) in place of the stock kernels.
+    Each model that uses the package declares its own routes; see
+    `vllm.model_executor.amd_kernels_routes`."""
+
+    enabled: bool = True
+    """Use `amd_kernels` where the package is installed, the platform is
+    gfx950 and the model has routes for the call's shapes."""
+
+    disabled_routes: list[str] = Field(default_factory=list)
+    """Routes that keep the stock kernels, by name. A route whose prerequisite
+    is disabled is off too. Names of routes no loaded model declares are
+    ignored with a warning."""
+
+    indexer_max_ctx: int = 0
+    """DeepSeek-V4.1 `indexer` route: the longest row (compressed entries) the
+    kernel is sized for. 0 derives it from `max_model_len` and each layer's
+    compress ratio; a layer whose bound exceeds the kernel's limit stays on the
+    stock indexer."""
+
+    prefill_warmup: bool = True
+    """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
+    AITER tuned-GEMM token bucket above the captured sizes plus a few
+    prefill-sized dummy steps, so that the kernel variants only prefill steps
+    select are built at startup instead of stalling every DP rank while
+    serving."""
+
+    @field_validator("disabled_routes", mode="before")
+    @classmethod
+    def _split_disabled_routes(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [r.strip() for r in value.split(",") if r.strip()]
+        return value
+
+    def compile_factors(self) -> CompileFactors:
+        """The routes decide which kernels the compiled graphs call, and so does
+        the installed `amd_kernels` revision."""
+        factors = get_compile_factors(self, {"disabled_routes", "prefill_warmup"})
+        factors["disabled_routes"] = sorted(set(self.disabled_routes))
+        factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
+        return factors
+
+
+def _amd_kernels_version() -> str | None:
+    import importlib.metadata
+    import importlib.util
+
+    if importlib.util.find_spec("amd_kernels") is None:
+        return None
+    try:
+        return importlib.metadata.version("amd-kernels")
+    except importlib.metadata.PackageNotFoundError:
+        return "unversioned"
+
+
+@config
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
 
@@ -346,6 +404,10 @@ class KernelConfig:
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
 
+    amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
+    """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
+    `AmdKernelsConfig`."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:
@@ -386,6 +448,8 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
+    - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
+      (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)

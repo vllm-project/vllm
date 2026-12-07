@@ -31,7 +31,6 @@ from transformers import (
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -74,8 +73,6 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 # Cannot find the following 2 numbers from hf config.
 _IMAGE_TOKEN_ID = 32044
@@ -181,7 +178,6 @@ class Phi3HDImageEmbedding(nn.Module):
         )
 
         image_dim_out = config.img_processor["image_dim_out"]
-        self.num_img_tokens = config.img_processor["num_img_tokens"]
 
         self.image_dim_out = image_dim_out
 
