@@ -114,6 +114,9 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
     - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
     - P and D must use the same value.
     - Example: `--kv-transfer-config '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"mamba_checkpoint_backoff":true}}'`
+- **canonical_kv**: Set to `true` to declare that every pulled block is a canonical KV block (`only_restores_canonical_kv`), so attention backends may keep fast paths that assume no foreign bytes reach the KV cache, such as the AITER sparse MLA kernel and FP8 KV cache for DeepSeek-V4 on ROCm. (default `false`)
+    - Only set it when prefill and decode instances run the same vLLM build, KV cache dtype, block size and attention configuration. Mooncake copies blocks byte for byte and cannot verify this.
+    - The setting applies to every `kv_role`. Set it on prefill and decode instances alike so both select the same attention path.
 
 ## Prometheus metrics
 
