@@ -23,21 +23,14 @@ from typing import Any, cast
 import numpy as np
 import torch
 from torch import nn
-from torch.nn import functional as F
 from transformers import AutoModel, DiffusionGemmaConfig
 
-from vllm import envs
-from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm import envs, ir
+from vllm.config import VllmConfig, get_cached_compilation_config
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.kernels.triton.fused_self_conditioning import (
-    SUPPORTED_SC_DTYPES,
-    gelu_tanh_and_mul,
-    register_self_conditioning_warmup,
-    sc_add_rmsnorm,
-    sc_rmsnorm,
-)
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import GeluAndMul
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -49,7 +42,6 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.config import DiffusionGemmaDiffusionOptions
 from vllm.model_executor.models.diffusion_gemma_sampler import (
     sample_row_stats,
@@ -78,7 +70,6 @@ from vllm.model_executor.models.utils import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -132,6 +123,7 @@ class DiffusionGemmaSelfConditioning(nn.Module):
             return_bias=False,
             disable_tp=True,
         )
+        self.act_fn = GeluAndMul(approximate="tanh")
         self.down_proj = ReplicatedLinear(
             input_size=self_conditioning_size,
             output_size=hidden_size,
@@ -140,122 +132,44 @@ class DiffusionGemmaSelfConditioning(nn.Module):
             prefix=maybe_prefix(prefix, "down_proj"),
             return_bias=False,
         )
+        compilation_config = get_cached_compilation_config()
+        self._run: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        if (
+            compilation_config.mode != CompilationMode.NONE
+            and compilation_config.backend != "eager"
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            self._run = torch.compile(
+                self._forward_impl,
+                dynamic=True,
+                backend=current_platform.simple_compile_backend,
+            )
+        else:
+            self._run = self._forward_impl
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        stacked_params_mapping = [
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
-        params_dict = dict(self.named_parameters())
-        loaded_params: set[str] = set()
-        for name, loaded_weight in weights:
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                param = params_dict[name]
-                weight_loader: Callable[..., None] = getattr(
-                    param, "weight_loader", default_weight_loader
-                )
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            loaded_params.add(name)
-        return loaded_params
-
-    def _can_use_triton(
+    def _forward_impl(
         self,
         inputs_embeds: torch.Tensor,
         soft_embeds: torch.Tensor,
-    ) -> bool:
-        if (
-            not HAS_TRITON
-            or torch.compiler.is_compiling()
-            or envs.VLLM_BATCH_INVARIANT
-            or not current_platform.is_cuda_alike()
-            or not inputs_embeds.is_cuda
-            or not soft_embeds.is_cuda
-            or inputs_embeds.device != soft_embeds.device
-            or inputs_embeds.ndim < 1
-            or inputs_embeds.shape != soft_embeds.shape
-        ):
-            return False
-
-        if torch.is_grad_enabled() and (
-            inputs_embeds.requires_grad
-            or soft_embeds.requires_grad
-            or self.pre_norm.weight.requires_grad
-            or getattr(self.gate_up_proj.weight, "requires_grad", False)
-            or getattr(self.down_proj.weight, "requires_grad", False)
-        ):
-            return False
-
-        h = inputs_embeds.shape[-1]
-        return (
-            0 < h <= 16384
-            and inputs_embeds.dtype in SUPPORTED_SC_DTYPES
-            and soft_embeds.dtype in SUPPORTED_SC_DTYPES
-            and not torch.is_autocast_enabled(inputs_embeds.device.type)
-            and type(self.pre_norm) is RMSNorm
-            and type(self.post_norm) is RMSNorm
-            and not self.pre_norm._forward_hooks
-            and not self.pre_norm._forward_pre_hooks
-            and not self.post_norm._forward_hooks
-            and not self.post_norm._forward_pre_hooks
-            and self.pre_norm.weight.device == inputs_embeds.device
-            and self.pre_norm.weight.dtype in SUPPORTED_SC_DTYPES
-            and self.pre_norm.weight.shape == (h,)
-        )
+    ) -> torch.Tensor:
+        # Unwrap vLLM IR ops so Inductor can trace and fuse pre_norm / post_norm
+        # here (self-conditioning runs in prepare_inputs outside VllmBackend).
+        with ir.enable_torch_wrap(False):
+            if soft_embeds.dtype != inputs_embeds.dtype:
+                soft_embeds = soft_embeds.to(inputs_embeds.dtype)
+            x = self.pre_norm(soft_embeds)
+            x = self.act_fn(self.gate_up_proj(x))
+            sc_signal = self.down_proj(x)
+            return self.post_norm(inputs_embeds + sc_signal)
 
     def forward(
         self,
         inputs_embeds: torch.Tensor,
         soft_embeds: torch.Tensor,
     ) -> torch.Tensor:
-        if inputs_embeds.numel() == 0 and inputs_embeds.shape == soft_embeds.shape:
+        if inputs_embeds.numel() == 0:
             return inputs_embeds.clone()
-
-        if self._can_use_triton(inputs_embeds, soft_embeds):
-            if inputs_embeds.stride(-1) != 1:
-                inputs_embeds = inputs_embeds.contiguous()
-            if soft_embeds.stride(-1) != 1:
-                soft_embeds = soft_embeds.contiguous()
-
-            h = inputs_embeds.shape[-1]
-            orig_shape = inputs_embeds.shape
-            inp_flat = inputs_embeds.reshape(-1, h)
-            soft_flat = soft_embeds.reshape(-1, h)
-
-            normed_x = sc_rmsnorm(
-                soft_flat,
-                self.pre_norm.weight,
-                self.pre_norm.variance_epsilon,
-                inp_flat.dtype,
-            )
-            gate_up = self.gate_up_proj(normed_x)
-            act = gelu_tanh_and_mul(gate_up)
-            sc_signal = self.down_proj(act)
-            if (
-                sc_signal.dtype != inp_flat.dtype
-                or sc_signal.shape != inp_flat.shape
-                or sc_signal.device != inp_flat.device
-            ):
-                return self.post_norm(inp_flat + sc_signal).reshape(orig_shape)
-
-            out = sc_add_rmsnorm(inp_flat, sc_signal, self.post_norm.variance_epsilon)
-            return out.reshape(orig_shape)
-
-        # Fallback
-        if soft_embeds.dtype != inputs_embeds.dtype:
-            soft_embeds = soft_embeds.to(inputs_embeds.dtype)
-        x = self.pre_norm(soft_embeds)
-        gate_up = self.gate_up_proj(x)
-        gate, up = gate_up.chunk(2, dim=-1)
-        sc_signal = self.down_proj(F.gelu(gate, approximate="tanh") * up)
-        return self.post_norm(inputs_embeds + sc_signal)
+        return self._run(inputs_embeds, soft_embeds)
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +219,10 @@ class DiffusionGemmaForConditionalGeneration(
             "model.encoder.language_model.": "model.",
             "model.encoder.vision_tower.": "vision_tower.",
             "model.encoder.embed_vision.": "embed_vision.",
+        },
+        orig_to_new_stacked={
+            "self_conditioning.gate_proj.": ("self_conditioning.gate_up_proj.", 0),
+            "self_conditioning.up_proj.": ("self_conditioning.gate_up_proj.", 1),
         },
     )
 
@@ -422,8 +340,6 @@ class DiffusionGemmaForConditionalGeneration(
                 softcap_logits.register_warmup()
             sample_row_stats.register_warmup()
             sample_step.register_warmup()
-            if HAS_TRITON:
-                register_self_conditioning_warmup()
 
     # ------------------------------------------------------------------ #
     # Multimodal: reuse Gemma4's image parsing, processing & embedding
@@ -620,6 +536,78 @@ def _store_self_conditioning(
     sc_embeds[decode_slots] = (soft_embeds * normalizer * keep).to(sc_embeds.dtype)
 
 
+def _apply_self_conditioning(
+    sc_module: DiffusionGemmaSelfConditioning,
+    decode_slots_np: np.ndarray,
+    decode_idx_np: np.ndarray,
+    query_start_loc_np: np.ndarray,
+    inputs_embeds: torch.Tensor,
+    sc_embeds: torch.Tensor,
+) -> None:
+    """Apply self-conditioning MLP to every decode request's canvas span.
+
+    Uses CPU metadata only (no GPU syncs) and batches all decode requests into
+    a single MLP call.
+    """
+    n_dec = len(decode_slots_np)
+    if n_dec == 0:
+        return
+    cl, h = sc_embeds.shape[1], sc_embeds.shape[-1]
+    starts = query_start_loc_np[decode_idx_np]
+    ends = query_start_loc_np[decode_idx_np + 1]
+    lengths = ends - starts
+    out_of_bounds = (lengths < 0) | (lengths > cl)
+    if bool(out_of_bounds.any()):
+        bad = int(np.flatnonzero(out_of_bounds)[0])
+        raise RuntimeError(
+            f"Self-conditioning span length {int(lengths[bad])} out of bounds "
+            f"for canvas length {cl} (slot {int(decode_slots_np[bad])})"
+        )
+
+    if n_dec == 1:
+        soft = sc_embeds[int(decode_slots_np[0]), : int(lengths[0])]
+    elif bool((lengths == cl).all()):
+        if bool((np.diff(decode_slots_np) == 1).all()):
+            s0 = int(decode_slots_np[0])
+            soft = sc_embeds[s0 : s0 + n_dec].reshape(n_dec * cl, h)
+        else:
+            slots_list = decode_slots_np.tolist()
+            slots_t = (
+                torch.tensor(slots_list, dtype=torch.long, device=sc_embeds.device)
+                if sc_embeds.device.type == "cpu"
+                else async_tensor_h2d(
+                    slots_list, dtype=torch.long, device=sc_embeds.device
+                )
+            )
+            soft = sc_embeds.index_select(0, slots_t).reshape(n_dec * cl, h)
+    else:
+        soft = torch.cat(
+            [
+                sc_embeds[slot, :ln]
+                for slot, ln in zip(
+                    decode_slots_np.tolist(), lengths.tolist(), strict=True
+                )
+            ],
+            dim=0,
+        )
+
+    if bool((starts[1:] == ends[:-1]).all()):
+        span = slice(int(starts[0]), int(ends[-1]))
+        inputs_embeds[span] = sc_module(inputs_embeds[span], soft)
+        return
+
+    spans = [
+        slice(int(s), int(e))
+        for s, e in zip(starts.tolist(), ends.tolist(), strict=True)
+    ]
+    inp_cat = torch.cat([inputs_embeds[sp] for sp in spans], dim=0)
+    out_cat = sc_module(inp_cat, soft)
+    for sp, chunk in zip(
+        spans, torch.split(out_cat, lengths.tolist(), dim=0), strict=True
+    ):
+        inputs_embeds[sp] = chunk
+
+
 class DiffusionGemmaRequestStates:
     """Pre-allocated GPU tensors for DiffusionGemma per-request state.
 
@@ -716,9 +704,7 @@ class DiffusionGemmaRequestStates:
         self.single_step_slots: set[int] = set()
         # Per-slot canvas width, at most canvas_length. The scheduler schedules
         # this many draft tokens for the slot and the sampler pads the rest.
-        self.canvas_width_np: np.ndarray = np.full(
-            max_num_reqs, canvas_length, dtype=np.int32
-        )
+        self.canvas_width_np = np.full(max_num_reqs, canvas_length, dtype=np.int32)
 
         # Per-slot self-conditioning soft embedding (probs @ embed_weight) from
         # the previous denoise step. Storing the [.., hidden] soft embed instead
@@ -998,112 +984,6 @@ class DiffusionGemmaModelState(ModelState):
         self._pending_mm_embeds = (mm_embeds, is_mm_embed)
         return None
 
-    def _apply_self_conditioning(
-        self,
-        decode_slots_np: np.ndarray,
-        decode_idx_np: np.ndarray,
-        query_start_loc_np: np.ndarray,
-        inputs_embeds: torch.Tensor,
-        sc_embeds: torch.Tensor,
-    ) -> None:
-        # One self-conditioning MLP call per decode request, over that request's
-        # query span [start, end) = its canvas. The span is the full canvas (CL)
-        # or, for the final canvas truncated near max_model_len, fewer than CL
-        # positions. sc_embeds already holds probs @ embed_weight from the prior
-        # denoise step, masked to zero by the sampler for slots not denoising
-        # this step; only the MLP runs here. CPU metadata -> no GPU syncs.
-        n_dec = len(decode_slots_np)
-        if n_dec == 0:
-            return
-        cl = sc_embeds.shape[1]
-        h = sc_embeds.shape[-1]
-        target_dtype = inputs_embeds.dtype
-        sc_module = self.model.self_conditioning
-        is_sc_module = isinstance(sc_module, DiffusionGemmaSelfConditioning)
-        sc_fn = cast(
-            Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-            sc_module,
-        )
-        if n_dec == 1:
-            slot = int(decode_slots_np[0])
-            idx = int(decode_idx_np[0])
-            start = int(query_start_loc_np[idx])
-            end = int(query_start_loc_np[idx + 1])
-            ln = end - start
-            if ln < 0 or ln > cl:
-                raise RuntimeError(
-                    f"Self-conditioning span length {ln} out of bounds for "
-                    f"canvas length {cl} (slot {slot})"
-                )
-            canvas = slice(start, end)
-            soft = sc_embeds[slot, :ln]
-            if not is_sc_module and soft.dtype != target_dtype:
-                soft = soft.to(target_dtype)
-            inputs_embeds[canvas] = sc_fn(inputs_embeds[canvas], soft)
-            return
-
-        starts = query_start_loc_np[decode_idx_np]
-        ends = query_start_loc_np[decode_idx_np + 1]
-        start_0 = int(starts[0])
-        end_last = int(ends[-1])
-
-        if (
-            end_last - start_0 == n_dec * cl
-            and bool((ends - starts == cl).all())
-            and bool((starts[1:] == ends[:-1]).all())
-        ):
-            if int(decode_slots_np[-1]) - int(decode_slots_np[0]) == n_dec - 1 and bool(
-                (np.diff(decode_slots_np) == 1).all()
-            ):
-                s0 = int(decode_slots_np[0])
-                soft_batch = sc_embeds[s0 : s0 + n_dec].reshape(n_dec * cl, h)
-            else:
-                if sc_embeds.device.type == "cpu":
-                    slots_t = torch.tensor(
-                        decode_slots_np.tolist(),
-                        dtype=torch.long,
-                        device=sc_embeds.device,
-                    )
-                else:
-                    slots_t = async_tensor_h2d(
-                        decode_slots_np.tolist(),
-                        dtype=torch.long,
-                        device=sc_embeds.device,
-                    )
-                soft_batch = sc_embeds.index_select(0, slots_t).reshape(n_dec * cl, h)
-            if not is_sc_module and soft_batch.dtype != target_dtype:
-                soft_batch = soft_batch.to(target_dtype)
-            span = slice(start_0, end_last)
-            inputs_embeds[span] = sc_fn(inputs_embeds[span], soft_batch)
-            return
-
-        starts_list = starts.tolist()
-        ends_list = ends.tolist()
-        slots_list = decode_slots_np.tolist()
-        lengths = [int(e - s) for s, e in zip(starts_list, ends_list, strict=True)]
-        for slot, ln in zip(slots_list, lengths, strict=True):
-            if ln < 0 or ln > cl:
-                raise RuntimeError(
-                    f"Self-conditioning span length {ln} out of bounds for "
-                    f"canvas length {cl} (slot {slot})"
-                )
-        spans = [
-            slice(int(s), int(e)) for s, e in zip(starts_list, ends_list, strict=True)
-        ]
-        inp_cat = torch.cat([inputs_embeds[sp] for sp in spans], dim=0)
-        soft_cat = torch.cat(
-            [
-                sc_embeds[int(slot), :ln]
-                for slot, ln in zip(slots_list, lengths, strict=True)
-            ],
-            dim=0,
-        )
-        if not is_sc_module and soft_cat.dtype != target_dtype:
-            soft_cat = soft_cat.to(target_dtype)
-        out_cat = sc_fn(inp_cat, soft_cat)
-        for sp, chunk in zip(spans, torch.split(out_cat, lengths, dim=0), strict=True):
-            inputs_embeds[sp] = chunk
-
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         states = self.diffusion_states
         num_tokens = input_batch.num_tokens
@@ -1139,7 +1019,8 @@ class DiffusionGemmaModelState(ModelState):
             states.step_allowed = states.batch_allowed(
                 slots_np[is_decode_indices_np].tolist()
             )
-            self._apply_self_conditioning(
+            _apply_self_conditioning(
+                cast(DiffusionGemmaSelfConditioning, self.model.self_conditioning),
                 slots_np[is_decode_indices_np],
                 is_decode_indices_np,
                 input_batch.query_start_loc_np,

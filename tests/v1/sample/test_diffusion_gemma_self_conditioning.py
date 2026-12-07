@@ -4,48 +4,41 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import patch
-
 import numpy as np
 import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-import vllm.kernels.triton.fused_self_conditioning as sc_kernels
-import vllm.model_executor.models.diffusion_gemma as dg_mod
 from vllm.config import (
     CompilationConfig,
+    CompilationMode,
     VllmConfig,
-    get_current_vllm_config,
     set_current_vllm_config,
 )
 from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
-from vllm.kernels.triton.fused_self_conditioning import (
-    _gelu_tanh_and_mul_kernel,
-    _sc_add_rmsnorm_kernel,
-    _sc_rmsnorm_kernel,
-)
 from vllm.model_executor.models.diffusion_gemma import (
-    DiffusionGemmaModelState,
+    DiffusionGemmaForConditionalGeneration,
     DiffusionGemmaSelfConditioning,
+    _apply_self_conditioning,
 )
-from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-from vllm.triton_utils import triton
+from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.platforms import current_platform
 
 requires_cuda = pytest.mark.skipif(
-    not (
-        torch.cuda.is_available()
-        and dg_mod.HAS_TRITON
-        and dg_mod.current_platform.is_cuda_alike()
-    ),
-    reason="CUDA + Triton required for Triton SC tests",
+    not (torch.cuda.is_available() and current_platform.is_cuda_alike()),
+    reason="CUDA required for self-conditioning GPU tests",
 )
 pytestmark = pytest.mark.usefixtures("default_vllm_config")
+
+
+@pytest.fixture(autouse=True)
+def _no_grad():
+    with torch.no_grad():
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +61,10 @@ _ATOL_RTOL = {
 }
 
 
+def _devices() -> list[str]:
+    return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+
+
 def _reference_sc(
     module: DiffusionGemmaSelfConditioning,
     inputs_embeds: torch.Tensor,
@@ -79,6 +76,21 @@ def _reference_sc(
     gate, up = module.gate_up_proj(x).chunk(2, dim=-1)
     sc_signal = module.down_proj(F.gelu(gate, approximate="tanh") * up)
     return module.post_norm(inputs_embeds + sc_signal)
+
+
+class _SelfConditioningHolder(nn.Module):
+    def __init__(self, self_conditioning: DiffusionGemmaSelfConditioning):
+        super().__init__()
+        self.self_conditioning = self_conditioning
+
+
+def _load_sc_weights(
+    mod: DiffusionGemmaSelfConditioning,
+    weights: list[tuple[str, torch.Tensor]],
+) -> set[str]:
+    return AutoWeightsLoader(_SelfConditioningHolder(mod)).load_weights(
+        weights, mapper=DiffusionGemmaForConditionalGeneration.hf_to_vllm_mapper
+    )
 
 
 def _make_sc_module(
@@ -96,79 +108,113 @@ def _make_sc_module(
         self_conditioning_size=inter_size,
     ).to(device=device, dtype=dtype)
     scale = 0.05
-    mod.load_weights(
+    _load_sc_weights(
+        mod,
         [
             (
-                "pre_norm.weight",
+                "model.decoder.self_conditioning.pre_norm.weight",
                 torch.randn(hidden_size, device=device, dtype=dtype) * 0.5 + 1.0,
             ),
             (
-                "gate_proj.weight",
+                "model.decoder.self_conditioning.gate_proj.weight",
                 torch.randn(inter_size, hidden_size, device=device, dtype=dtype)
                 * scale,
             ),
             (
-                "up_proj.weight",
+                "model.decoder.self_conditioning.up_proj.weight",
                 torch.randn(inter_size, hidden_size, device=device, dtype=dtype)
                 * scale,
             ),
             (
-                "down_proj.weight",
+                "model.decoder.self_conditioning.down_proj.weight",
                 torch.randn(hidden_size, inter_size, device=device, dtype=dtype)
                 * scale,
             ),
-        ]
+        ],
     )
     mod.eval().requires_grad_(requires_grad)
     return mod
 
 
-def _make_model_state(
-    sc_module: nn.Module,
-) -> DiffusionGemmaModelState:
-    state = DiffusionGemmaModelState.__new__(DiffusionGemmaModelState)
-    state.model = SimpleNamespace(self_conditioning=sc_module)
-    return state
-
-
-def _devices() -> list[str]:
-    return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-
-
 @pytest.mark.parametrize("device", _devices())
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("m", [0, 1, 64, 256, 512])
-def test_self_conditioning_parity_shapes(device: str, dtype: torch.dtype, m: int):
-    h, inter = 96, 1536
+@pytest.mark.parametrize("m", [0, 1, 64])
+def test_self_conditioning_parity(device: str, dtype: torch.dtype, m: int):
+    h, inter = 96, 256
     mod = _make_sc_module(h, inter, device=device, dtype=dtype)
     torch.manual_seed(10 + m)
     inp = torch.randn(m, h, device=device, dtype=dtype)
-    soft = torch.randn(m, h, device=device, dtype=dtype)
+    soft = torch.randn(m, h, device=device, dtype=torch.float32)
+    inp_orig, soft_orig = inp.clone(), soft.clone()
 
     out = mod(inp, soft)
-    ref = _reference_sc(mod, inp, soft)
+    ref = _reference_sc(mod, inp_orig, soft_orig)
     atol, rtol = _ATOL_RTOL[dtype]
-    assert out.shape == ref.shape
-    assert out.dtype == ref.dtype
+    assert torch.equal(inp, inp_orig)
+    assert torch.equal(soft, soft_orig)
+    assert out.shape == ref.shape and out.dtype == ref.dtype
     torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
 
 
 @requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("soft_dtype", [None, torch.float32])
-def test_self_conditioning_cuda_dtypes_and_mixed_soft(
-    dtype: torch.dtype, soft_dtype: torch.dtype | None
-):
-    h, inter, m = 128, 1280, 64
-    mod = _make_sc_module(h, inter, device="cuda", dtype=dtype, seed=3)
-    torch.manual_seed(4)
-    inp = torch.randn(m, h, device="cuda", dtype=dtype)
-    soft = torch.randn(m, h, device="cuda", dtype=soft_dtype or dtype)
-
-    out = mod(inp, soft)
-    ref = _reference_sc(mod, inp, soft)
+def test_self_conditioning_compile_dynamic_and_eager(dtype: torch.dtype):
+    h, inter = 128, 512
+    vcfg_compile = VllmConfig(compilation_config=CompilationConfig(custom_ops=["none"]))
     atol, rtol = _ATOL_RTOL[dtype]
-    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
+    with (
+        set_current_vllm_config(vcfg_compile),
+        vcfg_compile.kernel_config.ir_op_priority.set_priority(),
+    ):
+        mod = _make_sc_module(h, inter, device="cuda", dtype=dtype, seed=3)
+        torch._dynamo.utils.counters.clear()
+        for m in (64, 16):
+            inp = torch.randn(m, h, device="cuda", dtype=dtype)
+            soft = torch.randn(m, h, device="cuda", dtype=torch.float32)
+            torch.testing.assert_close(
+                mod(inp, soft), _reference_sc(mod, inp, soft), atol=atol, rtol=rtol
+            )
+        frames_after_warmup = torch._dynamo.utils.counters["frames"]["ok"]
+        for m in (32, 128, 256):
+            inp = torch.randn(m, h, device="cuda", dtype=dtype)
+            soft = torch.randn(m, h, device="cuda", dtype=torch.float32)
+            torch.testing.assert_close(
+                mod(inp, soft), _reference_sc(mod, inp, soft), atol=atol, rtol=rtol
+            )
+        assert torch._dynamo.utils.counters["frames"]["ok"] == frames_after_warmup
+
+    # Enforce-eager mode skips torch.compile and matches reference.
+    vcfg_eager = VllmConfig(
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE)
+    )
+    with (
+        set_current_vllm_config(vcfg_eager),
+        vcfg_eager.kernel_config.ir_op_priority.set_priority(),
+    ):
+        mod_eager = _make_sc_module(h, inter, device="cuda", dtype=dtype, seed=4)
+        inp = torch.randn(32, h, device="cuda", dtype=dtype)
+        soft = torch.randn(32, h, device="cuda", dtype=torch.float32)
+        torch.testing.assert_close(
+            mod_eager(inp, soft),
+            _reference_sc(mod_eager, inp, soft),
+            atol=atol,
+            rtol=rtol,
+        )
+
+
+@requires_cuda
+def test_self_conditioning_batch_invariant(monkeypatch: pytest.MonkeyPatch):
+    h, inter = 64, 128
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    vcfg = VllmConfig(compilation_config=CompilationConfig(custom_ops=["all"]))
+    with set_current_vllm_config(vcfg):
+        mod = _make_sc_module(h, inter, device="cuda", dtype=torch.bfloat16, seed=19)
+        assert mod._run == mod._forward_impl
+        inp = torch.randn(16, h, device="cuda", dtype=torch.bfloat16)
+        soft = torch.randn(16, h, device="cuda", dtype=torch.float32)
+        torch.testing.assert_close(
+            mod(inp, soft), _reference_sc(mod, inp, soft), atol=2e-2, rtol=2e-2
+        )
 
 
 @pytest.mark.parametrize("device", _devices())
@@ -179,215 +225,12 @@ def test_self_conditioning_non_contiguous_inputs(device: str):
     torch.manual_seed(6)
     inp_t = torch.randn(h, 32, device=device, dtype=dtype).transpose(0, 1)
     soft_t = torch.randn(h, 32, device=device, dtype=dtype).transpose(0, 1)
-    assert inp_t.stride(-1) != 1
-    assert soft_t.stride(-1) != 1
+    assert inp_t.stride(-1) != 1 and soft_t.stride(-1) != 1
 
-    out = mod(inp_t, soft_t)
-    ref = _reference_sc(mod, inp_t, soft_t)
     atol, rtol = _ATOL_RTOL[dtype]
-    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
-
-
-@requires_cuda
-def test_triton_kernels_dispatch_on_cuda():
-    h, inter, m = 64, 256, 32
-    inp = torch.randn(m, h, device="cuda", dtype=torch.bfloat16)
-    soft = torch.randn(m, h, device="cuda", dtype=torch.float32)
-
-    calls = {"rmsnorm": 0, "gelu": 0, "add_rmsnorm": 0}
-    orig_rms = sc_kernels._sc_rmsnorm_kernel
-    orig_gelu = sc_kernels._gelu_tanh_and_mul_kernel
-    orig_add = sc_kernels._sc_add_rmsnorm_kernel
-
-    class _Spy:
-        def __init__(self, target, key: str):
-            self._target = target
-            self._key = key
-
-        def __getitem__(self, grid):
-            calls[self._key] += 1
-            return self._target[grid]
-
-    # Instantiate inside custom_ops=["none"] (as under VLLM_COMPILE), and
-    # execute outside set_current_vllm_config: Triton kernels must still dispatch.
-    with set_current_vllm_config(
-        VllmConfig(compilation_config=CompilationConfig(custom_ops=["none"]))
-    ):
-        mod = _make_sc_module(h, inter, device="cuda", dtype=torch.bfloat16, seed=7)
-
-    with (
-        set_current_vllm_config(None),  # type: ignore[arg-type]
-        patch.object(sc_kernels, "_sc_rmsnorm_kernel", _Spy(orig_rms, "rmsnorm")),
-        patch.object(sc_kernels, "_gelu_tanh_and_mul_kernel", _Spy(orig_gelu, "gelu")),
-        patch.object(
-            sc_kernels, "_sc_add_rmsnorm_kernel", _Spy(orig_add, "add_rmsnorm")
-        ),
-    ):
-        with pytest.raises(AssertionError):
-            get_current_vllm_config()
-        out = mod(inp, soft)
-
-    assert calls == {"rmsnorm": 1, "gelu": 1, "add_rmsnorm": 1}
-    ref = _reference_sc(mod, inp, soft)
-    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
-
-
-@requires_cuda
-def test_sc_jit_warmup_covers_serving_variants():
-    h, inter = 96, 1536
-    registry = JitWarmupRegistry(
-        SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(
-                    hidden_size=h,
-                    intermediate_size=inter,
-                ),
-                hf_config=SimpleNamespace(self_conditioning_size=inter),
-                dtype=torch.bfloat16,
-            ),
-        )
+    torch.testing.assert_close(
+        mod(inp_t, soft_t), _reference_sc(mod, inp_t, soft_t), atol=atol, rtol=rtol
     )
-    kernels = (
-        _sc_rmsnorm_kernel,
-        _gelu_tanh_and_mul_kernel,
-        _sc_add_rmsnorm_kernel,
-    )
-    for k in kernels:
-        k.kernel.device_caches.clear()
-    with registry.activate():
-        for k in kernels:
-            k.register_warmup()
-    registry.warmup()
-
-    def num_variants() -> list[int]:
-        return [
-            sum(len(c[0]) for c in k.kernel.device_caches.values()) for k in kernels
-        ]
-
-    warmed = num_variants()
-    assert all(warmed)
-
-    mod = _make_sc_module(h, inter, device="cuda", dtype=torch.bfloat16, seed=9)
-    inp = torch.randn(16, h, device="cuda", dtype=torch.bfloat16)
-    for soft_dtype in (torch.bfloat16, torch.float32):
-        mod(inp, torch.randn(16, h, device="cuda", dtype=soft_dtype))
-    assert num_variants() == warmed
-
-
-@requires_cuda
-def test_apply_self_conditioning_no_gpu_sync():
-    h, inter, cl, max_reqs = 64, 128, 32, 6
-    sc_mod = _make_sc_module(h, inter, device="cuda", dtype=torch.bfloat16, seed=31)
-    state = _make_model_state(sc_mod)
-
-    inp = torch.randn(200, h, device="cuda", dtype=torch.bfloat16)
-    sc_embeds = torch.randn(max_reqs, cl, h, device="cuda", dtype=torch.float32)
-
-    # Warm up Triton kernels before enabling strict sync debug mode.
-    qsl_c = np.array([0, 10, 10 + cl, 10 + 2 * cl, 10 + 3 * cl], dtype=np.int32)
-    state._apply_self_conditioning(
-        np.array([4, 0, 2], dtype=np.int64),
-        np.array([1, 2, 3], dtype=np.int64),
-        qsl_c,
-        inp,
-        sc_embeds,
-    )
-    qsl_var = np.array([0, 20, 20 + cl, 20 + cl + 12, 20 + 2 * cl + 5], dtype=np.int32)
-    state._apply_self_conditioning(
-        np.array([5, 1], dtype=np.int64),
-        np.array([1, 3], dtype=np.int64),
-        qsl_var,
-        inp,
-        sc_embeds,
-    )
-
-    prev_mode = torch.cuda.get_sync_debug_mode()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        state._apply_self_conditioning(
-            np.array([4, 0, 2], dtype=np.int64),
-            np.array([1, 2, 3], dtype=np.int64),
-            qsl_c,
-            inp,
-            sc_embeds,
-        )
-        state._apply_self_conditioning(
-            np.array([5, 1], dtype=np.int64),
-            np.array([1, 3], dtype=np.int64),
-            qsl_var,
-            inp,
-            sc_embeds,
-        )
-    finally:
-        torch.cuda.set_sync_debug_mode(prev_mode)
-
-
-@requires_cuda
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_individual_triton_kernels(dtype: torch.dtype):
-    torch.manual_seed(11)
-    m, h, inter = 17, 80, 1100
-    x = torch.randn(m, h, device="cuda", dtype=torch.float32)
-    w = torch.randn(h, device="cuda", dtype=dtype)
-    eps = 1e-6
-
-    normed = torch.empty((m, h), device="cuda", dtype=dtype)
-    block_h = triton.next_power_of_2(h)
-    _sc_rmsnorm_kernel[(m,)](
-        x,
-        w,
-        normed,
-        x.stride(0),
-        x.stride(1),
-        w.stride(0),
-        normed.stride(0),
-        normed.stride(1),
-        h,
-        eps,
-        BLOCK_H=block_h,
-        CAST_INPUT_FIRST=True,
-    )
-    x_cast = x.to(dtype).float()
-    ref_normed = (x_cast * torch.rsqrt(x_cast.pow(2).mean(-1, keepdim=True) + eps)).to(
-        dtype
-    ) * w
-    atol, rtol = _ATOL_RTOL[dtype]
-    torch.testing.assert_close(normed, ref_normed, atol=atol, rtol=rtol)
-
-    gate_up = torch.randn(m, 2 * inter, device="cuda", dtype=dtype)
-    act = torch.empty((m, inter), device="cuda", dtype=dtype)
-    _gelu_tanh_and_mul_kernel[(m, triton.cdiv(inter, 1024))](
-        gate_up,
-        act,
-        gate_up.stride(0),
-        act.stride(0),
-        inter,
-        BLOCK_I=1024,
-    )
-    g, u = gate_up.chunk(2, dim=-1)
-    ref_act = F.gelu(g, approximate="tanh") * u
-    torch.testing.assert_close(act, ref_act, atol=atol, rtol=rtol)
-
-    inp = torch.randn(m, h, device="cuda", dtype=dtype)
-    sig = torch.randn(m, h, device="cuda", dtype=dtype)
-    out = torch.empty_like(inp)
-    _sc_add_rmsnorm_kernel[(m,)](
-        inp,
-        sig,
-        out,
-        inp.stride(0),
-        inp.stride(1),
-        sig.stride(0),
-        sig.stride(1),
-        out.stride(0),
-        out.stride(1),
-        h,
-        eps,
-        BLOCK_H=block_h,
-    )
-    s = (inp + sig).float()
-    ref_out = (s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + eps)).to(dtype)
-    torch.testing.assert_close(out, ref_out, atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize("device", _devices())
@@ -405,17 +248,44 @@ def test_self_conditioning_load_weights_and_inference_mode(device: str):
     up_w = torch.randn(inter, h, device=device, dtype=dtype) * 0.05
     down_w = torch.randn(h, inter, device=device, dtype=dtype) * 0.05
 
-    loaded = mod.load_weights(
+    loaded = _load_sc_weights(
+        mod,
         [
-            ("pre_norm.weight", pre_w),
-            ("gate_proj.weight", gate_w),
-            ("up_proj.weight", up_w),
-            ("down_proj.weight", down_w),
-        ]
+            ("model.decoder.self_conditioning.pre_norm.weight", pre_w),
+            ("model.decoder.self_conditioning.gate_proj.weight", gate_w),
+            ("model.decoder.self_conditioning.up_proj.weight", up_w),
+            ("model.decoder.self_conditioning.down_proj.weight", down_w),
+        ],
     )
-    assert loaded == {"pre_norm.weight", "gate_up_proj.weight", "down_proj.weight"}
-    torch.testing.assert_close(mod.gate_up_proj.weight[:inter], gate_w)
-    torch.testing.assert_close(mod.gate_up_proj.weight[inter:], up_w)
+    assert loaded == {
+        "self_conditioning.pre_norm.weight",
+        "self_conditioning.gate_up_proj.weight",
+        "self_conditioning.down_proj.weight",
+    }
+    gate_up_w = mod.gate_up_proj.weight
+    assert isinstance(gate_up_w, torch.Tensor)
+    torch.testing.assert_close(gate_up_w[:inter], gate_w)
+    torch.testing.assert_close(gate_up_w[inter:], up_w)
+
+    # Pre-fused gate_up_proj loads cleanly via the same mapper, while backbone
+    # MLP gate_proj weights stay unstacked for Gemma4Model.
+    fused_w = torch.cat([gate_w * 2.0, up_w * 3.0], dim=0)
+    mod_fused = DiffusionGemmaSelfConditioning(
+        hidden_size=h, self_conditioning_size=inter
+    ).to(device=device, dtype=dtype)
+    _load_sc_weights(
+        mod_fused,
+        [("model.decoder.self_conditioning.gate_up_proj.weight", fused_w)],
+    )
+    assert isinstance(mod_fused.gate_up_proj.weight, torch.Tensor)
+    torch.testing.assert_close(mod_fused.gate_up_proj.weight, fused_w)
+    mapped_backbone = list(
+        DiffusionGemmaForConditionalGeneration.hf_to_vllm_mapper.apply(
+            [("model.decoder.layers.0.mlp.gate_proj.weight", torch.empty(1))]
+        )
+    )
+    assert mapped_backbone[0][0] == "model.layers.0.mlp.gate_proj.weight"
+    assert getattr(mapped_backbone[0][1], "shard_id", None) is None
 
     inp = torch.randn(8, h, device=device, dtype=dtype)
     soft = torch.randn(8, h, device=device, dtype=dtype)
@@ -425,17 +295,15 @@ def test_self_conditioning_load_weights_and_inference_mode(device: str):
             mod(inp, soft), _reference_sc(mod, inp, soft), atol=atol, rtol=rtol
         )
 
-    # Module .to() preserves parity cleanly.
     mod.to(dtype=torch.float32)
-    inp32 = inp.float()
-    soft32 = soft.float()
+    inp32, soft32 = inp.float(), soft.float()
     torch.testing.assert_close(
         mod(inp32, soft32), _reference_sc(mod, inp32, soft32), atol=1e-4, rtol=1e-4
     )
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_self_conditioning_autograd_uses_fallback(device: str):
+def test_self_conditioning_autograd(device: str):
     h, inter = 16, 32
     mod = _make_sc_module(
         h, inter, device=device, dtype=torch.float32, seed=15, requires_grad=True
@@ -443,66 +311,18 @@ def test_self_conditioning_autograd_uses_fallback(device: str):
     inp = torch.randn(4, h, device=device, dtype=torch.float32, requires_grad=True)
     soft = torch.randn(4, h, device=device, dtype=torch.float32, requires_grad=True)
     with torch.enable_grad():
-        assert not mod._can_use_triton(inp, soft)
-        out = mod(inp, soft)
-        out.sum().backward()
+        mod(inp, soft).sum().backward()
     assert inp.grad is not None and soft.grad is not None
     assert mod.gate_up_proj.weight.grad is not None
     assert mod.down_proj.weight.grad is not None
 
 
 @pytest.mark.parametrize("device", _devices())
-def test_self_conditioning_hooks_and_batch_invariant(
-    device: str, monkeypatch: pytest.MonkeyPatch
-):
-    h, inter = 32, 64
-    dtype = torch.float32
-    mod = _make_sc_module(h, inter, device=device, dtype=dtype, seed=17)
-    inp = torch.randn(6, h, device=device, dtype=dtype)
-    soft = torch.randn(6, h, device=device, dtype=dtype)
-
-    # Forward hook on gate_up_proj runs on both Triton and fallback paths.
-    hook_calls = 0
-
-    def _hook(_mod, _args, output):
-        nonlocal hook_calls
-        hook_calls += 1
-        return output * 1.25
-
-    handle = mod.gate_up_proj.register_forward_hook(_hook)
-    out = mod(inp, soft)
-    assert hook_calls == 1
-    assert out.shape == inp.shape
-    handle.remove()
-
-    # Forward hook on pre_norm disables Triton path cleanly.
-    handle_norm = mod.pre_norm.register_forward_hook(_hook)
-    assert not mod._can_use_triton(inp, soft)
-    mod(inp, soft)
-    assert hook_calls == 2
-    handle_norm.remove()
-
-    # VLLM_BATCH_INVARIANT=1 disables Triton path cleanly without poisoning envs.
-    mod2 = _make_sc_module(h, inter, device=device, dtype=dtype, seed=19)
-    if device == "cuda":
-        assert mod2._can_use_triton(inp, soft)
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    assert not mod2._can_use_triton(inp, soft)
-    if device == "cuda":
-        torch.testing.assert_close(
-            mod2(inp, soft), _reference_sc(mod2, inp, soft), atol=1e-4, rtol=1e-4
-        )
-
-
-@pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize("cl", [32, 64])
-def test_apply_self_conditioning_batch_paths(device: str, cl: int):
-    h, inter = 64, 128
+def test_apply_self_conditioning_batch_paths(device: str):
+    h, inter, cl, max_reqs, total_tokens = 64, 128, 16, 6, 160
     dtype = torch.bfloat16
     sc_mod = _make_sc_module(h, inter, device=device, dtype=dtype, seed=21)
-    state = _make_model_state(sc_mod)
 
-    max_reqs, total_tokens = 6, 300
     torch.manual_seed(22)
     base_inp = torch.randn(total_tokens, h, device=device, dtype=dtype)
     sc_embeds = torch.randn(max_reqs, cl, h, device=device, dtype=torch.float32)
@@ -514,162 +334,89 @@ def test_apply_self_conditioning_batch_paths(device: str, cl: int):
     ) -> torch.Tensor:
         out = base_inp.clone()
         for slot, idx in zip(decode_slots, decode_idx):
-            s = query_start_loc[idx]
-            e = query_start_loc[idx + 1]
-            soft = sc_embeds[slot, : e - s].to(out.dtype)
-            out[s:e] = sc_mod(out[s:e], soft)
+            s, e = query_start_loc[idx], query_start_loc[idx + 1]
+            out[s:e] = sc_mod(out[s:e], sc_embeds[slot, : e - s])
         return out
 
-    # n_dec = 0: no-op
-    inp_0 = base_inp.clone()
-    state._apply_self_conditioning(
-        np.array([], dtype=np.int64),
-        np.array([], dtype=np.int64),
-        np.array([0, 10], dtype=np.int32),
-        inp_0,
-        sc_embeds,
-    )
-    assert torch.equal(inp_0, base_inp)
-
-    # n_dec = 1 (truncated span < cl)
-    qsl_1 = np.array([0, 15, 15 + cl - 5], dtype=np.int32)
-    inp_1 = base_inp.clone()
-    state._apply_self_conditioning(
-        np.array([3], dtype=np.int64),
-        np.array([1], dtype=np.int64),
-        qsl_1,
-        inp_1,
-        sc_embeds,
-    )
-    torch.testing.assert_close(
-        inp_1, _run_ref([3], [1], qsl_1.tolist()), atol=2e-2, rtol=2e-2
-    )
-
-    # n_dec > 1 contiguous spans + contiguous slots [1, 2, 3]
-    qsl_c = np.array([0, 10, 10 + cl, 10 + 2 * cl, 10 + 3 * cl], dtype=np.int32)
-    inp_c = base_inp.clone()
-    state._apply_self_conditioning(
-        np.array([1, 2, 3], dtype=np.int64),
-        np.array([1, 2, 3], dtype=np.int64),
-        qsl_c,
-        inp_c,
-        sc_embeds,
-    )
-    torch.testing.assert_close(
-        inp_c, _run_ref([1, 2, 3], [1, 2, 3], qsl_c.tolist()), atol=2e-2, rtol=2e-2
-    )
-
-    # n_dec > 1 contiguous spans + non-contiguous slots [4, 0, 2]
-    inp_nc_slots = base_inp.clone()
-    state._apply_self_conditioning(
-        np.array([4, 0, 2], dtype=np.int64),
-        np.array([1, 2, 3], dtype=np.int64),
-        qsl_c,
-        inp_nc_slots,
-        sc_embeds,
-    )
-    torch.testing.assert_close(
-        inp_nc_slots,
-        _run_ref([4, 0, 2], [1, 2, 3], qsl_c.tolist()),
-        atol=2e-2,
-        rtol=2e-2,
-    )
-
-    # n_dec > 1 non-adjacent spans + variable truncated widths
-    qsl_var = np.array(
-        [0, 20, 20 + cl, 20 + cl + 12, 20 + 2 * cl + 12 - 7], dtype=np.int32
-    )
-    inp_var = base_inp.clone()
-    state._apply_self_conditioning(
-        np.array([5, 1], dtype=np.int64),
-        np.array([1, 3], dtype=np.int64),
-        qsl_var,
-        inp_var,
-        sc_embeds,
-    )
-    torch.testing.assert_close(
-        inp_var, _run_ref([5, 1], [1, 3], qsl_var.tolist()), atol=2e-2, rtol=2e-2
-    )
-
-
-@pytest.mark.parametrize("device", _devices())
-def test_apply_self_conditioning_matching_dtype_avoids_copy(device: str):
-    h, inter, cl = 16, 32, 8
-    seen: list[tuple[int, torch.dtype]] = []
-    sc_mod = _make_sc_module(h, inter, device=device, dtype=torch.bfloat16, seed=25)
-    state = _make_model_state(sc_mod)
-    orig_forward = DiffusionGemmaSelfConditioning.forward
-
-    def _spy_forward(
-        self: DiffusionGemmaSelfConditioning,
-        inputs_embeds: torch.Tensor,
-        soft_embeds: torch.Tensor,
-    ) -> torch.Tensor:
-        seen.append((soft_embeds.data_ptr(), soft_embeds.dtype))
-        return orig_forward(self, inputs_embeds, soft_embeds)
-
-    base_inp = torch.randn(cl, h, device=device, dtype=torch.bfloat16)
-    sc_bf16 = torch.randn(2, cl, h, device=device, dtype=torch.bfloat16)
-    sc_fp32 = torch.randn(2, cl, h, device=device, dtype=torch.float32)
-    qsl = np.array([0, cl], dtype=np.int32)
-
-    with patch.object(DiffusionGemmaSelfConditioning, "forward", _spy_forward):
-        inp_bf16 = base_inp.clone()
-        state._apply_self_conditioning(
-            np.array([1], dtype=np.int64),
-            np.array([0], dtype=np.int64),
-            qsl,
-            inp_bf16,
-            sc_bf16,
+    cases = [
+        ([], [], [0, 10]),
+        ([3], [1], [0, 15, 15 + cl - 5]),
+        ([1, 2, 3], [1, 2, 3], [0, 10, 10 + cl, 10 + 2 * cl, 10 + 3 * cl]),
+        ([4, 0, 2], [1, 2, 3], [0, 10, 10 + cl, 10 + 2 * cl, 10 + 3 * cl]),
+        ([4, 0, 2], [1, 2, 3], [0, 10, 10 + cl, 10 + cl + 7, 10 + 2 * cl + 7]),
+        ([5, 1], [1, 3], [0, 20, 20 + cl, 20 + cl + 12, 20 + 2 * cl + 5]),
+    ]
+    for slots, idxs, qsl in cases:
+        inp = base_inp.clone()
+        _apply_self_conditioning(
+            sc_mod,
+            np.array(slots, dtype=np.int64),
+            np.array(idxs, dtype=np.int64),
+            np.array(qsl, dtype=np.int32),
+            inp,
+            sc_embeds,
         )
-        assert seen == [(sc_bf16[1, :cl].data_ptr(), torch.bfloat16)]
-
-        # Mixed dtype: fp32 sc_embeds flows zero-copy straight into
-        # DiffusionGemmaSelfConditioning (using CAST_INPUT_FIRST=True in Triton).
-        seen.clear()
-        inp_fp32 = base_inp.clone()
-        state._apply_self_conditioning(
-            np.array([1], dtype=np.int64),
-            np.array([0], dtype=np.int64),
-            qsl,
-            inp_fp32,
-            sc_fp32,
+        torch.testing.assert_close(
+            inp, _run_ref(slots, idxs, qsl), atol=2e-2, rtol=2e-2
         )
-        assert seen == [(sc_fp32[1, :cl].data_ptr(), torch.float32)]
-
-    ref = _reference_sc(sc_mod, base_inp, sc_fp32[1, :cl])
-    torch.testing.assert_close(inp_fp32, ref, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize("device", _devices())
 def test_apply_self_conditioning_oversized_span_guard(device: str):
     h, cl = 16, 8
     sc_mod = _make_sc_module(h, 32, device=device, dtype=torch.float32, seed=29)
-    state = _make_model_state(sc_mod)
-
     inp = torch.randn(40, h, device=device, dtype=torch.float32)
     before = inp.clone()
     sc_embeds = torch.randn(4, cl, h, device=device, dtype=torch.float32)
 
-    # n_dec == 1 with ln > cl raises cleanly without modifying inputs_embeds.
-    with pytest.raises(RuntimeError, match="canvas length"):
-        state._apply_self_conditioning(
-            np.array([0], dtype=np.int64),
-            np.array([0], dtype=np.int64),
-            np.array([0, cl + 3], dtype=np.int32),
-            inp,
-            sc_embeds,
-        )
-    assert torch.equal(inp, before)
+    for slots, idxs, qsl in [
+        ([0], [0], [0, cl + 3]),
+        ([0, 1], [0, 1], [0, cl + 4, 2 * cl]),
+    ]:
+        with pytest.raises(RuntimeError, match="canvas length"):
+            _apply_self_conditioning(
+                sc_mod,
+                np.array(slots, dtype=np.int64),
+                np.array(idxs, dtype=np.int64),
+                np.array(qsl, dtype=np.int32),
+                inp,
+                sc_embeds,
+            )
+        assert torch.equal(inp, before)
 
-    # n_dec > 1 with one oversized span (ln > cl) raises cleanly without
-    # shifting or corrupting any request's rows in inputs_embeds.
-    with pytest.raises(RuntimeError, match="canvas length"):
-        state._apply_self_conditioning(
-            np.array([0, 1], dtype=np.int64),
-            np.array([0, 1], dtype=np.int64),
-            np.array([0, cl + 4, 2 * cl], dtype=np.int32),
-            inp,
-            sc_embeds,
-        )
-    assert torch.equal(inp, before)
+
+@requires_cuda
+def test_apply_self_conditioning_no_gpu_sync():
+    h, inter, cl, max_reqs = 64, 128, 32, 6
+    sc_mod = _make_sc_module(h, inter, device="cuda", dtype=torch.bfloat16, seed=31)
+    inp = torch.randn(200, h, device="cuda", dtype=torch.bfloat16)
+    sc_embeds = torch.randn(max_reqs, cl, h, device="cuda", dtype=torch.float32)
+
+    batches = [
+        (
+            np.array([4, 0, 2], dtype=np.int64),
+            np.array([1, 2, 3], dtype=np.int64),
+            np.array([0, 10, 10 + cl, 10 + 2 * cl, 10 + 3 * cl], dtype=np.int32),
+        ),
+        (
+            np.array([4, 0, 2], dtype=np.int64),
+            np.array([1, 2, 3], dtype=np.int64),
+            np.array([0, 10, 10 + cl, 10 + cl + 12, 10 + 2 * cl + 12], dtype=np.int32),
+        ),
+        (
+            np.array([5, 1], dtype=np.int64),
+            np.array([1, 3], dtype=np.int64),
+            np.array([0, 20, 20 + cl, 20 + cl + 12, 20 + 2 * cl + 5], dtype=np.int32),
+        ),
+    ]
+    with torch.inference_mode():
+        for slots, idxs, qsl in batches:
+            _apply_self_conditioning(sc_mod, slots, idxs, qsl, inp, sc_embeds)
+
+        prev_mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            for slots, idxs, qsl in batches:
+                _apply_self_conditioning(sc_mod, slots, idxs, qsl, inp, sc_embeds)
+        finally:
+            torch.cuda.set_sync_debug_mode(prev_mode)
