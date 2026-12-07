@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -161,14 +162,17 @@ class TestOfflineTemplateResolution:
         assert config.resolve_offline_template() == expected
         assert config.to_chat_params().chat_template == name
 
+    @pytest.mark.parametrize("copy_config", [False, True], ids=["original", "copied"])
     def test_path_contents_matching_builtin_name_stay_literal(
-        self, tmp_path: Path
+        self, tmp_path: Path, copy_config: bool
     ) -> None:
         name = "template_chatml.jinja"
         path = tmp_path / "template.jinja"
         path.write_text(name, encoding="utf-8")
 
         config = _make_config(chat_template=path)
+        if copy_config:
+            config = replace(config, default_chat_template_kwargs={"test": True})
         assert config.resolve_offline_template() == name
 
     def test_missing_string_path_raises_validation_error(self, tmp_path: Path) -> None:

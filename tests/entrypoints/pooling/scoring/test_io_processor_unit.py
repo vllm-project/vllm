@@ -671,7 +671,6 @@ def test_scoring_uses_current_renderer_config_and_preserves_checkpoint_fallback(
             "auto",
         ),
     ],
-    indirect=["scoring_chat_template_config"],
 )
 def test_scoring_overrides_checkpoint_template_kwargs(
     multimodal_reranker_processor, request_kwargs, suffix

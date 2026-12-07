@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +12,10 @@ if TYPE_CHECKING:
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
 
 
+class _FileChatTemplate(str):
+    """Template text already read from a file."""
+
+
 @dataclass(init=False, slots=True)
 class ChatTemplateConfig:
     chat_template: str | None
@@ -19,7 +23,6 @@ class ChatTemplateConfig:
     trust_request_chat_template: bool
     default_chat_template_kwargs: dict[str, Any] | None
     reasoning_effort_map: dict[str, str] | None
-    _template_path: Path | None = field(init=False, repr=False, compare=False)
 
     def __init__(
         self,
@@ -29,9 +32,8 @@ class ChatTemplateConfig:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> None:
-        self._template_path = chat_template if isinstance(chat_template, Path) else None
         self.chat_template = (
-            chat_template.read_text(encoding="utf-8")
+            _FileChatTemplate(chat_template.read_text(encoding="utf-8"))
             if isinstance(chat_template, Path)
             else chat_template
         )
@@ -42,7 +44,7 @@ class ChatTemplateConfig:
 
     def resolve_offline_template(self) -> str | None:
         """Resolve a startup template source for `LLM`."""
-        if self._template_path is not None:
+        if isinstance(self.chat_template, _FileChatTemplate):
             return self.chat_template
 
         from vllm.renderers.chat_utils.chat_template import load_chat_template
