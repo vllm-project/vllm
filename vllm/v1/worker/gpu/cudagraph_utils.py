@@ -559,7 +559,6 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
-        max_cg_mode: CUDAGraphMode = CUDAGraphMode.FULL,
     ) -> BatchExecutionDescriptor:
         """Find the graph to run a batch with, else an eager descriptor.
 
@@ -567,7 +566,7 @@ class CudaGraphManager:
         length that covers `num_tokens`, which may be padded (e.g. to the DP
         maximum), if that graph holds its requests. Other batches, and decode
         batches no decode graph takes, take the smallest compatible token-keyed
-        graph. `max_cg_mode` constrains the concrete mode after DP agreement.
+        graph.
         """
         effective_loras = self._resolve_effective_loras(num_active_loras)
         if self._graphs_captured and num_tokens > 0:
@@ -580,8 +579,6 @@ class CudaGraphManager:
                 if n < len(decode_descs):
                     candidates = [decode_descs[n], *candidates]
             for desc in candidates:
-                if desc.cg_mode.value > max_cg_mode.value:
-                    continue
                 if _is_compatible(
                     desc,
                     num_reqs,

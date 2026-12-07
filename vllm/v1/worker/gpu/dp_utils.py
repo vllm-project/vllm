@@ -124,6 +124,7 @@ def sync_cudagraph_and_dp_padding(
         )
         return synced_desc, None
 
+    synced_num_reqs = int(num_reqs_across_dp.max())
     if torch.all(allow_ubatching_across_dp == 1):
         # This rank voted too, so its caller passed a config.
         assert parallel_config is not None
@@ -148,7 +149,7 @@ def sync_cudagraph_and_dp_padding(
                 # Match a FULL microbatched CUDA graph, falling back to an eager
                 # descriptor if no graph matches.
                 ubatch_desc = cudagraph_manager.dispatch(
-                    num_reqs,
+                    synced_num_reqs,
                     ubatch_num_tokens,
                     synced_uniform_token_count,
                     num_active_loras=num_active_loras,
@@ -165,6 +166,9 @@ def sync_cudagraph_and_dp_padding(
                     num_reqs=num_reqs,
                     num_ubatches=num_ubatches,
                 )
+            elif ubatch_desc.cg_mode == CUDAGraphMode.NONE:
+                # Eager microbatches need shared token padding and local requests.
+                ubatch_desc = replace(ubatch_desc, num_reqs=num_reqs)
             # Refresh the token count to include CUDA graph padding.
             ubatch_num_tokens = ubatch_desc.num_tokens
             return ubatch_desc, DPSyncState(
@@ -174,12 +178,11 @@ def sync_cudagraph_and_dp_padding(
                 uniform_token_count=synced_uniform_token_count,
                 max_query_len=synced_max_query_len,
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
-                num_reqs=int(num_reqs_across_dp.max()),
+                num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
-    synced_num_reqs = int(num_reqs_across_dp.max())
     if synced_cg_mode != CUDAGraphMode.NONE:
         assert cudagraph_manager is not None, (
             "cudagraph_manager should only be None during profile run, "
@@ -194,7 +197,6 @@ def sync_cudagraph_and_dp_padding(
             synced_uniform_token_count,
             num_active_loras=num_active_loras,
             max_query_len=synced_max_query_len,
-            max_cg_mode=synced_cg_mode,
         )
         if synced_desc.cg_mode != CUDAGraphMode.NONE:
             num_tokens_across_dp_full[:] = synced_desc.num_tokens
