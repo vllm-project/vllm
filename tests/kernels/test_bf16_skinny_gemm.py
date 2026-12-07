@@ -870,8 +870,8 @@ def test_low_latency_table_capability_routing(
 def test_qwen4_exp_hopper_plans_are_valid() -> None:
     plans = qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS
 
-    assert len(plans) == 7
-    assert sum(map(len, plans.values())) == 24
+    assert len(plans) == 18
+    assert sum(map(len, plans.values())) == 76
     assert (320, 10240) in plans
     assert (10240, 320) not in plans
     for (n, k), shape_plans in plans.items():
@@ -1080,13 +1080,12 @@ def test_qwen4_exp_sm90_selected_shapes(
 
     selected = qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS[(n, k)][num_tokens]
     assert selected == config
+    # Make sure the skinny kernel runs, not the F.linear fallback.
+    assert qwen4_exp_gemm._runtime_ok(x, weight, config)
     output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
 
     reference = torch.nn.functional.linear(x, weight)
-    cosine = torch.nn.functional.cosine_similarity(
-        output.float().flatten(), reference.float().flatten(), dim=0
-    ).item()
-    assert cosine > 0.999
+    torch.testing.assert_close(output.float(), reference.float(), rtol=2e-2, atol=2e-1)
 
 
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM100_CASES)
