@@ -62,7 +62,7 @@ def _e4m3fn_to_f32(scale_bytes):
 
 @triton.jit
 def _nvfp4_rows(rows, valid, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr):
-    """Dequantize BLOCK_N NVFP4 cache rows to a [BLOCK_N, HEAD_DIM] fp32 tile.
+    """Dequantize BLOCK_N NVFP4 cache rows to a `[BLOCK_N, HEAD_DIM]` fp32 tile.
 
     Matches `ops/qsa_nvfp4._store_qat_row`: element 2j is the low nibble of
     data byte j, 2j+1 the high nibble, times the E4M3 scale of its group of
@@ -175,8 +175,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     if NVFP4_SPLIT_DIMS:
         # NVFP4 byte j holds dims 2j (low nibble) and 2j+1 (high nibble). The
         # loop works on the even and odd dims separately, so packed rows are
-        # decoded in their stored order and interleaved once after the loop
-        # (faster than the joined [BLOCK_N, HEAD_DIM] tile at BLOCK_M <= 4).
+        # decoded in their stored order and interleaved once after the loop.
         half_offsets = tl.arange(0, HEAD_DIM // 2)
         query_even = tl.load(
             q_ptr
@@ -656,10 +655,9 @@ def _compress_qsa_groups_kernel(
     )
 
 
-# Arc Pro B60/B70 launch config, fixed (no runtime autotuning). BLOCK_N 8 keeps
-# the kernel within the register file at Qwen4-35B-A3B shapes (BLOCK_N 16
-# spills). Per cache dtype: num_warps for BLOCK_M <= 4 and > 4, the target
-# number of query rows (rows x KV heads x BLOCK_M) times splits, max splits.
+# Launch config tuned on Arc Pro B60/B70 at Qwen4-35B-A3B shapes. Per cache
+# dtype: num_warps for BLOCK_M <= 4 and > 4, the target number of query rows
+# (rows x KV heads x BLOCK_M) times splits, and the max splits.
 _XPU_BLOCK_N = 8
 _XPU_LAUNCH = {
     "bf16": (2, 2, 4096, 64),

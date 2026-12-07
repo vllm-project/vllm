@@ -270,8 +270,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             key_cache,
             value_cache,
             slot_mapping,
-            # FIXME: pass self.kv_cache_dtype once vllm-xpu-kernels#754 is released;
-            # the XPU cache op takes "auto" only for an unquantized cache.
+            # The XPU cache op takes "auto", not "bfloat16", for an unquantized
+            # cache.
             self.kv_cache_dtype
             if is_quantized_kv_cache(self.kv_cache_dtype)
             else "auto",
