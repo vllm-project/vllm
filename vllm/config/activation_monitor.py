@@ -310,10 +310,8 @@ class ActivationMonitorConfig:
             raise NotImplementedError(
                 "Activation monitors do not support adaptive verification"
             )
-        # These drafters read the target's aux hidden states only through
-        # `propose`, so the model runner can hand them their own layers out of
-        # the set they share with the probe. Custom speculators match by the
-        # method they extend.
+        # Only DFlash and EAGLE-3 are validated with a monitor; speculators that
+        # extend them, in-tree or custom, match by base_method.
         if spec_config.uses_aux_hidden_states and (
             spec_config.speculator_config.base_method not in ("dflash", "eagle3")
         ):
