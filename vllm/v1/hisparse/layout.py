@@ -106,9 +106,7 @@ def get_hisparse_kv_cache_groups(
         if _is_sparse_spec(lc.spec) and lc.spec.cache_role is SparseCacheRole.SPARSE
     }
     regular_groups = _split_regular_groups(
-        regular_groups,
-        other_specs,
-        get_state_group_layers(vllm_config, len(source_layers)),
+        regular_groups, other_specs, vllm_config, len(source_layers)
     )
     return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
 
@@ -128,47 +126,54 @@ def get_state_group_layers(vllm_config: VllmConfig, num_sparse_layers: int) -> i
     return num_sparse_layers
 
 
-def num_state_groups(num_state_layers: int, target_layers: int) -> int:
-    """How many groups `_split_regular_groups` makes of `num_state_layers`: one
-    when there are fewer than 1.5 times `target_layers` of them, else
-    `cdiv(num_state_layers, target_layers)`."""
-    if num_state_layers < target_layers * 1.5:
-        return 1
-    return cdiv(num_state_layers, target_layers)
-
-
-def _split_regular_groups(
-    regular_groups: list[KVCacheGroup],
-    layer_configs: dict[str, KVCacheLayerConfig],
-    target_layers: int,
-) -> list[KVCacheGroup]:
-    """Split groups with many more layers than there are sparse sources.
+def plan_state_groups(
+    vllm_config: VllmConfig, num_sparse_layers: int, num_state_layers: int
+) -> tuple[int, ...]:
+    """Layers in each state group, e.g. (6, 6, 6, 6, 6, 5, 5) for 40 state layers
+    and 12 sparse layers with NVFP4 K/V.
 
     The regular layers are grouped without the sparse ones, so a hybrid model's
     state layers would form one group however many there are. A group's page is
     the sum of its layers' pages and the largest group's page sets the pool
     block, so the sparse groups would use a small part of every block they take.
     Size the groups as the default hybrid grouping does, by the smallest layer
-    count among the types: here the sparse sources (`target_layers`, see
-    get_state_group_layers). A group of fewer than 1.5 times that
-    stays whole, so a few extra layers don't leave a small group. Layers are
-    dealt out round robin, as the default does.
+    count among the types: here the sparse sources (see get_state_group_layers).
+    Fewer than 1.5 times that stay one group, so a few extra layers don't leave
+    a small group; more are dealt out evenly, as `_split_regular_groups` does.
+
+    The block size of a model with state layers (`packed_sdsa_block_size`) is
+    sized from the largest group of this plan, so both use it.
     """
+    target = get_state_group_layers(vllm_config, num_sparse_layers)
+    if not num_state_layers:
+        return ()
+    if target <= 0 or num_state_layers < target * 1.5:
+        return (num_state_layers,)
+    num_groups = cdiv(num_state_layers, target)
+    base, extra = divmod(num_state_layers, num_groups)
+    return tuple(base + (i < extra) for i in range(num_groups))
+
+
+def _split_regular_groups(
+    regular_groups: list[KVCacheGroup],
+    layer_configs: dict[str, KVCacheLayerConfig],
+    vllm_config: VllmConfig,
+    num_sparse_layers: int,
+) -> list[KVCacheGroup]:
+    """Split the state layers into the groups `plan_state_groups` plans. Layers are
+    dealt out round robin, as the default grouping does."""
     # Only state layers outnumber the sparse sources this way in a hybrid model.
-    if target_layers <= 0 or not any(
+    if not any(
         isinstance(spec, MambaSpec)
         for group in regular_groups
         for spec in group.kv_cache_specs.values()
     ):
         return regular_groups
-    sizes = [len(group.layer_names) for group in regular_groups]
-    if not sizes or max(sizes) < target_layers * 1.5:
-        return regular_groups
     split: list[KVCacheGroup] = []
     for group in regular_groups:
         layers = group.layer_names
-        num_groups = num_state_groups(len(layers), target_layers)
-        if num_groups == 1:
+        num_groups = len(plan_state_groups(vllm_config, num_sparse_layers, len(layers)))
+        if num_groups <= 1:
             split.append(group)
             continue
         split.extend(

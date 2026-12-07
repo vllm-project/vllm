@@ -16,7 +16,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (  # noqa: E402
 )
 from vllm.v1.hisparse.layout import (  # noqa: E402
     get_state_group_layers,
-    num_state_groups,
+    plan_state_groups,
 )
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -93,12 +93,22 @@ def test_block_size(cache_dtype, token_bytes, expected):
 
 
 @pytest.mark.parametrize(
-    ("layers", "target", "expected"),
-    [(40, 12, 4), (40, 6, 7), (14, 10, 1), (15, 10, 2), (10, 10, 1)],
+    ("cache_dtype", "num_sparse", "num_state", "expected"),
+    [
+        # 40 state layers, 12 sparse: four groups of 10 (FP8), seven of 6 or 5 (NVFP4).
+        ("fp8", 12, 40, (10, 10, 10, 10)),
+        ("nvfp4", 12, 40, (6, 6, 6, 6, 6, 5, 5)),
+        # Fewer than 1.5 times the target stays one group.
+        ("fp8", 10, 14, (14,)),
+        ("fp8", 10, 15, (8, 7)),
+        ("fp8", 10, 10, (10,)),
+        ("fp8", 12, 0, ()),
+    ],
 )
-def test_num_state_groups(layers, target, expected):
-    # Fewer than 1.5 times the target stays one group, as _split_regular_groups does.
-    assert num_state_groups(layers, target) == expected
+def test_plan_state_groups(cache_dtype, num_sparse, num_state, expected):
+    plan = plan_state_groups(_config(cache_dtype), num_sparse, num_state)
+    assert plan == expected
+    assert sum(plan) == num_state
 
 
 def test_block_holds_a_state_group_that_is_not_split():
