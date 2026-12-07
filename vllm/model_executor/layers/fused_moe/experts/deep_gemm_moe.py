@@ -18,6 +18,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     deepgemm_moe_permute,
     deepgemm_unpermute_and_reduce,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -196,7 +197,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -221,6 +222,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.SWIGLUSTEP,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -298,6 +300,15 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     beta=self.gemm1_beta,
                     expert_ends=expert_ends,
                     expert_alignment=expert_alignment,
+                )
+            if activation == MoEActivation.RELU2_NO_MUL:
+                return fused_silu_mul_fp8_quant_packed(
+                    input=input,
+                    output_q=output,
+                    group_size=block_k,
+                    expert_ends=expert_ends,
+                    expert_alignment=expert_alignment,
+                    relu2=True,
                 )
             act_out = torch.empty(
                 (M_sum, activation_out_dim), dtype=input.dtype, device=input.device
@@ -379,18 +390,25 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
         )
         # Both GEMMs and quantization must agree on the live expert ranges.
-        use_psum_layout = (
-            not self.mxfp8
-            and (
-                current_platform.is_device_capability_family(90)
-                or (
-                    current_platform.is_device_capability_family(100)
-                    and DeepGemmQuantScaleFMT.from_oracle()
-                    == DeepGemmQuantScaleFMT.UE8M0
-                )
-            )
-            and activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
+        # The prefix-sum layout needs the activation quant to skip padding,
+        # which the fused SM100 UE8M0 kernels do; MXFP8 is only tested there
+        # with ReLU².
+        sm100_ue8m0 = (
+            current_platform.is_device_capability_family(100)
+            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
         )
+        gated = activation in (
+            MoEActivation.SILU,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        )
+        if activation == MoEActivation.RELU2_NO_MUL:
+            use_psum_layout = sm100_ue8m0
+        else:
+            use_psum_layout = (
+                not self.mxfp8
+                and gated
+                and (current_platform.is_device_capability_family(90) or sm100_ue8m0)
+            )
         a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
             aq=a1q,
             aq_scale=a1q_scale,
@@ -450,6 +468,27 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 grouped_layout,
                 **gemm_kwargs,
             )
+
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            if apply_router_weight_on_input:
+                raise NotImplementedError(
+                    "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                    "support router weights on the input."
+                )
+            # ep_scatter leaves the slots of remote and padding routes unset.
+            is_local = topk_ids >= 0
+            if expert_map is not None:
+                is_local &= expert_map[topk_ids.clamp(min=0)] >= 0
+            self._run_post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=mm2_out,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=inv_perm.masked_fill_(~is_local, -1),
+                    topk_ids=topk_ids,
+                ),
+                output,
+            )
+            return
 
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)

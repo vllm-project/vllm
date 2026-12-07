@@ -102,6 +102,11 @@ class BaseFrontendArgs:
     and `media_io_kwargs`). If False, the server rejects non-empty values
     because they can change multimodal preprocessing resource usage. Only
     enable this when API clients are trusted."""
+    enable_prompt_token_ids: bool = False
+    """Whether to honor `kv_transfer_params.prompt_token_ids` without a KV
+    transfer connector. Disabled by default, so aggregated servers render
+    `messages` instead. Only enable this for callers trusted to supply ids
+    matching the model tokenizer and rendered prompt."""
     default_chat_template_kwargs: dict[str, Any] | None = None
     """Default keyword arguments to pass to the chat template renderer.
     These will be merged with request-level chat_template_kwargs,
@@ -306,9 +311,11 @@ class FrontendArgs(BaseFrontendArgs):
     """Port number."""
     mm_tensor_refs_config: MMTensorRefsConfig | None = None
     """Enable `features.kwargs_refs` in `/inference/v1/generate`, which loads
-    processed multimodal tensors that clients upload to an S3-compatible store.
-    Requires `--enable-scale-out` or `--tokens-only`. Off by default. Example:
-    `'{"s3_allowed_uri_prefix": "s3://bucket/prefix"}'`."""
+    processed multimodal tensors that clients upload to an S3-compatible store
+    or Azure Blob Storage. Requires `--enable-scale-out` or `--tokens-only`.
+    Off by default. Examples:
+    `'{"s3_allowed_uri_prefix": "s3://bucket/prefix"}'` or
+    `'{"azure_allowed_uri_prefix": "az://container/prefix"}'`."""
     grpc_port: int | None = None
     """Enable the Rust frontend's additional gRPC Inference and Control services
     on this port. Requires `VLLM_USE_RUST_FRONTEND=1 vllm serve`; HTTP remains on
