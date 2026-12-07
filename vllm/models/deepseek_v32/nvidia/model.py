@@ -188,7 +188,6 @@ class DeepseekV32Model(torch.nn.Module):
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
         # DSA is always sparse (has index_topk); allocate the shared top-k
         # buffer the indexer writes and the sparse MLA backend reads.
-        self.is_v32 = True
         # On the model, not a local: the MTP proposer shares it with the draft.
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,

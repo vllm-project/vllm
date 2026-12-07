@@ -424,6 +424,7 @@ def test_capture_inputs_match_execute_model(
         MagicMock(),
         [],
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        pp_handler=SimpleNamespace(intermediate_tensor_inputs=lambda t, n: t[:n]),
     )
 
     assert len(calls) == 1
