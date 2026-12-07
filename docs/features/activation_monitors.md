@@ -71,6 +71,8 @@ A probe directory contains a `config.json` and a safetensors file:
 - `weights_sha256` (optional): the SHA-256 of the weights file, checked at
   load time. Weights must be finite, also after casting to `compute_dtype`
   and folding normalization.
+- `weights_dtype` (optional): the dtype of every tensor in the weights file
+  (`float32`, `float16` or `bfloat16`), checked at load time.
 - `base_model.id` (optional): the model the probe was trained on. Startup fails
   if the served model is a different one. A local directory matches only if its
   path includes the model's Hugging Face cache folder, `models--org--name`, as
@@ -93,6 +95,8 @@ A probe directory contains a `config.json` and a safetensors file:
   `input_norm.weight`. Normalization may only be `none` or `rms_norm`. The
   probe runs in `compute_dtype` (default `float32`). The optional `hidden_size`
   and `feature_size` are checked against the model and the weights.
+
+Unknown keys are rejected, so a typo in an optional key cannot skip its check.
 
 ## How it works
 
