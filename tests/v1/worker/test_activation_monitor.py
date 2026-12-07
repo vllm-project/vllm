@@ -361,6 +361,25 @@ def test_probe_rejects_unknown_normalization(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"weight_sha256": "0" * 64},
+        {"base_model": {"id": None, "commit": "a" * 40}},
+        {"outputs": [{"name": "a", "score_type": "logit", "threshold": 0.5}]},
+        {"normalization": {**RMS_NORM, "eps": 1e-5}},
+        {"normalization": {"type": "none", "epsilon": 1e-6}},
+    ],
+    ids=["top-level", "base-model", "output", "rms-norm", "no-normalization"],
+)
+def test_probe_rejects_unknown_config_fields(tmp_path, config):
+    """A misspelled or misnamed field must fail, not silently skip its check."""
+    with pytest.raises(ValueError, match="unknown field"):
+        _write_probe(
+            tmp_path, {"layers.1.weight": torch.randn(1, HIDDEN)}, **LINEAR, **config
+        )
+
+
 # `{}` also means no normalization.
 @pytest.mark.parametrize("normalization", [None, {}, {"type": "none"}])
 def test_linear_probe_accepts_no_normalization(tmp_path, normalization):
@@ -605,6 +624,24 @@ def test_probe_checks_declared_weights_sha256(tmp_path):
         else:
             with pytest.raises(ValueError, match="SHA-256"):
                 load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+
+
+@pytest.mark.parametrize("weights_dtype, ok", [("float32", True), ("bfloat16", False)])
+def test_probe_checks_declared_weights_dtype(tmp_path, weights_dtype, ok):
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        **LINEAR,
+        weights_dtype=weights_dtype,
+        # Optional fields spelled out as null or "none" must still load.
+        base_model={"id": None, "revision": None},
+        normalization={"type": "none"},
+    )
+    if ok:
+        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+    else:
+        with pytest.raises(ValueError, match="declares weights_dtype bfloat16"):
+            load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
 @pytest.mark.parametrize(

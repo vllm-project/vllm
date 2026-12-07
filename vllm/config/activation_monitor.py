@@ -24,26 +24,27 @@ _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 ProbeDtype = Literal["float32", "float16", "bfloat16"]
 
 
-class ProbeOutput(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+class ProbeOutput(msgspec.Struct, frozen=True, forbid_unknown_fields=True):  # type: ignore[call-arg]
     name: str
     score_type: str
 
 
-class ProbeModelIdentity(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+class ProbeModelIdentity(msgspec.Struct, frozen=True, forbid_unknown_fields=True):  # type: ignore[call-arg]
     id: str | None = None
     revision: str | None = None
 
 
-class RMSNormalization(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+class RMSNormalization(msgspec.Struct, frozen=True, forbid_unknown_fields=True):  # type: ignore[call-arg]
     """`rms_norm` normalization. The training-time dtypes are required, not
     guessed: a wrong guess silently shifts scores."""
 
+    type: Literal["rms_norm"]
     epsilon: Annotated[float, msgspec.Meta(gt=0)]
     input_dtype: ProbeDtype
     output_dtype: ProbeDtype
 
 
-class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call-arg]
+class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):  # type: ignore[call-arg]
     """The `config.json` of a probe directory."""
 
     format_version: Literal[1]
@@ -52,6 +53,7 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call
     tap_ids: tuple[str, ...]
     outputs: tuple[ProbeOutput, ...]
     weights_sha256: str | None = None
+    weights_dtype: ProbeDtype | None = None
     base_model: ProbeModelIdentity | None = None
     hidden_size: int | None = None
     feature_size: int | None = None
@@ -85,6 +87,12 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call
         kind = self.normalization_type
         if kind not in ("none", "rms_norm", "per_tap_standardization"):
             raise ValueError(f"Unsupported activation monitor normalization: {kind!r}")
+        unknown = (self.normalization or {}).keys() - {"type"}
+        if kind != "rms_norm" and unknown:
+            raise ValueError(
+                f"Activation monitor {kind} normalization has unknown fields "
+                f"{sorted(unknown)}"
+            )
         self.rms_norm()  # Checks the rms_norm parameters.
         if self.architecture == "mlp":
             if len(self.tap_ids) != 1:
