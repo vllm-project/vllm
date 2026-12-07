@@ -207,7 +207,12 @@ class SchedulerOffloadConfig(NamedTuple):
             and spec.tokens_per_hash % dcp_world_size == 0
         )
 
-        if retention_interval is not None:
+        if retention_interval is not None and retention_interval != 0:
+            if kv_cache_config.has_mamba_layers:
+                raise ValueError(
+                    f"prefix_cache_retention_interval ({retention_interval}) "
+                    "must be 0 or None for models with Mamba KV cache groups."
+                )
             if retention_interval < 0:
                 raise ValueError(
                     f"prefix_cache_retention_interval "
@@ -366,6 +371,14 @@ class RequestOffloadState:
         num_keyed_chunks = len(group_state.offload_keys)
         return min(num_chunks, num_allocated_chunks, num_keyed_chunks)
 
+    @property
+    def offload_token_limit(self) -> int | None:
+        """Tokens at or past this position are never offloaded."""
+        limits = [self.max_offload_tokens]
+        if self.config.offload_prompt_only:
+            limits.append(self.req.num_prompt_tokens)
+        return min((n for n in limits if n is not None), default=None)
+
     def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
         num = min(
@@ -373,11 +386,8 @@ class RequestOffloadState:
             self.req.num_tokens,
             len(self.req.block_hashes) * self.config.tokens_per_hash,
         )
-        if self.max_offload_tokens is not None:
-            num = min(num, self.max_offload_tokens)
-        if self.config.offload_prompt_only:
-            num = min(num, self.req.num_prompt_tokens)
-        return num
+        limit = self.offload_token_limit
+        return num if limit is None else min(num, limit)
 
     def register_boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1

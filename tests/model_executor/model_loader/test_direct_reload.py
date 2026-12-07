@@ -749,7 +749,20 @@ def _config(**overrides) -> SimpleNamespace:
         (
             "direct",
             {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
+            None,
+        ),
+        (
+            "layerwise",
+            {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
             "sharded_rdt",
+        ),
+        (
+            "auto",
+            {
+                "weight_transfer_config": SimpleNamespace(backend="sharded_rdt"),
+                "lora_config": object(),
+            },
+            "sharded_rdt.*LoRA",
         ),
     ],
     ids=[
@@ -761,6 +774,8 @@ def _config(**overrides) -> SimpleNamespace:
         "torchao",
         "draft-lm-head-quant",
         "sharded-rdt",
+        "layerwise-sharded-rdt",
+        "auto-lora-sharded-rdt",
     ],
 )
 def test_verify_direct_reload_compat(monkeypatch, mode, overrides, match):
@@ -780,10 +795,11 @@ _IPC = SimpleNamespace(backend="ipc")
     "overrides,expected",
     [
         ({"weight_transfer_config": _IPC}, True),
-        ({}, False),
+        ({}, True),
         ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
+        ({"lora_config": object()}, False),
     ],
-    ids=["updates", "no-updates", "lora"],
+    ids=["updates", "no-weight-transfer-config", "lora-with-updates", "lora"],
 )
 def test_direct_reload_enabled(monkeypatch, overrides, expected):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
