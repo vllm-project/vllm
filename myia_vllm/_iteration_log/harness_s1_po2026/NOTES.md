@@ -600,3 +600,58 @@ Read back on the same 12 units (this corpus is now **in sample** — it has been
 **What the gate cannot fix, and the reason the next iteration is prompt-side**: `registre` is in the allowed vocabulary on four of these units and `session_deep` on all twelve, and the model picks neither in 24 answers. The vocabulary is not the blocker; the contract's two definitions are not read. The next candidate shows the sentence that names a user wait (as v11 shows the resume signals) and makes the relance count decisive in the head, not only in a tie-break paragraph. Then a **new** blind corpus, from a repository this record has not touched.
 
 Tests: `46 passed`, each of the three phrasings played both ways.
+
+## v13 on a blind corpus of 24: the loss is localised on the pause marker, and the harness loses to "always relance" (2026-12-07)
+
+Three changes were made before any new measurement, each with its own measurement:
+
+- **v13a (`c6cfbcd664`)** — the relance marker reads the form the fleet actually writes: `[RELANCE] #NNNN`, `[INFO] #NNNN - relance`, `relance(n)t`, `relançons`, `#NNNN - relance`, with markdown decoration and a leading `[TAG]` that is not the relance tolerated. **Four of the twelve** out-of-sample threads gained a relance count.
+- **v13b (`f85a510da0`)** — the head of the body is a strict prefix: a short closing passage could enter after a gap and take the room the end of the thread needed. Measured on 68 units × 2 budgets: **15 prompts in 68 change at the production budget (24 000), 37 in 68 at 8 000**. Committed separately so its effect is attributable.
+- **v13c (`b2ba64d728`)** — the tie-break now reaches `registre` (branch 1: a thread that already puts a choice before the user, with no passage answering it) and the head carries a `Choix mis au user [pid]` line from `ASK_USER_FORM`. Before: `registre` was admissible on 4 of 12 threads and chosen on 0. The marker also fires on #2566, #4565 (gold `relancer`) and #4830 (gold `pause`), but `registre` is not admissible on those three, so it cannot produce a wrong `registre` there.
+
+### The corpus: a census, not a sample
+
+**BL-24** is every open artifact of `jsboige/roo-extensions` dormant at 2026-12-07T18:30Z that this lane had **never read** (15 never collected, 10 unread spares), minus one unit (#5133) that became active at 17:28Z and is therefore `RAS`. 24 readable units, **1 230 comments**, 6 threads over 100 comments; dumps frozen under `.tmp/s1/bl-dump/` (2.29 MB) before any model call.
+
+The gold was written **before any answer existed**, by 11 independent readers (`sol`, GPT-6.2 via claudish), each given only its dump files and **the same rule text as the first out-of-sample gold**, with a self-check that every quote appears verbatim in the dump. Merged: **relancer 16, pause 6, registre 2, session_deep 0**; confidence high 15 / medium 6 / low 3; the mechanical verification against the frozen source (not against the producer) returns **24/24 quotes verbatim, 0 problem**.
+
+### The six passes (all on the local Mellum, 4 workers)
+
+Sampled point = temperature 0.6, seed 43, 32 768 max tokens; greedy = temperature 0, seed 42, 16 384. One pass never overwrites another; `score` compares against the gold only.
+
+| pass | agreement (24) | delivered, agreement | evidence on the gold passage | relance delivered on a gold pause/RAS |
+|---|---|---|---|---|
+| v12 s43 | 14 = 58.3 % | 13, 7 = 53.8 % | 0/13 | 2 (#1357, #4981) |
+| v13c s43 | 12 = 50.0 % | 14, 7 = 50.0 % | 1/14 | 1 (#4981) |
+| v13a s43 | 14 = 58.3 % | 19, 11 = 57.9 % | 4/19 | 1 (#1357) |
+| v13b s43 | 13 = 54.2 % | 16, 10 = 62.5 % | 3/16 | **0** |
+| v12 greedy | 12 = 50.0 % | 16, 8 = 50.0 % | 0/16 | 2 (#1357, #4981) |
+| v13c greedy | 14 = 58.3 % | 15, 9 = 60.0 % | 1/15 | 2 (#2406, #4149) |
+
+Evidence is counted on the delivered units (the stricter column); read as a list of the drafts whose form is set aside, the best is v13a at 6/22 = 27.3 %.
+
+**The constant-relancer baseline is 16/24 = 66.7 %, and every pass is below it.** Against the three stated gates: gate 1 (no relance on a gold pause or RAS) is met only by v13b, and only because it holds relances; gate 2 (agreement ≥ 80 %) and gate 3 (evidence ≥ 50 %) fail everywhere. **S1 is not bound; the 85.2 % in-sample figure does not carry over, and this corpus is larger and independently labelled than the first out-of-sample one.**
+
+### Where the loss sits
+
+Two cuts, both mechanical:
+
+- **By thread size.** Small threads (≤ 20 comments, 10 units: 8 relancer, 1 registre, 1 pause): **60 to 90 %** agreement (v12-s43, v13b-s43 and v13c-greedy at 9/10) with **0 relance delivered on a pause in all six passes**. Large threads (> 20 comments, 14 units: 8 relancer, 5 pause, 1 registre): **28.6 to 50 %**, i.e. below the 57.1 % a constant relancer would score there. On short threads the harness earns its place; on long ones it does worse than the trivial rule, and the next section says why.
+- **By pause-marker exposure** (`Signal de pause [pid]` lines in the head, computed offline on the prompt the passes actually saw). The 8 units exposed to at least one marker: agreement **1 to 3 out of 8**, and the arms answer `pause` 3 to 6 times out of 8. The 16 units with no marker: agreement **10 to 12 out of 16 (62.5 to 75 %)** — at the 75 % the constant relancer scores on that subset.
+
+The exposing text is not always a pause. On the four exposed units the gold calls `relancer`, the head showed:
+
+- `#3476` — « (a) une date de livraison …, ou (b) **une pause explicite**, avec son motif et sa condition de reprise »: a **demand addressed to another lane**, repeated at C100. All six arms but one answer `pause`.
+- `#2191` — « (c) pause datée, avec sa condition de reprise »: an **option offered** inside a closed-form question. Five of six answer `pause`.
+- `#3188` — here the pause **is** asserted (`Pause explicite jusqu'au 07/01/2027`, then `Pause explicite de la lane web2`, resume condition = a user answer to RX184). The arms split 3 `pause` / 3 `relancer`; **the gold's `relancer` is arguable** and is recorded as label noise, not as a model error.
+- `#4816` — a hand-off to `myia-po-2028:claudish` with a proposed next step; the gold calls the relance due.
+
+So `RESUME_MARK` conflates three things — a pause **in effect**, a pause **offered as an option**, and a **request that someone write** a pause — and the head then asserts « Signal de pause » for all three. The marker does not even help where the pause is real: on `#4149`, `#3412`, `#2406` and `#5124` (gold `pause`, exposed) the arms mostly answer `relancer`. It is noise in both directions, and its density grows with thread length, which is why the loss is concentrated on long threads.
+
+One gain is real: `registre` is now chosen (`#5057`, 4 of 6 arms, gold `registre`), where it was never chosen before; `session_deep` remains chosen 0 times in 24 units, and the gold contains none, so nothing validates it.
+
+### Next candidate (stated, not measured)
+
+v14 changes the **selection and the wording** of the pause signals, not the vocabulary: a signal is shown only when the sentence states a pause **in effect** (first person or a dated state), never when it offers one as an option (`(b)`, `(c)`, `ou`) or asks another lane to record one (`consigner`, `je te demande`); and each signal is shown with its **position and age** (`C119 of 134, 2 j`) so the model can weigh the latest state rather than the first match. Replayed on BL it will be **in sample** — the next validation needs a third blind corpus, from a third repository or from artifacts created after this record.
+
+Tests: `48 passed` (47 on the staged state of v13b alone), including the fleet's relance forms, the prefix rule and the `registre` branch read both ways.
