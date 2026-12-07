@@ -239,31 +239,35 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
-        # Pop jobs_to_flush from store_jobs into _unsubmitted_store_jobs
-        # so the existing submission loop below submits them before wait().
-        if kv_connector_metadata.jobs_to_flush:
-            for job_id in kv_connector_metadata.jobs_to_flush:
-                entry = kv_connector_metadata.store_jobs.pop(job_id, None)
-                if entry is not None:
-                    if not self._is_store_writer:
-                        self._connector_worker_meta.mark_completed(job_id)
-                        continue
-                    assert isinstance(entry.src_spec, GPULoadStoreSpec)
-                    self._unsubmitted_store_jobs.append(
-                        (job_id, entry.src_spec, entry.dst_spec)
-                    )
+        # Pop the flushed jobs out of store_jobs: their copies come first, and
+        # prepare_store_kv must not defer them to a later step.
+        flushed: list[tuple[int, GPULoadStoreSpec, LoadStoreSpec]] = []
+        for job_id in jobs_to_flush:
+            entry = kv_connector_metadata.store_jobs.pop(job_id, None)
+            if entry is None:
+                continue
+            if not self._is_store_writer:
+                self._connector_worker_meta.mark_completed(job_id)
+                continue
+            assert isinstance(entry.src_spec, GPULoadStoreSpec)
+            flushed.append((job_id, entry.src_spec, entry.dst_spec))
 
-        # Submit deferred stores from previous step (and jobs_to_flush above).
-        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            assert isinstance(src_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
-            success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
-            assert success
-        self._unsubmitted_store_jobs.clear()
+        for job in flushed + self._unsubmitted_store_jobs:
+            self._submit_store(job)
+        self._unsubmitted_store_jobs = []
 
-        if kv_connector_metadata.jobs_to_flush:
-            self.worker.wait(kv_connector_metadata.jobs_to_flush)
+        if jobs_to_flush:
+            # This step's forward waits for the copies on the device, so the
+            # host does not sleep here.
+            self.worker.make_compute_wait(jobs_to_flush)
+
+    def _submit_store(self, job: tuple[int, GPULoadStoreSpec, LoadStoreSpec]) -> None:
+        assert self.worker is not None
+        job_id, src_spec, dst_spec = job
+        device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
+        assert self.worker.submit_store(job_id, device_ptrs, dst_spec)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None

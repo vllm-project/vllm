@@ -804,6 +804,14 @@ class OffloadingWorker(ABC):
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None: ...
 
+    @abstractmethod
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Make the compute stream wait for these transfers to finish.
+
+        A backend with its own device stream inserts a wait on that stream, so
+        the host does not block. A backend without one waits on the host.
+        """
+
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
 
