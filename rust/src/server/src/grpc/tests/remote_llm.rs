@@ -20,6 +20,7 @@ use vllm_text::{TextRequest, TextRequestProcessor};
 
 use super::*;
 use crate::config::ApiServerOptions;
+use crate::grpc::pb;
 use crate::routes::build_router;
 use crate::routes::tests::sse_json_payloads;
 
@@ -50,7 +51,12 @@ where
     )
     .await;
     let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
-    // `GrpcLlm` turns ready once it knows whether the worker has a tokenizer.
+    wait_ready(&llm).await;
+    (llm, server_task, engine_task)
+}
+
+/// `GrpcLlm` turns ready once it knows whether the worker has a tokenizer.
+async fn wait_ready(llm: &GrpcLlm) {
     tokio::time::timeout(
         Duration::from_secs(10),
         llm.subscribe_readiness().wait_for(|r| *r),
@@ -58,7 +64,6 @@ where
     .await
     .expect("the worker turns serving")
     .expect("readiness channel");
-    (llm, server_task, engine_task)
 }
 
 /// The worker's gRPC server, with `worker` as its text backend and `script`
@@ -71,13 +76,14 @@ where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
     let (llm, server_task, engine_task) = remote_llm(worker, true, script).await;
+    (app_over(llm), server_task, engine_task)
+}
+
+/// An HTTP frontend that generates through `llm`.
+fn app_over(llm: GrpcLlm) -> axum::Router {
     let chat = ChatLlm::from_shared_backend(llm, Arc::new(FrontendBackend::default()));
     let state = AppState::new(vec!["test-model".to_string()], chat);
-    (
-        build_router(Arc::new(with_test_options(state))),
-        server_task,
-        engine_task,
-    )
+    build_router(Arc::new(with_test_options(state)))
 }
 
 fn with_test_options(state: AppState) -> AppState {
@@ -1395,4 +1401,171 @@ async fn remote_llm_engine_error_reaches_the_client() {
             ]
           }
         ]"#]].assert_eq(&pretty(&json!(responses)));
+}
+
+/// What `ScriptedInference` answers `GenerateStream` with: a status before the
+/// stream starts, or the stream's frames.
+type ScriptedFrames = Result<Vec<Result<pb::GenerateResponse, Status>>, Status>;
+
+/// A `vllm.Inference` that answers every `GenerateStream` with the same frames,
+/// for worker statuses that the real worker does not produce on demand.
+struct ScriptedInference(ScriptedFrames);
+
+#[tonic::async_trait]
+impl pb::inference_server::Inference for ScriptedInference {
+    type GenerateStreamStream =
+        futures::stream::Iter<std::vec::IntoIter<Result<pb::GenerateResponse, Status>>>;
+
+    async fn generate(
+        &self,
+        _request: tonic::Request<pb::GenerateRequest>,
+    ) -> Result<tonic::Response<pb::GenerateResponse>, Status> {
+        Err(Status::unimplemented("GrpcLlm only calls GenerateStream"))
+    }
+
+    async fn generate_stream(
+        &self,
+        _request: tonic::Request<pb::GenerateRequest>,
+    ) -> Result<tonic::Response<Self::GenerateStreamStream>, Status> {
+        Ok(tonic::Response::new(futures::stream::iter(self.0.clone()?)))
+    }
+}
+
+/// A serving worker with only `ScriptedInference`, and an HTTP frontend that
+/// generates on it through `GrpcLlm`.
+async fn scripted_worker_app(
+    frames: ScriptedFrames,
+) -> (axum::Router, tokio::task::JoinHandle<()>) {
+    let (reporter, health) = health_reporter();
+    reporter
+        .set_service_status("vllm.Inference", tonic_health::ServingStatus::Serving)
+        .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind grpc listener");
+    let address = listener.local_addr().expect("local addr");
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    let server_task = tokio::spawn(async move {
+        let _reporter = reporter;
+        TonicServer::builder()
+            .add_service(health)
+            .add_service(InferenceServer::new(ScriptedInference(frames)))
+            .serve_with_incoming(incoming)
+            .await
+            .expect("grpc server");
+    });
+    let llm = GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(1024).unwrap())
+        .expect("worker url");
+    wait_ready(&llm).await;
+    (app_over(llm), server_task)
+}
+
+/// The worker's prompt frame for "hello", then one frame with the token "h".
+fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
+    vec![
+        Ok(pb::GenerateResponse {
+            prompt_info: Some(pb::PromptInfo {
+                num_prompt_tokens: 5,
+                token_ids: b"hello".map(u32::from).into(),
+                ..Default::default()
+            }),
+            outputs: None,
+        }),
+        Ok(pb::GenerateResponse {
+            prompt_info: None,
+            outputs: Some(pb::SequenceOutput {
+                num_tokens: 1,
+                token_ids: vec![u32::from(b'h')],
+                ..Default::default()
+            }),
+        }),
+    ]
+}
+
+/// The HTTP status and the error's `type` and `param` for a Chat request with
+/// `stream`, marking an error that came as an SSE event after a 200.
+async fn chat_error(app: axum::Router, stream: bool) -> String {
+    let body = json!({
+        "model": "test-model",
+        "messages": chat_messages(),
+        "max_tokens": 8,
+        "stream": stream,
+    });
+    let (status, json) = post_json(app, "/v1/chat/completions", &body).await;
+    let (event, error) = match json.as_array() {
+        Some(events) => ("event ", &events.last().expect("sse events")["error"]),
+        None => ("", &json["error"]),
+    };
+    let kind = error["type"].as_str().expect("error type");
+    format!("{} {event}{kind} param={}", status.as_u16(), error["param"])
+}
+
+/// How the frontend reports each worker status that arrives before the stream
+/// starts or after the first token, to a non-streaming and a streaming
+/// request. Chat stands in for every route: the mapping is route-independent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_maps_worker_status_to_http() {
+    let codes = [
+        Code::InvalidArgument,
+        Code::OutOfRange,
+        Code::FailedPrecondition,
+        Code::Unavailable,
+        Code::ResourceExhausted,
+        Code::Internal,
+        Code::Unknown,
+        Code::DeadlineExceeded,
+        Code::NotFound,
+        Code::PermissionDenied,
+    ];
+    let mut lines = Vec::new();
+    for code in codes {
+        let status = Status::new(code, "worker status");
+        let mid_stream = prompt_and_h_frames().into_iter().chain([Err(status.clone())]);
+        for (when, frames) in [("before", Err(status)), ("mid", Ok(mid_stream.collect()))] {
+            let (app, server_task) = scripted_worker_app(frames).await;
+            lines.push(format!(
+                "{code:?} {when}: {} | stream: {}",
+                chat_error(app.clone(), false).await,
+                chat_error(app, true).await,
+            ));
+            server_task.abort();
+        }
+    }
+
+    // No worker listens on the port.
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let llm = GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(1024).unwrap())
+        .expect("worker url");
+    let app = app_over(llm);
+    lines.push(format!(
+        "unreachable: {} | stream: {}",
+        chat_error(app.clone(), false).await,
+        chat_error(app, true).await,
+    ));
+
+    expect![[r#"
+        InvalidArgument before: 400 BadRequestError param=null | stream: 400 BadRequestError param=null
+        InvalidArgument mid: 400 BadRequestError param=null | stream: 200 event BadRequestError param=null
+        OutOfRange before: 400 BadRequestError param=null | stream: 400 BadRequestError param=null
+        OutOfRange mid: 400 BadRequestError param=null | stream: 200 event BadRequestError param=null
+        FailedPrecondition before: 400 BadRequestError param=null | stream: 400 BadRequestError param=null
+        FailedPrecondition mid: 400 BadRequestError param=null | stream: 200 event BadRequestError param=null
+        Unavailable before: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null
+        Unavailable mid: 503 ServiceUnavailableError param=null | stream: 200 event ServiceUnavailableError param=null
+        ResourceExhausted before: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null
+        ResourceExhausted mid: 503 ServiceUnavailableError param=null | stream: 200 event ServiceUnavailableError param=null
+        Internal before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        Internal mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        Unknown before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        Unknown mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        DeadlineExceeded before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        DeadlineExceeded mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        NotFound before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        NotFound mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        PermissionDenied before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        PermissionDenied mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        unreachable: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null"#]].assert_eq(&lines.join("\n"));
 }
