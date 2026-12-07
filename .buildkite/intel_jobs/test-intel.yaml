@@ -100,7 +100,6 @@ steps:
         --ignore=tests/v1/spec_decode/test_max_len.py
         --ignore=tests/v1/spec_decode/test_speculators_eagle3.py
         --ignore=tests/v1/spec_decode/test_acceptance_length.py
-        --ignore=tests/v1/spec_decode/test_speculators_correctness.py
         --deselect=tests/v1/spec_decode/test_mtp.py::test_glm_mtp_defers_lm_head
     parallelism: 2
   - label: ":intel: (BMG) Qwen3-30B + V1 KV Connector"
@@ -121,7 +120,6 @@ steps:
     commands:
       - pytest -v -s tests/v1/kv_connector/unit/test_multi_connector.py
       - pytest -v -s tests/v1/kv_connector/unit/test_example_connector.py
-      - cd ..
       - VLLM_XPU_FUSED_MOE_USE_REF=1 python3 examples/basic/offline_inference/generate.py --model Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 --enforce-eager -tp 2 --max-model-len 8192
   - label: ":intel: (BMG) Server test"
     key: xpu-server-test
