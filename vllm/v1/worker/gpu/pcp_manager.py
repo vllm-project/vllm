@@ -45,6 +45,7 @@ class RankSegment:
     global_batch_req_idx: int
     global_batch_slice: slice
     rank_local_batch_slice: slice
+    is_decode_replica: bool = False
 
     @property
     def num_tokens(self) -> int:
@@ -340,6 +341,8 @@ class PCPManager:
         is_prefilling: np.ndarray,
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
+        *,
+        require_nonempty_decode_ranks: bool = False,
     ) -> tuple[list[list[RankSegment]], list[int]]:
         replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
         segments_by_rank = []
@@ -354,6 +357,23 @@ class PCPManager:
             num_rank_tokens = sum(segment.num_tokens for segment in segments)
             segments_by_rank.append(segments)
             per_rank_num_tokens.append(num_rank_tokens)
+
+        if (
+            require_nonempty_decode_ranks
+            and self.shard_decode_requests
+            and 0 in per_rank_num_tokens
+            and segments_by_rank[0]
+            and not np.any(is_prefilling & (num_scheduled_tokens > 0))
+        ):
+            # A full decode graph still executes attention on an idle PCP rank.
+            # Native sparse MTP decode metadata requires positive query width.
+            # Give each idle rank one real query for attention. Its KV and
+            # hidden states already have an owner, and must not be gathered twice.
+            replica = replace(segments_by_rank[0][0], is_decode_replica=True)
+            for rank, segments in enumerate(segments_by_rank):
+                if not segments:
+                    segments.append(replica)
+                    per_rank_num_tokens[rank] = replica.num_tokens
 
         # PCP=2 example:
         #   global batch:       [A B C D E F G]
@@ -386,6 +406,8 @@ class PCPManager:
                     segment.global_batch_slice.stop,
                     dtype=np.int64,
                 )
+                if segment.is_decode_replica:
+                    continue
                 # Replicated rows contain identical KV, so rank 0 is the
                 # canonical writer. A sharded decode has exactly one owner and
                 # therefore needs no de-duplication here.
@@ -485,6 +507,7 @@ class PCPManager:
             is_prefilling,
             global_batch.query_start_loc_np,
             padded_num_tokens=padded_num_tokens,
+            require_nonempty_decode_ranks=batch_desc.cg_mode == CUDAGraphMode.FULL,
         )
 
         local_segments = segments_by_rank[self.pcp_rank]

@@ -15,6 +15,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
 from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -677,17 +678,23 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
 
 
 def _make_global_decode_batch(
-    num_computed_tokens: list[int], buffers: InputBuffers, device: torch.device
+    num_computed_tokens: list[int],
+    buffers: InputBuffers,
+    device: torch.device,
+    query_len: int = 1,
 ) -> InputBatch:
     """A replicate-decode global batch as `prepare_inputs` would build it."""
     num_reqs = len(num_computed_tokens)
-    num_tokens = num_reqs
-    seq_lens_np = np.asarray(num_computed_tokens, dtype=np.int32) + 1
+    num_tokens = num_reqs * query_len
+    seq_lens_np = np.asarray(num_computed_tokens, dtype=np.int32) + query_len
 
     base = InputBatch.make_dummy(num_reqs, num_tokens, buffers)
     buffers.seq_lens[:num_reqs] = torch.from_numpy(seq_lens_np).to(device)
-    buffers.positions[:num_reqs] = torch.tensor(num_computed_tokens, device=device)
-    query_start_loc_np = np.arange(num_reqs + 1, dtype=np.int32)
+    buffers.positions[:num_tokens] = torch.tensor(
+        [pos + offset for pos in num_computed_tokens for offset in range(query_len)],
+        device=device,
+    )
+    query_start_loc_np = np.arange(num_reqs + 1, dtype=np.int32) * query_len
     buffers.query_start_loc[: num_reqs + 1] = torch.from_numpy(query_start_loc_np).to(
         device
     )
@@ -699,7 +706,7 @@ def _make_global_decode_batch(
         num_reqs_after_padding=num_reqs,
         idx_mapping=torch.arange(num_reqs, dtype=torch.int32, device=device),
         idx_mapping_np=np.arange(num_reqs, dtype=np.int32),
-        num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
+        num_scheduled_tokens=np.full(num_reqs, query_len, dtype=np.int32),
         num_tokens=num_tokens,
         num_tokens_after_padding=num_tokens,
         num_draft_tokens=0,
@@ -718,6 +725,98 @@ def _make_global_decode_batch(
         is_padding=buffers.is_padding[:num_tokens],
         prompt_lens=None,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")
+@pytest.mark.parametrize("query_len", [1, 4])
+@pytest.mark.parametrize(
+    "cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]
+)
+def test_idle_full_decode_has_valid_query_without_duplicate_kv(cg_mode, query_len):
+    device = torch.device("cuda:0")
+    pcp_size, capacity = 4, 16
+    for rank in range(pcp_size):
+        tables = BlockTables(
+            [16], pcp_size, capacity, [1], device, cp_size=pcp_size, cp_rank=rank
+        )
+        for req in range(pcp_size):
+            tables.append_block_ids(req, ([req + 1],), overwrite=True)
+        tables.apply_staged_writes()
+        manager = PCPManager(
+            pcp_size,
+            rank,
+            device,
+            shard_decode_requests=True,
+            max_num_reqs=pcp_size,
+            max_num_tokens=capacity,
+            block_tables=tables,
+            moe_gathers_tokens=True,
+        )
+        buffers = InputBuffers(pcp_size, capacity, device)
+        # Keep the same buffers while ranks gain, then lose, their own request.
+        for step, num_reqs in enumerate((1, pcp_size, 1)):
+            global_batch = _make_global_decode_batch(
+                [16 + step * 8 + req * 8 for req in range(num_reqs)],
+                buffers,
+                device,
+                query_len,
+            )
+            global_batch.input_ids.copy_(
+                torch.arange(global_batch.num_tokens, device=device) + 100 * step
+            )
+            local = manager.partition_batch(
+                global_batch,
+                BatchExecutionDescriptor(
+                    cg_mode=cg_mode,
+                    num_tokens=2 * query_len,
+                    num_reqs=2 if cg_mode == CUDAGraphMode.FULL else None,
+                    uniform_token_count=query_len,
+                ),
+            )
+            expected_tokens = (
+                query_len if rank < num_reqs or cg_mode == CUDAGraphMode.FULL else 0
+            )
+            assert local.num_tokens == expected_tokens
+            assert local.num_scheduled_tokens.tolist() == [expected_tokens]
+            assert local.query_start_loc.tolist() == [0] + [expected_tokens] * (
+                local.num_reqs_after_padding
+            )
+            if expected_tokens:
+                req = rank if rank < num_reqs else 0
+                source = slice(req * query_len, (req + 1) * query_len)
+                assert local.idx_mapping_np.tolist() == [req]
+                torch.testing.assert_close(
+                    local.input_ids[:query_len], global_batch.input_ids[source]
+                )
+                torch.testing.assert_close(
+                    local.positions[:query_len], global_batch.positions[source]
+                )
+                assert local.seq_lens[0].item() == 16 + step * 8 + req * 8 + query_len
+            else:
+                assert not local.seq_lens.any()
+            masks = local.is_padding.view(pcp_size, -1)
+            for owner in range(pcp_size):
+                valid = (
+                    query_len
+                    if owner < num_reqs or cg_mode == CUDAGraphMode.FULL
+                    else 0
+                )
+                assert not masks[owner, :valid].any()
+                assert masks[owner, valid:].all()
+
+            original_slots = tables.compute_slot_mappings(
+                global_batch.idx_mapping,
+                global_batch.query_start_loc,
+                global_batch.positions,
+                global_batch.num_tokens,
+            )
+            slots = manager.prepare_slot_mappings().view(1, pcp_size, -1)
+            expected_slots = torch.full_like(slots, PAD_SLOT_ID)
+            for owner in range(num_reqs):
+                expected_slots[:, owner, :query_len] = original_slots[
+                    :, owner * query_len : (owner + 1) * query_len
+                ]
+            torch.testing.assert_close(slots, expected_slots)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")
