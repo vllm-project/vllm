@@ -173,6 +173,31 @@ def test_the_prompt_keeps_the_end_of_the_thread_within_its_budget():
     assert "Décisions permises : relancer, session_deep, pause." in user and "« us » = cette lane" in user
 
 
+def test_a_resume_condition_is_surfaced_without_the_harness_deciding():
+    thread = unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z",
+                                 body="Le volet est parké. Condition de reprise : la lane hub écrit sur son dashboard.")])
+    signals = s1.resume_signals(thread)
+    assert [pid for pid, _ in signals] == ["C1"]
+    system, user = s1.build_prompt(thread, NOW, 8000, "seat:lane")
+    assert "Signal de pause [C1] : Le volet est parké. Condition de reprise" in user
+    assert system == s1.SYSTEM                                       # the marker informs the prompt, the model decides
+    assert s1.prove(thread, answer("pause", resume_when="la lane hub écrit sur son dashboard"), NOW)
+
+
+def test_a_plain_deadline_or_generic_word_is_not_a_resume_condition():
+    for body in ("Rendez-vous au 07/12 pour la mesure.",
+                 "C'est chiffrable dès que le modèle exact est nommé.",
+                 "La preuve est en attente de la publication du banc."):
+        assert s1.resume_signals(unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body)])) == []
+
+
+def test_only_the_three_latest_resume_conditions_are_shown():
+    comments = [dict(author="bob", created_at="2026-12-0%dT00:00:00Z" % i,
+                     body="Condition de reprise numero %d : un evenement." % i) for i in range(1, 6)]
+    signals = s1.resume_signals(unit(comments=comments))
+    assert [pid for pid, _ in signals] == ["C3", "C4", "C5"]
+
+
 def test_a_model_failure_drops_the_unit_and_goes_on():
     def broken(unit_, turns):
         return dict(raw="je ne réponds pas en JSON", latency_s=0.1, prompt_tokens=5, completion_tokens=5)

@@ -61,6 +61,14 @@ USER_WAIT = re.compile(
     r"|arbitrage\s+user|go\s+user|verdict\s+(?:explicite\s+)?(?:du\s+)?user"
     r"|\bq-p?\d+\b|au\s+registre|registre\s+global|dashboard\s+global", re.I)
 ASK = re.compile(r"\?|oui\s*/\s*non|oui\s+ou\s+non|\b[a-c]\)")
+RESUME_MARK = re.compile(
+    r"(?:condition|crit[eè]re)s?\s+de\s+reprise"
+    r"|on\s+reprend\s+(?:quand|d[eè]s\s+que|si)"
+    r"|reprend(?:re)?\s+(?:quand|d[eè]s\s+que)"
+    r"|bloqu[eé]\w*\s+jusqu"
+    r"|repouss[eé]\w*\s+jusqu"
+    r"|suspendu\w*\s+(?:jusqu|pour|tant)"
+    r"|au\s+premier\s+des\s+deux", re.I)
 SECRET = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|Bearer\s+\S+"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}")
@@ -70,7 +78,7 @@ Trois sorties existent, jamais aucune. Choisis par la définition, pas par le to
 - "session_deep" : déjà relancé plusieurs fois sans progrès : il demande une session dédiée, avec son périmètre et son livrable. Rare.
 - "pause" : une pause explicite, datée et motivée, portant sa condition de reprise, déjà écrite dans le fil (« on reprend quand X ») ou à consigner. « Attendre de voir » n'est jamais une pause.
 - "registre" : le fil demande une décision au user (arbitrage, GO, oui/non) : la question vit au registre global (dashboard global), jamais dans le corps d'une issue.
-Règle de départage, dans cet ordre : (1) si le fil nomme sa propre condition de reprise (« on reprend quand/dès que X », « bloqué jusqu'à X », une date), réponds "pause" et recopie-la dans resume_when ; (2) plusieurs relances déjà faites sans progrès : "session_deep" ; (3) sinon "relancer". Attendre un tiers n'est pas une pause : chez un mainteneur, la relance est le commentaire qu'on lui doit. Une relance qui recopie un message précédent n'est pas une relance.
+Règle de départage, dans cet ordre : (1) si un passage nomme une condition de reprise, juge si elle est remplie : remplie, ou datée et la date passée, la pause a expiré ⇒ "relancer" ; non remplie ⇒ "pause" et recopie-la dans resume_when ; (2) plusieurs relances déjà faites sans progrès : "session_deep" ; (3) sinon "relancer". Une échéance ou un rendez-vous à venir n'est pas une condition de reprise. Attendre un tiers n'est pas une pause : chez un mainteneur, la relance est le commentaire qu'on lui doit. Une relance qui recopie un message précédent n'est pas une relance.
 Tous les agents de la flotte publient sous le même compte GitHub : qui parle se lit dans le texte (signature de lane), pas dans le login.
 Réponds avec un seul objet JSON, sans texte autour :
 {"decision": "", "ball": "", "ball_who": "", "evidence_ids": [""], "reason": "", "something_new": "", "resume_when": ""}
@@ -166,6 +174,13 @@ def passages(unit):
     return out
 
 
+def resume_signals(unit, limit=3):
+    """Passages that name a resume condition, found by marker alone. Shown above the thread so the
+    model judges whether the condition still holds; the harness never decides it by the marker."""
+    hits = [(pid, text) for pid, text in passages(unit) if RESUME_MARK.search(norm(text))]
+    return hits[-limit:]           # the most recent first-hand declarations win over the older ones
+
+
 def shown(unit, room):
     """The passages the prompt carries: the head of the body first (a quarter of the room), then the end
     of the thread before its start, because the end of a thread decides. Returned in thread order."""
@@ -214,6 +229,8 @@ def prompt_parts(unit, now, max_chars=24000, lane=""):
             "Décisions permises : %s." % ", ".join(allow)]
     if lane:
         head.append("Lane qui balaie : %s. « us » = cette lane." % lane)
+    for pid, text in resume_signals(unit):
+        head.append("Signal de pause [%s] : %s -- juge si cette condition est remplie." % (pid, clip(text, 220)))
     kept = shown(unit, max(0, max_chars - len(SYSTEM) - sum(len(line) + 1 for line in head) - len(REMINDER) - 200))
     if not kept:
         raise ValueError("nothing to read: no passage of this artifact fits the budget")
