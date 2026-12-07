@@ -10,8 +10,10 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 
 - [EAGLE](eagle.md)
 - [LiLiCorr](lilicorr.md)
+- [LiteTree](litetree.md)
 - [DSpine](#dspine)
 - [Multi-Token Prediction (MTP)](mtp.md)
+- [SoloSpec](solospec.md)
 - [DFly](dfly.md)
 - [Hierarchical LM Head (Experimental)](hierarchical_lm_head.md)
 - [Draft Model](draft_model.md)
