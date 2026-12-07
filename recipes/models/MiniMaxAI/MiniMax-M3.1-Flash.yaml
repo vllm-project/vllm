@@ -4,7 +4,7 @@ meta:
   provider: "MiniMax"
   description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper."
   date_added: 2026-10-23
-  date_updated: 2026-11-23
+  date_updated: 2026-12-04
   tasks:
     - text
     - multimodal
@@ -147,13 +147,13 @@ features:
         args: []
   mono_decode:
     label: "Mono decode"
-    description: "AMD MI355X single node, MXFP4 (Quark) checkpoint, low concurrency: a decode step of up to 16 tokens (4 requests with DSpark 3) runs each layer as one fused kernel; larger steps and steps with prefill run on the normal path. Uses FP8 KV and indexer K caches (fewer KV tokens than NVFP4) and FULL_DECODE_ONLY graphs, so prefill and mixed steps run eager. With a seven-token DSpark draft, `--monokernel` also runs the draft steps as fused kernels."
+    description: "AMD MI355X single node, MXFP4 (Quark) checkpoint, low concurrency: a decode step of up to 16 tokens (4 requests with DSpark 3) runs each layer as one fused kernel; larger steps and steps with prefill run on the normal path. Uses FP8 KV and indexer K caches and FULL_DECODE_ONLY graphs, so prefill and mixed steps run eager; without the FP8 cache overrides, `--monokernel` runs over the default NVFP4 caches instead (about 1.7x the KV tokens, 5-8% slower decode steps). With a seven-token DSpark draft, `--monokernel` also runs the draft steps as fused kernels."
     strategies: [single_node_tp]
     modes:
       # The kernels read the experts as AITER MXFP4 tables, which only the
-      # Quark export loads as; they need the AITER sparse PA path, i.e. FP8 KV
-      # and FP8 indexer K caches in the shuffled KV layout, and no piecewise
-      # graphs.
+      # Quark export loads as, and need no piecewise graphs. They read FP8 KV
+      # and FP8 indexer K caches in the shuffled KV layout (as here) or NVFP4
+      # KV and NVFP4 indexer K caches.
       mono:
         variants: [mxfp4]
         args:
@@ -1794,6 +1794,55 @@ presets:
       | 72 | 10 | 45,345 | 327.4 | 2.79 s |
       | 80 | 10 | 50,212 | 319.2 | 3.26 s |
 
+  # MI355X 1P1D on the baseline pd_cluster commands, with the decode engine
+  # serving the checkpoint's NVFP4 experts natively on the AITER NVFP4 MoE.
+  # The prefill engine keeps the MXFP8 re-quantization and the fused shared
+  # expert.
+  mi355x_pd_nvfp4_moe:
+    label: "1P1D, NVFP4 MoE decode"
+    hardware: mi355x
+    strategy: pd_cluster
+    variants: [default]
+    default: true
+    description: "The baseline TP4 + TP4 PD over NIXL, on an image with the AITER NVFP4 MoE: the decode engine runs the routed experts in the checkpoint's NVFP4 format (no MXFP8 re-quantization) with a separate shared expert, and the prefill engine is unchanged."
+    source: { label: "vLLM #67793", href: "https://github.com/vllm-project/vllm/pull/67793" }
+    image: "vllm/vllm-openai-rocm:minimax-m31-flash-f3c942d2@sha256:973b4ff9540cc2d546ca716ea441ddbaae6051385c441db22bb0cc1579f45fd0"
+    roles:
+      decode:
+        # Without --quantization-config.moe the NVFP4 experts load as stored.
+        remove_args: ["--quantization-config.moe"]
+        # The NVFP4 MoE rejects fused shared experts at load.
+        env:
+          VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "0"
+    runbook: |
+      **What changes.** Only the decode engine: its routed experts stay in the checkpoint's
+      NVFP4 format and run on the AITER HIP NVFP4 MoE
+      ([ROCm/aiter#7606](https://github.com/ROCm/aiter/pull/7606), gfx950), and the MXFP8
+      shared expert runs as a separate module. The startup log of the decode engine shows
+      `MiniMax-M3 NVFP4 routed experts: AITER moe_nvfp4`. The prefill engine re-quantizes
+      the experts to MXFP8 as in the baseline. Both engines run the same image.
+
+      **Accuracy.** AIME26 pass@1 over 1P1D with three-token DSpark (sgl-eval, 16 repeats
+      per run, 4 runs per arm, checkpoint revision `c4470d48`), only the decode MoE differing:
+      NVFP4 90.10 +- 0.88, MXFP8 re-quantization 90.00 +- 1.63, MXFP4 re-quantization
+      88.49 +- 1.20. Speculative acceptance length 2.58 / 2.60 / 2.51. GSM8K (5-shot) 0.958.
+
+      **Performance.** 1P1D with seven-token DSpark at synthetic acceptance, random prompts of
+      1k / 8k / 64k tokens, 1024 output tokens (2048 at 64k), concurrency 1-64.
+      Against MXFP8 re-quantization on the decode engine, median ITL is 1.07-1.30x faster and
+      output throughput 1.07-1.29x higher in all 15 cells. Against MXFP4 re-quantization,
+      ITL is 1.06x faster at concurrency 1 and within 3% (0.97-0.99x) at 32-64.
+
+      | Prompt | Concurrency | Median ITL, NVFP4 (ms) | Median ITL, MXFP8 (ms) |
+      | ---: | ---: | ---: | ---: |
+      | 1k | 1 | 7.90 | 9.16 |
+      | 1k | 16 | 18.29 | 23.27 |
+      | 1k | 64 | 39.03 | 45.74 |
+      | 8k | 1 | 8.06 | 8.59 |
+      | 8k | 16 | 16.17 | 18.61 |
+      | 64k | 1 | 8.48 | 9.62 |
+      | 64k | 16 | 19.37 | 24.23 |
+
   h200_agentx:
     label: "AgentX TP8"
     hardware: h200
@@ -2011,7 +2060,7 @@ guide: |
   Decode node:
 
   ```bash
-  VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 \
+  VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 \
   VLLM_KV_CACHE_LAYOUT=BLHNC VLLM_NIXL_SIDE_CHANNEL_HOST=<D_IP> \
   vllm serve MiniMaxAI/MiniMax-M3.1-Flash \
     -tp 4 \
@@ -2019,7 +2068,6 @@ guide: |
     --block-size 128 \
     --kv-cache-dtype nvfp4 \
     --attention-config '{"indexer_kv_dtype": "nvfp4", "indexer_decode_cp": true}' \
-    --quantization-config.moe mxfp8 \
     --speculative-config '{"method":"dspark","num_speculative_tokens":3,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"fp8","draft_sample_method":"probabilistic"}' \
     --disable-hybrid-kv-cache-manager \
     --port 8200 \
@@ -2031,6 +2079,17 @@ guide: |
   - `VLLM_KV_CACHE_LAYOUT=BLHNC` goes on both nodes. It keeps all layers of a
     block contiguous, so NIXL reads one region per block instead of one per
     layer.
+  - The decode node serves the routed experts in the checkpoint's NVFP4 format
+    on the AITER NVFP4 MoE, so it has no `--quantization-config.moe` and runs
+    the shared expert unfused (`VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0`).
+    This needs an image with vLLM #67793 and an AITER containing
+    `aiter.ops.moe_nvfp4`, such as
+    `vllm/vllm-openai-rocm:minimax-m31-flash-f3c942d2`; run the prefill node on
+    the same image. The prefill node keeps the MXFP8 re-quantization.
+  - Alternatively, the decode node can also re-quantize the experts to MXFP8,
+    as the prefill node does: add `--quantization-config.moe mxfp8` and set
+    `VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1`. Decode is then slower (median
+    ITL 1.07-1.30x higher in the measured PD runs).
   - The prefill node never decodes, so it leaves `indexer_decode_cp` off.
   - The prefill node also offloads KV to host memory
     (`SimpleCPUOffloadConnector`): 560 GiB per rank in 1 GiB HugeTLB pages, so
