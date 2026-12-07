@@ -839,6 +839,11 @@ class ECCPUScheduler:
         released, but are never served again (see `EmbeddingCache.reset`).
         """
         self._cache.reset()
+        # Publication pins have no in-flight copy to protect after invalidation.
+        for pins in self._publication_pins.values():
+            for mm_hash in pins:
+                self._cache.unpin(mm_hash)
+        self._publication_pins.clear()
 
     def shutdown(self) -> None:
         self._pending_saves.clear()

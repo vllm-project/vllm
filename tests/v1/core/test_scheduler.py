@@ -9402,10 +9402,8 @@ def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
         assert cache.alloc("cold", 1) is None
         if outcome.startswith("reset-with-pin"):
             scheduler.reset_encoder_cache()
-            entry = cache.get("cached")
-            assert entry is not None and entry.stale
+            assert cache.get("cached") is None
             assert not connector.reserve_cache_for_publication(cached, 0)
-            assert cache.alloc("cold", 1) is None
         if outcome in ("abort", "reset-with-pin"):
             scheduler.finish_requests(repeat.request_id, RequestStatus.FINISHED_ABORTED)
         else:
@@ -9428,6 +9426,60 @@ def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
         assert (
             "cold" in connector.build_connector_meta(SchedulerOutput.make_empty()).saves
         )
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    "read_held", [False, True], ids=["publication-only", "read-held"]
+)
+def test_ec_encoder_producer_saves_same_uuid_before_reset_request_finishes(
+    monkeypatch, read_held
+):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    old, fresh = create_requests(
+        num_requests=2,
+        num_tokens=8,
+        mm_hashes_list=[["cached"], ["cached"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 2,
+    )
+    try:
+        _seed_ec_publication_entry(connector, old)
+        cache = connector.connector_scheduler._cache
+        if read_held:
+            entry = cache.pin_if_ready("cached")
+            assert entry is not None and entry.ready
+        scheduler.add_request(old)
+        old_output = scheduler.schedule()
+        assert not old_output.scheduled_encoder_inputs
+        assert not old.is_finished()
+
+        scheduler.reset_encoder_cache()
+        scheduler.add_request(fresh)
+        fresh_output = scheduler.schedule()
+        assert fresh_output.scheduled_encoder_inputs == {fresh.request_id: [0]}
+        assert fresh_output.ec_connector_metadata.saves.keys() == (
+            set() if read_held else {"cached"}
+        )
+        assert not old.is_finished()
+
+        if read_held:
+            assert cache.get("cached") is entry and entry.stale
+            cache.unpin("cached")
+            assert cache.get("cached") is None
+        else:
+            _complete_ec_saves(connector, "cached")
+        scheduler.update_from_output(
+            old_output, make_empty_encoder_model_runner_output(old_output)
+        )
+        assert old.is_finished()
+        if not read_held:
+            entry = cache.get("cached")
+            assert entry is not None and entry.evictable
+        scheduler.update_from_output(
+            fresh_output, make_empty_encoder_model_runner_output(fresh_output)
+        )
+        assert fresh.is_finished()
     finally:
         connector.shutdown()
 

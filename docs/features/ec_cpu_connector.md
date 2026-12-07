@@ -106,8 +106,9 @@ another embedding needs the space. This includes saves from the GPU encoder
 cache. If the entry is evicted, the producer leaves the original media available
 for the consumer. A remote READ is protected by its own grant.
 
-An encoder-cache reset invalidates existing CPU entries. A fresh encoding can
-be reused after its CPU save completes.
+An encoder-cache reset invalidates existing CPU entries and releases publication
+pins. In-flight transfers retain their blocks until completion. A fresh
+encoding can be reused after its CPU save completes.
 
 ## Configuration
 
