@@ -53,7 +53,7 @@ BLOCK_SIZE = 64
 
 
 class _StubSpeculativeConfig:
-    disable_draft_verification = False
+    prefill_skip_draft_verification = False
     method = "dspark"
     max_num_new_slots_for_drafting = 0
     enable_adaptive_verification = False

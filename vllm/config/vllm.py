@@ -707,7 +707,7 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is not None
-            and speculative_config.disable_draft_verification
+            and speculative_config.prefill_skip_draft_verification
         ):
             return 0
         return self.num_speculative_tokens
@@ -2380,12 +2380,12 @@ class VllmConfig:
             self.speculative_config is not None
             and (
                 self.speculative_config.prefill_context_kv_only
-                or self.speculative_config.disable_draft_verification
+                or self.speculative_config.prefill_skip_draft_verification
             )
             and not (self.kv_transfer_config and self.kv_transfer_config.is_kv_producer)
         ):
             raise ValueError(
-                "prefill_context_kv_only or disable_draft_verification "
+                "prefill_context_kv_only or prefill_skip_draft_verification "
                 "is for a P/D prefill instance: it needs a kv_transfer_config "
                 "that produces KV (kv_producer or kv_both)."
             )

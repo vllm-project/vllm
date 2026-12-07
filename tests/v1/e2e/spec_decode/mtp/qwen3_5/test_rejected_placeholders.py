@@ -28,7 +28,7 @@ def test_mtp_prefill_only_single_token_prefix_hit(vllm_runner):
         speculative_config={
             "method": "mtp",
             "num_speculative_tokens": 3,
-            "disable_draft_verification": True,
+            "prefill_skip_draft_verification": True,
         },
         kv_transfer_config={
             "kv_connector": "SimpleCPUOffloadConnector",

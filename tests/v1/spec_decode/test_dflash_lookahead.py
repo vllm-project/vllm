@@ -66,7 +66,7 @@ def _create_dflash_scheduler(
     kv_transfer_config = None
     if (
         speculative_config.prefill_context_kv_only
-        or speculative_config.disable_draft_verification
+        or speculative_config.prefill_skip_draft_verification
     ):
         kv_transfer_config = KVTransferConfig(
             kv_connector="ExampleConnector",
@@ -152,18 +152,18 @@ def test_dflash_prefill_context_kv_only_schedules_no_drafts(
 
 
 @pytest.mark.parametrize(
-    ("context_kv_only", "disable_verification", "scratch", "lookahead"),
+    ("context_kv_only", "skip_verification", "scratch", "lookahead"),
     [(True, False, 3, 0), (False, True, 0, 4), (True, True, 0, 0)],
 )
 def test_prefill_full_prefix_hit_is_not_padded(
-    context_kv_only, disable_verification, scratch, lookahead
+    context_kv_only, skip_verification, scratch, lookahead
 ):
     """DFlash context KV and target Mamba scratch are independent reservations."""
     scheduler = _create_dflash_scheduler(
         NUM_SPECULATIVE_TOKENS,
         enable_prefix_caching=True,
         prefill_context_kv_only=context_kv_only,
-        disable_draft_verification=disable_verification,
+        prefill_skip_draft_verification=skip_verification,
     )
     first, second = create_requests(
         num_requests=2,

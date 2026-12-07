@@ -629,7 +629,7 @@ class SpeculativeConfig:
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
 
-    disable_draft_verification: bool = False
+    prefill_skip_draft_verification: bool = False
     """On a P/D prefill instance, schedule no draft tokens for the target.
     Mamba layers then reserve no per-draft state blocks. Keep the configured
     drafter and its KV cache layout for transfer to the decode instance."""
@@ -1545,12 +1545,12 @@ class SpeculativeConfig:
                 f"method {self.custom_method or self.method!r}."
             )
 
-        if (self.prefill_context_kv_only or self.disable_draft_verification) and (
+        if (self.prefill_context_kv_only or self.prefill_skip_draft_verification) and (
             self.enable_adaptive_verification
             or self.uses_dynamic_speculative_decoding()
         ):
             logger.warning_once(
-                "prefill_context_kv_only or disable_draft_verification "
+                "prefill_context_kv_only or prefill_skip_draft_verification "
                 "schedules no drafts to verify. Disabling adaptive "
                 "verification and dynamic speculative decoding."
             )
