@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -23,16 +24,13 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     if qsa_module is None or attn_module is None:
         return
     indexer = None
-    owner = None
+    # First owner per KV dtype: `--kv-cache-dtype-skip-layers` can mix them.
+    owners: dict[bool, torch.nn.Module] = {}
     for layer in worker.get_model().modules():
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
-        elif (
-            owner is None
-            and isinstance(layer, attn_module.Qwen4ExpQSAAttention)
-            and not layer.impl.is_nvfp4
-        ):
-            owner = layer
+        elif isinstance(layer, attn_module.Qwen4ExpQSAAttention):
+            owners.setdefault(layer.impl.is_nvfp4, layer)
     if indexer is None:
         return
 
@@ -93,6 +91,23 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             prefill_width,
         )
 
+    nvfp4_owner = owners.get(True)
+    if nvfp4_owner is not None and current_platform.has_device_capability(110):
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
+            warmup_qsa_nvfp4_triton,
+        )
+
+        assert nvfp4_owner.kv_cache.numel()
+        nvfp4_profiles = warmup_qsa_nvfp4_triton(
+            nvfp4_owner.kv_cache,
+            block_table_for(nvfp4_owner.layer_name),
+            num_query_heads=nvfp4_owner.num_heads,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+        )
+        logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
+
+    owner = owners.get(False)
     if owner is None:
         return
 
