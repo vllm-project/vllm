@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cosmos4 text configuration: the fields of ``Cosmos4TextConfig`` in imaginaire4 MR !16745."""
+"""Cosmos4 configurations.
+
+``Cosmos4TextConfig`` has the fields of ``Cosmos4TextConfig`` in imaginaire4 MR !16745. ``Cosmos4Config`` is
+the multimodal checkpoint configuration (``model_type`` ``cosmos4``): the text backbone, the Qwen3-VL
+vision tower without DeepStack and the optional ``cosmos_audio`` section of an audio export.
+"""
 
 from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
+from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
+
+DEFAULT_MROPE_SECTION = [24, 20, 20]
 
 
 class Cosmos4TextConfig(PretrainedConfig):
@@ -16,6 +24,12 @@ class Cosmos4TextConfig(PretrainedConfig):
         hidden_size: int = 2048,
         intermediate_size: int = 6912,
         num_hidden_layers: int = 48,
+        loop_enabled: bool = False,
+        loop_core_start: int = 12,
+        loop_core_end: int = 36,
+        loop_num_passes: int = 2,
+        loop_gate_rank: int = 64,
+        loop_gate_seed: int = 0,
         num_attention_heads: int = 32,
         num_key_value_heads: int = 4,
         head_dim: int = 128,
@@ -58,6 +72,16 @@ class Cosmos4TextConfig(PretrainedConfig):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
+        self.loop_enabled = loop_enabled
+        self.loop_core_start = loop_core_start
+        self.loop_core_end = loop_core_end
+        self.loop_num_passes = loop_num_passes
+        self.loop_gate_rank = loop_gate_rank
+        self.loop_gate_seed = loop_gate_seed
+        if loop_enabled and (
+            loop_num_passes not in (2, 3) or not 0 < loop_core_start < loop_core_end < num_hidden_layers
+        ):
+            raise ValueError("Loop serving requires a nonempty middle core and two or three passes")
         self.num_attention_heads = num_attention_heads
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
@@ -92,3 +116,43 @@ class Cosmos4TextConfig(PretrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+
+
+class Cosmos4VisionConfig(Qwen3VLVisionConfig):
+    model_type = "cosmos4_vision"
+
+
+class Cosmos4Config(PretrainedConfig):
+    model_type = "cosmos4"
+    sub_configs = {"vision_config": Cosmos4VisionConfig, "text_config": Cosmos4TextConfig}
+
+    def __init__(
+        self,
+        text_config: dict[str, Any] | Cosmos4TextConfig | None = None,
+        vision_config: dict[str, Any] | Cosmos4VisionConfig | None = None,
+        image_token_id: int = 151655,
+        video_token_id: int = 151656,
+        vision_start_token_id: int = 151652,
+        vision_end_token_id: int = 151653,
+        cosmos_audio: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.text_config = (
+            text_config if isinstance(text_config, Cosmos4TextConfig) else Cosmos4TextConfig(**(text_config or {}))
+        )
+        self.vision_config = (
+            vision_config
+            if isinstance(vision_config, Cosmos4VisionConfig)
+            else Cosmos4VisionConfig(**(vision_config or {}))
+        )
+        self.image_token_id = image_token_id
+        self.video_token_id = video_token_id
+        self.vision_start_token_id = vision_start_token_id
+        self.vision_end_token_id = vision_end_token_id
+        # {"config": Qwen3-Omni audio model config, "token_ids": [start, pad, end], "sampling_rate", "layout"}
+        self.cosmos_audio = cosmos_audio
+        # vLLM hands a model 3-row positions only when its configuration names an ``mrope_section``. The
+        # checkpoint leaves ``rope_scaling`` unset and the backbone applies the default sections.
+        kwargs.pop("mrope_section", None)
+        self.mrope_section = list((self.text_config.rope_scaling or {}).get("mrope_section", DEFAULT_MROPE_SECTION))
+        super().__init__(**kwargs)

@@ -88,6 +88,9 @@ _TEXT_GENERATION_MODELS = {
     "Cohere2ForCausalLM": ("commandr", "CohereForCausalLM"),
     "Cohere2MoeForCausalLM": ("cohere2_moe", "Cohere2MoeForCausalLM"),
     "Cosmos4ForCausalLM": ("cosmos4", "Cosmos4ForCausalLM"),
+    # A loop checkpoint names either class; both are the loop model.
+    "Cosmos4LoopForCausalLM": ("cosmos4", "Cosmos4LoopForCausalLM"),
+    "Cosmos4LocalLoopForCausalLM": ("cosmos4", "Cosmos4LoopForCausalLM"),
     "DeciLMForCausalLM": ("nemotron_nas", "DeciLMForCausalLM"),
     "DeepseekForCausalLM": ("deepseek_v2", "DeepseekForCausalLM"),
     "DeepseekV2ForCausalLM": ("deepseek_v2", "DeepseekV2ForCausalLM"),
@@ -669,6 +672,10 @@ _MULTIMODAL_MODELS = {
     ),
     "Qwen3ASRRealtimeGeneration": ("qwen3_asr_realtime", "Qwen3ASRRealtimeGeneration"),
     "Qwen3VLForConditionalGeneration": ("qwen3_vl", "Qwen3VLForConditionalGeneration"),
+    "Cosmos4ForConditionalGeneration": (
+        "cosmos4_vlm",
+        "Cosmos4ForConditionalGeneration",
+    ),
     "Qwen3VLMoeForConditionalGeneration": (
         "qwen3_vl_moe",
         "Qwen3VLMoeForConditionalGeneration",

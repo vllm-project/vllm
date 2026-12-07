@@ -26,6 +26,8 @@ _MODEL_TYPE_TO_CHAT_TEMPLATE_FALLBACK: dict[str, ChatTemplatePath] = {
     "blip-2": CHAT_TEMPLATES_DIR / "template_blip2.jinja",
     "clip": CHAT_TEMPLATES_DIR / "template_clip.jinja",
     "colpali": CHAT_TEMPLATES_DIR / "template_basic.jinja",
+    # A Cosmos4 text checkpoint that ships no chat template is served with ChatML.
+    "cosmos4_text": CHAT_TEMPLATES_DIR / "template_chatml.jinja",
     "deepseek_ocr": CHAT_TEMPLATES_DIR / "template_deepseek_ocr.jinja",
     "deepseek_ocr2": CHAT_TEMPLATES_DIR / "template_deepseek_ocr.jinja",
     "unlimited-ocr": CHAT_TEMPLATES_DIR / "template_deepseek_ocr.jinja",
