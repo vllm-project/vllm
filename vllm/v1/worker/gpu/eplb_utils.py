@@ -67,7 +67,7 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
 
 @contextmanager
 def preserve_serving_state(model_runner: "GPUModelRunner") -> Generator[None]:
-    """Keep the elastic EP warmup out of the request pool and the KV cache."""
+    """Keep a warmup out of the request pool and the KV cache."""
     # After the drain only parked streaming sessions still hold a slot, and
     # those are re-added from NewRequestData on their next chunk.
     _remove_all_requests(model_runner)

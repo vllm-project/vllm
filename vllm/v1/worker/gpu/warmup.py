@@ -32,6 +32,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
 )
+from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
@@ -235,20 +236,6 @@ def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[
         1 + min(max_len - 1, max(num_extra - i * (max_len - 1), 0))
         for i in range(num_prompts)
     ]
-
-
-@contextmanager
-def _null_block_writes(model_runner: GPUModelRunner) -> Iterator[None]:
-    """Point the KV writes of warmup requests at the null block, then zero it."""
-    block_tables = model_runner.block_tables
-    redirected = block_tables.redirect_writes_to_null_block
-    block_tables.redirect_writes_to_null_block = True
-    try:
-        yield
-    finally:
-        block_tables.redirect_writes_to_null_block = redirected
-        if model_runner.kv_block_zeroer is not None:
-            model_runner.kv_block_zeroer.zero_block_ids([0])
 
 
 def run_mixed_prefill_decode_warmup(
@@ -598,7 +585,7 @@ def run_kv_cache_sizing_warmup(
     max_prompt_len = min(max_num_tokens, model_runner.max_model_len)
     # Blocks committed for the steps' prompts would take the memory they
     # measure, so their KV goes to the null block.
-    with _null_block_writes(model_runner):
+    with preserve_serving_state(model_runner):
         # Prompt logprobs are computed for every token of a step that requests
         # them, so request them on a single-prompt step: on the full budget,
         # max_logprobs=-1 would reserve full-vocab logprobs for every token.

@@ -1112,9 +1112,8 @@ class Worker(WorkerBase):
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
-            # nearly all the memory warmup may commit. The sizing steps and
-            # capture address only the null block, so release them:
-            # extend_kv_cache commits the size measured after capture.
+            # nearly all the memory warmup may commit: release them, so the
+            # sizing steps and capture run beside only the blocks they address.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
             # Null stale ids past each row's last block, which the shrink unmapped:
             # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).

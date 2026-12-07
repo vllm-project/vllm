@@ -125,6 +125,7 @@ def _make_runner(
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
         extensible_kv_cache=None,
         block_tables=SimpleNamespace(redirect_writes_to_null_block=False),
+        req_states=SimpleNamespace(req_id_to_index={}),
     )
 
 
