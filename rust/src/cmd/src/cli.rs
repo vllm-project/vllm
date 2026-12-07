@@ -847,7 +847,8 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub http_max_request_body_size: Option<usize>,
 
-    /// Accept any requested model name. Like Python, set through
+    /// Accept any requested model name, served by the base model unless it
+    /// names a loaded LoRA adapter. Like Python, it is set only through
     /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
     #[arg(
         long,
