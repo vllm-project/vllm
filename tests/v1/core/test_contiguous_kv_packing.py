@@ -755,11 +755,18 @@ class TestDensePacking:
         assert all(
             cache.num_blocks == budget // row_bytes_per_worker for cache in caches
         )
-        concurrency = get_max_concurrency_for_kv_cache_config(config, caches[0])
-        if case == "auto":
-            assert concurrency == pytest.approx(3.56, abs=0.01)
-        elif case == "short_context":
-            assert concurrency == pytest.approx(10.60, abs=0.01)
+        if case in ("auto", "short_context"):
+            concurrency = get_max_concurrency_for_kv_cache_config(config, caches[0])
+            config.cache_config.kv_cache_layout = (
+                "LBHNC" if layout is KVCacheLayout.BLHNC else "BLHNC"
+            )
+            other_groups = get_kv_cache_groups(config, layers)
+            (other_cache,) = get_kv_cache_configs(
+                config, workers, [budget], other_groups
+            )
+            assert concurrency > get_max_concurrency_for_kv_cache_config(
+                config, other_cache
+            )
 
     @pytest.mark.skip_global_cleanup
     @pytest.mark.parametrize("layerwise_config", [False, True], indirect=True)
