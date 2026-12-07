@@ -148,8 +148,7 @@ def _run_step(
 class _WarmupBlockIds:
     """Hands out block IDs within each KV block pool, from 1: block 0 is the
     null block. IDs wrap within the blocks warmup may address, so a request
-    too large for a pool shares blocks rather than leaving it. While writes go
-    to the null block, requests need no blocks."""
+    too large for a pool shares blocks rather than leaving it."""
 
     def __init__(self, model_runner: GPUModelRunner) -> None:
         kv_cache_config = model_runner.kv_cache_config
@@ -161,7 +160,7 @@ class _WarmupBlockIds:
         ]
         self._num_allocated = [0] * num_pools
         block_tables = getattr(model_runner, "block_tables", None)
-        self._null_block_writes = block_tables is not None and (
+        self.writes_to_null_block = block_tables is not None and (
             block_tables.redirect_writes_to_null_block
         )
 
@@ -173,8 +172,6 @@ class _WarmupBlockIds:
 
     def num_reqs_fitting(self, block_counts: Sequence[int]) -> int:
         """Requests holding `block_counts` blocks that every pool can hold."""
-        if self._null_block_writes:
-            return sys.maxsize
         return min(
             (
                 (capacity - 1) // num_blocks
@@ -187,8 +184,9 @@ class _WarmupBlockIds:
         )
 
     def ensure(self, num_reqs: int, block_counts: Sequence[int]) -> None:
-        """Commit the extensible KV cache blocks `num_reqs` requests address."""
-        if self._null_block_writes:
+        """Commit the extensible KV cache blocks `num_reqs` requests address:
+        none while their writes go to the null block."""
+        if self.writes_to_null_block:
             return
         num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
@@ -244,11 +242,12 @@ def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[
 def _null_block_writes(model_runner: GPUModelRunner) -> Iterator[None]:
     """Point the KV writes of warmup requests at the null block, then zero it."""
     block_tables = model_runner.block_tables
+    redirected = block_tables.redirect_writes_to_null_block
     block_tables.redirect_writes_to_null_block = True
     try:
         yield
     finally:
-        block_tables.redirect_writes_to_null_block = False
+        block_tables.redirect_writes_to_null_block = redirected
         if model_runner.kv_block_zeroer is not None:
             model_runner.kv_block_zeroer.zero_block_ids([0])
 
@@ -628,7 +627,7 @@ def run_kv_cache_sizing_warmup(
     )
     # The step above holds the fewest prompts. Per-sequence or per-chunk
     # state (linear attention, SSMs) peaks with a prompt in every slot.
-    # Committing blocks for every slot would take the memory the step
+    # Committing blocks for all its prompts would take the memory the step
     # measures, so its KV goes to the null block.
     with _null_block_writes(model_runner):
         run_mixed_prefill_decode_warmup(
@@ -741,7 +740,7 @@ def _warmup_kernels(
         model_runner.scheduler_config.max_num_seqs,
         max(prompt_len, decode_query_len),
     )
-    if any(decode_block_counts):
+    if any(decode_block_counts) and not blocks.writes_to_null_block:
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
         num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
         blocks.ensure(num_reqs, decode_block_counts)

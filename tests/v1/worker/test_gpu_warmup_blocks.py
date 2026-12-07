@@ -800,7 +800,7 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
 def test_sizing_warmup_spread_step_commits_no_blocks(monkeypatch):
     """Blocks for a prompt in every slot would take the memory the spread step
     measures: its KV goes to the null block, so it commits none and still runs
-    a prompt in every slot."""
+    the prompts the KV cache can hold."""
     runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
     runner.model_config = SimpleNamespace(
         get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
@@ -821,9 +821,11 @@ def test_sizing_warmup_spread_step_commits_no_blocks(monkeypatch):
         runner, execute_model, lambda grammar_output: None
     )
 
-    assert len(redirected_steps[0].scheduled_new_reqs) == runner.max_num_reqs
-    # Only the full-budget step commits.
-    assert len(cache.commits) == 1
+    # Only the full-budget step commits: its 129 blocks and the null block.
+    assert cache.commits == [130]
+    # The 199 blocks besides the null block hold the 64-block prompt and 135
+    # one-block prompts.
+    assert len(redirected_steps[0].scheduled_new_reqs) == 136
     assert not runner.block_tables.redirect_writes_to_null_block
 
 
