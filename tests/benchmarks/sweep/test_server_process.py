@@ -182,6 +182,7 @@ parser.add_argument("--reset-result", default="true")
 parser.add_argument("--result-dir")
 parser.add_argument("--result-filename")
 parser.add_argument("--completed", type=int, default=1)
+parser.add_argument("--fail-at-concurrency", type=int)
 args, _ = parser.parse_known_args()
 if args.mode == "serve":
     prefix_resets = 0
@@ -232,7 +233,9 @@ else:
     )) as response:
         assert response.status == 200
     result = {
-        "completed": args.completed,
+        "completed": (
+            0 if args.max_concurrency == args.fail_at_concurrency else args.completed
+        ),
         "request_throughput": args.max_concurrency,
         "mean_e2el_ms": 1000,
     }
@@ -241,6 +244,64 @@ else:
     )
     script.chmod(0o755)
     return script, events
+
+
+@pytest.mark.parametrize("workload_var", ["request_rate", "max_concurrency"])
+@pytest.mark.parametrize(("failed_level", "successful_level"), [(1, 4), (4, 1)])
+def test_workload_summary_preserves_successful_endpoint(
+    tmp_path, sweep_commands, workload_var, failed_level, successful_level
+):
+    script, events = sweep_commands
+    port = str(get_open_ports_list(1)[0])
+    output = tmp_path / "results"
+    results = explore_combs_workloads(
+        serve_cmd=[
+            str(script),
+            "serve",
+            "--port",
+            port,
+            "--previous-port",
+            port,
+            "--events",
+            str(events),
+        ],
+        bench_cmd=[
+            str(script),
+            "bench",
+            "--port",
+            port,
+            "--num-prompts",
+            "4",
+            "--fail-at-concurrency",
+            str(failed_level),
+        ],
+        after_bench_cmd=[],
+        show_stdout=True,
+        server_ready_timeout=10,
+        serve_params=ParameterSweep([ParameterSweepItem()]),
+        bench_params=ParameterSweep([ParameterSweepItem()]),
+        link_vars=[],
+        workload_var=workload_var,
+        workload_iters=4,
+        experiment_dir=output,
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=True,
+    )
+
+    (saved,) = output.rglob("run=0.json")
+    row = json.loads(saved.read_text())
+    assert row[workload_var] == successful_level
+    assert row["completed"] == 1
+    assert results.to_dict("records") == [row]
+    assert pd.read_csv(output / "summary.csv", index_col=0).to_dict("records") == [row]
+
+    (failure,) = output.rglob("run=0.failure.json")
+    assert f"WL--{workload_var}={failed_level}" in failure.parent.name
+    assert json.loads(failure.read_text())["error_type"] == "ValueError"
+    recorded = [json.loads(line) for line in events.read_text().splitlines()]
+    assert sum(kind == "inference" for kind, _ in recorded) == 2
 
 
 @pytest.mark.parametrize("continue_on_error", [False, True])

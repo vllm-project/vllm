@@ -76,7 +76,7 @@ def _estimate_workload_avg(
 
 def _get_dataset_size(bench_cmd: list[str], bench_comb: ParameterSweepItem) -> int:
     if "num_prompts" in bench_comb:
-        return int(bench_comb["num_prompts"])
+        return int(bench_comb["num_prompts"])  # type: ignore
     for i, arg in enumerate(bench_cmd):
         if arg == "--num-prompts" and i + 1 < len(bench_cmd):
             return int(bench_cmd[i + 1])
@@ -270,7 +270,7 @@ def explore_comb_workloads(
                     "skipping intermediate workload levels."
                 )
             print("[WL END]")
-            return []
+            return serial_workload_data or batch_workload_data or []
 
         serial_workload_value = math.ceil(
             _estimate_workload_avg(serial_workload_data, workload_var)

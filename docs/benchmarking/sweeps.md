@@ -203,6 +203,10 @@ The algorithm for exploring different workload levels can be summarized as follo
 
 You can override the number of iterations in the algorithm by setting `--workload-iters`.
 
+If the serial or batch endpoint produces no successful measurements, the sweep
+skips intermediate workload levels for that combination. With
+`--continue-on-error`, `summary.csv` keeps the other endpoint's successful rows.
+
 !!! tip
     This is our equivalent of [GuideLLM's `--profile sweep`](https://github.com/vllm-project/guidellm/blob/v0.5.3/src/guidellm/benchmark/profiles.py#L575).
 

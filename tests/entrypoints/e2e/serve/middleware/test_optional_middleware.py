@@ -15,6 +15,7 @@ from tests.utils import RemoteOpenAIServer
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
 from vllm.benchmarks.sweep.serve import run_comb, server_error_handler
 from vllm.benchmarks.sweep.serve_workload import (
+    explore_comb_workloads,
     explore_combs_workloads,
     run_comb_workload,
 )
@@ -260,14 +261,13 @@ def sweep_server():
         yield remote_server
 
 
-def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatch):
-    """Resume must rerun real inference whose cleanup failed, then publish it."""
-    server = sweep_server
+@pytest.fixture
+def sweep_bench_command(sweep_server, tmp_path, monkeypatch):
     monkeypatch.setenv("VLLM_USE_RUST_BENCH", "0")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     dataset = tmp_path / "prompts.jsonl"
     dataset.write_text('{"prompt": "query: hello"}\n')
-    bench_cmd = [
+    return [
         "vllm",
         "bench",
         "serve",
@@ -278,7 +278,7 @@ def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatc
         "--endpoint",
         "/v1/completions",
         "--base-url",
-        server.url_root,
+        sweep_server.url_root,
         "--dataset-name",
         "custom",
         "--dataset-path",
@@ -296,6 +296,14 @@ def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatc
         "--hea",
         "Authorization=Bearer test",
     ]
+
+
+def test_sweep_retries_failed_cleanup_results(
+    sweep_server, sweep_bench_command, tmp_path
+):
+    """Resume must rerun real inference whose cleanup failed, then publish it."""
+    server = sweep_server
+    bench_cmd = sweep_bench_command
     server_cmd = ["vllm", "serve", MODEL_NAME, "--port", str(server.port)]
     kwargs = dict(
         serve_comb=ParameterSweepItem(),
@@ -513,6 +521,49 @@ def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatc
         completed = row["completed"]
         assert isinstance(completed, int)
         assert completed > 0
+
+
+def test_workload_preserves_successful_real_endpoint(
+    sweep_server, sweep_bench_command, tmp_path
+):
+    """Keep cached serial measurements when all live batch requests fail."""
+    server = ServerProcess(
+        ["vllm", "serve", MODEL_NAME, "--port", str(sweep_server.port)],
+        [],
+        show_stdout=True,
+    )
+    bench_comb = ParameterSweepItem({"num_prompts": 2})
+    workload_dir = tmp_path / "workloads"
+    workload_args = dict(
+        serve_comb=ParameterSweepItem(),
+        link_vars=[],
+        workload_var="max_concurrency",
+        experiment_dir=workload_dir,
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=True,
+    )
+    serial = run_comb_workload(
+        server,
+        sweep_bench_command,
+        bench_comb=bench_comb | {"max_concurrency": 1},
+        workload_value=1,
+        **workload_args,
+    )
+    assert serial and serial[0]["completed"] == 2
+
+    partial_rows = explore_comb_workloads(
+        server,
+        [*sweep_bench_command, "--model", "missing-sweep-model"],
+        bench_comb=bench_comb,
+        workload_iters=4,
+        **workload_args,
+    )
+    assert partial_rows == serial
+    (failure,) = workload_dir.rglob("run=0.failure.json")
+    assert "WL--max_concurrency=2" in failure.parent.name
+    assert "Invalid benchmark metrics" in json.loads(failure.read_text())["error"]
 
 
 @pytest.mark.asyncio
