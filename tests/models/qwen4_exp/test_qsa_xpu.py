@@ -107,15 +107,25 @@ def _nvfp4_quantize_reference(rows: torch.Tensor) -> torch.Tensor:
 
 
 def _nvfp4_dequant_reference(cache: torch.Tensor, head_dim: int) -> torch.Tensor:
-    """`[..., D/2 + D/16]` uint8 NVFP4 rows -> `[..., D]` bf16 (exact)."""
-    data = cache[..., : head_dim // 2].long()
-    scale = cache[..., head_dim // 2 :].contiguous().view(FP8).float()
-    nibbles = torch.stack((data & 0xF, data >> 4), dim=-1).flatten(-2)
+    """`[..., D/2 + D/16]` uint8 NVFP4 rows -> `[..., D]` bf16 (exact).
+
+    Dequantizes chunks of the leading dim into a preallocated output: the
+    int64 nibble and fp32 intermediates of a whole paged cache are > 1 GiB."""
     lut = torch.tensor(
         _E2M1_VALUES + tuple(-v for v in _E2M1_VALUES), device=cache.device
     )
-    values = lut[nibbles] * scale.repeat_interleave(16, dim=-1)
-    return values.to(torch.bfloat16)
+    out = torch.empty(
+        *cache.shape[:-1], head_dim, device=cache.device, dtype=torch.bfloat16
+    )
+    step = max(1, (1 << 16) * cache.shape[0] // max(1, cache.shape[:-1].numel()))
+    for start in range(0, cache.shape[0], step):
+        chunk = cache[start : start + step]
+        data = chunk[..., : head_dim // 2].long()
+        scale = chunk[..., head_dim // 2 :].contiguous().view(FP8).float()
+        nibbles = torch.stack((data & 0xF, data >> 4), dim=-1).flatten(-2)
+        values = lut[nibbles] * scale.repeat_interleave(16, dim=-1)
+        out[start : start + step] = values.to(torch.bfloat16)
+    return out
 
 
 def _assert_selection_matches(
