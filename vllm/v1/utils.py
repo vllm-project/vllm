@@ -214,6 +214,23 @@ class APIServerProcessManager:
                 SharedAdmissionStats.num_counters(num_servers),
             )
 
+        dplb_prefill_tokens_shared = None
+        dp_size = getattr(args, "data_parallel_size", 1) or 1
+        if (
+            num_servers > 1
+            and dp_size > 1
+            and not getattr(args, "data_parallel_external_lb", False)
+            and getattr(args, "data_parallel_lb_mode", "req_count") == "prefill_tokens"
+        ):
+            from vllm.v1.engine.dplb_prefill_tokens import SharedPrefillTokenState
+
+            dplb_prefill_tokens_shared = SharedPrefillTokenState.create(
+                spawn_context, dp_size
+            )
+        # Keep the shared lock/array alive in the parent so spawned workers can
+        # open the POSIX semaphore before it is unlinked on GC.
+        self._dplb_prefill_tokens_shared = dplb_prefill_tokens_shared
+
         # Open connections per API server, to accept on the least loaded one;
         # a server that has not started yet is never the least loaded.
         api_server_loads = (
@@ -241,6 +258,8 @@ class APIServerProcessManager:
                     client_config["api_server_loads"] = api_server_loads
                 if admission_counters is not None:
                     client_config["mp_admission_counters"] = admission_counters
+                if dplb_prefill_tokens_shared is not None:
+                    client_config["mp_dplb_prefill_tokens"] = dplb_prefill_tokens_shared
                 if stats_update_address is not None:
                     client_config["stats_update_address"] = stats_update_address
                 if tensor_queue is not None:
