@@ -248,6 +248,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
+    VLLM_MOE_AG_RS_FP8_COMBINE: bool = False
+    VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS: int = 0
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -2006,6 +2008,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when the installed FlashInfer MoeAlltoAll kernel supports it.
     "VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
+    ),
+    # MoE with all2all_backend="allgather_reducescatter": combine the expert
+    # outputs by exchanging FP8 e4m3 values with one fp32 scale per row and 128
+    # columns (about half the bytes of BF16) and summing in fp32, instead of a
+    # reduce-scatter. Lossy; validate accuracy per model.
+    # Not used where the ROCm AITER custom reduce-scatter runs.
+    "VLLM_MOE_AG_RS_FP8_COMBINE": lambda: bool(
+        int(os.getenv("VLLM_MOE_AG_RS_FP8_COMBINE", "0"))
+    ),
+    # With VLLM_MOE_AG_RS_FP8_COMBINE, use the reduce-scatter for steps with
+    # fewer tokens than this, summed over the ranks.
+    "VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS", "0")
     ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for

@@ -426,10 +426,12 @@ steps:
   - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_multiproc_executor.py
   - tests/distributed/test_pp_transport.py
+  - tests/distributed/test_moe_fp8_combine.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pynccl.py
+  - pytest -v -s tests/distributed/test_moe_fp8_combine.py
   - pytest -v -s tests/distributed/test_pp_transport.py
   - pytest -v -s tests/distributed/test_events.py
   - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
@@ -453,6 +455,7 @@ steps:
       - tests/distributed/test_events
       - tests/distributed/test_symm_mem_allreduce.py
       - tests/distributed/test_multiproc_executor.py
+      - tests/distributed/test_moe_fp8_combine.py
       - vllm/platforms/rocm.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
       - vllm/models/muse_spark/amd/fp8_dense.py
@@ -461,6 +464,7 @@ steps:
       - vllm/models/muse_spark/amd/model.py
       commands:
       - pytest -v -s tests/distributed/test_pynccl.py
+      - pytest -v -s tests/distributed/test_moe_fp8_combine.py
       - pytest -v -s tests/distributed/test_events.py
       - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node

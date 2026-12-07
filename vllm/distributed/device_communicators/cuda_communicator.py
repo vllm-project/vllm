@@ -24,6 +24,7 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+from .fp8_combine import fp8_combine, fp8_combine_supported
 
 logger = init_logger(__name__)
 
@@ -615,12 +616,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor:
         return self._reduce_scatterv(input_, dim, sizes, output)
 
+    def moe_combine(
+        self,
+        input_: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        fp8 = envs.VLLM_MOE_AG_RS_FP8_COMBINE and not envs.VLLM_BATCH_INVARIANT
+        return self._reduce_scatterv(input_, 0, sizes, output, fp8=fp8)
+
     def _reduce_scatterv(
         self,
         input_: torch.Tensor,
         dim: int,
         sizes: list[int] | None,
         output: torch.Tensor | None = None,
+        fp8: bool = False,
     ) -> torch.Tensor:
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
@@ -683,6 +694,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     )
                 aiter_comm.custom_reduce_scatter(input_tensor, output, dim=0)
                 return output.movedim(0, dim).contiguous()
+
+        if fp8 and fp8_combine_supported(input_tensor):
+            sizes = sizes or [chunk_size] * world_size
+            return fp8_combine(pynccl_comm, input_tensor, sizes, output)
 
         # Symmetric memory is only used when all ranks have uniform sizes.
         # ncclCommWindowRegister is collective: asymmetric pool allocations
