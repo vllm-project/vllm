@@ -17,6 +17,7 @@ from vllm.platforms import current_platform
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.config.cache import CacheConfig
+    from vllm.config.parallel import ParallelConfig
     from vllm.sampling_params import SamplingParams
 else:
     ModelConfig = Any
@@ -185,6 +186,20 @@ class LoRAConfig:
             raise ValueError(
                 f"LoRA is not supported with moe_backend={moe_backend!r}. "
                 "Disable LoRA or select a MoE backend that supports LoRA."
+            )
+
+    def verify_with_parallel_config(self, parallel_config: "ParallelConfig") -> None:
+        if not parallel_config.enable_batch_sharded_sampling:
+            return
+        lm_head_enabled = (
+            any("lm_head" in name for name in self.target_modules)
+            if self.target_modules is not None
+            else self.enable_embedding_modules
+        )
+        if lm_head_enabled:
+            raise ValueError(
+                "`--enable-batch-sharded-sampling` is incompatible with lm_head LoRA "
+                "because it skips the TP logits gather required by the LoRA delta."
             )
 
     def verify_with_model_config(self, model_config: ModelConfig):
