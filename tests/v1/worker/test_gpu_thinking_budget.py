@@ -313,3 +313,74 @@ def test_v2_thinking_budget_continues_end_prefix_from_prompt():
 
     assert out[0, END_B] == pytest.approx(1.0e9)
     assert out[0, END_A] == 0
+
+
+def test_v2_thinking_budget_cold_scan_ignores_nested_start():
+    """Cold scan must keep the outermost start after the latest end."""
+    tokens = [1, START, 10, END, START, *([10] * 1024), START, 11]
+    req_states = _make_req_states(tokens, prompt_len=1)
+    state = ThinkingBudgetState(req_states, MockReasoningConfig())
+    state.add_request(3, SamplingParams(thinking_token_budget=1026))
+    state.apply_staged_writes()
+
+    logits = torch.zeros((1, VOCAB_SIZE), device=DEVICE)
+    out = _apply(state, logits, input_ids=[11], local_pos=[0])
+
+    assert out[0, END] == pytest.approx(1.0e9)
+
+
+def test_v2_thinking_budget_incremental_scan_ignores_nested_start():
+    """Incremental scan must ignore nested start tokens inside open reasoning."""
+    req_states = _make_req_states([1, START, 10], prompt_len=1)
+    state = ThinkingBudgetState(req_states, MockReasoningConfig())
+    state.add_request(3, SamplingParams(thinking_token_budget=4))
+    state.apply_staged_writes()
+
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [10], [0])
+    assert torch.all(out == 0)
+
+    req_states.all_token_ids.stage_write(3, 3, [START, 11])
+    req_states.total_len.stage_write_elem(3, 5)
+    req_states.apply_staged_writes()
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [11], [0])
+    assert torch.all(out == 0)
+
+    req_states.all_token_ids.stage_write(3, 5, [12])
+    req_states.total_len.stage_write_elem(3, 6)
+    req_states.apply_staged_writes()
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [12], [0])
+    assert out[0, END] == pytest.approx(1.0e9)
+
+
+def test_v2_thinking_budget_spec_decode_ignores_nested_start():
+    """Speculative draft-prefix scan must ignore nested start tokens."""
+    req_states = _make_req_states([1, START, 10], prompt_len=1)
+    state = ThinkingBudgetState(req_states, MockReasoningConfig())
+    state.add_request(3, SamplingParams(thinking_token_budget=4))
+    state.apply_staged_writes()
+
+    logits = torch.zeros((4, VOCAB_SIZE), device=DEVICE)
+    out = _apply(
+        state,
+        logits,
+        input_ids=[10, START, 11, 12],
+        local_pos=[0, 1, 2, 3],
+    )
+    assert torch.all(out[:3] == 0)
+    assert out[3, END] == pytest.approx(1.0e9)
+
+    # Also verify END -> START -> nested START within the same draft prefix.
+    req_states2 = _make_req_states([1, START, 10], prompt_len=1)
+    state2 = ThinkingBudgetState(req_states2, MockReasoningConfig())
+    state2.add_request(3, SamplingParams(thinking_token_budget=3))
+    state2.apply_staged_writes()
+
+    logits2 = torch.zeros((6, VOCAB_SIZE), device=DEVICE)
+    out2 = _apply(
+        state2,
+        logits2,
+        input_ids=[10, END, START, START, 11, 12],
+        local_pos=[0, 1, 2, 3, 4, 5],
+    )
+    assert torch.all(out2[:5] == 0)
+    assert out2[5, END] == pytest.approx(1.0e9)

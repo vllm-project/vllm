@@ -270,6 +270,27 @@ def test_cpu_thinking_budget_clears_reused_slot() -> None:
     assert torch.count_nonzero(logits) == 0
 
 
+def test_cpu_thinking_budget_ignores_nested_start() -> None:
+    req_states = _make_req_states([1, START, 10])
+    req_idx = req_states.req_id_to_index["req"]
+    state = CPUThinkingBudgetState(req_states, ReasoningConfig())
+    state.add_request(req_idx, SamplingParams(thinking_token_budget=5))
+
+    # Incremental committed scan must ignore nested START inside open reasoning.
+    state.apply(torch.zeros((1, VOCAB_SIZE)), _thinking_context(req_idx, [10]))
+    req_states.all_token_ids[req_idx, 3:5] = torch.tensor([START, 11])
+    req_states.total_len[req_idx] = 5
+    logits = torch.zeros((1, VOCAB_SIZE))
+    state.apply(logits, _thinking_context(req_idx, [11]))
+    assert torch.count_nonzero(logits) == 0
+
+    # Draft-prefix scan must also ignore nested START and count from outer START.
+    logits = torch.zeros((3, VOCAB_SIZE))
+    state.apply(logits, _thinking_context(req_idx, [11, START, 12]))
+    assert torch.count_nonzero(logits[:2]) == 0
+    assert logits[2, END] == pytest.approx(1.0e9)
+
+
 def test_cpu_greedy_sampling_applies_thinking_budget(monkeypatch, tmp_path) -> None:
     req_states = _make_req_states([1, START, 10, 11, 12])
     req_idx = req_states.req_id_to_index["req"]
