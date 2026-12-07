@@ -46,6 +46,10 @@ Each request wraps the engine's `GenerateResponse`(s) together with the caller m
 
 Only `output_mode: "tokens"` responses are accepted which is the default. A response from a request with `output_mode: "text"` gets a 400 because its text is already detokenized with stop strings removed. Responses without `output_mode`, from older servers, are treated as `tokens`.
 
+For non-streaming requests, each `prompt_logprobs` position can contain up to
+`--max-logprobs` candidates plus the actual prompt token. Wider entries return
+HTTP 400 before detokenization. A value of `-1` leaves this width uncapped.
+
 `/v1/chat/completions/derender`:
 
 ??? code

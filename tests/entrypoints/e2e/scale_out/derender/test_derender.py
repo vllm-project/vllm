@@ -1175,6 +1175,44 @@ async def test_derender_chat_oversized_top_logprobs_rejected(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["chat", "completion"])
+@pytest.mark.parametrize(
+    ("server", "num_entries", "expected_status"),
+    [
+        pytest.param(["--max-logprobs", "2"], 3, 200, id="at-limit"),
+        pytest.param(["--max-logprobs", "2"], 4, 400, id="over-limit"),
+        pytest.param(["--max-logprobs", "-1"], 4, 200, id="uncapped"),
+    ],
+    indirect=["server"],
+)
+async def test_derender_prompt_logprobs_width(
+    client, kind, num_entries, expected_status
+):
+    """The per-position limit allows the actual prompt token in addition to top-k."""
+    logprobs = {str(token_id): {"logprob": -1.0} for token_id in range(num_entries)}
+    generate_response = _make_generate_response([42], prompt_logprobs=[None, logprobs])
+    payload: dict[str, dict | list[dict]]
+    if kind == "chat":
+        path = "/v1/chat/completions/derender"
+        payload = {"generate_response": generate_response}
+    else:
+        path = "/v1/completions/derender"
+        payload = {"generate_responses": [generate_response]}
+
+    response = await client.post(path, json={"model": MODEL_NAME, **payload})
+    assert response.status_code == expected_status, response.text
+    result = response.json()
+    if expected_status == 400:
+        message = result["error"]["message"]
+        assert "prompt_logprobs[1]" in message
+        assert "max_logprobs" in message
+    else:
+        output = result if kind == "chat" else result["choices"][0]
+        assert output["prompt_logprobs"][0] is None
+        assert output["prompt_logprobs"][1].keys() == logprobs.keys()
+
+
+@pytest.mark.asyncio
 async def test_derender_completion_oversized_token_ids_rejected(client):
     """Completion endpoint also rejects oversized token_ids."""
     oversized_ids = [42] * 1_000_000

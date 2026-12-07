@@ -122,6 +122,15 @@ class ServingDerender(BaseServing):
                     f"in response '{gen.request_id}' exceeds "
                     f"max_model_len ({max_model_len})."
                 )
+            if gen.prompt_logprobs and max_logprobs >= 0:
+                # The actual prompt token may be outside the top-k candidates.
+                max_prompt_logprobs = max_logprobs + 1
+                for position, row in enumerate(gen.prompt_logprobs):
+                    if row is not None and len(row) > max_prompt_logprobs:
+                        return self.create_error_response(
+                            f"prompt_logprobs[{position}] width ({len(row)}) "
+                            f"exceeds max_logprobs + 1 ({max_prompt_logprobs})."
+                        )
 
         return None
 
