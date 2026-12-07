@@ -76,7 +76,6 @@ if TYPE_CHECKING:
         EncoderItemSpec,
     )
 
-IMAGE_TOKEN_INDEX = -200
 DEFAULT_IMAGE_TOKEN = "<image>"
 
 # The HF processor replaces "<image>" with IMAGE_TOKEN_INDEX (-200) in input_ids.
