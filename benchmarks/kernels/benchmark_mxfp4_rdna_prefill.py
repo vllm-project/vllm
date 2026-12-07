@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Break down the MXFP4 prefill (M > 8) linear time on RDNA.
+r"""Break down the MXFP4 prefill (M > 8) linear time on RDNA.
 
 For every MXFP4 linear shape in a checkpoint, times the pieces of the current
 M > 8 path (weight dequant, bf16 GEMM) and the whole path, then sums over the
-model's layers. ``gemm`` alone (bf16 weight already in memory) is the bound for
-a kernel that dequantizes inside the GEMM. ``act_qdq`` is what the emulation
+model's layers. `gemm` alone (bf16 weight already in memory) is the bound for
+a kernel that dequantizes inside the GEMM. `act_qdq` is what the emulation
 kernel additionally spends on W4A4 checkpoints; the fallback does not run it.
 
 Usage:
@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     dequant_mxfp4,
     quant_dequant_mxfp4,
 )
+from vllm.transformers_utils.repo_utils import hf_api
 from vllm.triton_utils import triton
 
 PIECES = ["act_qdq", "dequant", "gemm", "fallback"]
@@ -38,9 +39,9 @@ def checkpoint_shapes(model: str) -> collections.Counter:
     """Count (N, K) of MXFP4 linears from the safetensors headers."""
     path = model
     if not os.path.isdir(path):
-        from huggingface_hub import snapshot_download
-
-        path = snapshot_download(model, allow_patterns=["*.safetensors", "*.json"])
+        path = hf_api().snapshot_download(
+            model, allow_patterns=["*.safetensors", "*.json"]
+        )
     shapes: dict[str, list[int]] = {}
     for f in glob.glob(os.path.join(path, "*.safetensors")):
         with open(f, "rb") as fh:
