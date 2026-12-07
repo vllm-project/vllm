@@ -135,8 +135,9 @@ def test_slot_bytes_match_kernel_layout(cache_dtype, slot_bytes):
     assert _format(cache_dtype).slot_bytes == slot_bytes
 
 
-def _kernel_scratch(elf: bytes, target: str) -> dict[str, int]:
-    """private_segment_fixed_size of each Octave kernel descriptor (.kd)."""
+def _kernel_scratch(elf: bytes, target: str, keep: str) -> dict[str, int]:
+    """private_segment_fixed_size of each kernel descriptor (.kd) whose name
+    contains `keep`."""
     shoff = struct.unpack_from("<Q", elf, 0x28)[0]
     shentsize, shnum = struct.unpack_from("<HH", elf, 0x3A)
     secs = [
@@ -154,7 +155,7 @@ def _kernel_scratch(elf: bytes, target: str) -> dict[str, int]:
             )
             start = strtab + st_name
             name = elf[start : elf.index(b"\0", start)].decode()
-            if name.endswith(".kd") and "octave" in name.lower():
+            if name.endswith(".kd") and keep in name:
                 addr, sec_off = secs[shndx][3], secs[shndx][4]
                 kd = sec_off + value - addr
                 out[f"{target} {name}"] = struct.unpack_from("<I", elf, kd + 4)[0]
@@ -164,7 +165,8 @@ def _kernel_scratch(elf: bytes, target: str) -> dict[str, int]:
 @pytest.mark.skipif(ARCH is None, reason="ROCm only")
 def test_kernels_have_no_scratch():
     """A spill to scratch has produced NaN output on gfx11, and it only shows
-    up per target, so check every Octave kernel of every built target."""
+    up per target, so check the Octave kernels of every built target that
+    ROCM_OCTAVE runs on. Other targets of a multi-arch build carry them unused."""
     import vllm._C
 
     data = Path(vllm._C.__file__).read_bytes()
@@ -178,9 +180,17 @@ def test_kernels_have_no_scratch():
             off, size, id_len = struct.unpack_from("<QQQ", data, p)
             target = data[p + 24 : p + 24 + id_len].decode()
             p += 24 + id_len
-            if target.startswith("hip"):
-                elf = data[pos + off : pos + off + size]
-                scratch.update(_kernel_scratch(elf, target))
+            if not target.startswith("hip"):
+                continue
+            arch = target.split("--")[-1].split(":")[0]
+            if arch.startswith("gfx11") or arch == "gfx942":
+                keep = "octave"
+            elif arch.startswith("gfx12"):
+                keep = "octave_rdna4"
+            else:
+                continue
+            elf = data[pos + off : pos + off + size]
+            scratch.update(_kernel_scratch(elf, target, keep))
         pos = data.find(magic, pos + 1)
     assert scratch, "no Octave kernels found in vllm/_C"
     spills = {k: v for k, v in scratch.items() if v}
