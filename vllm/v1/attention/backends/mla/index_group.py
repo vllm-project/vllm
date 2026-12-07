@@ -330,9 +330,16 @@ class SparseMLAIndexGroupBuilder:
     """Assign sparse MLA layers to their index-producing layer."""
 
     def __init__(
-        self, logical_topk_indices: torch.Tensor, max_decode_rows: int | None = None
+        self,
+        logical_topk_indices: torch.Tensor,
+        max_decode_rows: int | None = None,
+        ubatch_rows: bool = False,
     ) -> None:
         self.logical_topk_indices = logical_topk_indices
+        # Whether each microbatch reads and writes its own rows of the logical
+        # buffer. Requires the model to write it through the impl's
+        # `topk_indices_buffer`.
+        self.ubatch_rows = ubatch_rows
         self.max_decode_rows = (
             logical_topk_indices.shape[0]
             if max_decode_rows is None

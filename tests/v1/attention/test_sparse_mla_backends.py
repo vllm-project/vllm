@@ -6171,6 +6171,30 @@ def test_sparse_mla_common_impl_resolves_buffer_lazily():
     )
 
 
+@pytest.mark.parametrize("ubatch_rows", [False, True])
+def test_topk_buffer_microbatch_rows_follow_opt_in(monkeypatch, ubatch_rows):
+    """Under DBO only models that opt in, and so also write through this
+    property, see their microbatch's rows; others keep the whole buffer."""
+    from vllm.v1.worker import ubatching
+
+    buffer = torch.arange(8, dtype=torch.int32).view(8, 1)
+    impl = object.__new__(FlashInferMLASparseImpl)
+    impl.init_topk_indices_buffer(None, buffer)
+    impl._ubatch_topk_rows = SparseMLAIndexGroupBuilder(
+        buffer, ubatch_rows=ubatch_rows
+    ).ubatch_rows
+    monkeypatch.setattr(
+        ubatching,
+        "dbo_current_ubatch_context",
+        lambda: SimpleNamespace(token_offset=3, request_offset=1),
+    )
+
+    rows = impl.topk_indices_buffer
+
+    assert rows is not None
+    assert rows.data_ptr() == buffer[3 if ubatch_rows else 0].data_ptr()
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 def test_rocm_fused_v32_dense_prefill_matches_mqa(
