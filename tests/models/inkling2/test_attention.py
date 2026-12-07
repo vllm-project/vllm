@@ -910,6 +910,159 @@ def test_inkling2_plan_prefill_splits():
     assert ops.plan_prefill_splits(1, 106, 42000, 24, 8, 2) <= 2
 
 
+def _require_far_band():
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    if not ops.far_band_supported():
+        pytest.skip(
+            "the far/band split needs gfx942 and AITER's flash attention "
+            "(VLLM_ROCM_USE_AITER=1)"
+        )
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "seqs",
+    [
+        [(64, 64 + REL_EXTENT)],
+        [(300, 1200)],
+        [(2000, 2000)],
+        [(300, 5000)],
+        [(2000, 6000)],
+        [(1000, 5000), (300, 2300), (40, 40 + REL_EXTENT), (17, 2000)],
+        [(1000, 1000), (300, 5000), (40, 1100)],
+    ],
+    ids=[
+        "past-extent", "short-past", "fresh", "chunk", "long-chunk", "batch",
+        "batch-no-far",
+    ],
+)  # fmt: skip
+@torch.inference_mode()
+def test_inkling2_prefill_far_band(seqs):
+    """Full-layer prefill as far and band parts: the keys at least
+    `REL_EXTENT` positions back in AITER's flash attention over a bf16 copy,
+    the last `REL_EXTENT` keys of each query with the relative logits, merged
+    with the gate and sink; queries less than `REL_EXTENT` into their request
+    have no far keys, and padding comes out zero."""
+    from vllm.models.inkling2.amd.ops import attention as ops
+
+    _require_far_band()
+    torch.manual_seed(0)
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=5)
+    out = torch.full_like(batch.gate, float("nan"))
+    ops.gated_rel_attention(
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, False),
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_seqlen_q=max(q_len for q_len, _ in seqs),
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        window=-1,
+        max_seqlen_k=max(kv_len for _, kv_len in seqs),
+        max_split_tokens=1 << 30,
+        far_keys=sum(max(kv_len - REL_EXTENT, 0) for _, kv_len in seqs),
+    )
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+@pytest.mark.parametrize(
+    "prefill,num_decodes,far_band,split_decodes,routed",
+    [
+        ((3584, 3584), 2, True, True, True),
+        ((3584, 5584), 2, True, True, True),
+        ((3583, 5583), 2, True, True, False),
+        ((3584, 5584), 0, True, True, True),
+        ((3584, 5584), 2, False, True, False),
+        ((3584, 5584), 2, True, False, False),
+    ],
+    ids=[
+        "mixed-fresh", "mixed-past", "mixed-under-min", "prefill-only",
+        "far-band-off", "decodes-not-split",
+    ],
+)  # fmt: skip
+@torch.inference_mode()
+def test_inkling2_far_band_routing(
+    monkeypatch, prefill, num_decodes, far_band, split_decodes, routed
+):
+    """A full layer runs a batch's prefills as far and band parts when the
+    longest of them has at least `FAR_MIN_QUERY_LEN` query tokens and the
+    leading decode/verify requests were split off, with the far key count of
+    the host-side prefill shape the metadata builder records."""
+    from vllm.models.inkling2.amd import attention as amd_attention
+    from vllm.models.inkling2.amd.ops import attention as ops
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    _require_far_band()
+    far_keys: list[int] = []
+    far_band_attention = ops.far_band_attention
+
+    def record(*args, **kwargs):
+        far_keys.append(kwargs["far_keys"])
+        far_band_attention(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "far_band_attention", record)
+    if not split_decodes:
+        monkeypatch.setattr(
+            amd_attention, "plan_decode_attention", lambda *args, **kwargs: 0
+        )
+    torch.manual_seed(0)
+    seqs = [(8, 3000), (8, 4500)][:num_decodes] + [prefill]
+    batch = _paged_batch(seqs, 24, 8, 16, num_padding=3)
+    layer = SimpleNamespace(
+        is_local=False,
+        num_heads=24,
+        num_kv_heads=8,
+        rel_extent=REL_EXTENT,
+        scaling=HEAD_DIM**-0.5,
+        window=-1,
+        max_decode_query_len=8,
+        max_num_batched_tokens=16384,
+        split_prefill=True,
+        far_band=far_band,
+    )
+    seq_lens_cpu = batch.seq_lens.cpu()
+    md = SimpleNamespace(
+        seq_lens=batch.seq_lens,
+        max_query_len=prefill[0],
+        max_seq_len=max(kv_len for _, kv_len in seqs),
+        block_table=batch.block_table,
+        query_start_loc=batch.cu_seqlens_q,
+        num_actual_tokens=batch.num_tokens,
+        num_decode_reqs=num_decodes,
+        num_decode_tokens=8 * num_decodes,
+        prefill_max_query_len=prefill[0],
+        prefill_seq_lens_cpu=seq_lens_cpu[num_decodes:],
+    )
+    out = torch.full_like(batch.gate, float("nan"))
+    amd_attention.Inkling2Attention._rel_attention(
+        cast(amd_attention.Inkling2Attention, layer),
+        cast(FlashAttentionMetadata, md),
+        batch.q,
+        batch.key_cache,
+        batch.value_cache,
+        shear_rel_logits(batch.rel_logits, seqs, 128, False),
+        batch.gate,
+        batch.sinks,
+        out,
+    )
+    assert far_keys == ([prefill[1] - REL_EXTENT] if routed else [])
+    nt = batch.num_tokens
+    expected = _gated_reference(batch, seqs, None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
 @requires_rocm
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize(
@@ -953,6 +1106,7 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
         max_decode_query_len=8,
         max_num_batched_tokens=8192,
         split_prefill=not is_local,
+        far_band=False,
     )
     md = SimpleNamespace(
         seq_lens=batch.seq_lens,
@@ -963,6 +1117,8 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
         num_actual_tokens=batch.num_tokens,
         num_decode_reqs=2,
         num_decode_tokens=verify_len + 1,
+        prefill_max_query_len=200,
+        prefill_seq_lens_cpu=batch.seq_lens[2:].cpu(),
     )
     out = torch.full_like(batch.gate, float("nan"))
     amd_attention.Inkling2Attention._rel_attention(
