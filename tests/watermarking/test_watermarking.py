@@ -375,6 +375,7 @@ def test_gpu_sampler_respects_mixed_request_watermarking(
         None,
         None,
         False,
+        None,
     )
 
     assert torch.equal(sampled, torch.tensor([3, 7]))
@@ -413,6 +414,7 @@ def test_gpu_sampler_uses_argmax_only_for_greedy_rows(
         None,
         None,
         False,
+        None,
     )
 
     # Greedy rows take the argmax; watermarked rows keep the watermarked token.
@@ -459,6 +461,7 @@ def test_gpu_sampler_filters_top_k_top_p_before_watermarking(
         torch.tensor([2]),
         torch.tensor([0.8]),
         False,
+        None,
     )
 
     assert watermarker.captured_logits is not None
@@ -531,6 +534,7 @@ def test_gpu_sampler_skips_watermarking_for_repeated_contexts(monkeypatch):
         None,
         None,
         False,
+        None,
     )
 
     assert torch.equal(sampled, torch.tensor([3, 7]))
@@ -583,6 +587,7 @@ def test_gpu_sampler_skips_partial_contexts_independently_of_deduplication(
         None,
         None,
         False,
+        None,
     )
 
     assert torch.equal(sampled, torch.tensor([3 if partial else 7, 7]))
@@ -1039,6 +1044,7 @@ def test_gpu_sampler_uses_fused_gumbel_for_repeated_contexts():
         None,
         None,
         False,
+        None,
     )
 
     assert torch.equal(repeated, torch.tensor([True, False], device=device))
@@ -1075,6 +1081,7 @@ def test_gpu_sampler_skips_watermarking_for_greedy_batch(monkeypatch):
         None,
         None,
         False,
+        None,
     )
 
     assert actual is expected
