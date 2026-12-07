@@ -453,7 +453,6 @@ def test_query_fusion_respects_attention_metadata(
     metadata = FlashInferMetadata(
         kv_cache_layout=None,
         num_actual_tokens=2,
-        slot_mapping=None,
         q_data_type_prefill=prefill_dtype,
         q_data_type_decode=decode_dtype,
         num_decodes=decode_tokens,
