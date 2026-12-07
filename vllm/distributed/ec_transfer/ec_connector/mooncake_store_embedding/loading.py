@@ -75,23 +75,29 @@ class StoreLookupPrefetcher:
         *,
         wait: bool = True,
     ) -> dict[str, bool] | None:
-        """At actual use, reuse the lookup or let the caller query normally."""
+        """Consume requested keys, retaining unused results until the original TTL."""
         entry = self._entries.get(tag)
         if entry is None or (not wait and not entry.future.done()):
             return None
-        del self._entries[tag]
         try:
             # No extra scheduling gate: wait only where normal lookup would run.
             result, completed_at = entry.future.result()
         except (EmbeddingStoreOperationError, OSError):
+            self.cancel(tag)
             return None
         if time.monotonic() - completed_at > self._ttl_s:
+            self.cancel(tag)
             return None
-        return {
+        hints = {
             key: result[key]
             for key, spec in expected.items()
             if entry.expected.get(key) == spec and key in result
         }
+        for key in expected:
+            entry.expected.pop(key, None)
+        if not entry.expected:
+            self.cancel(tag)
+        return hints
 
     def cancel(self, tag: str) -> None:
         entry = self._entries.pop(tag, None)
@@ -262,7 +268,6 @@ class StoreLoadScheduler:
         self._entries: dict[str, _Read] = {}
         self._tried: dict[str, set[str]] = {}
         self._starts: dict[str, StoreLoadSpec] = {}
-        self._releases: set[str] = set()
 
     def ensure(
         self,
@@ -293,8 +298,14 @@ class StoreLoadScheduler:
             spec = StoreLoadSpec(identifier, output, -1, request_id)
             self._entries[identifier] = _Read(token, spec, {request_id})
             new[identifier] = self._entries[identifier]
-        # Admit the GPU group atomically; CPU ranges are assigned per batch.
-        if new:
+        # Admit each group once, including groups made entirely of shared reads.
+        if new or (
+            shared
+            and not any(
+                request_id in self._entries[identifier].releases
+                for identifier in shared
+            )
+        ):
             releases = (
                 reserve(set(expected)) if set(new) | shared == set(expected) else None
             )
@@ -325,7 +336,6 @@ class StoreLoadScheduler:
         # Publish or roll back the owning reservation before notifying sharers.
         for release in entry.releases.values():
             release(success)
-        self._releases.add(entry.token)
 
     def request_finished(self, request_id: str) -> None:
         self._tried.pop(request_id, None)
@@ -367,18 +377,16 @@ class StoreLoadScheduler:
             active.append(entry)
             active.sort(key=lambda item: item.spec.offset)
 
-    def metadata(self) -> tuple[dict[str, StoreLoadSpec], set[str]]:
+    def metadata(self) -> dict[str, StoreLoadSpec]:
         self._dispatch()
         starts, self._starts = self._starts, {}
-        releases, self._releases = self._releases, set()
-        return starts, releases
+        return starts
 
     def has_pending(self) -> bool:
-        return bool(self._releases or self._entries)
+        return bool(self._entries)
 
     def reset(self) -> None:
         """Clear scheduling state at a paused, drained reset boundary."""
-        self._releases.update(entry.token for entry in self._entries.values())
         self._entries.clear()
         self._tried.clear()
         self._starts.clear()
@@ -393,8 +401,6 @@ class StoreLoadWorker:
             max_workers=4, thread_name_prefix="ec-store-get"
         )
         self._reads: dict[str, tuple[StoreLoadSpec, Future[bool]]] = {}
-        self._copied: set[str] = set()
-        self._invalidated: set[str] = set()
         self._copying: dict[str, EmbeddingStoreCopy] = {}
         self._closed = False
 
@@ -408,7 +414,7 @@ class StoreLoadWorker:
     ) -> None:
         if self._closed:
             raise RuntimeError("Store loader is closed")
-        if token in self._reads or token in self._copied or token in self._invalidated:
+        if token in self._reads:
             return
         size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
         for other, future in self._reads.values():
@@ -441,6 +447,7 @@ class StoreLoadWorker:
         cache: dict[str, torch.Tensor] | None = None,
         on_loaded: Callable[[torch.Tensor, str], None] | None = None,
     ) -> tuple[dict[str, bool], set[str]]:
+        copied: set[str] = set()
         for token, copy in tuple(self._copying.items()):
             if self._client.copy_completed(copy) and cache is not None:
                 spec, _ = self._reads[token]
@@ -449,21 +456,23 @@ class StoreLoadWorker:
                     on_loaded(copy.tensor, spec.identifier)
                 del self._copying[token]
                 del self._reads[token]
-                self._copied.add(token)
+                copied.add(token)
         results = {
             token: future.result()
             for token, (_, future) in self._reads.items()
             if future.done()
         }
-        results.update(dict.fromkeys(self._invalidated, False))
-        return results, set(self._copied)
+        for token, success in results.items():
+            if not success:
+                del self._reads[token]
+        return results, copied
 
     def consume(
         self,
         tokens: set[str],
         device: torch.device | str,
     ) -> None:
-        for token in tokens - self._copied - self._copying.keys():
+        for token in tokens - self._copying.keys():
             spec, future = self._reads[token]
             if not future.done() or not future.result():
                 raise RuntimeError("Store input was admitted before its read completed")
@@ -491,30 +500,14 @@ class StoreLoadWorker:
         )
         return self.poll(cache, on_loaded)
 
-    def release(self, tokens: set[str]) -> None:
-        for token in tokens:
-            if token in self._copying:
-                raise RuntimeError("Cannot release an active Store copy")
-            read = self._reads.get(token)
-            if read is not None:
-                if not read[1].done():
-                    raise RuntimeError("Cannot release an active Store read")
-                read[1].result()
-                del self._reads[token]
-            self._copied.discard(token)
-            self._invalidated.discard(token)
-
     def reset(self) -> None:
-        """Drain GET/H2D and retain failed tokens until the scheduler releases them."""
+        """Drain GET/H2D and clear tasks at a paused, drained reset boundary."""
         for _, future in self._reads.values():
             future.result()
         for copy in self._copying.values():
             self._client.copy_completed(copy, wait=True)
-        self._invalidated.update(self._reads)
-        self._invalidated.update(self._copied)
         self._copying.clear()
         self._reads.clear()
-        self._copied.clear()
 
     def shutdown(self) -> None:
         self._closed = True

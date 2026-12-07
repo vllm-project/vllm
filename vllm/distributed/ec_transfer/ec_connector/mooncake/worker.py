@@ -541,7 +541,6 @@ class ECMooncakeWorker:
                 if key in outputs and key not in encoder_cache
             }
             if self._store_loader is not None:
-                self._store_loader.release(metadata.store_load_releases)
                 for token, read_spec in metadata.store_loads.items():
                     self._store_loader.submit(
                         token,
@@ -992,6 +991,8 @@ class ECMooncakeWorker:
             store_read_results=self._store_read_results,
             store_copy_done=self._store_copy_done,
         )
+        self._store_read_results = {}
+        self._store_copy_done = set()
         self._failed_saves = set()
         self._completed_loads = set()
         self._failed_loads = set()

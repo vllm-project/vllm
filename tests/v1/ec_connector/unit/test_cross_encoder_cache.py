@@ -973,6 +973,39 @@ def test_lookup_prefetch_stale_hit_and_cached_miss_keep_encoding_fallback(
         lookup.shutdown()
 
 
+def test_lookup_prefetch_consumes_only_requested_keys(backend):
+    lookup = store_loading.StoreLookupPrefetcher(
+        backend.lookup_inputs, max_items=2, ttl_s=2
+    )
+    try:
+        assert lookup.submit("request", {"cat": SPEC, "missing": SPEC})
+        assert lookup.take("request", {"cat": SPEC}) == {"cat": False}
+        assert lookup.take("request", {"cat": SPEC}) == {}
+        assert not lookup.submit("too-large", dict.fromkeys(("a", "b"), SPEC))
+        assert lookup.submit("next", {"dog": SPEC})
+        assert lookup.take("request", {"missing": SPEC}) == {"missing": False}
+        assert lookup.take("request", {"missing": SPEC}) is None
+    finally:
+        lookup.shutdown()
+
+
+def test_partial_lookup_consumption_does_not_refresh_ttl(backend, monkeypatch):
+    lookup = store_loading.StoreLookupPrefetcher(
+        backend.lookup_inputs, max_items=3, ttl_s=2
+    )
+    try:
+        assert lookup.submit("request", dict.fromkeys(("a", "b", "c"), SPEC))
+        _, completed = lookup._entries["request"].future.result(timeout=5)
+        monkeypatch.setattr(store_loading.time, "monotonic", lambda: completed + 1)
+        assert lookup.take("request", {"a": SPEC}, wait=False) == {"a": False}
+        assert lookup.take("request", {"b": SPEC}, wait=False) == {"b": False}
+        monkeypatch.setattr(store_loading.time, "monotonic", lambda: completed + 2.5)
+        assert lookup.take("request", {"c": SPEC}, wait=False) is None
+        assert lookup.submit("next", dict.fromkeys(("a", "b", "c"), SPEC))
+    finally:
+        lookup.shutdown()
+
+
 def test_expired_lookup_is_rechecked_instead_of_used(backend, monkeypatch):
     lookup = store_loading.StoreLookupPrefetcher(
         backend.lookup_inputs,
@@ -1395,7 +1428,7 @@ def _read_admission(buffer_bytes=80):
 def test_background_read_ranges_stay_reserved_until_gpu_copy_finishes():
     admission = _read_admission()
     assert not admission.ensure("first", dict.fromkeys("ab", SPEC))
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     token_a, token_b = starts
     assert admission.manager.num_free_slots == 28
     admission.loader.complete(dict.fromkeys(starts, True), set())
@@ -1403,35 +1436,35 @@ def test_background_read_ranges_stay_reserved_until_gpu_copy_finishes():
     assert not admission.ensure("first", dict.fromkeys("ab", SPEC))
     assert admission.manager.num_free_slots == 28
     assert not admission.ensure("no-space", {"c": SPEC})
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     admission.loader.complete({}, {token_a})
     assert not admission.ensure("following", {"e": SPEC})
-    new, releases = admission.loader.metadata()
+    new = admission.loader.metadata()
     assert [spec.identifier for spec in new.values()] == ["c"]
     assert next(iter(new.values())).offset == 0
-    assert starts[token_b].offset == 40 and token_a in releases
+    assert starts[token_b].offset == 40
 
 
 def test_background_read_is_shared_and_last_cancel_waits_for_gpu_copy():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("first", {"a": SPEC})
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     assert not admission.ensure("second", {"a": SPEC})
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     assert admission.manager.num_free_slots == 30
     admission.request_finished("first")
     admission.loader.complete(dict.fromkeys(starts, True), set())
     assert not admission.ensure("second", {"a": SPEC})
     admission.request_finished("second")
     assert admission.manager.num_freeable_slots == 30
-    assert not admission.loader.metadata()[1]
+    assert admission.loader.pending("a")
     admission.loader.complete({}, set(starts))
     assert admission.manager.num_freeable_slots == 32
-    assert admission.loader.metadata()[1] == set(starts)
+    assert not admission.loader.has_pending()
     assert not admission.ensure("third", {"b": SPEC})
     # A load cancelled before dispatch can roll back immediately.
     admission.request_finished("third")
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     assert (
         admission.manager.get_cached_num_encoder_embeds(admission.requests["third"], 0)
         is None
@@ -1443,39 +1476,39 @@ def test_store_dispatch_does_not_let_small_reads_bypass_blocked_head(cancel_head
     """Let active I/O drain so a queued large image can acquire enough space."""
     admission = _read_admission(buffer_bytes=80)
     assert not admission.ensure("A", dict.fromkeys(("A1", "A2"), SPEC))
-    active, _ = admission.loader.metadata()
+    active = admission.loader.metadata()
     assert [spec.identifier for spec in active.values()] == ["A1", "A2"]
     first, second = active
     large = TensorSpec((3, 2), "torch.float32", 24)
     assert not admission.ensure("B", {"B1": large})
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     admission.loader.complete({}, {first})
     for index in range(4):
         name = f"C{index}"
         assert not admission.ensure(name, {name: SPEC})
         # Each small image would fit the hole but must wait behind B1.
-        assert not admission.loader.metadata()[0]
+        assert not admission.loader.metadata()
     if cancel_head:
         admission.request_finished("B")
-        starts, _ = admission.loader.metadata()
+        starts = admission.loader.metadata()
         assert [spec.identifier for spec in starts.values()] == ["C0"]
         assert not admission.loader.pending("B1")
     else:
         admission.loader.complete({}, {second})
-        starts, _ = admission.loader.metadata()
+        starts = admission.loader.metadata()
         assert [spec.identifier for spec in starts.values()] == ["B1"]
         admission.loader.complete({}, set(starts))
-        following, _ = admission.loader.metadata()
+        following = admission.loader.metadata()
         assert [spec.identifier for spec in following.values()] == ["C0", "C1"]
 
 
 def test_background_reset_ignores_old_completion_tokens():
     admission = _read_admission()
     assert not admission.ensure("first", {"a": SPEC})
-    old, _ = admission.loader.metadata()
+    old = admission.loader.metadata()
     admission.reset()
     assert not admission.ensure("first", {"a": SPEC})
-    new, _ = admission.loader.metadata()
+    new = admission.loader.metadata()
     assert not set(old) & set(new)
     admission.loader.complete(dict.fromkeys(old, True), set(old))
     assert admission.loader.pending("a")
@@ -1486,22 +1519,21 @@ def test_background_reset_ignores_old_completion_tokens():
     )
 
 
-def test_reset_preserves_release_ack_for_already_completed_load():
+def test_reset_clears_already_completed_load():
     admission = _read_admission()
     assert not admission.ensure("first", {"a": SPEC})
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     admission.loader.complete({}, set(starts))
     admission.reset()
-    starts_after_reset, releases = admission.loader.metadata()
+    starts_after_reset = admission.loader.metadata()
     assert not starts_after_reset
-    assert releases == set(starts)
     assert not admission.loader.has_pending()
 
 
 def test_cancelled_load_cannot_be_evicted_before_completion():
     admission = _read_admission()
     assert not admission.ensure("first", {"a": SPEC})
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     admission.request_finished("first")
     other = _store_request("other", {"b": TensorSpec((32, 2), "torch.float32", 256)})
     assert not admission.manager.can_allocate(other, 0, 32, 0)
@@ -1516,7 +1548,7 @@ def test_background_multi_image_admission_rejects_incomplete_group():
     # oversized request: it still needs room for all of its remaining inputs.
     large = TensorSpec((16, 2), "torch.float32", 128)
     assert admission.ensure("too-large", {"a": SPEC, "b": large, "c": large})
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     assert admission.manager.num_free_slots == 32
     assert not admission.ensure("following", {"d": SPEC})
 
@@ -1543,9 +1575,9 @@ def _wait_store_reads(worker, expected):
 
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        result = worker.poll()
-        if expected <= result[0].keys():
-            return result
+        reads = {token: future for token, (_, future) in worker._reads.items()}
+        if expected <= reads.keys() and all(reads[token].done() for token in expected):
+            return {token: reads[token].result() for token in expected}, set()
     pytest.fail("background GET did not complete")
 
 
@@ -1594,7 +1626,38 @@ def test_background_gets_overlap_and_only_admitted_inputs_are_copied():
     assert not native.registered
 
 
-def test_background_reset_drains_reads_and_rejects_old_specs():
+@pytest.mark.parametrize("hit", [False, True])
+def test_finished_store_task_reports_once_and_keeps_cached_embedding(hit):
+    native = MemoryStore()
+    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=40)
+    expected = torch.arange(4, dtype=torch.float32).view(2, 2)
+    if hit:
+        client.put_tensor(make_embedding_key(KEY, "a"), expected)
+    worker = store_loading.StoreLoadWorker(client, KEY)
+    cache: dict[str, torch.Tensor] = {}
+    try:
+        worker.submit("old", store_loading.StoreLoadSpec("a", SPEC, 0), "cpu")
+        _wait_store_reads(worker, {"old"})
+        report = worker.progress(cache, "cpu", lambda tensor, key: None)
+        assert report == (({}, {"old"}) if hit else ({"old": False}, set()))
+        assert worker.progress(cache, "cpu", lambda tensor, key: None) == ({}, set())
+        # The returned report survives task cleanup, and the range is reusable.
+        client.put_tensor(make_embedding_key(KEY, "b"), expected + 10)
+        worker.submit("new", store_loading.StoreLoadSpec("b", SPEC, 0), "cpu")
+        _wait_store_reads(worker, {"new"})
+        assert worker.progress(cache, "cpu", lambda tensor, key: None) == ({}, {"new"})
+        assert report == (({}, {"old"}) if hit else ({"old": False}, set()))
+        assert torch.equal(cache["b"], expected + 10)
+        if hit:
+            assert torch.equal(cache["a"], expected)
+        else:
+            assert "a" not in cache
+    finally:
+        worker.shutdown()
+        client.close()
+
+
+def test_background_reset_drains_reads_and_clears_tasks():
     native = _GatedReadStore("a")
     client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=40)
     client.put_tensor(make_embedding_key(KEY, "a"), torch.ones(2, 2))
@@ -1607,9 +1670,6 @@ def test_background_reset_drains_reads_and_rejects_old_specs():
             assert not resetting.done()
             native.release[make_embedding_key(KEY, "a")].set()
             resetting.result(timeout=5)
-        worker.submit("old", store_loading.StoreLoadSpec("a", SPEC, 0), "cpu")
-        assert worker.poll() == ({"old": False}, set())
-        worker.release({"old"})
         assert worker.poll() == ({}, set())
     finally:
         native.release[make_embedding_key(KEY, "a")].set()
@@ -1631,7 +1691,8 @@ def test_background_get_miss_does_not_allow_copying_uninitialized_data():
         assert _wait_store_reads(worker, {"miss"}) == ({"miss": False}, set())
         with pytest.raises(RuntimeError, match="before its read completed"):
             worker.consume({"miss"}, "cpu")
-        worker.release({"miss"})
+        assert worker.poll() == ({"miss": False}, set())
+        assert worker.poll() == ({}, set())
     finally:
         worker.shutdown()
         client.close()
@@ -1654,7 +1715,7 @@ def test_owner_buffer_exhaustion_rolls_back_and_allows_encoding():
     cache: dict[str, torch.Tensor] = {}
     try:
         assert not admission.ensure("first", {"a": SPEC})
-        starts, _ = admission.loader.metadata()
+        starts = admission.loader.metadata()
         token, spec = next(iter(starts.items()))
         worker.submit(token, spec, "cpu", lookup_hint=True)
         results, copied = _wait_store_reads(worker, {token})
@@ -1669,8 +1730,7 @@ def test_owner_buffer_exhaustion_rolls_back_and_allows_encoding():
         admission.manager.allocate(request, 0)
         assert admission.manager.get_cached_num_encoder_embeds(request, 0) == 2
         assert not admission.ensure("next", {"b": SPEC})
-        following, releases = admission.loader.metadata()
-        worker.release(releases)
+        following = admission.loader.metadata()
         next_token, next_spec = next(iter(following.items()))
         assert next_spec.offset == spec.offset
         client.put_tensor(make_embedding_key(KEY, "b"), torch.ones(2, 2))
@@ -1830,15 +1890,12 @@ def test_h2d_returns_without_cpu_wait_but_holds_receive_range(
         assert event.recorded_stream is copying and compute.dependencies == []
         assert not cache
         assert worker.poll(cache) == ({"a": True}, set())
-        with pytest.raises(RuntimeError, match="active Store copy"):
-            worker.release({"a"})
         with pytest.raises(ValueError, match="Overlapping"):
             worker.submit("b", store_loading.StoreLoadSpec("b", SPEC, 0), "cpu")
         if completion == "normal":
             event.finished.set()
             assert worker.poll(cache) == ({}, {"a"})
             assert torch.equal(cache["a"], expected)
-            worker.release({"a"})
             assert worker.poll() == ({}, set())
         elif completion in ("reset", "shutdown", "restart"):
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -1848,12 +1905,8 @@ def test_h2d_returns_without_cpu_wait_but_holds_receive_range(
                 assert event.waiting.wait(5) and not reset.done()
                 event.finished.set()
                 reset.result(timeout=5)
-            assert worker.poll() == ({"a": False}, set())
+            assert worker.poll() == ({}, set())
             assert not cache
-            if completion == "restart":
-                worker.submit("a", store_loading.StoreLoadSpec("a", SPEC, 0), "cpu")
-                assert worker.poll() == ({"a": False}, set())
-            worker.release({"a"})
             assert worker.poll() == ({}, set())
             if completion == "restart":
                 worker.submit("new", store_loading.StoreLoadSpec("a", SPEC, 0), "cpu")
@@ -1977,7 +2030,7 @@ def test_worker_only_resets_do_not_strand_new_store_loads(
         client.close()
 
 
-def test_worker_reset_reports_unpublished_read_and_returns_its_reservation():
+def test_drained_reset_discards_unpublished_read_and_its_reservation():
     admission = _read_admission()
     native = MemoryStore()
     client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
@@ -1987,22 +2040,20 @@ def test_worker_reset_reports_unpublished_read_and_returns_its_reservation():
     cache: dict[str, torch.Tensor] = {}
     try:
         assert not admission.ensure("B", {"a": SPEC})
-        starts, _ = admission.loader.metadata()
+        starts = admission.loader.metadata()
         token, spec = next(iter(starts.items()))
         worker.submit(token, spec, "cpu", lookup_hint=True)
         _wait_store_reads(worker, {token})
         worker.reset()
+        admission.reset()
         results, copied = worker.progress(cache, "cpu", lambda tensor, key: None)
-        assert results == {token: False} and not copied and not cache
-        admission.loader.complete(results, copied)
+        assert not results and not copied and not cache
         assert admission.manager.num_free_slots == 32
         assert admission.manager.num_freeable_slots == 32
-        assert admission.manager.take_events() == []
-        _, releases = admission.loader.metadata()
-        worker.release(releases)
+        assert admission.manager.take_events() == [AllECCleared()]
         assert worker.poll() == ({}, set())
         assert not admission.ensure("C", {"a": SPEC})
-        starts, _ = admission.loader.metadata()
+        starts = admission.loader.metadata()
         new_token, spec = next(iter(starts.items()))
         assert new_token != token
         worker.submit(new_token, spec, "cpu", lookup_hint=True)
@@ -2019,7 +2070,7 @@ def test_worker_reset_reports_unpublished_read_and_returns_its_reservation():
         client.close()
 
 
-def test_scheduler_reset_releases_old_tokens_before_new_reads(
+def test_scheduler_drained_reset_allows_new_reads_without_release_ack(
     store_admission_scheduler,
 ):
     from vllm.v1.outputs import ECConnectorOutput
@@ -2048,8 +2099,6 @@ def test_scheduler_reset_releases_old_tokens_before_new_reads(
             scheduler.reset()
             meta = scheduler.build_connector_meta(_empty_store_step())
             assert not meta.store_loads
-            assert meta.store_load_releases == {token}
-            worker.release(meta.store_load_releases)
             assert worker.poll() == ({}, set())
             assert not scheduler.has_pending_push_work()
         request = _store_request("new", {"a": SPEC})
@@ -2171,8 +2220,6 @@ def test_store_admission_allocates_before_get_and_waits_through_h2d(
             else:
                 assert manager.num_freeable_slots == 14
         meta = scheduler.build_connector_meta(_empty_store_step())
-        assert meta.store_load_releases == {token}
-        worker.release(meta.store_load_releases)
     finally:
         native.release[make_embedding_key(KEY, "a")].set()
         event.finished.set()
@@ -2265,14 +2312,14 @@ def test_rejected_store_group_does_not_evict_unrelated_ready_data():
 def test_store_group_cpu_shortage_queues_with_complete_gpu_allocation():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("B", dict.fromkeys(("B1", "B2"), SPEC))
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     assert len(starts) == 1
     assert admission.manager.num_free_slots == 28
     assert not admission.ensure("C", dict.fromkeys(("C1", "C2"), SPEC))
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     assert admission.manager.num_free_slots == 24
     admission.loader.complete({}, set(starts))
-    following, _ = admission.loader.metadata()
+    following = admission.loader.metadata()
     assert [spec.identifier for spec in following.values()] == ["B2"]
     assert admission.manager.num_freeable_slots == 24
 
@@ -2342,17 +2389,16 @@ def test_store_group_reuses_cpu_range_after_copy_and_keeps_gpu_group_pinned():
     assert not admission.ensure("B", expected)
     assert admission.manager.take_events() == []
     assert admission.manager.num_free_slots == 28
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     assert [spec.identifier for spec in starts.values()] == ["B1"]
     first_token = next(iter(starts))
     # GET completion alone must not allow the second picture to overwrite B1.
     admission.loader.complete({first_token: True}, set())
     assert admission.manager.take_events() == []
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     admission.loader.complete({}, {first_token})
     assert admission.manager.take_events() == [ECStored(["B1"], "GPU")]
-    starts, releases = admission.loader.metadata()
-    assert releases == {first_token}
+    starts = admission.loader.metadata()
     assert [spec.identifier for spec in starts.values()] == ["B2"]
     assert next(iter(starts.values())).offset == 0
     assert admission.manager.num_freeable_slots == 28
@@ -2368,17 +2414,17 @@ def test_store_group_cancel_releases_queued_pictures_after_active_io_finishes():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("B", dict.fromkeys(("B1", "B2"), SPEC))
     assert admission.manager.take_events() == []
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     assert len(starts) == 1
     admission.request_finished("B")
     assert admission.manager.take_events() == []
     # No queued picture is sent after cancellation; active I/O remains pinned.
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     assert admission.manager.num_freeable_slots < 32
     admission.loader.complete({}, set(starts))
     assert admission.manager.take_events() == [ECStored(["B1"], "GPU")]
     assert admission.manager.num_freeable_slots == 32
-    assert not admission.loader.has_pending() or admission.loader.metadata()[1]
+    assert not admission.loader.has_pending()
 
 
 @pytest.mark.parametrize("outcome", ["miss", "cancel", "reset"])
@@ -2391,7 +2437,7 @@ def test_store_load_without_ready_data_never_announces_stored(outcome):
     if outcome == "cancel":
         admission.request_finished("B")
     else:
-        starts, _ = admission.loader.metadata()
+        starts = admission.loader.metadata()
         if outcome == "miss":
             admission.loader.complete(dict.fromkeys(starts, False), set())
         else:
@@ -2422,14 +2468,13 @@ def test_batched_store_get_and_h2d_reuse_one_cpu_picture_range(
     try:
         assert not admission.ensure("B", dict.fromkeys(("B1", "B2"), SPEC))
         assert admission.manager.num_free_slots == 28
-        starts, releases = admission.loader.metadata()
-        worker.release(releases)
+        starts = admission.loader.metadata()
         token, spec = next(iter(starts.items()))
         worker.submit(token, spec, "cpu", lookup_hint=True)
         _wait_store_reads(worker, {token})
         reads, copied = worker.progress(cache, "cuda", lambda tensor, key: None)
         admission.loader.complete(reads, copied)
-        assert not cache and not admission.loader.metadata()[0]
+        assert not cache and not admission.loader.metadata()
         event.finished.set()
         reads, copied = worker.progress(cache, "cuda", lambda tensor, key: None)
         admission.loader.complete(reads, copied)
@@ -2440,8 +2485,7 @@ def test_batched_store_get_and_h2d_reuse_one_cpu_picture_range(
             "other", {"x": TensorSpec((30, 2), "torch.float32", 240)}
         )
         assert not admission.manager.can_allocate(other, 0, 32, 0)
-        starts, releases = admission.loader.metadata()
-        worker.release(releases)
+        starts = admission.loader.metadata()
         token, spec = next(iter(starts.items()))
         assert spec.identifier == "B2" and spec.offset == 0
         event.finished.clear()
@@ -2465,7 +2509,7 @@ def test_batched_store_get_and_h2d_reuse_one_cpu_picture_range(
             admission.loader.complete(reads, copied)
             assert torch.equal(cache["B2"], expected + 10)
         assert admission.manager.num_freeable_slots == 32
-        assert not admission.loader.metadata()[0]
+        assert not admission.loader.metadata()
     finally:
         event.finished.set()
         worker.shutdown()
@@ -2475,7 +2519,7 @@ def test_batched_store_get_and_h2d_reuse_one_cpu_picture_range(
 def test_batched_store_miss_removes_empty_allocation_before_siblings_finish():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("B", dict.fromkeys(("B1", "B2"), SPEC))
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     admission.loader.complete(dict.fromkeys(starts, False), set())
     request = admission.requests["B"]
     assert admission.manager.get_cached_num_encoder_embeds(request, 0) is None
@@ -2490,12 +2534,12 @@ def test_batched_store_miss_removes_empty_allocation_before_siblings_finish():
 def test_batched_store_shared_queued_picture_survives_owner_cancellation():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("B", dict.fromkeys(("B1", "B2"), SPEC))
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     assert not admission.ensure("C", {"B2": SPEC})
     assert admission.manager.num_free_slots == 28
     admission.request_finished("B")
     admission.loader.complete({}, set(starts))
-    following, _ = admission.loader.metadata()
+    following = admission.loader.metadata()
     assert [spec.identifier for spec in following.values()] == ["B2"]
     assert not admission.ensure("C", {"B2": SPEC})
     admission.loader.complete({}, set(following))
@@ -2524,16 +2568,16 @@ def test_batched_store_existing_hit_stays_pinned_until_group_finishes():
 def test_batched_store_reset_drops_queued_old_tokens():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("B", dict.fromkeys(("B1", "B2"), SPEC))
-    old, _ = admission.loader.metadata()
+    old = admission.loader.metadata()
     assert len(old) == 1
     admission.reset()
     assert not admission.ensure("B", dict.fromkeys(("B1", "B2"), SPEC))
-    new, _ = admission.loader.metadata()
+    new = admission.loader.metadata()
     assert len(new) == 1 and set(old).isdisjoint(new)
     admission.loader.complete({}, set(old))
     assert admission.loader.pending("B1") and admission.loader.pending("B2")
     assert admission.manager.num_free_slots == 28
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
 
 
 @pytest.mark.parametrize("buffer_bytes", [40, 80])
@@ -2548,7 +2592,7 @@ def test_merged_store_reads_keep_request_order_and_batch_by_receive_capacity(
     assert not admission.ensure("R2", dict.fromkeys("bc", SPEC))
     order: list[str] = []
     while admission.loader.pending("d"):
-        starts, _ = admission.loader.metadata()
+        starts = admission.loader.metadata()
         assert starts
         order.extend(spec.identifier for spec in starts.values())
         assert len(starts) <= buffer_bytes // 40
@@ -2563,7 +2607,7 @@ def test_merged_store_group_protects_successes_until_shared_dependencies_finish(
     admission = _read_admission()
     assert not admission.ensure("R1", {"a": SPEC})
     assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     tokens = {spec.identifier: token for token, spec in starts.items()}
     assert set(tokens) == {"a", "b"}
     admission.loader.complete({}, {tokens[first]})
@@ -2581,17 +2625,17 @@ def test_merged_store_group_protects_successes_until_shared_dependencies_finish(
 def test_batched_store_shared_miss_rolls_back_without_waiting_for_new_picture():
     admission = _read_admission(buffer_bytes=40)
     assert not admission.ensure("B", {"B1": SPEC})
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     assert not admission.ensure("C", {"B1": SPEC, "C1": SPEC})
     assert admission.manager.num_free_slots == 28
-    assert not admission.loader.metadata()[0]
+    assert not admission.loader.metadata()
     admission.loader.complete(dict.fromkeys(starts, False), set())
     assert admission.manager.num_free_slots == 30
     assert (
         admission.manager.get_cached_num_encoder_embeds(admission.requests["C"], 0)
         is None
     )
-    following, _ = admission.loader.metadata()
+    following = admission.loader.metadata()
     assert [spec.identifier for spec in following.values()] == ["C1"]
     admission.loader.complete({}, set(following))
     assert admission.ensure("C", {"B1": SPEC, "C1": SPEC})
@@ -2605,7 +2649,7 @@ def test_merged_store_cancellation_releases_groups_after_last_io(cancel, dispatc
     admission = _read_admission()
     assert not admission.ensure("R1", {"a": SPEC})
     assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
-    starts = admission.loader.metadata()[0] if dispatch else {}
+    starts = admission.loader.metadata() if dispatch else {}
     if cancel in ("owner", "both"):
         admission.request_finished("R1")
     if cancel in ("dependent", "both"):
@@ -2614,7 +2658,7 @@ def test_merged_store_cancellation_releases_groups_after_last_io(cancel, dispatc
         assert admission.manager.num_freeable_slots == 28
         admission.loader.complete({}, set(starts))
     else:
-        remaining, _ = admission.loader.metadata()
+        remaining = admission.loader.metadata()
         identifiers = [spec.identifier for spec in remaining.values()]
         assert identifiers == (
             list("ab") if cancel == "owner" else ["a"] if cancel == "dependent" else []
@@ -2622,6 +2666,65 @@ def test_merged_store_cancellation_releases_groups_after_last_io(cancel, dispatc
         admission.loader.complete({}, set(remaining))
     assert admission.manager.num_freeable_slots == 32
     assert not admission.manager.request_cached_ids
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+@pytest.mark.parametrize("outcome", ["success", "miss", "cancel"])
+def test_all_shared_store_group_holds_outputs_until_its_dependencies_finish(
+    first, outcome
+):
+    admission = _read_admission()
+    assert not admission.ensure("R1", {"a": SPEC})
+    assert not admission.ensure("R2", {"b": SPEC})
+    assert not admission.ensure("R3", dict.fromkeys("ab", SPEC))
+    assert not admission.ensure("R3", dict.fromkeys("ab", SPEC))
+    assert admission.manager.num_free_slots == 28
+    starts = admission.loader.metadata()
+    tokens = {spec.identifier: token for token, spec in starts.items()}
+    assert set(tokens) == {"a", "b"}
+    admission.request_finished("R1")
+    admission.request_finished("R2")
+    admission.loader.complete({}, {tokens[first]})
+    assert admission.manager.num_freeable_slots == 28
+    assert not admission.ensure("R3", dict.fromkeys("ab", SPEC))
+    other = "b" if first == "a" else "a"
+    if outcome == "cancel":
+        admission.request_finished("R3")
+        assert admission.manager.num_freeable_slots == 30
+    if outcome == "miss":
+        admission.loader.complete({tokens[other]: False}, set())
+    else:
+        admission.loader.complete({}, {tokens[other]})
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+
+
+def test_oversized_shared_store_group_does_not_hold_ab_while_waiting_for_c():
+    # The cache fits two images; R3 needs three. Reject its whole load group.
+    image = TensorSpec((16, 2), "torch.float32", 128)
+    admission = _read_admission(buffer_bytes=304)
+    assert not admission.ensure("R1", {"a": image})
+    assert not admission.ensure("R2", {"b": image})
+    assert not admission.ensure("R3", dict.fromkeys("abc", image))
+    assert admission.manager.num_free_slots == 0
+    starts = admission.loader.metadata()
+    tokens = {spec.identifier: token for token, spec in starts.items()}
+    assert set(tokens) == {"a", "b"}
+    admission.loader.complete({}, {tokens["a"]})
+    assert admission.manager.num_freeable_slots == 16
+    assert not admission.ensure("R3", {"b": image, "c": image})
+    assert admission.manager.num_freeable_slots == 16
+    admission.loader.complete({}, {tokens["b"]})
+    assert admission.manager.num_freeable_slots == 32
+    assert not admission.manager.request_cached_ids
+    assert admission.ensure("R3", {"c": image})
+    assert not admission.loader.metadata()
+    # Normal encoding can reclaim a completed image for c.
+    request = admission.requests["R3"]
+    assert admission.manager.can_allocate(request, 2, 32, 0)
+    admission.manager.allocate(request, 2)
+    admission.manager.free(request)
+    assert admission.manager.num_freeable_slots == 32
 
 
 def test_merged_store_capacity_rejection_does_not_pin_partial_dependencies():
@@ -2632,7 +2735,7 @@ def test_merged_store_capacity_rejection_does_not_pin_partial_dependencies():
     assert not admission.ensure("R1", {"a": SPEC})
     assert not admission.ensure("R2", {"a": SPEC, "large": large})
     assert admission.manager.num_free_slots == 30
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     assert [spec.identifier for spec in starts.values()] == ["a"]
     admission.loader.complete(dict.fromkeys(starts, False), set())
     assert admission.manager.num_free_slots == 32
@@ -2708,7 +2811,7 @@ def test_merged_store_failure_releases_only_its_own_reservation(failed):
     admission = _read_admission()
     assert not admission.ensure("R1", {"a": SPEC})
     assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     tokens = {spec.identifier: token for token, spec in starts.items()}
     assert set(tokens) == {"a", "b"}
     admission.loader.complete({tokens[failed]: False}, set())
@@ -2728,7 +2831,7 @@ def test_merged_store_failure_releases_only_its_own_reservation(failed):
     assert admission.manager.take_events() == [ECStored([succeeded], "GPU")]
     # A new request can reuse the failed key without a stale group reference.
     assert not admission.ensure("R3", {failed: SPEC})
-    following, _ = admission.loader.metadata()
+    following = admission.loader.metadata()
     admission.loader.complete({}, set(following))
     assert admission.manager.num_freeable_slots == 32
     assert not admission.manager.request_cached_ids
@@ -2738,7 +2841,7 @@ def test_cancelled_sharer_releases_completed_sibling_without_waiting_for_owner()
     admission = _read_admission()
     assert not admission.ensure("R1", {"a": SPEC})
     assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
-    starts, _ = admission.loader.metadata()
+    starts = admission.loader.metadata()
     tokens = {spec.identifier: token for token, spec in starts.items()}
     admission.loader.complete({}, {tokens["b"]})
     assert admission.manager.num_freeable_slots == 28
@@ -2754,12 +2857,12 @@ def test_merged_store_reset_ignores_completions_from_discarded_groups():
     admission = _read_admission()
     assert not admission.ensure("R1", {"a": SPEC})
     assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
-    old, _ = admission.loader.metadata()
+    old = admission.loader.metadata()
     admission.reset()
     assert admission.manager.take_events() == [AllECCleared()]
     assert not admission.ensure("R1", {"a": SPEC})
     assert not admission.ensure("R2", dict.fromkeys("ab", SPEC))
-    current, _ = admission.loader.metadata()
+    current = admission.loader.metadata()
     assert set(old).isdisjoint(current)
     admission.loader.complete(dict.fromkeys(old, False), set(old))
     assert admission.manager.num_free_slots == 28
