@@ -74,11 +74,6 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
 `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
 constraints described above.
 
-For full-attention models with learned attention sinks, FlashAttention 3 includes
-the sink contribution once when combining DCP attention partitions, including
-chunked prefill and decode. Other DCP restrictions, such as backend support for
-sliding-window attention, still apply.
-
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).
