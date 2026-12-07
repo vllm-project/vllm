@@ -3792,6 +3792,61 @@ def test_zero_layer_last_pp_stage_with_draft_layers(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
+    "store_config",
+    [{}, {"store_pp_size": 2}, {"store_pp_size": 2, "store_tp_size": 2}],
+)
+def test_cross_partition_shared_keys_hold_same_layers_with_draft(
+    pp_stage_layouts, monkeypatch, store_config
+):
+    """Partitions with co-located draft layers ('4,4') and a 0-layer draft stage
+    ('4,4,0') never emit the same key for different layer lists."""
+
+    def layers_by_key(
+        partition: str, draft_layers: tuple[str, ...] = ()
+    ) -> dict[str, tuple[str, ...]]:
+        pp_size = len(partition.split(","))
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+        result: dict[str, tuple[str, ...]] = {}
+        for rank in range(pp_size):
+            (layout,) = pp_stage_layouts(
+                pp_size, rank, store_config, num_layers=8, draft_layers=draft_layers
+            )
+            store_tp = getattr(layout, "store_tp_size", 1)
+            by_range: dict[int, list[tuple[int, str]]] = {}
+            for name, (range_idx, pos) in layout.range_objects.layers.items():
+                by_range.setdefault(range_idx, []).append((pos, name))
+            for shard in layout.local_shard_ids:
+                key = layout.key_for(shard, BlockHash(b"h"))
+                assert key not in result
+                result[key] = tuple(
+                    name for _, name in sorted(by_range[shard // store_tp])
+                )
+        return result
+
+    draft = tuple(f"draft_model.model.layers.{i}.self_attn.attn" for i in range(2))
+    p_44_draft = layers_by_key("4,4", draft)
+    p_440_draft = layers_by_key("4,4,0", draft)
+    variants = [
+        p_44_draft,
+        p_440_draft,
+        layers_by_key("4,4"),
+        layers_by_key("4,4", draft[:1]),
+    ]
+    if "store_pp_size" in store_config:
+        assert layers_by_key("8", draft) == p_44_draft
+        assert layers_by_key("8,0", draft) == p_440_draft
+
+    seen: dict[str, tuple[str, ...]] = {}
+    for mapping in variants:
+        for key, layers in mapping.items():
+            assert seen.setdefault(key, layers) == layers
+
+    shared = p_44_draft.keys() & p_440_draft.keys()
+    assert shared and all("@layers:0-4@" in key for key in shared)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
     ("partition", "extra_config"),
     [("0,4,4", {}), ("4,0,4", {}), ("4,4,0", {"store_pp_size": 2})],
 )

@@ -193,7 +193,8 @@ def _group_range_objects(
     Draft layers belong to the last range. Within an object, layers are
     ordered by KV cache spec in order of first appearance, then in group
     order. `range_namespace` maps a range's layer specs to its namespace; by
-    default every range uses `metadata`'s.
+    default every range uses `metadata`'s, suffixed with `@draft:<count>`
+    when the range contains draft layers.
     """
     if layer_ranges is None:
         return None
@@ -214,15 +215,17 @@ def _group_range_objects(
         names = list(itertools.chain.from_iterable(range_layers[range_index].values()))
         for name in names:
             layers[name] = (len(range_metadata), len(layers))
+        if range_namespace is not None:
+            namespace = range_namespace([specs[name] for name in names])
+        elif num_draft := sum(name in draft_layers for name in names):
+            namespace = f"{metadata.store_namespace}@draft:{num_draft}"
+        else:
+            namespace = metadata.store_namespace
         range_metadata.append(
             replace(
                 metadata,
                 layer_range=layer_ranges[range_index],
-                store_namespace=(
-                    range_namespace([specs[name] for name in names])
-                    if range_namespace is not None
-                    else metadata.store_namespace
-                ),
+                store_namespace=namespace,
             )
         )
     return LayerRangeObjects(tuple(range_metadata), layers)
