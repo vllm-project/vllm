@@ -3700,6 +3700,38 @@ def test_spec_decode_padding_first_decode_step():
     assert out.scheduled_spec_decode_tokens[r2.request_id] == [-1] * num_spec
 
 
+@pytest.mark.parametrize("padding", [True, False])
+def test_spec_decode_padding_can_be_turned_off(padding: bool):
+    """With `spec_decode_padding=False`, a request whose prompt is a prefix-cache
+    hit up to its last token is scheduled as that one token, with no
+    placeholder drafts, as an engine that never verifies drafts needs."""
+    num_spec = 1
+    scheduler = create_scheduler(
+        num_speculative_tokens=num_spec,
+        enable_prefix_caching=True,
+        block_size=16,
+        spec_decode_padding=padding,
+    )
+    # Two identical 33-token prompts: 2 full blocks (32 tokens) get cached, so
+    # the second request has one prompt token left.
+    r1, r2 = create_requests(
+        num_requests=2, num_tokens=33, same_prompt=True, max_tokens=1
+    )
+    scheduler.add_request(r1)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens[r1.request_id] == 33
+    _model_output(scheduler, out, [[100]])
+
+    scheduler.add_request(r2)
+    out = scheduler.schedule()
+    if padding:
+        assert out.num_scheduled_tokens[r2.request_id] == 1 + num_spec
+        assert out.scheduled_spec_decode_tokens[r2.request_id] == [-1] * num_spec
+    else:
+        assert out.num_scheduled_tokens[r2.request_id] == 1
+        assert r2.request_id not in out.scheduled_spec_decode_tokens
+
+
 def test_spec_decode_padding_resumed_request_without_running_requests():
     """Pad a synchronously resumed request even without local running work."""
     num_spec = 3

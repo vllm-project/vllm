@@ -296,6 +296,17 @@ class SchedulerConfig:
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
+    spec_decode_padding: bool = True
+    """With speculative decoding, pad a waiting request that has one token left
+    to compute (after a prefix-cache or KV-connector hit) to
+    `1 + num_speculative_tokens` rows with placeholder drafts, so the step keeps
+    the uniform decode shape that full CUDA graphs need.
+
+    Set to False on an engine that never verifies drafts, such as a
+    disaggregated prefill instance that runs its drafter only to fill the draft
+    KV cache for its decode peer. The request is then scheduled as its one
+    remaining token, as an ordinary last prefill chunk."""
+
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
@@ -386,6 +397,7 @@ class SchedulerConfig:
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
             "scheduler_reserve_full_isl",
+            "spec_decode_padding",
             "watermark",
             "prefill_schedule_interval",
             "enable_prefill_hold",
