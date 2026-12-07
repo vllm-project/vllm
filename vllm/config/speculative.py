@@ -501,6 +501,10 @@ class SpeculativeConfig:
     """Quantization method that was used to quantize the draft model weights.
     If `None`, we assume the model weights are not quantized. Note that it only
     takes effect when using the draft model-based speculative method."""
+    quantization_config: dict[str, Any] | None = None
+    """`--quantization-config` for the draft model, e.g. online quantization
+    `targets` for a separate BF16 drafter. When `None`, an MTP draft inherits
+    the target's config and other drafts use none."""
     moe_backend: MoEBackend | None = None
     """MoE backend to use for the draft model. When `None`, the draft model
     inherits the target model's `--moe-backend` setting. Useful when the
@@ -741,6 +745,7 @@ class SpeculativeConfig:
             "draft_tensor_parallel_size",
             "tensor_parallel_size",
             "quantization",
+            "quantization_config",
             "moe_backend",
             "attention_backend",
             "kv_cache_dtype",
