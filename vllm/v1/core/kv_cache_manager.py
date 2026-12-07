@@ -964,13 +964,13 @@ class KVCacheManager:
             if not isinstance(mgr, MambaManager):
                 continue
             pending = mgr.take_pending_prefill_checkpoints()
+            retained_blocks.extend(mgr.take_step_retained_checkpoints(pending))
             if not pending:
                 continue
             checkpoints[group_id] = {
                 req_id: (offset, block.block_id)
                 for req_id, (offset, block) in pending.items()
             }
-            retained_blocks.extend(block for _, block in pending.values())
         return checkpoints, retained_blocks
 
     def take_boundary_state_offloads(

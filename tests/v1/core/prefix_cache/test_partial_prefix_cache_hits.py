@@ -596,8 +596,9 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     assert new_blocks is not None
     ckpts, retained = manager.take_mamba_prefill_checkpoints()
     offset, checkpoint_block_id = ckpts[1][request.request_id]
-    [checkpoint_block] = retained
-    assert checkpoint_block.block_id == checkpoint_block_id
+    # The running request holds its latest checkpoint; nothing is step-retained.
+    assert retained == []
+    checkpoint_block = manager.block_pool.blocks[checkpoint_block_id]
     assert offset == 112
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[2].is_null

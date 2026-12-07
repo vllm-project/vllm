@@ -1906,8 +1906,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
+            # One more block for the request's held latest prompt checkpoint.
             return (
-                2
+                3
                 + decode_hold
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
@@ -1959,6 +1960,14 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Per running request, its latest reusable prompt checkpoint as
+        # `(num_tokens, block, table_idx)`; `table_idx` is None for a
+        # detached checkpoint. The request's own reference keeps it out of
+        # the free queue until a newer one supersedes it or it is freed.
+        self._held_checkpoints: dict[str, tuple[int, KVCacheBlock, int | None]] = {}
+        # Superseded detached checkpoints, released with this step's
+        # step-retained blocks.
+        self._released_checkpoints: list[KVCacheBlock] = []
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2003,6 +2012,9 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_hit[request_id] = get_block_hash(
                 new_computed_blocks[-1].block_hash
             )
+            if self.prefix_caching:
+                blocks = self.req_to_blocks[request_id]
+                self._hold_checkpoint(request_id, blocks[-1], len(blocks) - 1)
 
     @classmethod
     def find_longest_cache_hit(
@@ -2134,15 +2146,17 @@ class MambaManager(SingleTypeKVCacheManager):
             return
         freed: list[KVCacheBlock] = []
         resume_idx = self._decode_resume_blocks.get(request_id)
+        held_idx = self._held_checkpoint_idx(request_id)
         # Mamba prefill leaves null gaps between states awaiting retirement.
         for i in range(last_block - 1, first_block - 1, -1):
-            if i == resume_idx or blocks[i].is_null:
+            if i in (resume_idx, held_idx) or blocks[i].is_null:
                 continue
             freed.append(blocks[i])
             blocks[i] = self._null_block
         if freed:
             self.block_pool.free_blocks(freed)
         # Keep a held pin inside the range so it is retired once superseded.
+        # A held checkpoint is freed by `_hold_checkpoint` once superseded.
         self._num_retired_blocks[request_id] = (
             resume_idx
             if resume_idx is not None and first_block <= resume_idx < last_block
@@ -2182,7 +2196,11 @@ class MambaManager(SingleTypeKVCacheManager):
             # with a null block.
             if (
                 last_state_block_idx is not None
-                and last_state_block_idx != self._decode_resume_blocks.get(request_id)
+                and last_state_block_idx
+                not in (
+                    self._decode_resume_blocks.get(request_id),
+                    self._held_checkpoint_idx(request_id),
+                )
                 and last_state_block_idx
                 < cdiv(processed_computed_tokens, self.block_size) - 1
             ):
@@ -2511,6 +2529,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 is not None
             ):
                 self._record_cached_boundary(request.request_id, block)
+                self._hold_checkpoint(request.request_id, block, None)
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
         return (offset, block)
 
@@ -2521,6 +2540,20 @@ class MambaManager(SingleTypeKVCacheManager):
         pending = self._pending_prefill_checkpoints
         self._pending_prefill_checkpoints = {}
         return pending
+
+    def take_step_retained_checkpoints(
+        self, pending: dict[str, tuple[int, KVCacheBlock]]
+    ) -> list[KVCacheBlock]:
+        """Blocks to release once this step has run: the drained detached
+        checkpoints the requests do not hold, and the superseded ones."""
+        retained = [
+            block
+            for req_id, (_, block) in pending.items()
+            if not self._is_held(req_id, block)
+        ]
+        retained.extend(self._released_checkpoints)
+        self._released_checkpoints = []
+        return retained
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         cached = super().estimate_cached_tokens(request_id)
@@ -2561,7 +2594,18 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        held_detached: list[KVCacheBlock] = []
         if self.prefix_caching:
+            held = self._held_checkpoints.pop(request_id, None)
+            pending = self._pending_prefill_checkpoints.get(request_id)
+            # A held detached checkpoint goes back with the request's blocks,
+            # unless it is still pending and rolled back below.
+            if (
+                held is not None
+                and held[2] is None
+                and (pending is None or pending[1] is not held[1])
+            ):
+                held_detached.append(held[1])
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
@@ -2587,7 +2631,9 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        # Ahead of the table blocks: it holds the earliest state, so the
+        # reverse-order free releases it last.
+        return held_detached + super().pop_blocks_for_free(request_id)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -2603,6 +2649,52 @@ class MambaManager(SingleTypeKVCacheManager):
         self._pending_boundary_state_offloads.append(
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
         )
+
+    def _held_checkpoint_idx(self, request_id: str) -> int | None:
+        held = self._held_checkpoints.get(request_id)
+        return None if held is None else held[2]
+
+    def _is_held(self, request_id: str, block: KVCacheBlock) -> bool:
+        held = self._held_checkpoints.get(request_id)
+        return held is not None and held[1] is block
+
+    def _hold_checkpoint(
+        self, request_id: str, block: KVCacheBlock, table_idx: int | None
+    ) -> None:
+        """Hold `block` (table slot `table_idx`, or detached if None) as the
+        request's latest reusable checkpoint and release the one it
+        supersedes. A table slot qualifies only if it holds the state at its
+        own block end (not a sub-block partial tail that a later CoW moves)."""
+        num_tokens = block.block_hash_num_tokens
+        if (
+            block.is_null
+            or num_tokens is None
+            or (
+                table_idx is not None
+                and num_tokens != (table_idx + 1) * self.block_size
+            )
+        ):
+            return
+        held = self._held_checkpoints.get(request_id)
+        if held is not None and held[0] >= num_tokens:
+            return
+        self._held_checkpoints[request_id] = (num_tokens, block, table_idx)
+        if held is None:
+            return
+        _, old_block, old_idx = held
+        if old_idx is None:
+            # Free it after this step, like an unheld detached checkpoint. A
+            # still-pending one is already released with this step's pending.
+            pending = self._pending_prefill_checkpoints.get(request_id)
+            if pending is None or pending[1] is not old_block:
+                self._released_checkpoints.append(old_block)
+        elif old_idx < self._num_retired_blocks.get(request_id, 0):
+            # Retirement already passed the slot; the next
+            # `remove_skipped_blocks` frees it otherwise.
+            blocks = self.req_to_blocks[request_id]
+            if blocks[old_idx] is old_block:
+                self.block_pool.free_blocks([old_block])
+                blocks[old_idx] = self._null_block
 
     def cache_blocks(
         self,
@@ -2638,6 +2730,18 @@ class MambaManager(SingleTypeKVCacheManager):
                     self._record_cached_boundary(request.request_id, block)
                 else:
                     self.cached_blocks_this_step.add(block.block_hash)
+        if self.prefix_caching:
+            # Hold the newest prompt state this step cached in the table.
+            blocks = self.req_to_blocks[request.request_id]
+            for idx in range(
+                min(cdiv(num_tokens, self.block_size), len(blocks)) - 1,
+                num_cached_blocks_before - 1,
+                -1,
+            ):
+                if blocks[idx].block_hash_num_tokens is not None:
+                    if blocks[idx].block_hash_num_tokens <= request.num_prompt_tokens:
+                        self._hold_checkpoint(request.request_id, blocks[idx], idx)
+                    break
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2759,6 +2863,9 @@ class MambaManager(SingleTypeKVCacheManager):
     def new_step_starts(self) -> None:
         self.cached_blocks_this_step.clear()
         if self._pending_prefill_checkpoints:
+            for req_id, (_, blk) in self._pending_prefill_checkpoints.items():
+                if self._is_held(req_id, blk):
+                    del self._held_checkpoints[req_id]
             self.block_pool.free_blocks(
                 [blk for _, blk in self._pending_prefill_checkpoints.values()]
             )
