@@ -556,10 +556,12 @@ def _run_flashinfer_autotune_dummy_runs(
             max_tuning_tokens
         )
         logger.info(
-            "Running FlashInfer autotune with %d tokens and token buckets %s.",
+            "Running FlashInfer autotune with %d tokens and %d token buckets %s.",
             num_tokens,
+            len(tuning_buckets),
             tuning_buckets,
         )
+        pass_start = time.perf_counter()
         # Round M up to match serving-time bucket selection for non-bucket M.
         # See https://github.com/flashinfer-ai/flashinfer/issues/5450
         with fi_utils.autotune(tuning_buckets=tuning_buckets, round_up=True):
@@ -571,6 +573,11 @@ def _run_flashinfer_autotune_dummy_runs(
                 **dummy_run_kwargs,
             )
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
+        logger.info(
+            "FlashInfer autotune pass with %d tokens finished in %.2f s.",
+            num_tokens,
+            time.perf_counter() - pass_start,
+        )
 
 
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
@@ -692,6 +699,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
 
     group = tune_group.cpu_group if tune_group.world_size > 1 else None
     set_autotune_process_group(group)
+    autotune_start = time.perf_counter()
     try:
         with torch.inference_mode(), autotune_context:
             hisparse_enabled = (
@@ -719,3 +727,8 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
             world.barrier()
     elif tuner._dirty:
         tuner.save_configs(str(cache_path))
+
+    logger.info_once(
+        "FlashInfer autotuning finished in %.2f s.",
+        time.perf_counter() - autotune_start,
+    )
