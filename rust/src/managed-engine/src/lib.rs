@@ -3,7 +3,6 @@
 
 pub mod cli;
 pub mod data_parallel;
-mod direct_launch;
 mod process;
 
 pub use process::{ManagedEngineConfig, ManagedEngineHandle, allocate_handshake_port};

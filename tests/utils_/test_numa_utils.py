@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-import socket
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
@@ -667,10 +666,12 @@ def _patch_auto_numa(
 
 def test_direct_launch_leaves_automatic_binding_to_manager(monkeypatch):
     from vllm.config import VllmConfig
-    from vllm.entrypoints.cli.direct_engine import _POLICY_FD_ENV, try_run_direct_engine
+    from vllm.entrypoints.cli import serve
     from vllm.entrypoints.common.cli_args import make_arg_parser
     from vllm.utils.argparse_utils import FlexibleArgumentParser
-    from vllm.v1.executor import UniProcExecutor
+
+    class ManagedLaunch(Exception):
+        pass
 
     _patch_auto_numa(monkeypatch, "spawn", lambda: [0])
     monkeypatch.setattr(numa_utils.subprocess, "run", _fake_numactl_run([]))
@@ -678,11 +679,20 @@ def test_direct_launch_leaves_automatic_binding_to_manager(monkeypatch):
         parallel_config=ParallelConfig(distributed_executor_backend="uni")
     )
     args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
+    args.api_server_count = 0
+    engine_args = serve.vllm.AsyncEngineArgs.from_cli_args(args)
+    monkeypatch.setattr(
+        serve.vllm.AsyncEngineArgs, "from_cli_args", lambda args: engine_args
+    )
+    monkeypatch.setattr(engine_args, "create_engine_config", lambda **kwargs: config)
+    monkeypatch.setattr(serve.signal, "signal", lambda *args: None)
 
-    reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
-    with reader, writer:
-        monkeypatch.setenv(_POLICY_FD_ENV, str(writer.detach()))
-        assert not try_run_direct_engine(args, config, UniProcExecutor, "unused", False)
+    def select_manager(**kwargs):
+        raise ManagedLaunch
+
+    monkeypatch.setattr(serve, "CoreEngineProcManager", select_manager)
+    with pytest.raises(ManagedLaunch):
+        serve.run_headless(args)
 
     assert config.parallel_config.numa_bind is True
     assert config.parallel_config.numa_bind_nodes == [0]
