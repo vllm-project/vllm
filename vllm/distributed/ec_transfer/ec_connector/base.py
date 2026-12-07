@@ -287,15 +287,19 @@ class ECConnectorBase(ABC):
         """
         pass
 
-    def reserve_cache_for_publication(
+    def get_cache_publication_rows(
         self, request: "Request", input_id: int
     ) -> int | None:
-        """Return the row count of a reserved or incompatible cache entry.
+        """Return the row count of a ready or incompatible publication entry.
 
-        A matching, ready entry is reserved without loading it. An incompatible
-        entry is reported without reserving it so the scheduler can reject it.
-        Return None when neither applies.
+        This lookup does not acquire a pin. Return None when neither applies.
         """
+        return None
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        """Reserve publication entries used in the committed token range."""
         return None
 
     def ensure_cache_available(

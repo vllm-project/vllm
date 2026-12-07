@@ -9351,6 +9351,172 @@ def test_ec_encoder_producer_omits_descriptor_for_incompatible_cpu_entry(monkeyp
         connector.shutdown()
 
 
+@pytest.mark.parametrize("split_request", [False, True])
+def test_ec_encoder_producer_keeps_row_identity_after_pin_reclamation(
+    monkeypatch, split_request
+):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    uuid = "reused"
+    if split_request:
+        scheduler.scheduler_config.long_prefill_token_threshold = 2
+        (old,) = create_requests(
+            num_requests=1,
+            num_tokens=4,
+            req_ids=["old"],
+            mm_hashes_list=[[uuid, uuid]],
+            mm_positions=[
+                [
+                    PlaceholderRange(
+                        offset=0, length=2, is_embed=torch.tensor([True, False])
+                    ),
+                    PlaceholderRange(offset=2, length=2),
+                ]
+            ],
+        )
+        incompatible = old
+    else:
+        old = _create_mm_request_with_embedding_positions("old", uuid, [True])
+        incompatible = _create_mm_request_with_embedding_positions(
+            "incompatible", uuid, [True, True]
+        )
+    cold = _create_mm_request_with_embedding_positions("cold", "cold", [True, True])
+    try:
+        _seed_ec_publication_entry(connector, old)
+        scheduler.add_request(old)
+        scheduler.add_request(cold)
+        first = scheduler.schedule()
+        assert first.scheduled_encoder_inputs == {"cold": [0]}
+        assert first.ec_connector_metadata.saves.keys() == {"cold"}
+        state = connector.connector_scheduler
+        assert state._cache.get(uuid) is None
+        assert not state._publication_pins
+        _complete_ec_saves(connector, "cold")
+
+        if not split_request:
+            scheduler.add_request(incompatible)
+        second = scheduler.schedule()
+        assert incompatible.request_id in scheduler.encoder_cache_mismatch_reqs
+        assert not second.scheduled_encoder_inputs
+        assert not second.ec_connector_metadata.saves
+        first_results = scheduler.update_from_output(
+            first, make_empty_encoder_model_runner_output(first)
+        )
+        second_results = scheduler.update_from_output(
+            second, make_empty_encoder_model_runner_output(second)
+        )
+        results = {
+            result.request_id: result
+            for outputs in (first_results, second_results)
+            for client in outputs.values()
+            for result in client.outputs
+        }
+        error = results[incompatible.request_id]
+        assert error.finish_reason == FinishReason.ERROR
+        assert not error.ec_transfer_params
+        if not split_request:
+            result = results[old.request_id]
+            assert "peer_host" not in result.ec_transfer_params[uuid]
+        assert not state._publication_rows
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_rejected_lookup_does_not_change_eviction(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    seed, valid, gpu_only, cold = create_requests(
+        num_requests=4,
+        num_tokens=8,
+        mm_hashes_list=[["a"], ["b"], ["d"], ["c"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 4,
+    )
+    (invalid,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        req_ids=["invalid"],
+        mm_hashes_list=[["a", "d"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=1), PlaceholderRange(offset=1, length=2)]
+        ],
+    )
+    try:
+        _seed_ec_publication_entry(connector, seed)
+        _seed_ec_publication_entry(connector, valid)
+        scheduler.encoder_cache_manager.allocate(gpu_only, 0)
+        for request in (valid, invalid, cold):
+            scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert invalid.request_id in scheduler.encoder_cache_mismatch_reqs
+        assert invalid.request_id not in output.num_scheduled_tokens
+        assert output.ec_connector_metadata.saves.keys() == {"c"}
+        state = connector.connector_scheduler
+        assert invalid.request_id not in state._publication_pins
+        assert state._cache.get("a") is None
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        results = {
+            result.request_id: result for result in outputs[valid.client_index].outputs
+        }
+        assert results[invalid.request_id].finish_reason == FinishReason.ERROR
+        assert results[valid.request_id].ec_transfer_params["b"]["peer_port"] > 0
+        assert not state._publication_pins
+        assert not state._publication_rows
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_reclaims_one_sufficient_publication_pin(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=3)
+    small = _create_mm_request_with_embedding_positions("small", "small", [True])
+    large = _create_mm_request_with_embedding_positions("large", "large", [True, True])
+    cold = _create_mm_request_with_embedding_positions("cold", "cold", [True, True])
+    try:
+        _seed_ec_publication_entry(connector, small)
+        _seed_ec_publication_entry(connector, large)
+        for request in (small, large, cold):
+            scheduler.add_request(request)
+        output = scheduler.schedule()
+        assert output.ec_connector_metadata.saves.keys() == {"cold"}
+        state = connector.connector_scheduler
+        assert state._publication_pins == {"small": {"small"}}
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        results = {
+            result.request_id: result for result in outputs[small.client_index].outputs
+        }
+        assert results["small"].ec_transfer_params["small"]["peer_port"] > 0
+        assert "peer_port" not in results["large"].ec_transfer_params["large"]
+        assert not state._publication_pins
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_waiting_retry_does_not_pin_until_admitted(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
+    request = _create_mm_request_with_embedding_positions("waiting", "cached", [True])
+    try:
+        _seed_ec_publication_entry(connector, request)
+        scheduler.add_request(request)
+        state = connector.connector_scheduler
+        with monkeypatch.context() as admission:
+            admission.setattr(
+                scheduler.kv_cache_manager, "allocate_slots", lambda *a, **kw: None
+            )
+            for _ in range(2):
+                assert not scheduler.schedule().num_scheduled_tokens
+                assert not state._publication_pins
+                assert not state._publication_rows
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens.keys() == {"waiting"}
+        assert state._publication_pins == {"waiting": {"cached"}}
+        scheduler.finish_requests("waiting", RequestStatus.FINISHED_ABORTED)
+        assert not state._publication_pins
+        assert not state._publication_rows
+    finally:
+        connector.shutdown()
+
+
 @pytest.mark.parametrize(
     "outcome", ["publish", "abort", "reset", "reset-with-pin", "reset-with-pin-publish"]
 )
@@ -9403,7 +9569,7 @@ def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
         if outcome.startswith("reset-with-pin"):
             scheduler.reset_encoder_cache()
             assert cache.get("cached") is None
-            assert not connector.reserve_cache_for_publication(cached, 0)
+            assert connector.get_cache_publication_rows(cached, 0) is None
         if outcome in ("abort", "reset-with-pin"):
             scheduler.finish_requests(repeat.request_id, RequestStatus.FINISHED_ABORTED)
         else:
@@ -9455,6 +9621,7 @@ def test_ec_encoder_producer_saves_same_uuid_before_reset_request_finishes(
         assert not old.is_finished()
 
         scheduler.reset_encoder_cache()
+        assert not connector.connector_scheduler._publication_rows
         scheduler.add_request(fresh)
         fresh_output = scheduler.schedule()
         assert fresh_output.scheduled_encoder_inputs == {fresh.request_id: [0]}

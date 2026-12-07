@@ -117,6 +117,8 @@ class ECCPUScheduler:
             and ec_config.ec_connector == "ECCPUConnector"
         )
         self._publication_pins: dict[str, set[str]] = {}
+        # Row counts remain authoritative if save pressure revokes a pin.
+        self._publication_rows: dict[str, tuple[int, set[str]]] = {}
         # NIXL fields default to None/empty so the gate-off path is untouched.
         self._data: Any = None
         # Set at teardown if the data transport may still write into the
@@ -254,26 +256,48 @@ class ECCPUScheduler:
         entry = self._cache.get(identifier)
         return entry is not None and entry.ready
 
-    def reserve_cache_for_publication(
+    def get_cache_publication_rows(
         self, request: "Request", input_id: int
     ) -> int | None:
         if not self._publication_reuse_enabled:
             return None
         feature = request.mm_features[input_id]
         mm_hash = feature.identifier
+        requested_rows = feature.mm_position.get_num_embeds()
+        claim = self._publication_rows.get(mm_hash)
+        if claim is not None and claim[0] != requested_rows:
+            return claim[0]
         entry = self._cache.get(mm_hash)
         if entry is None or entry.stale or entry.shape is None:
             return None
         num_embeds = entry.shape[0]
-        if num_embeds != feature.mm_position.get_num_embeds():
+        if entry.ready or num_embeds != requested_rows:
             return num_embeds
-        if not entry.ready:
-            return None
-        pins = self._publication_pins.setdefault(request.request_id, set())
-        if mm_hash not in pins:
-            self._cache.pin(mm_hash)
-            pins.add(mm_hash)
-        return num_embeds
+        return None
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        for input_id in input_ids:
+            feature = request.mm_features[input_id]
+            pos = feature.mm_position
+            first = max(0, start - pos.offset)
+            last = min(pos.length, end - pos.offset)
+            if first >= last:
+                continue
+            first_row, last_row = pos.get_embeds_indices_in_range(first, last)
+            if first_row == last_row:
+                continue
+            mm_hash = feature.identifier
+            claim = self._publication_rows.get(mm_hash)
+            if claim is None:
+                claim = (pos.get_num_embeds(), set())
+                self._publication_rows[mm_hash] = claim
+            claim[1].add(request.request_id)
+            pins = self._publication_pins.setdefault(request.request_id, set())
+            if mm_hash not in pins:
+                self._cache.pin(mm_hash)
+                pins.add(mm_hash)
 
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
@@ -779,6 +803,11 @@ class ECCPUScheduler:
     ) -> tuple[bool, "dict[str, Any] | None"]:
         for feature in request.mm_features:
             self._deferred_since.pop((request.request_id, feature.identifier), None)
+            claim = self._publication_rows.get(feature.identifier)
+            if claim is not None:
+                claim[1].discard(request.request_id)
+                if not claim[1]:
+                    del self._publication_rows[feature.identifier]
         if not (self._nixl_enabled and self._is_producer):
             return False, None
         if not request.mm_features:
@@ -844,10 +873,12 @@ class ECCPUScheduler:
             for mm_hash in pins:
                 self._cache.unpin(mm_hash)
         self._publication_pins.clear()
+        self._publication_rows.clear()
 
     def shutdown(self) -> None:
         self._pending_saves.clear()
         self._publication_pins.clear()
+        self._publication_rows.clear()
         self._republish_candidates.clear()
         self._pending_loads.clear()
         self._load_acks.clear()

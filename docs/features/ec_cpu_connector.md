@@ -104,7 +104,8 @@ existing entry without running the encoder or copying the embedding back to the
 GPU. The producer pins the entry through descriptor construction unless saving
 another embedding needs the space. This includes saves from the GPU encoder
 cache. If the entry is evicted, the producer leaves the original media available
-for the consumer. A remote READ is protected by its own grant.
+for the consumer. Its row count still applies to UUID validation for outstanding
+requests that reused the entry. A remote READ is protected by its own grant.
 
 An encoder-cache reset invalidates existing CPU entries and releases publication
 pins. In-flight transfers retain their blocks until completion. A fresh

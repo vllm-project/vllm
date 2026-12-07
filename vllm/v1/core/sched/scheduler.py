@@ -868,6 +868,9 @@ class Scheduler(SchedulerInterface):
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
+            publication_inputs: list[int] | None = (
+                [] if self.is_mm_encoder_only else None
+            )
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
                 (
@@ -882,6 +885,7 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens,
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
+                    publication_inputs=publication_inputs,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -1042,6 +1046,13 @@ class Scheduler(SchedulerInterface):
                 request.spec_token_ids = []
 
             # Encoder-related.
+            if publication_inputs and self.ec_connector is not None:
+                self.ec_connector.commit_cache_publication(
+                    request,
+                    publication_inputs,
+                    request.num_computed_tokens,
+                    request.num_computed_tokens + num_new_tokens,
+                )
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
@@ -1328,6 +1339,7 @@ class Scheduler(SchedulerInterface):
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
+                publication_inputs = [] if self.is_mm_encoder_only else None
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
@@ -1453,6 +1465,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            publication_inputs=publication_inputs,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -1669,6 +1682,13 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                 self._unreserve_parked(request)
                 # Encoder-related.
+                if publication_inputs and self.ec_connector is not None:
+                    self.ec_connector.commit_cache_publication(
+                        request,
+                        publication_inputs,
+                        num_computed_tokens,
+                        num_computed_tokens + num_new_tokens,
+                    )
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                     if iteration_details is not None:
@@ -2158,6 +2178,7 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
+        publication_inputs: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2313,9 +2334,9 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_start == curr_embeds_end:
                 continue
 
-            if self.is_mm_encoder_only and self.ec_connector is not None:
-                publication_num_embeds = (
-                    self.ec_connector.reserve_cache_for_publication(request, i)
+            if publication_inputs is not None and self.ec_connector is not None:
+                publication_num_embeds = self.ec_connector.get_cache_publication_rows(
+                    request, i
                 )
                 if publication_num_embeds is not None:
                     if self._reject_on_encoder_cache_embed_mismatch(
@@ -2326,6 +2347,7 @@ class Scheduler(SchedulerInterface):
                         num_encoder_embeds,
                     ):
                         return [], 0, encoder_compute_budget, [], []
+                    publication_inputs.append(i)
                     mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
                     continue
 

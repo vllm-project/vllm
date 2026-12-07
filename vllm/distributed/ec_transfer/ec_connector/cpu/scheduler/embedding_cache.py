@@ -158,14 +158,26 @@ class EmbeddingCache:
         """Find entries whose supplied pins can make a failed allocation fit."""
         with self._lock:
             needed = n_blocks - len(self._free_blocks) - self._evictable_block_count
+            eligible = [
+                (key, len(entry.block_ids))
+                for key, count in releasable.items()
+                if (entry := self._entries[key])._pin_count == count
+            ]
+            single = min(
+                ((key, size) for key, size in eligible if size >= needed),
+                key=lambda item: item[1],
+                default=None,
+            )
             keys: set[str] = set()
-            for key, count in releasable.items():
-                entry = self._entries[key]
-                if entry._pin_count == count:
-                    keys.add(key)
-                    needed -= len(entry.block_ids)
-                    if needed <= 0:
-                        return keys
+            reclaimed = 0
+            for key, size in eligible:
+                keys.add(key)
+                reclaimed += size
+                if reclaimed >= needed:
+                    # Prefer one victim when it also frees no more blocks.
+                    if single is not None and single[1] <= reclaimed:
+                        return {single[0]}
+                    return keys
             return set()
 
     def take_events(self) -> list[ECCacheEvent]:

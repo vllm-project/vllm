@@ -106,11 +106,19 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_cache_item(identifier)
 
-    def reserve_cache_for_publication(
+    def get_cache_publication_rows(
         self, request: "Request", input_id: int
     ) -> int | None:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.reserve_cache_for_publication(request, input_id)
+        return self.connector_scheduler.get_cache_publication_rows(request, input_id)
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.commit_cache_publication(
+            request, input_ids, start, end
+        )
 
     def ensure_cache_available(
         self,
