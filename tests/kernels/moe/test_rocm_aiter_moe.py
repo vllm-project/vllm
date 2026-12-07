@@ -742,6 +742,67 @@ def test_aiter_moe_a4w4_dsv4_is_opt_in(
         assert moe_config.use_mxfp4_w4a4_dsv4 is expected
 
 
+@pytest.mark.parametrize(
+    ("model_tag", "expected"),
+    [
+        ("backbone", True),  # the target model
+        ("self_decoder", True),  # a target submodule built under its own tag
+        ("dspark_head", False),  # the DeepSeek-V4.1 DSpark draft
+        ("eagle_head", False),  # MTP
+    ],
+)
+def test_aiter_moe_a4w4_dsv4_target_model_only(
+    model_tag: str, expected: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 quantizes the target model's MoE
+    activations to MXFP4, not a speculative draft model's (built under its
+    speculator's compilation model tag), which keeps the precision it ships
+    with."""
+    import contextlib
+    import types
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.compilation.backends import model_tag as current_tag
+    from vllm.compilation.backends import set_model_tag
+
+    _assert_aiter_supported()
+    if not rocm_aiter_ops.fused_moe_supports_quant_dtype_a():
+        pytest.skip("AITER build without fused_moe(quant_dtype_a=...)")
+
+    fake_vllm_config = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(model_type="deepseek_v41")
+        )
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setenv("VLLM_ROCM_USE_AITER", "1")
+        mp.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+        mp.setenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4", "1")
+        _reload_envs()
+        rocm_aiter_ops.refresh_env_variables()
+
+        with (
+            mock.patch(
+                "vllm.config.get_current_vllm_config_or_none",
+                return_value=fake_vllm_config,
+            ),
+            set_model_tag(model_tag)
+            if model_tag != current_tag
+            else contextlib.nullcontext(),
+        ):
+            moe_config = make_dummy_moe_config(
+                num_experts=4,
+                experts_per_token=2,
+                hidden_dim=256,
+                intermediate_size=512,
+                in_dtype=torch.bfloat16,
+            )
+
+        assert moe_config.use_mxfp4_w4a4_dsv4 is expected
+
+
 @pytest.mark.parametrize("model_type", ["deepseek_v4", "gpt_oss", None])
 def test_aiter_moe_a4w4_dsv4_rejects_unvalidated_model_type(
     model_type: str | None,

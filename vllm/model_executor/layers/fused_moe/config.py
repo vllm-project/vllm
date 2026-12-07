@@ -1347,6 +1347,21 @@ class FusedMoEParallelConfig:
 _AITER_MOE_A4W4_DSV4_VALIDATED_MODEL_TYPES = ("deepseek_v41", "deepseek_v41_text")
 
 
+# Compilation model tags the speculative decoding loaders build their draft
+# models under (vllm/v1/worker/gpu/spec_decode: eagle/utils.py for EAGLE and
+# MTP, dspark/utils.py, dflash/utils.py, standalone_ar/speculator.py).
+_SPECULATIVE_DRAFT_MODEL_TAGS = frozenset(
+    {"eagle_head", "dspark_head", "dflash_head", "draft_model"}
+)
+
+
+def _building_speculative_draft_model() -> bool:
+    """Whether the layers being built belong to a speculative draft model."""
+    from vllm.compilation import backends
+
+    return backends.model_tag in _SPECULATIVE_DRAFT_MODEL_TAGS
+
+
 # Adapted from pplx-kernels tests/all_to_all_utils.py
 @dataclass
 class FusedMoEConfig:
@@ -1424,9 +1439,10 @@ class FusedMoEConfig:
     # calibrated per-tensor scale of 1.0.
     qat_activation_key: QuantKey | None = None
     # Whether to force MXFP4 (a4w4) MoE activations for DeepSeek V4.1 on
-    # ROCm/AITER. Opt-in via VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1; rejected
-    # for any other model type. Resolved here, not in the forward path,
-    # because get_current_vllm_config() isn't set there.
+    # ROCm/AITER. Opt-in via VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1, for the
+    # target model only (not a speculative draft model); rejected for any
+    # other model type. Resolved here, not in the forward path, because
+    # get_current_vllm_config() isn't set there.
     use_mxfp4_w4a4_dsv4: bool = False
 
     def __post_init__(self):
@@ -1459,7 +1475,12 @@ class FusedMoEConfig:
                 rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
             )
 
-        if self.rocm_aiter_fmoe_enabled and envs.VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4:
+        if (
+            self.rocm_aiter_fmoe_enabled
+            and envs.VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4
+            # Draft models keep the activation precision they ship with.
+            and not _building_speculative_draft_model()
+        ):
             from vllm.config import get_current_vllm_config_or_none
 
             vllm_config = get_current_vllm_config_or_none()
