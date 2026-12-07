@@ -798,7 +798,7 @@ class DynamicVideoBackend(VideoBackend):
         backend: VideoDecoderBackend = "opencv",
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
-        return super().load_bytes(
+        frames, metadata = super().load_bytes(
             data,
             num_frames=num_frames,
             fps=fps,
@@ -807,6 +807,13 @@ class DynamicVideoBackend(VideoBackend):
             backend=backend,
             **kwargs,
         )
+        # HF's sample_frames pads to an even frame count. The processor pads
+        # longer odd-length videos itself but rejects a single frame, so
+        # repeat it here (the decoders drop repeated indices).
+        if len(frames) == 1:
+            charge_frame_copies(1, _frame_nbytes(frames))
+            frames = frames[[0, 0]]
+        return frames, metadata
 
 
 @VIDEO_LOADER_REGISTRY.register(
