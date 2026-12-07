@@ -6,10 +6,13 @@ from typing import Any
 
 from transformers import PreTrainedConfig
 
+from vllm.logger import init_logger
 from vllm.transformers_utils.configs.speculators.algos import (
     SUPPORTED_SPECULATORS_TYPES,
 )
 from vllm.transformers_utils.utils import without_trust_remote_code
+
+logger = init_logger(__name__)
 
 
 class SpeculatorsConfig(PreTrainedConfig):
@@ -70,8 +73,35 @@ class SpeculatorsConfig(PreTrainedConfig):
         # validate fields
         # TODO: @dsikka - use speculators pydantic model to validate
         cls.validate_speculators_config(config_dict=config_dict)
+        languages = cls.get_declared_languages(config_dict)
+        if languages is not None:
+            logger.info(
+                "Speculator declares training languages: %s. Acceptance may be "
+                "low for other output languages.",
+                ", ".join(languages),
+            )
         # Convert from speculators config -> format that can be ingested by vLLM
         return cls.build_vllm_speculative_config(config_dict=config_dict)
+
+    @classmethod
+    def get_declared_languages(cls, config_dict: dict[str, Any]) -> list[str] | None:
+        """Return the BCP 47 tags of the languages the draft was trained for,
+        or None if unset or malformed (metadata must not block loading)."""
+        languages = config_dict["speculators_config"].get("languages")
+        if languages is None:
+            return None
+        if (
+            not isinstance(languages, list)
+            or not languages
+            or not all(isinstance(lang, str) and lang for lang in languages)
+        ):
+            logger.warning(
+                "Ignoring speculators_config.languages=%r: expected a non-empty "
+                "list of language tags such as ['en', 'zh-Hans'].",
+                languages,
+            )
+            return None
+        return languages
 
     @classmethod
     def validate_speculators_config(cls, config_dict: dict[str, Any]) -> None:

@@ -56,3 +56,21 @@ def test_dspark_updater_maps_bonus_anchor_semantics() -> None:
 
     assert config["sample_from_anchor"] is False
     assert config["dspark_bonus_anchor"] is True
+
+
+@pytest.mark.parametrize(
+    ("languages", "expected"),
+    [
+        (["en", "zh-Hans"], ["en", "zh-Hans"]),
+        (None, None),
+        ("en", None),
+        ([], None),
+        (["en", ""], None),
+    ],
+)
+def test_declared_languages_are_read_and_malformed_values_ignored(
+    languages, expected
+) -> None:
+    spec_config = {} if languages is None else {"languages": languages}
+    config_dict = {"speculators_config": spec_config}
+    assert SpeculatorsConfig.get_declared_languages(config_dict) == expected
