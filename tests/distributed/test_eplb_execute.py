@@ -9,6 +9,7 @@ import torch
 import torch.distributed
 
 import vllm.distributed.eplb.eplb_communicator as eplb_comm
+import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
@@ -168,6 +169,51 @@ def test_gloo_receive_staging_does_not_force_gpu_sync(monkeypatch):
     communicator.add_recv([dst], src_rank=1, expert_id=0)
     gsd.with_gpu_sync_check(communicator.execute)()
     torch.testing.assert_close(dst.cpu(), torch.full((32,), 7.0))
+
+
+def test_profile_buffer_reservation_gloo_skip_and_nccl_reuse(monkeypatch):
+    """Profile mode skips NCCL reservation for gloo and reuses expert_buffer
+    for NCCL communicators."""
+    monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
+    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    indices = torch.tensor([[0, 1, 2, 3]])
+    weights = [[torch.ones(2, 4), torch.full((2, 2), 2.0)]]
+    expert_buffer = [torch.empty_like(w) for w in weights[0]]
+
+    captured_recv_lists: list[list[torch.Tensor]] = []
+    barrier_calls = 0
+
+    def fake_barrier(*args, **kwargs):
+        nonlocal barrier_calls
+        barrier_calls += 1
+
+    def fake_all_gather(tensor_list, tensor, group=None):
+        assert group is fake_group
+        captured_recv_lists.append(list(tensor_list))
+
+    monkeypatch.setattr(torch.distributed, "barrier", fake_barrier)
+    monkeypatch.setattr(rebalance_exec, "all_gather", fake_all_gather)
+
+    # Gloo stages through CPU and must not run dummy NCCL collectives.
+    gloo = eplb_comm.TorchDistGlooStagedEplbCommunicator(cpu_group=None)
+    assert gloo.needs_profile_buffer_reservation is False
+    rearrange_expert_weights_inplace(
+        indices, indices, weights, expert_buffer, fake_group, gloo, is_profile=True
+    )
+    assert barrier_calls == 0
+    assert captured_recv_lists == []
+
+    # NCCL keeps profile reservation and reuses expert_buffer in place.
+    nccl = eplb_comm.TorchDistNcclEplbCommunicator(ep_group=fake_group)
+    assert nccl.needs_profile_buffer_reservation is True
+    rearrange_expert_weights_inplace(
+        indices, indices, weights, expert_buffer, fake_group, nccl, is_profile=True
+    )
+    assert barrier_calls == len(weights[0])
+    assert len(captured_recv_lists) == len(weights[0])
+    for recv_list, expected_buf in zip(captured_recv_lists, expert_buffer):
+        assert len(recv_list) == 2
+        assert all(buf is expected_buf for buf in recv_list)
 
 
 def create_expert_indices_with_redundancy(
