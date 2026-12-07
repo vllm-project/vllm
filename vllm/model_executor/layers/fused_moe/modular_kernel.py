@@ -1693,6 +1693,8 @@ class FusedMoEKernelModularImpl:
                 global_num_experts,
                 expert_map,
                 apply_router_weight_on_input,
+                shared_experts,
+                shared_experts_input,
             )
             if split_output is not None:
                 return split_output
@@ -1945,6 +1947,16 @@ class FusedMoEKernel:
     @property
     def can_overlap_shared_experts(self) -> bool:
         if isinstance(self.impl, FusedMoEKernelModularImpl):
+            if (
+                envs.VLLM_ROCM_MOE_SPLIT_AG_RS_SHARED_EXPERTS
+                and current_platform.is_rocm()
+            ):
+                from vllm.model_executor.layers.fused_moe.split_ag_rs import (
+                    defers_shared_experts,
+                )
+
+                if defers_shared_experts(self.impl):
+                    return True
             return self.impl.prepare_finalize.supports_async()
         else:
             return False

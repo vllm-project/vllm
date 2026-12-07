@@ -282,6 +282,21 @@ def _split_vs_whole_worker(rank, dp_port, cases):
             setattr(kernel, name, types.MethodType(method, kernel))
         side = split_ag_rs._make_comm_stream(device)
 
+        # The shared-expert window runs the real DeepSeek-V4 shared MLP in two
+        # stages (BF16 weights; the same on both ranks).
+        from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+            SharedExperts,
+        )
+        from vllm.models.deepseek_v4.amd.model import DeepseekV4MLP
+
+        mlp = DeepseekV4MLP(width, 384, "silu", reduce_results=False)
+        cpu_gen = torch.Generator().manual_seed(0)
+        with torch.no_grad():
+            for param in mlp.parameters():
+                param.copy_(torch.randn(param.shape, generator=cpu_gen) * 0.05)
+        mlp = mlp.to(device=device, dtype=torch.bfloat16)
+        shared = SharedExperts(mlp, None, False, lambda: True)
+
         for sizes, chunks in cases:
             gen = torch.Generator(device=device).manual_seed(1000 * rank + chunks)
             n = sizes[rank]
@@ -313,6 +328,24 @@ def _split_vs_whole_worker(rank, dp_port, cases):
             torch.accelerator.synchronize()
             assert metadata.local_sizes is sizes
             assert torch.equal(split, whole), (sizes, chunks)
+
+            reference = mlp(hidden)
+            staged = mlp.forward_down(mlp.forward_gate_up(hidden))
+            assert torch.equal(staged, reference)
+            split = split_ag_rs._split(
+                kernel, hidden, hidden, hidden, ids, weights, None, 8, None,
+                rank, sizes, side, chunks, (shared, hidden),
+            )  # fmt: skip
+            torch.accelerator.synchronize()
+            assert torch.equal(split, whole), (sizes, chunks, "window")
+            assert torch.equal(shared.output, reference), (sizes, chunks)
+
+            # Shared experts handed to a layer that is not split run inline.
+            assert not split_ag_rs.try_split(
+                kernel, hidden, hidden, hidden, ids, weights, None, 8, None,
+                False, shared, hidden,
+            )  # fmt: skip
+            assert torch.equal(shared.output, reference), (sizes, chunks)
 
 
 @pytest.mark.skipif(

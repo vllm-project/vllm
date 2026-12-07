@@ -79,6 +79,7 @@ def _split(
     sizes,
     comm_stream,
     chunks=2,
+    shared=None,
 ):
     metadata = get_forward_context().dp_metadata
     assert min(sizes) >= chunks and sizes[rank] == hidden.shape[0]
@@ -155,12 +156,18 @@ def _split(
             prepared.append(gather(i))
             gathered.append(torch.cuda.Event())
             gathered[i].record(comm)
+        if shared is not None:
+            # Shared experts up to their down projection while G0 is in flight,
+            # the down projection while the last R is.
+            finish_shared = shared[0].forward_in_stages(shared[1])
         for i in range(chunks):
             # C(i) only needs G(i), not R(i-1).
             compute.wait_event(gathered[i])
             results.append(expert(i, prepared[i]))
             comm.wait_stream(compute)
             scatter(i, prepared[i], results[i])
+        if shared is not None:
+            finish_shared()
     except BaseException:
         # A partially submitted expert may still read comm-allocated inputs.
         comm.wait_stream(compute)
@@ -190,22 +197,24 @@ def _supports_layout(sizes, width, element_bytes, chunks=2, min_tokens=None):
     return sum(sizes) * width * element_bytes >= 320 * 1024**2
 
 
-def try_split(
-    kernel, hidden, w1, w2, ids, weights, activation, experts, expert_map, apply_weight
-):
+def _eager_dp_context():
+    """The forward context if this step may be split, else None."""
     if not is_forward_context_available():
         return None
     ctx = get_forward_context()
     if (
         ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE
         or ctx.dp_metadata is None
-        or ctx.dp_metadata.local_sizes is None
         or torch.cuda.is_current_stream_capturing()
         or dbo_enabled()
-        or apply_weight
-        or hidden.dtype != torch.bfloat16
     ):
         return None
+    return ctx
+
+
+def _num_chunks(kernel, sizes, width, element_bytes):
+    """The slice count if a layer of `kernel` with per-rank row counts `sizes`
+    is split, else None. Every input is the same on all ranks."""
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950():
@@ -219,12 +228,11 @@ def try_split(
         or getattr(kernel.fused_experts, "_lora_context", None) is not None
     ):
         return None
-    sizes = ctx.dp_metadata.local_sizes
     chunks = envs.VLLM_ROCM_MOE_SPLIT_AG_RS_CHUNKS
     if not _supports_layout(
         sizes,
-        hidden.shape[-1],
-        hidden.element_size(),
+        width,
+        element_bytes,
         chunks,
         envs.VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS,
     ):
@@ -237,8 +245,99 @@ def try_split(
     dp = get_dp_group()
     if ep.world_size != dp.world_size or dp.world_size != len(sizes):
         return None
+    return chunks
+
+
+def defers_shared_experts(kernel) -> bool:
+    """Whether the shared experts of the current step should be left to
+    `kernel` to run in the split AG/RS windows
+    (VLLM_ROCM_MOE_SPLIT_AG_RS_SHARED_EXPERTS). Called before routing, when
+    the per-rank sizes are not set yet, so it reads the DP token counts."""
+    if not (
+        envs.VLLM_ROCM_MOE_SPLIT_AG_RS
+        and envs.VLLM_ROCM_MOE_SPLIT_AG_RS_SHARED_EXPERTS
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        return False
+    ctx = _eager_dp_context()
+    if ctx is None:
+        return False
+    metadata = ctx.dp_metadata
+    sizes = metadata.local_sizes
+    if sizes is None:
+        sizes = metadata.num_tokens_across_dp_cpu.tolist()
+    width = kernel.fused_experts.moe_config.hidden_dim
+    return _num_chunks(kernel, sizes, width, torch.bfloat16.itemsize) is not None
+
+
+def try_split(
+    kernel,
+    hidden,
+    w1,
+    w2,
+    ids,
+    weights,
+    activation,
+    experts,
+    expert_map,
+    apply_weight,
+    shared_experts=None,
+    shared_experts_input=None,
+):
+    # Shared experts left to this kernel (see `defers_shared_experts`) run in
+    # the split's AG/RS windows, or here before an unsplit layer.
+    pending = (
+        shared_experts is not None
+        and not kernel.prepare_finalize.supports_async()
+        and not shared_experts.has_output
+    )
+    shared = (shared_experts, shared_experts_input) if pending else None
+    output = _try_split(
+        kernel,
+        hidden,
+        w1,
+        w2,
+        ids,
+        weights,
+        activation,
+        experts,
+        expert_map,
+        apply_weight,
+        shared,
+    )
+    if output is None and pending:
+        shared_experts.forward_in_stages(shared_experts_input)()
+    return output
+
+
+def _try_split(
+    kernel,
+    hidden,
+    w1,
+    w2,
+    ids,
+    weights,
+    activation,
+    experts,
+    expert_map,
+    apply_weight,
+    shared,
+):
+    ctx = _eager_dp_context()
+    if (
+        ctx is None
+        or ctx.dp_metadata.local_sizes is None
+        or apply_weight
+        or hidden.dtype != torch.bfloat16
+    ):
+        return None
+    sizes = ctx.dp_metadata.local_sizes
+    chunks = _num_chunks(kernel, sizes, hidden.shape[-1], hidden.element_size())
+    if chunks is None:
+        return None
+    rank = get_dp_group().rank_in_group
     # All ranks derive the same decision from this vector.
-    assert hidden.shape[0] == sizes[dp.rank_in_group]
+    assert hidden.shape[0] == sizes[rank]
     _reserve_unsplit_workspace(
         current_workspace_manager(),
         sum(sizes),
@@ -255,8 +354,9 @@ def try_split(
         activation,
         w1.shape[0] if experts == -1 else experts,
         expert_map,
-        dp.rank_in_group,
+        rank,
         sizes,
         _make_comm_stream(hidden.device),
         chunks,
+        shared,
     )

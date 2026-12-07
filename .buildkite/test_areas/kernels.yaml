@@ -1419,6 +1419,8 @@ steps:
   - vllm/model_executor/layers/fused_moe/split_ag_rs.py
   - vllm/model_executor/layers/fused_moe/modular_kernel.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py
+  - vllm/model_executor/layers/fused_moe/runner/shared_experts.py
+  - vllm/models/deepseek_v4/amd/model.py
   - vllm/distributed/device_communicators/
   - vllm/envs.py
   - tests/kernels/moe/test_split_ag_rs_layout.py

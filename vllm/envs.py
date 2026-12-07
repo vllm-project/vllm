@@ -157,6 +157,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_MOE_SPLIT_AG_RS: bool = False
     VLLM_ROCM_MOE_SPLIT_AG_RS_CHUNKS: int = 2
     VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS: int | None = None
+    VLLM_ROCM_MOE_SPLIT_AG_RS_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
     VLLM_FP8_MOE_REQUANT: Literal["none", "mxfp4"] = "none"
     VLLM_FP8_MOE_REQUANT_ACT: Literal["a8w4", "a4w4", "a16w4"] = "a8w4"
@@ -1416,6 +1417,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gathered-input gate.
     "VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS": lambda: maybe_convert_int(
         os.getenv("VLLM_ROCM_MOE_SPLIT_AG_RS_MIN_TOKENS")
+    ),
+    # Run the shared experts on the compute stream inside the split layers'
+    # AG/RS windows instead of on the aux stream before routing.
+    "VLLM_ROCM_MOE_SPLIT_AG_RS_SHARED_EXPERTS": lambda: (
+        os.getenv("VLLM_ROCM_MOE_SPLIT_AG_RS_SHARED_EXPERTS", "0").lower()
+        in ("true", "1")
     ),
     "VLLM_ROCM_USE_AITER_MOE": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE", "True").lower() in ("true", "1")

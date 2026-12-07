@@ -241,6 +241,10 @@ class DeepseekV4MLP(nn.Module):
         refill_derived(self, "_gateup_scale", ws.detach())
 
     def forward(self, x):
+        return self.forward_down(self.forward_gate_up(x))
+
+    def forward_gate_up(self, x):
+        """Everything before down_proj; `forward_down` finishes the MLP."""
         if self._gateup_scale is not None and x.dim() == 2:
             # gate_up via fp8 group-quant (col-major) + B-preshuffle GEMM.
             x_fp8, x_scale = rocm_aiter_ops.group_fp8_quant(x, transpose_scale=True)
@@ -270,6 +274,9 @@ class DeepseekV4MLP(nn.Module):
             )
         else:
             x = self.act_fn(gate_up)
+        return x
+
+    def forward_down(self, x):
         x, _ = self.down_proj(x)
         return x
 
