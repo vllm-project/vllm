@@ -228,3 +228,31 @@ def test_shared_prompt_start_is_cached_at_the_junction(manager, num_shared):
         assert hit == (first if i == 1 else junction)
         prefill(manager, request)
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+@pytest.mark.parametrize("manager", PLANS + WIDE_PLANS, ids=plan_id, indirect=True)
+def test_external_load_backs_the_conv_state_the_next_chunk_reads(manager):
+    """A KV-connector load followed by a long chunk: the chunk's first token
+    reads the conv state of the `window - 1` loaded positions before it."""
+    kv = manager.kv
+    request = make_request(manager, "0", list(range(2000)))
+    num_external = 256
+    computed, num_hit, _ = kv.get_computed_blocks(request)
+    conv = kv.coordinator.single_type_managers[manager.conv_group]
+    expected = conv.get_num_blocks_to_allocate(
+        request.request_id,
+        1024 + num_external,
+        [],
+        num_external,
+        0,
+        1024 + num_external,
+    )
+    assert kv.allocate_slots(
+        request, 1024, num_hit, computed, num_external_computed_tokens=num_external
+    )
+    blocks = conv.req_to_blocks[request.request_id]
+    assert sum(not block.is_null for block in blocks) == expected
+    read = range(num_external - manager.window + 1, num_external)
+    assert not [p for p in read if blocks[p // conv.block_size].is_null]
+    kv.free(request)
+    assert kv.block_pool.get_num_free_blocks() == kv.block_pool.num_gpu_blocks - 1
