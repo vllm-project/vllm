@@ -351,7 +351,7 @@ def _reduce_config(cfg: dict, layers: int, experts: int, overrides: dict) -> int
     n = cfg["num_hidden_layers"]
     for d in (cfg, *(v for v in cfg.values() if isinstance(v, dict))):
         for k in _PER_LAYER_KEYS:
-            if k in d:  # entries past `n` are the MTP layers'
+            if isinstance(d.get(k), list):  # entries past `n` are MTP layers'
                 d[k] = d[k][:layers] + d[k][n:]
     for k in _LAYER_ID_KEYS:
         if isinstance(v := cfg.get(k), str):  # e.g. "3,4,5"
@@ -591,6 +591,7 @@ class RefitCase:
             self.model_b,
             self.reduce,
             repr(self.cut_config),
+            self.cut_drop,
             repr(self.parallel),
             repr(self.engine),
         )
@@ -631,7 +632,8 @@ GPT_OSS = "openai/gpt-oss-20b"
 TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trtllm"})
 
 QWEN3_MOE = "Qwen/Qwen3-30B-A3B"
-PLAN_QWEN3_MOE = dict(planned=True, reduce=(2, 16))  # top-8 routing
+CUT_TIMEOUT = pytest.mark.timeout(1800)  # the cut downloads before engines start
+PLAN_QWEN3_MOE = dict(planned=True, reduce=(2, 16), marks=(CUT_TIMEOUT,))  # top-8
 PLAN_GPT_OSS = dict(planned=True, reduce=(2, 8))  # sliding and full attention
 NO_MM = {"limit_mm_per_prompt": {"image": 0, "video": 0}}
 
@@ -660,7 +662,13 @@ REFIT_CASES = [
     *(
         RefitCase(family, quant, model, parallel, engine=engine, **plan)
         for family, quant, model, engine, plan in (
-            ("qwen3-moe", "bf16", QWEN3_MOE, {}, dict(PLAN_QWEN3_MOE, marks=NIGHTLY)),
+            (
+                "qwen3-moe",
+                "bf16",
+                QWEN3_MOE,
+                {},
+                dict(PLAN_QWEN3_MOE, marks=(*NIGHTLY, CUT_TIMEOUT)),
+            ),
             ("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", {}, PLAN_QWEN3_MOE),
             ("gpt-oss", "mxfp4", GPT_OSS, TRTLLM_MOE, PLAN_GPT_OSS),
         )
@@ -677,10 +685,10 @@ REFIT_CASES = [
         "Qwen/Qwen3.5-35B-A3B-FP8",
         engine=NO_MM,
         # the cut downloads 24 GB before the engines start
-        marks=(*NIGHTLY, pytest.mark.timeout(1800)),
+        marks=(*NIGHTLY, CUT_TIMEOUT),
         planned=True,
         reduce=(4, 32),
-        # RFC #64418 L11: the GDN conv1d loader's `view` is not traced as one
+        # the GDN conv1d loader's `view` is not traced as one
         fallbacks={r".*\.linear_attn\.conv1d\.weight": "applies view.default to it"},
     ),
     # one case per further RL family, at one GPU and with TP2 EP
@@ -778,7 +786,13 @@ def checkpoints(tmp_path_factory):
     cache: dict[tuple, tuple[str, str, list[str]]] = {}
 
     def get(case: RefitCase) -> tuple[str, str, list[str]]:
-        key = (case.model, case.model_b, case.reduce, repr(case.cut_config))
+        key = (
+            case.model,
+            case.model_b,
+            case.reduce,
+            repr(case.cut_config),
+            case.cut_drop,
+        )
         if key not in cache:
             if case.reduce is None:
                 a = _download(case.model)
