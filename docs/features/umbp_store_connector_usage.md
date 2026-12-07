@@ -129,6 +129,8 @@ Set these options in `kv_connector_extra_config`:
 | --- | --- | --- |
 | `load_async` | `true` | Load in the background while the request waits. Models with Mamba-style or sparse-attention indexer layers always load asynchronously, since those layers read restored state before a synchronous load could have landed. |
 | `lookup_async` | `false` | Look up the pool off the scheduler thread; the request waits until the lookup completes. |
+| `lookup_prefetch_limit` | `0` | With `--scheduling-policy shortest_prefill_first`, look up waiting requests the scheduler is about to order before admission reaches them, so they are ordered by their pool hit. At most this many such lookups are in flight; admission reuses their results. `0` disables it. |
+| `lookup_prefetch_ttl_s` | `2.0` | Maximum age, from submission, of a prefetched lookup admission loads from; older ones are looked up again, since an object can be evicted between lookup and load. |
 | `kv_event_max_objects` | `65536` | Maximum objects tracked for KV events. When full, new stored-object notifications are suppressed until tracked objects leave the pool. Storage and lookup continue normally. |
 | `enable_lookup` | `true` | Restore from the pool. With `false` the connector only stores. |
 | `save_decode_cache` | `false` | Also store blocks produced by decoding. Does not apply with `lazy_offload`. |

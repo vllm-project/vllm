@@ -195,3 +195,91 @@ def test_async_lookup_failure_recomputes_and_allows_retry(failure):
             handle.hits = [True]
     finally:
         scheduler.close()
+
+
+def _lookahead_scheduler(monkeypatch, **extra):
+    """A UMBP scheduler whose lookups are futures the test completes."""
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config(extra),
+        _kv_cache_config(),
+        _SchedulerHandle([]),
+        BlockIdentityCodec(UMBPNamespace("lookahead")),
+    )
+    queries: list[tuple[list, Future]] = []
+
+    def submit(fn, keys):
+        future: Future[list[bool]] = Future()
+        queries.append((keys, future))
+        return future
+
+    monkeypatch.setattr(scheduler._lookup_executor, "submit", submit)
+    return scheduler, queries
+
+
+def _request(request_id: str = "r"):
+    return SimpleNamespace(
+        request_id=request_id, num_tokens=32, block_hashes=[b"a", b"b"]
+    )
+
+
+def test_lookahead_is_off_by_default(monkeypatch):
+    scheduler, queries = _lookahead_scheduler(monkeypatch)
+    try:
+        assert scheduler.lookahead_num_new_matched_tokens(_request(), 0) is None
+        assert queries == []
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("lookup_async", [False, True])
+def test_lookahead_lookup_is_read_then_reused_by_admission(monkeypatch, lookup_async):
+    """The lookahead starts one lookup, reports its hit without consuming it,
+    and admission then uses that lookup instead of starting another."""
+    scheduler, queries = _lookahead_scheduler(
+        monkeypatch, lookup_prefetch_limit=4, lookup_async=lookup_async
+    )
+    request = _request()
+    try:
+        for _ in range(3):
+            assert scheduler.lookahead_num_new_matched_tokens(request, 0) is None
+        assert len(queries) == 1
+        queries[0][1].set_result([True] * len(queries[0][0]))
+        for _ in range(2):
+            assert scheduler.lookahead_num_new_matched_tokens(request, 0) == 16
+
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
+        assert len(queries) == 1
+    finally:
+        scheduler.close()
+
+
+def test_lookahead_bounds_lookups_in_flight(monkeypatch):
+    scheduler, queries = _lookahead_scheduler(monkeypatch, lookup_prefetch_limit=1)
+    first, second = _request("first"), _request("second")
+    try:
+        assert scheduler.lookahead_num_new_matched_tokens(first, 0) is None
+        assert scheduler.lookahead_num_new_matched_tokens(second, 0) is None
+        assert len(queries) == 1
+        queries[0][1].set_result([False] * len(queries[0][0]))
+        assert scheduler.lookahead_num_new_matched_tokens(first, 0) == 0
+        assert scheduler.lookahead_num_new_matched_tokens(second, 0) is None
+        assert len(queries) == 2
+    finally:
+        scheduler.close()
+
+
+def test_admission_looks_up_afresh_after_lookahead_ttl(monkeypatch):
+    """A lookahead result too old to trust for a load is not loaded from."""
+    scheduler, queries = _lookahead_scheduler(
+        monkeypatch, lookup_prefetch_limit=4, lookup_prefetch_ttl_s=0.0
+    )
+    request = _request()
+    try:
+        assert scheduler.lookahead_num_new_matched_tokens(request, 0) is None
+        queries[0][1].set_result([True] * len(queries[0][0]))
+        time.sleep(0.01)
+        # Sync-lookup mode looks up afresh in place; the fake runtime misses.
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert len(queries) == 1
+    finally:
+        scheduler.close()

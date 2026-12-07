@@ -260,6 +260,15 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def lookahead_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> int | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.lookahead_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+
     def update_state_after_alloc(
         self,
         request: Request,
