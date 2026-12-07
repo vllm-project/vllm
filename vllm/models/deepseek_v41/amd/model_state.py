@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm model state of DeepSeek-V4.1: the gfx950 --monokernel step glue (fused
-SWA metadata, fused LM head and sampler). Otherwise every override defers to the
-parent.
+step inputs, SWA metadata, LM head and sampler). Otherwise every override
+defers to the parent.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -13,7 +13,16 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono import swa_group_meta
 from vllm.models.deepseek_v41.amd.mono.glue import step_glue_on
+from vllm.models.deepseek_v41.amd.mono.step_meta import FusedDecodeInputs
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.utils.platform_utils import is_uva_available
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.states import RequestState
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -26,6 +35,41 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         self._zero_replay_start: torch.Tensor | None = None
         # the batch of the step whose attention metadata was built last
         self._step_batch: Any | None = None
+        self._fused_inputs: FusedDecodeInputs | None = None
+        # the batch whose lookback windows the fused launch filled
+        self._lookback_filled_for: InputBatch | None = None
+
+    def prepare_step_inputs(
+        self,
+        runner: "GPUModelRunner",
+        scheduler_output: SchedulerOutput,
+        batch_req_state: "BatchReqState",
+        batch_desc: "BatchExecutionDescriptor",
+    ) -> tuple[InputBatch, tuple[torch.Tensor, ...], torch.Tensor] | None:
+        # the staging slots are pinned host memory read over UVA
+        if not step_glue_on() or not is_uva_available():
+            return None
+        if self._fused_inputs is None:
+            self._fused_inputs = FusedDecodeInputs(runner.max_num_reqs)
+        fused = self._fused_inputs.prepare(
+            runner,
+            scheduler_output,
+            batch_req_state,
+            batch_desc,
+            self.lookback_token_ids,
+        )
+        if fused is not None:
+            if self.lookback_token_ids is not None:
+                self._lookback_filled_for = fused[0]
+            logger.info_once("DSv4.1 mono decode: fused step inputs on.")
+        return fused
+
+    def _fill_lookback(self, input_batch: InputBatch, req_states: RequestState) -> None:
+        # the fused launch of this step already filled the windows
+        if self._lookback_filled_for is input_batch:
+            self._lookback_filled_for = None
+            return
+        super()._fill_lookback(input_batch, req_states)
 
     def _build_attn_metadata(
         self,

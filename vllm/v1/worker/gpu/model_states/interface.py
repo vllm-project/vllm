@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -14,7 +14,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.tasks import GenerationTask
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -23,6 +23,10 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
 
 class ModelSpecificAttnMetadata:
@@ -259,6 +263,22 @@ class ModelState(ABC):
         ubatch_idx: int = 0,
     ) -> dict[str, Any]:
         raise NotImplementedError
+
+    def prepare_step_inputs(
+        self,
+        runner: "GPUModelRunner",
+        scheduler_output: SchedulerOutput,
+        batch_req_state: "BatchReqState",
+        batch_desc: "BatchExecutionDescriptor",
+    ) -> tuple[InputBatch, tuple[torch.Tensor, ...], torch.Tensor] | None:
+        """Build a real step's input batch, block tables and slot mappings in
+        place of `GPUModelRunner.prepare_inputs` and `prepare_attn`.
+
+        Return `None` to keep the defaults. Otherwise write the runner's
+        persistent buffers with the values the runner would build and return
+        views of them (CUDA graphs read those addresses).
+        """
+        return None
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.

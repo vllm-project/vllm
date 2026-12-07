@@ -1964,10 +1964,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             assert batch_req_state is not None
-            input_batch = self.prepare_inputs(
-                scheduler_output, batch_req_state, batch_desc, num_active_loras
+            step_inputs = self.model_state.prepare_step_inputs(
+                self, scheduler_output, batch_req_state, batch_desc
             )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            if step_inputs is not None:
+                input_batch, block_tables, slot_mappings = step_inputs
+            else:
+                input_batch = self.prepare_inputs(
+                    scheduler_output, batch_req_state, batch_desc, num_active_loras
+                )
+                block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
