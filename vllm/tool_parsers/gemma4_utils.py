@@ -42,6 +42,24 @@ _STRING_DELIM = '<|"|>'
 _STRING_DELIM_LEN = len(_STRING_DELIM)
 
 
+def _unquoted_spans(text: str) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` slices of *text* outside ``<|"|>...<|"|>`` strings."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    n = len(text)
+    while pos <= n:
+        open_idx = text.find(_STRING_DELIM, pos)
+        if open_idx == -1:
+            spans.append((pos, n))
+            break
+        spans.append((pos, open_idx))
+        close_idx = text.find(_STRING_DELIM, open_idx + _STRING_DELIM_LEN)
+        if close_idx == -1:
+            break
+        pos = close_idx + _STRING_DELIM_LEN
+    return spans
+
+
 def _extract_braced_args(text: str, open_brace_idx: int) -> tuple[str, int] | None:
     """Extract the balanced ``{...}`` argument body starting at *open_brace_idx*.
 
@@ -153,25 +171,32 @@ def parse_tool_calls(text: str, *, strict: bool = False) -> list[dict]:
 
     # Tier 2: Fallback for known Gemma4 output variations.
     # Matches: <call>name{args}, call:name{args}, or bare call:name{args}<eos>
+    # Only search outside `<|"|>...<|"|>` spans so an unclosed outer call
+    # never causes `call:...{...}` text inside a quoted string argument to be
+    # matched as a standalone tool call.
     fallback_prefix = re.compile(r"(?:<call>|(?:^|\s)call:)(\w+)\{")
     pos = 0
-    while True:
-        match = fallback_prefix.search(text, pos)
-        if match is None:
-            break
-        name = match.group(1)
-        extracted = _extract_braced_args(text, match.end() - 1)
-        if extracted is None:
-            pos = match.end()
+    for span_start, span_end in _unquoted_spans(text):
+        if span_end <= pos:
             continue
-        args_str, end_idx = extracted
-        results.append(
-            {
-                "name": name,
-                "arguments": _parse_tool_arguments(args_str),
-            }
-        )
-        pos = end_idx
+        pos = max(pos, span_start)
+        while pos < span_end:
+            match = fallback_prefix.search(text, pos, span_end)
+            if match is None:
+                break
+            name = match.group(1)
+            extracted = _extract_braced_args(text, match.end() - 1)
+            if extracted is None:
+                pos = match.end()
+                continue
+            args_str, end_idx = extracted
+            results.append(
+                {
+                    "name": name,
+                    "arguments": _parse_tool_arguments(args_str),
+                }
+            )
+            pos = end_idx
 
     return results
 
