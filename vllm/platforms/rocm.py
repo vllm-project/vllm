@@ -221,6 +221,7 @@ _ON_GFX11 = "gfx11" in _GCN_ARCH
 _ON_GFX1100 = "gfx1100" in _GCN_ARCH
 _ON_GFX1151 = "gfx1151" in _GCN_ARCH
 _ON_GFX115X = "gfx115" in _GCN_ARCH
+_ON_GFX117X = any(arch in _GCN_ARCH for arch in ["gfx1170", "gfx1171"])
 _ON_GFX1201 = "gfx1201" in _GCN_ARCH
 _ON_GFX12X = any(arch in _GCN_ARCH for arch in ["gfx12"])
 _ON_MI3XX = any(arch in _GCN_ARCH for arch in ["gfx942", "gfx950"])
@@ -327,6 +328,10 @@ def on_gfx115x() -> bool:
     return _ON_GFX115X
 
 
+def on_gfx117x() -> bool:
+    return _ON_GFX117X
+
+
 def on_gfx1201() -> bool:
     return _ON_GFX1201
 
@@ -383,12 +388,21 @@ def get_cdna_version() -> int:
     return 0
 
 
-def get_rdna_version() -> int:
+def get_rdna_version() -> float:
+    """RDNA generation of the current GPU: 3.5 (gfx1151), 3.0 (other gfx11),
+    4.0 (gfx12) or 0.0 when the GPU is not RDNA.
+
+    Compare against ranges, e.g. `3 <= get_rdna_version() < 4` for RDNA3 and
+    RDNA3.5, not `== 3`; and do not format the value into a name, since
+    `f"rdna{4.0}"` is `"rdna4.0"`.
+    """
     if on_rdna4():
-        return 4
+        return 4.0
+    if on_gfx1151():
+        return 3.5
     if on_gfx11():
-        return 3
-    return 0
+        return 3.0
+    return 0.0
 
 
 def _maybe_default_dsv4_mxfp4_indexer(vllm_config: "VllmConfig") -> None:
@@ -668,6 +682,7 @@ class RocmPlatform(Platform):
         "lut_b_moe",
         "online",
         "gpt_oss_mxfp4",
+        "inkling2",
     ]
 
     @classmethod
@@ -684,6 +699,10 @@ class RocmPlatform(Platform):
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
         pass
+
+    @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        return "vllm.v1.hisparse.backend.ROCmHiSparseBackend"
 
     @classmethod
     def is_pin_memory_available(cls) -> bool:
@@ -749,6 +768,7 @@ class RocmPlatform(Platform):
                 AttentionBackendEnum.ROCM_ATTN,
             )
         is_turboquant_run = _uses_turboquant(vllm_config)
+        is_ultraquant_run = _uses_ultraquant(vllm_config)
         for priority, backend in enumerate(backend_priorities):
             try:
                 invalid_reasons_i = _get_invalid_reasons(
@@ -756,6 +776,7 @@ class RocmPlatform(Platform):
                     device_capability,
                     attn_selector_config,
                     is_turboquant_run=is_turboquant_run,
+                    is_ultraquant_run=is_ultraquant_run,
                 )
             except ImportError:
                 invalid_reasons_i = ["ImportError"]
@@ -1323,6 +1344,10 @@ class RocmPlatform(Platform):
     @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.cuda.is_current_stream_capturing()
 
     @classmethod
     def stateless_init_device_torch_dist_pg(

@@ -576,6 +576,8 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
 
 def check_sdsa_indexer_loaded(model: nn.Module, loaded: set[str]) -> None:
     """Refuse to serve SDSA layers whose indexer the checkpoint did not provide."""
+    if getattr(model, "_sdsa_indexer_validated", False):
+        return
     has_sparse = any(
         isinstance(m, NemotronShortcutSparseAttention) for m in model.modules()
     )
@@ -585,6 +587,9 @@ def check_sdsa_indexer_loaded(model: nn.Module, loaded: set[str]) -> None:
             "SDSA indexer weights. Without index_topk the model runs full "
             'attention: --hf-overrides \'{"text_config": {"index_topk": null}}\'.'
         )
+
+    if has_sparse:
+        model._sdsa_indexer_validated = True
 
 
 def skip_indexer_weights(
@@ -793,6 +798,9 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     @classmethod
     def get_mamba_state_dtype_from_config(

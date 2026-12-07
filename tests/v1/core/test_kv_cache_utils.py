@@ -3,11 +3,14 @@
 import copy
 import hashlib
 import importlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -35,6 +38,12 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -621,7 +630,7 @@ def test_kv_cache_block_uses_slots():
 
     # Verify that slots actually prevent dynamic attribute assignment.
     with pytest.raises(AttributeError):
-        block.unexpected_field = True
+        block.unexpected_field = True  # type: ignore[attr-defined]
 
 
 def test_free_kv_cache_block_queue_initialization():
@@ -880,6 +889,103 @@ def test_free_kv_cache_block_queue_get_all_free_blocks():
     assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:] + [block_to_remove]
 
 
+def test_free_kv_cache_block_queue_insert_before_cached():
+    """Middle-tier blocks sit after prepended blocks and before appended ones."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(8)]
+    queue = FreeKVCacheBlockQueue(blocks[:2])  # [0, 1] (uncached)
+
+    # Inserting before any append places blocks at the tail without setting
+    # _cached_head, so subsequent appends still follow them.
+    queue.insert_before_cached([blocks[2]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2]
+
+    queue.append_n([blocks[3], blocks[4]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3, 4]
+
+    # Repeated middle-tier inserts preserve FIFO order before _cached_head (3).
+    queue.insert_before_cached([blocks[5], blocks[6]])
+    queue.prepend_n([blocks[7]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        7,
+        0,
+        1,
+        2,
+        5,
+        6,
+        3,
+        4,
+    ]
+    assert queue.num_free_blocks == 8
+
+    # Removing _cached_head (3) advances it to 4.
+    queue.remove(blocks[3])
+    queue.insert_before_cached([blocks[3]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        7,
+        0,
+        1,
+        2,
+        5,
+        6,
+        3,
+        4,
+    ]
+
+    # Removing the last appended block (4) clears _cached_head to None.
+    queue.remove(blocks[4])
+    queue.append(blocks[4])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        7,
+        0,
+        1,
+        2,
+        5,
+        6,
+        3,
+        4,
+    ]
+
+
+@pytest.mark.parametrize("pop_mode", ["popleft", "popleft_1", "popleft_n"])
+def test_free_kv_cache_block_queue_cached_head_across_pops(pop_mode):
+    """Popping past _cached_head updates it so later middle-tier inserts stay
+    ahead of remaining appended blocks (and clear it when drained)."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(5)]
+    queue = FreeKVCacheBlockQueue([blocks[0]])
+    queue.append_n([blocks[1], blocks[2], blocks[3]])
+
+    if pop_mode == "popleft":
+        popped = [queue.popleft(), queue.popleft()]
+    elif pop_mode == "popleft_1":
+        popped = queue.popleft_n(1) + queue.popleft_n(1)
+    else:
+        popped = queue.popleft_n(2)
+    assert [b.block_id for b in popped] == [0, 1]
+
+    # Remaining queue is [2, 3] with _cached_head at 2.
+    queue.insert_before_cached([blocks[4]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [4, 2, 3]
+
+    # Draining the queue clears _cached_head cleanly.
+    drained = queue.popleft_n(queue.num_free_blocks)
+    assert [b.block_id for b in drained] == [4, 2, 3]
+    queue.insert_before_cached([blocks[0]])
+    queue.append(blocks[1])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1]
+
+
+def test_free_kv_cache_block_queue_reset_cached_head():
+    blocks = [KVCacheBlock(block_id=i) for i in range(4)]
+    queue = FreeKVCacheBlockQueue([])
+    queue.append_n([blocks[0], blocks[1]])
+    queue.reset_cached_head()
+    # After reset, all existing blocks act as uncached; middle-tier inserts go
+    # after them and before new appends.
+    queue.insert_before_cached([blocks[2]])
+    queue.append(blocks[3])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",
@@ -1119,6 +1225,87 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert to_event_extra_keys([extra_keys, None]) == [event_keys, None]
     assert to_event_extra_keys([]) is None
     assert to_event_extra_keys(None) is None
+
+
+def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
+    """The Rust frontend decodes KV events field by field to serve them over
+    gRPC, so it does not forward an event type or field it does not know."""
+    (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+    fields = {
+        struct.__name__: [field.encode_name for field in msgspec.structs.fields(struct)]
+        for struct in (KVEventBatch, *get_args(events))
+    }
+    assert fields == {
+        "KVEventBatch": ["ts", "events", "data_parallel_rank"],
+        "BlockStored": [
+            "block_hashes",
+            "parent_block_hash",
+            "token_ids",
+            "block_size",
+            "lora_id",
+            "medium",
+            "lora_name",
+            "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+            "locality",
+            "ownership",
+            "session_id",
+            "lookahead_token_ids",
+        ],
+        "BlockRemoved": [
+            "block_hashes",
+            "medium",
+            "group_idx",
+            "locality",
+            "ownership",
+        ],
+        "AllBlocksCleared": [],
+    }, (
+        "KV cache events changed: update the decoder in "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
+        "in rust/proto/kv_events.proto, then this list."
+    )
+
+
+def test_kv_event_batch_matches_rust_frontend_vector():
+    """Keep the Rust frontend's KV event decoder fixture pinned to the real
+    Python `msgspec` wire encoding."""
+    vector_path = (
+        Path(__file__).resolve().parents[3]
+        / "rust"
+        / "src"
+        / "engine-core-client"
+        / "src"
+        / "tests"
+        / "kv_event_batch_vector.json"
+    )
+    batch = KVEventBatch(
+        1.5,
+        [
+            BlockStored(
+                [2**64 - 1, -7, b"\xab\xcd"],
+                None,
+                [1, 70000],
+                1,
+                None,
+                "GPU",
+                None,
+                [("salt", b"digest", ("img", 3)), None, None],
+            ),
+            BlockRemoved([7], "GPU"),
+            AllBlocksCleared(),
+        ],
+        0,
+    )
+    assert json.loads(vector_path.read_text()) == {
+        "msgpack_hex": msgspec.msgpack.encode(batch).hex()
+    }, (
+        "KVEventBatch wire encoding changed: update "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and "
+        "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
@@ -1501,7 +1688,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert widths == [16, 64]
 
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        config, groups, available_memory=16 * 1024 * 1024
+        config, groups, num_blocks=128
     )
     scheduler_config = generate_scheduler_kv_cache_config([cache_config])
     assert get_max_concurrency_for_kv_cache_config(config, cache_config) > 0
@@ -1622,7 +1809,8 @@ def test_full_attention_merge_preserves_replicated_cache_geometry(use_mla):
     merged = new_kv_cache_group(["draft.0", "draft.1"], draft)
     assert not merged.dcp_sharded
     assert merged.max_num_blocks_per_req(config, 1024) == 64
-    assert merged.max_memory_usage_bytes(config) == 2 * 64 * draft.page_size_bytes
+    assert merged.max_allocated_blocks_per_request(config) == 64
+    assert merged.page_size_bytes == 2 * draft.page_size_bytes
     assert kv_cache_utils.resolve_dcp_kv_block_size(merged, 4) == 16
     with pytest.raises(AssertionError):
         KVCacheGroup.from_layers(
@@ -1822,6 +2010,7 @@ def test_allocate_with_lookahead():
         num_new_tokens=3,
         num_lookahead_tokens=2,  # Total required: 3+2=5 tokens
     )
+    assert blocks is not None
     assert len(blocks.get_block_ids()[0]) == 2  # ceil(5/4)=2 blocks
 
     # Test case 2: With precomputed blocks
@@ -1837,6 +2026,7 @@ def test_allocate_with_lookahead():
         num_new_tokens=3,
         num_lookahead_tokens=2,
     )
+    assert blocks is not None
     assert len(blocks.get_block_ids()[0]) == 2
 
     # Test case 3: With precomputed blocks
@@ -1852,6 +2042,7 @@ def test_allocate_with_lookahead():
         num_new_tokens=3,
         num_lookahead_tokens=4,
     )
+    assert blocks is not None
     assert len(blocks.get_block_ids()[0]) == 2
 
 

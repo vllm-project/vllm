@@ -1441,7 +1441,6 @@ mod tests {
             &spec,
             preprocessed,
             vec!["first".to_string(), "second".to_string()],
-            vec![None, None],
             ModelDtype::Float32,
         )
         .unwrap();
@@ -1487,8 +1486,10 @@ mod tests {
             config: hy4_config(),
             tokenizer: TokenizerResolver(Arc::new(WireTestTokenizer::new())),
         };
+        let model_spec = context.resolve_model_spec().expect("hy_v4_vl spec should resolve");
         let info = MultimodalModelInfo::from_loaded(
             context,
+            model_spec,
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
@@ -1512,6 +1513,7 @@ mod tests {
                 vec![clip(2, "two"), clip(5, "five")],
                 vec![None, None],
                 ModelDtype::Float32,
+                None,
             )
             .await
             .unwrap();
