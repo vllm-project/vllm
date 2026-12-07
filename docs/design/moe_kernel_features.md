@@ -69,7 +69,7 @@ th {
     - G(N) - Grouped w/block size N
     - A - Per activation token
     - T - Per tensor
-    - Padded standard - token-major with inactive rows identified by `topk_ids == -1`
+    - Padded standard - token-major with `-1` in every top-k ID slot of an inactive row. Experts must ignore inactive rows completely.
 
 The following quantization methods can use modular kernels, depending on the selected backend.
 

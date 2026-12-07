@@ -21,7 +21,7 @@ fused_moe/
   ├── router/                   — FusedMoERouter ABC and concrete router implementations
   ├── experts/                  — FusedMoEExperts subclasses (Triton, CUTLASS, DeepGemm, FlashInfer, TRTLLM, etc.)
   ├── prepare_finalize/         — FusedMoEPrepareAndFinalize subclasses (DeepEP, FlashInfer, Mori, NIXL, etc.)
-  ├── oracle/                   — MoE kernel selection oracles (one per quantization type)
+  ├── oracle/                   — MoE kernel selection and assembly by quantization family
   └── configs/                  — Auto-tuned Triton kernel configs (JSON, keyed by E/N/device/dtype)
 ```
 
@@ -52,7 +52,7 @@ RoutedExperts (nn.Module)                                            │
   ├── moe_config: FusedMoEConfig                                     │
   └── [w13_weight, w2_weight, scales, ...] (registered parameters)   │
                                                                      │
-FusedMoERouter (ABC, not nn.Module)                                  │
+FusedMoERouter (PluggableLayer, ABC)                                 │
   ├── eplb_state: EplbLayerState?                                    │
   └── Concrete: FusedTopKRouter, ZeroExpertRouter,                   │
       GroupedTopKRouter, FusedTopKBiasRouter,                        │
@@ -99,12 +99,12 @@ The concrete classes used for `MoERunner` and `RoutedExperts` can be overridden 
 - **Gate application**: If the runner holds the gate (internal router), it calls `self.gate(hidden_states)` to produce `router_logits`, or uses `dispatch_unquantized_gemm()` when the router and shared-expert gate weights are fused.
 - **Input/output transforms**: Applies `routed_input_transform` (e.g., latent projection for NemotronH) before expert computation and `routed_output_transform` after.
 - **Padding**: Pads `hidden_states` to `moe_config.hidden_dim` when quantization backends require alignment.
-- **Dispatch/Combine**: For DP/EP without internal MK support, dispatches tokens across ranks before computation and combines after.
+- **Dispatch and combine** use runner-owned collectives for legacy DP or sequence-parallel paths and for some prefill context parallelism (PCP) configurations. See [runner-owned communication](#runner-owned-communication).
 - **Expert execution**: Delegates to `RoutedExperts.forward_modular()` or `.forward_monolithic()`, with `.forward_monolithic_routed()` available for supported monolithic kernels when DP padding requires externally computed routing.
 - **Shared experts**: Manages `SharedExperts` lifecycle — triggering computation before, after, or overlapped with routed experts via CUDA streams.
 - **All-reduce**: Handles TP/EP all-reduce at the correct point (either after combine kernel or after shared+routed sum).
 - **Scaling**: Applies `routed_scaling_factor` to output (with FP16 overflow protection).
-- **CUDA graph support**: Registers itself as a custom op (`vllm.moe_forward` / `vllm.moe_forward_shared`) for torch.compile compatibility.
+- **Forward entry point** uses `vllm.moe_forward` or `vllm.moe_forward_shared` custom ops for `torch.compile` and CUDA graphs. CPU and TPU call the underlying functions directly.
 
 **Forward call chain**:
 
@@ -112,11 +112,11 @@ The concrete classes used for `MoERunner` and `RoutedExperts` can be overridden 
 forward()
   → apply_routed_input_transform()
   → _maybe_pad_hidden_states()
-  → _forward_entry (custom op wrapper)
+  → _forward_entry (custom op or direct call)
     → _forward_impl()
       → shared_experts.maybe_forward_async()  [launch aux stream if selected]
       → gate application (if internal)
-      → _maybe_dispatch() (DP/EP token redistribution)
+      → _maybe_dispatch() [legacy EP-group dispatch and/or PCP all-gather]
       → _apply_quant_method()
         → shared_experts(NO_OVERLAP)  [if overlap is disabled]
         → router.select_experts()    [modular or monolithic DP-padding path]
@@ -124,7 +124,7 @@ forward()
           forward_monolithic_routed()
            └─ shared_experts(MK_INTERNAL_OVERLAPPED)  [inside async modular MK]
         → shared_experts.wait()  [if aux-stream work was launched]
-      → _maybe_combine()
+      → _maybe_combine() [legacy EP-group combine and/or PCP reduce-scatter]
   → truncate fused_output to og_hidden_dim_pre_xform (if padded)
   → _maybe_reduce_routed_output_before_transform()  (latent MoE pre-reduction)
   → _maybe_reduce_shared_expert_output()
@@ -147,7 +147,7 @@ MoERunner.forward()
     │
     ├── [optional] gate(hidden_states) → router_logits
     │
-    ├── [optional] dispatch (DP/EP token redistribution)
+    ├── [optional] runner dispatch (EP-group dispatch and/or PCP all-gather)
     │
     ├── [MODULAR PATH]
     │   ├── FusedMoERouter.select_experts(hidden_states, router_logits)
@@ -171,7 +171,7 @@ MoERunner.forward()
     ├── [PARALLEL] SharedExperts(shared_input) → shared_output
     │   (on aux CUDA stream when possible)
     │
-    ├── [optional] combine (DP/EP result aggregation)
+    ├── [optional] runner combine (EP-group combine and/or PCP reduce-scatter)
     │
     ├── [optional] truncate fused_output (undo hidden_dim padding)
     │
@@ -190,6 +190,12 @@ MoERunner.forward()
     └── final output → back to transformer block
 ```
 
+#### Runner-owned communication
+
+When data parallelism uses more than one rank or sequence parallelism is enabled, the runner uses legacy EP-group dispatch and combine for quantization methods with `supports_internal_mk=False`. Methods with an internal kernel handle preparation and finalization through the kernel's adapter.
+
+When `pcp_size > 1` and `use_all2all_kernels` is false, the runner all-gathers activations and router logits before kernel execution and reduce-scatters routed outputs afterward. This also applies to methods with an internal kernel. Some block-FP8 and NVFP4 monolithic paths quantize the activations before this gather and pass the gathered scales as `x_scale`. The PCP reduce-scatter requires finalized routed output.
+
 #### Monolithic kernels with precomputed routing
 
 When `dp_size > 1`, a padding mask is present, and both the monolithic prepare/finalize adapter and experts support precomputed routing, `MoERunner` uses the router to select experts and marks padding rows with `topk_ids == -1`. It then calls `RoutedExperts.forward_monolithic_routed()`, which forwards the layer's weights directly to `moe_kernel.apply_monolithic_routed()` rather than calling the quant method's `apply_monolithic()`. This prevents padding rows from activating experts. `RoutingSimulatorRouter` is excluded from this path.
@@ -199,6 +205,8 @@ The usual monolithic path still passes logits to the kernel, after `router.prepa
 ### 3. `FusedMoERouter` (`router/fused_moe_router.py`)
 
 **Role**: Abstract base class for token-to-expert routing. Given hidden states and router logits, produces `(topk_weights, topk_ids)`.
+
+**Inherits** `PluggableLayer` and `ABC`. The concrete routers below inherit through `BaseRouter`.
 
 **Key interface**:
 
@@ -211,12 +219,10 @@ The usual monolithic path still passes logits to the kernel, after `router.prepa
 - `FusedTopKRouter` — standard softmax/sigmoid + top-k routing
 - `FusedTopKBiasRouter` — top-k routing with e_score_bias (DeepSeek V3, MiniMax)
 - `GroupedTopKRouter` — grouped top-k routing (DeepSeek V3 style)
-- `ZeroExpertRouter` — adds a "zero expert" bias term to the output
+- `ZeroExpertRouter` computes weighted identity contributions for selected zero experts and masks those selections before routed expert execution. The runner adds the contributions to the output.
 - `AiterSharedRoutedFusedMoERouter` — ROCm AITER shared+routed fused router
 - `RoutingSimulatorRouter` — routing simulation for testing/analysis
 - `CustomRoutingRouter` — wrapper for custom routing functions
-
-**Not an `nn.Module`**: The router has no trainable parameters in the fused MoE path (the gate weights live on the model or on `MoERunner`).
 
 ### 4. `RoutedExperts` (`routed_experts.py`)
 
@@ -239,6 +245,8 @@ The usual monolithic path still passes logits to the kernel, after `router.prepa
 
 **Role**: Wrapper around a model-provided shared expert `nn.Module` that adds CUDA stream overlap and DBO (Dual Batch Overlap) support.
 
+**Inherits** `torch.nn.Module` directly.
+
 **Key features**:
 
 - Runs shared experts on a separate CUDA stream when possible, overlapping with routed expert computation.
@@ -258,11 +266,13 @@ An IntEnum that maps scoring functions (softmax, sigmoid, etc.) and routing stra
 
 The MoE forward pass consists of two GEMMs: GEMM1 (gate+up projection) and GEMM2 (down projection). `FusedMoEQuantConfig` bundles quantization parameters for all four tensors in this pipeline: activations and weights for each GEMM (`_a1`, `_w1`, `_a2`, `_w2`). Each is described by a `FusedMoEQuantDesc` — a dataclass carrying the quantized dtype, quantization granularity (`GroupShape`), scales, zero points, and biases for that tensor.
 
-This two-level structure exists because different quantization schemes vary independently per tensor — e.g., activations may use per-token quantization while weights use per-channel, or GEMM1 may use different block shapes than GEMM2. `FusedMoEQuantConfig` is constructed by the oracle's `make_quant_config` function or by `FusedMoEMethodBase.get_fused_moe_quant_config()`, and is passed to both modular and monolithic `FusedMoEExperts` constructors. It can also describe unquantized tensors; `FusedMoEMethodBase.moe_quant_config` remains `None` only on paths that do not construct a `FusedMoEKernel`.
+The descriptors hold tensor-specific metadata such as scales and biases. The common `FusedMoEQuantConfig.make()` builder uses the same dtype and group shape for both activations, and the same dtype and group shape for both weights. For example, it supports per-token activations with per-channel weights. Check the backend's restrictions when constructing descriptors directly.
+
+The quantization method or its oracle constructs `FusedMoEQuantConfig` and passes it to the modular or monolithic `FusedMoEExperts` constructor. The configuration can also describe unquantized tensors.
 
 #### 6c. `FusedMoEParallelConfig`
 
-Encodes all parallelism dimensions (TP, DP, EP, PCP, SP sizes and ranks) and the all2all backend selection. Provides computed properties that check which communication backend is active (e.g., `use_deepep_ht_kernels`, `use_mori_epv1_kernels`, and `use_mori_epv2_kernels`).
+Stores TP, DP, EP, and PCP sizes and ranks, the sequence-parallel size, and the all-to-all backend selection. Properties such as `use_deepep_ht_kernels`, `use_mori_epv1_kernels`, and `use_mori_epv2_kernels` indicate which communication backend is active.
 
 When EP is enabled, TP is "collapsed" into EP — each device owns a full subset of experts rather than a shard of every expert. The `make()` factory method computes this flattening.
 
@@ -286,11 +296,13 @@ Central dataclass carrying all MoE layer configuration. Created once by the fact
 
 **Role**: Strategy pattern for quantization-specific expert execution. Each quantization scheme (FP8, INT8, INT4, NVFP4, MXFP4, unquantized, etc.) provides a subclass that knows how to create weights, build quantization configs, and execute the fused MoE kernel. See [Fused MoE Modular Kernel](./fused_moe_modular_kernel.md) for details on the kernel internals.
 
+**Inherits** `QuantizeMethodBase`, which inherits `ABC`.
+
 **Key attributes**:
 
 - `moe: FusedMoEConfig` — the MoE layer configuration
 - `moe_quant_config: FusedMoEQuantConfig | None` — cached quantization config built by `get_fused_moe_quant_config()`
-- `moe_kernel: FusedMoEKernel | None` — the unified kernel facade constructed by the oracle (see section 9). It wraps either a modular or monolithic implementation. Concrete quantization methods provide the execution entry points that call it.
+- `moe_kernel: FusedMoEKernel | None` — the kernel facade assembled through an oracle or quantization-specific helpers. It wraps either a modular or monolithic implementation. Concrete quantization methods provide the execution entry points that call it.
 
 **Key methods**:
 
@@ -303,7 +315,7 @@ The base `apply()` and `apply_monolithic()` implementations raise `NotImplemente
 
 **Key properties**:
 
-- `supports_internal_mk` — `True` when `moe_kernel` is set; signals `MoERunner` to use the internal kernel interface, where the kernel's `FusedMoEPrepareAndFinalize` handles preparation and finalization, rather than the legacy external dispatch/combine path
+- `supports_internal_mk` is `True` when `moe_kernel` is set. Preparation and finalization use the kernel's adapter, and the runner skips its legacy DP or sequence-parallel dispatch and combine. Runner-owned PCP collectives are controlled separately.
 - `mk_can_overlap_shared_experts` — `True` when the kernel's prepare/finalize supports async operation, enabling shared expert computation to overlap dispatch/combine
 - `is_monolithic` — whether the kernel handles routing internally
 
@@ -314,7 +326,7 @@ The base `apply()` and `apply_monolithic()` implementations raise `NotImplemente
 
 ### 9. MoE Kernel Oracle (`oracle/`)
 
-**Role**: Each quantization type has an oracle that selects the best MoE kernel backend for a given (model, hardware, deployment-config) tuple. Oracles live under `fused_moe/oracle/` — one module per quantization type: `unquantized.py`, `fp8.py`, `nvfp4.py`, `mxfp4.py`, `mxfp8.py`, `int8.py`, `int_wna16.py`, `w4a8.py`, `w4a8_int8.py`.
+Oracles select and assemble MoE backends for a model, hardware, and deployment configuration. Shared selection paths live under `fused_moe/oracle/`, organized by quantization family. Some integrations, such as [`HummingMoEMethod`](../../vllm/model_executor/layers/quantization/humming.py), handle selection and assembly through their own helpers.
 
 **Target interface**: `MoEKernelOracle` (in `oracle/base.py`) provides the shared class interface for kernel-selection oracles. Migration to this interface is incremental, so class-based implementations and module-level compatibility functions currently coexist. The compatibility functions preserve existing call sites while selection, conversion, quantization-config, and kernel-construction logic moves behind the class interface.
 
@@ -358,4 +370,4 @@ The target interface includes `backend_enum_cls`, `get_priority_backends`, `back
 
 5. **SharedExperts as wrapper**: Rather than embedding shared expert logic into the runner, `SharedExperts` wraps a model-provided `nn.Module` and adds stream overlap / DBO concerns. The model controls what the shared expert *is*; the MoE subsystem controls *when/how* it runs.
 
-6. **Custom ops for CUDA graph compatibility**: `MoERunner.forward()` goes through `torch.ops.vllm.moe_forward` custom ops to work with `torch.compile` and CUDA graphs. The custom op looks up the runner by name from a static registry.
+6. **Custom ops for CUDA graph compatibility**. The MoE forward custom ops look up the runner by layer name through the forward context.

@@ -69,6 +69,8 @@ Keep model weights owned by `RoutedExperts`. If the adapter needs additional pos
 
 Register modular experts with `register_experts()` in [`mk_objects.py`](../../tests/kernels/moe/modular_kernel_tools/mk_objects.py), guarded by the appropriate optional-dependency/platform checks. Check that the harness can construct the class and prepare its inputs: custom constructor arguments, quantization schemes, or packed weight layouts may also require changes to `make_fused_experts()`, `MK_QUANT_CONFIGS`, or the helpers in [`common.py`](../../tests/kernels/moe/modular_kernel_tools/common.py).
 
+Check that the registered layout and quantization metadata match the capabilities you intend to exercise. For example, an experts class registered as `Standard` is filtered out of DeepEP v2's `PaddedStandard` combinations. Confirm that the intended pair runs. Use targeted backend tests for pairings the harness cannot cover, such as the cases in [`test_deepep_v2_moe.py`](../../tests/kernels/moe/test_deepep_v2_moe.py).
+
 Then exercise:
 
 - Oracle selection with supported and unsupported configurations, including both automatic and explicit backend selection.
@@ -88,7 +90,7 @@ Add the adapter under [`fused_moe/prepare_finalize/`](../../vllm/model_executor/
 - `activation_format` is a property describing the output of preparation.
 - `topk_indices_dtype()` declares a routing-ID dtype requirement, or returns `None`.
 - `max_num_tokens_per_rank()` and `num_dispatchers()` describe dispatch capacity. Return a concrete per-rank bound for `BatchedExperts` so the kernel builder can construct the experts. Other layouts can return `None` when no bound is needed. The runtime buffer can be smaller than the allocation bound, with token metadata identifying valid rows.
-- `output_is_reduced()` describes cross-rank reduction ownership, not just top-k reduction within a token.
+- `output_is_reduced()` reports whether combine completed the cross-rank reduction that the runner would otherwise perform with its TP all-reduce. Top-k reduction and runner-owned PCP collectives are separate.
 
 Honor the input-quantization ownership contract. Preserve or return the routing IDs, weights, and token metadata needed by the experts and combine operation. Account for local/global expert IDs and routing tables when expert placement is not contiguous.
 
@@ -126,7 +128,7 @@ If extending an existing format, update that format's selection logic, such as [
 
 ### 2. Select a compatible backend and create loadable parameters
 
-Determine the weight and activation `QuantKey`s and call the appropriate oracle. These keys describe scheme compatibility, including scaling granularity; they are not the runtime tensors in `FusedMoEQuantConfig`. If the scheme is new, follow [Extend or add an oracle](#extend-or-add-an-oracle).
+For an oracle-based integration, determine the weight and activation `QuantKey`s and call the family oracle. These keys describe scheme compatibility, including scaling granularity. Build the runtime `FusedMoEQuantConfig` from the loaded tensors after conversion. For a new selection policy, see [Extend or add an oracle](#extend-or-add-an-oracle).
 
 Implement `create_weights()` to register expert weights, scales, zero points, and biases as required on `RoutedExperts`. Respect the local expert count and partitioned dimensions supplied by the layer. Preserve the supplied loader attributes, including `weight_loader`, and attach the scale/packing metadata expected by [`RoutedExperts.weight_loader()`](../../vllm/model_executor/layers/fused_moe/routed_experts.py). Account for merged gate/up weights, non-gated models, sharding, and padding where supported.
 
@@ -139,7 +141,7 @@ Implement `process_weights_after_loading()` with a clear order:
 1. Process loaded weights/scales and convert them to the selected backend's format.
 2. Replace or update the layer's parameters using the existing parameter helpers as appropriate, preserving the weight-reload contract.
 3. Implement `get_fused_moe_quant_config()` using the final runtime tensors and cache the result on `moe_quant_config`.
-4. Construct the kernel through the oracle, passing expert routing tables where required, and store it on `moe_kernel`.
+4. Construct the kernel through the family's oracle or assembly helper. Pass expert routing tables where required and store the kernel on `moe_kernel`.
 5. Run any required experts post-load hooks and retain constants via `keep_constants()`.
 
 `Fp8MoEMethod._setup_kernel()` and `_init_moe_kernel()` show this ordering. Its preprocessed-weight path rebuilds the kernel without converting weights again. Support preprocessed weights or weight reloads only with the corresponding lifecycle implemented and tested.
