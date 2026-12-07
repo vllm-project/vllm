@@ -18,7 +18,8 @@ someone else's figure, not re-measured here; **SUPPOSÉ** = inference.
 - **The complementarity is regular.** Mellum passes `c19` and `c27` on 4 passes out of 4
   where MiniCPM5 fails; MiniCPM5 passes the tool items Mellum loses (`t09`, `t12` on 4 of
   4). Routing by task type (code to Mellum, tools and long-context lookup to MiniCPM5)
-  would score 88 with no verifier at all.
+  would score 88 with no verifier at all. That figure is an **oracle**: it routes by the
+  section the bench assigns to each item, a label a real task does not carry.
 - **One blind spot is shared.** `t05` (the answer is in the question, the model must not
   call the tool) is failed by both models on all ten passes. No ensemble of the two
   reaches it.
@@ -30,9 +31,13 @@ someone else's figure, not re-measured here; **SUPPOSÉ** = inference.
   verifier never broke a passing item. Of the 9 items where one producer alone is right, it
   takes that one 7 times, 8 with the candidates in the other order: it follows the answer,
   not the position, and one miss (`c27`) is stable. On this bench a fixed routing by
-  section scores the same 88 with no verifier call: the verifier only pays where the task
-  type does not already name the better producer. Detail and cost in "Results — verifier
-  montage".
+  section scores the same 88 with no verifier call, and on the 83 verified items both
+  score 80 with different misses (routing: `f08`, `f09`, `t05`; montage: `c27`, `f08`,
+  `t05`). The two are not interchangeable: the routing reads the section, which the bench
+  provides and a real task does not; the montage reads the answers. On this bench the
+  verifier buys **deployability, not accuracy**; whether it buys accuracy on a task that
+  carries no section label is the open question, and it is what montage (e) measures.
+  Detail and cost in "Results — verifier montage".
 
 ## Inputs
 
@@ -142,8 +147,12 @@ By section: code 29/30, tools 14/15, fr 14/15, qa 20/20, niah 11/11.
 - **Where exactly one producer is right (9 items), it takes that one 7 times.** On the two
   misses the right answer was in A once (`c27`) and in B once (`f08`).
 - **A fixed routing by section does as well on this bench**: code to Mellum (30/30), the
-  rest to MiniCPM5 (14/15, 13/15, 20/20, 11/11) scores 88 with no verifier call. The
-  verifier only pays where the task type does not already name the better producer.
+  rest to MiniCPM5 (14/15, 13/15, 20/20, 11/11) scores 88 with no verifier call. On the
+  83 verified items it is 80 of 83 (`f08`, `f09`, `t05` wrong), the same count as the
+  montage (80 of 83: `c27`, `f08`, `t05`); the 88 of 91 on both sides includes the 8 niah
+  items over the token ceiling, which the verifier never saw and MiniCPM5 passes. It is an
+  oracle baseline — it reads the bench's own section label — so it bounds what a
+  deployable router could reach; it is not a competing design.
 - **Cost**: 48,172 prompt and 42,493 completion tokens; 402 completion tokens per call at
   the median (113 to 1,481), the largest prompt 4,503 tokens. Every call reasoned (158,739
   characters of reasoning in all). Latency: median 19.2 s, p90 94.5 s, max 317.7 s; 49.9 min
@@ -183,7 +192,8 @@ draw, the two candidates in the other order; 10 more calls, **VÉRIFIÉ**, 2026-
 
 - **Swift alone on the same items.** Without that reference, the montage is only compared
   with its producers; whether the verifier is worth its calls against "ask Swift directly"
-  is open.
+  is open. The coordinator granted one pass on 2026-12-07 (83 calls, greedy, one call in
+  flight, gate before each): not run at the time of writing.
 - Montages (d) (MiniCPM5 twice) and (e) (with Voltron, po-2028): not run. Voltron's service
   refuses judgments by contract (`extract`, `classify`, `numbers`, `diff` only), so it
   cannot replace the verifier: its place as first reader is upstream, as a router.
@@ -195,7 +205,10 @@ draw, the two candidates in the other order; 10 more calls, **VÉRIFIÉ**, 2026-
   that wins 2 items for 91 producer calls and 83 verifier calls may lose on cost.
 - Outside the bench. The bench names the section of each item; a real task does not. The
   fixed routing by section is only deployable if something recovers that label from the
-  task itself, which is not measured.
+  task itself, which is not measured. Montage (e) — Voltron classifying each item into one
+  of the five sections, the harness routing by that class — is that measurement; it is
+  compared against the oracle routing (80 of 83) and the montage (80 of 83) on the same
+  items.
 
 ## Reproduction
 
