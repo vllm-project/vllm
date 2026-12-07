@@ -1292,7 +1292,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         },
     ),
     "Nemotron3_5TranscribeForConditionalGeneration": _HfExamplesInfo(
-        "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", is_available_online=False
+        "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
     ),
     "OmniASRForConditionalGeneration": _HfExamplesInfo(
         "hf-audio/omniasr-llm-300m-v2", min_transformers_version="5.24.1"
@@ -1511,6 +1511,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "CanaryForConditionalGeneration": _HfExamplesInfo("nvidia/canary-1b-v2"),
     "CohereAsrForConditionalGeneration": _HfExamplesInfo(
         "CohereLabs/cohere-transcribe-03-2026"
+    ),
+    "HybridAsrForConditionalGeneration": _HfExamplesInfo(
+        "AI71ai/Sirocco-ASR-v1",
     ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
@@ -1890,7 +1893,6 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
     "Nemotron3_5TranscribeMTPModel": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
         speculative_model="nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
-        is_available_online=False,
     ),
     "NemotronShortcutMTPModel": _HfExamplesInfo(
         "nvidia/NemotronShortcut",
