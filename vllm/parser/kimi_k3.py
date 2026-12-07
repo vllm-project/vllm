@@ -68,6 +68,7 @@ class KimiK3Parser(DelegatingParser):
                 id=tool_call.id,
                 name=tool_call.function.name,
                 arguments=tool_call.function.arguments,
+                arguments_form=tool_call.function.arguments_form,
             )
             for tool_call in tool_call_info.tool_calls
         ]

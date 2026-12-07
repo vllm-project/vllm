@@ -470,6 +470,33 @@ class TestCustomTools:
             {"role": "user", "content": "Continue"},
         ]
 
+    @pytest.mark.parametrize(
+        ("arguments", "payload"),
+        [
+            ('{"inp', ""),
+            ('{"input":"abc ', "abc "),
+            ('{"input": "a\\u', "a"),
+            ('{"input": "a\\ud83d\\ude00', "a\U0001f600"),
+        ],
+    )
+    def test_truncated_custom_tool_history(self, arguments, payload):
+        (item,) = build_response_output_items(
+            reasoning=None,
+            content=None,
+            tool_calls=[
+                FunctionCall(name="run", arguments=arguments, arguments_form="json")
+            ],
+            tools=[CustomTool(type="custom", name="run")],
+            finish_reason="length",
+        )
+        assert isinstance(item, ResponseCustomToolCall)
+        assert item.input == payload
+        (message,) = construct_chat_messages_with_tool_call([item])
+        tool_calls = message["tool_calls"]
+        assert tool_calls is not None
+        (call,) = tool_calls
+        assert json.loads(call["function"]["arguments"]) == {"input": payload}
+
     def test_decode_custom_tool_input(self):
         assert decode_custom_tool_input('{"input": "pwd"}') == "pwd"
         assert decode_custom_tool_input('{"cmd": "pwd"}') == '{"cmd": "pwd"}'

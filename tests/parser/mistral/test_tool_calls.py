@@ -640,6 +640,43 @@ def test_extract_tool_calls_streaming_pre_v11_unusual_calls(
     )
 
 
+def test_pre_v11_argument_forms_follow_each_call(
+    mistral_pre_v11_tool_parser, mistral_pre_v11_tokenizer
+):
+    partial_input = '{"input": "abc'
+    prefix = (
+        '[TOOL_CALLS] [{"name": "raw", "arguments": '
+        + json.dumps(partial_input)
+        + '}, {"name": "wrapped", "arguments": '
+    )
+    result = mistral_pre_v11_tool_parser.extract_tool_calls(
+        prefix + partial_input + '"}}]', request=_DUMMY_REQUEST
+    )
+    assert [
+        (tc.function.name, tc.function.arguments, tc.function.arguments_form)
+        for tc in result.tool_calls
+    ] == [
+        ("raw", partial_input, "complete_string"),
+        ("wrapped", '{"input": "abc"}', "json"),
+    ]
+
+    streamed = {0: "", 1: ""}
+    forms: dict[int, set[str | None]] = {0: set(), 1: set()}
+    for delta in stream_delta_message_generator(
+        mistral_pre_v11_tool_parser,
+        mistral_pre_v11_tokenizer,
+        prefix + partial_input,
+        None,
+    ):
+        for call in delta.tool_calls:
+            if call.function is not None and call.function.arguments is not None:
+                streamed[call.index] += call.function.arguments
+                forms[call.index].add(call.arguments_form)
+
+    assert streamed == {0: partial_input, 1: partial_input}
+    assert forms == {0: {"complete_string"}, 1: {"json"}}
+
+
 @pytest.mark.parametrize(
     ids=[
         "single_tool_add",

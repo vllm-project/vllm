@@ -314,6 +314,9 @@ class FunctionDefinition(OpenAIBaseModel):
         return data
 
 
+ToolArgumentsForm: TypeAlias = Literal["json", "complete_string"]
+
+
 class FunctionCall(OpenAIBaseModel):
     # Internal field to preserve native tool call ID from tool parser.
     # Excluded from serialization to maintain OpenAI API compatibility
@@ -321,6 +324,8 @@ class FunctionCall(OpenAIBaseModel):
     id: str | None = Field(default=None, exclude=True)
     name: str
     arguments: str
+    # internal provenance: JSON text (possibly partial) or an extracted string value
+    arguments_form: ToolArgumentsForm | None = Field(default=None, exclude=True)
 
 
 class ToolCall(OpenAIBaseModel):
@@ -340,6 +345,7 @@ class DeltaToolCall(OpenAIBaseModel):
     type: Literal["function"] | None = None
     index: int
     function: DeltaFunctionCall | None = None
+    arguments_form: ToolArgumentsForm | None = Field(default=None, exclude=True)
 
 
 class ExtractedToolCallInformation(BaseModel):

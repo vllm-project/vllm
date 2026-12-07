@@ -432,6 +432,7 @@ class DelegatingParser(Parser):
                     id=self._make_tool_call_id(function_name),
                     name=function_name,
                     arguments=content,
+                    arguments_form="json",
                 )
             )
             content = None
@@ -449,6 +450,7 @@ class DelegatingParser(Parser):
                         id=self._make_tool_call_id(tc.name),
                         name=tc.name,
                         arguments=json.dumps(tc.parameters, ensure_ascii=False),
+                        arguments_form="json",
                     )
                 )
             content = None
@@ -465,6 +467,7 @@ class DelegatingParser(Parser):
                         id=tc.id,
                         name=tc.function.name,
                         arguments=tc.function.arguments,
+                        arguments_form=tc.function.arguments_form,
                     )
                     for tc in tool_call_info.tool_calls
                 )

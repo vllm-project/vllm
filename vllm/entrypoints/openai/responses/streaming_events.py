@@ -65,7 +65,11 @@ from openai.types.responses.response_reasoning_item import (
 from openai.types.responses.tool import Tool
 from openai_harmony import Message as HarmonyMessage
 
-from vllm.entrypoints.generate.base.protocol import DeltaMessage, DeltaToolCall
+from vllm.entrypoints.generate.base.protocol import (
+    DeltaMessage,
+    DeltaToolCall,
+    ToolArgumentsForm,
+)
 from vllm.entrypoints.mcp.tool_server import ToolServer
 from vllm.entrypoints.openai.parser.harmony_utils import (
     extract_function_from_recipient,
@@ -843,6 +847,7 @@ class SimpleStreamingState:
     tool_call_index: int | None = None
     tool_call_is_custom: bool = False
     tool_call_is_tool_search: bool = False
+    tool_call_arguments_form: ToolArgumentsForm | None = None
     tool_call_payload: str = ""
     # End of the custom-tool arguments decoded into tool_call_payload, or -1
     # once they need a full decode.
@@ -1084,6 +1089,7 @@ def emit_simple_tool_call_open(
     state.tool_call_index = index
     state.tool_call_is_custom = is_custom
     state.tool_call_is_tool_search = is_tool_search
+    state.tool_call_arguments_form = None
     state.tool_call_payload = ""
     state.tool_call_payload_end = 0
     state.accumulated_text = ""
@@ -1167,6 +1173,9 @@ def emit_simple_tool_call_delta(
         # sent in full with the item's done event.
         return []
     if state.tool_call_is_custom:
+        if state.tool_call_arguments_form == "complete_string":
+            # a complete raw string may itself look like an unfinished JSON wrapper
+            return []
         return _emit_custom_tool_input_delta(state, _custom_tool_input_prefix(state))
     return [
         ResponseFunctionCallArgumentsDeltaEvent(
@@ -1194,7 +1203,10 @@ def emit_simple_tool_call_done(
             item_id=state.current_item_id,
         )
     elif state.tool_call_is_custom:
-        payload = decode_custom_tool_input(state.accumulated_text)
+        payload = decode_custom_tool_input(
+            state.accumulated_text,
+            json_arguments=state.tool_call_arguments_form == "json",
+        )
         events = _emit_custom_tool_input_delta(state, payload)
         events.append(
             ResponseCustomToolCallInputDoneEvent(
@@ -1422,6 +1434,8 @@ class SimpleStreamingEventProcessor:
             assert delta_message.tool_calls is not None
             combined_args = ""
             for tc in delta_message.tool_calls:
+                if tc.arguments_form is not None:
+                    self.state.tool_call_arguments_form = tc.arguments_form
                 if tc.function is not None and tc.function.arguments:
                     combined_args += tc.function.arguments
             if combined_args:

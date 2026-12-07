@@ -921,6 +921,7 @@ class ParserEngine(Parser):
                     id=tc.id,
                     name=tc.function.name,
                     arguments=tc.function.arguments,
+                    arguments_form=tc.function.arguments_form,
                 )
                 for tc in tool_call_info.tool_calls
             ]

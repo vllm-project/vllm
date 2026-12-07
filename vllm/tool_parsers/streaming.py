@@ -34,6 +34,7 @@ def extract_named_tool_call_streaming(
         delta_tool_call = DeltaToolCall(
             function=DeltaFunctionCall(arguments=delta_text),
             index=tool_call_array_index,
+            arguments_form="json",
         )
     else:
         if is_mistral_tokenizer(tokenizer):
@@ -55,6 +56,7 @@ def extract_named_tool_call_streaming(
                 arguments=delta_text,
             ),
             index=tool_call_array_index,
+            arguments_form="json",
         )
         function_name_returned = True
     return (
@@ -285,6 +287,7 @@ def extract_required_tool_call_streaming(
                             name=None,
                             arguments=new_arguments,
                         ),
+                        arguments_form="json",
                     )
                 )
             continue
@@ -302,6 +305,7 @@ def extract_required_tool_call_streaming(
                     name=span.name,
                     arguments=current_text[span.args_start : end],
                 ),
+                arguments_form="json",
             )
         )
 

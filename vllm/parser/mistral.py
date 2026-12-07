@@ -45,6 +45,7 @@ from vllm.sampling_params import StructuredOutputsParams, check_json_nesting
 from vllm.utils.mistral import is_mistral_tokenizer
 
 if TYPE_CHECKING:
+    from vllm.entrypoints.generate.base.protocol import ToolArgumentsForm
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
     )
@@ -161,13 +162,18 @@ def _pre_v11_function_calls(parsed: Any) -> list[FunctionCall]:
             continue
         name = tool_call.get("name")
         arguments = tool_call.get("arguments")
+        arguments_form: ToolArgumentsForm = (
+            "complete_string" if isinstance(arguments, str) else "json"
+        )
         if arguments is None:
             arguments = "{}"
         elif not isinstance(arguments, str):
             arguments = json.dumps(arguments, ensure_ascii=False)
         function_calls.append(
             FunctionCall(
-                name=name if isinstance(name, str) else "", arguments=arguments
+                name=name if isinstance(name, str) else "",
+                arguments=arguments,
+                arguments_form=arguments_form,
             )
         )
     return function_calls
@@ -806,6 +812,7 @@ class MistralParser(ParserEngine):
                 current_tool_call.function.arguments = (
                     self.current_tool_string_arguments
                 )
+                current_tool_call.arguments_form = "complete_string"
                 self.current_tool_string_arguments = None
             if self.streaming_state == StreamingState.PARSING_NAME_COMPLETED:
                 self.streaming_state = StreamingState.WAITING_FOR_TOOL_KEY
@@ -816,6 +823,7 @@ class MistralParser(ParserEngine):
                 if self.streaming_state == StreamingState.PARSING_ARGUMENTS_COMPLETED:
                     self.streaming_state = StreamingState.WAITING_FOR_TOOL_KEY
                 current_tool_call_modified = True
+                current_tool_call.arguments_form = "json"
                 if current_tool_call.function.arguments is None:
                     current_tool_call.function.arguments = delta_to_be_parsed
                 else:

@@ -23,6 +23,7 @@ from vllm.entrypoints.generate.base.protocol import (
     DeltaToolCall,
 )
 from vllm.entrypoints.openai.responses import utils as responses_utils
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.streaming_events import (
     SimpleStreamingEventProcessor,
     StreamingState,
@@ -35,6 +36,9 @@ from vllm.entrypoints.openai.responses.streaming_events import (
 from vllm.entrypoints.openai.responses.utils import (
     decode_custom_tool_input,
     decode_custom_tool_input_prefix,
+)
+from vllm.entrypoints.serve.utils.tool_calls_utils import (
+    maybe_filter_parallel_tool_calls,
 )
 
 
@@ -299,6 +303,45 @@ class TestCustomToolStreaming:
             "crm",
             "patch",
         )
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    def test_truncated_input_uses_each_calls_argument_form(self, parallel):
+        request = ResponsesRequest(
+            input="run",
+            tools=[CustomTool(type="custom", name="run")],
+            parallel_tool_calls=parallel,
+        )
+        processor = SimpleStreamingEventProcessor(tools=request.tools)
+        arguments = '{"input": "abc'
+        raw = _make_tool_call(0, "run", arguments)
+        raw.arguments_form = "complete_string"
+        wrapper = _make_tool_call(1, arguments=arguments)
+        wrapper.arguments_form = "json"
+
+        events = []
+        for call in (raw, _make_tool_call(1, "run"), wrapper):
+            delta = maybe_filter_parallel_tool_calls(
+                DeltaMessage(tool_calls=[call]), request
+            )
+            events += _run_through_processor(processor, delta)
+        events += processor.close_current("incomplete")
+
+        expected = [arguments, "abc"] if parallel else [arguments]
+        assert [item.input for item in processor.output_items] == expected
+        for item, payload in zip(processor.output_items, expected):
+            deltas = [
+                e.delta
+                for e in events
+                if e.type == "response.custom_tool_call_input.delta"
+                and e.item_id == item.id
+            ]
+            assert "".join(deltas) == payload
+            assert [
+                e.input
+                for e in events
+                if e.type == "response.custom_tool_call_input.done"
+                and e.item_id == item.id
+            ] == [payload]
 
     def test_unrelated_keys_are_not_streamed_as_payload(self):
         """Review repro: chunks of an object whose input key arrives last must

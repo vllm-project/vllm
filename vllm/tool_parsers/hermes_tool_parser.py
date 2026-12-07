@@ -101,6 +101,7 @@ class Hermes2ProToolParser(ToolParser):
                             arguments=json.dumps(
                                 function_call["arguments"], ensure_ascii=False
                             ),
+                            arguments_form="json",
                         ),
                     )
                     for function_call in raw_function_calls
@@ -157,7 +158,8 @@ class Hermes2ProToolParser(ToolParser):
                 overlap = partial_tag_overlap(raw, self.tool_call_end_token)
                 if overlap:
                     raw = raw[:-overlap]
-                tc_json = raw.strip()
+                # trailing whitespace may belong to a still-open argument string
+                tc_json = raw.lstrip()
                 # Valid JSON without closing tag = complete body,
                 # tag tokens just haven't arrived yet.
                 is_complete = is_complete_json(tc_json) if tc_json else False
@@ -258,6 +260,7 @@ class Hermes2ProToolParser(ToolParser):
                             function=DeltaFunctionCall(arguments=args_diff).model_dump(
                                 exclude_none=True
                             ),
+                            arguments_form="json",
                         )
                     )
 
