@@ -212,7 +212,7 @@ class GlmAsrEncoderAttention(nn.Module):
         max_seqlen: torch.Tensor,
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
-        """Attention over packed tokens, bounded per item by ``cu_seqlens``."""
+        """Attention over packed tokens, bounded per item by `cu_seqlens`."""
         num_tokens = hidden_states.size(0)
         qkv, _ = self.qkv_proj(hidden_states)
         q_size = self.num_heads_per_rank * self.head_dim
