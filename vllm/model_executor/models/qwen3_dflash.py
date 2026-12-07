@@ -206,15 +206,12 @@ def dflash_qknorm_rope_kv_insert(
     k_norm_weight: torch.Tensor,
     cos_sin_cache: torch.Tensor,
     positions: torch.Tensor,
-    num_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    rotary_dim: int,
+    q_size: int,
     eps: float,
     layer_name: LayerNameType,
 ) -> torch.Tensor:
-    """The per-head QK RMSNorm and NeoX RoPE of `qkv` in one kernel, which also
-    stores the draft tokens' k/v in the layer's FlashInfer cache; returns q.
+    """Returns q after per-head QK RMSNorm and NeoX RoPE of `qkv`, also storing
+    k/v into the layer's FlashInfer cache, in one `fused_qknorm_rope_cache`.
 
     A custom op so the slot mapping is read when it runs: read in the compiled
     forward, it is fixed at trace time, when the draft layers have none.
@@ -222,11 +219,10 @@ def dflash_qknorm_rope_kv_insert(
     _, layer, kv_cache, slot_mapping = get_attention_context(
         _resolve_layer_name(layer_name)
     )
-    kv_cache_dtype = layer.kv_cache_dtype
-    if slot_mapping is None or kv_cache.numel() == 0:  # no KV cache to write yet
-        slot_mapping = positions[:0]
-        kv_cache = qkv.new_empty(1, num_kv_heads, 1, 2 * head_dim)
-        kv_cache_dtype = "auto"
+    head_dim, cache_dtype = layer.head_size, layer.kv_cache_dtype
+    if slot_mapping is None or kv_cache.numel() == 0:  # no cache to write yet
+        slot_mapping, cache_dtype = positions[:0], "auto"
+        kv_cache = qkv.new_empty(1, layer.num_kv_heads, 1, 2 * head_dim)
     # FlashInfer's (blocks, heads, block_size, 2 * head_dim) cache.
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
     q, _, _ = ops.fused_qknorm_rope_cache(
@@ -238,12 +234,12 @@ def dflash_qknorm_rope_kv_insert(
         slot_mapping,
         key_cache,
         value_cache,
-        num_heads,
-        num_kv_heads,
+        q_size // head_dim,
+        layer.num_kv_heads,
         head_dim,
-        rotary_dim,
+        cos_sin_cache.shape[-1],
         eps,
-        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_dtype=cache_dtype,
         k_scale=layer._k_scale,
         v_scale=layer._v_scale,
     )
@@ -256,14 +252,11 @@ def dflash_qknorm_rope_kv_insert_fake(
     k_norm_weight: torch.Tensor,
     cos_sin_cache: torch.Tensor,
     positions: torch.Tensor,
-    num_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    rotary_dim: int,
+    q_size: int,
     eps: float,
     layer_name: LayerNameType,
 ) -> torch.Tensor:
-    return qkv.new_empty(qkv.shape[0], num_heads * head_dim)
+    return qkv.new_empty(qkv.shape[0], q_size)
 
 
 direct_register_custom_op(
@@ -427,10 +420,7 @@ class DFlashQwen3Attention(nn.Module):
                 self.k_norm.weight,
                 self.rotary_emb.cos_sin_cache,
                 positions,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                self.rotary_emb.rotary_dim,
+                self.q_size,
                 self.q_norm.variance_epsilon,
                 _encode_layer_name(self.attn.layer_name),
             )

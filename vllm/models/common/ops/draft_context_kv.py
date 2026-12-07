@@ -139,15 +139,18 @@ def shared_slot_mapping(
     if slot_mapping is None or isinstance(slot_mapping, torch.Tensor):
         return slot_mapping
     first = slot_mapping[0]
-    if first is None or any(
-        s is None
-        or s.data_ptr() != first.data_ptr()
-        or s.shape != first.shape
-        or s.stride() != first.stride()
+    shared = all(
+        s is not None and s.data_ptr() == first.data_ptr() and s.shape == first.shape
         for s in slot_mapping
-    ):
-        return None
-    return first
+    )
+    return first if shared else None
+
+
+_FP8_DTYPES = {
+    "fp8": torch.float8_e4m3fn,
+    "fp8_e4m3": torch.float8_e4m3fn,
+    "fp8_e5m2": torch.float8_e5m2,
+}
 
 
 class ContextKVWriter:
@@ -155,9 +158,8 @@ class ContextKVWriter:
     scale pointer tables rebuilt only when the caches move."""
 
     def __init__(self) -> None:
-        self._addresses: tuple[int, ...] | None = None
-        self._cache_ptrs: torch.Tensor | None = None
-        self._scale_ptrs: torch.Tensor | None = None
+        self._addresses: tuple[int, ...] = ()
+        self._ptrs: tuple[torch.Tensor, torch.Tensor | None] | None = None
 
     def __call__(
         self,
@@ -170,64 +172,40 @@ class ContextKVWriter:
         eps: float,
     ) -> None:
         """`kv` `[N, L, 2, nkv, hd]` of the `attns` (`Attention` layers),
-        `weight` `[L, hd]`, `rope` the full-rotary cos/sin cache in `kv`'s dtype;
-        one slot mapping, or the same one per layer. No slot mapping stores
-        nothing."""
+        `weight` `[L, hd]`, `rope` the full-rotary cos/sin cache in `kv`'s dtype.
+        No slot mapping stores nothing."""
         slots = shared_slot_mapping(slot_mapping)
         if slots is None:
-            assert not isinstance(slot_mapping, (list, tuple)) or all(
+            assert not isinstance(slot_mapping, list) or all(
                 s is None for s in slot_mapping
             ), "the draft layers span several KV cache groups"
             return
-        assert kv.is_contiguous() and kv.dtype == torch.bfloat16
-        assert rope.dtype == kv.dtype and rope.shape[-1] == kv.shape[-1]
-        assert slots.stride(0) == 1
         caches = [attn.kv_cache for attn in attns]
-        cache = caches[0]
-        cache_dtype = attns[0].kv_cache_dtype
-        fp8_dtype = {
-            "fp8": torch.float8_e4m3fn,
-            "fp8_e4m3": torch.float8_e4m3fn,
-            "fp8_e5m2": torch.float8_e5m2,
-        }.get(cache_dtype)
-        for attn, c in zip(attns, caches):
-            assert attn.attn_backend.get_name() in ("FLASH_ATTN", "FLASHINFER")
-            assert attn.impl.dcp_world_size == 1
-            assert attn.kv_sharing_target_layer_name is None
-            assert attn.kv_cache_dtype == cache_dtype
-            assert c.dtype == cache.dtype and c.device == kv.device
-            assert c.dtype == kv.dtype or fp8_dtype is not None
-            assert c.ndim == 4 and c.stride(-1) == 1
-            assert c.shape[1] == kv.shape[3]
-            assert c.shape[-1] == 2 * kv.shape[-1]
-            assert c.shape == cache.shape and c.stride() == cache.stride()
-        cache_pointers = tuple(c.data_ptr() for c in caches)
-        scale_pointers = (
-            tuple(
-                s.data_ptr() for attn in attns for s in (attn._k_scale, attn._v_scale)
-            )
-            if fp8_dtype is not None
-            else ()
+        cache, fp8 = caches[0], _FP8_DTYPES.get(attns[0].kv_cache_dtype)
+        assert kv.is_contiguous() and kv.dtype == rope.dtype == torch.bfloat16
+        assert rope.shape[-1] == kv.shape[-1] and slots.stride(0) == 1
+        assert cache.ndim == 4 and cache.shape[1] == kv.shape[3]
+        assert cache.shape[3] == 2 * kv.shape[4] and (fp8 or cache.dtype == kv.dtype)
+        assert all(
+            c.shape == cache.shape and c.stride() == cache.stride() for c in caches
         )
-        if self._addresses != cache_pointers + scale_pointers:
+        scales = [s for a in attns for s in (a._k_scale, a._v_scale)] if fp8 else []
+        addresses = tuple(t.data_ptr() for t in caches + scales)
+        if addresses != self._addresses:
             # A captured graph would replay the H2D copy from a transient buffer.
             assert not torch.cuda.is_current_stream_capturing()
-            self._cache_ptrs = async_tensor_h2d(cache_pointers, kv.device, torch.int64)
-            self._scale_ptrs = (
-                async_tensor_h2d(scale_pointers, kv.device, torch.int64)
-                if scale_pointers
-                else None
-            )
-            self._addresses = cache_pointers + scale_pointers
-        assert self._cache_ptrs is not None
+            ptrs = async_tensor_h2d(list(addresses), kv.device, torch.int64)
+            self._ptrs = ptrs[: len(caches)], ptrs[len(caches) :] if fp8 else None
+            self._addresses = addresses
+        assert self._ptrs is not None
         store_context_kv(
             kv,
             weight,
             positions,
             rope,
-            self._cache_ptrs,
+            self._ptrs[0],
             slots,
-            cache.view(fp8_dtype) if fp8_dtype is not None else cache,
+            cache.view(fp8) if fp8 else cache,
             eps,
-            self._scale_ptrs,
+            self._ptrs[1],
         )
