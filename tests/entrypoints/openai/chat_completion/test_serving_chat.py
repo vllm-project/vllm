@@ -3218,6 +3218,7 @@ def _build_harmony_online_renderer(
 ) -> OnlineRenderer:
     engine = MockEngine()
     engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
+    engine.renderer.chat_template_config = None
     engine.renderer.config.kv_transfer_config = (
         KVTransferConfig(kv_connector=kv_connector, kv_role="kv_both")
         if kv_connector
