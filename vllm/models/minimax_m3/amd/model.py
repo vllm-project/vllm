@@ -145,7 +145,7 @@ from vllm.models.minimax_m3.amd.specialized_decode.runtime import (
 from vllm.models.minimax_m3.common.encoder_cudagraph import (
     MiniMaxM3EncoderCudaGraphMixin,
 )
-from vllm.models.minimax_m3.common.indexer import MiniMaxM3Indexer
+from vllm.models.minimax_m3.common.indexer import MiniMaxM3Indexer, ubatch_buffer
 from vllm.models.minimax_m3.common.mm_preprocess import (
     MiniMaxM3VLDummyInputsBuilder,
     MiniMaxM3VLMultiModalProcessor,
@@ -845,7 +845,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
         # Shared top-k buffer: the indexer writes the selected blocks into it and
         # the attend impl reads them back (no Python value crosses the break).
-        self.topk_indices_buffer = topk_indices_buffer
+        self._topk_indices_buffer = topk_indices_buffer
         # One fused kernel inserts both caches, so NVFP4 K/V needs an NVFP4
         # index cache.
         self.use_nvfp4_kv = get_kv_quant_mode(self.kv_cache_dtype).is_nvfp4
@@ -905,8 +905,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         )
         # Read back off the layer by the AITER attend, which builds the table
         # itself when they are absent.
-        self.sparse_bt_buffer = sparse_bt_buffer
-        self.sparse_ctx_buffer = sparse_ctx_buffer
+        self._sparse_bt_buffer = sparse_bt_buffer
+        self._sparse_ctx_buffer = sparse_ctx_buffer
         # Same condition the forward dispatches on, so the indexer built here
         # and the branch that calls it cannot disagree about which one this is.
         self.indexer: MiniMaxM3Indexer | MiniMaxM3MSAIndexer | None
@@ -941,6 +941,22 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         compilation_config.static_forward_context[self.layer_name] = self
         self.kv_cache = torch.tensor([])  # replaced by bind_kv_cache
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor | None:
+        return ubatch_buffer(self._topk_indices_buffer, 3)
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._topk_indices_buffer = buffer
+
+    @property
+    def sparse_bt_buffer(self) -> torch.Tensor | None:
+        return ubatch_buffer(self._sparse_bt_buffer, 2)
+
+    @property
+    def sparse_ctx_buffer(self) -> torch.Tensor | None:
+        return ubatch_buffer(self._sparse_ctx_buffer, 1)
 
     def get_attn_backend(self) -> type[MiniMaxM3SparseBackend]:
         return self.attn_backend
@@ -1729,11 +1745,23 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self.sparse_bt_buffer: torch.Tensor | None = None
         self.sparse_ctx_buffer: torch.Tensor | None = None
         self.indexer_cp = False
-        if _sparse_attention_layer_ids(config):
+        sparse_layers = _sparse_attention_layer_ids(config)
+        skip_layers = {i for i in sparse_layers if _should_skip_index_topk(config, i)}
+        # A sharing layer reads the selection after the TP all-reduces that
+        # follow the layer that computed it, where DBO runs the other microbatch
+        # through the same layers: one copy per microbatch.
+        parallel_config = vllm_config.parallel_config
+        ubatch_shape = (
+            (parallel_config.num_ubatches,)
+            if skip_layers and parallel_config.use_ubatching
+            else ()
+        )
+        if sparse_layers:
             tp_size = get_tensor_model_parallel_world_size()
             num_index_heads = max(1, config.index_n_heads // tp_size)
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             self.topk_indices_buffer = torch.empty(
+                *ubatch_shape,
                 num_index_heads,
                 max_tokens,
                 config.index_topk_blocks,
@@ -1778,12 +1806,15 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 rows = max_tokens * num_kv_heads
                 self.msa_indexer_impl_cls = impl_cls
                 self.sparse_bt_buffer = torch.empty(
+                    *ubatch_shape,
                     rows,
                     config.index_topk_blocks
                     * (config.index_block_size // ASM_PAGE_SIZE),
                     dtype=torch.int32,
                 )
-                self.sparse_ctx_buffer = torch.empty(rows, dtype=torch.int32)
+                self.sparse_ctx_buffer = torch.empty(
+                    *ubatch_shape, rows, dtype=torch.int32
+                )
             # Resolved once here and handed to every layer. The gate reads
             # only config, topology and the selection above, so re-asking per
             # layer would give the same answer -- but the projection's shard
@@ -1805,8 +1836,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 )
         else:
             self.topk_indices_buffer = None
-        sparse_layers = _sparse_attention_layer_ids(config)
-        skip_layers = {i for i in sparse_layers if _should_skip_index_topk(config, i)}
         if pp_splits_layer_sharing(
             config.num_hidden_layers, sparse_layers, skip_layers
         ):
