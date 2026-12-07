@@ -27,6 +27,7 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.routing import APIRoute
 from packaging.version import Version
 from starlette.datastructures import State
 from vllm_add_dummy_endpoint_plugin import DummyAdminEndpointPlugin
@@ -301,11 +302,217 @@ async def test_endpoint_plugin_override_preserves_other_methods(
     assert post_response.status_code == 201
     assert post_response.json() == {"value": 7}
     assert invalid_response.status_code == 422
-    assert original_route.methods == {"GET", "POST"}
+    assert original_route not in app.routes
+    if isinstance(original_route, APIRoute):  # FastAPI < 0.137 copies routes
+        assert original_route.methods == {"GET", "POST"}
     assert core.routes[0].methods == {"GET", "POST"}
     operations = app.openapi()["paths"]["/shared"]
     assert "202" in operations["get"]["responses"]
     assert "201" in operations["post"]["responses"]
+
+
+@pytest.mark.asyncio
+async def test_endpoint_plugin_overrides_route_in_nested_router(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A route from a nested, prefixed router is overridden at its full path
+    while its sibling routes and the routers themselves stay unchanged."""
+    inner = APIRouter()
+
+    @inner.get("/shared", status_code=201)
+    async def original():
+        return {"served_by": "core"}
+
+    @inner.get("/sibling")
+    async def sibling():
+        return {"served_by": "sibling"}
+
+    outer = APIRouter(prefix="/v1")
+    outer.include_router(inner, prefix="/inner")
+
+    plugin = APIRouter()
+
+    @plugin.get("/v1/inner/shared", status_code=202)
+    async def replacement():
+        return {"served_by": "plugin"}
+
+    app = FastAPI()
+    app.include_router(outer)
+    inner_routes = list(inner.routes)
+    outer_routes = list(outer.routes)
+    monkeypatch.setattr(
+        "vllm.plugins.load_endpoint_plugins",
+        lambda supported_tasks: [_RouterEndpointPlugin(plugin)],
+    )
+    attach_endpoint_plugins(app, ())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/v1/inner/shared")
+        sibling_response = await client.get("/v1/inner/sibling")
+
+    assert response.status_code == 202
+    assert response.json() == {"served_by": "plugin"}
+    assert sibling_response.status_code == 200
+    assert sibling_response.json() == {"served_by": "sibling"}
+    assert inner.routes == inner_routes
+    assert outer.routes == outer_routes
+    responses = app.openapi()["paths"]["/v1/inner/shared"]["get"]["responses"]
+    assert "202" in responses
+    assert "201" not in responses
+
+
+@pytest.mark.asyncio
+async def test_endpoint_plugin_override_keeps_other_includes_of_router(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Overriding a route of a router included under two prefixes leaves the
+    route under the other prefix in place."""
+    inner = APIRouter()
+
+    @inner.get("/x")
+    async def original():
+        return {"served_by": "core"}
+
+    outer = APIRouter()
+    outer.include_router(inner, prefix="/a")
+    outer.include_router(inner, prefix="/b")
+
+    plugin = APIRouter()
+
+    @plugin.get("/a/x")
+    async def replacement():
+        return {"served_by": "plugin"}
+
+    app = FastAPI()
+    app.include_router(outer)
+    monkeypatch.setattr(
+        "vllm.plugins.load_endpoint_plugins",
+        lambda supported_tasks: [_RouterEndpointPlugin(plugin)],
+    )
+    attach_endpoint_plugins(app, ())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        overridden = await client.get("/a/x")
+        kept = await client.get("/b/x")
+
+    assert overridden.json() == {"served_by": "plugin"}
+    assert kept.status_code == 200
+    assert kept.json() == {"served_by": "core"}
+    assert "/b/x" in app.openapi()["paths"]
+
+
+@pytest.mark.asyncio
+async def test_endpoint_plugin_routes_without_override_stay_after_core(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Only the overriding routes of a plugin router move ahead; its other
+    routes do not shadow core routes."""
+    core = APIRouter()
+
+    @core.get("/health")
+    async def health():
+        return {"served_by": "core"}
+
+    @core.get("/items/special")
+    async def special():
+        return {"served_by": "core"}
+
+    plugin = APIRouter()
+
+    @plugin.get("/health")
+    async def plugin_health():
+        return {"served_by": "plugin"}
+
+    @plugin.get("/items/{name}")
+    async def plugin_item(name: str):
+        return {"served_by": "plugin"}
+
+    app = FastAPI()
+    app.include_router(core)
+    monkeypatch.setattr(
+        "vllm.plugins.load_endpoint_plugins",
+        lambda supported_tasks: [_RouterEndpointPlugin(plugin)],
+    )
+    attach_endpoint_plugins(app, ())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        health_response = await client.get("/health")
+        special_response = await client.get("/items/special")
+        other_response = await client.get("/items/other")
+
+    assert health_response.json() == {"served_by": "plugin"}
+    assert special_response.json() == {"served_by": "core"}
+    assert other_response.json() == {"served_by": "plugin"}
+
+
+@pytest.mark.asyncio
+async def test_endpoint_plugin_override_keeps_position_in_router(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A replacement takes the position of the replaced route, so it does not
+    shadow routes that come before it in the same router."""
+    core = APIRouter()
+
+    @core.get("/items/special")
+    async def special():
+        return {"served_by": "core"}
+
+    @core.get("/items/{name}")
+    async def item(name: str):
+        return {"served_by": "core"}
+
+    plugin = APIRouter()
+
+    @plugin.get("/items/{name}")
+    async def plugin_item(name: str):
+        return {"served_by": "plugin"}
+
+    app = FastAPI()
+    app.include_router(core)
+    monkeypatch.setattr(
+        "vllm.plugins.load_endpoint_plugins",
+        lambda supported_tasks: [_RouterEndpointPlugin(plugin)],
+    )
+    attach_endpoint_plugins(app, ())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        special_response = await client.get("/items/special")
+        other_response = await client.get("/items/other")
+
+    assert special_response.json() == {"served_by": "core"}
+    assert other_response.json() == {"served_by": "plugin"}
+
+
+def test_endpoint_plugin_keeps_routes_it_does_not_override(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Core routes without an overridden path are left exactly as they were."""
+    core = APIRouter()
+
+    @core.get("/core")
+    async def core_route():
+        return {"served_by": "core"}
+
+    plugin = APIRouter()
+
+    @plugin.get("/plugin")
+    async def plugin_route():
+        return {"served_by": "plugin"}
+
+    app = FastAPI()
+    app.include_router(core)
+    core_routes = list(app.routes)
+    monkeypatch.setattr(
+        "vllm.plugins.load_endpoint_plugins",
+        lambda supported_tasks: [_RouterEndpointPlugin(plugin)],
+    )
+    attach_endpoint_plugins(app, ())
+
+    assert app.routes[: len(core_routes)] == core_routes
 
 
 @pytest.mark.asyncio
