@@ -45,7 +45,9 @@ class PendingTree:
         # with a reference count, and freed ids are reused.
         self._block_id: dict[BlockHash, int] = {}
         self._block_hash: list[BlockHash | None] = []
-        # Each block id's cache key in KV cache group 0, built once.
+        # Each block id's cache key in KV cache group 0, built when the walk
+        # first reaches the block (most blocks of a long, uncached prompt never
+        # are), then kept.
         self._cache_key: list[BlockHashWithGroupId | None] = []
         self._refs: list[int] = []
         self._free: list[int] = []
@@ -66,7 +68,7 @@ class PendingTree:
             self._release(path)
         for request in requests:
             if request.request_id not in held:
-                path = [self._intern(h) for h in request.block_hashes]
+                path = self._intern(request.block_hashes)
                 tree_id = self._next_id
                 self._next_id += 1
                 self.tree.insert(tree_id, path)
@@ -76,12 +78,19 @@ class PendingTree:
         """Each held request's leading cached blocks, by tree id, from one walk
         of the tree against the cache of KV cache group 0."""
         get_one_block = block_pool.cached_block_hash_to_block.get_one_block
+        block_hash = self._block_hash
         cache_key = self._cache_key
 
         def step(cursor: None, edge: list[int]) -> tuple[int, None]:
             matched = 0
             for block_id in edge:
-                if get_one_block(cache_key[block_id]) is None:  # type: ignore[arg-type]
+                key = cache_key[block_id]
+                if key is None:
+                    key = cache_key[block_id] = make_block_hash_with_group_id(
+                        block_hash[block_id],  # type: ignore[arg-type]
+                        0,
+                    )
+                if get_one_block(key) is None:
                     break
                 matched += 1
             return matched, None
@@ -91,30 +100,55 @@ class PendingTree:
     def tree_id(self, request: Request) -> int:
         return self._held[request.request_id][0]
 
-    def _intern(self, block_hash: BlockHash) -> int:
-        block_id = self._block_id.get(block_hash)
-        if block_id is None:
-            if self._free:
-                block_id = self._free.pop()
-                self._block_hash[block_id] = block_hash
-                self._cache_key[block_id] = make_block_hash_with_group_id(block_hash, 0)
-                self._refs[block_id] = 0
-            else:
-                block_id = len(self._block_hash)
-                self._block_hash.append(block_hash)
-                self._cache_key.append(make_block_hash_with_group_id(block_hash, 0))
-                self._refs.append(0)
-            self._block_id[block_hash] = block_id
-        self._refs[block_id] += 1
-        return block_id
+    def _intern(self, block_hashes: list[BlockHash]) -> list[int]:
+        """Block ids for a prompt's block hashes, each with one more reference."""
+        block_id_of = self._block_id
+        refs = self._refs
+        path: list[int] = []
+        for i, block_hash in enumerate(block_hashes):
+            block_id = block_id_of.get(block_hash)
+            if block_id is None:
+                # Hashes chain, so once a block is new to the tree every later
+                # block of the prompt is too: allocate the rest in bulk.
+                path += self._allocate(block_hashes[i:])
+                break
+            refs[block_id] += 1
+            path.append(block_id)
+        return path
+
+    def _allocate(self, block_hashes: list[BlockHash]) -> list[int]:
+        """New block ids, one reference each, reusing freed ids first."""
+        free = self._free
+        num_reused = min(len(block_hashes), len(free))
+        block_ids = free[len(free) - num_reused :]
+        del free[len(free) - num_reused :]
+        for block_id, block_hash in zip(block_ids, block_hashes):
+            self._block_hash[block_id] = block_hash
+            self._refs[block_id] = 1
+        rest = block_hashes[num_reused:]
+        first = len(self._block_hash)
+        self._block_hash += rest
+        self._cache_key += [None] * len(rest)
+        self._refs += [1] * len(rest)
+        block_ids += range(first, first + len(rest))
+        self._block_id.update(zip(block_hashes, block_ids))
+        return block_ids
 
     def _release(self, path: list[int]) -> None:
-        for block_id in path:
-            self._refs[block_id] -= 1
-            if not self._refs[block_id]:
-                block_hash = self._block_hash[block_id]
-                assert block_hash is not None
-                del self._block_id[block_hash]
-                self._block_hash[block_id] = None
-                self._cache_key[block_id] = None
-                self._free.append(block_id)
+        refs = self._refs
+        # A block's requests include all of its successors', so references
+        # never rise along a path and the blocks this frees are its tail.
+        end = len(path)
+        while end and refs[path[end - 1]] == 1:
+            end -= 1
+        for block_id in path[:end]:
+            refs[block_id] -= 1
+        block_hash = self._block_hash
+        cache_key = self._cache_key
+        block_id_of = self._block_id
+        for block_id in path[end:]:
+            del block_id_of[block_hash[block_id]]  # type: ignore[arg-type]
+            block_hash[block_id] = None
+            cache_key[block_id] = None
+            refs[block_id] = 0
+        self._free += path[end:]

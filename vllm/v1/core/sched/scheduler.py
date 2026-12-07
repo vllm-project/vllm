@@ -483,7 +483,6 @@ class Scheduler(SchedulerInterface):
                     "falling back to arrival (fcfs) order."
                 )
             else:
-                self.pending_tree = PendingTree(self.policy.value)
                 coordinator = self.kv_cache_manager.coordinator
                 self.pending_tree_hits = (
                     isinstance(coordinator, UnitaryKVCacheCoordinator)
@@ -493,6 +492,9 @@ class Scheduler(SchedulerInterface):
                     and coordinator.group_block_size
                     == coordinator.block_pool.hash_block_size
                 )
+                # Elsewhere each request is probed and the tree is not needed.
+                if self.pending_tree_hits:
+                    self.pending_tree = PendingTree(self.policy.value)
             if self.scheduler_config.cache_aware_admission_window:
                 logger.warning(
                     "cache_aware_admission_window is ignored with scheduling "
