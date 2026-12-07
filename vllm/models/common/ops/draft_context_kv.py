@@ -7,6 +7,7 @@ Triton launch: the layer's K RMSNorm, full NeoX RoPE and the paged cache insert
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 
 
 @triton.jit(do_not_specialize=["ROWS", "NUM_SLOTS"])
@@ -209,11 +210,9 @@ class ContextKVWriter:
             else ()
         )
         if self._addresses != cache_pointers + scale_pointers:
-            self._cache_ptrs = torch.tensor(
-                cache_pointers, dtype=torch.int64, device=kv.device
-            )
+            self._cache_ptrs = async_tensor_h2d(cache_pointers, kv.device, torch.int64)
             self._scale_ptrs = (
-                torch.tensor(scale_pointers, dtype=torch.int64, device=kv.device)
+                async_tensor_h2d(scale_pointers, kv.device, torch.int64)
                 if scale_pointers
                 else None
             )
