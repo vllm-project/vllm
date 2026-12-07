@@ -33,6 +33,86 @@ sampling_params = SamplingParams(
 )
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "load_format,expected",
+    [
+        ("auto", True),
+        ("safetensors", True),
+        ("sharded_state", False),
+        ("runai_streamer_sharded", False),
+        ("tensorizer", False),
+    ],
+)
+def test_pcp_o_proj_load_format_eligibility(load_format, expected):
+    from vllm.model_executor.layers.pcp_o_proj import can_use_pcp_o_proj
+
+    assert (
+        can_use_pcp_o_proj(
+            None,
+            "model.layers.0.self_attn.o_proj",
+            16384,
+            8,
+            load_format=LoadConfig(load_format=load_format).load_format,
+        )
+        is expected
+    )
+
+
+@pytest.mark.cpu_test
+def test_rank_sharded_export_validation_preserves_state_dict():
+    from vllm.model_executor.model_loader.utils import (
+        check_tp_rank_weight_export_support,
+    )
+
+    model = torch.nn.Linear(2, 2)
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    check_tp_rank_weight_export_support(model)
+    torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("export_format", ["sharded_state", "tensorizer"])
+def test_rank_sharded_export_rejects_extra_partition_before_writing(
+    tmp_path, export_format
+):
+    class ExtraPartitionLinear(torch.nn.Linear):
+        supports_tp_rank_weight_export = False
+
+    model = torch.nn.Sequential(ExtraPartitionLinear(2, 2, bias=False))
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    output = tmp_path / "export"
+    output.mkdir()
+    if export_format == "sharded_state":
+
+        def save():
+            ShardedStateLoader.save_model(model, str(output))
+    else:
+        from transformers import OPTConfig
+
+        from vllm.config import ModelConfig
+        from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+        from vllm.model_executor.model_loader.tensorizer_loader import TensorizerLoader
+
+        config_path = tmp_path / "config"
+        OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(config_path)
+        model_config = ModelConfig(model=str(config_path), skip_tokenizer_init=True)
+        tensorizer_config = TensorizerConfig(
+            tensorizer_uri=str(output / "model.tensors")
+        )
+
+        def save():
+            TensorizerLoader.save_model(model, tensorizer_config, model_config)
+
+    try:
+        with pytest.raises(ValueError, match=r"0 .*TP/PP rank"):
+            save()
+    finally:
+        assert not hasattr(model, "vllm_tensorized_marker")
+        torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
+        assert not list(output.iterdir())
+
+
 def test_filter_subtensors():
     state_dict = {
         "a": torch.empty(2),
@@ -371,9 +451,7 @@ def test_save_model_pp_aware_filenames(monkeypatch, tmp_path):
 
     monkeypatch.setattr("safetensors.torch.save_file", _capture)
 
-    model = SimpleNamespace(
-        state_dict=lambda: {"w": torch.zeros(4, dtype=torch.float32)}
-    )
+    model = torch.nn.ParameterDict({"w": torch.nn.Parameter(torch.zeros(4))})
     ShardedStateLoader.save_model(model, str(tmp_path))
     assert saved == ["model-pp-1-tp-2-part-0.safetensors"]
 
@@ -390,10 +468,10 @@ def test_save_model_part_split(monkeypatch, tmp_path):
     monkeypatch.setattr("safetensors.torch.save_file", _capture)
 
     # Two float32[4] tensors (16 B each); max_size=20 fits one but not two.
-    model = SimpleNamespace(
-        state_dict=lambda: {
-            "a": torch.zeros(4, dtype=torch.float32),
-            "b": torch.zeros(4, dtype=torch.float32),
+    model = torch.nn.ParameterDict(
+        {
+            "a": torch.nn.Parameter(torch.zeros(4)),
+            "b": torch.nn.Parameter(torch.zeros(4)),
         }
     )
     ShardedStateLoader.save_model(model, str(tmp_path), max_size=20)
@@ -413,9 +491,7 @@ def test_save_model_rejects_bad_pattern_before_overwrite(monkeypatch, tmp_path):
     colliding.write_bytes(b"existing shard")
     before = sorted(p.name for p in tmp_path.iterdir())
 
-    model = SimpleNamespace(
-        state_dict=lambda: {"w": torch.zeros(4, dtype=torch.float32)}
-    )
+    model = torch.nn.ParameterDict({"w": torch.nn.Parameter(torch.zeros(4))})
     with pytest.raises(ValueError, match="does not embed the pipeline parallel"):
         ShardedStateLoader.save_model(
             model,

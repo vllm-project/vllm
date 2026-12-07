@@ -17,6 +17,7 @@ from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.utils import check_tp_rank_weight_export_support
 from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     runai_safetensors_weights_iterator,
@@ -273,6 +274,7 @@ class ShardedStateLoader(BaseModelLoader):
         pattern: str | None = None,
         max_size: int | None = None,
     ) -> None:
+        check_tp_rank_weight_export_support(model)
         from safetensors.torch import save_file
 
         part_idx = 0

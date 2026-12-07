@@ -49,8 +49,12 @@ steps:
   device: l4
   num_devices: 2
   source_file_dependencies:
+  - vllm/model_executor/layers/pcp_o_proj.py
   - vllm/model_executor/model_loader/sharded_state_loader.py
+  - vllm/model_executor/model_loader/tensorizer.py
+  - vllm/model_executor/model_loader/utils.py
   - vllm/model_executor/models/
+  - vllm/models/deepseek_v32/attention.py
   - vllm/v1/worker/gpu/model_states/default.py
   - vllm/v1/worker/gpu/pp_utils.py
   - tests/basic_correctness/
@@ -82,7 +86,10 @@ steps:
       - tests/conftest.py
       - tests/utils.py
       - vllm/model_executor/model_loader/sharded_state_loader.py
+      - vllm/model_executor/model_loader/tensorizer.py
+      - vllm/model_executor/model_loader/utils.py
       - vllm/model_executor/models/
+      - vllm/models/deepseek_v32/attention.py
       - vllm/model_executor/layers/
       - vllm/v1/attention/backends/
       - vllm/v1/attention/selector.py
