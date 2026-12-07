@@ -93,9 +93,15 @@ def causal_conv1d_update_cpu(
     conv_state_indices: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
     pad_slot_id: int | None = None,
+    update_state: bool = True,
     **kwargs,
 ) -> torch.Tensor:
     """CPU implementation for causal_conv1d_update."""
+    if not update_state:
+        raise NotImplementedError(
+            "The CPU causal_conv1d_update always stores the conv state; "
+            "update_state=False needs the Triton kernel."
+        )
     if isinstance(activation, bool):
         activation = "silu" if activation else None
 

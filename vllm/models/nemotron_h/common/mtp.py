@@ -28,6 +28,13 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from vllm.model_executor.models.interfaces import (
+    MultiModalEmbeddings,
+    SupportsMultiModalEmbeddings,
+    SupportsPP,
+    SupportsQuant,
+    _require_is_multimodal,
+)
 from vllm.model_executor.models.utils import (
     WeightsMapper,
     _merge_multimodal_embeddings,
@@ -37,14 +44,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
-from .interfaces import (
-    MultiModalEmbeddings,
-    SupportsMultiModalEmbeddings,
-    SupportsPP,
-    SupportsQuant,
-    _require_is_multimodal,
-)
-from .nemotron_h import (
+from .model import (
     NemotronHAttentionDecoderLayer,
     NemotronHMoEDecoderLayer,
 )

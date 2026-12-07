@@ -52,6 +52,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
@@ -392,6 +393,11 @@ class DraftModelSpeculator(BaseSpeculator):
             )
 
     @property
+    def attn_layer_names(self) -> set[str]:
+        """The layers that get the draft's attention metadata builders."""
+        return self.draft_attn_layer_names
+
+    @property
     def attn_vllm_config(self) -> VllmConfig:
         """Config for the draft's attention metadata builders. Overridden by
         speculators whose attention mode differs from the target's."""
@@ -423,7 +429,7 @@ class DraftModelSpeculator(BaseSpeculator):
             kv_cache_config,
             self.attn_vllm_config,
             self.device,
-            active_layer_names=self.draft_attn_layer_names,
+            active_layer_names=self.attn_layer_names,
             kernel_block_sizes=kernel_block_sizes,
             no_attn_metadata_layer_names=(
                 self.draft_attn_layer_names
@@ -502,6 +508,7 @@ class DraftModelSpeculator(BaseSpeculator):
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
         slot_mappings: torch.Tensor | None = None,
+        model_specific_attn_metadata: "ModelSpecificAttnMetadata | None" = None,
     ) -> dict[str, Any] | None:
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         # A FULL graph replays a captured shape whose padded requests each hold
@@ -568,6 +575,7 @@ class DraftModelSpeculator(BaseSpeculator):
             seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
             positions=self.input_buffers.positions[:num_tokens],
             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
+            model_specific_attn_metadata=model_specific_attn_metadata,
         )
         return attn_metadata
 
@@ -773,6 +781,7 @@ class DraftModelSpeculator(BaseSpeculator):
         step: int,
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
+        model_specific_attn_metadata: "ModelSpecificAttnMetadata | None" = None,
     ) -> dict[str, Any] | None:
         query_start_loc_np = self.arange_np[: num_reqs + 1] * num_query_per_req
         return self._build_attn_metadata(
@@ -783,6 +792,7 @@ class DraftModelSpeculator(BaseSpeculator):
             step=step,
             causal=causal,
             dcp_local_seq_lens=dcp_local_seq_lens,
+            model_specific_attn_metadata=model_specific_attn_metadata,
         )
 
     def _update_draft_decode_metadata(
