@@ -65,10 +65,7 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.core.single_type_kv_cache_manager import (
-    HiSparseResidentManager,
-    MambaManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -3969,52 +3966,11 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _request_remaining_resident_blocks(self, request: Request) -> dict[int, int]:
-        """Blocks `request` still needs per HiSparse resident group, by group id.
-
-        Same arguments as `_request_remaining_blocks`, for the resident managers."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
-        num_tokens = full_num_tokens
-        if self.num_spec_tokens:
-            num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        coordinator = self.kv_cache_manager.coordinator
-        return {
-            group_id: manager.get_num_blocks_to_allocate(
-                request.request_id,
-                num_tokens,
-                [],
-                request.num_computed_tokens,
-                request.num_computed_tokens,
-                full_num_tokens,
-                apply_admission_cap=True,
-                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-            )
-            for group_id, manager in enumerate(coordinator.single_type_managers)
-            if isinstance(manager, HiSparseResidentManager)
-        }
-
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
-        if self.kv_cache_config.hisparse_host_num_blocks is None:
-            return self._parked_reserved_blocks + sum(
-                self._request_remaining_blocks(req) for req in self._inflight_prefills
-            )
-        # HiSparse resident pages are held only for the tokens in flight, and the
-        # token budget is shared by all requests, so the resident pages of all
-        # in-flight prefills together stay within one request's admission cap.
-        # Charging the cap to every prefill reserves several times the real
-        # demand and parks async loads while the pool is mostly free.
-        managers = self.kv_cache_manager.coordinator.single_type_managers
-        total = self._parked_reserved_blocks
-        resident_by_group: dict[int, int] = defaultdict(int)
-        for req in self._inflight_prefills:
-            resident = self._request_remaining_resident_blocks(req)
-            total += self._request_remaining_blocks(req) - sum(resident.values())
-            for group_id, blocks in resident.items():
-                resident_by_group[group_id] += blocks
-        for group_id, blocks in resident_by_group.items():
-            total += min(blocks, managers[group_id].max_admission_blocks_per_request)
-        return total
+        return self._parked_reserved_blocks + sum(
+            self._request_remaining_blocks(req) for req in self._inflight_prefills
+        )
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed
