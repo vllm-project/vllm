@@ -1222,6 +1222,29 @@ async def test_tokenize_matches_chat_render_with_empty_tools(client):
     assert tokenize.json()["tokens"] == render.json()["token_ids"]
 
 
+@pytest.mark.asyncio
+async def test_responses_render_with_only_builtin_tools_matches_no_tools(client):
+    """Responses tools the template cannot list render like omitted tools."""
+    body = {
+        "model": MODEL_NAME,
+        "input": "Hello",
+        "chat_template_kwargs": {
+            "chat_template": (
+                "{% if tools is not none %}You can call tools.\n{% endif %}"
+                "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+            )
+        },
+    }
+    no_tools = await client.post("/v1/responses/render", json=body)
+    builtin = await client.post(
+        "/v1/responses/render",
+        json={**body, "tools": [{"type": "web_search_preview"}]},
+    )
+
+    assert no_tools.status_code == builtin.status_code == 200
+    assert builtin.json()["token_ids"] == no_tools.json()["token_ids"]
+
+
 @pytest.fixture(scope="module")
 def gpt_oss_server():
     with RemoteLaunchRenderServer(GPT_OSS_MODEL_NAME, []) as remote_server:

@@ -749,7 +749,7 @@ def construct_tool_dicts(
     return [
         convert_tool_responses_to_completions_format(tool).model_dump()
         for tool in iter_response_function_tool_dicts(tools)
-    ]
+    ] or None
 
 
 def _warn_unloadable_deferred_tools(tools: list[Tool]) -> None:
