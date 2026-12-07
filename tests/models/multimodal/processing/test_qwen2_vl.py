@@ -1023,7 +1023,11 @@ def test_metadata_only_reuses_probe_results_per_option_set(
 
     # Other options get their own probe.
     no_rescale = {"do_rescale": False}
-    _process_outcome(processor, images, no_rescale, metadata_only=True)
+    meta, meta_error = _process_outcome(
+        processor, images, no_rescale, metadata_only=True
+    )
+    assert meta_error is None
+    assert "pixel_values" not in meta["mm_kwargs"]["image"][0]
     assert _probe_sizes(seen_sizes, side) == 2
 
     # A failed probe is reused as well, and HF still reports the error.
