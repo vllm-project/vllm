@@ -258,6 +258,18 @@ def test_column_common_entry_returns_none_without_kernel():
     assert layer.try_fused_gemm_comm(torch.zeros(4, 2), None) is None
 
 
+def test_column_bound_kernel_never_fuses_when_toggled_off():
+    """fused_gemm_comms=False at forward time disables the bound kernel."""
+    kernel = Mock()
+    kernel.should_run.return_value = True
+    layer = _column_layer()
+    layer._agmm_kernel = kernel
+    layer.fused_gemm_comms = False
+
+    assert layer.try_fused_gemm_comm(torch.zeros(4, 2), None) is None
+    kernel.should_run.assert_not_called()
+
+
 def test_column_subclasses_share_the_common_entry():
     """Merged/QKV subclasses do not override forward, so they go through the
     same fused execution entry."""

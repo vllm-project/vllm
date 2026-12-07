@@ -521,7 +521,10 @@ class ColumnParallelLinear(LinearBase):
             sequence-parallel all-gather at its input: the GEMM fuses the
             gather through the kernel selected from the factory when one
             supports this layer and accepts the input, otherwise the layer
-            gathers explicitly before its ordinary GEMM.
+            gathers explicitly before its ordinary GEMM. The constructor
+            value also controls kernel binding; afterwards the attribute
+            can be toggled per forward, and False keeps the layer on its
+            plain full-input path (no gather, no fused kernel).
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
             the global TP rank. Used to shard at a coarser granularity than one
             shard per rank (see `DCPGroupColumnParallelLinear`).
@@ -724,11 +727,20 @@ class ColumnParallelLinear(LinearBase):
         QuantMethod GEMM. The kernel owns the collective, so on success
         neither prepare_input nor quant_method.apply may run.
 
+        A layer with `fused_gemm_comms=False` never fuses and never gathers
+        in prepare_input either; the attribute is re-read on every forward,
+        so a model can toggle the fused path at runtime (e.g. per batch
+        size).
+
         Subclasses overriding `forward` should call this method (or
         `super().forward()`) so the fused path is not bypassed.
         """
         kernel = self._agmm_kernel
-        if kernel is None or not kernel.should_run(input_, forward_context):
+        if (
+            kernel is None
+            or not self.fused_gemm_comms
+            or not kernel.should_run(input_, forward_context)
+        ):
             return None
         output = kernel(input_, self)
         if self.bias is not None and not self.skip_bias_add:

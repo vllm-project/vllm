@@ -66,7 +66,6 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
-    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
@@ -86,10 +85,8 @@ from vllm.model_executor.models.utils import (
     sequence_parallel_chunk,
 )
 from vllm.models.common.ops.sequence_parallel import (
-    can_sp_all_gather_matmul,
     is_sequence_parallel_active,
     sp_all_gather,
-    sp_all_gather_matmul,
     sp_shard,
 )
 from vllm.models.muse_spark.common.layers import (  # noqa: F401 re-exported
@@ -1070,6 +1067,7 @@ class MuseSparkAttention(nn.Module):
         is_sequence_parallel_output: bool = False,
         sp_min_tokens: int = 0,
         fused_gemm_comms: bool = False,
+        qkv_fused_gemm_comms: bool = False,
     ) -> None:
         super().__init__()
         self.layer_idx = extract_layer_index(prefix)
@@ -1181,6 +1179,7 @@ class MuseSparkAttention(nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
+                fused_gemm_comms=qkv_fused_gemm_comms,
             )
         else:
             self.qkv_proj = MuseSparkQKVOGateParallelLinear(
@@ -1190,6 +1189,7 @@ class MuseSparkAttention(nn.Module):
                 total_num_kv_heads=self.total_num_kv_heads,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
+                fused_gemm_comms=qkv_fused_gemm_comms,
             )
         self.o_proj = RowParallelLinear(
             input_size=self.total_num_heads * self.head_dim,
@@ -1289,14 +1289,6 @@ class MuseSparkAttention(nn.Module):
         scaling = torch.log((positions.float() + 1.0) / floor_scale) * q_scale + 1.0
         return scaling.clamp_min(1.0).unsqueeze(-1)
 
-    def can_fuse_sp_gather(self, x: torch.Tensor) -> bool:
-        """Whether the sequence all-gather can be fused into the QKV GEMM."""
-        return (
-            isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
-            and self.qkv_proj.bias is None
-            and can_sp_all_gather_matmul(x, self.qkv_proj.weight)
-        )
-
     def _get_attn_temperature_scale(self, positions: torch.Tensor) -> torch.Tensor:
         assert self.attn_temperature_tuning_floor_scale is not None
         assert self.attn_temperature_tuning_q_scale is not None
@@ -1373,13 +1365,18 @@ class MuseSparkAttention(nn.Module):
         """Attention over an input the caller has already normalized.
 
         With `gather_input`, `hidden_states` is this rank's sequence shard;
-        the all-gather is fused into the QKV GEMM.
+        the qkv_proj layer owns the all-gather at its input, fused through
+        the bound AGMM kernel when the kernel accepts the forward.
         """
-        if gather_input:
-            qkv = sp_all_gather_matmul(hidden_states, self.qkv_proj.weight)
-            qkv = qkv[: positions.shape[0]]
-        else:
-            qkv, _ = self.qkv_proj(hidden_states)
+        # Per-batch topology: only a sharded input needs the gather. The
+        # attribute is the layer's runtime opt-in; the layer fuses the
+        # gather through its bound kernel when the kernel accepts, otherwise
+        # it gathers explicitly in prepare_input.
+        self.qkv_proj.fused_gemm_comms = gather_input
+        qkv, _ = self.qkv_proj(hidden_states)
+        # The fused/unfused gather pads to a TP multiple; the fused
+        # qk-norm + RoPE path expects exactly num_tokens rows.
+        qkv = qkv[: positions.shape[0]]
 
         q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
 
@@ -1489,6 +1486,10 @@ class MuseSparkDecoderLayer(nn.Module):
             # Draft layers keep the unfused reduce-scatter; only the target
             # model's attention o_proj opts into the shared GEMM-RS workspace.
             fused_gemm_comms=self.is_sequence_parallel and not is_draft,
+            # The AGMM kernel is a pure perf fusion (unlike the o_proj
+            # workspace), so draft layers opt in too; a quantized qkv_proj
+            # simply gets no kernel from the factory and stays unfused.
+            qkv_fused_gemm_comms=self.is_sequence_parallel,
         )
         self.is_moe_layer = (
             (
@@ -1599,11 +1600,9 @@ class MuseSparkDecoderLayer(nn.Module):
         sp_active = is_sequence_parallel_active(
             self.is_sequence_parallel, positions.shape[0], self.sp_min_tokens
         )
+        # The attention's qkv_proj owns the gather of its sharded input
+        # (fused through its bound AGMM kernel when it accepts the forward).
         gather_input = sp_active and self.is_sequence_parallel_input
-        if gather_input and not self.self_attn.can_fuse_sp_gather(attn_input):
-            # Positions carries the unpadded length of the gathered sequence.
-            attn_input = sp_all_gather(attn_input)[: positions.shape[0]]
-            gather_input = False
         fuse_all_reduce = not sp_active and self._fuses_attn_all_reduce(
             positions.shape[0]
         )
