@@ -377,7 +377,6 @@ pub async fn decoded_text_event_stream(
             }
             sampled_activation_scores.append(std::mem::take(&mut new_activation_scores));
         }
-        let new_activation_scores = new_activation_scores.concat()?;
 
         if let Some(reason) = finish_reason {
             if let Some(row_count) = sampling_mask_row_count
@@ -403,14 +402,10 @@ pub async fn decoded_text_event_stream(
                 sampled_token_ids = new_token_ids;
                 sampled_logprobs = decoded_logprobs;
                 sampled_sampling_mask = new_sampling_mask;
+                sampled_activation_scores = new_activation_scores;
                 decoded
             } else {
                 full_decoded
-            };
-            let sampled_activation_scores = if intermediate {
-                new_activation_scores
-            } else {
-                std::mem::take(&mut sampled_activation_scores).concat()?
             };
 
             debug!(
@@ -437,7 +432,7 @@ pub async fn decoded_text_event_stream(
                     token_ids: sampled_token_ids,
                     logprobs: sampled_logprobs,
                     sampling_mask: sampled_sampling_mask,
-                    activation_scores: sampled_activation_scores,
+                    activation_scores: sampled_activation_scores.concat()?,
                 },
                 finished: Some(Box::new(Finished {
                     usage: TokenUsage {
@@ -466,7 +461,7 @@ pub async fn decoded_text_event_stream(
                     token_ids: new_token_ids,
                     logprobs: decoded_logprobs,
                     sampling_mask: new_sampling_mask,
-                    activation_scores: new_activation_scores,
+                    activation_scores: new_activation_scores.concat()?,
                 },
                 finished: None,
             })
