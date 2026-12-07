@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The DFlash/DSpark draft's context K/V store for every draft layer in one
+Triton launch: the layer's K RMSNorm, full NeoX RoPE and the paged cache insert
+(FLASH_ATTN / FLASHINFER `[blocks, heads, block_size, 2 * head_dim]`)."""
 
 import torch
 
@@ -124,4 +127,97 @@ def store_context_kv(
             triton.next_power_of_2(dim),
             num_warps=4,
             enable_fp_fusion=False,
+        )
+
+
+class ContextKVWriter:
+    """`store_context_kv` into the draft layers' caches, with the cache and fp8
+    scale pointer tables rebuilt only when the caches move."""
+
+    def __init__(self) -> None:
+        self._addresses: tuple[int, ...] | None = None
+        self._cache_ptrs: torch.Tensor | None = None
+        self._scale_ptrs: torch.Tensor | None = None
+
+    def __call__(
+        self,
+        attns: list,
+        kv: torch.Tensor,
+        weight: torch.Tensor,
+        positions: torch.Tensor,
+        rope: torch.Tensor,
+        slot_mapping: torch.Tensor | list[torch.Tensor | None] | None,
+        eps: float,
+    ) -> None:
+        """`kv` `[N, L, 2, nkv, hd]` of the `attns` (`Attention` layers),
+        `weight` `[L, hd]`, `rope` the cos/sin cache in `kv`'s dtype; one slot
+        mapping, or the same one per layer. No slot mapping stores nothing."""
+        if isinstance(slot_mapping, (list, tuple)):
+            slots = slot_mapping[0]
+            assert all(
+                s is slots
+                or (
+                    s is not None
+                    and slots is not None
+                    and s.data_ptr() == slots.data_ptr()
+                    and s.shape == slots.shape
+                    and s.stride() == slots.stride()
+                )
+                for s in slot_mapping
+            )
+        else:
+            slots = slot_mapping
+        if slots is None:
+            return
+        assert kv.is_contiguous() and kv.dtype == torch.bfloat16
+        assert rope.dtype == kv.dtype
+        assert slots.stride(0) == 1
+        caches = [attn.kv_cache for attn in attns]
+        cache = caches[0]
+        cache_dtype = attns[0].kv_cache_dtype
+        fp8_dtype = {
+            "fp8": torch.float8_e4m3fn,
+            "fp8_e4m3": torch.float8_e4m3fn,
+            "fp8_e5m2": torch.float8_e5m2,
+        }.get(cache_dtype)
+        for attn, c in zip(attns, caches):
+            assert attn.attn_backend.get_name() in ("FLASH_ATTN", "FLASHINFER")
+            assert attn.impl.dcp_world_size == 1
+            assert attn.kv_sharing_target_layer_name is None
+            assert attn.kv_cache_dtype == cache_dtype
+            assert c.dtype == cache.dtype and c.device == kv.device
+            assert c.dtype == kv.dtype or fp8_dtype is not None
+            assert c.ndim == 4 and c.stride(-1) == 1
+            assert c.shape[1] == kv.shape[3]
+            assert c.shape[-1] == 2 * kv.shape[-1]
+            assert c.shape == cache.shape and c.stride() == cache.stride()
+        cache_pointers = tuple(c.data_ptr() for c in caches)
+        scale_pointers = (
+            tuple(
+                s.data_ptr() for attn in attns for s in (attn._k_scale, attn._v_scale)
+            )
+            if fp8_dtype is not None
+            else ()
+        )
+        if self._addresses != cache_pointers + scale_pointers:
+            self._cache_ptrs = torch.tensor(
+                cache_pointers, dtype=torch.int64, device=kv.device
+            )
+            self._scale_ptrs = (
+                torch.tensor(scale_pointers, dtype=torch.int64, device=kv.device)
+                if scale_pointers
+                else None
+            )
+            self._addresses = cache_pointers + scale_pointers
+        assert self._cache_ptrs is not None
+        store_context_kv(
+            kv,
+            weight,
+            positions,
+            rope,
+            self._cache_ptrs,
+            slots,
+            cache.view(fp8_dtype) if fp8_dtype is not None else cache,
+            eps,
+            self._scale_ptrs,
         )
