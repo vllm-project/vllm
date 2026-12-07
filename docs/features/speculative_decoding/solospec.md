@@ -136,18 +136,20 @@ must capture the draft block in a FULL graph.
   one more SSM state block, and before each draft pass one FlashInfer launch
   writes the committed state of every Mamba2 layer to it. The read-only pass
   reads it from there; the checkpoint and the ring stay unchanged.
-- Fused draft kernels (CuTe DSL, SM100 GPUs with `nvidia-cutlass-dsl`): a
-  Mamba2 layer with the shape of Nemotron-3.5-Lightning or -Super runs the
-  convolution, the scan and the gated norm of its read-only pass in one
-  kernel, for draft blocks of 8, 12 or 16 rows. With shared routing, an NVFP4
-  MoE layer with the shape of Nemotron-3.5-Lightning on the Marlin expert
-  kernel runs its routed experts and shared expert in two kernels, for sets
-  of 6 experts and blocks of up to 16 rows. Other layers run the stock
-  kernels. The fused MoE kernels hold a copy of the shared expert's weights
-  in the Marlin layout (0.26 GB for Nemotron-3.5-Lightning) and a scratch of
-  10 MB (blocks of up to 8 rows) or 22 MB (9 to 16 rows) for each draft block
-  that they run at once, up to `max_num_seqs` blocks and at most 27 on a
-  GB200. Larger batches run the stock kernels.
+- Fused draft kernels (CuTe DSL, GPUs with `nvidia-cutlass-dsl`): on SM100 and
+  SM120 GPUs, a Mamba2 layer with the shape of Nemotron-3.5-Lightning or
+  -Super runs the convolution, the scan and the gated norm of its read-only
+  pass in one kernel, for draft blocks of 8, 12 or 16 rows, where the GPU
+  holds a thread-block cluster of a norm group's heads (SM120 GPUs hold the 8
+  of Nemotron-3.5-Lightning, not the 16 of -Super). On SM100 GPUs, with shared
+  routing, an NVFP4 MoE layer with the shape of Nemotron-3.5-Lightning on the
+  Marlin expert kernel runs its routed experts and shared expert in two
+  kernels, for sets of 6 experts and blocks of up to 16 rows. Other layers run
+  the stock kernels. The fused MoE kernels hold a copy of the shared expert's
+  weights in the Marlin layout (0.26 GB for Nemotron-3.5-Lightning) and a
+  scratch of 10 MB (blocks of up to 8 rows) or 22 MB (9 to 16 rows) for each
+  draft block that they run at once, up to `max_num_seqs` blocks and at most
+  27 on a GB200. Larger batches run the stock kernels.
 - Shared routing needs an expert kernel that takes the selected experts, so
   with it the MoE layers of the target use such a kernel in all passes. A
   layer whose kernel pads the hidden size, takes a fixed number of experts

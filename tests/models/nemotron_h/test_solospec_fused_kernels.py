@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The fused draft kernels of the Nemotron-H draft pass (CuTe DSL, SM100)
+"""The fused draft kernels of the Nemotron-H draft pass (CuTe DSL, SM100, SM120)
 against the draft layers' unfused paths."""
 
 import json
@@ -29,8 +29,13 @@ from vllm.v1.worker.gpu.spec_decode.solospec.config import SETTINGS_FILE
 from vllm.v1.worker.gpu.spec_decode.solospec.routing import SharedRouting
 
 pytestmark = pytest.mark.skipif(
-    not has_cutedsl() or not current_platform.is_device_capability_family(100),
-    reason="the fused draft kernels need an SM100 GPU and CuTe DSL",
+    not current_platform.is_cuda()
+    or not has_cutedsl()
+    or not (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+    ),
+    reason="the fused draft kernels need an SM100 or SM120 GPU and CuTe DSL",
 )
 
 NVFP4_W4A16 = dict(quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True)
@@ -94,13 +99,20 @@ def test_fused_mamba_core_equals_the_read_only_pass(
     dist_init, tmp_path, num_heads, num_spec
 ):
     """The fused core of a mixer computes the read-only pass and the gated
-    norm in one launch, and stores no state."""
+    norm in one launch, and stores no state. A GPU that holds no cluster of a
+    group's heads refuses the kernel."""
     from vllm.models.nemotron_h.nvidia.solospec_fused_mamba import (
         FusedMambaCore,
         max_active_clusters,
         unsupported_reason,
     )
 
+    if num_heads == 128 and max_active_clusters(16, 0) == 0:
+        # A GPU without a cluster of 16 blocks (SM120) keeps the stock pass.
+        mixer, _, _ = _mamba_mixer(tmp_path, num_heads, num_spec, 1)
+        reason = unsupported_reason(mixer, 1 + num_spec)
+        assert reason == "the GPU holds no cluster of the heads of a group"
+        return
     num_reqs = 1 if num_heads == 64 else max_active_clusters(16, 0) // 8 + 1
     mixer, read_only, vllm_config = _mamba_mixer(
         tmp_path, num_heads, num_spec, num_reqs
@@ -144,6 +156,10 @@ def _fill_nvfp4(module: torch.nn.Module, prefix: str = "") -> dict[str, torch.Te
 
 
 # Both variants of the kernels: blocks of at most 8 rows, and of 9 to 16 rows.
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="the fused MoE kernels run on SM100 GPUs",
+)
 @pytest.mark.parametrize("num_spec", [7, 11])
 @torch.inference_mode()
 def test_fused_moe_kernels_equal_the_draft_moe_path(

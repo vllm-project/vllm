@@ -13,7 +13,8 @@ convolution window of block `conv_rows[i, 0]` at token `na_i - 1` (the null
 block gives a zero window).
 
 grid = (heads, requests), cluster = the HPG heads of one norm group (16 is a
-non-portable size, which SM100 allows). A thread block has 320 threads, one
+non-portable size, which SM100 allows; `unsupported_reason` refuses a GPU
+that holds no such cluster). A thread block has 320 threads, one
 for each convolution channel of its head, or 256 threads (two blocks fit an
 SM). The blocks of a cluster exchange the group's partial sums of squares of
 each row through distributed shared memory and sum them in a fixed rank
@@ -76,7 +77,7 @@ class SoloSpecFusedMambaKernel(
     VllmCuTeDSLJitKernel["SoloSpecFusedMambaKernel.CompileKey"]
 ):
     """Convolution, scan and gated norm of a Mamba-2 mixer for draft blocks of
-    ROWS rows; `__call__` has the operands. Compute capability 10.x."""
+    ROWS rows; `__call__` has the operands. Compute capability 10.x or 12.x."""
 
     # Thread block sizes. The larger is faster when all the clusters of a
     # launch fit on the device at once.

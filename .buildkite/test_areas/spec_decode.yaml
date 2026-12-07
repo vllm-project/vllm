@@ -642,6 +642,21 @@ steps:
       tests/models/nemotron_h/test_solospec_mamba.py
       tests/models/nemotron_h/test_solospec_moe.py
 
+- label: ":nvidia: (DGX Spark) SoloSpec fused Mamba draft kernel"
+  key: spec-decode-solospec-fused-mamba-dgx-spark
+  timeout_in_minutes: 30
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - vllm/models/nemotron_h/nvidia/
+  - tests/models/nemotron_h/test_solospec_fused_kernels.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -v -s tests/models/nemotron_h/test_solospec_fused_kernels.py -k fused_mamba
+
 - label: ":nvidia: (H100) [Nightly] Spec Decode AL XPress"
   key: spec-decode-xpress-nightly
   automatic_shard: true

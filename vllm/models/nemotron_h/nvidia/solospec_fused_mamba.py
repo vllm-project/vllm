@@ -8,7 +8,8 @@ read-only pass reads the committed state and stores none, so the CuTe DSL
 kernel of `ops/cute_dsl/solospec_fused_mamba.py` computes the three steps in
 one launch, in fp32 up to the output.
 
-The kernel runs on the SM100 family, for the layer shapes of `_SHAPES`.
+The kernel runs on the SM100 and SM120 families, for the layer shapes of
+`_SHAPES`.
 `unsupported_reason` names what a mixer lacks; such a mixer keeps the stock
 kernels in the draft pass.
 """
@@ -41,8 +42,11 @@ def unsupported_reason(mixer: MambaMixer2, block_len: int) -> str | None:
     None."""
     if not has_cutedsl():
         return "CuTe DSL (nvidia-cutlass-dsl) is not installed"
-    if not current_platform.is_device_capability_family(100):
-        return "the kernel runs on the SM100 family"
+    if not (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+    ):
+        return "the kernel runs on the SM100 and SM120 families"
     if block_len not in _BLOCK_LENS:
         return f"a draft block has {block_len} rows, not one of {_BLOCK_LENS}"
     shape = (
