@@ -697,8 +697,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 prefix=f"{prefix}.{name}",
             )
         else:
-            # The quant config resolves the group through its slices, unless it
-            # gives the group's own name the slices' format (a fused checkpoint).
+            # When the config gives the group's name a different format from its
+            # slices, register the group so the config resolves it through them;
+            # a fused checkpoint's own in_proj entry still resolves by name.
             if quant_config is not None and quant_config.get_linear_format(
                 f"{prefix}.{name}"
             ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):

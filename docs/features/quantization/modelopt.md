@@ -48,13 +48,13 @@ module prefix and decoder layer indices before constructing quantized layers.
 vLLM runs some projections that checkpoints store separately as one GEMM, for
 example `q_proj`, `k_proj` and `v_proj` as `qkv_proj`, or `gate_proj` and
 `up_proj` as `gate_up_proj`. The shards of a fused layer must share a format.
-Exact names in `exclude_modules` that cover only some shards are rejected;
-wildcards that cover every shard (for example `*.self_attn.[qkv]_proj`)
-exclude the fused layer, and wildcards that cover only some leave it
-quantized. An NVFP4 fused GEMM applies one global weight scale, the max of the
-shards' `weight_scale_2`, so exporters must share the amax across the shards of
-a fused layer. vLLM logs a warning when they differ (the layer names at debug
-level).
+Entries in `exclude_modules` that cover every shard, by exact name, wildcard
+(for example `*.self_attn.[qkv]_proj`) or both, exclude the fused layer. When
+they cover only some shards and the others are quantized, exact names are
+rejected and wildcards leave the fused layer quantized. An NVFP4 fused GEMM
+applies one global weight scale, the max of the shards' `weight_scale_2`, so
+exporters must share the amax across the shards of a fused layer. vLLM logs a
+warning when they differ (the layer names at debug level).
 
 ### Mamba2 `in_proj` slices
 

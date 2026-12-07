@@ -235,11 +235,22 @@ def test_modelopt_mixed_precision_formats_per_slice(bf16_cuda, layers, groups):
         assert isinstance(method, UnquantizedLinearMethod) == (group == ("x",))
 
 
-def test_modelopt_wildcard_exclusions_cover_fused_groups(bf16_cuda):
+@pytest.mark.parametrize(
+    "exclude",
+    [
+        ["*.z_proj", "*.x_proj"],
+        ["*.x_proj", "{prefix}.z_proj"],
+        ["mixer.z_proj", "mixer.x_proj"],
+    ],
+    ids=["wildcards", "exact-and-wildcard", "substrings"],
+)
+def test_modelopt_exclusions_cover_fused_groups(bf16_cuda, exclude):
+    prefix = f"model.layers.{next(LAYER_IDS)}.mixer"
     config = ModelOptNvFp4Config(
-        is_checkpoint_nvfp4_serialized=True, exclude_modules=["*.z_proj", "*.x_proj"]
+        is_checkpoint_nvfp4_serialized=True,
+        exclude_modules=[pattern.format(prefix=prefix) for pattern in exclude],
     )
-    mixer = make_mixer(config)
+    mixer = make_mixer(config, prefix=prefix)
     assert mixer.in_proj_groups == [("z", "x"), ("B", "C", "dt")]
     assert isinstance(mixer.z_x_proj.quant_method, UnquantizedLinearMethod)
     assert not isinstance(mixer.B_C_dt_proj.quant_method, UnquantizedLinearMethod)

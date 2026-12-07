@@ -2110,6 +2110,17 @@ def _nvfp4_config_with_fused_layers(exclude_modules: list[str]) -> ModelOptNvFp4
         (["*qkv_proj", "*gate_up_proj"], True),
         (["layers.0"], True),
         (["lm_head"], False),
+        # Every shard excluded, but in different ways or by legacy substrings.
+        (
+            ["model.layers.0.self_attn.q_proj", "*.k_proj", "*.v_proj"]
+            + ["model.layers.0.mlp.gate_proj", "*.up_proj"],
+            True,
+        ),
+        (
+            [f"self_attn.{shard}" for shard in ALL_SHARDS[:3]]
+            + [f"mlp.{shard}" for shard in ALL_SHARDS[3:]],
+            True,
+        ),
     ],
 )
 def test_modelopt_exclusions_of_non_mamba_fused_layers(exclude_modules, excluded):
@@ -2125,3 +2136,32 @@ def test_modelopt_exact_partial_fused_layer_exclusion_still_raises():
     config = _nvfp4_config_with_fused_layers(["model.layers.0.self_attn.q_proj"])
     with pytest.raises(ValueError, match="some but not all shards"):
         config.is_layer_excluded(QKV)
+
+
+def test_modelopt_mixed_precision_mamba2_group_of_excluded_and_absent_slices():
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba2_in_proj_groups
+
+    # Layer 0 quantizes z and x. Layer 1 excludes z, leaves x out of
+    # quantized_layers and quantizes B, C and dt. Both layers run z and x as
+    # z_x_proj, which layer 0's mixer registers in packed_modules_mapping.
+    nvfp4 = {"quant_algo": "NVFP4"}
+    config = _mixed_precision_config(
+        {
+            "model.layers.0.mixer.z_proj": nvfp4,
+            "model.layers.0.mixer.x_proj": nvfp4,
+            **{f"model.layers.1.mixer.{s}_proj": nvfp4 for s in ("B", "C", "dt")},
+        }
+    )
+    config.exclude_modules = ["model.layers.1.mixer.z_proj"]
+    for layer in (0, 1):
+        groups = mamba2_in_proj_groups(config, f"model.layers.{layer}.mixer")
+        assert groups == [("z", "x"), ("B", "C", "dt")]
+    config.packed_modules_mapping = {"z_x_proj": ["z_proj", "x_proj"]}
+
+    linear = MagicMock(spec=LinearBase)
+    method = config.get_quant_method(linear, "model.layers.0.mixer.z_x_proj")
+    assert isinstance(method, ModelOptLinearMethod)
+    assert method.spec.weight is kNvfp4Static
+    method = config.get_quant_method(linear, "model.layers.1.mixer.z_x_proj")
+    assert isinstance(method, UnquantizedLinearMethod)
