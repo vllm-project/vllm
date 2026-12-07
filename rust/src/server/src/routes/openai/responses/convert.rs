@@ -9,7 +9,8 @@
 //! `vllm/entrypoints/openai/responses/utils.py`: reasoning, message, and
 //! function-call items belonging to one assistant turn are merged into a
 //! single assistant chat message, and function-call output items become
-//! tool-response messages.
+//! tool-response messages. Custom tool calls and their outputs are lowered
+//! like function calls of the function the custom tool is shown as.
 
 use itertools::Itertools as _;
 use tracing::warn;
@@ -20,7 +21,9 @@ use vllm_chat::{
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
-use super::tools::{ResponsesToolNames, ToolIdentity, hoist_additional_tools};
+use super::tools::{
+    ResponsesToolNames, ToolIdentity, encode_custom_tool_input, hoist_additional_tools,
+};
 use super::types::{
     InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
     ResponseInputItem, ResponseInputReasoning, ResponseInputRole, ResponseItemStatus,
@@ -151,11 +154,17 @@ pub(crate) fn prepare_responses_request(
         GenerationPromptMode::StartNewAssistant
     };
 
-    let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools);
+    let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools)?;
     let hosted_choice = match &tool_choice {
         Some(choice @ ResponseToolChoice::Hosted(_)) => Some(choice.clone()),
         _ => None,
     };
+    let custom_choice = matches!(
+        tool_choice,
+        Some(ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Custom(_)
+        ))
+    );
     let requested_tool_choice =
         normalize_tool_choice(tool_choice, &tools, &tool_names, converted_tools.is_empty())?;
     let tool_context = ResolvedToolContext::new(
@@ -166,7 +175,8 @@ pub(crate) fn prepare_responses_request(
     )
     .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
-    let tool_choice_echo = hosted_choice.unwrap_or_else(|| echo_tool_choice(&tool_context));
+    let tool_choice_echo =
+        hosted_choice.unwrap_or_else(|| echo_tool_choice(&tool_context, custom_choice));
 
     let reasoning_effort = reasoning.as_ref().and_then(|reasoning| reasoning.effort);
 
@@ -346,7 +356,10 @@ fn normalize_tool_choice(
         ResponseToolChoice::Value(ToolChoiceValue::Required) => ChatToolChoice::Required,
         // Hosted tools never run, so the model gets no tool to call.
         ResponseToolChoice::Hosted(_) => ChatToolChoice::None,
-        ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice { name })) => {
+        ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Function(FunctionChoice { name })
+            | ResponseToolChoiceObject::Custom(FunctionChoice { name }),
+        ) => {
             if tools_empty {
                 bail_invalid_request!(
                     param = "tool_choice",
@@ -378,16 +391,20 @@ fn normalize_tool_choice(
 }
 
 /// Echoed tool choice in the response, after resolution: without tools the
-/// resolved choice is always `none` (Python parity).
-fn echo_tool_choice(tool_context: &ResolvedToolContext) -> ResponseToolChoice {
+/// resolved choice is always `none` (Python parity). A named choice keeps the
+/// requested type: `custom` when `custom_choice`.
+fn echo_tool_choice(tool_context: &ResolvedToolContext, custom_choice: bool) -> ResponseToolChoice {
     match &tool_context.tool_choice {
         ChatToolChoice::None => ResponseToolChoice::Value(ToolChoiceValue::None),
         ChatToolChoice::Auto => ResponseToolChoice::Value(ToolChoiceValue::Auto),
         ChatToolChoice::Required => ResponseToolChoice::Value(ToolChoiceValue::Required),
         ChatToolChoice::Function { name } => {
-            ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice {
-                name: name.clone(),
-            }))
+            let choice = FunctionChoice { name: name.clone() };
+            ResponseToolChoice::Object(if custom_choice {
+                ResponseToolChoiceObject::Custom(choice)
+            } else {
+                ResponseToolChoiceObject::Function(choice)
+            })
         }
         ChatToolChoice::AllowedTools { mode, names } => {
             ResponseToolChoice::Object(ResponseToolChoiceObject::AllowedTools {
@@ -467,7 +484,15 @@ fn convert_input(
                     arguments: call.arguments,
                 }));
             }
-            ResponseInputItem::FunctionCallOutput(output) => {
+            ResponseInputItem::CustomToolCall(call) => {
+                assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: call.call_id,
+                    name: call.name,
+                    arguments: encode_custom_tool_input(&call.input),
+                }));
+            }
+            ResponseInputItem::FunctionCallOutput(output)
+            | ResponseInputItem::CustomToolCallOutput(output) => {
                 assistant.flush(&mut messages);
                 messages.push(ChatMessage::tool_response(
                     output.output.into_text_content()?,
