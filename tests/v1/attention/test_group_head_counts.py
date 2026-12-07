@@ -16,7 +16,7 @@ from vllm.v1.attention.backends.cpu_attn import (
     CPUAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
 requires_cpu = pytest.mark.skipif(
     not current_platform.is_cpu(), reason="CPU attention backend"
@@ -209,6 +209,7 @@ def test_flash_attention_geometry_comes_from_the_group():
         num_kv_heads=2,
         head_size=64,
         dtype=torch.bfloat16,
+        kv_quant_mode=KVQuantMode.NONE,
         dcp_sharded=True,
     )
 
@@ -390,7 +391,10 @@ def test_triton_geometry_comes_from_the_group():
 
 def test_triton_threshold_snaps_before_the_max_num_seqs_cap():
     """An off-grid max_num_seqs caps the scratch rows, not the snapped threshold."""
-    from vllm.v1.attention.backends.triton_attn import MIN_LAUNCH_GRID_SIZE_2D
+    from vllm.v1.attention.backends.triton_attn import (
+        MIN_LAUNCH_GRID_SIZE_2D,
+        NUM_PAR_SOFTMAX_SEGMENTS,
+    )
 
     builder = _triton_builder(
         spec_num_kv_heads=2,
@@ -401,7 +405,11 @@ def test_triton_threshold_snaps_before_the_max_num_seqs_cap():
     )
 
     assert builder.seq_threshold_3D == MIN_LAUNCH_GRID_SIZE_2D // 2
-    assert builder.softmax_segm_max.shape[0] >= 50
+    # With 64 segments, build() reuses the scratch at 16 with 4x the rows.
+    rows_at_16 = builder.softmax_segm_max.shape[0] * (
+        builder.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS
+    )
+    assert rows_at_16 >= 50
 
 
 def test_triton_softmax_scratch_matches_the_kernel_stride():
