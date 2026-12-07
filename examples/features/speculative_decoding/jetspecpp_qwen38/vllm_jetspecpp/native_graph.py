@@ -162,8 +162,27 @@ def _context_geometry(max_context: int) -> tuple[int, int]:
     return pages * _PREFIX_ALIGNMENT, max_context + 2 * LANES - 1
 
 
+def native_graph_hardware_error(
+    device: torch.device, stream: torch.cuda.Stream
+) -> str | None:
+    """Check the device qualification shared by forecast and redraft."""
+    if (
+        device.type != "cuda"
+        or torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or stream.device != device
+    ):
+        return "Native JetSpec++ requires an NVIDIA CUDA stream on the draft GPU"
+    major, minor = torch.cuda.get_device_capability(device)
+    if (major, minor) not in ((8, 9), (12, 0)):
+        return (
+            f"Native JetSpec++ supports SM89 and SM120 draft GPUs, got SM{major}{minor}"
+        )
+    return None
+
+
 class NativeJ3Graph:
-    """Keep one J3-R3 prediction lease on the dedicated draft stream.
+    """Keep one native prediction lease on the dedicated draft stream.
 
     The forecast executor must order snapshot readiness on this stream before
     prediction and finalize or discard the lease before predicting again.
@@ -180,6 +199,7 @@ class NativeJ3Graph:
         *,
         target_root,
         release_root,
+        stage_a_only: bool = False,
     ):
         self.prefix_bucket, self._rotary_row = _context_geometry(max_context)
         self.driver = driver
@@ -190,6 +210,8 @@ class NativeJ3Graph:
         if self.device.type == "cuda" and self.device.index is None:
             self.device = stream.device
         self.max_context = max_context
+        self.stage_a_only = stage_a_only
+        self.segments = ("A",) if stage_a_only else ("A", "B1r", "B2", "C")
         self.stream = stream
         self.lock = Lock()
         self.graphs: dict[str, torch.cuda.CUDAGraph] = {}
@@ -210,13 +232,8 @@ class NativeJ3Graph:
                 return False
             if self.graphs:
                 return True
-            if (
-                self.device.type != "cuda"
-                or not torch.cuda.is_available()
-                or torch.cuda.get_device_capability(self.device) != (8, 9)
-                or self.stream.device != self.device
-            ):
-                self.disabled_reason = "Native J3 requires an SM89 forecast stream"
+            if reason := native_graph_hardware_error(self.device, self.stream):
+                self.disabled_reason = reason
                 return False
             head = self.driver.head
             parameter = next(head.parameters())
@@ -447,7 +464,7 @@ class NativeJ3Graph:
         self.bucket.head.update_chain(
             self.prefix, self.front.staged_hidden, self.length, self.keys[:, 0] + 1
         )
-        for name in ("A", "B1r", "B2", "C"):
+        for name in self.segments:
             self.bodies[name]()
         self.error.copy_(
             self.outputs["err"][0]

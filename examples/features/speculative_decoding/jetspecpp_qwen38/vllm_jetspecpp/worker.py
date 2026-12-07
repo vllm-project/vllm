@@ -256,6 +256,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 self.forecast_stream,
                 target_root=self.decoder_root,
                 release_root=self.options.release_root,
+                stage_a_only=self.options.native_early_j0,
             )
             if not bridge.prepare():
                 raise RuntimeError(bridge.disabled_reason)
@@ -375,7 +376,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 native_forecasts = self.runtime.native_forecasts
                 rows = self.runtime.forecast(pending.snapshot, pending.block)
                 if self.runtime.native_forecasts != native_forecasts:
-                    stage = "native-j3"
+                    stage = "native-j0" if self.options.native_early_j0 else "native-j3"
             return ForecastPublication(rows, stream.record_event(), stage)
 
     def _poll_forecast(self, block: DraftBlock | None) -> ForecastPublication | None:
@@ -396,13 +397,21 @@ class JetSpecPPSpeculator(BaseSpeculator):
     def _queue_forecast(self, request: DraftRequest) -> None:
         if self.executor is None:
             return
-        if self.options.publish_first and self.pending is not None:
+        if self.pending is not None and (
+            self.options.publish_first or self.options.native_early_j0
+        ):
             self._poll_forecast(None)
         if self.pending is not None:
             request.stats["forecast_skipped_busy"] += 1
             return
         assert self.runtime is not None and self.control_stream is not None
         assert request.sequence is not None and request.block is not None
+        if self.options.native_early_j0:
+            native = self.runtime._native_j3
+            assert native is not None
+            if request.sequence.true_taps.shape[1] > native.max_context:
+                request.stats["forecasts_skipped_context"] += 1
+                return
         snapshot = self.runtime.snapshot(request.sequence)
         ready = self.control_stream.record_event()
         pending = PendingForecast(request.block, snapshot)
@@ -597,6 +606,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
         native = self.runtime._native_j3 if self.runtime is not None else None
         if (
             native is not None
+            and not self.options.native_early_j0
             and pending is not None
             and pending.block is request.block
             and (prefix := pending.snapshot.prefix) is not None
@@ -615,7 +625,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
         attempted = pending is not None and pending.block is request.block
         if ready is not None:
             request.stats["forecasts_ready"] += 1
-            if self.options.publish_first:
+            if self.options.publish_first or self.options.native_early_j0:
                 request.stats[f"forecasts_{ready.stage}_ready"] += 1
         elif attempted:
             request.stats["forecasts_late"] += 1
@@ -653,7 +663,9 @@ class JetSpecPPSpeculator(BaseSpeculator):
             )
             if hit:
                 request.stats["forecast_hits"] += 1
-                if self.options.publish_first and ready is not None:
+                if ready is not None and (
+                    self.options.publish_first or self.options.native_early_j0
+                ):
                     request.stats[f"forecast_{ready.stage}_hits"] += 1
         if self.needs_deferred_verifier_context:
             request.stats["target_tail_steps"] += 1
@@ -729,7 +741,11 @@ class JetSpecPPSpeculator(BaseSpeculator):
             if self.runtime is not None and self.runtime._native_j3 is not None:
                 self.runtime._native_j3.close()
                 self.runtime._native_forecast = None
-                LOGGER.info("Native J3 A1 forecasts=%d", self.runtime.native_forecasts)
+                LOGGER.info(
+                    "Native %s A1 forecasts=%d",
+                    "J0" if self.options.native_early_j0 else "J3",
+                    self.runtime.native_forecasts,
+                )
             for stream in (
                 self.forecast_stream,
                 self.control_stream,

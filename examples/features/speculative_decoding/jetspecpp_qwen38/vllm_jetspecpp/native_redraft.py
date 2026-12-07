@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Replay the pinned JetSpec++ same-round miss redraft on SM89."""
+"""Replay the pinned JetSpec++ same-round miss redraft."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from .native_graph import (
     _clone_frozen,
     _environment,
     _rng_indices,
+    native_graph_hardware_error,
 )
 
 if TYPE_CHECKING:
@@ -57,12 +58,8 @@ class NativeMissRedraft:
         """Warm and capture the H1, B16, width-zero row."""
         if self.graph is not None:
             return True
-        if (
-            self.device.type != "cuda"
-            or torch.cuda.get_device_capability(self.device) != (8, 9)
-            or self.stream.device != self.device
-        ):
-            self.disabled_reason = "Native miss redraft requires an SM89 stream"
+        if reason := native_graph_hardware_error(self.device, self.stream):
+            self.disabled_reason = reason
             return False
 
         head = self.driver.head

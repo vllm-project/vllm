@@ -300,6 +300,7 @@ class ForecastNativeA1:
                 return None
             raise RuntimeError(f"Invalid native J3 publication status {error}")
         candidates = {}
+        max_passes = 1 if self.bridge.stage_a_only else 4
         for row, start in enumerate(range(0, len(words), 5)):
             accepted, anchor, enabled, row_valid, passes = words[start : start + 5]
             if not enabled:
@@ -310,7 +311,7 @@ class ForecastNativeA1:
             if (
                 not 0 <= accepted < BLOCK_SIZE
                 or not 0 <= anchor < vocab
-                or not 1 <= passes <= 4
+                or not 1 <= passes <= max_passes
                 or lookup in candidates
                 or not row_valid
             ):

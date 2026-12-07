@@ -590,6 +590,8 @@ class DraftRuntime:
             if native is not None:
                 self.native_forecasts += 1
                 return native
+            if self._native_forecast.bridge.stage_a_only:
+                return {}
         driver = self._forecast_driver
         exact = snapshot.true_taps
         view = SimpleNamespace(

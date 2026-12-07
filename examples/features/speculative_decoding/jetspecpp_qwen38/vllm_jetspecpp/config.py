@@ -39,6 +39,7 @@ class DraftOptions:
     publish_first: bool = True
     draft_decoder_root: str | None = None
     native_j3: bool = False
+    native_early_j0: bool = False
     transfer_target_tail: bool = False
 
     @classmethod
@@ -78,6 +79,7 @@ class DraftOptions:
             or type(result.batch_rows) is not bool
             or type(result.publish_first) is not bool
             or type(result.native_j3) is not bool
+            or type(result.native_early_j0) is not bool
             or type(result.transfer_target_tail) is not bool
             or (result.batch_rows and result.schedule != "J1-R1")
         ):
@@ -100,6 +102,8 @@ class DraftOptions:
                 "Native JetSpec++ requires dedicated J3-R3 drafting with 4 rows "
                 "and MATH-500 calibration"
             )
+        if result.native_early_j0 and not result.native_j3:
+            raise ValueError("Native early J0 requires native JetSpec++")
         if result.transfer_target_tail and not result.native_j3:
             raise ValueError("Target-tail transfer requires native JetSpec++")
         return result

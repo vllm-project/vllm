@@ -142,14 +142,18 @@ Warm up the draft weights and inspect `vllm:spec_decode_num_draft_tokens` and
 `vllm:spec_decode_num_accepted_tokens` to confirm the draft path ran. Compare
 output token IDs before interpreting timing.
 
-### Run native J3-R3 with a dedicated drafter
+### Run native drafting with a dedicated drafter
 
-On SM89, the plugin can use the pinned JetSpec CUDA Graphs to rank four outcome
-keys and run three draft refinement passes. Use the FP8 TP1 setup above with
+On NVIDIA SM89 and SM120, the plugin can use the pinned JetSpec CUDA Graphs
+to rank four outcome keys and run three draft refinement passes. Use the FP8
+TP1 setup above with
 CUDA Graphs enabled. In `speculator_options`, set `"native_j3": true`,
 `"schedule": "J3-R3"`, `"batch_rows": false`, and `"publish_first": false`.
 Keep `"overlap": true`. This graph uses the MATH-500 calibration. Pin
 `fla-core==0.5.2` and `flash-linear-attention==0.5.2` for the reference graph.
+If JetSpec builds its CUDA extensions at startup, use a matching CUDA toolkit
+with its development headers, including `cusparse.h`. Use the reference
+checkout's original LF line endings for source verification.
 
 With a TP1 verifier and BF16 KV cache, set `"transfer_target_tail": true` to
 send the accepted recurrent state, convolution history, and attention KV rows
@@ -159,8 +163,21 @@ length to fit GPU memory.
 The native graph handles up to 2,560 committed tokens. The runtime uses its
 Torch path beyond that limit or when a native forecast is unavailable.
 
-This mode joins the matching draft round at verification so it can use that
+J3-R3 joins the matching draft round at verification so it can use that
 round's finalized candidates. A missed candidate key triggers the original
 one-row J0 graph on the verified prefix. Inspect `exact_native_j3_joins`,
 `target_tail_accepted`, `forecast_hits`, and `native_j0_redrafts` in the draft
 telemetry to verify which paths ran.
+
+#### Enable Stage A early publication
+
+Add `"native_early_j0": true` to the native options above. The background
+forecast publishes after the first J0 pass. At verification, the worker
+can use a ready candidate from the active round when its accepted draft count
+and bonus token match the sampled outcome. A late or missing candidate
+uses verified-prefix J0.
+
+The measured L20 setup uses an FP8 TP1 verifier, a dedicated BF16 drafter,
+BF16 KV, and `"transfer_target_tail": true`. Inspect
+`forecasts_native-j0_ready`, `forecast_native-j0_hits`, and
+`native_j0_redrafts` to measure reuse.
