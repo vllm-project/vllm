@@ -317,7 +317,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: None,
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
@@ -2597,7 +2597,7 @@ fn frontend_args_accept_json() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: None,
                         tool_call_parser: None,
                         reasoning_parser: None,
                         tool_strict_level: None,
@@ -2726,7 +2726,7 @@ fn frontend_args_json_applies_defaults() {
     };
     assert_eq!(args.runtime.model.id, "Qwen/Qwen3-0.6B");
     assert_eq!(args.runtime.generation_config, GenerationConfigMode::Auto);
-    assert_eq!(args.runtime.engine_ready_timeout_secs, 600);
+    assert_eq!(args.runtime.engine_ready_timeout_secs, None);
     assert_eq!(args.runtime.tool_call_parser, ParserSelection::None);
     assert_eq!(args.runtime.reasoning_parser, ParserSelection::None);
     assert_eq!(args.runtime.renderer, RendererSelection::Auto);
@@ -3078,7 +3078,7 @@ fn frontend_args_json_accepts_supported_non_default_fields() {
     let Command::Frontend(args) = cli.command else {
         panic!("expected frontend args");
     };
-    assert_eq!(args.runtime.engine_ready_timeout_secs, 42);
+    assert_eq!(args.runtime.engine_ready_timeout_secs, Some(42));
     assert_eq!(args.runtime.model.revision.as_deref(), Some("release"));
     assert_eq!(args.runtime.generation_config, GenerationConfigMode::Vllm);
     assert_eq!(
@@ -4210,7 +4210,7 @@ fn serve_args_accept_handshake_aliases() {
                         ),
                         generation_config: Auto,
                         override_generation_config: {},
-                        engine_ready_timeout_secs: 600,
+                        engine_ready_timeout_secs: None,
                         tool_call_parser: Auto,
                         reasoning_parser: Auto,
                         tool_strict_level: None,
@@ -4472,6 +4472,77 @@ fn serve_hybrid_lb_frontend_connects_only_its_ranks() {
 }
 
 #[test]
+fn engine_ready_timeout_applies_only_when_set() {
+    fn ready_timeout(transport_mode: TransportMode) -> Option<Duration> {
+        match transport_mode {
+            TransportMode::HandshakeOwner { ready_timeout, .. }
+            | TransportMode::Bootstrapped { ready_timeout, .. } => ready_timeout,
+        }
+    }
+    let serve = |flags: &[&str]| {
+        let args = parse_serve_flags(flags).unwrap();
+        let config = args.to_engine_core_config("tcp://127.0.0.1:29550".into(), &topology(&args));
+        ready_timeout(config.transport_mode)
+    };
+    let frontend = |args_json: &str| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            args_json,
+        ])
+        .unwrap();
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        ready_timeout(args.into_config().engine_core.transport_mode)
+    };
+
+    expect![[r#"
+        [
+            (
+                "serve",
+                None,
+            ),
+            (
+                "serve, explicit",
+                Some(
+                    42s,
+                ),
+            ),
+            (
+                "frontend",
+                None,
+            ),
+            (
+                "frontend, explicit",
+                Some(
+                    42s,
+                ),
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&[
+        ("serve", serve(&[])),
+        (
+            "serve, explicit",
+            serve(&["--engine-ready-timeout-secs", "42"]),
+        ),
+        ("frontend", frontend(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#)),
+        (
+            "frontend, explicit",
+            frontend(r#"{"model_tag":"Qwen/Qwen3-0.6B","engine_ready_timeout_secs":42}"#),
+        ),
+    ]);
+}
+
+#[test]
 fn serve_frontend_config_uses_dp_address_as_advertised_host() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -4615,7 +4686,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     engine_start_index: 0,
                     engine_count: 4,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: None,
                     local_input_address: Some(
                         "<ipc input>",
                     ),
@@ -4777,7 +4848,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     engine_start_index: 0,
                     engine_count: 4,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: None,
                     local_input_address: None,
                     local_output_address: None,
                 },
@@ -5042,7 +5113,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     engine_start_index: 3,
                     engine_count: 1,
                     data_parallel_size: 4,
-                    ready_timeout: 600s,
+                    ready_timeout: None,
                 },
                 coordinator_mode: External {
                     address: "tcp://127.0.0.1:7000",

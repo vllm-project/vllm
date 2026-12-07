@@ -2894,7 +2894,7 @@ async fn control_aggregates_multi_engine_capacity() {
                 engine_start_index: start_rank,
                 engine_count: 2,
                 data_parallel_size: global_size,
-                ready_timeout: Duration::from_secs(2),
+                ready_timeout: Some(Duration::from_secs(2)),
             },
             coordinator_mode: None,
             model_name: "test-model".to_string(),

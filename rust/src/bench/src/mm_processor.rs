@@ -231,7 +231,7 @@ async fn run_mm_processor_with_engine(
             engine_start_index: 0,
             engine_count,
             data_parallel_size: engine_count,
-            ready_timeout: ENGINE_READY_TIMEOUT,
+            ready_timeout: Some(ENGINE_READY_TIMEOUT),
             local_input_address: None,
             local_output_address: None,
         },

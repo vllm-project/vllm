@@ -103,18 +103,27 @@ def _reload_core_client_module():
     return importlib.reload(module)
 
 
-def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
-    timeout_value = 654
-    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
+# The launcher aborts startup if an engine exits, so engine startup has no
+# deadline unless VLLM_ENGINE_READY_TIMEOUT_S is set.
+@pytest.mark.parametrize(
+    ("timeout_value", "expected_poll_timeout"), [(654, 654_000), (None, None)]
+)
+def test_mp_client_uses_env_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout_value, expected_poll_timeout
+):
+    if timeout_value is None:
+        monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
 
     # Ensure that the environment variable is loaded if caching is enabled
     _reload_envs_module()
     core_client_mod = _reload_core_client_module()
 
-    poll_timeouts: list[int] = []
+    poll_timeouts: list[int | None] = []
 
     class ShadowSocket:
-        def poll(self, timeout: int) -> int:
+        def poll(self, timeout: int | None) -> int:
             # Capture the timeout value for each poll call
             poll_timeouts.append(timeout)
             return 1
@@ -177,8 +186,7 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
         },
     )
     try:
-        # timeout_value is in seconds, but poll receives milliseconds
-        assert poll_timeouts == [timeout_value * 1000]
+        assert poll_timeouts == [expected_poll_timeout]
     finally:
         client.shutdown()
 
