@@ -151,6 +151,8 @@ impl MmFeatureSpec {
     /// possibly none. These are the fields the engine still reads when it
     /// takes the encoder output from an EC or KV transfer instead of running
     /// the encoder, such as the grid sizes M-RoPE positions are built from.
+    /// The encoder input is never kept on the CPU, so the subset is
+    /// metadata-only.
     pub fn cpu_subset(&self) -> Self {
         Self {
             data: self.data.as_ref().map(|data| {
@@ -163,7 +165,7 @@ impl MmFeatureSpec {
             identifier: self.identifier.clone(),
             mm_position: self.mm_position.clone(),
             mm_hash: self.mm_hash.clone(),
-            is_metadata_only: self.is_metadata_only,
+            is_metadata_only: true,
         }
     }
 
@@ -455,6 +457,7 @@ mod tests {
                     "image_grid_thw".to_owned(),
                     elem(2, true)
                 )])),
+                is_metadata_only: true,
                 ..feature.clone()
             }
         );

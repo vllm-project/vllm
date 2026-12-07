@@ -518,8 +518,9 @@ impl ChatLlm {
     /// Raw content is preprocessed; inline features are checked against model
     /// capabilities, modality limits, and the final prompt positions. With
     /// both, raw content expands only the tokens after the last feature range.
-    /// Inline features without the model's encoder input need an engine that
-    /// allows missing multimodal embeddings.
+    /// Inline features without the model's encoder input are marked
+    /// metadata-only and need an engine that allows missing multimodal
+    /// embeddings.
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
@@ -539,26 +540,30 @@ impl ChatLlm {
             multimodal::preprocessed::validate_features(&mut media.preprocessed, token_ids.len())?;
             return Ok(Some(media.preprocessed));
         }
-        self.check_encoder_inputs(&media.preprocessed)?;
+        self.check_encoder_inputs(&mut media.preprocessed)?;
         self.processor.prepare_media(media, token_ids).await
     }
 
-    /// Reject inline features without the model's encoder input unless the
-    /// engine allows missing multimodal embeddings, as an EC or KV consumer
-    /// does.
+    /// Mark inline features without the model's encoder input as
+    /// metadata-only, which the wire does not carry, and reject them unless
+    /// the engine allows missing multimodal embeddings, as an EC or KV
+    /// consumer does.
     ///
     /// Features prepared here from raw media are not checked: with the SHM
     /// processor cache, their data is a cache address instead of the encoder
     /// input.
-    fn check_encoder_inputs(&self, features: &[MmFeatureSpec]) -> Result<()> {
-        if self.text.llm().info().allow_missing_mm_embeddings {
-            return Ok(());
-        }
+    fn check_encoder_inputs(&self, features: &mut [MmFeatureSpec]) -> Result<()> {
         // Without a processor, preparing the features reports the error.
         let Some(info) = self.processor.backend.multimodal_model_info() else {
             return Ok(());
         };
-        match features.iter().find(|feature| info.lacks_encoder_input(feature)) {
+        for feature in features.iter_mut() {
+            feature.is_metadata_only = info.lacks_encoder_input(feature);
+        }
+        if self.text.llm().info().allow_missing_mm_embeddings {
+            return Ok(());
+        }
+        match features.iter().find(|feature| feature.is_metadata_only) {
             Some(feature) => Err(Error::MissingEncoderInput {
                 modality: feature.modality.as_str().to_owned(),
             }),
