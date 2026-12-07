@@ -3919,18 +3919,18 @@ def _make_lazy_runner_with_groups(
     runner.manager.prepare_store.side_effect = prepare_store
     flushed_job_ids: list[int] = []
     handler = runner.offloading_spec.handler
-    wait, fence_stream = handler.wait, handler.fence_stream
+    wait, compute_wait = handler.wait, handler.make_compute_wait
 
     def record_wait(job_ids):
         flushed_job_ids.extend(job_ids)
         wait(job_ids)
 
-    def record_fence_stream(job_ids):
+    def record_compute_wait(job_ids):
         flushed_job_ids.extend(job_ids)
-        fence_stream(job_ids)
+        compute_wait(job_ids)
 
     handler.wait = record_wait
-    handler.fence_stream = record_fence_stream
+    handler.make_compute_wait = record_compute_wait
     return runner, offers, flushed_job_ids
 
 
@@ -4642,7 +4642,7 @@ def test_lazy_load_target_is_flushed_before_load(
 
     handler = runner.offloading_spec.handler
     worker_calls: list[str] = []
-    flush, submit_load = handler.fence_stream, handler.submit_load
+    flush, submit_load = handler.make_compute_wait, handler.submit_load
 
     def record_flush(job_ids):
         worker_calls.append("flush")
@@ -4652,7 +4652,7 @@ def test_lazy_load_target_is_flushed_before_load(
         worker_calls.append("load")
         return submit_load(job_id, src_spec, dst_spec)
 
-    handler.fence_stream = record_flush
+    handler.make_compute_wait = record_flush
     handler.submit_load = record_submit_load
     # All the free blocks belong to the first request.
     offers.clear()
