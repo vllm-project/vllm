@@ -117,6 +117,7 @@ def apply_strict_thinking(
 ) -> None:
     """Scan newly committed tokens for `end_id` and mask `logits` in place.
 
+    Assumes each request's rows are contiguous and start at `expanded_local_pos == 0`.
     Masks `excluded_ids` on rows that still reason, and `end_id` on rows whose
     block is empty (`pos + 1 == prompt_len`). Rows past local position 0 follow
     this step's draft tokens, which may close the block.
@@ -162,9 +163,7 @@ class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):  # unref: ignore[unuse
         self.end_id = tokenizer.control_ids[REASONING_END]
         excluded = [i for i in tokenizer.all_special_ids if i != self.end_id]
         vocab_size = req_states.vocab_size
-        if not (0 <= self.end_id < vocab_size) or any(
-            not (0 <= i < vocab_size) for i in excluded
-        ):
+        if not all(0 <= i < vocab_size for i in (self.end_id, *excluded)):
             raise ValueError(f"Ergo special token IDs must be within [0, {vocab_size})")
         device = req_states.device
         self.excluded_ids = torch.tensor(excluded, device=device)
