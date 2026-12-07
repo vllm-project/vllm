@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2 DSpark draft components on XPU against torch ports of the
-reference implementation (the tests of `tests/models/inkling2/test_dspark.py`
-plus the draft's RoPE, SiLU and fused add + RMSNorm). The draft block
-attention is tested in `test_attention.py`."""
+"""XPU-only Inkling2 DSpark draft components (the Markov head step, RoPE,
+SiLU and fused add + RMSNorm) against torch references. The shared draft
+tests are in `tests/models/inkling2/test_dspark.py`, the draft block attention
+in `test_attention.py`."""
 
 import pytest
 import torch
@@ -24,67 +24,6 @@ from vllm.models.inkling2.xpu.ops.dspark import (
     rope_,
     silu_and_mul,
 )
-
-
-@pytest.mark.parametrize("rows,taps,width", [(1, 3, 128), (17, 8, 4608)])
-@pytest.mark.parametrize("strided", [False, True])
-def test_mix_rmsnorm_rounds_once(rows, taps, width, strided):
-    g = torch.Generator().manual_seed(851)
-    features = torch.randn(rows, taps, width * 2, generator=g).bfloat16().to(DEVICE)
-    features = features[..., ::2] if strided else features[..., :width]
-    alpha = torch.randn(taps, generator=g).softmax(-1).bfloat16().to(DEVICE)
-    weight = (0.5 + torch.rand(width, generator=g)).bfloat16().to(DEVICE)
-    mixed = (features.float() * alpha.float()[:, None]).sum(1)
-    ref = mixed * torch.rsqrt(mixed.square().mean(-1, keepdim=True) + 1e-6)
-    ref = (ref * weight.float()).bfloat16()
-    out = mix_rmsnorm(features, alpha, weight, 1e-6)
-    torch.testing.assert_close(out, ref, atol=0, rtol=1e-2)
-
-
-def test_markov_head_fold_and_softcapped_logits(dist_init, default_vllm_config):
-    """The rank-r latent goes through `hidden_out` and the LM head folded
-    once in fp64; step logits are softcap(bf16(base + bias)); the recurrent
-    gating rounds as the reference's torch ops."""
-    g = torch.Generator().manual_seed(852)
-    width, rank, vocab, cap = 128, 32, 256, 30.0
-
-    def normal(*shape, scale=1.0):
-        return (torch.randn(*shape, generator=g) * scale).bfloat16().to(DEVICE)
-
-    config = Inkling2DSparkConfig(
-        hidden_size=width, markov_rank=rank, padded_vocab_size=vocab, rms_norm_eps=1e-6
-    )
-    with torch.device(DEVICE):
-        head = Inkling2MarkovHead(config).bfloat16()
-    head.hidden_out.weight.data = normal(width, rank, scale=0.03)
-    head.hidden_out.bias.data = normal(width, scale=0.03)
-    lm_head = normal(vocab, width, scale=0.03)
-    head.fold(lm_head)
-    projection = lm_head.double() @ head.hidden_out.weight.double()
-    assert torch.equal(head.fold_weight, projection.bfloat16())
-    assert torch.equal(
-        head.fold_bias, (lm_head.double() @ head.hidden_out.bias.double()).bfloat16()
-    )
-    # A refold after a weight update refills the same tensors (XPU graphs).
-    pointers = head.fold_weight.data_ptr(), head.fold_bias.data_ptr()
-    lm_head.copy_(normal(vocab, width, scale=0.03))
-    head.fold(lm_head)
-    assert (head.fold_weight.data_ptr(), head.fold_bias.data_ptr()) == pointers
-    projection = lm_head.double() @ head.hidden_out.weight.double()
-    assert torch.equal(head.fold_weight, projection.bfloat16())
-
-    base, bias = normal(3, vocab, scale=20.0), normal(3, vocab)
-    ref = ((base + bias).float() / cap).tanh().mul(cap).bfloat16()
-    torch.testing.assert_close(add_softcap(base, bias, cap), ref, atol=0, rtol=1e-2)
-
-    # The fused gating matches the reference's bf16 torch ops bitwise.
-    raw = torch.randn(512, 3 * rank, generator=g).mul(4).to(DEVICE)
-    state = normal(512, rank)
-    gate_raw, cand_raw, out_raw = raw.bfloat16().chunk(3, dim=-1)
-    gate = torch.sigmoid(gate_raw)
-    new_state, latent = markov_gate(raw, state)
-    assert torch.equal(new_state, gate * state + (1.0 - gate) * torch.tanh(cand_raw))
-    assert torch.equal(latent, torch.tanh(out_raw))
 
 
 def test_markov_head_step_matches_fp32_reference(dist_init, default_vllm_config):

@@ -99,7 +99,7 @@ def _vllm_config(tmp_path, config=TINY_CONFIG, cache_dtype="auto", **model_kwarg
     )
 
 
-# TINY_CONFIG with the small vision encoder of `test_vision.py`.
+# TINY_CONFIG with the small vision encoder of `tests/models/inkling2/test_vision.py`.
 TINY_VISION_CONFIG = {
     **TINY_CONFIG,
     "vision_config": {
@@ -252,30 +252,6 @@ def test_bf16_expert_weights_are_rejected_at_load(tmp_path, dist_init):
     weight = torch.zeros(shape, dtype=torch.bfloat16, device=DEVICE)
     with pytest.raises(ValueError, match="BF16 expert weights are not supported"):
         model.load_weights([(name, weight)])
-
-
-@pytest.mark.parametrize("tokens", [1, 300])
-def test_loop_blend_matches_per_stream_controllers(tmp_path, dist_init, tokens):
-    """A loop core layer's stream-batched controllers (shared `dest` and
-    norm weight, as a local layer's q/k/v) equal each stream's reference
-    controller followed by its RMSNorm."""
-    from vllm.models.inkling2.xpu.loop import Inkling2LoopDecoderLayer
-    from vllm.models.inkling2.xpu.ops.norm import rms_norm
-
-    torch.manual_seed(0)
-    model = _build_model(_vllm_config(tmp_path, TINY_LOOP_CONFIG))
-    layer = next(m for m in model.modules() if isinstance(m, Inkling2LoopDecoderLayer))
-    layer.controller_down.normal_(std=0.02)
-    layer.controller_gain_forget.normal_(std=0.1)
-    dim, streams = 2304, 3
-    dest = torch.randn(1, tokens, dim, device=DEVICE).expand(streams, -1, -1)
-    message = torch.randn(streams, tokens, dim, device=DEVICE)
-    norm_weight = torch.randn(1, dim, device=DEVICE).bfloat16().expand(streams, -1)
-    out = layer.blend(slice(0, streams), dest, message, norm_weight, 1e-6)
-    assert out.dtype == torch.bfloat16 and out.shape == (streams, tokens, dim)
-    for s, controller in enumerate(list(layer.controllers.values())[:streams]):
-        ref = rms_norm(controller(dest[s], message[s]), norm_weight[s], 1e-6)
-        torch.testing.assert_close(out[s].float(), ref.float(), atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize(

@@ -14,8 +14,9 @@ from typing import Any
 import pytest
 import torch
 
+from tests.models.inkling2 import test_core_ops
 from tests.models.inkling2.xpu import test_attention, test_moe, test_ops
-from tests.models.inkling2.xpu.utils import LONG_STEPS, REL_EXTENT
+from tests.models.inkling2.xpu.utils import REL_EXTENT
 from vllm.models.inkling2.xpu.ops import attention as attention_ops
 from vllm.models.inkling2.xpu.ops import linear as linear_ops
 from vllm.models.inkling2.xpu.ops import moe as moe_ops
@@ -86,8 +87,8 @@ TUNED_LAUNCHES: dict[str, tuple[Callable[[], Any], Callable[[], None]]] = {
     ),
     "short_conv": (
         lambda: sconv_ops._sconv_kernel_tuned(True),
-        lambda: test_ops.test_short_conv_chunked_matches_full_sequence(
-            False, LONG_STEPS, 0
+        lambda: test_core_ops.test_short_conv_chunked_matches_full_sequence(
+            False, test_core_ops.LONG_STEPS
         ),
     ),
     "select_experts": (

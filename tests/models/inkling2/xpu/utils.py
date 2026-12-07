@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Torch references, launch gates and tiny configs of the Inkling2 XPU tests.
-
-The references are kept here rather than imported from the CUDA tests in
-`tests/models/inkling2/`, whose modules skip themselves (and so any module
-importing them) off CUDA.
-"""
+"""Torch references, launch gates and tiny configs of the Inkling2 XPU-only
+tests; the shared suites in `tests/models/inkling2/` run on XPU too."""
 
 import json
 from collections.abc import Iterator
@@ -104,43 +100,7 @@ def ref_attention(
     return out, lse
 
 
-def clip(x, threshold, eps=1e-6):
-    """L2 clipping of the last dim to `threshold`."""
-    norm = x.norm(dim=-1, keepdim=True)
-    return x * (threshold / (norm + eps)).clamp(max=1.0)
-
-
-def dense_conv(x, weight, dyn):
-    """Torch reference of the short conv over whole sequences `x` `(L, C)`:
-    static `(C, W)` taps, or with `dyn` `(L, H, W)` the `(W, C)` static
-    part plus per-token per-head deltas."""
-    width = weight.shape[0] if dyn is not None else weight.shape[1]
-    padded = torch.cat([x.new_zeros(width - 1, x.shape[1]), x]).float()
-    acc = torch.zeros_like(x, dtype=torch.float32)
-    for lag in range(width):
-        value = padded[width - 1 - lag : width - 1 - lag + x.shape[0]]
-        if dyn is None:
-            w = weight[:, width - 1 - lag].float()
-        else:
-            head_dim = x.shape[1] // dyn.shape[1]
-            w = weight[lag].float() + dyn[:, :, lag].float().repeat_interleave(
-                head_dim, dim=1
-            )
-        acc += value * w
-    scale = (width * (2 if dyn is not None else 1) + 1) ** -0.5
-    return ((acc + x.float()) * scale).to(x.dtype)
-
-
 ConvMeta = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-
-# Tokens per request (4 requests) of each engine step: chunked prefill, then
-# decode.
-STEPS = [[3, 7, 2, 9], [2, 6, 0, 0], [1, 1, 1, 1]]
-# Steps of over 256 tokens take the prefill tiling.
-LONG_STEPS = [[3, 150, 2, 140], [200, 6, 90, 0], [1, 1, 1, 1]]
-# A long step ending in a one-token request that continues earlier context:
-# with padding, its tile ends in padding rows (request start 0).
-PADDED_STEPS = [[120, 100, 3, 2], [120, 0, 138, 1]]
 
 
 def chunked_steps(
