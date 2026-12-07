@@ -1178,18 +1178,22 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
-        residual_shape: tuple[int, ...] = (batch_size, self.config.hidden_size)
+        # With sequence parallelism, each TP rank receives its own rows.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
+        residual_shape: tuple[int, ...] = (rows, self.config.hidden_size)
         if self.use_attn_res:
             assert self.attn_res_block_size is not None
             residual_shape = (
-                batch_size,
+                rows,
                 cdiv(self.start_layer, self.attn_res_block_size),
                 self.config.hidden_size,
             )
         return IntermediateTensors(
             {
                 "hidden_states": torch.zeros(
-                    (batch_size, self.config.hidden_size), dtype=dtype, device=device
+                    (rows, self.config.hidden_size), dtype=dtype, device=device
                 ),
                 "residual": torch.zeros(residual_shape, dtype=dtype, device=device),
             }
@@ -1282,20 +1286,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
             if get_pp_group().is_first_rank:
                 hidden_states = sp_shard(hidden_states)
                 assert residual is None
-            else:
-                # The previous stage sent this TP rank's rows, which the runner
-                # put at the front of the full-size input buffers.
-                local_num_tokens = cdiv(
-                    full_num_tokens, get_tensor_model_parallel_world_size()
-                )
-                hidden_states = hidden_states[:local_num_tokens]
-                assert residual is not None
-                residual = residual[:local_num_tokens]
 
         # sharded aux hidden states when sp is enabled
         aux_hidden_states: list[torch.Tensor] = []
@@ -1593,9 +1588,6 @@ class KimiLinearForCausalLM(
         self.model = KimiLinearModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        self.pp_intermediate_tensors_are_sequence_sharded = (
-            self.model.use_sequence_parallel
-        )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
                 self.config.vocab_size,
@@ -1871,7 +1863,6 @@ class KimiK3ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
-        self.media_placeholder: int = self.config.media_placeholder_token_id
 
     def process_weights_after_loading(self) -> None:
         self.language_model.process_weights_after_loading()
@@ -2148,16 +2139,6 @@ class KimiK3ForConditionalGeneration(
 
     def get_model_state_cls(self) -> "type[ModelState]":
         return self.language_model.get_model_state_cls()
-
-    def copy_inputs_before_cuda_graphs(self, input_buffers, **kwargs):
-        return self.language_model.mamba_cache.copy_inputs_before_cuda_graphs(
-            input_buffers, **kwargs
-        )
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
-            batch_size
-        )
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
