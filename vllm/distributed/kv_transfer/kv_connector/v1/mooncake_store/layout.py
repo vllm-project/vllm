@@ -113,13 +113,7 @@ class StoreLayout:
 
     store_format = "rank_local"
 
-    def __init__(
-        self,
-        metadata: KeyMetadata,
-        block_size: int,
-        hash_block_size: int,
-    ) -> None:
-        self.metadata = metadata
+    def __init__(self, block_size: int, hash_block_size: int) -> None:
         self.block_size = block_size
         self.hash_block_size = hash_block_size
 
@@ -233,12 +227,11 @@ class RankLocalStoreLayout(StoreLayout):
 
     def __init__(
         self,
-        metadata: KeyMetadata,
         block_size: int,
         hash_block_size: int,
         range_objects: LayerRangeObjects,
     ) -> None:
-        super().__init__(metadata, block_size, hash_block_size)
+        super().__init__(block_size, hash_block_size)
         self.range_objects = range_objects
         self._key_prefixes = [PoolKey.build_prefix(m) for m in range_objects.metadata]
         self._shard_ids = tuple(range(len(self._key_prefixes)))
@@ -354,7 +347,7 @@ class TPShardedStoreLayout(StoreLayout):
         store_chunk_size: int | None = None,
         range_objects: LayerRangeObjects | None = None,
     ) -> None:
-        super().__init__(metadata, block_size, hash_block_size)
+        super().__init__(block_size, hash_block_size)
         self.store_chunk_size = store_chunk_size or block_size
         if block_size % self.store_chunk_size:
             raise ValueError("Store chunk size must divide the local block size")
@@ -634,7 +627,7 @@ class AttentionStoreLayout(TPShardedStoreLayout):
         cache = group_kernel_blocks(cache, num_blocks)
         if cache.ndim == 4:
             cache = cache.unsqueeze(1)
-        if cache.ndim != 5 or cache.shape[0] != num_blocks:
+        if cache.ndim != 5:
             raise ValueError(
                 "TP-shared attention cache needs logical shape "
                 "(blocks, kernel_blocks, heads, states, content)"
@@ -910,7 +903,6 @@ class MambaStoreLayout(TPShardedStoreLayout):
         for cache, spec, segments in zip(
             kv_caches, self.layer_specs, self._segments, strict=True
         ):
-            cache = group_kernel_blocks(cache, num_blocks)
             if cache.ndim != 4 or tuple(cache.shape[:3]) != (num_blocks, 1, 1):
                 raise ValueError(
                     "TP-shared MambaSpec store requires logical cache shape "

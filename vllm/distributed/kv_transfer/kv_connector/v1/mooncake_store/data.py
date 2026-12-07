@@ -100,13 +100,11 @@ class ChunkedTokenDatabase:
         self,
         metadata: KeyMetadata,
         chunk_size: int,
-        hash_block_size: int | None = None,
-        *,
         store_layout: StoreLayout,
     ):
         self.metadata = metadata
         self.chunk_size = chunk_size
-        self.hash_block_size = hash_block_size or chunk_size
+        self.hash_block_size = store_layout.hash_block_size
         if self.chunk_size % self.hash_block_size != 0:
             raise ValueError(
                 f"chunk_size ({self.chunk_size}) must be a multiple of "

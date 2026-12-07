@@ -2134,12 +2134,8 @@ class MooncakeStoreWorker:
                     ChunkedTokenDatabase(
                         group_metadata,
                         group.block_size,
-                        hash_block_size=hash_block_size,
                         store_layout=RankLocalStoreLayout(
-                            group_metadata,
-                            group.block_size,
-                            hash_block_size,
-                            range_objects,
+                            group.block_size, hash_block_size, range_objects
                         ),
                     )
                 )
@@ -2201,7 +2197,6 @@ class MooncakeStoreWorker:
                 ChunkedTokenDatabase(
                     group_metadata,
                     plan.store_chunk_size or plan.local_block_size,
-                    hash_block_size=hash_block_size,
                     store_layout=store_layout,
                 )
             )

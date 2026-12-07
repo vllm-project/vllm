@@ -201,9 +201,7 @@ def _make_tp_shared_db(
             ),
         ),
     )
-    db = ChunkedTokenDatabase(
-        metadata, chunk_size, hash_block_size=hash_block_size, store_layout=layout
-    )
+    db = ChunkedTokenDatabase(metadata, chunk_size, store_layout=layout)
     layout.register_kv_caches([tensor], num_blocks)
     return db, tensor
 
@@ -232,9 +230,7 @@ def _rank_local_db(
         block_size=chunk_size,
         hash_block_size=hash_block_size,
     )
-    return ChunkedTokenDatabase(
-        metadata, chunk_size, hash_block_size, store_layout=layout
-    )
+    return ChunkedTokenDatabase(metadata, chunk_size, store_layout=layout)
 
 
 class _TestRequestQueue(queue.Queue[object]):
@@ -4282,12 +4278,7 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
     )
     tensor = torch.empty((3, 1, 8, 4), dtype=torch.float16)
     layout.register_kv_caches([tensor], num_blocks=3)
-    full_db = ChunkedTokenDatabase(
-        metadata,
-        chunk_size=4,
-        hash_block_size=4,
-        store_layout=layout,
-    )
+    full_db = ChunkedTokenDatabase(metadata, chunk_size=4, store_layout=layout)
     mamba_db = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
         chunk_size=8,
@@ -5122,15 +5113,7 @@ def test_lookup_key_prefixes_expand_tp_sharded_groups_per_rank():
         make_kv_cache_group(["l0"], fa),
         make_kv_cache_group(["l1"], mamba),
     ]
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0), chunk_size=16
-        ),
-        _rank_local_db(
-            KeyMetadata("test-model", 1, 0, 0, (0, 2), group_id=1), chunk_size=16
-        ),
-    ]
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
 
     assert worker._lookup_key_prefixes[0] == (
         "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0",
@@ -5163,14 +5146,8 @@ def test_group_tp_replication_factors_mixed_mla_gqa_mamba():
         make_kv_cache_group(["l1"], gqa),
         make_kv_cache_group(["l2"], mamba),
     ]
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=g_idx), chunk_size=16
-        )
-        for g_idx in range(3)
-    ]
 
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
     assert worker._group_tp_replication_factors == (4, 2, 1)
     assert worker._lookup_key_prefixes[0] == (
         "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0",
@@ -5333,20 +5310,12 @@ def test_lookup_rejects_boundary_missing_one_mamba_shard():
         make_kv_cache_group(["l0"], fa),
         make_kv_cache_group(["l1"], mamba),
     ]
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0), chunk_size=16
-        ),
-        _rank_local_db(
-            KeyMetadata("test-model", 1, 0, 0, (0, 2), group_id=1), chunk_size=16
-        ),
-    ]
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
         scheduler_block_size=16,
         hash_block_size=16,
     )
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
 
     # 33 tokens for two 16-token blocks: the hit stops below the request end,
     # so the full-hit re-derivation stays out of the shard accounting.
@@ -5451,21 +5420,13 @@ def test_lookup_partial_tail_uses_hash_alignment():
         make_kv_cache_group(["mamba"], mamba),
     ]
     worker.hash_block_size = 4
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=group_id),
-            chunk_size=16,
-            hash_block_size=4,
-        )
-        for group_id in range(2)
-    ]
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
         scheduler_block_size=16,
         hash_block_size=4,
         enable_partial_hash_hits=True,
     )
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
     worker.store.batch_is_exist.return_value = [0, 0, 1, 0, 0, 1]
 
     assert _lookup(worker, 13, _hashes(b"h0", b"h1", b"h2")).hit_length == 12
@@ -5498,18 +5459,10 @@ def test_lookup_skips_tail_key_for_empty_chunked_local_window():
             ),
         )
     )
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=group_id),
-            chunk_size=16,
-            hash_block_size=16,
-        )
-        for group_id in range(2)
-    ]
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups, scheduler_block_size=16, hash_block_size=16
     )
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
     worker.store.batch_is_exist.side_effect = lambda keys: [
         int("@group:0@" in key) for key in keys
     ]
@@ -5538,21 +5491,13 @@ def test_lookup_plan_resolves_group_tail_keys_from_existing_hashes():
         make_kv_cache_group(["mamba"], mamba),
     ]
     worker.hash_block_size = 4
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=group_id),
-            chunk_size=16,
-            hash_block_size=4,
-        )
-        for group_id in range(2)
-    ]
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
         scheduler_block_size=16,
         hash_block_size=4,
         enable_partial_hash_hits=True,
     )
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
     hashes = [BlockHash(f"h{i}".encode()) for i in range(6)]
     present = {
         (0, bytes(hashes[3])),
@@ -5604,21 +5549,13 @@ def test_lookup_plan_recovers_tail_key_after_multi_chunk_convergence():
         make_kv_cache_group(["mamba"], mamba),
     ]
     worker.hash_block_size = 4
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=group_id),
-            chunk_size=16,
-            hash_block_size=4,
-        )
-        for group_id in range(2)
-    ]
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
         scheduler_block_size=16,
         hash_block_size=4,
         enable_partial_hash_hits=True,
     )
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
     hashes = [BlockHash(f"h{i}".encode()) for i in range(12)]
     present = {
         (0, bytes(hashes[3])),
@@ -5708,25 +5645,13 @@ def test_lookup_checks_all_potential_swa_hit_boundaries():
         make_kv_cache_group(["full"], full),
         make_kv_cache_group(["swa"], swa),
     ]
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0),
-            chunk_size=32,
-            hash_block_size=8,
-        ),
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
-            chunk_size=8,
-            hash_block_size=8,
-        ),
-    ]
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
         scheduler_block_size=32,
         hash_block_size=8,
         retention_interval=0,
     )
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
     # Candidate order: 3 full-attention chunks, then SWA chunks 3, 7, 11.
     # Only the first full chunk and the SWA chunk ending at token 32 exist, so
     # lookup should recover a 32-token external prefix hit. A sparse
@@ -5768,25 +5693,13 @@ def test_lookup_applies_swa_mask_before_accessing_hashes():
         make_kv_cache_group(["full"], full),
         make_kv_cache_group(["swa"], swa),
     ]
-    worker.token_dbs = [
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0),
-            chunk_size=32,
-            hash_block_size=8,
-        ),
-        _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
-            chunk_size=8,
-            hash_block_size=8,
-        ),
-    ]
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
         scheduler_block_size=32,
         hash_block_size=8,
         retention_interval=0,
     )
-    _refresh_group_tp_replication_factors(worker)
+    _rebuild_token_dbs(worker)
 
     block_hashes = _RecordingBlockHashes([f"h{i}".encode() for i in range(12)])
     accessed_before_rpc: list[int] = []

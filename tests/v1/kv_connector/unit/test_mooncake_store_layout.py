@@ -277,7 +277,6 @@ def _rank_local_layout(
         for layer, name in enumerate(names)
     }
     layout = RankLocalStoreLayout(
-        metadata,
         block_size,
         hash_block_size or block_size,
         _range_objects(metadata, ranges, range_of),
@@ -411,15 +410,9 @@ def test_rank_local_layer_ranges_split_a_block_outermost_buffer(
         views.append((outer, inner))
 
     def objects(caches: list[torch.Tensor]) -> list[list[bytes]]:
-        metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
-        names = _layer_names(range(num_layers))
-        layout = RankLocalStoreLayout(
-            metadata,
-            16,
-            16,
-            _range_objects(metadata, ((0, 2), (2, 4)), dict(zip(names, [0, 0, 1, 1]))),
+        layout = _rank_local_layout(
+            caches, num_blocks, block_size=16, layer_ranges=((0, 2), (2, 4))
         )
-        layout.register_kv_caches(caches, num_blocks, layer_names=names)
         addrs, sizes, _ = layout.prepare_values([(0, 16), (0, 16)], [1], [0, 1])
         return [
             [ctypes.string_at(a, s) for a, s in zip(row_addrs, row_sizes)]
@@ -792,7 +785,7 @@ def test_chunk_descriptors_preserve_order_across_kernel_blocks(layout_cls, chunk
 
 
 def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, group_kernel_blocks
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     spec = MLAAttentionSpec(
         block_size=16,
@@ -803,7 +796,6 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
         model_version="deepseek_v4",
     )
     cache = torch.arange(2 * 4 * 8, dtype=torch.uint8).view(8, 1, 1, 8)
-    cache = group_kernel_blocks(cache, num_blocks=2)
     metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     layout = HeadMajorStoreLayout(
         metadata,
