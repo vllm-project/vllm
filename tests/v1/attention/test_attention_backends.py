@@ -89,19 +89,13 @@ if current_platform.is_rocm():
         is_aiter_found_and_supported,
         is_aiter_found_and_supported_on_rdna,
     )
-    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
-
-    # Only gfx1151 and gfx1201 are validated among the RDNA archs.
-    _AITER_ON_TESTED_RDNA = is_aiter_found_and_supported_on_rdna() and (
-        on_gfx1151() or on_gfx1201()
-    )
 
     if is_aiter_found_and_supported():
         BACKENDS_TO_TEST += [
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
         ]
-    elif _AITER_ON_TESTED_RDNA:
+    elif is_aiter_found_and_supported_on_rdna():
         # RDNA has aiter's Triton kernels but no CK build, so no ROCM_AITER_FA.
         BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
 
@@ -2467,7 +2461,7 @@ if current_platform.is_rocm():
         AttentionBackendEnum.TRITON_ATTN,
         "FLEX_ATTENTION_SLOW",
     ]
-    if is_aiter_found_and_supported() or _AITER_ON_TESTED_RDNA:
+    if AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN in BACKENDS_TO_TEST:
         SLIDING_WINDOW_BACKENDS_TO_TEST.append(
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
         )

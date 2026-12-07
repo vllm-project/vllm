@@ -15,19 +15,9 @@ from tests.kernels.attention.test_triton_unified_attention import ref_paged_attn
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
-_SKIP_UNSUPPORTED_ARCH = True
-if current_platform.is_rocm():
-    from vllm.platforms.rocm import get_cdna_version, on_gfx1151, on_gfx1201
-
-    _SKIP_UNSUPPORTED_ARCH = get_cdna_version() < 2 and not (
-        on_gfx1151() or on_gfx1201()
-    )
-
+# Hardware support is decided by `_require_aiter()`, which every test calls.
 pytestmark = [
     pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific tests"),
-    pytest.mark.skipif(
-        _SKIP_UNSUPPORTED_ARCH, reason="CDNA 2+, gfx1151 or gfx1201 ROCm only"
-    ),
 ]
 
 NUM_Q_HEADS = 8
