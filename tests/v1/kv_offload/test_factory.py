@@ -1,256 +1,75 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Unit tests for OffloadingSpecFactory.
+"""Unit tests for native offloading specs and their factory."""
 
-These tests verify:
-1. Pre-registration integrity — registered module paths can actually import
-   and yield correct OffloadingSpec subclasses (CI sentinel against file moves).
-2. End-to-end factory → spec construction with real configs.
-3. Downstream collaboration — build_metric_definitions delegation.
-4. Error paths — unregistered specs, missing config, duplicate registration.
-"""
-
-from typing import cast
-from unittest.mock import MagicMock, patch
+import logging
+import os
+import uuid
+from dataclasses import replace
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
-from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-    build_offloading_config,
-)
-from vllm.platforms import current_platform
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheTensor,
-    MLAAttentionSpec,
-    SlidingWindowSpec,
-)
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
     OffloadingWorker,
 )
+from vllm.v1.kv_offload.config import (
+    OffloadingGroupConfig,
+)
+from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo
+from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+
+def _install_runtime(
+    monkeypatch,
+    *,
+    shared_region: bool,
+    cpu_offload: bool = True,
+    async_init: bool = False,
+):
+    """Install a fake platform runtime with the requested capabilities."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec
+
+    runtime = MagicMock()
+    runtime.capabilities = RuntimeCapabilities(
+        cpu_offload=cpu_offload,
+        shared_region=shared_region,
+        async_init=async_init,
+    )
+    monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
+    monkeypatch.setattr(tiering_spec, "get_device_runtime", lambda: runtime)
+    return runtime
 
 
 @pytest.fixture(autouse=True)
 def restore_registry():
-    """Save and restore OffloadingSpecFactory._registry between tests."""
     original = dict(OffloadingSpecFactory._registry)
     yield
     OffloadingSpecFactory._registry = original
 
 
-def _get_extra_config(config: VllmConfig) -> dict:
-    assert config.kv_transfer_config is not None
-    return config.kv_transfer_config.kv_connector_extra_config
+def _create_spec(**kwargs: Any) -> OffloadingSpec:
+    return OffloadingSpecFactory.create_spec(make_offloading_config(**kwargs))
 
 
-def _create_spec(config: VllmConfig, kv_cache_config: KVCacheConfig) -> OffloadingSpec:
-    return OffloadingSpecFactory.create_spec(
-        build_offloading_config(config, kv_cache_config)
-    )
-
-
-def _make_vllm_config(
-    spec_name: str | None = "CPUOffloadingSpec",
-    cpu_bytes_to_use: int | None = None,
-    store_threshold: int = 0,
-    extra_config: dict | None = None,
-):
-    """Build a real VllmConfig with kv_transfer_config set for offloading."""
-    from vllm.config import (
-        CacheConfig,
-        DeviceConfig,
-        ModelConfig,
-        SchedulerConfig,
-        VllmConfig,
-    )
-
-    model_config = ModelConfig(
-        model="facebook/opt-125m",
-        trust_remote_code=True,
-        dtype="float16",
-        seed=42,
-    )
-    scheduler_config = SchedulerConfig(
-        max_num_seqs=16,
-        max_num_batched_tokens=64,
-        max_model_len=10000,
-        enable_chunked_prefill=True,
-        is_encoder_decoder=model_config.is_encoder_decoder,
-    )
-    cache_config = CacheConfig(
-        block_size=16,
-        gpu_memory_utilization=0.9,
-        cache_dtype="auto",
-        enable_prefix_caching=True,
-    )
-
-    cfg = extra_config or {}
-    if cpu_bytes_to_use is not None:
-        cfg["cpu_bytes_to_use"] = cpu_bytes_to_use
-    cfg["spec_name"] = spec_name
-    if store_threshold > 0:
-        cfg["store_threshold"] = store_threshold
-
-    kv_transfer_config = KVTransferConfig(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config=cfg,
-    )
-    return VllmConfig(
-        scheduler_config=scheduler_config,
-        model_config=model_config,
-        cache_config=cache_config,
-        kv_transfer_config=kv_transfer_config,
-        device_config=DeviceConfig("cpu"),
-    )
-
-
-def _make_layout_vllm_config(
-    spec_name: str = "CPUOffloadingSpec",
-    cpu_bytes_to_use: int | None = None,
-    extra_config: dict | None = None,
-    tensor_parallel_size: int = 1,
-    pipeline_parallel_size: int = 1,
-    prefill_context_parallel_size: int = 1,
-    decode_context_parallel_size: int = 1,
-) -> VllmConfig:
-    config = MagicMock()
-    config.cache_config.block_size = 16
-    config.cache_config.enable_prefix_caching = True
-    config.cache_config.prefix_match_unit = None
-    config.cache_config.cache_dtype = torch.float16
-    config.model_config.model = "test-model"
-    world_size = (
-        tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size
-    )
-    with patch.object(current_platform, "device_count", return_value=world_size):
-        config.parallel_config = ParallelConfig(
-            tensor_parallel_size=tensor_parallel_size,
-            pipeline_parallel_size=pipeline_parallel_size,
-            prefill_context_parallel_size=prefill_context_parallel_size,
-            decode_context_parallel_size=decode_context_parallel_size,
-        )
-    config.kv_events_config = None
-    config.use_v2_model_runner = False
-
-    connector_extra_config = dict(extra_config or {})
-    connector_extra_config["spec_name"] = spec_name
-    if cpu_bytes_to_use is not None:
-        connector_extra_config["cpu_bytes_to_use"] = cpu_bytes_to_use
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config=connector_extra_config,
-    )
-    return cast(VllmConfig, config)
-
-
-def _make_kv_cache_config():
-    """Build a minimal KVCacheConfig with one KV cache tensor."""
-    num_blocks = 16
-    num_kv_heads = 1
-    head_size = 1
-    dtype = torch.float32
-    page_size = 2 * num_kv_heads * head_size * torch.finfo(dtype).bits // 8
-    kv_tensor = KVCacheTensor(
-        size=num_blocks * page_size, shared_by=["layer"], block_stride=0
-    )
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[kv_tensor],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=num_kv_heads,
-                    head_size=head_size,
-                    dtype=dtype,
-                ),
-            )
-        ],
-    )
-
-
-def _make_sizing_kv_cache_config(packed: bool) -> KVCacheConfig:
-    num_blocks = 4
-    if packed:
-        kv_cache_tensors = [
-            KVCacheTensor(
-                size=64,
-                shared_by=[layer_name],
-                block_stride=16,
-            )
-            for layer_name in ("layer0", "layer1")
-        ]
-    else:
-        kv_cache_tensors = [
-            KVCacheTensor(size=40, shared_by=["layer0"]),
-            KVCacheTensor(size=24, shared_by=["layer1"]),
-        ]
-
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=kv_cache_tensors,
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0", "layer1"],
-                FullAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
-    )
-
-
-def _make_hybrid_kv_cache_config() -> KVCacheConfig:
-    return KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[
-            KVCacheTensor(size=40, shared_by=["full_layer"]),
-            KVCacheTensor(size=24, shared_by=["mla_layer"]),
-        ],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["full_layer"],
-                FullAttentionSpec(
-                    block_size=12,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            KVCacheGroupSpec(
-                ["mla_layer"],
-                MLAAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=576,
-                    dtype=torch.float32,
-                ),
-            ),
-        ],
-    )
+def _capacity_tokens(spec: OffloadingSpec) -> str | int | float | bool:
+    """The token capacity the manager of the spec publishes as an info label."""
+    (info,) = spec.get_manager().config_info()
+    return info["cpu_kv_cache_size_tokens"]
 
 
 class SingleArgExternalOffloadingSpec(OffloadingSpec):
@@ -261,332 +80,847 @@ class SingleArgExternalOffloadingSpec(OffloadingSpec):
         raise NotImplementedError
 
 
-# ---------------------------------------------------------------------------
-# Pre-registration integrity (CI sentinel)
-# ---------------------------------------------------------------------------
-
-
 def test_pre_registered_specs_can_be_imported():
-    """If someone moves cpu/spec.py but forgets to update factory.py, CI fails."""
     for name in OffloadingSpecFactory._registry:
         cls = OffloadingSpecFactory._registry[name]()
         assert issubclass(cls, OffloadingSpec)
 
 
 def test_cpu_spec_registered():
-    """CPUOffloadingSpec is registered and importable."""
     cls = OffloadingSpecFactory._registry["CPUOffloadingSpec"]()
     assert cls is CPUOffloadingSpec
 
 
 def test_tiering_spec_registered():
-    """TieringOffloadingSpec is registered and importable."""
     cls = OffloadingSpecFactory._registry["TieringOffloadingSpec"]()
     assert cls is TieringOffloadingSpec
 
 
-# ---------------------------------------------------------------------------
-# Normal path — get_spec_cls
-# ---------------------------------------------------------------------------
-
-
 def test_get_spec_cls_returns_registered_class():
-    """Registered spec_name returns correct class."""
-    config = _make_vllm_config(spec_name="CPUOffloadingSpec")
-    spec_cls = OffloadingSpecFactory.get_spec_cls(_get_extra_config(config))
+    spec_cls = OffloadingSpecFactory.get_spec_cls(make_offloading_config().extra_config)
     assert spec_cls is CPUOffloadingSpec
 
 
-def test_get_spec_cls_default_to_cpu():
-    """Default spec_name (absent from config) resolves to CPUOffloadingSpec."""
-    config = _make_vllm_config(spec_name=None)
-    config.kv_transfer_config.kv_connector_extra_config.pop("spec_name", None)
-    spec_cls = OffloadingSpecFactory.get_spec_cls(_get_extra_config(config))
-    assert spec_cls is CPUOffloadingSpec
-
-
-# ---------------------------------------------------------------------------
-# End-to-end — create_spec
-# ---------------------------------------------------------------------------
-
-
-def test_create_cpu_offloading_spec_end_to_end():
-    """Full factory → spec construction with real VllmConfig/KVCacheConfig.
-
-    Verifies:
-    - cpu_bytes_to_use validation and num_blocks calculation
-    - block_size % tokens_per_hash assertion
-    - spec instance is CPUOffloadingSpec
-    """
-    config = _make_vllm_config(cpu_bytes_to_use=65536)
-    kv_cache_config = _make_kv_cache_config()
-    spec = _create_spec(config, kv_cache_config)
-    assert isinstance(spec, CPUOffloadingSpec)
-    assert spec.num_blocks > 0
-
-
-@pytest.mark.parametrize("packed", [False, True])
-def test_cpu_spec_sizing_preserves_tensor_layout(packed: bool):
-    cpu_bytes_to_use = 1920
-    config = _make_layout_vllm_config(
-        cpu_bytes_to_use=cpu_bytes_to_use,
-        extra_config={"block_size": 32},
-        tensor_parallel_size=3,
-        pipeline_parallel_size=2,
+def test_get_spec_cls_defaults_to_cpu():
+    spec_cls = OffloadingSpecFactory.get_spec_cls(
+        make_offloading_config(spec_name=None).extra_config
     )
+    assert spec_cls is CPUOffloadingSpec
 
-    spec = _create_spec(config, _make_sizing_kv_cache_config(packed))
+
+def test_create_cpu_offloading_spec():
+    spec = _create_spec()
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks > 0
+
+
+@pytest.mark.parametrize(
+    "spec_name, extra_config",
+    [
+        ("CPUOffloadingSpec", {}),
+        (
+            "SingleArgExternalOffloadingSpec",
+            {"spec_module_path": "tests.v1.kv_offload.test_factory"},
+        ),
+    ],
+)
+def test_spec_rejects_canonical_layout_by_default(spec_name, extra_config):
+    """Specs that don't apply the canonical mapping, including custom ones,
+    would store local pages under canonical names; fail at startup."""
+    with pytest.raises(
+        ValueError, match=f"canonical_layout is not supported by {spec_name}"
+    ):
+        _create_spec(
+            spec_name=spec_name, canonical_layout=True, extra_config=extra_config
+        )
+
+
+def test_tiering_spec_accepts_canonical_layout():
+    spec = _create_spec(spec_name="TieringOffloadingSpec", canonical_layout=True)
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.config.canonical_layout
+
+
+@pytest.mark.parametrize("shared_region", [False, True])
+def test_cpu_spec_sizes_normalized_worker_layout(monkeypatch, shared_region):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    monkeypatch.setattr(
+        CPUOffloadingSpec, "_uses_shared_region", lambda _: shared_region
+    )
+    log_info = MagicMock()
+    monkeypatch.setattr(cpu_spec_module.logger, "info", log_info)
+    alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    budget = alignment * 18
+    spec = _create_spec(
+        cpu_bytes_to_use=budget,
+        worker_kv_bytes_per_block=16,
+        blocks_per_chunk=2,
+        world_size=6,
+        tp_size=3,
+        pp_size=2,
+    )
 
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.cpu_page_size_per_worker == 32
-    assert spec.kv_bytes_per_chunk == 192
-    assert spec.num_blocks == cpu_bytes_to_use // 192
+    assert spec.kv_bytes_per_chunk == alignment * (6 if shared_region else 1)
+    assert spec.num_chunks == (3 if shared_region else 18)
+    assert spec.num_chunks * spec.kv_bytes_per_chunk <= budget
+    # The chunks lost to per-rank padding are reported.
+    assert log_info.called is shared_region
+    if shared_region:
+        assert log_info.call_args.args[1:] == (3, 15)
 
 
-def test_cpu_spec_rejects_partially_packed_tensor_layout():
-    config = _make_layout_vllm_config(cpu_bytes_to_use=65536)
-    kv_cache_config = _make_sizing_kv_cache_config(packed=False)
-    kv_cache_config.kv_cache_tensors[0].block_stride = 16
-
-    with pytest.raises(AssertionError):
-        _create_spec(config, kv_cache_config)
-
-
-def test_cpu_spec_zero_blocks_skips_tensor_layout_validation():
-    config = _make_layout_vllm_config(cpu_bytes_to_use=65536)
-    kv_cache_config = _make_sizing_kv_cache_config(packed=False)
-    kv_cache_config.num_blocks = 0
-    kv_cache_config.kv_cache_tensors[0].block_stride = 16
-
-    spec = _create_spec(config, kv_cache_config)
+def test_cpu_spec_zero_worker_bytes_produces_empty_cache():
+    spec = _create_spec(worker_kv_bytes_per_block=0, world_size=4)
 
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.cpu_page_size_per_worker == 0
     assert spec.kv_bytes_per_chunk == 0
-    assert spec.num_blocks == 0
+    assert spec.num_chunks == 0
+
+
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2, 4])
+def test_cpu_config_info_converts_slots_to_tokens(blocks_per_chunk: int):
+    """One uncapped group makes the capacity the slot count in KV tokens.
+
+    A slot holds blocks_per_chunk blocks of tokens_per_block tokens each, so
+    dropping either factor understates the tier.
+    """
+    alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    tokens_per_block = 8
+    spec = _create_spec(
+        cpu_bytes_to_use=alignment * 12,
+        worker_kv_bytes_per_block=alignment,
+        blocks_per_chunk=blocks_per_chunk,
+        groups=(OffloadingGroupConfig(tokens_per_block, ("layer",), 0),),
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 12 // blocks_per_chunk
+    assert _capacity_tokens(spec) == (
+        spec.num_chunks * blocks_per_chunk * tokens_per_block
+    )
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_cpu_config_info_capacity_accounts_for_tensor_parallel_copies(
+    world_size: int,
+):
+    """A slot holds every worker's copy of the block, so capacity divides by TP.
+
+    Without the num_copies factor a TP=4 tier would be reported at four times
+    the tokens it can hold.
+    """
+    alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    tokens_per_block = 8
+    spec = _create_spec(
+        cpu_bytes_to_use=alignment * 12,
+        worker_kv_bytes_per_block=alignment,
+        world_size=world_size,
+        groups=(OffloadingGroupConfig(tokens_per_block, ("layer",), 0),),
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 12 // world_size
+    assert _capacity_tokens(spec) == spec.num_chunks * tokens_per_block
+
+
+@pytest.mark.parametrize(("local_world_size", "chunks"), [(4, 6), (2, 3)])
+def test_cpu_config_info_capacity_dedups_a_replicated_layout(
+    monkeypatch, local_world_size, chunks
+):
+    """One page-aligned copy per host counts against the engine's budget."""
+    _install_runtime(monkeypatch, shared_region=True)
+    alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    tokens_per_block = 8
+    spec = _create_spec(
+        cpu_bytes_to_use=alignment * 13,
+        worker_kv_bytes_per_block=alignment + 1,
+        world_size=4,
+        local_world_size=local_world_size,
+        replicated_layout=True,
+        groups=(OffloadingGroupConfig(tokens_per_block, ("layer",), 0),),
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == chunks
+    assert spec.kv_bytes_per_chunk == 2 * alignment
+    assert spec.cpu_info.cpu_kv_cache_size_bytes == 12 * alignment
+    assert _capacity_tokens(spec) == chunks * tokens_per_block
+
+
+def test_cpu_config_info_mirrors_spec_sizing():
+    """The published labels are the facts of the spec, not a second derivation.
+
+    The frontend turns these keys into Prometheus label names, so a renamed key
+    renames a label. The "cpu_" prefix keeps one name for the cache, standalone
+    or as the primary tier of a tiering manager.
+    """
+    alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    tokens_per_block = 16
+    spec = _create_spec(
+        cpu_bytes_to_use=alignment * 5,
+        worker_kv_bytes_per_block=alignment,
+        blocks_per_chunk=1,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.get_manager().config_info() == [
+        {
+            "cpu_num_chunks": spec.num_chunks,
+            "cpu_blocks_per_chunk": spec.blocks_per_chunk,
+            "cpu_kv_cache_size_bytes": spec.num_chunks * spec.kv_bytes_per_chunk,
+            "cpu_kv_cache_size_tokens": spec.num_chunks * tokens_per_block,
+        }
+    ]
+
+
+def test_cpu_config_info_zero_capacity_is_exact_not_unknown():
+    """A tier sized to nothing holds zero tokens; that is known, not unknown."""
+    spec = _create_spec(
+        worker_kv_bytes_per_block=0,
+        groups=(OffloadingGroupConfig(16, ("layer",), 0),),
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 0
+    assert _capacity_tokens(spec) == 0
+
+
+def test_cpu_config_info_capacity_shrinks_when_a_second_group_shares_slots():
+    """Two groups take two chunks for one request, so the capacity halves."""
+    one_group = _create_spec(groups=(OffloadingGroupConfig(16, ("full_layer",), 0),))
+    two_groups = _create_spec(
+        groups=(
+            OffloadingGroupConfig(16, ("full_layer",), 0),
+            OffloadingGroupConfig(16, ("swa_layer",), 1),
+        ),
+    )
+
+    assert isinstance(one_group, CPUOffloadingSpec)
+    assert isinstance(two_groups, CPUOffloadingSpec)
+    assert two_groups.num_chunks == one_group.num_chunks
+    one_capacity = _capacity_tokens(one_group)
+    assert isinstance(one_capacity, int)
+    assert _capacity_tokens(two_groups) == one_capacity // 2
+
+
+def test_cpu_config_info_no_token_capacity_without_a_kv_cache_group():
+    """A model with no KV cache has no group whose chunk size to apply."""
+    spec = _create_spec(groups=())
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks > 0
+    assert _capacity_tokens(spec) == "None"
+
+
+def test_cpu_config_info_no_token_capacity_without_max_model_len():
+    """The capacity holds at max_model_len, so an unknown length gives None."""
+    spec = _create_spec(max_model_len=0)
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks > 0
+    assert _capacity_tokens(spec) == "None"
+
+
+def test_tiering_primary_tier_publishes_the_cpu_labels():
+    """The primary tier must keep the labels, because it renders them itself.
+
+    TieringOffloadingManager.config_info() does not touch a primary tier label,
+    so a CPU fact keeps one name in both managers. The tiering spec passes the
+    same config info as the CPU spec.
+    """
+    primary_tier = CPUPrimaryTierOffloadingManager(
+        num_chunks=5,
+        mmap_region=MagicMock(),
+        info=CPUOffloadingInfo.from_config(
+            make_offloading_config(blocks_per_chunk=2, max_model_len=1024),
+            num_chunks=5,
+            kv_bytes_per_chunk=4096,
+        ),
+    )
+
+    assert primary_tier.config_info() == [
+        {
+            "cpu_num_chunks": 5,
+            "cpu_blocks_per_chunk": 2,
+            "cpu_kv_cache_size_bytes": 5 * 4096,
+            # 5 slots of 32 tokens each, over a request of 32 chunks.
+            "cpu_kv_cache_size_tokens": 160,
+        }
+    ]
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+def test_tiering_spec_passes_the_cpu_facts_to_the_primary_tier():
+    """The tiering spec must give the primary tier the facts that it publishes.
+
+    The spec builds a real shared region before the primary tier, so this test
+    needs /dev/shm. It is the only test that runs the argument list of
+    TieringOffloadingSpec.get_manager(). Both the chunk size and the
+    configuration have a default, so a dropped argument gives no type error.
+    A unique engine_id keeps the region path of this test separate.
+    """
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        engine_id=f"test-tiering-{uuid.uuid4().hex}",
+        blocks_per_chunk=2,
+        max_model_len=1024,
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+
+    manager = spec.get_manager()
+    try:
+        (primary_info,) = manager.config_info()
+        assert primary_info == {
+            "tier": "0:primary",
+            "cpu_num_chunks": spec.num_chunks,
+            "cpu_blocks_per_chunk": 2,
+            "cpu_kv_cache_size_bytes": spec.num_chunks * spec.kv_bytes_per_chunk,
+            # 32 tokens for each chunk, over a request of 32 chunks.
+            "cpu_kv_cache_size_tokens": spec.num_chunks * 32,
+        }
+    finally:
+        manager.shutdown()
 
 
 def test_tiering_spec_aligns_row_size():
     alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    cpu_bytes_to_use = alignment * 3
-    config = _make_layout_vllm_config(
+    spec = _create_spec(
         spec_name="TieringOffloadingSpec",
-        cpu_bytes_to_use=cpu_bytes_to_use,
-        extra_config={"block_size": 32},
-        tensor_parallel_size=3,
-        pipeline_parallel_size=2,
+        cpu_bytes_to_use=alignment * 3,
+        worker_kv_bytes_per_block=16,
+        blocks_per_chunk=2,
+        world_size=6,
+        tp_size=3,
+        pp_size=2,
     )
-
-    spec = _create_spec(config, _make_sizing_kv_cache_config(packed=False))
 
     assert isinstance(spec, TieringOffloadingSpec)
     assert spec.cpu_page_size_per_worker == 32
     assert spec.kv_bytes_per_chunk == alignment
-    assert spec.num_blocks == cpu_bytes_to_use // alignment
+    assert spec.num_chunks == 3
 
 
-def test_offloading_spec_kv_sharding_ignores_prefill_context_parallel():
-    config = _make_layout_vllm_config(
-        cpu_bytes_to_use=65536,
-        extra_config={"block_size": 64},
-        prefill_context_parallel_size=2,
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_tiering_spec_replicated_sizing_removes_world_factor(world_size: int):
+    worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
+        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        world_size=world_size,
+        replicated_layout=True,
     )
 
-    spec = _create_spec(config, _make_kv_cache_config())
-
-    assert spec.tokens_per_block == (16,)
-    assert spec.tokens_per_hash == 16
-    assert spec.blocks_per_chunk == 4
-
-
-def test_offloading_config_preserves_data_parallel_index():
-    config = _make_layout_vllm_config()
-    config.parallel_config.data_parallel_index = 2
-
-    offloading_config = build_offloading_config(config, _make_kv_cache_config())
-
-    assert offloading_config.parallel.data_parallel_index == 2
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.replicated_layout is True
+    assert spec.cpu_page_size_per_worker == worker_kv_bytes_per_block
+    assert spec.kv_bytes_per_chunk == worker_kv_bytes_per_block
+    assert spec.num_chunks == 8
 
 
-def test_offloading_spec_resolves_heterogeneous_hybrid_block_sizes():
-    config = _make_layout_vllm_config(cpu_bytes_to_use=65536)
-    config.cache_config.block_size = 4
+def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monkeypatch):
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
-    spec = _create_spec(config, _make_hybrid_kv_cache_config())
-
-    assert spec.tokens_per_block == (12, 16)
-    assert spec.tokens_per_hash == 4
-    assert spec.blocks_per_chunk == 1
-
-
-def _full_attention_spec(block_size: int = 16) -> FullAttentionSpec:
-    return FullAttentionSpec(
-        block_size=block_size, num_kv_heads=4, head_size=128, dtype=torch.float32
+    worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
+        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        rank=3,
+        world_size=4,
+        local_world_size=2,
+        replicated_layout=True,
     )
+    assert isinstance(spec, TieringOffloadingSpec)
 
+    region = MagicMock()
+    region_calls: list[dict[str, Any]] = []
+    worker_calls: list[dict[str, Any]] = []
 
-def _parallelism_agnostic(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
-    config = _make_layout_vllm_config()
-    kv_cache_config = KVCacheConfig(
-        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
-    )
-    offloading_config = build_offloading_config(config, kv_cache_config)
-    return offloading_config.parallel.is_parallelism_agnostic
+    def fake_region_ctor(**kwargs):
+        region_calls.append(kwargs)
+        return region
 
+    def fake_worker_ctor(**kwargs):
+        worker_calls.append(kwargs)
+        return MagicMock()
 
-def test_parallelism_agnostic_for_single_full_attention_group():
-    assert _parallelism_agnostic([KVCacheGroupSpec(["l0"], _full_attention_spec())])
+    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
+    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
+
+    kv_caches = MagicMock()
+    spec.create_worker(kv_caches)
+
+    assert region_calls[0]["rank"] == 0
+    # Workers share the slot, so each pre-faults only its share of the region.
+    assert region_calls[0]["populate_shard"] == (1, 2)
+    assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
+    assert worker_calls[0]["kv_caches"] is kv_caches
+    assert worker_calls[0]["mmap_region"] is region
 
 
 @pytest.mark.parametrize(
-    "kv_cache_groups",
+    "rank,replicas,expected_slot",
+    [(1, 1, 1), (3, 4, 0), (3, 2, 1)],
+    ids=["sharded", "fully-replicated", "partially-replicated"],
+)
+def test_tiering_spec_create_worker_uses_correct_population_slot(
+    monkeypatch, rank, replicas, expected_slot
+):
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+
+    config = replace(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            worker_kv_bytes_per_block=32768,
+            rank=rank,
+            world_size=4,
+        ),
+        canonical_layout=replicas > 1,
+        canonical_kv_replicas=replicas,
+    )
+    spec = TieringOffloadingSpec(config)
+
+    region_calls: list[dict[str, Any]] = []
+
+    def fake_region_ctor(**kwargs):
+        region_calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
+    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_device_index",
+        lambda: 6,
+    )
+
+    spec.create_worker(MagicMock())
+
+    args = region_calls[0]
+    assert args["rank"] == expected_slot
+    assert (args["rank"] + 1) * args["cpu_page_size"] <= args["kv_bytes_per_chunk"]
+    assert region_calls[0]["populate_shard"] is None
+
+
+@pytest.mark.parametrize(
+    "secondary_tiers,canonical_layout,is_parallelism_agnostic,replicated_layout,warns",
     [
-        # MLA latent KV is replicated per rank, never head-sharded.
-        [
-            KVCacheGroupSpec(
-                ["l0"],
-                MLAAttentionSpec(
-                    block_size=16, num_kv_heads=1, head_size=576, dtype=torch.float32
-                ),
-            )
-        ],
-        # Sliding window is not full attention.
-        [
-            KVCacheGroupSpec(
-                ["l0"],
-                SlidingWindowSpec(
-                    block_size=16,
-                    num_kv_heads=4,
-                    head_size=128,
-                    dtype=torch.float32,
-                    sliding_window=128,
-                ),
-            )
-        ],
-        # Hybrid model: more than one KV cache group.
-        [
-            KVCacheGroupSpec(["l0"], _full_attention_spec()),
-            KVCacheGroupSpec(["l1"], _full_attention_spec()),
-        ],
+        ([{"type": "example"}], False, True, False, True),
+        ([{"type": "example"}], False, False, False, True),
+        ([{"type": "example"}], True, False, False, True),
+        ([{"type": "example"}], True, True, False, False),
+        ([{"type": "example"}], False, False, True, False),
+        ([], False, False, False, False),
     ],
 )
-def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroupSpec]):
-    assert not _parallelism_agnostic(kv_cache_groups)
+def test_tiering_spec_warns_when_secondary_tiers_are_topology_bound(
+    caplog_vllm,
+    monkeypatch,
+    secondary_tiers,
+    canonical_layout,
+    is_parallelism_agnostic,
+    replicated_layout,
+    warns,
+):
+    """Direct-layout KV warns even when it is flagged parallelism-agnostic,
+    unless it is replicated MLA, which FileMapper shares across TP sizes."""
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
-
-def test_parallelism_agnostic_disabled_on_v2_model_runner():
-    config = _make_layout_vllm_config()
-    config.use_v2_model_runner = True
-    kv_cache_config = KVCacheConfig(
-        num_blocks=0,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["l0"], _full_attention_spec())],
+    for name in ("SharedOffloadRegion", "CPUPrimaryTierOffloadingManager"):
+        monkeypatch.setattr(tiering_spec_module, name, MagicMock())
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        worker_kv_bytes_per_block=4096,
+        world_size=2 if replicated_layout else 1,
+        is_parallelism_agnostic=is_parallelism_agnostic,
+        replicated_layout=replicated_layout,
+        canonical_layout=canonical_layout,
+        extra_config={"secondary_tiers": secondary_tiers},
     )
-    offloading_config = build_offloading_config(config, kv_cache_config)
-    assert not offloading_config.parallel.is_parallelism_agnostic
+
+    spec.get_manager().shutdown()
+
+    warnings = [
+        record
+        for record in caplog_vllm.records
+        if record.name == tiering_spec_module.__name__
+        and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == int(warns)
 
 
-def test_create_dynamic_spec_receives_translated_config():
-    config = _make_layout_vllm_config(
+@pytest.mark.parametrize(
+    ("supported", "expected"),
+    [(True, True), (False, False)],
+    ids=["supported", "other"],
+)
+def test_cpu_spec_async_init_platform_gate(
+    monkeypatch, supported: bool, expected: bool
+):
+    # async_init is honored where the platform runtime supports it (CUDA, XPU),
+    # and falls back to a synchronous setup elsewhere.
+    _install_runtime(monkeypatch, shared_region=True, async_init=supported)
+    spec = _create_spec(extra_config={"async_init": True})
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.async_init is expected
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_cpu_spec_replicated_sizing_on_shared_region(monkeypatch, world_size: int):
+    # On CUDA the default spec honors
+    # replicated layout: a single MLA copy (num_copies=1), matching tiering.
+
+    _install_runtime(monkeypatch, shared_region=True)
+    worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
+        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        world_size=world_size,
+        replicated_layout=True,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.replicated_layout is True
+    assert spec.cpu_page_size_per_worker == worker_kv_bytes_per_block
+    assert spec.kv_bytes_per_chunk == worker_kv_bytes_per_block
+    assert spec.num_chunks == 8
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_cpu_spec_replicated_disabled_without_shared_region(
+    monkeypatch, world_size: int
+):
+    # Data-loss guard: platforms without shared regions keep a private pinned
+    # tensor (no shared medium), so replicated layout MUST stay off. Otherwise
+    # the rank-0 writer gate would ack rank>0 stores without writing, leaving
+    # those private buffers empty and corrupting subsequent loads.
+
+    _install_runtime(monkeypatch, shared_region=False)
+    worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        cpu_bytes_to_use=worker_kv_bytes_per_block * world_size * 2,
+        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        world_size=world_size,
+        replicated_layout=True,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.replicated_layout is False
+    assert spec.cpu_page_size_per_worker == worker_kv_bytes_per_block
+    assert spec.kv_bytes_per_chunk == worker_kv_bytes_per_block * world_size
+    assert spec.num_chunks == 2
+
+
+@pytest.mark.parametrize("config_replicated", [True, False])
+@pytest.mark.parametrize(
+    ("cuda_alike", "rocm", "shared_region"),
+    [(True, False, True), (True, True, False), (False, False, False)],
+    ids=["cuda", "rocm", "non-cuda-alike"],
+)
+def test_cpu_spec_replicated_layout_truth_matrix(
+    monkeypatch,
+    cuda_alike: bool,
+    rocm: bool,
+    shared_region: bool,
+    config_replicated: bool,
+):
+    # replicated_layout is enabled iff the config gate passes AND the deployment
+    # actually allocates on the shared region.
+
+    _install_runtime(monkeypatch, shared_region=cuda_alike and not rocm)
+    worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
+        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        world_size=4,
+        replicated_layout=config_replicated,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.replicated_layout is (shared_region and config_replicated)
+
+
+def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=True)
+    worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
+        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        world_size=4,
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+
+    region = MagicMock()
+    region_calls: list[dict[str, Any]] = []
+    worker_calls: list[dict[str, Any]] = []
+
+    def fake_region_ctor(**kwargs):
+        region_calls.append(kwargs)
+        return region
+
+    def fake_worker_ctor(**kwargs):
+        worker_calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
+
+    kv_caches = MagicMock()
+    spec.create_worker(kv_caches)
+
+    # The logical rank keys its private region, regardless of the CUDA device.
+    assert region_calls[0]["engine_id"] == "test-engine_0"
+    assert region_calls[0]["rank"] == 0
+    assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
+    assert worker_calls[0]["kv_caches"] is kv_caches
+    assert worker_calls[0]["mmap_region"] is region
+
+
+def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypatch):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=False)
+    spec = _create_spec(worker_kv_bytes_per_block=4096, world_size=4)
+    assert isinstance(spec, CPUOffloadingSpec)
+
+    region_calls: list[dict[str, Any]] = []
+    worker_calls: list[dict[str, Any]] = []
+
+    def fake_region_ctor(**kwargs):
+        region_calls.append(kwargs)
+        return MagicMock()
+
+    def fake_worker_ctor(**kwargs):
+        worker_calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+
+    spec.create_worker(MagicMock())
+
+    # ROCm and non-CUDA-alike platforms use the per-rank pinned-tensor path.
+    assert region_calls == []
+    assert worker_calls[0]["mmap_region"] is None
+
+
+def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    # worker_kv_bytes_per_block=0 yields num_chunks=0; a zero-byte region cannot
+    # be mmap'd, so even on CUDA this must fall back to the tensor path.
+    _install_runtime(monkeypatch, shared_region=True)
+    spec = _create_spec(worker_kv_bytes_per_block=0, world_size=4)
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 0
+
+    region_calls: list[dict[str, Any]] = []
+    worker_calls: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(
+        cpu_spec_module,
+        "SharedOffloadRegion",
+        lambda **kwargs: region_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        cpu_spec_module,
+        "CPUOffloadingWorker",
+        lambda **kwargs: worker_calls.append(kwargs),
+    )
+
+    spec.create_worker(MagicMock())
+
+    assert region_calls == []
+    assert worker_calls[0]["mmap_region"] is None
+
+
+@pytest.mark.parametrize(
+    (
+        "replicated_layout",
+        "rank",
+        "device_index",
+        "world_size",
+        "local_world_size",
+        "expected_engine_id",
+        "capacity_error",
+    ),
+    [
+        (True, 1, 5, 4, 4, "test-engine", False),
+        (True, 0, 0, 4, 4, "test-engine", False),
+        (True, 3, 1, 4, 2, "test-engine", False),
+        (False, 1, 5, 4, 4, "test-engine_1", False),
+        (False, 0, 5, 4, 4, "test-engine_0", False),
+        (False, 3, 6, 4, 4, "test-engine_3", False),
+        # Ranks on other nodes do not allocate in this node's /dev/shm.
+        (False, 3, 1, 4, 2, "test-engine_3", False),
+        (False, 0, 5, 4, 4, "test-engine_0", True),
+    ],
+)
+def test_cpu_spec_create_worker_region_assignment(
+    monkeypatch,
+    replicated_layout,
+    rank,
+    device_index,
+    world_size,
+    local_world_size,
+    expected_engine_id,
+    capacity_error,
+):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=True)
+    worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    spec = _create_spec(
+        cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
+        worker_kv_bytes_per_block=worker_kv_bytes_per_block,
+        rank=rank,
+        world_size=world_size,
+        local_world_size=local_world_size,
+        replicated_layout=replicated_layout,
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+
+    region_calls: list[dict[str, Any]] = []
+    memory_check = MagicMock()
+    barrier = MagicMock()
+
+    def fake_region_ctor(**kwargs):
+        region_calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", memory_check)
+    monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", barrier)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: device_index)
+
+    if capacity_error:
+        memory_check.side_effect = RuntimeError("Insufficient space in /dev/shm")
+        with pytest.raises(RuntimeError, match="Insufficient space"):
+            spec.create_worker(MagicMock())
+        # Peers waiting at the barrier are released even when the check fails.
+        barrier.assert_called_once_with()
+        assert region_calls == []
+        return
+
+    spec.create_worker(MagicMock())
+
+    assert region_calls[0]["engine_id"] == expected_engine_id
+    assert region_calls[0]["rank"] == 0
+    assert region_calls[0]["populate_shard"] == (
+        (rank % local_world_size, local_world_size) if replicated_layout else None
+    )
+    assert region_calls[0]["private"] is not replicated_layout
+    if replicated_layout:
+        assert region_calls[0]["barrier"] is barrier
+        memory_check.assert_not_called()
+        barrier.assert_not_called()
+    else:
+        assert region_calls[0]["barrier"] is None
+        region_bytes = spec.num_chunks * region_calls[0]["kv_bytes_per_chunk"]
+        memory_check.assert_called_once_with(
+            region_bytes * local_world_size,
+            allocation_name="CPU KV offload regions in /dev/shm",
+        )
+        barrier.assert_called_once_with()
+
+
+def test_offloading_spec_has_replicated_layout_default():
+    spec = SingleArgExternalOffloadingSpec(make_offloading_config())
+    assert spec.replicated_layout is False
+
+
+def test_offloading_spec_uses_normalized_chunk_geometry():
+    groups = (
+        OffloadingGroupConfig(12, ("full_layer",), 0),
+        OffloadingGroupConfig(16, ("mla_layer",), 1),
+    )
+    spec = _create_spec(
+        groups=groups,
+        tokens_per_hash=4,
+        blocks_per_chunk=2,
+    )
+
+    assert spec.tokens_per_block == (12, 16)
+    assert spec.tokens_per_hash == 4
+    assert spec.blocks_per_chunk == 2
+
+
+def test_create_dynamic_spec_receives_config():
+    config = make_offloading_config(
         spec_name="SingleArgExternalOffloadingSpec",
-        extra_config={
-            "spec_module_path": "tests.v1.kv_offload.test_factory",
-        },
+        extra_config={"spec_module_path": "tests.v1.kv_offload.test_factory"},
     )
-    kv_cache_config = _make_kv_cache_config()
-    offloading_config = build_offloading_config(config, kv_cache_config)
 
-    spec = OffloadingSpecFactory.create_spec(offloading_config)
+    spec = OffloadingSpecFactory.create_spec(config)
 
     assert isinstance(spec, SingleArgExternalOffloadingSpec)
-    assert spec.config is offloading_config
-
-
-# ---------------------------------------------------------------------------
-# Dynamic import via spec_module_path
-# ---------------------------------------------------------------------------
+    assert spec.config is config
 
 
 def test_dynamic_load_via_spec_module_path():
-    """External spec loaded via spec_module_path.
-
-    This is how external projects (e.g., llm-d-kv-cache SharedStorageOffloadingSpec)
-    integrate with vLLM without being pre-registered in the factory.
-    The fallback path: registry miss → spec_module_path → importlib.import_module.
-    """
-    config = _make_vllm_config(spec_name="CPUOffloadingSpec")
-    # Delete from registry to force the dynamic import path
     del OffloadingSpecFactory._registry["CPUOffloadingSpec"]
-    # spec_name not in registry → falls through to spec_module_path
-    config.kv_transfer_config.kv_connector_extra_config["spec_module_path"] = (
-        "vllm.v1.kv_offload.cpu.spec"
+    config = make_offloading_config(
+        extra_config={"spec_module_path": "vllm.v1.kv_offload.cpu.spec"}
     )
-    spec_cls = OffloadingSpecFactory.get_spec_cls(_get_extra_config(config))
+
+    spec_cls = OffloadingSpecFactory.get_spec_cls(config.extra_config)
+
     assert spec_cls is CPUOffloadingSpec
 
 
-# ---------------------------------------------------------------------------
-# Error paths
-# ---------------------------------------------------------------------------
-
-
 def test_unregistered_spec_without_module_path_raises():
-    """spec_name not in registry + no spec_module_path → ValueError."""
-    config = _make_vllm_config(spec_name="NonexistentSpec")
+    config = make_offloading_config(spec_name="NonexistentSpec")
     with pytest.raises(ValueError, match="Unsupported spec type"):
-        OffloadingSpecFactory.get_spec_cls(_get_extra_config(config))
+        OffloadingSpecFactory.get_spec_cls(config.extra_config)
 
-    # create_spec should also fail (calls get_spec_cls internally)
-    kv_cache_config = _make_kv_cache_config()
     with pytest.raises(ValueError, match="Unsupported spec type"):
-        _create_spec(config, kv_cache_config)
+        OffloadingSpecFactory.create_spec(config)
 
 
 def test_cpu_spec_missing_cpu_bytes_to_use_raises():
-    """CPUOffloadingSpec requires cpu_bytes_to_use → Exception."""
-    config = _make_vllm_config(cpu_bytes_to_use=None)
-    config.kv_transfer_config.kv_connector_extra_config.pop("cpu_bytes_to_use", None)
-    kv_cache_config = _make_kv_cache_config()
     with pytest.raises(Exception, match="cpu_bytes_to_use must be specified"):
-        _create_spec(config, kv_cache_config)
+        _create_spec(cpu_bytes_to_use=None)
 
 
 def test_duplicate_registration_raises():
-    """register_spec with existing name → ValueError."""
     with pytest.raises(ValueError, match="is already registered"):
         OffloadingSpecFactory.register_spec(
             "CPUOffloadingSpec", "some.module", "SomeClass"
         )
 
 
-# ---------------------------------------------------------------------------
-# Downstream collaboration — build_metric_definitions
-# ---------------------------------------------------------------------------
-
-
 def test_build_metric_definitions_below_threshold():
-    """store_threshold < 2 keeps stores_skipped disabled."""
     from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 
-    config = _make_vllm_config(store_threshold=1)
-    spec_cls = OffloadingSpecFactory.get_spec_cls(_get_extra_config(config))
-    metrics = spec_cls.build_metric_definitions(
-        config.kv_transfer_config.kv_connector_extra_config
-    )
+    extra_config = {"store_threshold": 1}
+    spec_cls = OffloadingSpecFactory.get_spec_cls({"spec_name": "CPUOffloadingSpec"})
+    metrics = spec_cls.build_metric_definitions(extra_config)
+
     assert CPUOffloadingMetrics.STORES_SKIPPED not in metrics
     assert CPUOffloadingMetrics.CPU_ALLOCATION_SIZE in metrics
 
 
 def test_build_metric_definitions_allocation_size_histogram():
-    """CPU allocation size is always reported as a histogram."""
     from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 
-    config = _make_vllm_config(store_threshold=0)
-    spec_cls = OffloadingSpecFactory.get_spec_cls(_get_extra_config(config))
-    metrics = spec_cls.build_metric_definitions(
-        config.kv_transfer_config.kv_connector_extra_config
-    )
+    spec_cls = OffloadingSpecFactory.get_spec_cls({"spec_name": "CPUOffloadingSpec"})
+    metrics = spec_cls.build_metric_definitions({})
     metadata = metrics[CPUOffloadingMetrics.CPU_ALLOCATION_SIZE]
+
     assert isinstance(metadata, OffloadingHistogramMetadata)
     assert metadata.buckets == (
         1,
@@ -603,49 +937,86 @@ def test_build_metric_definitions_allocation_size_histogram():
 
 
 def test_build_metric_definitions_returns_counter_at_threshold():
-    """store_threshold >= 2 → returns stores_skipped counter definition."""
     from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 
-    config = _make_vllm_config(store_threshold=2)
-    spec_cls = OffloadingSpecFactory.get_spec_cls(_get_extra_config(config))
-    metrics = spec_cls.build_metric_definitions(
-        config.kv_transfer_config.kv_connector_extra_config
-    )
+    extra_config = {"store_threshold": 2}
+    spec_cls = OffloadingSpecFactory.get_spec_cls({"spec_name": "CPUOffloadingSpec"})
+    metrics = spec_cls.build_metric_definitions(extra_config)
+
     assert CPUOffloadingMetrics.STORES_SKIPPED in metrics
 
 
-def test_offloading_spec_accepts_blocks_per_chunk_for_heterogeneous_groups():
-    config = _make_layout_vllm_config(
-        cpu_bytes_to_use=65536,
-        extra_config={"blocks_per_chunk": 2},
+def test_build_metric_definitions_retention_gauges():
+    from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+
+    spec_cls = OffloadingSpecFactory.get_spec_cls({"spec_name": "CPUOffloadingSpec"})
+    metrics = spec_cls.build_metric_definitions({})
+
+    for name in (
+        CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC,
+        CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC,
+    ):
+        metadata = metrics[name]
+        assert isinstance(metadata, OffloadingGaugeMetadata)
+        assert metadata.documentation
+
+
+@pytest.mark.parametrize(
+    ("secondary_tiers", "spanning_group", "rejected"),
+    [
+        ([], "tp", False),
+        ([{"type": "example"}], None, False),
+        ([{"type": "example"}], "tp", True),
+        ([{"type": "example"}], "pp", True),
+        ([{"type": "example"}], "pcp", True),
+    ],
+)
+def test_tiering_spec_rejects_secondary_tiers_across_nodes(
+    monkeypatch, secondary_tiers, spanning_group, rejected
+):
+    import vllm.distributed.parallel_state as parallel_state
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        worker_kv_bytes_per_block=4096,
+        rank=1,
+        world_size=4,
+        tp_size=2,
+        pp_size=2,
+        extra_config={"secondary_tiers": secondary_tiers},
     )
+    assert isinstance(spec, TieringOffloadingSpec)
 
-    spec = _create_spec(config, _make_hybrid_kv_cache_config())
+    groups = {
+        name: MagicMock(world_size=2, cpu_group=name) for name in ("tp", "pp", "pcp")
+    }
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: groups["tp"])
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: groups["pp"])
+    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: groups["pcp"])
+    queried: list[str] = []
 
-    assert spec.tokens_per_block == (12, 16)
-    assert spec.blocks_per_chunk == 2
+    def same_node_as(group, source_rank):
+        queried.append(group)
+        return [True, group != spanning_group]
 
+    monkeypatch.setattr(parallel_state, "in_the_same_node_as", same_node_as)
+    region_ctor = MagicMock()
+    worker_ctor = MagicMock()
+    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region_ctor)
+    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", worker_ctor)
 
-def test_block_size_and_blocks_per_chunk_are_mutually_exclusive():
-    config = _make_layout_vllm_config(
-        cpu_bytes_to_use=65536,
-        extra_config={
-            "block_size": 64,
-            "blocks_per_chunk": 2,
-        },
-    )
-
-    with pytest.raises(ValueError, match="Specify only one"):
-        _create_spec(config, _make_kv_cache_config())
-
-
-def test_blocks_per_chunk_must_be_positive():
-    config = _make_layout_vllm_config(
-        cpu_bytes_to_use=65536,
-        extra_config={
-            "blocks_per_chunk": 0,
-        },
-    )
-
-    with pytest.raises(ValueError, match="greater than 0"):
-        _create_spec(config, _make_kv_cache_config())
+    if rejected:
+        with pytest.raises(NotImplementedError, match="span several nodes"):
+            spec.create_worker(MagicMock())
+        # Rejected before any CPU memory is allocated.
+        region_ctor.assert_not_called()
+        worker_ctor.assert_not_called()
+    else:
+        spec.create_worker(MagicMock())
+        region_ctor.assert_called_once()
+        worker_ctor.assert_called_once()
+    # Without secondary tiers each node's region serves its own workers. With
+    # them every group is queried, even after one spans nodes, since each
+    # query is a collective that the group's other ranks also join.
+    assert sorted(queried) == (["pcp", "pp", "tp"] if secondary_tiers else [])

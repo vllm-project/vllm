@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Unit tests for SecondaryTierFactory.
+"""Unit tests for SecondaryTierFactory.
 
 These tests verify:
 1. Pre-registration integrity — registered tier module paths can import
@@ -10,13 +9,16 @@ These tests verify:
 3. Error paths — missing tier_type, unknown tier_type, duplicate registration.
 """
 
+import threading
+from importlib.util import find_spec
 from unittest.mock import MagicMock
 
 import pytest
 
-from vllm.v1.kv_offload.tiering.base import SecondaryTierManager
+from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -33,7 +35,10 @@ def restore_registry():
 
 def _make_mock_args():
     """Build common mock args for create_secondary_tier."""
-    return MagicMock(), MagicMock()  # primary_kv_view, offloading_spec
+    # A spec-mock cannot stand in for ParentContext: its fields are instance
+    # attributes, which spec introspection does not see.
+    parent_ctx = ParentContext(threading.Lock(), memoryview(bytearray(16)))
+    return parent_ctx, MagicMock()  # parent_ctx, offloading_spec
 
 
 # ---------------------------------------------------------------------------
@@ -42,10 +47,23 @@ def _make_mock_args():
 
 
 def test_pre_registered_tiers_can_be_imported():
-    """CI sentinel: example/fs/obj paths must import and yield SecondaryTierManager."""
+    """CI sentinel: registered tiers import and yield SecondaryTierManager."""
+    # Derived from each tier's ``medium``; P2P has none and sets its own.
+    expected_sources = {
+        "example": CacheHitSource.HOST,
+        "fs": CacheHitSource.DISK,
+        "obj": CacheHitSource.DISK,
+        "p2p": CacheHitSource.P2P,
+    }
     for tier_type in SecondaryTierFactory._registry:
+        # KVCR is an optional external dependency and may not be installed.
+        if tier_type == "kvcr" and find_spec("kvcr") is None:
+            continue
         cls = SecondaryTierFactory._registry[tier_type]()
         assert issubclass(cls, SecondaryTierManager)
+        assert cls.cache_hit_source == expected_sources.get(
+            tier_type, CacheHitSource.EXTERNAL_UNSPECIFIED
+        )
 
 
 def test_example_tier_registered():
@@ -61,11 +79,11 @@ def test_example_tier_registered():
 
 def test_create_tier_from_registry():
     """Registered tier_type creates instance with correct tier_type."""
-    primary_kv_view, offloading_spec = _make_mock_args()
+    parent_ctx, offloading_spec = _make_mock_args()
     tier_config = {"type": "example"}
 
     tier = SecondaryTierFactory.create_secondary_tier(
-        tier_config, primary_kv_view, offloading_spec
+        tier_config, parent_ctx, offloading_spec
     )
 
     assert isinstance(tier, SecondaryTierManager)
@@ -74,7 +92,7 @@ def test_create_tier_from_registry():
 
 def test_create_multiple_tiers():
     """Multiple tier configs can be created with correct tier_types."""
-    primary_kv_view, offloading_spec = _make_mock_args()
+    parent_ctx, offloading_spec = _make_mock_args()
     configs = [
         {"type": "example", "custom_param": 1},
         {"type": "example", "custom_param": 2},
@@ -82,7 +100,7 @@ def test_create_multiple_tiers():
 
     tiers = [
         SecondaryTierFactory.create_secondary_tier(
-            cfg.copy(), primary_kv_view, offloading_spec
+            cfg.copy(), parent_ctx, offloading_spec
         )
         for cfg in configs
     ]
@@ -92,7 +110,8 @@ def test_create_multiple_tiers():
     assert all(isinstance(tier, ExampleSecondaryTierManager) for tier in tiers)
 
 
-def test_register_new_tier_type():
+@pytest.mark.parametrize("tier_type", ["custom_tier", "cpu", "nvme"])
+def test_register_new_tier_type(tier_type):
     """Verify that new tier types can be registered and created.
 
     This is how external projects add custom secondary tiers
@@ -100,20 +119,22 @@ def test_register_new_tier_type():
     """
     # Register a new tier type (reuse example manager for simplicity)
     SecondaryTierFactory.register_tier(
-        "custom_tier",
+        tier_type,
         "vllm.v1.kv_offload.tiering.example.manager",
         "ExampleSecondaryTierManager",
     )
 
-    primary_kv_view, offloading_spec = _make_mock_args()
+    parent_ctx, offloading_spec = _make_mock_args()
     tier = SecondaryTierFactory.create_secondary_tier(
-        {"type": "custom_tier", "custom_param": 99},
-        primary_kv_view,
+        {"type": tier_type, "custom_param": 99},
+        parent_ctx,
         offloading_spec,
     )
 
-    assert tier.tier_type == "custom_tier"
+    assert tier.tier_type == tier_type
     assert isinstance(tier, ExampleSecondaryTierManager)
+    # Attribution follows the tier's medium, never its registration name.
+    assert tier.cache_hit_source is CacheHitSource.HOST
 
 
 # ---------------------------------------------------------------------------
@@ -123,26 +144,26 @@ def test_register_new_tier_type():
 
 def test_missing_tier_type_raises():
     """tier_config without 'type' → ValueError."""
-    primary_kv_view, offloading_spec = _make_mock_args()
+    parent_ctx, offloading_spec = _make_mock_args()
     tier_config: dict[str, str] = {}
 
     with pytest.raises(ValueError, match="must include 'type'"):
         SecondaryTierFactory.create_secondary_tier(
-            tier_config, primary_kv_view, offloading_spec
+            tier_config, parent_ctx, offloading_spec
         )
 
 
 def test_unknown_tier_type_raises():
-    """Unrecognized tier_type → ValueError with supported types list."""
-    primary_kv_view, offloading_spec = _make_mock_args()
+    """Unrecognized tier_type without module_path → ValueError."""
+    parent_ctx, offloading_spec = _make_mock_args()
     tier_config = {"type": "nonexistent_tier"}
 
     with pytest.raises(
         ValueError,
-        match=r"Unknown secondary tier type.*Supported types:",
+        match=r"Unknown secondary tier type.*also set 'module_path'",
     ):
         SecondaryTierFactory.create_secondary_tier(
-            tier_config, primary_kv_view, offloading_spec
+            tier_config, parent_ctx, offloading_spec
         )
 
 
@@ -150,3 +171,52 @@ def test_duplicate_registration_raises():
     """register_tier with existing type → ValueError."""
     with pytest.raises(ValueError, match="is already registered"):
         SecondaryTierFactory.register_tier("example", "some.module", "SomeClass")
+
+
+# ---------------------------------------------------------------------------
+# Out-of-tree dynamic loading via module_path
+# ---------------------------------------------------------------------------
+
+
+def test_create_tier_from_module_path():
+    """Full end-to-end: create_secondary_tier with module_path."""
+    assert "ExampleSecondaryTierManager" not in SecondaryTierFactory._registry
+
+    parent_ctx, offloading_spec = _make_mock_args()
+    tier_config = {
+        "type": "ExampleSecondaryTierManager",
+        "module_path": "vllm.v1.kv_offload.tiering.example.manager",
+        "custom_param": 42,
+    }
+
+    tier = SecondaryTierFactory.create_secondary_tier(
+        tier_config, parent_ctx, offloading_spec
+    )
+
+    assert isinstance(tier, ExampleSecondaryTierManager)
+    assert tier.tier_type == "ExampleSecondaryTierManager"
+
+
+def test_module_path_invalid_module_raises():
+    """Non-existent module_path → ModuleNotFoundError."""
+    parent_ctx, offloading_spec = _make_mock_args()
+    tier_config = {
+        "type": "SomeTier",
+        "module_path": "nonexistent.module.path",
+    }
+
+    with pytest.raises(ModuleNotFoundError):
+        SecondaryTierFactory.create_secondary_tier(
+            tier_config, parent_ctx, offloading_spec
+        )
+
+
+def test_module_path_not_subclass_raises():
+    """module_path resolving to a non-SecondaryTierManager → AssertionError."""
+    tier_config = {
+        "type": "MagicMock",
+        "module_path": "unittest.mock",
+    }
+
+    with pytest.raises(AssertionError):
+        SecondaryTierFactory.get_tier_class(tier_config)

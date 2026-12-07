@@ -4,6 +4,7 @@
 import asyncio
 import atexit
 import contextlib
+import errno
 import hashlib
 import os
 import tempfile
@@ -22,16 +23,24 @@ from PIL import Image, UnidentifiedImageError
 from urllib3.util import Url, parse_url
 
 import vllm.envs as envs
-from vllm.connections import HTTPConnection, global_http_connection
-from vllm.exceptions import VLLMUnprocessableEntityError
+from vllm.connections import (
+    HTTPConnection,
+    MediaDownloadSizeExceededError,
+    MediaFetchDeadlineExceededError,
+    MediaRequestDownloadBudget,
+    MediaRequestDownloadSizeExceededError,
+    _is_retryable,
+    global_http_connection,
+)
+from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.video import get_video_loader_backend_for_processor
 from vllm.utils.registry import ExtensionManager
 
 from .audio import AudioEmbeddingMediaIO, AudioMediaIO
-from .base import MediaIO
+from .base import MediaDecodedBudget, MediaIO, MediaWithBytes
 from .image import ImageEmbeddingMediaIO, ImageMediaIO
-from .video import VideoMediaIO
+from .video import VideoEmbeddingMediaIO, VideoMediaIO
 
 logger = init_logger(__name__)
 
@@ -51,25 +60,82 @@ MODALITY_IO_MAP: dict[str, type[MediaIO]] = {
 }
 
 
+# Errnos meaning this server ran out of a local resource while fetching,
+# rather than the media host being unreachable.
+_LOCAL_RESOURCE_ERRNOS = frozenset(
+    {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.ENOSPC}
+)
+
+
+def _is_local_resource_error(exc: BaseException) -> bool:
+    """Return True if `exc` or an error it wraps is local resource exhaustion.
+
+    aiohttp's `ClientConnectorError` keeps the underlying `OSError` in
+    `os_error`; other wrappers chain it through `__cause__`/`__context__`.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno in _LOCAL_RESOURCE_ERRNOS:
+            return True
+        stack.extend([getattr(cur, "os_error", None), cur.__cause__, cur.__context__])
+    return False
+
+
+def _unreachable_reason(exc: Exception) -> str:
+    """Describe an unreachable media host without echoing hosts or addresses."""
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return f"HTTP {exc.status} error"
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return f"HTTP {exc.response.status_code} error"
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            requests.exceptions.Timeout,
+            aiohttp.ServerTimeoutError,
+        ),
+    ):
+        return "Request timed out"
+    return "Could not connect to host"
+
+
 def _wrap_media_fetch_error(
-    url: str, exc: Exception
+    url: str, exc: Exception, *, request_field: str = "image_url"
 ) -> VLLMUnprocessableEntityError | Exception:
     """Convert media fetch exceptions to VLLMUnprocessableEntityError.
 
-    This handles HTTP errors that indicate the media resource is invalid
-    (4xx responses except 408/429, malformed URLs) and converts them to a
-    422 Unprocessable Entity error instead of 500.
+    Invalid media URLs (4xx responses except 408/429 and malformed URLs) and
+    exceeded media fetch deadlines produce a 422 Unprocessable Entity error.
 
-    Transient errors (5xx, 408, 429, DNS failures, connection errors,
-    timeouts) are returned as-is to allow retry logic to handle them
-    appropriately.
+    Transient errors (5xx, DNS failures, connection errors, socket timeouts)
+    are retried inside `HTTPConnection.get_bytes`/`async_get_bytes`. When
+    they reach this function the retries are exhausted, so they are also
+    converted to 422: the media host named by the request could not be
+    reached. Local resource exhaustion (e.g. EMFILE) is returned as-is.
 
     Returns:
-        VLLMUnprocessableEntityError for permanent client errors (4xx except
-            408/429, invalid URL)
-        Original exception for transient errors (5xx, 408, 429, network blips)
-            or other exceptions
+        VLLMUnprocessableEntityError for invalid URLs, exceeded deadlines and
+            transient errors whose retries are exhausted
+        Original exception for 408/429, local resource exhaustion, or other
+            exceptions
+
     """
+    if isinstance(exc, VLLMValidationError):
+        return exc
+
+    if _is_retryable(exc) and not _is_local_resource_error(exc):
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: {_unreachable_reason(exc)}",
+            parameter=request_field,
+            value=url,
+        )
+
     if isinstance(exc, aiohttp.ClientResponseError):
         if exc.status in (408, 429):
             return exc
@@ -101,6 +167,22 @@ def _wrap_media_fetch_error(
             value=url,
         )
 
+    if isinstance(
+        exc, (MediaDownloadSizeExceededError, MediaRequestDownloadSizeExceededError)
+    ):
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: {exc}",
+            parameter="image_url",
+            value=url,
+        )
+
+    if isinstance(exc, MediaFetchDeadlineExceededError):
+        return VLLMUnprocessableEntityError(
+            f"Failed to fetch media from URL: {exc}",
+            parameter=request_field,
+            value=url,
+        )
+
     if isinstance(exc, ValueError):
         return VLLMUnprocessableEntityError(
             "Failed to fetch media from URL: Invalid URL",
@@ -117,7 +199,7 @@ def merge_media_io_kwargs(
     """Merge config-level and per-request media_io_kwargs per modality.
 
     Each modality key is merged using the corresponding MediaIO subclass's
-    ``merge_kwargs``, which may apply modality-specific logic (e.g.
+    `merge_kwargs`, which may apply modality-specific logic (e.g.
     VideoMediaIO clears cross-dependent fps/num_frames fields).
     """
     if not defaults and not overrides:
@@ -147,17 +229,19 @@ class MediaConnector:
         *,
         allowed_local_media_path: str = "",
         allowed_media_domains: list[str] | None = None,
+        decoded_budget: MediaDecodedBudget | None = None,
+        download_budget: MediaRequestDownloadBudget | None = None,
     ) -> None:
-        """
-        Args:
-            media_io_kwargs: Additional args passed to process media
-                             inputs, keyed by modalities. For example,
-                             to set num_frames for video, set
-                             `--media-io-kwargs '{"video":{"num_frames":40}}'`
-            connection: HTTP connection client to download media contents.
-            allowed_local_media_path: A local directory to load media files from.
-            allowed_media_domains: If set, only media URLs that belong to this
-                                   domain can be used for multi-modal inputs.
+        """Args:
+        media_io_kwargs: Additional args passed to process media
+                         inputs, keyed by modalities. For example,
+                         to set num_frames for video, set
+                         `--media-io-kwargs '{"video":{"num_frames":40}}'`
+        connection: HTTP connection client to download media contents.
+        allowed_local_media_path: A local directory to load media files from.
+        allowed_media_domains: If set, only media URLs that belong to this
+                               domain can be used for multi-modal inputs.
+
         """
         super().__init__()
 
@@ -186,6 +270,8 @@ class MediaConnector:
         if allowed_media_domains is None:
             allowed_media_domains = []
         self.allowed_media_domains = allowed_media_domains
+        self.decoded_budget = decoded_budget
+        self.download_budget = download_budget
 
         # Media download cache (opt-in via VLLM_MEDIA_CACHE)
         self._media_cache_dir: str | None = None
@@ -215,6 +301,12 @@ class MediaConnector:
                     media_cache,
                 )
 
+    def _image_io(self, image_mode: str | None = "RGB") -> ImageMediaIO:
+        return ImageMediaIO(
+            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {})),
+            decoded_budget=self.decoded_budget,
+        )
+
     def _get_cached_bytes(self, url: str) -> bytes | None:
         """Return cached bytes for a URL, or None if not cached/expired."""
         if not self._media_cache_dir:
@@ -230,7 +322,7 @@ class MediaConnector:
             return None
         # Touch mtime for LRU ordering
         try:
-            cache_path.touch()
+            os.utime(cache_path, None)
             return cache_path.read_bytes()
         except OSError:
             return None
@@ -302,14 +394,18 @@ class MediaConnector:
         media_io: MediaIO[_M],
     ) -> _M:  # type: ignore[type-var]
         # Format per RFC 2397:
-        # data:[<mediatype>][;base64],<data>
-        data_spec, data = url[5:].split(",", 1)
-        media_type, data_type = data_spec.split(";", 1)
+        # data:[<mediatype>][;<param>=<value>]*[;base64],<data>
+        data_spec, sep, data = url[5:].partition(",")
+        if not sep:
+            msg = f"Invalid data URL {url[:32]!r}: missing ',' separator."
+            raise ValueError(msg)
 
-        if data_type != "base64":
+        media_type, sep, encoding = data_spec.rpartition(";")
+        if not sep or encoding != "base64":
             msg = "Only base64 data URLs are supported for now."
             raise NotImplementedError(msg)
 
+        media_type = media_type.partition(";")[0]
         return media_io.load_base64(media_type, data)
 
     def _load_file_url(
@@ -319,7 +415,7 @@ class MediaConnector:
     ) -> _M:  # type: ignore[type-var]
         allowed_local_media_path = self.allowed_local_media_path
         if allowed_local_media_path is None:
-            raise RuntimeError(
+            raise VLLMValidationError(
                 "Cannot load local files without `--allowed-local-media-path`."
             )
 
@@ -359,20 +455,41 @@ class MediaConnector:
 
         if url_spec.scheme and url_spec.scheme.startswith("http"):
             self._assert_url_in_allowed_media_domains(url_spec)
+            max_bytes = media_io.get_max_bytes()
 
             cached = self._get_cached_bytes(url)
             if cached is not None:
                 return media_io.load_bytes(cached)
 
             connection = self.connection
+            budget_kwargs = (
+                {"request_budget": self.download_budget}
+                if self.download_budget is not None
+                else {}
+            )
             try:
                 data = connection.get_bytes(
                     url_spec.url,
                     timeout=fetch_timeout,
+                    deadline=(
+                        time.monotonic() + 2 * fetch_timeout
+                        if fetch_timeout is not None
+                        else None
+                    ),
                     allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
+                    max_bytes=max_bytes,
+                    **budget_kwargs,
                 )
             except Exception as e:
-                wrapped = _wrap_media_fetch_error(url, e)
+                request_field = next(
+                    (
+                        f"{modality}_url"
+                        for modality, io_type in MODALITY_IO_MAP.items()
+                        if isinstance(media_io, io_type)
+                    ),
+                    "image_url",
+                )
+                wrapped = _wrap_media_fetch_error(url, e, request_field=request_field)
                 if isinstance(wrapped, VLLMUnprocessableEntityError):
                     raise wrapped from e
                 raise
@@ -405,6 +522,7 @@ class MediaConnector:
 
         if url_spec.scheme and url_spec.scheme.startswith("http"):
             self._assert_url_in_allowed_media_domains(url_spec)
+            max_bytes = media_io.get_max_bytes()
 
             cached = await loop.run_in_executor(
                 global_thread_pool, self._get_cached_bytes, url
@@ -416,11 +534,18 @@ class MediaConnector:
                 return await future
 
             connection = self.connection
+            budget_kwargs = (
+                {"request_budget": self.download_budget}
+                if self.download_budget is not None
+                else {}
+            )
             try:
                 data = await connection.async_get_bytes(
                     url_spec.url,
                     timeout=fetch_timeout,
                     allow_redirects=envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS,
+                    max_bytes=max_bytes,
+                    **budget_kwargs,
                 )
             except Exception as e:
                 wrapped = _wrap_media_fetch_error(url, e)
@@ -446,10 +571,10 @@ class MediaConnector:
         self,
         audio_url: str,
     ) -> tuple[np.ndarray, int | float]:
-        """
-        Load audio from a URL.
-        """
-        audio_io = AudioMediaIO(**self.media_io_kwargs.get("audio", {}))
+        """Load audio from a URL."""
+        audio_io = AudioMediaIO(
+            decoded_budget=self.decoded_budget, **self.media_io_kwargs.get("audio", {})
+        )
 
         return self.load_from_url(
             audio_url,
@@ -461,10 +586,10 @@ class MediaConnector:
         self,
         audio_url: str,
     ) -> tuple[np.ndarray, int | float]:
-        """
-        Asynchronously fetch audio from a URL.
-        """
-        audio_io = AudioMediaIO(**self.media_io_kwargs.get("audio", {}))
+        """Asynchronously fetch audio from a URL."""
+        audio_io = AudioMediaIO(
+            decoded_budget=self.decoded_budget, **self.media_io_kwargs.get("audio", {})
+        )
 
         return await self.load_from_url_async(
             audio_url,
@@ -478,16 +603,13 @@ class MediaConnector:
         *,
         image_mode: str | None = "RGB",
     ) -> Image.Image:
-        """
-        Load a PIL image from an HTTP or base64 data URL.
+        """Load a PIL image from an HTTP or base64 data URL.
 
         By default, the image is converted into RGB format. Set
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {}))
-        )
+        image_io = self._image_io(image_mode)
 
         try:
             return self.load_from_url(
@@ -505,16 +627,13 @@ class MediaConnector:
         *,
         image_mode: str | None = "RGB",
     ) -> Image.Image:
-        """
-        Asynchronously load a PIL image from an HTTP or base64 data URL.
+        """Asynchronously load a PIL image from an HTTP or base64 data URL.
 
         By default, the image is converted into RGB format. Set
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {}))
-        )
+        image_io = self._image_io(image_mode)
 
         try:
             return await self.load_from_url_async(
@@ -532,14 +651,14 @@ class MediaConnector:
         *,
         image_mode: str | None = "RGB",
         video_processor: str | None = None,
-    ) -> tuple[npt.NDArray, dict[str, Any]]:
-        """
-        Load video from an HTTP or base64 data URL.
-        """
-        image_io = ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {}))
-        )
-        video_io_kwargs = dict(self.media_io_kwargs.get("video", {}))
+        video_io_defaults: dict[str, Any] | None = None,
+    ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+        """Load video from an HTTP or base64 data URL."""
+        image_io = self._image_io(image_mode)
+        video_io_kwargs = {
+            **(video_io_defaults or {}),
+            **self.media_io_kwargs.get("video", {}),
+        }
         if "video_backend" not in video_io_kwargs and (
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):
@@ -558,18 +677,19 @@ class MediaConnector:
         *,
         image_mode: str | None = "RGB",
         video_processor: str | None = None,
-    ) -> tuple[npt.NDArray, dict[str, Any]]:
-        """
-        Asynchronously load video from an HTTP or base64 data URL.
+        video_io_defaults: dict[str, Any] | None = None,
+    ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+        """Asynchronously load video from an HTTP or base64 data URL.
 
         By default, the image is converted into RGB format. Set
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {}))
-        )
-        video_io_kwargs = dict(self.media_io_kwargs.get("video", {}))
+        image_io = self._image_io(image_mode)
+        video_io_kwargs = {
+            **(video_io_defaults or {}),
+            **self.media_io_kwargs.get("video", {}),
+        }
         if "video_backend" not in video_io_kwargs and (
             video_backend := get_video_loader_backend_for_processor(video_processor)
         ):
@@ -586,9 +706,7 @@ class MediaConnector:
         self,
         data: str,
     ) -> torch.Tensor:
-        """
-        Load image embedding from a URL.
-        """
+        """Load image embedding from a URL."""
         image_embedding_io = ImageEmbeddingMediaIO()
 
         return image_embedding_io.load_base64("", data)
@@ -597,9 +715,7 @@ class MediaConnector:
         self,
         data: str,
     ) -> torch.Tensor:
-        """
-        Asynchronously load image embedding from a URL.
-        """
+        """Asynchronously load image embedding from a URL."""
         image_embedding_io = ImageEmbeddingMediaIO()
         loop = asyncio.get_running_loop()
 
@@ -611,9 +727,7 @@ class MediaConnector:
         self,
         data: str,
     ) -> torch.Tensor:
-        """
-        Load audio embedding from a URL.
-        """
+        """Load audio embedding from a URL."""
         audio_embedding_io = AudioEmbeddingMediaIO()
 
         return audio_embedding_io.load_base64("", data)
@@ -622,12 +736,31 @@ class MediaConnector:
         self,
         data: str,
     ) -> torch.Tensor:
-        """
-        Asynchronously load audio embedding from a URL.
-        """
+        """Asynchronously load audio embedding from a URL."""
         audio_embedding_io = AudioEmbeddingMediaIO()
         loop = asyncio.get_running_loop()
 
         return await loop.run_in_executor(
             global_thread_pool, audio_embedding_io.load_base64, "", data
+        )
+
+    def fetch_video_embedding(
+        self,
+        data: str,
+    ) -> torch.Tensor:
+        """Load video embedding from a URL."""
+        video_embedding_io = VideoEmbeddingMediaIO()
+
+        return video_embedding_io.load_base64("", data)
+
+    async def fetch_video_embedding_async(
+        self,
+        data: str,
+    ) -> torch.Tensor:
+        """Asynchronously load video embedding from a URL."""
+        video_embedding_io = VideoEmbeddingMediaIO()
+        loop = asyncio.get_running_loop()
+
+        return await loop.run_in_executor(
+            global_thread_pool, video_embedding_io.load_base64, "", data
         )

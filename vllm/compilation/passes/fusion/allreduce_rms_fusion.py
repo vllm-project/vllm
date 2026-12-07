@@ -93,33 +93,11 @@ if find_spec("flashinfer"):
             _flashinfer_comm, "create_allreduce_fusion_workspace"
         ):
             flashinfer_comm = _flashinfer_comm
-    except ImportError:
-        pass
+    except Exception as e:
+        logger.debug_once("flashinfer.comm import failed: %s", e)
 
 if hasattr(torch.ops._C, "scaled_fp4_quant"):
     STATIC_FP4_QUANT_OP = torch.ops._C.scaled_fp4_quant.out
-
-# Max size of the input tensor per world size per device capability
-# to use flashinfer fused allreduce
-FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
-    90: {
-        2: 64,  # 64MB
-        4: 2,  # 2MB
-        8: 0.5,  # 0.5MB
-    },
-    100: {
-        2: 64,  # 64MB
-        4: 32,  # 32MB
-        8: 1,  # 1MB
-        16: 64,  # 64MB (mnnvl multi-node)
-    },
-    103: {
-        2: 64,  # 64MB
-        4: 64,  # 64MB
-        8: 2,  # 2MB
-        16: 64,  # 64MB (mnnvl multi-node)
-    },
-}
 
 # Max size of the input tensor per world size per device capability
 # to use flashinfer one shot fused allreduce
@@ -136,6 +114,11 @@ _FI_ALLREDUCE_ONE_SHOT_MAX_SIZES_MB: dict[int, dict[int, float]] = {
         8: 1,  # 1MB
     },
     103: {
+        2: 32,  # 32MB
+        4: 4,  # 4MB
+        8: 2,  # 2MB
+    },
+    107: {
         2: 32,  # 32MB
         4: 4,  # 4MB
         8: 2,  # 2MB
@@ -202,7 +185,11 @@ if flashinfer_comm is not None:
         element_size = allreduce_in.element_size()
         current_tensor_size = num_tokens * hidden_size * element_size
         max_tensor_size = max_token_num * hidden_size * element_size
-        oversize = current_tensor_size > max_tensor_size
+        assert current_tensor_size <= max_tensor_size, (
+            f"Current tensor size {current_tensor_size} is larger than "
+            f"max token num {max_token_num} * hidden size {hidden_size} * "
+            f"element size {element_size}"
+        )
         curr_device = current_platform.get_device_capability()
         device_capability = curr_device.to_int() if curr_device is not None else None
 
@@ -215,54 +202,13 @@ if flashinfer_comm is not None:
         get_workspace_fn = (
             get_fi_ar_quant_workspace if is_quant_pattern else get_fi_ar_workspace
         )
-
-        orig_norm_out = norm_out
-
-        def unfused_fallback() -> None:
-            # Fused-path equivalent honoring the op's output-buffer contract:
-            # with norm_out given, normed -> norm_out and the new residual ->
-            # the allreduce_in buffer; otherwise normed -> allreduce_in and
-            # the new residual -> the residual buffer. Runs fine during CUDA
-            # graph capture (the branch is resolved per captured shape).
-            #
-            # weight_bias mirrors the fused kernel's gamma offset (Gemma
-            # patterns pass 1.0 for rms_norm(x, weight + 1)); fold it into
-            # the gamma in fp32 like the reference before the plain rms_norm.
-            gamma = (
-                rms_gamma
-                if weight_bias == 0.0
-                else (rms_gamma.float() + weight_bias).to(rms_gamma.dtype)
-            )
-            reduced = tensor_model_parallel_all_reduce(allreduce_in)
-            new_residual = reduced + residual
-            if orig_norm_out is None:
-                torch.ops._C.rms_norm(allreduce_in, new_residual, gamma, rms_eps)
-                residual.copy_(new_residual)
-            else:
-                torch.ops._C.rms_norm(orig_norm_out, new_residual, gamma, rms_eps)
-                allreduce_in.copy_(new_residual)
-
-        if oversize:
-            assert not is_quant_pattern, (
-                "flashinfer fused allreduce: input exceeds the workspace budget "
-                "and the unfused fallback does not cover quant patterns"
-            )
-            logger.warning_once(
-                "fused allreduce+rmsnorm: %d tokens exceeds the workspace "
-                "budget (max_token_num=%d); using the unfused fallback for "
-                "this shape.",
-                num_tokens,
-                max_token_num,
-            )
-            unfused_fallback()
-            return
         workspace = get_workspace_fn(
             world_size=world_size,
             rank=get_tensor_model_parallel_rank(),
             max_token_num=max_token_num,
             hidden_dim=hidden_size,
             dtype=allreduce_in.dtype,
-            group=get_tp_group().device_group,
+            group=get_tp_group().cpu_group,
         )
         assert workspace is not None, (
             "Flashinfer allreduce workspace must be initialized when using flashinfer"
@@ -289,93 +235,36 @@ if flashinfer_comm is not None:
         if workspace.backend in ("trtllm", "mnnvl"):
             layout_code = flashinfer_comm.QuantizationSFLayout.SWIZZLED_128x4
 
-        # vllm's one-shot size table is tuned for the trtllm backend. For
-        # mnnvl, flashinfer caps the workspace's one-shot region at its own
-        # MNNVL_ONE_SHOT_THRESHOLD (~4MB, e.g. 44 tokens at hidden 6144 bf16
-        # TP8); forcing use_oneshot=True past that raises ValueError instead
-        # of using two-shot, so every decode capture between the one-shot cap
-        # and the fusion threshold silently lost fusion. Let flashinfer's
-        # AUTO heuristic pick the strategy (it matches its own workspace
-        # sizing), and keep trigger_completion_at_end=True since AUTO may
-        # select one-shot (see the Lamport NaN note below).
-        mnnvl_auto = workspace.backend == "mnnvl"
-        if mnnvl_auto:
-            use_oneshot = None
-
-        try:
-            flashinfer_comm.allreduce_fusion(
-                input=allreduce_in,
-                workspace=workspace,
-                pattern=pattern_code,
-                launch_with_pdl=launch_with_pdl,
-                output=None,
-                residual_out=residual_out,
-                norm_out=norm_out,
-                quant_out=quant_out,
-                scale_out=scale_out,
-                residual_in=residual,
-                rms_gamma=rms_gamma,
-                rms_eps=rms_eps,
-                scale_factor=scale_factor,
-                layout_code=layout_code,
-                use_oneshot=use_oneshot,
-                fp32_acc=fp32_acc,
-                weight_bias=weight_bias,
-                # The one-shot Lamport all-reduce signals PDL completion before
-                # its output buffer is committed when trigger_completion_at_end
-                # is False, so the next PDL-launched kernel can read the
-                # uninitialized Lamport buffer and produce NaN. This only fires
-                # for num_tokens <= PDL_ADVANCE_LAUNCH_TOKENS (the batch=1 /
-                # spec-decode shapes, where the one-shot path is always
-                # selected). Complete at the end for the one-shot path; the
-                # two-shot path is synchronized and keeps the early completion.
-                # Related one-shot instability in the same kernel:
-                # flashinfer-ai/flashinfer#1223.
-                trigger_completion_at_end=True
-                if mnnvl_auto
-                else (use_oneshot or num_tokens > PDL_ADVANCE_LAUNCH_TOKENS),
-            )
-        except ValueError as e:
-            # The globally cached workspace can be smaller than this call's
-            # budget (it is created once by whichever caller runs first, and
-            # the mnnvl workspace's is_buffer_size_sufficient() checks trtllm
-            # metadata, so vllm-side accounting cannot see the real capacity).
-            # flashinfer raises before launching anything, so falling back
-            # mid-capture is safe. Observed with spec-decode draft graphs
-            # whose token count (max_num_reqs * (1 + num_spec)) exceeds the
-            # workspace sized for the fusion threshold.
-            assert not is_quant_pattern, (
-                "flashinfer fused allreduce failed and the unfused fallback "
-                f"does not cover quant patterns: {e}"
-            )
-            logger.warning_once(
-                "flashinfer fused allreduce+rmsnorm unavailable for this "
-                "shape (num_tokens=%d, max_token_num=%d, world_size=%d): %s. "
-                "Using the unfused fallback.",
-                num_tokens,
-                max_token_num,
-                world_size,
-                e,
-            )
-            unfused_fallback()
-
-    def call_trtllm_fused_allreduce_norm_fake(
-        allreduce_in: torch.Tensor,
-        residual: torch.Tensor,
-        rms_gamma: torch.Tensor,
-        rms_eps: float,
-        world_size: int,
-        launch_with_pdl: bool,
-        fp32_acc: bool,
-        max_token_num: int,
-        pattern_code: int,
-        norm_out: torch.Tensor | None = None,
-        quant_out: torch.Tensor | None = None,
-        scale_out: torch.Tensor | None = None,
-        scale_factor: torch.Tensor | None = None,
-        weight_bias: float = 0.0,
-    ) -> None:
-        pass
+        flashinfer_comm.allreduce_fusion(
+            input=allreduce_in,
+            workspace=workspace,
+            pattern=pattern_code,
+            launch_with_pdl=launch_with_pdl,
+            output=None,
+            residual_out=residual_out,
+            norm_out=norm_out,
+            quant_out=quant_out,
+            scale_out=scale_out,
+            residual_in=residual,
+            rms_gamma=rms_gamma,
+            rms_eps=rms_eps,
+            scale_factor=scale_factor,
+            layout_code=layout_code,
+            use_oneshot=use_oneshot,
+            fp32_acc=fp32_acc,
+            weight_bias=weight_bias,
+            # The one-shot Lamport all-reduce signals PDL completion before its
+            # output buffer is committed when trigger_completion_at_end is
+            # False, so the next PDL-launched kernel can read the uninitialized
+            # Lamport buffer and produce NaN. This only fires for
+            # num_tokens <= PDL_ADVANCE_LAUNCH_TOKENS (the batch=1 / spec-decode
+            # shapes, where the one-shot path is always selected). Complete at
+            # the end for the one-shot path; the two-shot path is synchronized
+            # and keeps the early completion. Related one-shot instability in
+            # the same kernel: flashinfer-ai/flashinfer#1223.
+            trigger_completion_at_end=(use_oneshot is True)
+            or num_tokens > PDL_ADVANCE_LAUNCH_TOKENS,
+        )
 
     direct_register_custom_op(
         op_name="flashinfer_trtllm_fused_allreduce_norm",
@@ -387,7 +276,6 @@ if flashinfer_comm is not None:
             "quant_out",
             "scale_out",
         ],
-        fake_impl=call_trtllm_fused_allreduce_norm_fake,
     )
     flashinfer_trtllm_fused_allreduce_norm = (
         torch.ops.vllm.flashinfer_trtllm_fused_allreduce_norm.default
@@ -432,8 +320,7 @@ class BasePattern:
 
 
 class AllReduceRMSNormPattern(BasePattern):
-    """
-    This pattern replaces the allreduce + rms norm (without residual)
+    """This pattern replaces the allreduce + rms norm (without residual)
     with fused flashinfer implementation.
     Applies to allreduce + rmsnorm before attn in the first Transformer block.
     """
@@ -494,8 +381,7 @@ class AllReduceRMSNormPattern(BasePattern):
 
 
 class AllReduceFusedAddRMSNormPattern(BasePattern):
-    """
-    This pattern replaces the allreduce + rms norm (with residual)
+    """This pattern replaces the allreduce + rms norm (with residual)
     with fused flashinfer implementation.
     Applies to o_proj + rmsnorm after attn and mlp + rmsnorm before attn.
     """
@@ -694,8 +580,7 @@ class AllReduceFusedAddGemmaRMSNormPattern(BasePattern):
 
 
 class AllReduceFusedRMSNormStaticQuantFP8Pattern(BasePattern):
-    """
-    This pattern replaces the allreduce + rms norm (without residual)
+    """This pattern replaces the allreduce + rms norm (without residual)
     + static fp8 quant with fused flashinfer implementation.
     Applies to allreduce + rmsnorm + quant before attn
     in the first Transformer block.
@@ -769,8 +654,7 @@ class AllReduceFusedRMSNormStaticQuantFP8Pattern(BasePattern):
 
 
 class AllReduceFusedAddRMSNormStaticQuantFP8Pattern(BasePattern):
-    """
-    This pattern replaces the allreduce + rms norm (with residual)
+    """This pattern replaces the allreduce + rms norm (with residual)
     + static fp8 quant with fused flashinfer implementation.
     Applies to o_proj + rmsnorm after attn + quant and
     mlp + rmsnorm + quant before attn.
@@ -852,8 +736,7 @@ class AllReduceFusedAddRMSNormStaticQuantFP8Pattern(BasePattern):
 
 
 class AllReduceFusedRMSNormStaticQuantNVFP4Pattern(BasePattern):
-    """
-    This pattern replaces the allreduce + rms norm (without residual)
+    """This pattern replaces the allreduce + rms norm (without residual)
     + static nvfp4 quant with fused flashinfer implementation.
     Applies to allreduce + rmsnorm + quant before attn
     in the first Transformer block.
@@ -949,8 +832,7 @@ class AllReduceFusedRMSNormStaticQuantNVFP4Pattern(BasePattern):
 
 
 class AllReduceFusedAddRMSNormStaticQuantNVFP4Pattern(BasePattern):
-    """
-    This pattern replaces the allreduce + rms norm (with residual)
+    """This pattern replaces the allreduce + rms norm (with residual)
     + static nvfp4 quant with fused flashinfer implementation.
     Applies to o_proj + rmsnorm after attn + quant and
     mlp + rmsnorm + quant before attn.
@@ -1055,6 +937,23 @@ class AllReduceFusedAddRMSNormStaticQuantNVFP4Pattern(BasePattern):
         )
 
 
+def _fused_ar_workspace_hidden_dim(config: VllmConfig) -> int:
+    """Widest hidden size across the target and (optional) draft models.
+
+    The FlashInfer allreduce+RMSNorm workspace is a process-global singleton
+    created eagerly at pass construction and reused by every model. Under
+    speculative decoding the draft shares it, so it must fit the larger of the
+    two hidden sizes; a draft wider than the target otherwise overflows the
+    target-sized buffer (vLLM #52023).
+    """
+    hidden_dim = config.model_config.get_hidden_size()
+    spec = config.speculative_config
+    draft_model_config = getattr(spec, "draft_model_config", None) if spec else None
+    if draft_model_config is not None:
+        hidden_dim = max(hidden_dim, draft_model_config.get_hidden_size())
+    return hidden_dim
+
+
 class AllReduceFusionPass(VllmPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config)
@@ -1071,8 +970,10 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
                 "AllReduce fusion pass is disabled for missing model_config."
             )
             return
-        self.hidden_dim = config.model_config.get_hidden_size()
-        self.group = get_tp_group().device_group
+        # Size the shared workspace for the widest model that reuses it (the
+        # draft under speculative decoding may be wider than the target).
+        self.workspace_hidden_dim = _fused_ar_workspace_hidden_dim(config)
+        self.group = get_tp_group().cpu_group
         rank = get_tensor_model_parallel_rank()
         if flashinfer_comm is None:
             logger.warning(
@@ -1092,7 +993,7 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             )
             return
         element_size = torch.tensor([], dtype=self.model_dtype).element_size()
-        self.max_token_num = max_size // (self.hidden_dim * element_size)
+        self.max_token_num = max_size // (self.workspace_hidden_dim * element_size)
         # take the min to save workspace size and we'll never use more
         # than max_num_batched_tokens anyways
         self.max_token_num = min(
@@ -1109,7 +1010,7 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             world_size=self.tp_size,
             rank=rank,
             max_token_num=self.max_token_num,
-            hidden_dim=self.hidden_dim,
+            hidden_dim=self.workspace_hidden_dim,
             dtype=self.model_dtype,
             group=self.group,
         )
@@ -1221,6 +1122,8 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
 
 # TODO: make BasePattern to inherit from VllmPatternReplacement
 class AiterAllreduceFusedRMSNormPattern(BasePattern, VllmPatternReplacement):
+    gemma_norm = False
+
     def __init__(
         self,
         epsilon: float,
@@ -1242,7 +1145,8 @@ class AiterAllreduceFusedRMSNormPattern(BasePattern, VllmPatternReplacement):
             input: torch.Tensor, weight: torch.Tensor
         ) -> tuple[torch.Tensor, torch.Tensor]:
             allreduce_output = tensor_model_parallel_all_reduce(input)
-            rms = vllm.ir.ops.rms_norm(allreduce_output, weight, self.epsilon)
+            norm_weight = weight.float() + 1.0 if self.gemma_norm else weight
+            rms = vllm.ir.ops.rms_norm(allreduce_output, norm_weight, self.epsilon)
 
             return rms, allreduce_output
 
@@ -1259,13 +1163,22 @@ class AiterAllreduceFusedRMSNormPattern(BasePattern, VllmPatternReplacement):
                 residual=residual,
                 weight=weight.to(input.dtype),
                 epsilon=self.epsilon,
+                gemma_norm=self.gemma_norm,
             )
             return allreduce[0], allreduce[1]
 
         return _replacement
 
 
+class AiterAllreduceFusedGemmaRMSNormPattern(AiterAllreduceFusedRMSNormPattern):
+    """Match all-reduce followed by GemmaRMSNorm without a residual."""
+
+    gemma_norm = True
+
+
 class AiterAllreduceFusedAddRMSNormPattern(BasePattern, VllmPatternReplacement):
+    gemma_norm = False
+
     def __init__(
         self,
         epsilon: float,
@@ -1288,8 +1201,9 @@ class AiterAllreduceFusedAddRMSNormPattern(BasePattern, VllmPatternReplacement):
             residual: torch.Tensor, input: torch.Tensor, weight: torch.Tensor
         ) -> tuple[torch.Tensor, torch.Tensor]:
             allreduce_output = tensor_model_parallel_all_reduce(input)
+            norm_weight = weight.float() + 1.0 if self.gemma_norm else weight
             rms, residual = vllm.ir.ops.fused_add_rms_norm(
-                allreduce_output, residual, weight, self.epsilon
+                allreduce_output, residual, norm_weight, self.epsilon
             )
             return rms, residual
 
@@ -1305,10 +1219,53 @@ class AiterAllreduceFusedAddRMSNormPattern(BasePattern, VllmPatternReplacement):
                 residual=residual,
                 weight=weight.to(input.dtype),
                 epsilon=self.epsilon,
+                gemma_norm=self.gemma_norm,
             )
             return allreduce[0], allreduce[1]
 
         return _replacement
+
+
+class AiterAllreduceFusedAddGemmaRMSNormPattern(AiterAllreduceFusedAddRMSNormPattern):
+    """Match all-reduce followed by fused-add GemmaRMSNorm."""
+
+    gemma_norm = True
+
+
+class AiterAllreduceFusedAddRMSNormOutputOnlyPattern(
+    AiterAllreduceFusedAddRMSNormPattern
+):
+    """Match the add-RMSNorm form when its residual output is dead."""
+
+    @property
+    def pattern(self):
+        pattern = super().pattern
+
+        def _pattern(
+            residual: torch.Tensor, input: torch.Tensor, weight: torch.Tensor
+        ) -> torch.Tensor:
+            return pattern(residual, input, weight)[0]
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        replacement = super().replacement
+
+        def _replacement(
+            residual: torch.Tensor, input: torch.Tensor, weight: torch.Tensor
+        ) -> torch.Tensor:
+            return replacement(residual, input, weight)[0]
+
+        return _replacement
+
+
+class AiterAllreduceFusedAddGemmaRMSNormOutputOnlyPattern(
+    AiterAllreduceFusedAddRMSNormOutputOnlyPattern
+):
+    """Match fused-add GemmaRMSNorm when its residual output is dead."""
+
+    gemma_norm = True
 
 
 class AiterAllreduceFusedRMSNormGroupQuantFP8Pattern(
@@ -1317,13 +1274,13 @@ class AiterAllreduceFusedRMSNormGroupQuantFP8Pattern(
     """Fuse AllReduce + RMSNorm + per-group FP8 quant into a single AITER
     custom op.
 
-    Matches the AR-side analogue of ``AiterRMSFp8GroupQuantPattern`` in
-    ``rocm_aiter_fusion.py``: ``all_reduce -> rms_norm -> group_fp8_quant``
-    fans out into ``rocm_aiter_fused_allreduce_rmsnorm_quant_per_group``.
+    Matches the AR-side analogue of `AiterRMSFp8GroupQuantPattern` in
+    `rocm_aiter_fusion.py`: `all_reduce -> rms_norm -> group_fp8_quant`
+    fans out into `rocm_aiter_fused_allreduce_rmsnorm_quant_per_group`.
 
-    Without this pattern, ``RocmAiterAllReduceFusionPass`` would fuse the
-    ``all_reduce + rms_norm`` half (PR #41825 wires that), but the trailing
-    ``rocm_aiter_group_fp8_quant`` would still launch as a separate kernel.
+    Without this pattern, `RocmAiterAllReduceFusionPass` would fuse the
+    `all_reduce + rms_norm` half (PR #41825 wires that), but the trailing
+    `rocm_aiter_group_fp8_quant` would still launch as a separate kernel.
     That standalone quant accounts for ~535us / decode step on DSv3.2 MI355X
     TP4 -- this pattern eliminates it by absorbing the quant into the AR
     epilogue. Group size 128 matches the FP8 block-scaled MM kernel used by
@@ -1395,10 +1352,10 @@ class AiterAllreduceFusedRMSNormGroupQuantFP8Pattern(
 class AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern(
     BasePattern, VllmPatternReplacement
 ):
-    """``fused_add`` variant of ``AiterAllreduceFusedRMSNormGroupQuantFP8Pattern``.
+    """`fused_add` variant of `AiterAllreduceFusedRMSNormGroupQuantFP8Pattern`.
 
     Targets the dominant DSv3.2-style post-attention / post-MLP path:
-    ``all_reduce -> fused_add_rms_norm -> group_fp8_quant``. Returns the
+    `all_reduce -> fused_add_rms_norm -> group_fp8_quant`. Returns the
     FP8 quant output, the residual carry-over, and the per-group scale.
     """
 
@@ -1473,27 +1430,26 @@ class AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern(
 class AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
     BasePattern, VllmPatternReplacement
 ):
-    """Indexer-fan-out variant of ``AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern``.
+    """Indexer-fan-out variant of `AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern`.
 
     Targets the DSv3.2 post-attention / post-MLP path where the post-AR normed
-    activation has two consumers: a per-group FP8 quant for ``fused_qkv_a_proj``
-    *and* a bf16 ``rocm_unquantized_gemm`` for the indexer ``wk_weights_proj``.
+    activation has two consumers: a per-group FP8 quant for `fused_qkv_a_proj`
+    *and* a bf16 `rocm_unquantized_gemm` for the indexer `wk_weights_proj`.
     The single-consumer pattern above cannot fire when this fan-out is present,
     so without this pattern the standalone FP8 quant kernel survives unfused
     (~535us / decode step on DSv3.2 MI355X TP4).
 
-    Lowers to ``rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm``
-    (the ``emit_bf16=True`` variant of the AR+RMS+QUANT launcher, which returns
+    Lowers to `rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm`
+    (the `emit_bf16=True` variant of the AR+RMS+QUANT launcher, which returns
     FP8 quant + scales + bf16 normed activations in one kernel) and rewires the
     indexer GEMM onto the emitted bf16 norm output. The RMS output is also a
     graph output in DSv3.2's residual carry; it is returned as a pattern output
     so the matcher can substitute the bf16 norm in its place.
 
-    The trailing FP8 group-quant is matched via ``MatcherQuantFP8`` (consistent
-    with the sibling patterns above), which traces both ``QuantFP8.forward_hip``
-    and ``forward_native`` paths and so matches whichever op the call site
-    lowers to (``vllm.triton_per_token_group_quant_fp8`` or
-    ``vllm.rocm_aiter_group_fp8_quant``).
+    The trailing FP8 group-quant is matched via `MatcherQuantFP8` (consistent
+    with the sibling patterns above), which traces both `QuantFP8.forward_hip`
+    and `forward_native` paths and so matches whichever op the call site
+    lowers to (`vllm.rocm_aiter_group_fp8_quant`).
     """
 
     def __init__(
@@ -1653,7 +1609,7 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
             # AR+RMS-only fusion runs first and consumes the all_reduce node,
             # leaving the trailing quant op stranded as an unfused kernel.
             # Register larger subgraphs first (DeepSeek indexer fan-out, then
-            # quant-only AR+RMS+quant, then AR+RMS-only).
+            # quant-only AR+RMS+quant, then Gemma AR+RMS, then AR+RMS-only).
             if supports_per_group_quant:
                 self.register(
                     AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
@@ -1677,6 +1633,30 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
                     )
                 )
 
+            # Must stay above the non-Gemma AR+RMS patterns below, which would
+            # otherwise match first.
+            self.register(
+                AiterAllreduceFusedGemmaRMSNormPattern(
+                    epsilon,
+                    self.model_dtype,
+                    self.device,
+                )
+            )
+            self.register(
+                AiterAllreduceFusedAddGemmaRMSNormPattern(
+                    epsilon,
+                    self.model_dtype,
+                    self.device,
+                )
+            )
+            self.register(
+                AiterAllreduceFusedAddGemmaRMSNormOutputOnlyPattern(
+                    epsilon,
+                    self.model_dtype,
+                    self.device,
+                )
+            )
+
             self.register(
                 AiterAllreduceFusedRMSNormPattern(
                     epsilon,
@@ -1686,6 +1666,13 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
             )
             self.register(
                 AiterAllreduceFusedAddRMSNormPattern(
+                    epsilon,
+                    self.model_dtype,
+                    self.device,
+                )
+            )
+            self.register(
+                AiterAllreduceFusedAddRMSNormOutputOnlyPattern(
                     epsilon,
                     self.model_dtype,
                     self.device,

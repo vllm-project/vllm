@@ -7,7 +7,7 @@ requires = [
     "setuptools>=77.0.3,<81.0.0",
     "setuptools-scm>=8.0",
     "setuptools-rust>=1.9.0",
-    "torch == 2.13.0",
+    "torch == 2.14.0",
     "wheel",
     "jinja2",
 ]
@@ -21,7 +21,6 @@ license-files = ["LICENSE"]
 readme = "README.md"
 description = "A high-throughput and memory-efficient inference and serving engine for LLMs"
 classifiers = [
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -32,7 +31,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.11,<3.15"
 dynamic = [ "version", "dependencies", "optional-dependencies"]
 
 [project.urls]
@@ -55,12 +54,28 @@ where = ["."]
 include = ["vllm*"]
 
 [tool.ruff.lint.per-file-ignores]
+# `vllm` is the only installed package; everything else is standalone scripts
+"!vllm/**" = ["INP"]
 "vllm/third_party/**" = ["ALL"]
 "vllm/version.py" = ["F401"]
+# packages re-export their submodules
+"vllm/**/__init__.py" = ["F403"]
 "vllm/_version.py" = ["ALL"]
+# test args are mostly pytest fixtures, which don't benefit from descriptions
+"tests/**" = ["D417"]
+# Platform implementations and CUDA-specific weight transfer use torch.cuda directly.
+"vllm/platforms/**" = ["TID251"]
+"vllm/device_allocator/**" = ["TID251"]
+"vllm/distributed/weight_transfer/ipc_engine.py" = ["TID251"]
+"vllm/distributed/weight_transfer/sharded_rdt_engine.py" = ["TID251"]
+"tests/distributed/test_packed_tensor.py" = ["TID251"]
+# Wraps the torch.cuda synchronization APIs.
+"vllm/v1/conf_compute_utils.py" = ["TID251"]
 
 [tool.ruff.lint]
 select = [
+    # pydocstyle
+    "D",
     # pycodestyle
     "E",
     # Pyflakes
@@ -77,28 +92,59 @@ select = [
     "I",
     # flake8-logging-format
     "G",
+    # flake8-no-pep420
+    "INP",
+    # flake8-tidy-imports banned-api
+    "TID251",
 ]
 ignore = [
-    # star imports
-    "F405", "F403",
+    # don't enforce that everything has a docstring
+    "D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107",
+    # unwanted pydocstyle rules
+    "D205", "D209", "D301", "D400", "D401", "D404", "D415",
+    # incompatible pydocstyle pairs; pin the half `ruff` already picks
+    "D203", "D213",
     # lambda expression assignment
     "E731",
     # zip without `strict=`
     "B905",
-    # Loop control variable not used within loop body
-    "B007",
-    # f-string format
-    "UP032",
 ]
+
+[tool.ruff.lint.pydocstyle]
+ignore-var-parameters = true
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"torch.cuda.current_device".msg = "Use torch.accelerator.current_device_index()."
+"torch.cuda.device".msg = "Use torch.accelerator.device_index()."
+"torch.cuda.device_count".msg = "Use torch.accelerator.device_count()."
+"torch.cuda.empty_cache".msg = "Use torch.accelerator.empty_cache()."
+"torch.cuda.manual_seed".msg = "Use set_random_seed()."
+"torch.cuda.manual_seed_all".msg = "Use set_random_seed()."
+"torch.cuda.max_memory_allocated".msg = "Use torch.accelerator.max_memory_allocated()."
+"torch.cuda.max_memory_reserved".msg = "Use torch.accelerator.max_memory_reserved()."
+"torch.cuda.mem_get_info".msg = "Use torch.accelerator.get_memory_info()."
+"torch.cuda.memory_allocated".msg = "Use torch.accelerator.memory_allocated()."
+"torch.cuda.memory_reserved".msg = "Use torch.accelerator.memory_reserved()."
+"torch.cuda.memory_stats".msg = "Use torch.accelerator.memory_stats()."
+"torch.cuda.reset_peak_memory_stats".msg = "Use torch.accelerator.reset_peak_memory_stats()."
+"torch.cuda.set_device".msg = "Use torch.accelerator.set_device_index()."
+"torch.cuda.synchronize".msg = "Use torch.accelerator.synchronize()."
 
 [tool.ruff.format]
 docstring-code-format = true
 
 [tool.mypy]
+files = ["vllm", "tests"]
+exclude = ["/third_party/"]
 plugins = ['pydantic.mypy']
 ignore_missing_imports = true
 check_untyped_defs = true
 follow_imports = "silent"
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disable_error_code = ["arg-type", "assignment"]
+enable_error_code = ["method-assign"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -113,6 +159,54 @@ markers = [
     "optional: optional tests that are automatically skipped, include --optional to run them",
 ]
 
+[tool.coverage.run]
+# Track the installed vllm package (this is what actually gets imported during tests)
+# Use wildcard pattern to match the installed location
+source = ["vllm", "*/dist-packages/vllm", "*/site-packages/vllm"]
+omit = [
+    "*/tests/*",
+    "*/test_*",
+    "*/__pycache__/*",
+    "*/build/*",
+    "*/dist/*",
+    "*/vllm.egg-info/*",
+    "*/third_party/*",
+    "*/examples/*",
+    "*/benchmarks/*",
+    "*/docs/*",
+]
+
+[tool.coverage.paths]
+# Map all possible vllm locations to a canonical "vllm" path
+# This ensures coverage.combine properly merges data from different test runs
+source = [
+    "vllm",
+    "/vllm-workspace/src/vllm",
+    "/vllm-workspace/vllm",
+    "*/site-packages/vllm",
+    "*/dist-packages/vllm",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    'pragma: no cover',
+    'def __repr__',
+    'if self.debug:',
+    'if settings.DEBUG',
+    'raise AssertionError',
+    'raise NotImplementedError',
+    'if 0:',
+    'if __name__ == .__main__.:',
+    'class .*\bProtocol\):',
+    '@(abc\.)?abstractmethod',
+]
+
+[tool.coverage.html]
+directory = "htmlcov"
+
+[tool.coverage.xml]
+output = "coverage.xml"
+
 [tool.ty.src]
 respect-ignore-files = true
 
@@ -122,23 +216,25 @@ python = "./.venv"
 [tool.typos.files]
 # these files may be written in non english words
 extend-exclude = ["tests/models/fixtures/*", "tests/prompts/*", "tests/tokenizers_/*",
-    "benchmarks/sonnet.txt", "rust/src/bench/src/datasets/sonnet.txt",
     "tests/lora/data/*", "build/*",
     "examples/pooling/token_embed/*", "tests/models/language/pooling/*",
     "vllm/third_party/*", "vllm/entrypoints/serve/instrumentator/static/*",
     "tests/entrypoints/speech_to_text/transcription/test_transcription_validation.py",
-    "docs/governance/process.md", "docs/assets/contributing/vllm_bench_serve_timeline.html", 
+    "docs/governance/process.md", "docs/community/reviewers.md", "docs/assets/contributing/vllm_bench_serve_timeline.html", 
     "tests/v1/engine/test_fast_incdec_prefix_err.py", ".git/*", "csrc/cpu/sgl-kernels/*",
-    "rust/src/chat/src/renderer/deepseek_v32/fixtures/*",
-    "rust/src/parser/src/tool/gemma4.rs", "rust/src/parser/src/unified/gemma4.rs",
+    "tests/entrypoints/scale_out/token_in_token_out/test_protocol.py",
+    "rust/src/chat/src/renderer/deepseek_v32/fixtures/*", "rust/src/parser/**",
     "rust/src/text/src/output/decoded.rs",
-    "rust/src/tokenizer/src/incremental.rs", "rust/src/parser/src/reasoning/tests.rs"]
+    "rust/src/tokenizer/src/incremental.rs",
+    "recipes/models/*",
+    "csrc/cpu/sve/cpu_erf_data.hpp"]
 ignore-hidden = false
 
 [tool.typos.default]
 extend-ignore-identifiers-re = [".*[Uu][Ee][0-9][Mm][0-9].*"]
 
 [tool.typos.default.extend-identifiers]
+a63ede7 = "a63ede7"
 bbc5b7ede = "bbc5b7ede"
 NOOPs = "NOOPs"
 nin_shortcut = "nin_shortcut"
@@ -154,8 +250,20 @@ FoPE = "FoPE"
 k_ot = "k_ot"
 view_seperator = "view_seperator"
 inverse_std_variences = "inverse_std_variences"
+# Muse Spark K3 monokernel: threads an expert
+TPE = "TPE"
+stride_bse = "stride_bse"
 
 [tool.typos.default.extend-words]
+# Muse Spark monokernel: shuffled-weight / scale tags, o_proj flag region
+shs = "shs"
+shw = "shw"
+opf = "opf"
+certifi = "certifi"
+MoNE = "MoNE"
+mone = "mone"
+Hel = "Hel"
+wether = "wether"
 iy = "iy"
 indx = "indx"
 # intel cpu features
@@ -177,10 +285,15 @@ pard = "pard"
 AKS = "AKS"
 ba = "ba"
 fo = "fo"
+ot = "ot"
 nd = "nd"
 eles = "eles"
 datas = "datas"
 ser = "ser"
+# numpy flags.writeable
+writeable = "writeable"
+# HF CLIP weight name
+layrnorm = "layrnorm"
 ure = "ure"
 VALU = "VALU"
 # Walsh-Hadamard Transform
@@ -191,3 +304,8 @@ CANN = "CANN"
 
 [tool.uv]
 no-build-isolation-package = ["torch"]
+# vLLM depends on oss-harmony, a fork that ships the same `openai_harmony`
+# module without downloading tiktoken vocabularies at runtime. Installing
+# openai-harmony alongside it silently overwrites those files, so keep it out
+# of every resolution; gpt-oss pulls it in transitively.
+exclude-dependencies = ["openai-harmony"]

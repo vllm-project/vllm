@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import atexit
 import contextlib
+import logging
 import tempfile
 from typing import Any
 
 import torch
-from packaging import version
 from torch.cuda.memory import CUDAPluggableAllocator
 from torch.utils.cpp_extension import load_inline
 
@@ -14,7 +14,7 @@ from vllm import envs
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.utils.nccl import find_nccl_include_paths
+from vllm.utils.nccl import find_nccl_include_paths, find_nccl_library_paths
 
 logger = init_logger(__name__)
 
@@ -74,12 +74,16 @@ def compile_nccl_allocator():
         out_dir = tempfile.gettempdir()
         nccl_allocator_libname = "nccl_allocator"
         nccl_include_paths = find_nccl_include_paths()
+        ldflags = ["-l:libnccl.so.2"]
+        nccl_lib_paths = find_nccl_library_paths()
+        if nccl_lib_paths:
+            ldflags = [f"-L{p}" for p in nccl_lib_paths] + ldflags
         load_inline(
             name=nccl_allocator_libname,
             cpp_sources=nccl_allocator_source,
             with_cuda=True,
-            extra_ldflags=["-lnccl"],
-            verbose=envs.VLLM_LOGGING_LEVEL == "DEBUG",
+            extra_ldflags=ldflags,
+            verbose=logger.isEnabledFor(logging.DEBUG),
             is_python_module=False,
             build_directory=out_dir,
             extra_include_paths=nccl_include_paths,
@@ -138,7 +142,6 @@ class nccl_symm_mem_context:
             or pynccl_comm.world_size == 1
             or not current_platform.is_cuda()
             or get_nccl_mem_pool() is None
-            or version.parse(torch.__version__) < version.parse("2.8.0.a0")
         )
         if self.disabled:
             self.pynccl_comm: PyNcclCommunicator | None = None
