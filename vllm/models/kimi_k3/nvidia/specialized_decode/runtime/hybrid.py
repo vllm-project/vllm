@@ -127,8 +127,9 @@ class HybridAttention(Attention):
 def run_dense(mlp, x):
     """The dense MLP on all rows: the stock replicated weights give every rank the
     whole output (all-reduced only if stock loaded them TP-sharded)."""
-    gate_up, _ = mlp.gate_up_proj(x)
-    out, _ = mlp.down_proj(mlp.act_fn(gate_up))
+    x, _ = mlp.gate_up_proj(x)
+    x = mlp.act_fn(x)
+    out, _ = mlp.down_proj(x)
     return all_reduce(out) if mlp.shard_sequence_parallel else out
 
 

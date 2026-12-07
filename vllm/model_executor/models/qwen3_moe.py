@@ -124,8 +124,8 @@ class Qwen3MoeMLP(nn.Module):
         self.expert_gate = expert_gate
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+        out, _ = self.gate_up_proj(x)
+        out = maybe_fused_act_quant(self.act_fn, out, self.down_proj)
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
