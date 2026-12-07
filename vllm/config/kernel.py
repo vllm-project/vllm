@@ -153,6 +153,7 @@ InTreeMoEBackend = Literal[
     "emulation",
     "rdna3",
     "rdna3_int4_int8",
+    "rdna3_int4",
 ]
 # Out-of-tree platforms add names via `Platform.get_moe_backends`.
 MoEBackend = InTreeMoEBackend | str
@@ -455,9 +456,12 @@ class KernelConfig:
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
     - "rdna3": Use the fused RDNA3 W4A16 HIP kernel (ROCm gfx1100 only)
     - "rdna3_int4_int8": Int4 MoE decode with int8 activations per 32 values
-      on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16
-      otherwise; auto-selected for `quantization_config.moe.activation`
+      on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, the "rdna3_int4"
+      kernels otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
+    - "rdna3_int4": Int4 MoE with fp16/bf16 activations on RDNA3/RDNA3.5
+      (ROCm gfx11): a WMMA grouped GEMM for batches of 16 or more tokens,
+      Triton WNA16 below that
     - "hpc": Use HPC kernels (FP8 and Hopper only)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.

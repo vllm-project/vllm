@@ -88,8 +88,19 @@ class WNA16MoEBackend(Enum):
     # Int8 activations per 32 values (kInt8Dynamic32Sym) for up to 64 tokens.
     RDNA3_INT4_INT8 = "RDNA3_INT4_INT8"
     AITER = "AITER"
+    # Int4 WMMA prefill GEMM on gfx11, Triton WNA16 for small batches. Only
+    # selected explicitly (--moe-backend rdna3_int4).
+    RDNA3_INT4 = "RDNA3_INT4"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
+
+
+# Backends that run on the TritonWNA16Experts weight layout.
+_TRITON_LAYOUT_BACKENDS = (
+    WNA16MoEBackend.TRITON,
+    WNA16MoEBackend.RDNA3_INT4_INT8,
+    WNA16MoEBackend.RDNA3_INT4,
+)
 
 
 def backend_to_kernel_cls(
@@ -158,6 +169,12 @@ def backend_to_kernel_cls(
         )
 
         return [AiterInt4Experts]
+    elif backend == WNA16MoEBackend.RDNA3_INT4:
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
+            Rdna3Int4Experts,
+        )
+
+        return [Rdna3Int4Experts]
     else:
         raise ValueError(f"Unknown WNA16 MoE backend: {backend.value}")
 
@@ -302,8 +319,9 @@ def _backend_incompatibility_reason(
         if group_size % 4 != 0:
             return f"group size {group_size} is not a multiple of 4"
 
-    # RDNA3_INT4_INT8 falls back to the Triton kernels and shares their layout.
-    if backend in (WNA16MoEBackend.TRITON, WNA16MoEBackend.RDNA3_INT4_INT8):
+    # The RDNA3 int4 backends fall back to the Triton kernels and share their
+    # layout.
+    if backend in _TRITON_LAYOUT_BACKENDS:
         if may_have_bias:
             return "expert bias is not supported"
         if isinstance(quant_config, AutoAWQConfig):
@@ -361,6 +379,7 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
         "rdna3": WNA16MoEBackend.RDNA3,
         "rdna3_int4_int8": WNA16MoEBackend.RDNA3_INT4_INT8,
         "aiter": WNA16MoEBackend.AITER,
+        "rdna3_int4": WNA16MoEBackend.RDNA3_INT4,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -583,6 +602,9 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
         Rdna3Int4Int8Experts,
     )
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
+        Rdna3Int4Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
         Rdna3WNA16Experts,
     )
@@ -612,6 +634,7 @@ def make_wna16_moe_kernel(
         Rdna3WNA16Experts,
         Rdna3Int4Int8Experts,
         AiterInt4Experts,
+        Rdna3Int4Experts,
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))
@@ -1918,7 +1941,7 @@ def convert_to_wna16_moe_kernel_format(
             w13_qzeros,
             w2_qzeros,
         )
-    elif backend in (WNA16MoEBackend.TRITON, WNA16MoEBackend.RDNA3_INT4_INT8):
+    elif backend in _TRITON_LAYOUT_BACKENDS:
         # All inputs arrive in canonical N-first format; view as uint8.
         w13_uint8 = w13.contiguous().view(torch.uint8)
         w2_uint8 = w2.contiguous().view(torch.uint8)

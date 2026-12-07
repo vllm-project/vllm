@@ -38,6 +38,9 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
     Rdna3Int4Int8Experts,
 )
+from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
+    Rdna3Int4Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
     TritonWNA16Experts,
@@ -988,6 +991,74 @@ def test_wna16_dispatches_on_moe_activation(
         return True, None
 
     for kernel_cls in (TritonWNA16Experts, Rdna3Int4Int8Experts):
+        monkeypatch.setattr(
+            kernel_cls, "is_supported_config", staticmethod(is_supported_config)
+        )
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    config.moe_backend = moe_backend
+
+    def select():
+        return select_wna16_moe_backend(config, kInt4Static, object(), False, False)
+
+    if not isinstance(expected, str):
+        with pytest.raises(expected):
+            select()
+        return
+    backend, experts_cls = select()
+    assert backend is WNA16MoEBackend[expected]
+    assert experts_cls is int_wna16_oracle.backend_to_kernel_cls(backend)[0]
+
+
+@pytest.mark.parametrize(
+    ("activation", "moe_backend", "prefill_kernel_built", "expected"),
+    [
+        pytest.param(None, "auto", True, "TRITON", id="default-stays-triton"),
+        pytest.param(None, "rdna3_int4", True, "RDNA3_INT4", id="explicit"),
+        pytest.param(None, "rdna3_int4", False, ValueError, id="explicit-not-built"),
+        pytest.param(
+            "int8_per_group_32",
+            "rdna3_int4",
+            True,
+            "RDNA3_INT4",
+            id="explicit-16-bit-fallback",
+        ),
+        pytest.param(
+            "int8_per_group_32", "auto", True, "RDNA3_INT4_INT8", id="int8-request"
+        ),
+    ],
+)
+def test_wna16_selects_rdna3_int4_only_explicitly(
+    monkeypatch, activation, moe_backend, prefill_kernel_built, expected
+):
+    """`--moe-backend rdna3_int4` selects the int4 prefill backend; it is
+    never auto-selected, and an int8 activation request still selects the
+    int4 x int8 backend."""
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
+    moe_args = None if activation is None else QuantSpec(activation=activation)
+    monkeypatch.setattr(
+        int_wna16_oracle,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            model_config=SimpleNamespace(
+                quantization_config=QuantizationConfigArgs(moe=moe_args)
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        int_wna16_oracle,
+        "_get_priority_backends",
+        lambda: [WNA16MoEBackend.RDNA3_INT4_INT8, WNA16MoEBackend.TRITON],
+    )
+
+    def is_supported_config(cls, moe_config, weight_key, activation_key, fmt):
+        if cls is Rdna3Int4Experts and not prefill_kernel_built:
+            return False, "kernel not built"
+        executed = cls.executed_activation_key(weight_key, activation_key)
+        if not cls._supports_quant_scheme(weight_key, executed):
+            return False, f"quantization scheme {weight_key}x{executed}"
+        return True, None
+
+    for kernel_cls in (TritonWNA16Experts, Rdna3Int4Experts, Rdna3Int4Int8Experts):
         monkeypatch.setattr(
             kernel_cls, "is_supported_config", staticmethod(is_supported_config)
         )

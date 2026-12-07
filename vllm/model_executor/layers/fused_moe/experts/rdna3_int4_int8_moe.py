@@ -12,8 +12,9 @@ selected for that activation key, i.e. with
 
 Weights stay in the `TritonWNA16Experts` format (uint8, two codes per byte,
 optional nibble-packed zero points), so larger batches and unsupported
-configurations fall back to the Triton kernels on the same tensors. A request
-therefore decodes with int8 activations while the batch has at most
+configurations fall back to the W4A16 kernels of `Rdna3Int4Experts` on the
+same tensors (the int4 WMMA prefill GEMM, or Triton). A request therefore
+decodes with int8 activations while the batch has at most
 `RDNA3_INT4_INT8_MAX_TOKENS` tokens and with fp16/bf16 activations above that.
 """
 
@@ -24,8 +25,8 @@ import torch
 import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
-    TritonWNA16Experts,
+from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
+    Rdna3Int4Experts,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -41,7 +42,7 @@ from vllm.platforms import current_platform
 # Qwen3.6-35B-A3B and Qwen3.8-Flash-Next MoE shapes: the decode kernel is
 # faster than the Triton WNA16 GEMMs at every M measured, 1.1-1.3x on
 # Flash-Next and 2.0-7.5x on Qwen3.6. Not measured above 64; larger steps
-# (prefill chunks, more than 64 decoding requests) use the Triton kernels.
+# (prefill chunks, more than 64 decoding requests) use the W4A16 kernels.
 RDNA3_INT4_INT8_MAX_TOKENS = 64
 
 
@@ -77,8 +78,8 @@ def rdna3_int4_int8_moe_kernel_available() -> bool:
     )
 
 
-class Rdna3Int4Int8Experts(TritonWNA16Experts):
-    """Triton WNA16 experts with an int4 x int8 HIP decode path on gfx11."""
+class Rdna3Int4Int8Experts(Rdna3Int4Experts):
+    """Int4 experts with an int4 x int8 HIP decode path on gfx11."""
 
     @staticmethod
     def _supports_current_device() -> bool:

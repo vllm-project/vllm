@@ -321,7 +321,14 @@ def select_unquantized_moe_backend(
     # unquantized layer (e.g. excluded via modules_to_not_convert, or an
     # unquantized MTP draft of a quantized model) falls through to auto instead
     # of erroring.
-    if runner_backend not in ["auto", "humming", "marlin", "rdna3", "rdna3_int4_int8"]:
+    if runner_backend not in [
+        "auto",
+        "humming",
+        "marlin",
+        "rdna3",
+        "rdna3_int4_int8",
+        "rdna3_int4",
+    ]:
         requested_backend = map_unquantized_backend(runner_backend)
         if (
             moe_config.activation_format.is_batched

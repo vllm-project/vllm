@@ -782,6 +782,36 @@ def moe_q4_wmma_gemm_rdna3(
     )
 
 
+def moe_w4a16_prefill_rdna3(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_zp: torch.Tensor | None,
+    topk_weights: torch.Tensor | None,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    num_valid_tokens: int,
+    top_k: int,
+    mul_routed_weight: bool,
+) -> None:
+    torch.ops._rocm_C.moe_w4a16_prefill_rdna3(
+        out,
+        x,
+        w,
+        w_scale,
+        w_zp,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        num_valid_tokens,
+        top_k,
+        mul_routed_weight,
+    )
+
+
 # cutlass
 def cutlass_scaled_mm_supports_fp4(cuda_device_capability: int) -> bool:
     return torch.ops._C.cutlass_scaled_mm_supports_fp4(cuda_device_capability)

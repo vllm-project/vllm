@@ -37,6 +37,9 @@ from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (  
     moe_w4a8_workspace_bytes,
     rdna3_int4_int8_moe_kernel_available,
 )
+from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (  # noqa: E402
+    Rdna3Int4Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (  # noqa: E402
     TritonWNA16Experts,
 )
@@ -319,13 +322,17 @@ def test_apply_matches_triton(vllm_config, M):
     assert _rel_err(out, ref) < 5e-2
 
 
-def test_apply_falls_back_to_triton_above_max_tokens(vllm_config):
+def test_apply_runs_w4a16_above_max_tokens(vllm_config):
+    """Above the decode range the experts run the `Rdna3Int4Experts` W4A16
+    path (the prefill GEMM where available, else Triton) on the same tensors."""
     E, K, N, top_k, group = 16, 512, 256, 4, 64
     M = RDNA3_INT4_INT8_MAX_TOKENS + 1
     x, ids, wts, w, _ = _setup(E, K, N, top_k, group, torch.bfloat16, True, M)
     out = _apply(_experts(Rdna3Int4Int8Experts, E, K, N, top_k, w), x, w, ids, wts)
+    w4a16 = _apply(_experts(Rdna3Int4Experts, E, K, N, top_k, w), x, w, ids, wts)
+    torch.testing.assert_close(out, w4a16, rtol=0, atol=0)
     ref = _apply(_experts(TritonWNA16Experts, E, K, N, top_k, w), x, w, ids, wts)
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    assert _rel_err(out, ref) < 1e-2
 
 
 def test_apply_expert_map(vllm_config):
