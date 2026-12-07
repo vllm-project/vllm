@@ -148,6 +148,7 @@ class EngineHandshakeMetadata:
 
     addresses: EngineZmqAddresses
     parallel_config: dict[str, int | str | list[int]]
+    report_startup_error: bool = False
 
 
 def _make_control_bundle(node_ip: str) -> dict[str, float]:
@@ -1454,6 +1455,9 @@ def wait_for_engine_startup(
         not parallel_config.data_parallel_hybrid_lb
         and not parallel_config.data_parallel_external_lb
     )
+    local_handshake = handshake_socket.getsockopt(zmq.LAST_ENDPOINT).startswith(
+        (b"ipc://", b"inproc://")
+    )
 
     # (engine index, parallel config hash) of the first READY engine, which
     # the other engines' hashes are compared with.
@@ -1585,12 +1589,25 @@ def wait_for_engine_startup(
                 EngineHandshakeMetadata(
                     addresses=addresses,
                     parallel_config=parallel_config_payload,
+                    report_startup_error=local_handshake and local,
                 )
             )
             handshake_socket.send_multipart((eng_identity, init_message), copy=False)
             conn_pending[0 if local else 1] -= 1
             start_pending[0 if local else 1] += 1
             engine.state = CoreEngineState.CONNECTED
+        elif (
+            status == "STARTUP_ERROR"
+            and local_handshake
+            and local
+            and engine.state == CoreEngineState.CONNECTED
+        ):
+            with contextlib.suppress(zmq.ZMQError):
+                handshake_socket.send_multipart((eng_identity, b""), flags=zmq.DONTWAIT)
+            raise RuntimeError(
+                f"Engine core initialization failed for engine {eng_index}: "
+                f"{msg['error']}"
+            )
         elif status == "READY" and engine.state == CoreEngineState.CONNECTED:
             coord_store_port = msg.get("coord_store_port")
             if coord_store_port is not None and local:

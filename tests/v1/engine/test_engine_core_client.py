@@ -1531,16 +1531,17 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
     with monkeypatch.context() as m:
         m.setenv(current_platform.device_control_env_var, "")  # No CUDA devices
 
-        from vllm.v1.engine.utils import EngineZmqAddresses
+        from vllm.v1.engine.utils import EngineHandshakeMetadata, EngineZmqAddresses
 
         def mock_startup_handshake(
             self, handshake_socket, local_client, headless, parallel_config
         ):
-            return EngineZmqAddresses(
-                inputs=["tcp://127.0.0.1:5555"],
-                outputs=["tcp://127.0.0.1:5556"],
-                coordinator_input=None,
-                coordinator_output=None,
+            return EngineHandshakeMetadata(
+                addresses=EngineZmqAddresses(
+                    inputs=["tcp://127.0.0.1:5555"],
+                    outputs=["tcp://127.0.0.1:5556"],
+                ),
+                parallel_config={},
             )
 
         # Background processes are not important here

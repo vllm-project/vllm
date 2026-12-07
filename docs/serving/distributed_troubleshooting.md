@@ -2,6 +2,12 @@
 
 For general troubleshooting, see [Troubleshooting](../usage/troubleshooting.md).
 
+## Insufficient shared memory at startup
+
+For local multiprocessing deployments, the API server can report how much
+`/dev/shm` the engine needs and how much is free when an allocation fails during
+startup. In Docker, increase the container's shared memory with `--shm-size`.
+
 ## Verify inter-node GPU communication
 
 After you start the Ray cluster, verify GPU-to-GPU communication across nodes. Proper configuration can be non-trivial. For more information, see [troubleshooting script](../usage/troubleshooting.md#incorrect-hardwaredriver). If you need additional environment variables for communication configuration, append them to [examples/ray_serving/run_cluster.sh](../../examples/ray_serving/run_cluster.sh), for example `-e NCCL_SOCKET_IFNAME=eth0`. Setting environment variables during cluster creation is recommended because the variables propagate to all nodes. In contrast, setting environment variables in the shell affects only the local node. For more information, see <https://github.com/vllm-project/vllm/issues/6803>.

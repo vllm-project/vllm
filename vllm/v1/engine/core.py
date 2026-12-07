@@ -9,7 +9,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
@@ -33,6 +33,9 @@ from vllm.distributed import (
 )
 from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
 from vllm.distributed.aux_output_connector.params import prepare_object_request
+from vllm.distributed.device_communicators.shm_broadcast import (
+    InsufficientSharedMemoryError,
+)
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -129,6 +132,7 @@ logger = init_logger(__name__)
 
 
 HANDSHAKE_TIMEOUT_MINS = 5
+STARTUP_ERROR_ACK_TIMEOUT_MS = 1000
 
 _R = TypeVar("_R")  # Return type for collective_rpc
 
@@ -1616,10 +1620,29 @@ class EngineCoreProc(EngineCore):
             bind=False,
         ) as handshake_socket:
             # Register engine with front-end.
-            addresses = self.startup_handshake(
+            init_message = self.startup_handshake(
                 handshake_socket, local_client, headless, parallel_config_to_update
             )
-            yield addresses
+            try:
+                yield init_message.addresses
+            except InsufficientSharedMemoryError as error:
+                if init_message.report_startup_error:
+                    # Give the frontend a chance to read the message before the
+                    # process sentinel becomes ready.
+                    with suppress(zmq.ZMQError):
+                        handshake_socket.send(
+                            msgspec.msgpack.encode(
+                                {
+                                    "status": "STARTUP_ERROR",
+                                    "local": local_client,
+                                    "headless": headless,
+                                    "error": str(error),
+                                }
+                            ),
+                            flags=zmq.DONTWAIT,
+                        )
+                        handshake_socket.poll(STARTUP_ERROR_ACK_TIMEOUT_MS)
+                raise
 
             # Send ready message.
             ready_msg = {
@@ -1651,7 +1674,7 @@ class EngineCoreProc(EngineCore):
         local_client: bool,
         headless: bool,
         parallel_config: ParallelConfig | None = None,
-    ) -> EngineZmqAddresses:
+    ) -> EngineHandshakeMetadata:
         # Send registration message.
         handshake_socket.send(
             msgspec.msgpack.encode(
@@ -1704,7 +1727,7 @@ class EngineCoreProc(EngineCore):
                     num_redundant_experts
                 )
 
-        return init_message.addresses
+        return init_message
 
     @staticmethod
     def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):

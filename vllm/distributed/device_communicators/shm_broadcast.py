@@ -242,6 +242,10 @@ class SpinCondition:
 SHM_PATH = "/dev/shm"
 
 
+class InsufficientSharedMemoryError(RuntimeError):
+    """A shared-memory allocation exceeds the space available on its mount."""
+
+
 def check_shm_free_space(
     required_bytes: int,
     shm_path: str = SHM_PATH,
@@ -257,14 +261,14 @@ def check_shm_free_space(
         allocation_name: Human-readable name used in errors and logs.
 
     Raises:
-        RuntimeError: If the SHM filesystem has insufficient space.
+        InsufficientSharedMemoryError: If the SHM filesystem has insufficient space.
 
     """
     if os.path.isdir(shm_path):
         free_bytes = shutil.disk_usage(shm_path).free
         if required_bytes > free_bytes:
             mib = 1 << 20
-            raise RuntimeError(
+            raise InsufficientSharedMemoryError(
                 f"Insufficient space in {shm_path} for {allocation_name}: "
                 f"{required_bytes / mib:.0f} MiB required, "
                 f"{free_bytes / mib:.0f} MiB free. Increase {shm_path} "
