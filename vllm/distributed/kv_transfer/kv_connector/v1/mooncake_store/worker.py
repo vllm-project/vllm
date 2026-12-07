@@ -2350,6 +2350,7 @@ class MooncakeStoreWorker:
                 "MooncakeConnector already registered the device buffers."
             )
 
+        assert self.store is not None
         tp_shared = self.store_tp_size is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
