@@ -3626,7 +3626,9 @@ def _invalidate_request_ctx(req_id: str) -> ReqContext:
 
 def test_tiering_request_invalidate_keeps_promoted_keys():
     mgr, sec = _make_hint_tiering(2)
-    step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
     trigger = StoreTrigger.ON_COMPUTE
     k1, k2 = to_keys([1, 2])
     sec.lookup_result = LookupResult.HIT
@@ -3657,7 +3659,9 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
 
 def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     mgr, sec = _make_hint_tiering(2)
-    step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
     trigger = StoreTrigger.ON_COMPUTE
     (k1,) = to_keys([1])
     req = _invalidate_request_ctx("r1")
@@ -3677,6 +3681,38 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
 
     mgr.complete_store([k1], req, trigger=trigger)
     assert sec.submitted_stores == []
+
+
+def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
+    mgr, sec = _make_hint_tiering(2)
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    (k1,) = to_keys([1])
+    writer = _invalidate_request_ctx("r1")
+    writer.set_offload_key_position(k1, 16)
+    mgr.on_new_request(writer)
+    out = mgr.prepare_store([k1], writer, trigger=trigger)
+    assert out is not None and out.keys_to_store == [k1]
+    mgr.complete_store([k1], writer, trigger=trigger)
+    sec.finished_jobs.extend(
+        JobResult(job_id=j.job_id, success=True) for j in sec.submitted_stores
+    )
+    sec.submitted_stores.clear()
+    mgr.on_schedule_end(step)
+
+    reader = ReqContext("r2")
+    mgr.on_new_request(reader)
+    assert mgr.lookup(k1, reader) is LookupResult.HIT
+    assert mgr.commit_hits([k1], reader) is not None
+    # Only the reader's commit pin holds k1 when the writer drops it.
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(k1)
+
+    mgr.prepare_load([k1], reader)
+    mgr.complete_load([k1], reader)
+    assert not mgr.primary_tier.is_invalidated(k1)
 
 
 # ---------------------------------------------------------------------------

@@ -1290,12 +1290,13 @@ class TieringOffloadingManager(OffloadingManager):
             LoadStoreSpec for reading from primary tier.
 
         """
+        spec = self.primary_tier.prepare_load(keys, req_context)
         state = self._req_state.get(req_context.req_id)
         if state is not None:
-            # The load pins its own chunks below; the plan's pins can go.
+            # The load now pins its own chunks; the plan's pins can go.
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
-        return self.primary_tier.prepare_load(keys, req_context)
+        return spec
 
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
         """Mark chunks as done loading from primary tier to GPU.
