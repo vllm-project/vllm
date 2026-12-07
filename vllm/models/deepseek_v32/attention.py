@@ -519,7 +519,6 @@ class DeepseekV32Attention(MLAAttention):
         )
 
         self._sparse_indexer_and_attn(
-            self.layer_name,
             positions,
             q_c,
             q_nope,
@@ -532,6 +531,7 @@ class DeepseekV32Attention(MLAAttention):
             ql_nope,
             mqa_q,
             output,
+            self.layer_name,
         )
         return self.o_proj(output)[0]
 
@@ -539,7 +539,6 @@ class DeepseekV32Attention(MLAAttention):
     @maybe_transfer_kv_layer
     def _sparse_indexer_and_attn(
         self,
-        layer_name: str,
         positions: torch.Tensor,
         q_c: torch.Tensor,
         q_nope: torch.Tensor,
@@ -552,6 +551,7 @@ class DeepseekV32Attention(MLAAttention):
         ql_nope: torch.Tensor,
         mqa_q: torch.Tensor,
         output: torch.Tensor,
+        layer_name: str,
     ) -> None:
         attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
             self.layer_name

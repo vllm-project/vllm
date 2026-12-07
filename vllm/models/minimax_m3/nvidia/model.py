@@ -1209,7 +1209,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
 
         output = torch.empty((num_tokens, self.q_size), dtype=dtype, device=device)
-        attn_output = self._run_attention(self.layer_name, q, index_q, output)
+        attn_output = self._run_attention(q, index_q, output, self.layer_name)
         if self.use_sequence_parallel:
             return _row_parallel_reduce_scatter(attn_output, self.o_proj, self.gemm_rs)
         output, _ = self.o_proj(attn_output)
@@ -1219,10 +1219,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     @maybe_transfer_kv_layer
     def _run_attention(
         self,
-        layer_name: str,
         query: torch.Tensor,
         index_query: torch.Tensor,
         output: torch.Tensor,
+        layer_name: str,
     ) -> torch.Tensor:
         # Single eager break around both: their split-K kernels read per-request
         # metadata and can't be captured into a cudagraph. The indexer writes its

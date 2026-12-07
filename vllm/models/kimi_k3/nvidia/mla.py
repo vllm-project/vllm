@@ -546,7 +546,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             device=hidden_states.device,
         )
         self._attention(
-            self.layer_name, positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
         )
         return attn_out
 
@@ -620,7 +620,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             device=hidden_states.device,
         )
         self._attention(
-            self.layer_name, positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
         )
 
         gate = self.g_proj(hidden_states)[0] if self.g_proj is not None else None
@@ -648,12 +648,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     @maybe_transfer_kv_layer
     def _attention(
         self,
-        layer_name: str,
         positions: torch.Tensor,
         q: torch.Tensor,
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         attn_out: torch.Tensor,
+        layer_name: str,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_by_layer = forward_context.attn_metadata
