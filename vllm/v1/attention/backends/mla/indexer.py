@@ -48,7 +48,11 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQSplit, build_shardq_split
+from vllm.v1.attention.ops.shardq import (
+    ShardQSplit,
+    build_shardq_indexer_rows,
+    build_shardq_split,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -992,14 +996,10 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     )
 
 
-def upload_shardq_indices(
-    split: ShardQSplit, query_start_loc_cpu: torch.Tensor, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather indices on the device and query ranges renumbered over them.
-
-    Fresh host memory each step: async scheduling builds the next step before
-    this step's copy runs, which a reused pinned buffer would race with.
-    """
+def _plan_shardq_indexer_rows(
+    split: ShardQSplit, query_start_loc_cpu: torch.Tensor
+) -> tuple[np.ndarray, torch.Tensor]:
+    """Host gather indices and query ranges renumbered over them."""
     num_decode_tokens = split.num_decode_tokens
     indices = np.concatenate(
         (np.arange(num_decode_tokens), split.local_token_ids + num_decode_tokens)
@@ -1007,7 +1007,7 @@ def upload_shardq_indices(
     renumbered = torch.searchsorted(
         torch.from_numpy(indices), query_start_loc_cpu, out_int32=True
     )
-    return async_tensor_h2d(indices, device), renumbered
+    return indices, renumbered
 
 
 class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
@@ -1630,20 +1630,35 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # Every rank scores every decode token in place, then its own
                 # tokens compactly, in the order the token-sharded attention
                 # reads them.
-                shardq_gather_indices, query_start_loc_cpu = upload_shardq_indices(
-                    split, query_start_loc_cpu[: num_reqs + 1], self.device
-                )
                 # Chunk only these tokens, each at its position, and renumber
                 # the requests' query ranges (the decodes' stay put).
-                token_to_req = torch.searchsorted(
-                    query_start_loc[1 : num_reqs + 1], shardq_gather_indices, right=True
+                indices_cpu, query_start_loc_cpu = _plan_shardq_indexer_rows(
+                    split, query_start_loc_cpu[: num_reqs + 1]
                 )
-                positions = (
-                    shardq_gather_indices
-                    + seq_lens[token_to_req]
-                    - query_start_loc[token_to_req + 1]
-                )
-                query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
+                if current_platform.is_cuda() and not self.use_adaptive_verification:
+                    (shardq_gather_indices, positions, query_start_loc) = (
+                        build_shardq_indexer_rows(
+                            split,
+                            query_start_loc,
+                            query_start_loc_cpu,
+                            seq_lens,
+                        )
+                    )
+                else:
+                    # Adaptive verification can redistribute the scheduled query
+                    # rows on the GPU. Keep both uploads based on the host plan.
+                    shardq_gather_indices = async_tensor_h2d(indices_cpu, self.device)
+                    token_to_req = torch.searchsorted(
+                        query_start_loc[1 : num_reqs + 1],
+                        shardq_gather_indices,
+                        right=True,
+                    )
+                    positions = (
+                        shardq_gather_indices
+                        + seq_lens[token_to_req]
+                        - query_start_loc[token_to_req + 1]
+                    )
+                    query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
                 if split.sequence_parallel:
                     # Q and head weights already arrive in the local row order.
                     shardq_gather_indices = None

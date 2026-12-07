@@ -121,6 +121,126 @@ def sequence_parallel_split(num_tokens: int, world: int) -> ShardQSplit:
     return ShardQSplit(0, np.arange(num_tokens), counts, True)
 
 
+@triton.jit(do_not_specialize=["num_reqs", "num_decode_tokens", "rank", "shard_start"])
+def _shardq_local_spans_kernel(
+    query_start_loc,
+    local_query_start_loc,
+    spans,
+    num_reqs,
+    num_decode_tokens,
+    rank,
+    shard_start,
+    shard_end,
+    WORLD: tl.constexpr,
+    SEQUENCE_PARALLEL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.arange(0, BLOCK)
+    active = req < num_reqs
+    start = tl.load(query_start_loc + req, mask=active, other=0)
+    end = tl.load(query_start_loc + req + 1, mask=active, other=0)
+    if SEQUENCE_PARALLEL:
+        first = tl.maximum(start, shard_start)
+        first_len = tl.maximum(tl.minimum(end, shard_end) - first, 0)
+        second = first
+        local_len = first_len
+    else:
+        length = end - start
+        chunks: tl.constexpr = 2 * WORLD
+        first_offset = rank * length // chunks
+        first_end = (rank + 1) * length // chunks
+        second_offset = (chunks - 1 - rank) * length // chunks
+        second_end = (chunks - rank) * length // chunks
+        decode = end <= num_decode_tokens
+        first = start + tl.where(decode, 0, first_offset)
+        first_len = tl.where(decode, length, first_end - first_offset)
+        second = start + second_offset
+        local_len = first_len + tl.where(decode, 0, second_end - second_offset)
+
+    tl.store(spans + req, first, mask=active)
+    tl.store(spans + num_reqs + req, first_len, mask=active)
+    tl.store(spans + 2 * num_reqs + req, second, mask=active)
+    tl.store(local_query_start_loc, 0)
+    tl.store(local_query_start_loc + req + 1, tl.cumsum(local_len), mask=active)
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
+def _fill_shardq_indexer_rows_kernel(
+    query_start_loc,
+    local_query_start_loc,
+    seq_lens,
+    spans,
+    gather_indices,
+    positions,
+    num_reqs,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    offset = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    start = tl.load(local_query_start_loc + req)
+    end = tl.load(local_query_start_loc + req + 1)
+    if tl.program_id(1) * BLOCK < end - start:
+        first = tl.load(spans + req)
+        first_len = tl.load(spans + num_reqs + req)
+        second = tl.load(spans + 2 * num_reqs + req)
+        indices = tl.where(
+            offset < first_len, first + offset, second + offset - first_len
+        )
+        pos_base = tl.load(seq_lens + req) - tl.load(query_start_loc + req + 1)
+        valid = start + offset < end
+        tl.store(gather_indices + start + offset, indices, mask=valid)
+        tl.store(positions + start + offset, indices + pos_base, mask=valid)
+
+
+def build_shardq_indexer_rows(
+    split: ShardQSplit,
+    query_start_loc: torch.Tensor,
+    local_query_start_loc_cpu: torch.Tensor,
+    seq_lens: torch.Tensor,
+    rank: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build gather indices, positions and compact query offsets on device."""
+    if rank is None:
+        rank = get_tp_group().rank_in_group
+    device = query_start_loc.device
+    num_reqs = local_query_start_loc_cpu.numel() - 1
+    local_tokens = int(split.num_tokens_per_rank[rank])
+    total_tokens = split.num_decode_tokens + local_tokens
+    local_query_start_loc = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+    spans = torch.empty((3, num_reqs), dtype=torch.int32, device=device)
+    shard_start = int(split.num_tokens_per_rank[:rank].sum())
+    _shardq_local_spans_kernel[(1,)](
+        query_start_loc,
+        local_query_start_loc,
+        spans,
+        num_reqs,
+        split.num_decode_tokens,
+        rank,
+        shard_start,
+        shard_start + local_tokens,
+        WORLD=split.num_tokens_per_rank.size,
+        SEQUENCE_PARALLEL=split.sequence_parallel,
+        BLOCK=triton.next_power_of_2(num_reqs),
+    )
+    gather_indices = torch.empty(total_tokens, dtype=torch.int32, device=device)
+    positions = torch.empty_like(gather_indices)
+    max_local_query_len = int(local_query_start_loc_cpu.diff().max())
+    block = 256
+    _fill_shardq_indexer_rows_kernel[
+        (num_reqs, triton.cdiv(max_local_query_len, block))
+    ](
+        query_start_loc,
+        local_query_start_loc,
+        seq_lens,
+        spans,
+        gather_indices,
+        positions,
+        num_reqs,
+        BLOCK=block,
+    )
+    return gather_indices, positions, local_query_start_loc
+
+
 def can_use_sequence_parallel_shardq(
     sequence_parallel: bool,
     common_attn_metadata: "CommonAttentionMetadata",

@@ -73,7 +73,7 @@ steps:
     - tests/v1/attention/test_shardq.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
+    - pytest -v -s tests/v1/attention/test_shardq.py -k 'builder_selects or device_indexer_rows'
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200
