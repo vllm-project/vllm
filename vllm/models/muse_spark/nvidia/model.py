@@ -58,7 +58,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
@@ -1427,15 +1426,11 @@ class MuseSparkAttention(nn.Module):
             self.is_sequence_parallel_output, attn_output.shape[0], self.sp_min_tokens
         )
         if sp_active:
-            fused = self.o_proj.try_fused_gemm_comm(
-                attn_output, get_forward_context()
-            )
-            if fused is not None:
-                return fused
             output, _ = self.o_proj(attn_output)
-            # Draft layers did not opt into fused comms, so they
-            # reduce-scatter explicitly; the opted-in fallback already did
-            # inside the layer.
+            # Draft layers did not opt into fused comms, so their o_proj
+            # returns the partial output; reduce-scatter it explicitly. The
+            # opted-in layers already reduce-scattered inside the layer
+            # (fused through the bound kernel, explicit otherwise).
             if self.is_draft:
                 output = sp_reduce_scatter(output)
             return output
