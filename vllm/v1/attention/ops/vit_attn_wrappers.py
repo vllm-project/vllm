@@ -250,6 +250,43 @@ def vit_triton_attn_wrapper(
     )
 
 
+# Bounds the attention scores one SDPA call may allocate (math fallback).
+_SDPA_MAX_SCORE_BYTES = 2 << 30
+
+
+def _sdpa_bounded(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float | None,
+    enable_gqa: bool,
+) -> torch.Tensor:
+    """SDPA over (b, h, s, d) tensors, splitting the queries so one call's
+    fp32 scores stay below _SDPA_MAX_SCORE_BYTES. Softmax is per query row,
+    so the result is unchanged."""
+    batch, heads, q_len = q.shape[:3]
+    bytes_per_query_row = batch * heads * k.shape[2] * 4
+    chunk = max(1, _SDPA_MAX_SCORE_BYTES // bytes_per_query_row)
+    if chunk >= q_len:
+        return F.scaled_dot_product_attention(
+            q, k, v, dropout_p=0.0, scale=scale, enable_gqa=enable_gqa
+        )
+    return torch.cat(
+        [
+            F.scaled_dot_product_attention(
+                q[:, :, i : i + chunk],
+                k,
+                v,
+                dropout_p=0.0,
+                scale=scale,
+                enable_gqa=enable_gqa,
+            )
+            for i in range(0, q_len, chunk)
+        ],
+        dim=2,
+    )
+
+
 def apply_sdpa(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -269,9 +306,7 @@ def apply_sdpa(
             q, k, v, dropout_p=0.0, is_causal=False, scale=scale
         )
     else:
-        output = F.scaled_dot_product_attention(
-            q, k, v, dropout_p=0.0, scale=scale, enable_gqa=enable_gqa
-        )
+        output = _sdpa_bounded(q, k, v, scale, enable_gqa)
     output = einops.rearrange(output, "b h s d -> b s h d ")
     return output
 
