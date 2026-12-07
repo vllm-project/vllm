@@ -5,6 +5,8 @@ import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from tests.reasoning.utils import run_reasoning_extraction
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.abstract_parser import DelegatingParser
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
 
 parser_name = "ernie45"
@@ -146,6 +148,58 @@ def test_streaming_multi_token_delta_with_response_tags(
     delta = parser.extract_reasoning_streaming(
         "", delta_text, delta_text, [], token_ids, token_ids
     )
+
+    assert delta is not None
+    assert delta.reasoning == reasoning
+    assert delta.content == content
+
+
+@pytest.mark.parametrize(
+    "delta_text",
+    [
+        "abc</think>\n\n<response>\ndef\n</response>\n",
+        "abc</think>\n<response>def</response>",
+        "abc</think>def</response>",
+    ],
+)
+def test_end_detection_agrees_with_extraction(ernie45_tokenizer, delta_text: str):
+    """The structured-output gate must see the end of reasoning where the
+    frontend extraction puts it, for the same multi-token deltas."""
+    parser: ReasoningParser = ReasoningParserManager.get_reasoning_parser(parser_name)(
+        ernie45_tokenizer
+    )
+    token_ids = ernie45_tokenizer.encode(delta_text, add_special_tokens=False)
+    think_end = token_ids.index(parser.end_token_id)
+    before_end = token_ids[:think_end]
+
+    assert not parser.is_reasoning_end(before_end)
+    assert parser.is_reasoning_end(token_ids)
+    assert not parser.is_reasoning_end_streaming(before_end, before_end)
+    assert parser.is_reasoning_end_streaming(token_ids, token_ids[think_end:])
+
+
+@pytest.mark.parametrize(
+    "delta_text, reasoning, content",
+    [
+        ("abc</think>\n\n<response>\ndef\n</response>\n", "abc", "\ndef\n"),
+        ("abc</think>\n<response>def</response>", "abc", "def"),
+    ],
+)
+def test_parse_delta_multi_token_delta_with_response_tags(
+    ernie45_tokenizer, delta_text: str, reasoning: str, content: str
+):
+    """Same deltas through the unified parser, as the serving layer drives it."""
+
+    class _Ernie45Parser(DelegatingParser):
+        reasoning_parser_cls = ReasoningParserManager.get_reasoning_parser(parser_name)
+
+    parser = _Ernie45Parser(ernie45_tokenizer)
+    request = ChatCompletionRequest(
+        model="ernie45", messages=[{"role": "user", "content": "hi"}]
+    )
+    token_ids = ernie45_tokenizer.encode(delta_text, add_special_tokens=False)
+
+    delta = parser.parse_delta(delta_text, token_ids, request, finished=False)
 
     assert delta is not None
     assert delta.reasoning == reasoning
