@@ -3,9 +3,10 @@
 """DMTP speculator: native MTP proposes T1; DFlash2 proposes T2..T7.
 
 Per round, after the target verifies [A, T1..T7]:
-1. The native MTP layer consumes the accepted target rows (final hidden at i,
-   token at i + 1) and writes them to its private KV. The row for the last
-   accepted position yields T1 (greedy) and h_MTP.
+1. The native MTP layer consumes the target rows (final hidden at i, token at
+   i + 1) and writes its KV to blocks owned by the KV cache manager, at the
+   target rows' slots. The row for the last accepted position yields T1
+   (greedy) and h_MTP.
 2. The inherited DFlash path stores the target's context features as draft
    KV and lays out [A, MASK x 7] per request. Slot 1 is replaced by T1, whose
    embedding gets the learned h_MTP residual.
@@ -22,14 +23,22 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.attn_utils import (
+    build_slot_mappings_by_layer,
+    init_attn_backend,
+)
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
-from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm.v1.worker.gpu.spec_decode.dmtp.config import (
     DMTP_BLOCK_SIZE,
     DMTP_NUM_SPECULATIVE_TOKENS,
 )
 from vllm.v1.worker.gpu.spec_decode.dmtp.native_mtp import NativeMTP
+from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
@@ -62,8 +71,8 @@ class DMTPSpeculator(DFlash2Speculator):
         if self.num_speculative_steps != DMTP_NUM_SPECULATIVE_TOKENS:
             raise ValueError("DMTP requires num_speculative_tokens=7.")
         if vllm_config.cache_config.enable_prefix_caching:
-            # Cached prefixes skip the target forward, so the native MTP cache
-            # would miss their rows.
+            # Not validated yet: a cached block's last native row pairs with
+            # the token that followed it in the request that filled the block.
             raise ValueError("DMTP requires --no-enable-prefix-caching.")
         if vllm_config.scheduler_config.async_scheduling:
             raise ValueError("DMTP requires --no-async-scheduling.")
@@ -76,15 +85,65 @@ class DMTPSpeculator(DFlash2Speculator):
             num_blocks, self.hidden_size, dtype=self.dtype, device=device
         )
         self.native_mtp: NativeMTP | None = None
+        self.native_attn_groups: list[list[AttentionGroup]] = []
+
+    def load_draft_model(
+        self, target_model: nn.Module, target_attn_layer_names: set[str]
+    ) -> nn.Module:
+        model = super().load_draft_model(target_model, target_attn_layer_names)
+        # Built here, before load_model collects the draft attention layers, so
+        # the KV cache manager allocates the native layer's KV cache.
+        language_model = (
+            target_model.get_language_model()
+            if hasattr(target_model, "get_language_model")
+            else target_model
+        )
+        self.native_mtp = NativeMTP.from_target(
+            self.vllm_config,
+            language_model.model.embed_tokens,
+            self.device,
+            self.max_num_reqs,
+            self.max_num_tokens,
+        )
+        return model
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
-        self.native_mtp = NativeMTP.from_target(
-            self.vllm_config, self.device, self.max_num_reqs, self.max_num_tokens
-        )
+        assert self.native_mtp is not None
+        # The DFlash2 path (context KV, query slots, graphs) covers only the
+        # block drafter's layers; the native layer gets its own groups.
+        self.draft_attn_layer_names -= self.native_mtp.attn_layer_names
         logger.info(
-            "DMTP native MTP loaded (private KV %.1f MiB).",
-            self.native_mtp.kv_bytes / 2**20,
+            "DMTP native MTP attention %s uses the shared KV cache.",
+            sorted(self.native_mtp.attn_layer_names),
+        )
+
+    def set_attn(
+        self,
+        model_state: ModelState,
+        kv_cache_config: KVCacheConfig,
+        block_tables: BlockTables,
+        target_input_buffers: InputBuffers,
+        target_attn_groups: list[list[AttentionGroup]],
+        kernel_block_sizes: list[int],
+    ) -> None:
+        super().set_attn(
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+            kernel_block_sizes,
+        )
+        assert self.native_mtp is not None
+        # A causal layer like the target's, so it is built from the target
+        # config rather than the drafter's (non-causal) attn_vllm_config.
+        self.native_attn_groups, _, _ = init_attn_backend(
+            kv_cache_config,
+            self.vllm_config,
+            self.device,
+            active_layer_names=self.native_mtp.attn_layer_names,
+            kernel_block_sizes=kernel_block_sizes,
         )
 
     def _native_t1(self, num_reqs: int, hidden: torch.Tensor) -> None:
@@ -118,25 +177,46 @@ class DMTPSpeculator(DFlash2Speculator):
             last_sampled,
             next_prefill_tokens,
         )
-        max_query_len = int(input_batch.num_scheduled_tokens[:num_reqs].max())
-        hidden = native.forward(
-            num_reqs, num_tokens, max_query_len, self.model.model.embed_input_ids
+        # Native row j sits at target row j's position, so the target batch's
+        # query layout, block tables and slot mappings drive the native layer.
+        # Read before DFlash2 overwrites the shared slot mappings.
+        block_tables = tuple(
+            block_table[: input_batch.num_reqs_after_padding]
+            for block_table in self.block_tables.input_block_tables
         )
+        slot_mappings = self.block_tables.slot_mappings[
+            :, : input_batch.num_tokens_after_padding
+        ]
+        attn_metadata = self.model_state.prepare_attn(
+            input_batch,
+            CUDAGraphMode.NONE,
+            block_tables,
+            slot_mappings,
+            self.native_attn_groups,
+            self.kv_cache_config,
+        )
+        with set_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            num_tokens=num_tokens,
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            slot_mapping=build_slot_mappings_by_layer(
+                slot_mappings, self.kv_cache_config
+            ),
+        ):
+            hidden = native.forward(num_reqs, num_tokens)
         self._native_t1(num_reqs, hidden)
 
     def _profile_native(self, num_tokens: int) -> None:
         """Run the native layer once at the profiled token count so its
-        activations are counted (no KV is written)."""
+        activations are counted (attention is skipped; no KV is written)."""
         native = self.native_mtp
         assert native is not None
         num_tokens = min(num_tokens, self.max_num_tokens)
-        num_reqs, num_tokens = native.prepare_dummy(num_tokens)
-        hidden = native.forward(
-            num_reqs,
-            num_tokens,
-            min(num_tokens, native.max_seq_len),
-            self.model.model.embed_input_ids,
-        )
+        num_reqs = min(num_tokens, self.max_num_reqs)
+        native.last_indices[:num_reqs] = native.token_indices[:num_reqs]
+        with set_forward_context(None, self.vllm_config, num_tokens=num_tokens):
+            hidden = native.forward(num_reqs, num_tokens)
         self._native_t1(num_reqs, hidden)
 
     @torch.inference_mode()

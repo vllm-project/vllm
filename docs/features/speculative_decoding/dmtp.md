@@ -24,7 +24,9 @@ vllm serve Qwen/Qwen3.6-27B --language-model-only \
 ```
 
 The native MTP weights (`mtp.*`) are read from the target checkpoint, which
-must be an indexed safetensors export.
+must be an indexed safetensors export. The native MTP layer runs as vLLM's
+Qwen3.5 MTP predictor, and its KV cache is allocated by the KV cache manager
+like any other draft layer's.
 
 ## Limitations
 
@@ -33,6 +35,5 @@ must be an indexed safetensors export.
   back to target-only acceptance; this has not been benchmarked yet.
 - Prefix caching, async scheduling, data parallelism and decode context
   parallelism are not supported.
-- The native MTP layer keeps its own KV cache outside vLLM's KV cache manager,
-  sized from `max_num_seqs` and `max_model_len`, and runs outside CUDA graphs.
+- The native MTP layer runs outside CUDA graphs.
 - The released draft was trained with a 3072-token context.
