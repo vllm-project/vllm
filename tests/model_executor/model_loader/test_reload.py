@@ -1929,3 +1929,179 @@ class TestModelHookOnSplitLoad:
         assert model.hook_saw == []
         engine.finish_weight_update()
         assert model.hook_saw == [(5.0, 6.0)]
+
+
+def test_direct_reload_mxfp6_and_input_hadamard_preserve_checkpoint_params(dist_init):
+    """Regression for #72250: CompressedTensorsW6A8Mxfp6 and
+    InputHadamardLinearMethod(rotate_weight=False) must use move_parameter /
+    retire_parameter instead of `del` so direct weight reload can re-load
+    `weight_packed` / `input_rotation` and re-run post-processing."""
+    from vllm.model_executor.layers.linear import LinearMethodBase
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w6a8_mxfp6 import (  # noqa: E501
+        CompressedTensorsW6A8Mxfp6,
+    )
+    from vllm.model_executor.layers.quantization.input_hadamard import (
+        InputHadamardLinearMethod,
+        hadamard_matrix,
+    )
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        record_metadata_for_reloading,
+        start_reload,
+    )
+    from vllm.model_executor.model_loader.reload.direct import _module_refusal
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.utils import get_live_param, kernel_parameters
+
+    # 1. CompressedTensorsW6A8Mxfp6: move_parameter("weight_packed", "weight")
+    scheme = CompressedTensorsW6A8Mxfp6.__new__(CompressedTensorsW6A8Mxfp6)
+    scheme.group_size = 32
+    scheme.kernel = SimpleNamespace(process_weights_after_loading=lambda _: None)
+
+    mxfp6_layer = torch.nn.Module()
+    scheme.create_weights(
+        mxfp6_layer,
+        output_partition_sizes=[4],
+        input_size_per_partition=32,
+        params_dtype=torch.bfloat16,
+        weight_loader=default_weight_loader,
+    )
+
+    class _Mxfp6Method(LinearMethodBase):
+        def create_weights(self, *args, **kwargs):
+            pass
+
+        def process_weights_after_loading(self, layer):
+            scheme.process_weights_after_loading(layer)
+
+        def apply(self, layer, x, bias=None):
+            return x @ layer.weight.T
+
+    mxfp6_layer.quant_method = _Mxfp6Method()
+
+    # 2. InputHadamardLinearMethod(rotate_weight=False): retire_parameter
+    class _InnerLinear(LinearMethodBase):
+        def create_weights(
+            self,
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        ):
+            w = torch.nn.Parameter(
+                torch.zeros(sum(output_partition_sizes), input_size_per_partition),
+                requires_grad=False,
+            )
+            w.weight_loader = extra_weight_attrs["weight_loader"]
+            layer.register_parameter("weight", w)
+
+        def process_weights_after_loading(self, layer):
+            pass
+
+        def apply(self, layer, x, bias=None):
+            return x @ layer.weight.T
+
+    hadamard_method = InputHadamardLinearMethod(
+        _InnerLinear(), size=4, rotate_weight=False
+    )
+    hadamard_layer = torch.nn.Module()
+    hadamard_layer.quant_method = hadamard_method
+    hadamard_layer.weight_loader = default_weight_loader
+    hadamard_method.create_weights(
+        hadamard_layer,
+        input_size_per_partition=4,
+        output_partition_sizes=[4],
+        input_size=4,
+        output_size=4,
+        params_dtype=torch.float32,
+        weight_loader=default_weight_loader,
+    )
+
+    class _Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mxfp6 = mxfp6_layer
+            self.had = hadamard_layer
+
+        def load_weights(self, weights):
+            params = dict(self.named_parameters())
+            loaded = set()
+            for name, tensor in weights:
+                p = params[name]
+                getattr(p, "weight_loader", default_weight_loader)(p, tensor)
+                loaded.add(name)
+            return loaded
+
+    model = _Model()
+    assert _module_refusal(model.mxfp6) is None
+    assert _module_refusal(model.had) is None
+
+    rot = (hadamard_matrix(4, torch.device("cpu")) * 2.0).round()
+    cfg = SimpleNamespace(
+        dtype=torch.bfloat16,
+        quantization=None,
+        word_embeddings_untied_by_checkpoint=False,
+        hf_config=SimpleNamespace(tie_word_embeddings=False),
+    )
+
+    def _weights(val: int):
+        return [
+            ("mxfp6.weight_packed", torch.full((4, 24), val, dtype=torch.uint8)),
+            ("mxfp6.weight_scale", torch.full((4, 1), val, dtype=torch.uint8)),
+            ("had.weight", torch.full((4, 4), float(val))),
+            ("had.input_rotation", rot.clone()),
+        ]
+
+    record_metadata_for_reloading(model)
+    model.load_weights(_weights(1))
+    process_weights_after_loading(model, cfg, torch.device("cpu"))
+
+    assert model.mxfp6.weight is model.mxfp6.weight_packed
+    assert set(kernel_parameters(model.mxfp6)) == {"weight", "weight_scale"}
+    assert model.had.input_rotation.retired
+    assert get_live_param(model.had, "input_rotation") is None
+    assert "input_rotation" in model.had._parameters
+    assert set(kernel_parameters(model.had)) == {"weight"}
+    ptr_mxfp6 = model.mxfp6.weight.data_ptr()
+    ptr_had = model.had.weight.data_ptr()
+
+    # Verify forward output before reload
+    x = torch.ones((2, 4), dtype=torch.float32)
+    h = hadamard_matrix(4, torch.device("cpu"))
+    y_before = model.had.quant_method.apply(model.had, x)
+    torch.testing.assert_close(
+        y_before, (x @ h) @ torch.full((4, 4), 1.0).T, rtol=1e-4, atol=1e-4
+    )
+
+    # Direct reload must succeed, preserve storage addresses in place, and
+    # update runtime outputs.
+    start_reload(model)
+    model.load_weights(_weights(2))
+    finish_reload(model, cfg, torch.device("cpu"))
+
+    assert model.mxfp6.weight.data_ptr() == ptr_mxfp6
+    assert model.had.weight.data_ptr() == ptr_had
+    assert int(model.mxfp6.weight[0, 0].item()) == 2
+    assert float(model.had.weight[0, 0].item()) == 2.0
+    assert model.had.input_rotation.retired
+    assert get_live_param(model.had, "input_rotation") is None
+    y_after = model.had.quant_method.apply(model.had, x)
+    torch.testing.assert_close(
+        y_after, (x @ h) @ torch.full((4, 4), 2.0).T, rtol=1e-4, atol=1e-4
+    )
+
+    # Layerwise reload must also succeed on CompressedTensorsW6A8Mxfp6.
+    delattr(model, "_ckpt_param_names")
+    start_reload(model)
+    model.load_weights(_weights(3))
+    finish_reload(model, cfg, torch.device("cpu"))
+
+    assert model.mxfp6.weight.data_ptr() == ptr_mxfp6
+    assert model.had.weight.data_ptr() == ptr_had
+    assert int(model.mxfp6.weight[0, 0].item()) == 3
+    assert float(model.had.weight[0, 0].item()) == 3.0
+    assert model.had.input_rotation.retired
+    assert get_live_param(model.had, "input_rotation") is None
