@@ -1358,6 +1358,14 @@ class MambaModelConfig(VerifyAndUpdateConfig):
                 "must be 0 or None for Mamba and hybrid Mamba models."
             )
 
+        fault_tolerance = vllm_config.parallel_config.fault_tolerance_config
+        if fault_tolerance.enable_nan_fault_tolerance:
+            raise ValueError(
+                "NaN fault tolerance is not supported for Mamba-style models. "
+                "Use --enable-detect-nans-in-logits for NaN detection without "
+                "fault tolerance."
+            )
+
         if cache_config.enable_prefix_caching:
             # By default, mamba block size will be set to max_model_len (see
             # below). When enabling prefix caching, we align mamba block size

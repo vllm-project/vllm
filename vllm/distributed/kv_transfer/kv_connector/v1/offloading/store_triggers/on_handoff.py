@@ -66,6 +66,12 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
         handoffs = block_state.boundary_state_offloads if block_state else None
         if not handoffs:
             return
+        if self._config.enable_nan_fault_tolerance:
+            handoffs = {
+                req_id: [e for e in entries if e[2] <= state.num_validated_tokens]
+                for req_id, entries in handoffs.items()
+                if (state := req_states.get(req_id)) is not None
+            }
         self._build_aligned_boundary_store_jobs(handoffs, req_states, sink)
         if self._config.supports_partial_tail:
             self._build_partial_tail_store_jobs(handoffs, req_states, sink)

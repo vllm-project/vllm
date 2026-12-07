@@ -65,6 +65,10 @@ def select_store_candidates(
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
 
+    if config.enable_nan_fault_tolerance:
+        num_tokens_after_batch = min(
+            num_tokens_after_batch, req_status.num_validated_tokens
+        )
     num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
     prompt_offloadable_tokens = req_status.num_offloadable_tokens(req.num_prompt_tokens)
 

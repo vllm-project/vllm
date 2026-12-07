@@ -6,7 +6,6 @@ from collections.abc import Sequence
 import numpy as np
 import torch
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
@@ -18,7 +17,6 @@ from vllm.v1.sample.ops.topk_topp_sampler import (
     xpu_sampler_supported,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
-from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
@@ -55,7 +53,6 @@ class Sampler:
         custom_logits_processors: Sequence[LogitsProcessor] = (),
     ):
         self.logprobs_mode = logprobs_mode
-        self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
@@ -142,10 +139,6 @@ class Sampler:
         input_ids = input_batch.input_ids[input_batch.logits_indices]
         seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
 
-        # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
-        # that num_nans is computed before applying penalties and temperature.
-        num_nans = get_num_nans(logits) if self.compute_nans else None
-
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
 
         sampled, processed_logits = self.sample(
@@ -213,7 +206,7 @@ class Sampler:
             # token per request.
             sampled_token_ids=sampled.view(-1, 1),
             logprobs_tensors=logprobs_tensors,
-            num_nans=num_nans,
+            num_nans=None,
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
