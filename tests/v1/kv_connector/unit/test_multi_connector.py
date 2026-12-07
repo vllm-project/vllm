@@ -359,6 +359,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.completions = KVConnectorTransferResults()
 
     @property
+    def supports_cross_step_lookup(self):
+        return self.options.get("stable_lookup", True)
+
+    @property
     def supports_load_range(self):
         return self.options.get("range", True)
 
@@ -445,6 +449,8 @@ class FailingLoadTransport(RangeTransport):
         self.invalid_blocks: set[int] = set()
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        if request.skip_reading_external_kv:
+            return 0, False
         with Path(self.options["lookup_log"]).open("a") as log:
             log.write(request.request_id + "\n")
         return super().get_num_new_matched_tokens(request, num_computed_tokens)
@@ -472,8 +478,10 @@ class FailingLoadTransport(RangeTransport):
         return metadata
 
     def start_load_kv(self, forward_context, **kwargs):
-        self.failed_loads.update(self._get_connector_metadata().request_ids)
-        self.invalid_blocks.update(self._get_connector_metadata().invalid_block_ids)
+        metadata = self._get_connector_metadata()
+        assert isinstance(metadata, FailedLoadMetadata)
+        self.failed_loads.update(metadata.request_ids)
+        self.invalid_blocks.update(metadata.invalid_block_ids)
 
     def get_block_ids_with_load_errors(self):
         invalid_blocks = self.invalid_blocks
@@ -534,6 +542,14 @@ def _range_cache(kind="full"):
     return KVCacheConfig(num_blocks=1000, kv_cache_tensors=[], kv_cache_groups=groups)
 
 
+def _range_loads(connector: MultiConnector):
+    loads = []
+    for child in connector.sub_connectors:
+        assert isinstance(child, RangeTransport)
+        loads.append(child.loads)
+    return loads
+
+
 def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDULER):
     return MultiConnector(_range_config(options, policy), role, _range_cache())
 
@@ -551,7 +567,23 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 64}, {"endpoint": 96}],
             0,
             96,
-            [KVLoadRange(0, 64, False), KVLoadRange(64, 96)],
+            [KVLoadRange(0, 64), KVLoadRange(64, 96)],
+        ),
+        (
+            [{"endpoint": 16}, {"endpoint": 64, "alignment": 32}, {"endpoint": 96}],
+            0,
+            96,
+            [KVLoadRange(0, 16), 0, KVLoadRange(16, 96)],
+        ),
+        (
+            [
+                {"endpoint": 48, "range": False},
+                {"endpoint": 64, "alignment": 64},
+                {"endpoint": 128},
+            ],
+            0,
+            128,
+            [48, 0, KVLoadRange(48, 128)],
         ),
         ([{"endpoint": 64}, {"endpoint": 96}], 0, 0, [0, 0]),
         (
@@ -564,7 +596,7 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 60}, {"endpoint": 96}],
             0,
             96,
-            [KVLoadRange(0, 48, False), KVLoadRange(48, 96)],
+            [KVLoadRange(0, 48), KVLoadRange(48, 96)],
         ),
         ([{"endpoint": 60, "range": False}, {"endpoint": 96}], 0, 96, [0, 96]),
         ([{"endpoint": 64, "async": False}, {"endpoint": 96}], 0, 96, [0, 96]),
@@ -573,13 +605,13 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 60, "alignment": 24}, {"endpoint": 96, "alignment": 4}],
             0,
             96,
-            [KVLoadRange(0, 48, False), KVLoadRange(48, 96)],
+            [KVLoadRange(0, 48), KVLoadRange(48, 96)],
         ),
         (
             [{"endpoint": 48, "alignment": 64}, {"endpoint": 80}, {"endpoint": 112}],
             16,
             96,
-            [0, KVLoadRange(16, 80, False), KVLoadRange(80, 112)],
+            [0, KVLoadRange(16, 80), KVLoadRange(80, 112)],
         ),
         (
             [{"endpoint": 48, "alignment": 64}, {"endpoint": 80, "alignment": 64}],
@@ -591,7 +623,7 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 64, "range": False}, {"endpoint": 96}, {"endpoint": 128}],
             0,
             128,
-            [64, KVLoadRange(64, 96, False), KVLoadRange(96, 128)],
+            [64, KVLoadRange(64, 96), KVLoadRange(96, 128)],
         ),
         (
             [
@@ -621,7 +653,7 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 64}, {"endpoint": 96}],
             0,
             80,
-            [KVLoadRange(0, 64, False), KVLoadRange(64, 80)],
+            [KVLoadRange(0, 64), KVLoadRange(64, 80)],
         ),
         ([{"endpoint": 64}, {"endpoint": 96}], 0, 64, [KVLoadRange(0, 64), 0]),
         ([{"endpoint": 64}, {"endpoint": 96}], 0, 32, [KVLoadRange(0, 32), 0]),
@@ -635,14 +667,51 @@ def test_range_assignments(options, local, adopted, expected):
     assert matched == max(o["endpoint"] for o in options) - local
     blocks = KVCacheBlocks(([],))
     connector.update_state_after_alloc(request, blocks, adopted)
-    assert [c.loads for c in connector.sub_connectors] == [[e] for e in expected]
+    assert _range_loads(connector) == [[e] for e in expected]
     # A later no-load update must not repeat a transfer or discard replay state.
     connector.update_state_after_alloc(request, blocks, 0)
-    assert [c.loads for c in connector.sub_connectors] == [[e, 0] for e in expected]
+    assert _range_loads(connector) == [[e, 0] for e in expected]
     if adopted:
         assert connector.get_external_cache_hit_sources(request, adopted) == {
             CacheHitSource.DISK: adopted
         }
+
+
+@pytest.mark.cpu_test
+def test_step_scoped_match_is_polled_again_before_alloc():
+    connector = _range_connector(
+        [
+            {"lookup_responses": [64, 0], "stable_lookup": False},
+            {"lookup_responses": [None, 96]},
+        ]
+    )
+    request = create_request(num_tokens=160)
+    assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    connector.update_state_after_alloc(request, KVCacheBlocks(([],)), 96)
+    assert [c.lookups for c in connector.sub_connectors] == [[0, 0], [0, 0]]
+    assert _range_loads(connector) == [[0], [96]]
+
+
+@pytest.mark.cpu_test
+def test_shortened_window_fallback_preserves_async_source_on_tie():
+    connector = MultiConnector(
+        _range_config(
+            [
+                {"endpoint": 48, "windows": {"96": [1]}},
+                {"endpoint": 96, "async": False, "range": False},
+                {"endpoint": 96},
+            ]
+        ),
+        KVConnectorRole.SCHEDULER,
+        _range_cache("bounded"),
+    )
+    request = create_request(num_tokens=160)
+    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
+    assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 80) == (0,)
+    connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 80)
+    assert _range_loads(connector) == [[0], [0], [80]]
+    assert connector._load_plans[request.request_id].is_async
 
 
 @pytest.mark.cpu_test
@@ -672,10 +741,8 @@ def test_range_lookup_retains_completed_sources(ready_first, first_hit):
         [0] if i == ready_first else [0, 0] for i in range(2)
     ]
     connector.update_state_after_alloc(request, KVCacheBlocks(([],)), 96)
-    assert [c.loads for c in connector.sub_connectors] == (
-        [[KVLoadRange(0, 64, False)], [KVLoadRange(64, 96)]]
-        if first_hit
-        else [[0], [96]]
+    assert _range_loads(connector) == (
+        [[KVLoadRange(0, 64)], [KVLoadRange(64, 96)]] if first_hit else [[0], [96]]
     )
 
 
@@ -743,21 +810,26 @@ def test_recurrent_load_uses_single_source(multi_layer, range_capable):
     cache = KVCacheConfig(
         num_blocks=0,
         kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["mamba", "mamba2"] if multi_layer else ["mamba"], spec)],
+        kv_cache_groups=[
+            make_kv_cache_group(["mamba", "mamba2"] if multi_layer else ["mamba"], spec)
+        ],
     )
     config = _range_config([{"endpoint": 64, "range": range_capable}, {"endpoint": 96}])
     connector = MultiConnector(config, KVConnectorRole.SCHEDULER, cache)
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
     connector.update_state_after_alloc(request, KVCacheBlocks(([],)), 96)
-    assert [c.loads for c in connector.sub_connectors] == [[0], [96]]
+    assert _range_loads(connector) == [[0], [96]]
 
 
 @pytest.mark.cpu_test
 def test_range_hybrid_block_alignment():
     cache = _range_cache("swa")
     cache.kv_cache_groups[0] = make_kv_cache_group(
-        ["full"], AttentionSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        ["full"],
+        AttentionSpec(
+            block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+        ),
     )
     connector = MultiConnector(
         _range_config([{"endpoint": 384}, {"endpoint": 512, "groups": [0, 1]}]),
@@ -767,8 +839,8 @@ def test_range_hybrid_block_alignment():
     request = create_request(num_tokens=600)
     assert connector.get_num_new_matched_tokens(request, 0) == (512, True)
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 512)
-    assert [c.loads for c in connector.sub_connectors] == [
-        [KVLoadRange(0, 256, False)],
+    assert _range_loads(connector) == [
+        [KVLoadRange(0, 256)],
         [KVLoadRange(256, 512, window_group_ids=(1,), window_end_token=512)],
     ]
 
@@ -789,7 +861,7 @@ def test_legacy_window_loader_cannot_race_terminal_source(groups):
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 96)
-    assert [c.loads for c in connector.sub_connectors] == [[0], [96]]
+    assert _range_loads(connector) == [[0], [96]]
 
 
 @pytest.mark.parametrize("policy", [None, "range_aware"])
@@ -835,6 +907,7 @@ def test_range_scheduler_replay(policy, is_async, kind, endpoint, window_loaded)
     assert new.num_computed_tokens == expected
     assert new.replay_start == (expected if kind == "bounded" and not restores else 0)
     assert output.num_scheduled_tokens[request.request_id] == 160 - expected
+    assert scheduler.connector is not None
     assert scheduler.connector.get_external_cache_hit_sources(request, adopted) == {
         CacheHitSource.DISK: adopted
     }
@@ -858,7 +931,7 @@ def test_truncation_reselects_window_before_allocation(adopted):
     )
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), adopted)
     assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
-    loads = [c.loads[0] for c in connector.sub_connectors]
+    loads = [loads[0] for loads in _range_loads(connector)]
     owner = 0 if adopted <= 64 else 1
     assert loads[owner].window_group_ids == (1,)
     assert loads[owner].window_end_token == adopted
@@ -885,7 +958,7 @@ def test_window_owner_is_independent_of_prefix_ranges(owner, kind):
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 96)
-    loads = [c.loads[0] for c in connector.sub_connectors]
+    loads = [loads[0] for loads in _range_loads(connector)]
     if owner is None or owner == "sync_only":
         assert loads == [0, 96, 0]
         assert connector.get_loaded_kv_cache_group_ids(request) == (0,)
@@ -932,7 +1005,8 @@ def test_scheduler_uses_window_only_source_without_replay(is_async):
     assert new.num_computed_tokens == 128
     assert new.replay_start == 0
     assert output.num_scheduled_tokens[request.request_id] == 32
-    assert scheduler.connector.sub_connectors[2].loads[0] == KVLoadRange(
+    assert isinstance(scheduler.connector, MultiConnector)
+    assert _range_loads(scheduler.connector)[2][0] == KVLoadRange(
         128, 128, window_group_ids=(1,), window_end_token=128
     )
 
@@ -948,8 +1022,9 @@ def test_window_missing_at_shortened_endpoint_falls_back_before_allocation():
     connector.get_num_new_matched_tokens(request, 0)
     assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
     assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 80) == (0,)
+    assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 96) == (0, 1)
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 80)
-    assert [c.loads for c in connector.sub_connectors] == [[0], [80]]
+    assert _range_loads(connector) == [[0], [80]]
 
 
 @pytest.mark.parametrize("adopted", [32, 64, 80])
@@ -983,6 +1058,7 @@ def test_mooncake_window_hit_is_not_shortened_by_compute_budget(token_budget):
     )
     scheduler = create_scheduler(config, kv_cache_config=_range_cache("bounded"))
     request = create_request(num_tokens=97, do_remote_prefill=True)
+    assert request.kv_transfer_params is not None
     request.kv_transfer_params.update(
         remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
     )
@@ -991,6 +1067,7 @@ def test_mooncake_window_hit_is_not_shortened_by_compute_budget(token_budget):
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert request.num_computed_tokens == 96
     assert request.request_id not in output.num_scheduled_tokens
+    assert scheduler.connector is not None
     assert scheduler.connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
 
 
@@ -1074,7 +1151,11 @@ def test_failed_load_with_persistent_hit_makes_progress(
     assert request.status == RequestStatus.RUNNING
     retained_tokens = 0 if failed_block is None else failed_block * 16
     assert output.num_scheduled_tokens[request.request_id] == 160 - retained_tokens
-    assert [c.lookups for c in scheduler.connector.sub_connectors] == [[0], [0]]
+    assert request.has_failed_kv_load
+    expected_lookups = [0] if retained_tokens else [0, 0]
+    assert [c.lookups for c in scheduler.connector.sub_connectors] == [
+        expected_lookups
+    ] * 2
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     # Reuse the ID but not the prompt: local APC must not hide a stale failure flag.
     next_request = create_request(request_id=99123, num_tokens=160, common_prefix_len=1)
@@ -2081,6 +2162,7 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "supports_checkpoint",
         "checkpoint_prepare",
         "checkpoint_restore",
+        "supports_cross_step_lookup",
         "supports_load_range",
         "load_range_alignment",
         "update_state_after_alloc_for_range",

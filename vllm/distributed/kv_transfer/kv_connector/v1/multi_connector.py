@@ -192,7 +192,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     - Load KV from the first connector that advertises available tokens.
     - Save to all connectors.
 
-    With ``load_policy=range_aware``, ordered connectors may load contiguous,
+    With `load_policy=range_aware`, ordered connectors may load contiguous,
     non-overlapping ranges of the same prefix.
     """
 
@@ -645,6 +645,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not self._range_load:
             child = self._connectors[self._requests_to_connector[request.request_id]]
             return child.get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
+        return self._resolve_plan_for_prefix(request, end_token).loaded_group_ids
+
+    def _resolve_plan_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> RequestLoadPlan:
         plan = self._load_plans[request.request_id]
         start = plan.assignments[0].load_range.start_token
         if end_token != start + plan.num_tokens:
@@ -654,7 +659,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     load_range=KVLoadRange(
                         a.load_range.start_token,
                         min(a.load_range.end_token, end_token),
-                        a.load_range.end_token >= end_token,
                     ),
                 )
                 for a in plan.assignments
@@ -669,20 +673,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 plan.load_modes,
                 validate_windows=True,
             )
-            self._load_plans[request.request_id] = plan
-        return plan.loaded_group_ids
+        return plan
 
     def _assign_windows(
         self, request: "Request", plan: RequestLoadPlan
     ) -> RequestLoadPlan | None:
         groups = self._kv_cache_config.kv_cache_groups
         full = {
-            i for i, g in enumerate(groups) if issubclass(g.manager_cls, FullAttentionManager)
+            i
+            for i, g in enumerate(groups)
+            if issubclass(g.manager_cls, FullAttentionManager)
         }
         windows = set(range(len(groups))) - full
         if any(
-            not issubclass(groups[i].manager_cls, SlidingWindowManager)
-            for i in windows
+            not issubclass(groups[i].manager_cls, SlidingWindowManager) for i in windows
         ):
             return None
         if any(
@@ -809,15 +813,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 lookup.matches[i] = (toks, load_async)
 
         if len(lookup.matches) != len(self._connectors):
+            for i, c in enumerate(self._connectors):
+                if not c.supports_cross_step_lookup:
+                    lookup.matches.pop(i, None)
             return (None, False)
         matches = [lookup.matches[i] for i in range(len(self._connectors))]
         del self._pending_lookups[req_id]
 
         covered = num_computed_tokens
         ranges: dict[int, KVLoadRange] = {}
-        for i, ((toks, load_async), connector) in enumerate(
-            zip(matches, self._connectors)
-        ):
+        for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
             endpoint = num_computed_tokens + toks
             if endpoint <= covered:
                 continue
@@ -834,17 +839,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     )
                 if covered % alignment:
                     aligned_covered = covered // alignment * alignment
-                    if not previous.supports_load_range:
-                        return self._select_single_load(
-                            request, matches, num_computed_tokens
-                        )
                     previous_range = ranges[previous_connector]
-                    if aligned_covered <= previous_range.start_token:
-                        break
+                    if (
+                        not previous.supports_load_range
+                        or aligned_covered <= previous_range.start_token
+                    ):
+                        continue
                     ranges[previous_connector] = KVLoadRange(
                         previous_range.start_token,
                         aligned_covered,
-                        is_terminal=False,
                     )
                     covered = aligned_covered
             elif (
@@ -852,19 +855,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 and covered % self._effective_load_range_alignment(connector)
             ):
                 continue
-            ranges[i] = KVLoadRange(covered, endpoint, is_terminal=False)
+            ranges[i] = KVLoadRange(covered, endpoint)
             covered = endpoint
 
         if not ranges:
             return self._select_single_load(request, matches, num_computed_tokens)
 
         terminal_connector = next(reversed(ranges))
-        terminal_range = ranges[terminal_connector]
-        ranges[terminal_connector] = KVLoadRange(
-            terminal_range.start_token,
-            terminal_range.end_token,
-            is_terminal=True,
-        )
 
         if len(ranges) == 1 and all(
             issubclass(g.manager_cls, FullAttentionManager)
@@ -889,7 +886,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 for i, load_range in ranges.items()
             ),
             is_async=bool(async_loads),
-            fallback_index=max(range(len(matches)), key=lambda i: matches[i][0]),
+            fallback_index=terminal_connector,
             load_modes=tuple(is_async for _, is_async in matches),
         )
         plan = self._assign_windows(request, prefix_plan)
@@ -947,10 +944,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if self._range_load:
             if num_external_tokens > 0:
                 start = self._load_plans[req_id].assignments[0].load_range.start_token
-                self.get_loaded_kv_cache_group_ids_for_prefix(
+                plan = self._resolve_plan_for_prefix(
                     request, start + num_external_tokens
                 )
-                plan = self._load_plans[req_id]
+                self._load_plans[req_id] = plan
                 if plan.is_async:
                     self._async_load_connectors_to_send[req_id] = plan.connector_indices
                 assignments = {a.connector_index: a for a in plan.assignments}

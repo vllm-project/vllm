@@ -95,7 +95,6 @@ class KVLoadRange:
 
     start_token: int
     end_token: int
-    is_terminal: bool = True
     window_group_ids: tuple[int, ...] = ()
     window_end_token: int | None = None
 
@@ -723,6 +722,11 @@ class KVConnectorBase_V1(ABC):
         pass
 
     @property
+    def supports_cross_step_lookup(self) -> bool:
+        """Whether a completed lookup remains usable after the scheduler step."""
+        return False
+
+    @property
     def supports_load_range(self) -> bool:
         """Whether this connector accepts an explicitly assigned load range.
 
@@ -736,7 +740,7 @@ class KVConnectorBase_V1(ABC):
         """Additional positive alignment for inter-source boundaries.
 
         MultiConnector combines this value with the scheduler block size and
-        the neighboring connector's requirement. ``None`` adds no constraint.
+        the neighboring connector's requirement. `None` adds no constraint.
         """
         return None
 
@@ -748,17 +752,17 @@ class KVConnectorBase_V1(ABC):
     ) -> None:
         """Load an absolute token range into the request's allocated blocks.
 
-        ``blocks`` is the request's complete allocated block table, not a view
-        sliced to ``load_range``. Implementations must locate each KV group's
+        `blocks` is the request's complete allocated block table, not a view
+        sliced to `load_range`. Implementations must locate each KV group's
         destination blocks from the absolute token offsets. The token range
         loads full-attention groups only. Restore only the SWA groups named in
-        ``window_group_ids``, each with its full window at ``window_end_token``.
+        `window_group_ids`, each with its full window at `window_end_token`.
         An empty token range can carry a window-only load. Recurrent state is
         not composable through this API. The scheduler may shorten the lookup's
         prefix before assigning ranges. A later
-        ``update_state_after_alloc(request, blocks, 0)`` is allowed and must
+        `update_state_after_alloc(request, blocks, 0)` is allowed and must
         remain a no-load operation. Load failures follow the
-        ``get_block_ids_with_load_errors`` contract.
+        `get_block_ids_with_load_errors` contract.
         """
         raise NotImplementedError
 

@@ -249,6 +249,7 @@ class Request:
         self._block_hasher: Callable[[Request], list[BlockHash]] | None = block_hasher
         self.update_block_hashes()
 
+        self.has_failed_kv_load = False
         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
 
         # Used for streaming
@@ -366,7 +367,7 @@ class Request:
     def skip_reading_external_kv(self) -> bool:
         # KV connector hits are not bounded by prefix_cache_hit_limit, so a
         # bounded request reuses only the local prefix cache.
-        return self.prefix_cache_hit_limit is not None
+        return self.prefix_cache_hit_limit is not None or self.has_failed_kv_load
 
     def get_prefix_cache_hit_limit(self) -> int | None:
         """Number of leading tokens that may be read from the prefix cache:
