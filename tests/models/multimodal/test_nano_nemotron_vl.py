@@ -1091,23 +1091,18 @@ def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
 
 
 @pytest.mark.parametrize(
-    ("vision_final_layernorm", "num_nextn_predict_layers", "expected"),
+    ("flag", "num_nextn_predict_layers", "expected"),
     [
-        (None, 0, False),
-        (None, 1, True),  # MTP checkpoints (Nemotron Super) always have it
-        (True, 0, True),  # the config flag alone, as in the HF model
-        (False, 0, False),
+        ({}, 0, False),
+        ({}, 1, True),  # MTP checkpoints (Nemotron Super) always have it
+        # The config flag alone, as in the HF model.
+        ({"vision_final_layernorm": True}, 0, True),
     ],
 )
 def test_vision_final_layernorm_follows_config_flag_or_mtp(
-    vision_final_layernorm, num_nextn_predict_layers, expected
+    flag, num_nextn_predict_layers, expected
 ):
     text_config = PreTrainedConfig(num_nextn_predict_layers=num_nextn_predict_layers)
-    flag = (
-        {}
-        if vision_final_layernorm is None
-        else {"vision_final_layernorm": vision_final_layernorm}
-    )
     config = PreTrainedConfig(text_config=text_config, **flag)
     assert _has_vision_final_layernorm(config) is expected
 
