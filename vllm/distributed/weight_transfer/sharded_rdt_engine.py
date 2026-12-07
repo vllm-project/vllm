@@ -12,6 +12,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,7 @@ from vllm.distributed.weight_transfer.sharded_rdt_common import (
     validate_int,
 )
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -517,12 +519,15 @@ class ShardedRDTWeightTransferEngine(
         self._slot_bytes = slot = max((b.nbytes for b in buckets), default=0)
         if not slot:
             return
-        # NIXL cannot register what expandable segments hand out: UCX's ROCm
-        # transports only take plain HSA pointers, so a VMM pointer reads as
-        # host memory and `rocm_cpy` fails with `NIXL_ERR_BACKEND`. The
-        # extensible KV cache turns them on for the rest of the process once it
-        # caps the allocator, which is before this engine plans.
-        with non_expandable_allocations():
+        # UCX's ROCm transports do not support `expandable_segments:True` yet,
+        # they only take plain HSA pointers, so a VMM pointer reads as host
+        # memory and `rocm_cpy` fails with `NIXL_ERR_BACKEND`.
+        # TODO: drop it once https://github.com/openucx/ucx/pull/12140 is released.
+        with (
+            non_expandable_allocations()
+            if current_platform.is_rocm()
+            else nullcontext()
+        ):
             arena = torch.empty(
                 self._num_buffers * slot, dtype=torch.uint8, device=self.device
             )

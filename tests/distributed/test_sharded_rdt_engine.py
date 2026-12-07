@@ -393,22 +393,27 @@ def test_rows_round_down_to_whole_rows_within_the_cap():
     assert engine_mod._rows(piece, 64) == [piece]
 
 
-def test_receive_arena_is_allocated_with_expandable_segments_off(monkeypatch):
+@pytest.mark.parametrize(("is_rocm", "entered"), [(True, [True]), (False, [])])
+def test_receive_arena_is_allocated_with_expandable_segments_off_on_rocm(
+    monkeypatch, is_rocm, entered
+):
     """NIXL cannot register the VMM memory expandable segments hand out on
     ROCm (see #69994), so `_pin_arena` allocates the arena it registers through
-    `non_expandable_allocations`."""
-    entered = []
+    `non_expandable_allocations` there, and leaves the allocator alone
+    elsewhere."""
+    seen = []
 
     @contextmanager
     def spy():
-        entered.append(True)
+        seen.append(True)
         yield
 
     monkeypatch.setattr(engine_mod, "non_expandable_allocations", spy)
+    monkeypatch.setattr(engine_mod.current_platform, "is_rocm", lambda: is_rocm)
     fleet = _toy_fleet(monkeypatch, buffer_bytes=48, num_buffers=3)
-    assert not entered
+    assert not seen
     fleet.sync(_checkpoint(_TOY_SHAPES, seed=1), 1)
-    assert entered == [True]
+    assert seen == entered
     fleet.engine.shutdown()
 
 
