@@ -155,20 +155,21 @@ def sync_cudagraph_and_dp_padding(
                     num_active_loras=num_active_loras,
                     num_ubatches=num_ubatches,
                 )
-                if 2 * int(num_tokens_across_dp.min()) < ubatch_desc.num_tokens:
-                    # If one rank has an empty second microbatch, run without
-                    # CUDA graphs.
+                if (
+                    ubatch_desc.cg_mode == CUDAGraphMode.NONE
+                    or 2 * int(num_tokens_across_dp.min()) < ubatch_desc.num_tokens
+                ):
+                    # If no graph matches or one rank has an empty second
+                    # microbatch, run eager with this rank's own requests.
                     ubatch_desc = None
             if ubatch_desc is None:
                 ubatch_desc = BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.NONE,
                     num_tokens=ubatch_num_tokens,
                     num_reqs=num_reqs,
+                    num_active_loras=desired_batch_desc.num_active_loras,
                     num_ubatches=num_ubatches,
                 )
-            elif ubatch_desc.cg_mode == CUDAGraphMode.NONE:
-                # Eager microbatches need shared token padding and local requests.
-                ubatch_desc = replace(ubatch_desc, num_reqs=num_reqs)
             # Refresh the token count to include CUDA graph padding.
             ubatch_num_tokens = ubatch_desc.num_tokens
             return ubatch_desc, DPSyncState(
@@ -188,7 +189,7 @@ def sync_cudagraph_and_dp_padding(
             "cudagraph_manager should only be None during profile run, "
             "where synced_cg_mode must be NONE across all DP ranks"
         )
-        # Every rank needs the same graph mode and token padding for EP.
+        # Every rank needs the same token padding for EP.
         # PIECEWISE descriptors still have no request padding.
         # num_active_loras is per-rank and doesn't need cross-rank agreement.
         synced_desc = cudagraph_manager.dispatch(
