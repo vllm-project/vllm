@@ -272,6 +272,7 @@ async def _check_lora_slots_dp_ep(model_path, paths, *, preload=True):
             data_parallel_size=dp,
             enable_expert_parallel=dp > 1,
             all2all_backend="allgather_reducescatter",
+            attention_config={"backend": "TRITON_ATTN"},
             kernel_config={
                 "moe_backend": "triton",
                 "enable_flashinfer_autotune": False,
@@ -444,9 +445,112 @@ async def _check_lora_slots_dp_ep(model_path, paths, *, preload=True):
 
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "on-demand"])
 @multi_gpu_test(num_gpus=2)
-def test_lora_slots_dp2_ep(tmp_path, preload):
+def test_lora_slots_dp2_ep(tmp_path, preload, monkeypatch):
     """Different DP request histories must preserve remote expert LoRA identity."""
     import asyncio
 
+    # The DP2 run batches differently from the DP1 reference.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+
     model_path, paths = _make_moe_lora_checkpoint(tmp_path)
     asyncio.run(_check_lora_slots_dp_ep(model_path, paths, preload=preload))
+
+
+class _FakeLoRAScheduler:
+    def __init__(self, usage):
+        self.usage = usage
+        self.rejected: list[str] = []
+        self.allowed: set[int] | None = None
+
+    def get_lora_usage(self):
+        return [u for u in self.usage if u.request_id not in self.rejected]
+
+    def finish_requests(self, request_ids, status):
+        self.rejected.extend(request_ids)
+
+    def set_allowed_loras(self, adapter_ids):
+        self.allowed = adapter_ids
+
+
+def _lora_usage(request_id, lora_id, path, arrival, load_inplace=False):
+    from vllm.lora.dp_manager import LoRAUsage
+    from vllm.lora.request import LoRARequest
+
+    request = LoRARequest(f"l{lora_id}", lora_id, path, load_inplace=load_inplace)
+    return LoRAUsage(request, False, True, 0, arrival, request_id, 0)
+
+
+def _single_rank_coordinator(usage, sleeping=False):
+    """A DP coordinator whose all-gather sees only this rank."""
+    import queue
+
+    from vllm.v1.engine.lora import DPLoRACoordinator
+
+    rpcs: list[str] = []
+
+    def collective_rpc(method, args=()):
+        rpcs.append(method)
+        return [None]
+
+    engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(lora_config=SimpleNamespace(max_loras=2)),
+        dp_size=1,
+        scheduler=_FakeLoRAScheduler(usage),
+        model_executor=SimpleNamespace(
+            is_sleeping=sleeping, collective_rpc=collective_rpc
+        ),
+        _send_finish_outputs_to_client=lambda *args, **kwargs: None,
+        engines_running=False,
+        current_wave=0,
+        output_queue=queue.Queue(),
+    )
+
+    class SingleRankCoordinator(DPLoRACoordinator):
+        def _gather(self, value):
+            return [value]
+
+    return SingleRankCoordinator(engine), engine, rpcs
+
+
+def test_dp_lora_rejects_conflicting_identities():
+    """The earliest identity owns a LoRA ID; later identities and in-place
+    reloads fail every request that uses them."""
+    coordinator, engine, _ = _single_rank_coordinator(
+        [
+            _lora_usage("a", 1, "/a", 0.0),
+            _lora_usage("b1", 1, "/b", 1.0),
+            _lora_usage("b2", 1, "/b", 2.0),
+            _lora_usage("c", 2, "/c", 3.0, load_inplace=True),
+        ]
+    )
+    coordinator.synchronize()
+
+    assert sorted(engine.scheduler.rejected) == ["b1", "b2", "c"]
+    assert engine.scheduler.allowed == {1}
+    assert [s.request.lora_path for s in coordinator.state.slots if s] == ["/a"]
+
+
+def test_dp_lora_sleep_defers_slot_changes():
+    """Asleep ranks must not write LoRA buffers; waiting requests resume
+    after wake-up instead of failing."""
+    import msgspec
+
+    from vllm.lora.request import LoRARequest
+
+    coordinator, engine, rpcs = _single_rank_coordinator(
+        [_lora_usage("a", 1, "/a", 0.0)], sleeping=True
+    )
+    added = coordinator.update(
+        "op", "add", msgspec.msgpack.encode(LoRARequest("l2", 2, "/x"))
+    )
+    coordinator.synchronize()
+
+    with pytest.raises(ValueError, match="asleep"):
+        added.result(timeout=0)
+    assert engine.scheduler.allowed == set()
+    assert engine.scheduler.rejected == []
+    assert rpcs == []
+
+    engine.model_executor.is_sleeping = False
+    coordinator.synchronize()
+    assert engine.scheduler.allowed == {1}

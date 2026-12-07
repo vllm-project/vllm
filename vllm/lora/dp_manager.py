@@ -12,7 +12,14 @@ class LoRASlot(msgspec.Struct):
     generation: int
 
 
-def adapter_identity(request: LoRARequest) -> tuple[int, str, bool]:
+AdapterIdentity = tuple[int, str, bool]
+UsageKey = tuple[int, float, str]
+
+# The API server maps errors containing this to HTTP 409.
+LORA_IN_USE = "a LoRA with unfinished requests"
+
+
+def adapter_identity(request: LoRARequest) -> AdapterIdentity:
     return request.lora_int_id, request.lora_path, request.is_3d_lora_weight
 
 
@@ -88,7 +95,7 @@ class DPLoRASlots:
             adapter_id = request.lora_int_id
             if request.load_inplace:
                 if adapter_id in referenced:
-                    raise ValueError("Cannot replace a LoRA with unfinished requests")
+                    raise ValueError(f"Cannot replace {LORA_IN_USE}")
                 if request.is_3d_lora_weight:
                     raise ValueError("DP LoRA synchronization requires 2D adapters")
                 self.generation += 1
@@ -104,7 +111,7 @@ class DPLoRASlots:
         adapter_id = msgspec.msgpack.decode(payload, type=int)
         if kind == "remove":
             if adapter_id in referenced:
-                raise ValueError("Cannot remove a LoRA with unfinished requests")
+                raise ValueError(f"Cannot remove {LORA_IN_USE}")
             existed = adapter_id in self.adapters
             self.adapters.pop(adapter_id, None)
             self.pinned.discard(adapter_id)
@@ -132,3 +139,12 @@ class LoRAUsage(msgspec.Struct):
     arrival_time: float
     request_id: str
     client_index: int
+
+
+class LoRAAdapterUsage(msgspec.Struct):
+    """One rank's unfinished requests for one adapter identity."""
+
+    request: LoRARequest
+    running: bool
+    first_key: UsageKey
+    ready_key: UsageKey | None

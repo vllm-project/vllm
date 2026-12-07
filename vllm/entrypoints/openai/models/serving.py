@@ -21,6 +21,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import LORA_IN_USE
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -249,10 +250,13 @@ class OpenAIServingModels:
                         self.lora_requests[lora_name].lora_int_id
                     )
                 except Exception as exc:
+                    busy = LORA_IN_USE in str(exc)
                     return create_error_response(
                         message=str(exc),
-                        err_type="InternalServerError",
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                        err_type="Conflict" if busy else "InternalServerError",
+                        status_code=HTTPStatus.CONFLICT
+                        if busy
+                        else HTTPStatus.INTERNAL_SERVER_ERROR,
                     )
 
             # Keep the name registered if coordinated removal failed.

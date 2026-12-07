@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 import torch.distributed as dist
 
-from vllm.lora.dp_manager import DPLoRASlots, LoRAUsage, adapter_identity
+from vllm.lora.dp_manager import (
+    AdapterIdentity,
+    DPLoRASlots,
+    LoRAAdapterUsage,
+    LoRAUsage,
+    adapter_identity,
+)
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestError
 from vllm.v1.engine import EngineCoreOutputs, FinishReason
@@ -97,26 +103,65 @@ class DPLoRACoordinator:
                 RequestError(code="invalid_lora", message=message, retryable=False),
             )
 
+    def _local_usage(
+        self,
+    ) -> tuple[list[LoRAAdapterUsage], dict[AdapterIdentity, list[LoRAUsage]]]:
+        """Reduce local requests to one entry per adapter identity."""
+        entries: dict[AdapterIdentity, LoRAAdapterUsage] = {}
+        groups: dict[AdapterIdentity, list[LoRAUsage]] = {}
+        unsupported = []
+        for item in self.engine.scheduler.get_lora_usage():
+            if item.request.load_inplace:
+                unsupported.append(item)
+                continue
+            identity = adapter_identity(item.request)
+            groups.setdefault(identity, []).append(item)
+            key = (item.priority, item.arrival_time, item.request_id)
+            entry = entries.get(identity)
+            if entry is None:
+                entry = entries[identity] = LoRAAdapterUsage(
+                    item.request, False, key, None
+                )
+            entry.running |= item.running
+            if key < entry.first_key:
+                entry.request, entry.first_key = item.request, key
+            if item.ready and (entry.ready_key is None or key < entry.ready_key):
+                entry.ready_key = key
+        if unsupported:
+            self._reject(unsupported, "Use add_lora to replace adapters")
+        return list(entries.values()), groups
+
     def synchronize(self) -> None:
-        local = self.engine.scheduler.get_lora_usage()
+        local, groups = self._local_usage()
         commands = [
             (key, kind, payload) for key, (kind, payload, _) in self.pending.items()
         ]
-        gathered = self._gather((msgspec.msgpack.encode(local), commands))
+        gathered = self._gather(
+            (
+                msgspec.msgpack.encode(local),
+                commands,
+                self.engine.model_executor.is_sleeping,
+            )
+        )
+        # Slot commits write GPU buffers that sleep mode has released.
+        asleep = any(sleeping for _, _, sleeping in gathered)
         usage = [
             item
-            for packed, _ in gathered
-            for item in msgspec.msgpack.decode(packed, type=list[LoRAUsage])
+            for packed, _, _ in gathered
+            for item in msgspec.msgpack.decode(packed, type=list[LoRAAdapterUsage])
         ]
         referenced = {item.request.lora_int_id for item in usage}
         running = {item.request.lora_int_id for item in usage if item.running}
         operations = {}
-        for rank, (_, updates) in enumerate(gathered):
+        for rank, (_, updates, _) in enumerate(gathered):
             for key, kind, payload in updates:
                 operations[key] = kind, payload
                 self.seen.setdefault(key, set()).add(rank)
         for key, (kind, payload) in sorted(operations.items()):
             if key in self.results:
+                continue
+            if asleep:
+                self.results[key] = False, "Cannot update LoRA slots while asleep"
                 continue
             candidate = deepcopy(self.state)
             try:
@@ -126,41 +171,38 @@ class DPLoRACoordinator:
             except ValueError as exc:
                 self.results[key] = False, str(exc)
 
-        # Keep running adapters resident; admit waiting adapters in global FCFS order.
-        allowed = running | self.state.pinned
+        # The earliest valid identity owns an adapter ID; reject the others.
         requests: dict[int, LoRARequest] = {}
-        invalid = set()
-        for item in sorted(
-            usage, key=lambda u: (u.priority, u.arrival_time, u.request_id)
-        ):
+        invalid: set[AdapterIdentity] = set()
+        for item in sorted(usage, key=lambda u: u.first_key):
             request = item.request
-            adapter_id = request.lora_int_id
+            identity = adapter_identity(request)
             try:
                 self.state.validate(request)
-                if request.load_inplace:
-                    raise ValueError(
-                        "Use add_lora to replace adapters between requests"
-                    )
-                previous = requests.get(adapter_id)
-                if previous and adapter_identity(previous) != adapter_identity(request):
+                previous = requests.setdefault(request.lora_int_id, request)
+                if adapter_identity(previous) != identity:
                     raise ValueError("Conflicting adapter identity")
             except ValueError:
-                invalid.add(item.request_id)
-                continue
-            requests.setdefault(adapter_id, request)
-            if item.ready and (
-                adapter_id in allowed or len(allowed) < len(self.state.slots)
-            ):
-                allowed.add(adapter_id)
-        if invalid:
-            self._reject(
-                [item for item in local if item.request_id in invalid],
-                "Conflicting or unsupported LoRA request",
-            )
-        selected = [requests[i] for i in sorted(allowed) if i in requests]
+                invalid.add(identity)
+        if rejected := [item for i in invalid for item in groups.get(i, ())]:
+            self._reject(rejected, "Conflicting or unsupported LoRA request")
+
+        # Keep running adapters resident; admit waiting adapters in global FCFS order.
         resident = {
             slot.request.lora_int_id for slot in self.state.slots if slot is not None
         }
+        allowed = running | self.state.pinned
+        for item in sorted(
+            (u for u in usage if u.ready_key is not None), key=lambda u: u.ready_key
+        ):
+            adapter_id = item.request.lora_int_id
+            if (
+                adapter_identity(item.request) not in invalid
+                and (not asleep or adapter_id in resident)
+                and (adapter_id in allowed or len(allowed) < len(self.state.slots))
+            ):
+                allowed.add(adapter_id)
+        selected = [requests[i] for i in sorted(allowed) if i in requests]
         for request in selected:
             adapter_id = request.lora_int_id
             if adapter_id in resident:
@@ -171,7 +213,12 @@ class DPLoRACoordinator:
                 self._commit(candidate)
             except ValueError as exc:
                 self._reject(
-                    [item for item in local if item.request.lora_int_id == adapter_id],
+                    [
+                        item
+                        for identity, items in groups.items()
+                        if identity[0] == adapter_id
+                        for item in items
+                    ],
                     str(exc),
                 )
                 allowed.discard(adapter_id)
