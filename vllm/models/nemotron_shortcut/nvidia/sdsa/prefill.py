@@ -729,9 +729,10 @@ class SdsaPrefillPlan:
     """Tile layout for one scheduler step; `run` is called once per layer.
     `block_table` holds the planned requests' pages of PAGE tokens in order,
     which locate both the indexer's keys and the core's K/V. `core` is the
-    step's core attention for layers of `heads` heads. The step's query rows
-    are its `first_row` decode rows, then the tiles' rows; `query_slots` maps
-    the step's query tokens to them."""
+    step's core attention for layers of `heads` heads. Each layer writes its
+    queries' mask rows for the union core to `mask`, where its core reads
+    them. The step's query rows are its `first_row` decode rows, then the
+    tiles' rows; `query_slots` maps the step's query tokens to them."""
 
     def __init__(
         self,
@@ -742,12 +743,14 @@ class SdsaPrefillPlan:
         seq_lens: torch.Tensor,
         block_table: torch.Tensor,
         sample_offsets: torch.Tensor,
+        mask: torch.Tensor,
         heads: int,
         config: SdsaConfig,
         kv_cache_dtype: str = "auto",
     ) -> None:
         num_requests = len(query_lens)
         self.block_table = block_table
+        self.mask = mask
         self.config = config
         self.query_lens, self.context_lens = query_lens, context_lens
         device = block_table.device
@@ -861,7 +864,6 @@ class SdsaPrefillPlan:
         *,
         out: torch.Tensor,
         valid_counts: torch.Tensor,
-        mask: torch.Tensor,
         topk_workspace: torch.Tensor,
         logical_topk: torch.Tensor | None = None,
     ) -> None:
@@ -872,7 +874,7 @@ class SdsaPrefillPlan:
         that holds queries is, in order, a batch b of FA4: its queries start at
         batch_starts[b], its union of the rows' keys is unions[b] (core cache
         slots, carved from `out`; size in valid_counts[b]), and each query's
-        bitmask over that union is its row of the plan's mask (group_union_masks).
+        bitmask over that union is its row of `mask` (group_union_masks).
         Group g is batch group_batches[g], -1 if it holds no queries. The
         per-token cores take no masks: a token's union is its Top-K keys'
         slots (key positions if keep_positions), in Top-K order, -1 last.
@@ -905,11 +907,10 @@ class SdsaPrefillPlan:
             self.group_batches = async_tensor_h2d(batches, device, torch.int32)
             first_queries = np.r_[0, np.cumsum(sizes[used])]
             self.batch_starts = async_tensor_h2d(first_queries, device, torch.int32)
-            columns = min(32 * mask.shape[1], group * self.config.top_k)
+            columns = min(32 * self.mask.shape[1], group * self.config.top_k)
             if self.core != "union":  # each token's slots fill its row of `out`
                 columns = self.config.top_k
             self.unions = out.flatten()[: used.sum() * columns].view(-1, columns)
-            self.mask = mask
             # Each rank's selections: its tiles' groups' unions and their
             # queries' mask rows.
             unions = np.r_[0, np.cumsum(used.reshape(num_tiles, -1).sum(1))]
@@ -997,7 +998,7 @@ class SdsaPrefillPlan:
         tp = get_tp_group()
         if tp.world_size > 1:  # every rank's unions, their sizes and mask rows
             width = min(self.unions.shape[1], 128 * tiles.key_tiles)
-            words = min(mask.shape[1], 4 * tiles.key_tiles)
+            words = min(self.mask.shape[1], 4 * tiles.key_tiles)
             rank = tp.rank_in_group
             unions, queries = (
                 slice(sum(sizes[:rank]), sum(sizes[: rank + 1]))

@@ -279,8 +279,8 @@ class SdsaFixture:
     def selected_positions(self, rows: int) -> torch.Tensor:
         """Each row's selected keys as positions in its request, -1 last. A
         decode row's are in topk_indices; a prefill row's are its group's union
-        of cache slots, filtered by its row of the plan's mask (union core), or
-        its own slots (token and FA4 cores). The buffers are then poisoned."""
+        of cache slots, filtered by its mask row (union core), or its own slots
+        (token and FA4 cores). The buffers are then poisoned."""
         layer, indexer = self.layer, self.metadata[self.names[0]]
         selected = torch.full((rows, self.sdsa.top_k), -1, device="cuda")
         decodes = indexer.num_decodes * indexer.decode_rows
@@ -299,7 +299,7 @@ class SdsaFixture:
             positions = self.position_of_slot[slots].masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             selected[decodes + query] = positions.masked_fill(positions == 2**40, -1)
-        for buffer in (layer.topk_indices, layer.valid_counts, layer.mask):
+        for buffer in (layer.topk_indices, layer.valid_counts, self.builders[0].mask):
             buffer.fill_(-0x5A5A5A5B)
         return selected
 
@@ -330,9 +330,9 @@ def test_sdsa_matches_reference(
 
 @torch.inference_mode()
 def test_mtp_head_attends_with_its_own_union_masks(workspace_init) -> None:
-    """An MTP head allocates its own SDSA buffers but takes the main model's
-    prefill plan. With the union core, it must attend with its own mask rows,
-    not the rows of the main model's layer that ran before it."""
+    """An MTP head takes the main model's prefill plan. With the union core,
+    it must attend with the mask rows of its own selections, not those of the
+    main model's layer that ran before it."""
     config = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="union")
     spec = SHAPES[2]  # prefill_over_cached_keys: each row selects 512 of its keys
     # 32 heads: groups of 4 rows, whose mask rows differ between the layers.
@@ -683,7 +683,7 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
     ):
         layer(*inputs)
     logical = layer.topk_indices[: sum(query_lens)].clone()
-    buffers = (layer.topk_indices, layer.valid_counts, layer.mask)
+    buffers = (layer.topk_indices, layer.valid_counts, fixture.builders[0].mask)
     snapshots = [buffer.clone() for buffer in buffers]
     selected = fixture.selected_positions(sum(query_lens))
     for buffer, snapshot in zip(buffers, snapshots):
