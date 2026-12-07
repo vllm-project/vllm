@@ -14,7 +14,7 @@ use tower::Service as _;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
 use vllm_llm::{GenerateOutputStreamExt as _, Llm as _};
 use vllm_remote_llm::GrpcLlm;
-use vllm_text::TextRequest;
+use vllm_text::{TextRequest, TextRequestProcessor};
 
 use super::*;
 use crate::config::ApiServerOptions;
