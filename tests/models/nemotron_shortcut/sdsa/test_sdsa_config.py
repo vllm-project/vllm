@@ -31,12 +31,15 @@ FP16_PROJ = LinearBase(16, 128, bias=False, params_dtype=torch.float16, disable_
 def test_sdsa_config_comes_from_the_model_config() -> None:
     """K is index_topk and the sdsa_* fields set the rest, "auto" when the
     config does not have them, as checkpoints' configs do not. An "auto" k cache
-    dtype follows the KV cache dtype, NVFP4 or else BF16; a set one wins."""
+    dtype follows the KV cache dtype (FP8 or NVFP4, else BF16); a set one wins."""
     config = TextConfig(index_topk=512, sdsa_prefill_core="token")
     expected = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="token")
     assert get_sdsa_config(config, "auto", BF16_PROJ) == expected
     config = TextConfig(index_topk=2048)
     assert get_sdsa_config(config, "nvfp4", BF16_PROJ).indexer_dtype == "nvfp4"
+    assert get_sdsa_config(config, "fp8_e4m3", BF16_PROJ).indexer_dtype == "fp8"
+    config = TextConfig(index_topk=2048, sdsa_indexer_dtype="fp8")
+    assert get_sdsa_config(config, "auto", BF16_PROJ).indexer_dtype == "fp8"
     config = TextConfig(index_topk=2048, sdsa_indexer_dtype="bf16")
     assert get_sdsa_config(config, "nvfp4", BF16_PROJ).indexer_dtype == "bf16"
 

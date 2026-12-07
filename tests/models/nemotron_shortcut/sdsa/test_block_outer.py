@@ -224,8 +224,7 @@ def test_mtp_indexer_cache_follows_its_own_kv_cache():
     hook = NemotronShortcutForCausalLM.get_packed_hybrid_block_size
     fields = dict(cache_dtype="nvfp4", draft_cache_dtype="fp8")
     config = vllm_config(**fields, indexer_cache_dtype="auto")
-    with pytest.raises(ValueError, match="no FP8 keys"):
-        hook(config, CORE_BYTES, 1 << 20, 64)
+    auto = hook(config, CORE_BYTES, 1 << 20, 64)
     block = {
         dtype: hook(
             vllm_config(
@@ -235,8 +234,9 @@ def test_mtp_indexer_cache_follows_its_own_kv_cache():
             1 << 20,
             64,
         )
-        for dtype in ("bf16", "nvfp4")
+        for dtype in ("bf16", "fp8", "nvfp4")
     }
-    # The head's BF16 keys take 256 B per token, not NVFP4's 72, so fewer fit.
+    # The head uses 256, 128 or 72 bytes per key, respectively.
+    assert auto is not None and auto == block["fp8"]
     assert block["bf16"] is not None and block["nvfp4"] is not None
-    assert block["bf16"] < block["nvfp4"]
+    assert block["bf16"] < auto < block["nvfp4"]
