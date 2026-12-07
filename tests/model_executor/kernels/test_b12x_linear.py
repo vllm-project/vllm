@@ -1111,6 +1111,43 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(
         kernel.apply_weights(layer, x.float())
 
 
+@pytest.mark.parametrize("unbacked", [False, True])
+def test_b12x_nvfp4_w4a16_compiles_with_dynamic_token_count(monkeypatch, unbacked):
+    """The capacity check must not branch on the token count in traced code."""
+    import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
+
+    weight = torch.randn(48, 128, dtype=torch.bfloat16)
+    api = types.SimpleNamespace(
+        mm=lambda source, packed, *, plan, required_mode: source @ packed.T
+    )
+    monkeypatch.setattr(b12x_mod, "_import_b12x_blockscaled", lambda: api)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.empty((48, 64), dtype=torch.uint8), requires_grad=False
+    )
+    layer.b12x_nvfp4_packed_weight = weight
+    layer.b12x_nvfp4_plan = object()
+    layer.b12x_nvfp4_plan_query = types.SimpleNamespace(num_tokens=64)
+    kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
+
+    # Same torch.compile call and dynamic-dim marking as vLLM's compiled models.
+    compiled = torch.compile(
+        lambda x: kernel.apply_weights(layer, x),
+        fullgraph=True,
+        dynamic=False,
+        backend="eager",
+        options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+    )
+    x = torch.randn(64, 128, dtype=torch.bfloat16)
+    if unbacked:
+        torch._dynamo.decorators.mark_unbacked(x, 0, hint_override=x.size(0))
+    else:
+        torch._dynamo.mark_dynamic(x, 0)
+    torch.testing.assert_close(compiled(x), x @ weight.T)
+    with pytest.raises(ValueError, match="capacity"):
+        kernel.apply_weights(layer, torch.zeros(65, 128, dtype=torch.bfloat16))
+
+
 def _nvfp4_w4a16_layer(n, k):
     """A random NVFP4 W4A16 layer and its decoded fp32 weight."""
     torch.manual_seed(17)
@@ -1140,9 +1177,9 @@ def test_b12x_nvfp4_w4a16_does_not_prepare_after_first_call(
 ) -> None:
     """Every serving token count is planned at load time.
 
-    A b12x preparation evicts programs no prepared plan retains, including
-    routed-MoE kernels compiled earlier in the same forward, which then fails
-    CUDA graph capture. Only the first (profile run) call may prepare.
+    Only the first (profile run) call may prepare. On GB10, NVFP4 W4A16
+    Nemotron-3.5-Bolt crashed after CUDA graph capture when a call prepared
+    a new row count.
     """
     supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
     if not supported:

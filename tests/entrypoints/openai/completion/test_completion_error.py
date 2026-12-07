@@ -112,8 +112,6 @@ def _build_serving_completion(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     return OpenAIServingCompletion(
         engine,
@@ -486,8 +484,6 @@ def _build_online_renderer_for_completion(
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
 
@@ -756,8 +752,6 @@ def _build_serving_render(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)
@@ -1460,4 +1454,16 @@ def test_non_numeric_logprobs_rejected(field_name):
             prompt="Test prompt",
             max_tokens=10,
             **{field_name: "2"},
+        )
+
+
+@pytest.mark.parametrize("field_name", ["prompt_logprobs", "logprobs"])
+@pytest.mark.parametrize("value", [1.5, -0.5, True, False])
+def test_non_integer_logprobs_rejected(field_name, value):
+    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+        CompletionRequest(
+            model=MODEL_NAME,
+            prompt="Test prompt",
+            max_tokens=10,
+            **{field_name: value},
         )
