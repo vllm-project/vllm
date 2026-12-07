@@ -26,6 +26,9 @@ from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import envs
 from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    kv_connector_may_load_foreign_kv,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector,
     mooncake_utils,
@@ -637,6 +640,25 @@ def test_basic_interface():
         ],
     ):
         assert block_id == block.block_id
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "may_load_foreign_kv"),
+    [
+        (None, True),
+        ({"canonical_kv": True}, False),
+        # Only a JSON true opts in; a string is not parsed.
+        ({"canonical_kv": "false"}, True),
+    ],
+)
+def test_canonical_kv_is_opt_in(extra_config, may_load_foreign_kv):
+    """Backends keep foreign-KV-unsafe fast paths only when the operator opts in."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config=extra_config,
+    )
+    assert kv_connector_may_load_foreign_kv(vllm_config) is may_load_foreign_kv
 
 
 def test_prompt_less_than_block_size():
@@ -2772,20 +2794,24 @@ def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
     assert "region counts" in count_err
 
 
+# A nonzero tail is the ROCm page padding of the shared allocation; it must not
+# change the registered layout, or P and D ranks can disagree on it.
+@pytest.mark.parametrize("tail", [0, 512])
 @pytest.mark.parametrize(
     ("num_groups", "expected_group_index"),
     [(1, 0), (2, _SHARED_REGION_GROUP_ID)],
 )
 def test_register_kv_caches_collapses_shared_mla_storage(
-    num_groups, expected_group_index
+    num_groups, expected_group_index, tail
 ):
     """Shared backing collapses to one packed region; two groups mark it -1."""
     num_blocks = 4
-    packed_row = 256
+    packed_row = 1024
     with mooncake_register_worker(
         _make_packed_mla_kv_cache_config(num_blocks, num_groups=num_groups)
     ) as (worker, reg):
-        backing = torch.zeros((num_blocks, packed_row), dtype=torch.uint8)
+        raw = torch.zeros(num_blocks * packed_row + tail, dtype=torch.uint8)
+        backing = raw[: num_blocks * packed_row].view(num_blocks, packed_row)
         worker.register_kv_caches(
             {
                 "model.layers.0.mla_attn": backing,

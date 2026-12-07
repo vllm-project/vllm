@@ -25,7 +25,7 @@ use crate::utils::{
     strip_billing_header_line,
 };
 
-pub(super) fn prepare_messages_request(
+pub(in crate::routes) fn prepare_messages_request(
     body: MessagesRequest,
     model: &LoraModelResolution,
     mut request_context: ResolvedRequestContext,
