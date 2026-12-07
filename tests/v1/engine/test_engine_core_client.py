@@ -5,6 +5,7 @@ import asyncio
 import importlib
 import inspect
 import os
+import random
 import signal
 import time
 import uuid
@@ -466,42 +467,110 @@ def test_dplb_prefill_tokens_multi_client_in_transit():
     """With multiple API servers, another server's single running request must
     not cancel this client's unreflected long prompt after a snapshot rebind,
     while already-reflected global load must not double-count local tokens."""
-    lb = PrefillTokenDPLB(client_count=8)
+    lb = PrefillTokenDPLB(client_count=8, rng=random.Random(0))
     engines = [bytes([0, 0]), bytes([1, 0])]
     inflight: Counter[bytes] = Counter()
 
     # Dispatch a 64K prompt from this server to engine 1.
     req1 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 64_000)
     counts = [[0, 1, 0.1, 16_000], [0, 0, 0.0, 0]]
-    idx = lb.select_engine_index(counts, engines, inflight, 0, req1)
-    assert idx == 1
+    assert lb._token_score(counts[0], engines[0], 0) == 16_000.0
+    assert lb._token_score(counts[1], engines[1], 0) == 0.0
     inflight[engines[1]] += 1
     lb.on_request_dispatched(engines[1], req1)
 
     # Snapshot rebinds: engine 1 shows another server's 1 running decode req
     # ([0, 1, 0.1, 0]) and does not yet reflect our 64K prompt.
     rebound = [[0, 1, 0.1, 16_000], [0, 1, 0.1, 0]]
-    req2 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[2] * 32_000)
-    assert lb.select_engine_index(rebound, engines, inflight, 0, req2) == 0
+    assert lb._token_score(rebound[0], engines[0], inflight[engines[0]]) == 16_000.0
+    assert lb._token_score(rebound[1], engines[1], inflight[engines[1]]) == 64_000.0
 
     # Once all 8 servers' requests are reflected (waiting+running == 8),
     # our inflight=1 is accounted for and must not be double-counted even
     # after an additional optimistic pick on the same snapshot entry.
     full_snap = [[0, 8, 0.2, 260_000], [0, 8, 0.2, 256_000]]
+    assert lb._token_score(full_snap[1], engines[1], inflight[engines[1]]) == 256_000.0
     req3 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[3] * 10_000)
-    assert lb.select_engine_index(full_snap, engines, inflight, 0, req3) == 1
-    inflight[engines[1]] += 1
-    lb.on_request_dispatched(engines[1], req3)
-    # Engine 1 now sits at 266K optimistically; raise engine 0 to 270K so any
-    # accidental double-count of req1 (64K) would push engine 1 to 330K.
-    full_snap[0][3] = 270_000
-    req4 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[4] * 1_000)
-    assert lb.select_engine_index(full_snap, engines, inflight, 0, req4) == 1
+    chosen = lb.select_engine_index(full_snap, engines, inflight, 0, req3)
+    inflight[engines[chosen]] += 1
+    lb.on_request_dispatched(engines[chosen], req3)
+    # Neither engine may double-count req1's 64K tokens after the optimistic bump.
+    expected_eng1 = 266_000.0 if chosen == 1 else 256_000.0
+    assert lb._token_score(full_snap[1], engines[1], inflight[engines[1]]) == (
+        expected_eng1
+    )
 
     # Removing engine 1 drops its tracked in-transit tokens.
     lb.on_engines_removed([engines[1]])
     after_remove = [[0, 1, 0.1, 16_000], [0, 1, 0.1, 0]]
-    assert lb.select_engine_index(after_remove, engines, inflight, 0, req4) == 1
+    assert lb._token_score(after_remove[1], engines[1], inflight[engines[1]]) == 0.0
+
+
+def test_dplb_prefill_tokens_multi_client_soft_argmin_anti_herding():
+    """With multiple API servers, Boltzmann soft-argmin spreads picks across
+    similarly loaded ranks instead of herding onto one rank, avoids heavily
+    loaded or KV-pressured ranks, and preserves deterministic argmin for exact
+    ties and single-client deployments."""
+    engines = [bytes([i, 0]) for i in range(4)]
+    inflight: Counter[bytes] = Counter()
+    req = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 4_000)
+
+    # 8 independent API servers seeing the same snapshot with 3 near-tied light
+    # ranks and 1 overloaded rank must spread across the light ranks.
+    counts_spread: Counter[int] = Counter()
+    for trial in range(40):
+        lb = PrefillTokenDPLB(
+            client_count=8,
+            max_num_batched_tokens=8192,
+            rng=random.Random(trial),
+        )
+        snap = [
+            [0, 1, 0.1, 20_000],
+            [0, 1, 0.1, 22_000],
+            [0, 1, 0.1, 24_000],
+            [0, 4, 0.2, 200_000],
+        ]
+        counts_spread[lb.select_engine_index(snap, engines, inflight, 0, req)] += 1
+    assert len({r for r in (0, 1, 2) if counts_spread[r] > 0}) == 3
+    assert counts_spread[3] == 0
+
+    # Exact token ties (decode-only or equal backlog) fall back to req_score
+    # deterministically even with client_count > 1.
+    two_engines = engines[:2]
+    for seed in range(20):
+        lb = PrefillTokenDPLB(
+            client_count=8,
+            max_num_batched_tokens=8192,
+            rng=random.Random(seed),
+        )
+        dec_snap = [[0, 10, 0.2, 0], [0, 2, 0.2, 0]]
+        assert lb.select_engine_index(dec_snap, two_engines, inflight, 0, req) == 1
+        tie_snap = [[0, 5, 0.2, 64_000], [0, 1, 0.2, 64_000]]
+        assert lb.select_engine_index(tie_snap, two_engines, inflight, 0, req) == 1
+
+    # Single API server stays strictly deterministic even on a 1-token gap.
+    for seed in range(20):
+        lb_single = PrefillTokenDPLB(
+            client_count=1,
+            max_num_batched_tokens=8192,
+            rng=random.Random(seed),
+        )
+        near_snap = [[0, 1, 0.1, 20_000], [0, 1, 0.1, 20_001]]
+        assert (
+            lb_single.select_engine_index(near_snap, two_engines, inflight, 0, req) == 0
+        )
+
+    # Multi-client KV-pressure penalty (80K vs 20K) avoids the pressured rank.
+    kv_picks: Counter[int] = Counter()
+    for seed in range(40):
+        lb_kv = PrefillTokenDPLB(
+            client_count=8,
+            max_num_batched_tokens=8192,
+            rng=random.Random(seed),
+        )
+        kv_snap = [[2, 1, 1.0, 20_000], [0, 1, 0.2, 20_000]]
+        kv_picks[lb_kv.select_engine_index(kv_snap, two_engines, inflight, 0, req)] += 1
+    assert kv_picks[1] >= 36
 
 
 def test_dplb_prefill_tokens_kv_pressure_and_decode_tiebreak():
