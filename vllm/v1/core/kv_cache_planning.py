@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -783,9 +784,7 @@ def _get_packed_kv_cache_groups(
         page_size_layers: dict[int, list[str]] = defaultdict(list)
         for layer_name, layer_config in bucket.items():
             page_size_layers[layer_config.spec.page_size_bytes].append(layer_name)
-        # Only 1:1 patterns (one layer of each page size per repeat) are
-        # supported; counts sharing a gcd > 1 (e.g. 2:1) could in principle
-        # repeat too, but such buckets are emitted whole instead.
+        # Only 1:1 patterns contribute to the common repeat size.
         balanced = len(set(map(len, page_size_layers.values()))) == 1
         bucketed.append((bucket_group, page_size_layers, balanced))
 
@@ -828,11 +827,10 @@ def _get_packed_kv_cache_groups(
             cdiv(len(names), n) * page for page, names in page_size_layers.items()
         )
 
-    # State buckets with a single page size can split down to one layer per
-    # group. Mixed-page buckets use the repeat pattern for grouping.
-    def can_split_state_bucket(spec: KVCacheGroup, num_page_sizes: int) -> bool:
-        if num_page_sizes != 1:
-            return False
+    # Bytes a block must hold however the state buckets end up split: mamba,
+    # circular-buffer and unsplit sliding-window buckets can go down to one
+    # state per group, every other bucket's split is fixed by the repeat pattern.
+    def is_state_bucket(spec: KVCacheGroup) -> bool:
         if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):
             return True
         return repeats_per_group is None and issubclass(
@@ -844,7 +842,7 @@ def _get_packed_kv_cache_groups(
             widest_group_bytes(
                 page_size_layers,
                 len(spec.kv_cache_specs)
-                if can_split_state_bucket(spec, len(page_size_layers))
+                if is_state_bucket(spec)
                 else num_groups_for(page_size_layers, balanced),
             )
             for spec, page_size_layers, balanced in bucketed
@@ -857,8 +855,8 @@ def _get_packed_kv_cache_groups(
         num_groups = num_groups_for(page_size_layers, balanced)
         # Cap a state group at the states a block already fits rather than let
         # it widen the block.
-        if anchor_bytes and can_split_state_bucket(spec, len(page_size_layers)):
-            (state_page,) = page_size_layers
+        if anchor_bytes and is_state_bucket(spec):
+            state_page = next(iter(spec.kv_cache_specs.values())).page_size_bytes
             states_per_block = max(anchor_bytes // state_page, 1)
             num_groups = max(
                 num_groups, cdiv(len(spec.kv_cache_specs), states_per_block)
@@ -867,10 +865,14 @@ def _get_packed_kv_cache_groups(
             groups.append(spec)
             continue
 
-        pattern_repeats = list(zip(*page_size_layers.values(), strict=True))
+        pattern_repeats = list(zip_longest(*page_size_layers.values()))
+        num_groups = min(num_groups, len(pattern_repeats))
         for i in range(num_groups):
             group_layer_names = [
-                name for repeat in pattern_repeats[i::num_groups] for name in repeat
+                name
+                for repeat in pattern_repeats[i::num_groups]
+                for name in repeat
+                if name is not None
             ]
             groups.append(
                 KVCacheGroup.from_layers(
