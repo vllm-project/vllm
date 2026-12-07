@@ -515,10 +515,29 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
-      "csrc/fused_qknorm_rope_cache_kernel.cu"
-      "csrc/attention/dsa/topk/bounded_radix_topk_k512.cu"
-      "csrc/attention/dsa/topk/bounded_radix_topk_k1024.cu"
-      "csrc/attention/dsa/topk/bounded_radix_topk_k2048.cu")
+      "csrc/fused_qknorm_rope_cache_kernel.cu")
+    set(_BOUNDED_TOPK_HDR
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/dsa/topk/bounded_radix_topk.h")
+    set_property(DIRECTORY APPEND PROPERTY
+      CMAKE_CONFIGURE_DEPENDS "${_BOUNDED_TOPK_HDR}")
+    file(READ "${_BOUNDED_TOPK_HDR}" _BOUNDED_TOPK_HDR_CONTENT)
+    string(REGEX MATCHALL "VLLM_BOUNDED_TOPK_VARIANT\\([ \t]*[0-9]+[ \t]*\\)"
+      _BOUNDED_TOPK_VARIANT_MATCHES "${_BOUNDED_TOPK_HDR_CONTENT}")
+    if(NOT _BOUNDED_TOPK_VARIANT_MATCHES)
+      message(FATAL_ERROR
+        "No VLLM_BOUNDED_TOPK_VARIANT entries found in ${_BOUNDED_TOPK_HDR}")
+    endif()
+    foreach(_variant_match IN LISTS _BOUNDED_TOPK_VARIANT_MATCHES)
+      string(REGEX REPLACE
+        "VLLM_BOUNDED_TOPK_VARIANT\\([ \t]*([0-9]+)[ \t]*\\)" "\\1"
+        _topk_val "${_variant_match}")
+      set(_bounded_cu
+        "${CMAKE_CURRENT_BINARY_DIR}/bounded_radix_topk_gen/bounded_radix_topk_k${_topk_val}.cu")
+      file(CONFIGURE OUTPUT "${_bounded_cu}" CONTENT
+        "// Auto-generated from bounded_radix_topk.h\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/dsa/topk/bounded_radix_topk.cuh\"\nVLLM_DEFINE_BOUNDED_RADIX_TOPK(${_topk_val});\n"
+        NEWLINE_STYLE LF)
+      list(APPEND VLLM_STABLE_EXT_SRC "${_bounded_cu}")
+    endforeach()
     # CUDA-only: the tanh.approx inline PTX does not hipify.
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/mamba/gdn_prefill_conv.cu")

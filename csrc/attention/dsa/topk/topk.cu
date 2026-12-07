@@ -48,11 +48,23 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
       "bfloat16 persistent_topk requires at least ", kMinBf16Smem / 1024,
       " KiB shared memory");
 
+  if (num_rows == 0) return;
+
+  // Non-unit column strides (permitted for FP32) cannot use unit-stride
+  // sampled, FilteredTopK, bounded radix, or persistent kernels on any GPU
+  // (including >=128 KiB SMEM devices like H100/B200); route directly to the
+  // stride-aware generic decoder.
+  if (logits.stride(1) != 1) {
+    const int64_t next_n = lengths.dim() == 2 ? lengths.size(1) : 1;
+    top_k_per_row_decode(logits, next_n, lengths, output, num_rows,
+                         logits.stride(0), logits.stride(1), TopK);
+    return;
+  }
+
   // Allow static fallback storage in addition to the 128 KiB dynamic buffer.
 #ifdef USE_ROCM
   // On gfx950 one workgroup per row beats the multi-CTA kernel at nearly
   // every batch size and length, and needs no workspace reset.
-  if (num_rows == 0) return;
   const bool use_sampled = true;
 #else
   const bool use_sampled =
@@ -60,9 +72,6 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
       max_seq_len >= vllm::sampled_topk::kMinSampledLength<TopK>;
 #endif
 #ifndef USE_ROCM
-  // bounded_radix_topk scans contiguous columns (stride(1) == 1). Non-unit
-  // column-strided FP32 views stay on the generic fallback path.
-  const bool is_col_contiguous = (logits.stride(1) == 1);
   const uint32_t bounded_max_cols = static_cast<uint32_t>(
       std::min<int64_t>(std::max<int64_t>(max_seq_len, 0), logits.size(1)));
   // For tiny batches of long rows (>= 64K) that fit inside a single multi-CTA
@@ -72,9 +81,8 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
   // 65K-139K on 188-SM RTX PRO 6000). Once rows exceed one wave, multi-CTA
   // serializes and 1-CTA-per-row bounded radix wins decisively (1.3x-7.2x).
   bool prefer_multi_cta = false;
-  if (is_col_contiguous && max_smem_per_block < 128 * 1024 &&
-      max_smem_per_block >= 48 * 1024 && num_rows > 0 && num_rows <= 8 &&
-      bounded_max_cols >= 65536 && stride >= 65536) {
+  if (max_smem_per_block < 128 * 1024 && max_smem_per_block >= 48 * 1024 &&
+      num_rows <= 8 && bounded_max_cols >= 65536 && stride >= 65536) {
     const int cap_smem =
         (num_rows <= 4)
             ? std::min(max_smem_per_block, static_cast<int>(P::kSmemMedium))
@@ -109,7 +117,7 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     STD_TORCH_CHECK(status == cudaSuccess,
                     "FilteredTopK failed: ", cudaGetErrorString(status));
 #ifndef USE_ROCM
-  } else if (is_col_contiguous && max_smem_per_block < 128 * 1024 &&
+  } else if (max_smem_per_block < 128 * 1024 &&
              max_smem_per_block >= 48 * 1024 && !prefer_multi_cta) {
     vllm::bounded_radix_topk::launch_bounded_radix_topk<TopK, InT>(
         input, lengths.const_data_ptr<int32_t>(),
@@ -213,7 +221,7 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     if (needs_cooperative && total_ctas > hw_resident_cap) {
       if (max_smem_per_block < 128 * 1024) {
 #ifndef USE_ROCM
-        if (is_col_contiguous && max_smem_per_block >= 48 * 1024) {
+        if (max_smem_per_block >= 48 * 1024) {
           vllm::bounded_radix_topk::launch_bounded_radix_topk<TopK, InT>(
               input, lengths.const_data_ptr<int32_t>(),
               output.mutable_data_ptr<int32_t>(), num_rows, stride,

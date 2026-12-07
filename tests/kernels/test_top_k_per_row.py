@@ -3310,19 +3310,35 @@ def test_persistent_topk_bounded_low_smem_variants(
 @pytest.mark.parametrize("top_k", [512, 2048])
 @torch.inference_mode()
 def test_persistent_topk_strided_fp32_fallback(top_k: int) -> None:
-    """Non-unit column-strided FP32 views must not hit unit-stride bounded radix."""
+    """Non-unit column-strided FP32 views must hit stride-aware decoding on any GPU."""
+    workspace = torch.empty(
+        (RADIX_TOPK_WORKSPACE_SIZE,), dtype=torch.uint8, device="cuda"
+    )
+
+    # 1) Small batch + huge row stride (cooperative overflow on any SMEM tier).
     vis = 65536
-    # Interleave increasing logical scores at even columns with +inf at odd columns;
-    # a unit-stride kernel would pick +inf indices instead of the top logical cols.
     storage = torch.full((2 * vis,), float("inf"), dtype=torch.float32, device="cuda")
     storage[0::2] = torch.arange(vis, dtype=torch.float32, device="cuda")
     logits = torch.as_strided(storage, size=(1, vis), stride=(1 << 28, 2))
     lengths = torch.tensor([vis], dtype=torch.int32, device="cuda")
     out = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
-    workspace = torch.empty(
-        (RADIX_TOPK_WORKSPACE_SIZE,), dtype=torch.uint8, device="cuda"
-    )
     torch.ops._C.persistent_topk(logits, lengths, out, workspace, top_k, vis)
     torch.accelerator.synchronize()
-    expected = set(range(vis - top_k, vis))
-    assert set(out[0].cpu().tolist()) == expected
+    assert set(out[0].cpu().tolist()) == set(range(vis - top_k, vis))
+
+    # 2) num_rows > 32 strided view (FilteredTopK path on >=128 KiB GPUs).
+    rows, cols = 40, 4096
+    storage2 = torch.full(
+        (rows, 2 * cols), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    storage2[:, 0::2] = torch.arange(
+        cols, dtype=torch.float32, device="cuda"
+    ).unsqueeze(0)
+    logits2 = storage2[:, ::2]  # shape (40, 4096), stride (8192, 2)
+    lengths2 = torch.full((rows,), cols, dtype=torch.int32, device="cuda")
+    out2 = torch.full((rows, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits2, lengths2, out2, workspace, top_k, cols)
+    torch.accelerator.synchronize()
+    expected2 = set(range(cols - top_k, cols))
+    for r in range(rows):
+        assert set(out2[r].cpu().tolist()) == expected2
