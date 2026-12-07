@@ -119,10 +119,10 @@ def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
     d_pad = _next_pow2(max(d, 16))
 
     Q = Q.contiguous().half()
-    # D_tensor is NOT copied — kernel reads from it directly
     if not D_tensor.is_contiguous():
         D_tensor = D_tensor.contiguous()
-    if D_tensor.dtype != torch.float16:
+    # The kernel casts each document tile to fp16 before the dot product.
+    if D_tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         D_tensor = D_tensor.half()
 
     doc_offsets = doc_offsets.to(torch.int32).contiguous()

@@ -229,6 +229,30 @@ def test_score_flash_matches_fp64_oracle():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_flash_maxsim_avoids_fp16_document_copy(dtype):
+    from vllm.v1.pool.flash_maxsim import flash_maxsim_rerank_direct
+
+    torch.manual_seed(0)
+    q = torch.randn(18, 96, device="cuda", dtype=dtype)
+    docs = torch.randn(2048, 96, device="cuda", dtype=dtype)
+    offsets = torch.arange(0, 2048, 256, device="cuda", dtype=torch.int32)
+    lengths = torch.full_like(offsets, 256)
+
+    expected = flash_maxsim_rerank_direct(q, docs.half(), offsets, lengths, 256)
+    # Warm up Triton autotuning before measuring temporary allocations.
+    flash_maxsim_rerank_direct(q, docs, offsets, lengths, 256)
+    torch.accelerator.synchronize()
+    torch.accelerator.reset_peak_memory_stats()
+    allocated = torch.accelerator.memory_allocated()
+    scores = flash_maxsim_rerank_direct(q, docs, offsets, lengths, 256)
+
+    peak = torch.accelerator.max_memory_allocated() - allocated
+    assert peak < docs.numel() * torch.float16.itemsize
+    torch.testing.assert_close(scores, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_score_multi_query_uses_reference_path():
     """Distinct queries per pair route to the reference scorer and agree
     with it exactly (no kernel dispatch for the N:N pattern)."""
