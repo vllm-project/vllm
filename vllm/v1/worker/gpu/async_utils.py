@@ -128,8 +128,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
-        activation_scores: torch.Tensor | None = None,
-        activation_cu_num_logits: torch.Tensor | None = None,
+        activation_scores: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -143,7 +142,6 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
         self.activation_scores = activation_scores
-        self.activation_cu_num_logits = activation_cu_num_logits
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -180,13 +178,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self.sampling_mask_tensors = (
                     sampler_output.sampling_mask_tensors.to_cpu_nonblocking()
                 )
-            self.activation_scores_np: np.ndarray | None = None
-            self.activation_cu_num_logits_np: np.ndarray | None = None
+            self.activation_scores_np: tuple[np.ndarray, np.ndarray] | None = None
             if activation_scores is not None:
-                assert activation_cu_num_logits is not None
-                self.activation_scores_np = async_copy_to_np(activation_scores)
-                self.activation_cu_num_logits_np = async_copy_to_np(
-                    activation_cu_num_logits
+                scores, cu_num_logits = activation_scores
+                self.activation_scores_np = (
+                    async_copy_to_np(scores),
+                    async_copy_to_np(cu_num_logits),
                 )
             self.prompt_logprobs_dict = {
                 k: v.to_cpu_nonblocking() if v is not None else None
@@ -241,9 +238,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
             )
 
         if self.activation_scores_np is not None:
-            assert self.activation_cu_num_logits_np is not None
             self.model_runner_output.activation_scores = ActivationScores(
-                self.activation_scores_np, self.activation_cu_num_logits_np
+                *self.activation_scores_np
             )
 
         if self.num_nans is not None:
