@@ -7,8 +7,7 @@ token. It reuses the GDN attention backend for its metadata and FlashInfer's
 GDP kernels: `gdp_prefill.chunk_gated_delta_product` for prefill and
 `cake_gdp.cake_gated_delta_product_mtp` for decode and speculative verify.
 Where it serves the layer's shapes, the MTP verify runs the CUDA recurrence of
-gdp_recur.py instead, with the two-slot speculative state of gdp_frv.py when
-the core provides that state.
+gdp_recur.py instead.
 """
 
 import functools
@@ -49,7 +48,6 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.nemotron_shortcut.nvidia import (
     gdp_front,
-    gdp_frv,
     gdp_pdl,
     gdp_prefill_fast,
     gdp_recur,
@@ -57,10 +55,6 @@ from vllm.models.nemotron_shortcut.nvidia import (
     gdp_splitgather,
     mixfork,
     resid_quant,
-)
-from vllm.models.nemotron_shortcut.nvidia.gdp_frv_align import (
-    FrvAlignReplay,
-    TwoSlotStateCopy,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2norm
 from vllm.models.nemotron_shortcut.nvidia.launch_replay import layout
@@ -383,18 +377,6 @@ def _gdp_checkpoint_split(
     return _GDP_SPLIT_CACHE[1]
 
 
-def two_slot_verify_supported(num_spec: int, recurrence: bool) -> bool:
-    """The verify keeps each window in two state slots (gdp_frv.py) when the
-    core has the two-slot speculative state, the CUDA recurrence serves the
-    layer and the window's records fit in a state slot."""
-    return (
-        TwoSlotStateCopy is not None
-        and recurrence
-        and num_spec >= 1
-        and gdp_frv.frv_supported(num_spec + 1)
-    )
-
-
 class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     """Gated DeltaProduct linear attention.
 
@@ -529,15 +511,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self.vllm_config = vllm_config
         gdp_series.set_chain_min()
         # The MTP verify's kernel: the CUDA recurrence where it serves this
-        # layer, else FlashInfer's. With the two-slot state the verify keeps
-        # each window in two state slots (a snapshot and update records) and
-        # the KV cache reserves one draft-state block per request; otherwise
-        # it stores a state per window token.
+        # layer, else FlashInfer's. The verify stores a state per window token.
         self._recurrence = self.num_spec > 0 and gdp_recur.supported(
             self.num_householder, self.key_head_dim, self.head_dim
-        )
-        self.use_two_slot_spec_state = two_slot_verify_supported(
-            self.num_spec, self._recurrence
         )
         if self._recurrence:
             # NVRTC builds the kernels now: module loading is not allowed during
@@ -545,15 +521,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             device = torch.device("cuda", torch.accelerator.current_device_index())
             try:
                 gdp_recur.precompile(self.num_spec + 1, device)
-                if self.use_two_slot_spec_state:
-                    gdp_frv.precompile(self.num_spec + 1, device)
             except Exception as e:
                 logger.warning_once(
                     "GDP MTP verify: the CUDA recurrence does not build here (%r); "
                     "FlashInfer's kernel runs it",
                     e,
                 )
-                self._recurrence = self.use_two_slot_spec_state = False
+                self._recurrence = False
         # With prefix caching, the prefill checkpoint is exported from inside
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
@@ -577,24 +551,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         return (
             self._single_pass
             and get_mamba_prefill_checkpoint_alignment(self.vllm_config) is not None
-        )
-
-    # Called by the core's two-slot speculative state on the first two-slot
-    # layer; with a core that lacks it (TwoSlotStateCopy is None) nothing does.
-    def make_two_slot_state_copy(  # unref: ignore[unused-method]
-        self,
-        layers: list[tuple[MambaBase, int]],
-        block_tables: list[torch.Tensor],
-        block_size: int,
-    ) -> FrvAlignReplay:
-        """The two-slot states' block-boundary copies for every GDP layer: the
-        accepted state rebuilt by replaying the records (gdp_frv_align.py)."""
-        return FrvAlignReplay.from_block_tables(
-            [layer.kv_cache[1] for layer, _ in layers],
-            [group for _, group in layers],
-            block_tables,
-            block_size,
-            self.num_spec + 1,
         )
 
     @property
@@ -963,17 +919,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         spec_indices = attn_metadata.spec_state_indices_tensor
         assert spec_indices is not None
         batch = attn_metadata.num_spec_decodes
-        # The two-slot state has two columns whatever the window.
-        width = (
-            self.num_spec + 1 if self.use_two_slot_spec_state else spec_indices.size(-1)
-        )
+        width = spec_indices.size(-1)
         mixed_vkq = self._spec_conv(
             attn_metadata, mixed_vkq, conv_weights, conv_state, batch, width
         )
-        if self.use_two_slot_spec_state:
-            return self._spec_two_slot(
-                attn_metadata, mixed_vkq, b, a, ssm_state, batch, width, out
-            )
         dst, slots, read = self._spec_slot_tables(
             attn_metadata, mixed_vkq.size(0), batch, width
         )
@@ -1014,96 +963,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         core_out = core_out.reshape(batch * width, self.num_heads, self.head_dim)
         return core_out if dst is None else core_out.index_select(0, dst)
-
-    def _spec_two_slot(
-        self,
-        attn_metadata: GDNAttentionMetadata,
-        mixed_vkq: torch.Tensor,
-        b: torch.Tensor,
-        a: torch.Tensor,
-        ssm_state: torch.Tensor,
-        batch: int,
-        width: int,
-        out: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """The verify on gdp_frv.py's kernel: the snapshot after token 0 into
-        spec column 0, the draft records into spec column 1, and the replay of
-        the previous window's accepted drafts first."""
-        dst, read, rec, npend = self._two_slot_tables(
-            attn_metadata, mixed_vkq.size(0), batch, width
-        )
-        if dst is not None:
-            mixed_vkq, b, a = (
-                _pad_spec_window(t, dst, batch * width) for t in (mixed_vkq, b, a)
-            )
-        value, key, query = self._split_heads(mixed_vkq, l2norm_qk=False)
-        logger.info_once(
-            "GDP MTP verify: CUDA recurrence kernel, two-slot state "
-            "(a snapshot and update records, exact replay)"
-        )
-        core_out = gdp_frv.gdp_frv_verify(
-            q=query.reshape(batch, width, self.num_groups, self.key_head_dim),
-            k=key.reshape(
-                batch, width, self.num_householder, self.num_groups, self.key_head_dim
-            ),
-            v=value.reshape(
-                batch, width, self.num_householder, self.num_heads, self.head_dim
-            ),
-            state=ssm_state,
-            read_idx=read,
-            rec_idx=rec,
-            npend=npend,
-            snap_idx=read,
-            A_log=self.A_log.float(),
-            a=a.reshape(batch, width, self.num_heads),
-            dt_bias=self.dt_bias.float(),
-            b=b.reshape(batch, width, self.num_householder, self.num_heads),
-            output=None
-            if out is None or dst is not None
-            else out.view(batch, width, self.num_heads, self.head_dim),
-        )
-        core_out = core_out.reshape(batch * width, self.num_heads, self.head_dim)
-        return core_out if dst is None else core_out.index_select(0, dst)
-
-    def _two_slot_tables(
-        self,
-        attn_metadata: GDNAttentionMetadata,
-        n_rows: int,
-        batch: int,
-        width: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(dst, read, rec, npend) of a two-slot verify: dst as in
-        _spec_slot_tables; read = spec column 0 (the snapshot slot, read and
-        rewritten), rec = spec column 1 (the record slot, read and rewritten;
-        taken unmasked, since a short window may still have records of the
-        previous window to replay), npend = num_accepted - 1 (the previous
-        window's accepted drafts). Built once per step and per capture."""
-        spec_indices = attn_metadata.spec_state_indices_tensor
-        num_accepted = attn_metadata.num_accepted_tokens
-        query_start_loc = attn_metadata.spec_query_start_loc
-        assert spec_indices is not None and num_accepted is not None
-        assert query_start_loc is not None
-        assert spec_indices.size(-1) >= 2, "the two-slot verify needs a record column"
-        cache_key = (n_rows, torch.cuda.is_current_stream_capturing())
-        cached = getattr(attn_metadata, "_gdp_two_slot_tables", None)
-        if cached is not None and cached[0] == cache_key:
-            return cached[1]
-        dst = None
-        if n_rows != batch * width:
-            dst = _spec_window_rows(query_start_loc, n_rows, batch, width)
-        # Fresh unit-stride rows: .contiguous() keeps a [1]-sized column view at
-        # stride 2 (a size-1 tensor counts as contiguous), which gdp_frv's index
-        # check rejects in batch-1 steps (warm-up / capture).
-        tab = torch.empty((2, batch), dtype=torch.int32, device=spec_indices.device)
-        tab.copy_(spec_indices[:batch, :2].t())
-        tab.masked_fill_(tab == NULL_BLOCK_ID, -1)
-        read, rec = tab[0], tab[1]
-        npend = torch.empty(batch, dtype=torch.int32, device=spec_indices.device)
-        npend.copy_(num_accepted[:batch]).sub_(1).clamp_(0, width - 1)
-        tables = (dst, read, rec, npend)
-        # Kept in the instance dict, as metadata_cached keeps its entries.
-        attn_metadata.__dict__["_gdp_two_slot_tables"] = (cache_key, tables)
-        return tables
 
     def _spec_slot_tables(
         self,

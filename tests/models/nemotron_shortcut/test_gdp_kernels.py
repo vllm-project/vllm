@@ -315,7 +315,7 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
         assert error <= 1.5 * cake_error, (error, cake_error)
 
     # A row's arithmetic does not depend on the tile (rows per CTA, rows per
-    # lane); the two-slot verify relies on it.
+    # lane).
     lanes = gdp_recur.cake_lanes(width)
     for config in {(16, 1, lanes), (32, 2, lanes), (64, 2 if lanes == 4 else 4, lanes)}:
         tile_out, tile_pool = run(gdp_recur.gdp_recur_mtp_cuda, config=config)
