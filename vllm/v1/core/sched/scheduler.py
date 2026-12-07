@@ -2814,7 +2814,6 @@ class Scheduler(SchedulerInterface):
             num_logprob_positions = None
             new_sampling_mask = None
             new_activation_scores = None
-            error = None
             new_token_ids = generated_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             kv_transfer_params = None
@@ -2891,13 +2890,10 @@ class Scheduler(SchedulerInterface):
                     )
                     # Never return tokens without their scores.
                     new_token_ids = []
+                    # No RequestError: that is for requests rejected before they ran.
                     request.status = RequestStatus.FINISHED_ERROR
                     request.resumable = False
                     stopped = True
-                    error = RequestError(
-                        code="activation_monitor_error",
-                        message="The activation monitor returned malformed scores",
-                    )
 
             routed_experts = None
             aux_objects = None
@@ -3006,7 +3002,6 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
-                        error=error,
                     )
                 )
             else:
