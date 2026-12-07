@@ -245,10 +245,9 @@ def _entry(meta: "ParamMeta", traced: Traced, targets: Targets) -> Entry:
         if name in traced.reasons:
             raise Fallback(traced.reasons[name])
         copies = traced.copies.get(name, ())
-        found = [_write(c, shape, meta.dtype, targets) for c in copies]
+        writes = [w for c in copies for w in _writes(c, shape, meta.dtype, targets)]
     except Fallback as e:
         return Entry(name, shape, meta.dtype, (full,), None, str(e))
-    writes = [w for w in found if w is not None]
     if not writes:  # another PP stage, a non-local expert, a tied alias
         return Entry(name, shape, meta.dtype, None, ())
     merged = merge_writes(writes)
@@ -256,10 +255,11 @@ def _entry(meta: "ParamMeta", traced: Traced, targets: Targets) -> Entry:
     return Entry(name, shape, meta.dtype, boxes, tuple(merged))
 
 
-def _write(
+def _writes(
     copy: Copy, shape: tuple[int, ...], dtype: torch.dtype, targets: Targets
-) -> Write | None:
-    """`copy` as a box and region; `None` if it copies nothing.
+) -> list[Write]:
+    """`copy` as boxes and regions: one, or one per repeat of a
+    `repeat_interleave`; none if it copies nothing.
 
     Raises:
         Fallback: it is not a copy of checkpoint elements.
@@ -287,7 +287,7 @@ def _write(
     if rel % size or target.byte_offset % size:
         raise Fallback("copies into a destination viewed with another element size")
     if 0 in copy.shape:
-        return None
+        return []
     geom = src._geom
     if tuple(geom.shape) != copy.shape:
         if geom.numel() != prod(copy.shape):
@@ -297,14 +297,53 @@ def _write(
         except RuntimeError:
             raise Fallback("copy_ with a reshape that is not a view") from None
     dims = list(zip(copy.shape, geom.stride(), copy.stride))
-    box, dst_shape, dst_stride = box_and_region(shape, geom.storage_offset(), dims)
-    return Write(
-        box,
-        target.module,
-        target.tensor,
-        Region(rel // size, dst_shape, dst_stride),
-        cast,
-    )
+    if src._rep is None:
+        parts = [box_and_region(shape, geom.storage_offset(), dims)]
+        return [
+            Write(box, target.module, target.tensor, Region(rel // size, *dst), cast)
+            for box, *dst in parts
+        ]
+    return [
+        Write(box, target.module, target.tensor, Region(rel // size + at, *dst), cast)
+        for box, at, *dst in _unrepeat(src._rep, shape, geom.storage_offset(), dims)
+    ]
+
+
+def _unrepeat(
+    rep: tuple[torch.Tensor, int, int],
+    shape: tuple[int, ...],
+    offset: int,
+    dims: list[tuple[int, int, int]],
+) -> list[tuple[Box, int, tuple[int, ...], tuple[int, ...]]]:
+    """(box, destination offset, shape, strides) of a copy from a view of
+    `repeat_interleave(r, d)` of `inner` (`rep`) at `offset` with `dims`:
+    one per residue mod r of the copied range of dim d, so each reads every
+    element of its box once."""
+    inner, d, r = rep
+    virtual = list(inner.shape)
+    virtual[d] *= r
+    box, dst_shape, dst_stride = box_and_region(tuple(virtual), offset, dims)
+    if len(dst_shape) != len(box):
+        raise Fallback("splits a dim of a repeat_interleave")
+    start, stop = box[d]
+    out = []
+    for k in range(min(r, stop - start)):
+        first = start + k  # virtual rows first, first + r, ... are inner rows
+        count = (stop - 1 - first) // r + 1  # first // r, first // r + 1, ...
+        sizes = [b - a for a, b in box]
+        sizes[d] = count
+        strides = list(dst_stride)
+        strides[d] *= r
+        index = tuple(
+            slice(first // r, first // r + count) if j == d else slice(a, b)
+            for j, (a, b) in enumerate(box)
+        )
+        with torch._C.DisableTorchFunctionSubclass():
+            part = inner[index]
+        sub = list(zip(sizes, part.stride(), strides))
+        src, *dst = box_and_region(shape, part.storage_offset(), sub)
+        out.append((src, k * dst_stride[d], *dst))
+    return out
 
 
 def _same_bits(a: torch.dtype, b: torch.dtype) -> bool:

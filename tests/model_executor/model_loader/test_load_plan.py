@@ -474,6 +474,7 @@ def _single(loader, shape=(4,), dtype=BF16, param_shape=None):
         (lambda p, w: p.__setitem__(True, w), "applies view"),
         (lambda p, w: p.copy_(w).mul_(2), "reads the destination"),  # composed
         (lambda p, w: p.copy_(w.expand(2, 4)[0]), "applies"),
+        (lambda p, w: p.copy_(w.view(2, 2).t().reshape_as(p)), "copies or reinterp"),
         (lambda p, w: torch.add(w, 0, out=p), "without Tensor.copy_ (add.out)"),
         (lambda p, w: (w.to("cpu").float().numpy(), p.copy_(w)), "reads tensor values"),
     ],
@@ -486,6 +487,7 @@ def _single(loader, shape=(4,), dtype=BF16, param_shape=None):
         "setitem-bool",
         "composed",
         "expand",
+        "reshape-copy",
         "out",
         "numpy",
     ],
@@ -613,8 +615,12 @@ def test_mirror_buffer_falls_back(loader, reason):
         (lambda p, w: p.__setitem__(1, w), (4,), (2, 4), 1),
         # one tensor into two shards, as Gemma-4's K=V layers load k_proj
         (lambda p, w: (p[0].copy_(w), p[1].copy_(w.detach())), (4,), (2, 4), 2),
+        (lambda p, w: p.copy_(w.view_as(p)), (6, 4), (2, 3, 4), 1),  # GDN conv1d
+        # per-block-row scales repeated per row (MXFP8 with 32x32 blocks), then
+        # sliced off a repeat boundary: one write per residue
+        (lambda p, w: p.copy_(w.repeat_interleave(2, 0)[1:5]), (3, 4), (4, 4), 2),
     ],
-    ids=["unflatten", "split", "contiguous", "setitem", "detach"],
+    ids=["unflatten", "split", "contiguous", "setitem", "detach", "view_as", "repeat"],
 )
 def test_view_ops_stay_direct(loader, shape, param_shape, writes):
     make, shapes = _single(loader, shape=shape, param_shape=param_shape)
