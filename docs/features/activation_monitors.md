@@ -181,5 +181,5 @@ Requests fail for `return_activation_scores` when the engine has no
 activation monitor, and on the token-in/token-out generate API.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
-speculative methods without aux hidden states (such as MTP and n-gram) are
-supported.
+speculative decoding with DFlash, EAGLE-3 or a method without aux hidden states
+(such as MTP and n-gram) are supported.
