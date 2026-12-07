@@ -30,8 +30,8 @@ pull_request_rules:
 - name: comment-pre-commit-failure
   description: Comment on PR when pre-commit check fails
   conditions:
-    - check-failure=pre-commit
-    - -check-cancelled=pre-commit
+    - check-failure=run / pre-commit
+    - -check-cancelled=run / pre-commit
     - -closed
     - -draft
     - or:
