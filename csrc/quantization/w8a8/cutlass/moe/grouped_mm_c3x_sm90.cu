@@ -6,6 +6,7 @@
 
 #include "cutlass/cutlass.h"
 #include "grouped_mm_c3x.cuh"
+#include "grouped_mm_swap_ab.hpp"
 
 using namespace cute;
 
@@ -141,13 +142,13 @@ void run_cutlass_moe_mm_sm90(torch::stable::Tensor& out_tensors,
   uint32_t const n = out_tensors.size(1);
   uint32_t const k = a_tensors.size(1);
 
-  // Use swap_ab for M <= 64 by default to reduce padding
+  // Swap-AB for small M (see grouped_mm_swap_ab.hpp) to reduce padding
   if (m <= 4) {
     cutlass_group_gemm_caller<Cutlass3xGemmM4>(
         out_tensors, a_tensors, b_tensors, a_scales, b_scales, expert_offsets,
         problem_sizes, a_strides, b_strides, c_strides, per_act_token,
         per_out_ch);
-  } else if (m <= 64) {
+  } else if (m <= SWAP_AB_THRESHOLD) {
     cutlass_group_gemm_caller<Cutlass3xGemmM64>(
         out_tensors, a_tensors, b_tensors, a_scales, b_scales, expert_offsets,
         problem_sizes, a_strides, b_strides, c_strides, per_act_token,

@@ -4,6 +4,7 @@
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -19,19 +20,40 @@ from vllm.platforms import current_platform
 _SM100_TRITON_MAX_M = 32
 
 
+def _triton_max_tokens(capability: int) -> int:
+    """Largest batch, in tokens, that runs on Triton rather than CUTLASS."""
+    if envs.VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS is not None:
+        return envs.VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS
+    # SM12x MoE GEMMs stay bandwidth-bound past decode sizes, where Triton is
+    # faster; DGX Spark (SM121) has much less bandwidth and crosses over later.
+    if capability == 121:
+        return 8192
+    if capability // 10 == 12:
+        return 512
+    if capability >= 100:
+        return _SM100_TRITON_MAX_M
+    return 0
+
+
 class TritonOrCutlassExperts(FallbackExperts):
-    """Cutlass with fallback to Triton for low latency shapes on SM100."""
+    """Cutlass with fallback to Triton for low latency shapes on SM100/SM120."""
 
     def __init__(
         self,
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
     ):
-        self.is_sm100 = current_platform.has_device_capability(100)
+        capability = current_platform.get_device_capability()
+        self.triton_max_tokens = _triton_max_tokens(
+            capability.to_int() if capability is not None else 0
+        )
         super().__init__(
             experts=CutlassExpertsFp8(moe_config, quant_config),
             fallback_experts=TritonExperts(moe_config, quant_config),
         )
+
+    def _use_triton(self, num_tokens: int) -> bool:
+        return self.triton_max_tokens > 0 and num_tokens <= self.triton_max_tokens
 
     @staticmethod
     def get_clses() -> tuple[
@@ -51,8 +73,7 @@ class TritonOrCutlassExperts(FallbackExperts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        # Small batch fallback for sm100.
-        if self.is_sm100 and M <= _SM100_TRITON_MAX_M:
+        if self._use_triton(M):
             return self.fallback_experts.workspace_shapes(
                 M,
                 N,
@@ -81,8 +102,7 @@ class TritonOrCutlassExperts(FallbackExperts):
         w1: torch.Tensor,
         w2: torch.Tensor,
     ) -> mk.FusedMoEExpertsModular:
-        # Small batch fallback for sm100.
-        if self.is_sm100 and hidden_states.shape[0] <= _SM100_TRITON_MAX_M:
+        if self._use_triton(hidden_states.shape[0]):
             return self.fallback_experts
         else:
             return self.experts

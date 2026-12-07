@@ -10,6 +10,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config, make_test_quant_config
+from tests.utils import large_gpu_mark
 from vllm import _custom_ops as ops
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import (
@@ -36,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsFp8,
     CutlassExpertsMxfp4,
     CutlassExpertsW4A8Fp8,
+    _swap_ab_threshold,
     run_cutlass_moe_fp4,
     run_cutlass_moe_fp8,
     run_cutlass_moe_mxfp4,
@@ -186,6 +188,50 @@ def test_cutlass_moe_permutation_maps_padding_to_zero():
     torch.testing.assert_close(restored[1], torch.zeros_like(restored[1]))
     torch.testing.assert_close(restored[2], input_tensor[1])
     torch.testing.assert_close(restored[3], torch.zeros_like(restored[3]))
+
+
+@pytest.mark.skipif(
+    (lambda x: x is None or not ops.cutlass_group_gemm_supported(x.to_int()))(
+        current_platform.get_device_capability()
+    ),
+    reason="Grouped gemm is not supported on this GPU type.",
+)
+@pytest.mark.parametrize("extra_rows", [0, 1])
+def test_cutlass_moe_swap_ab_threshold_matches_kernel(extra_rows: int):
+    """run_cutlass_moe_fp8() lays out problem sizes using the Python
+    threshold, while cutlass_moe_mm() picks the swapped kernel from the C++
+    one; if they differ, the kernel reads transposed sizes.
+    get_cutlass_moe_mm_data() uses the C++ threshold, so it exposes it here."""
+    num_experts, n, k = 4, 128, 256
+    num_routes = _swap_ab_threshold() + extra_rows
+    topk_ids = (
+        torch.arange(num_routes, device="cuda", dtype=torch.int32) % num_experts
+    ).view(-1, 1)
+    expert_offsets = torch.empty(num_experts + 1, device="cuda", dtype=torch.int32)
+    problem_sizes1 = torch.empty(num_experts, 3, device="cuda", dtype=torch.int32)
+    problem_sizes2 = torch.empty_like(problem_sizes1)
+    input_permutation = torch.empty(num_routes, device="cuda", dtype=torch.int32)
+    output_permutation = torch.empty_like(input_permutation)
+
+    ops.get_cutlass_moe_mm_data(
+        topk_ids,
+        expert_offsets,
+        problem_sizes1,
+        problem_sizes2,
+        input_permutation,
+        output_permutation,
+        num_experts,
+        n,
+        k,
+    )
+
+    counts = torch.bincount(topk_ids.flatten(), minlength=num_experts).tolist()
+    if extra_rows == 0:
+        assert problem_sizes1.tolist() == [[2 * n, c, k] for c in counts]
+        assert problem_sizes2.tolist() == [[k, c, n] for c in counts]
+    else:
+        assert problem_sizes1.tolist() == [[c, 2 * n, k] for c in counts]
+        assert problem_sizes2.tolist() == [[c, k, n] for c in counts]
 
 
 def test_remap_topk_ids_to_local():
@@ -962,7 +1008,7 @@ def test_cutlass_moe_8_bit_EP(
 
 
 LARGE_MNK_FACTORS = [
-    (1, 8192, 5120, 31),
+    pytest.param(1, 8192, 5120, 31, marks=large_gpu_mark(min_gb=40)),
     (32768, 1024, 1024, 16),
     (65536, 512, 1024, 16),
 ]
@@ -1005,7 +1051,9 @@ def test_cutlass_moe_8_bit_EP_large(
     )
 
 
-@pytest.mark.parametrize("m,n,k,topk", [(1, 8192, 5120, 31)])
+@pytest.mark.parametrize(
+    "m,n,k,topk", [pytest.param(1, 8192, 5120, 31, marks=large_gpu_mark(min_gb=40))]
+)
 @pytest.mark.parametrize("e", [128])
 @pytest.mark.parametrize("per_act_token", [False])
 @pytest.mark.parametrize("per_out_channel", [True])
