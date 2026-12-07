@@ -69,6 +69,7 @@ RESUME_MARK = re.compile(
     r"|repouss[eé]\w*\s+jusqu"
     r"|suspendu\w*\s+(?:jusqu|pour|tant)"
     r"|au\s+premier\s+des\s+deux", re.I)
+DATE = re.compile(r"\b(20\d\d)-(\d\d)-(\d\d)\b|\b(\d\d)/(\d\d)/(20\d\d)\b")   # ISO, or French day/month/year
 SECRET = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|Bearer\s+\S+"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}")
@@ -176,9 +177,25 @@ def passages(unit):
 
 def resume_signals(unit, limit=3):
     """Passages that name a resume condition, found by marker alone. Shown above the thread so the
-    model judges whether the condition still holds; the harness never decides it by the marker."""
+    model judges whether the condition still holds; the harness never decides a pause by the marker."""
     hits = [(pid, text) for pid, text in passages(unit) if RESUME_MARK.search(norm(text))]
     return hits[-limit:]           # the most recent first-hand declarations win over the older ones
+
+
+def dated_before(text, today):
+    """Whether a text carries a date earlier than today (ISO)."""
+    dates = ["%s-%s-%s" % (y, m, d) if y else "%s-%s-%s" % (y2, m2, d2) for y, m, d, d2, m2, y2 in DATE.findall(text)]
+    return any(value < today for value in dates)
+
+
+def open_pause(unit, now):
+    """The thread names a resume condition and no marked sentence closes it with a date that has passed.
+    A relance there is the one gesture the proof refuses without asking the model again: whether an
+    undated condition is met is the lane's reading, not the marker's."""
+    marked = [sentence for _, text in passages(unit) for sentence in re.split(r"(?<=[.!?])\s+", norm(text))
+              if RESUME_MARK.search(sentence)]
+    today = now.strftime("%Y-%m-%d")
+    return bool(marked) and not any(dated_before(sentence, today) for sentence in marked)
 
 
 def shown(unit, room):
@@ -315,6 +332,8 @@ def prove(unit, output, now):
         check("carries_something_new", len(draft) >= 40 and copied <= COPIED_MAX, "copied_share=%.2f" % copied)
     if decision == "pause":
         check("resume_condition", len(norm(output.get("resume_when") or "")) >= 15)
+    if decision == "relancer":
+        check("pause_not_closed", not open_pause(unit, now), "resume condition without a past date")
     secret = SECRET.search(json.dumps(output, ensure_ascii=False))
     check("no_secret", secret is None, "pattern hit, %d chars" % len(secret.group(0)) if secret else "")
     return checks
@@ -347,8 +366,8 @@ def triage(unit, answer, now, max_chars=24000, lane="", repairs=0):
         checks = prove(unit, output, now)
         record["first_pass_ok"] = all(c["ok"] for c in checks)
         for _ in range(repairs):
-            if all(c["ok"] for c in checks):
-                break
+            if all(c["ok"] for c in checks) or any(not c["ok"] and c["name"] not in HOW_TO_FIX for c in checks):
+                break                   # nothing left to fix, or a failure no advice can fix: the proof stands
             turns = turns + [dict(role="assistant", content=raw["raw"]), dict(role="user", content=feedback(checks))]
             raw = answer(unit, turns)
             record["repairs"] += 1

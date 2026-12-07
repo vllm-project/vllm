@@ -199,6 +199,37 @@ def test_only_the_three_latest_resume_conditions_are_shown():
     assert [pid for pid, _ in signals] == ["C3", "C4", "C5"]
 
 
+def test_a_relance_is_refused_where_no_past_date_closes_a_named_pause():
+    def thread(*bodies):
+        return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body) for body in bodies])
+
+    undated = thread("Condition de reprise : la lane hub écrit sur son dashboard.")
+    expired = thread("Pause datée : ce volet est suspendu jusqu'au 02/12/2026 17:47Z inclus.",
+                     "Condition de reprise : un chiffre pair posté par une lane.")     # a second, undated one
+    running = thread("Ce volet est suspendu jusqu'au 2026-12-07 00:00Z inclus.")      # today is not past
+    other_date = thread("Le 2026-11-30 la mesure a eu lieu. Condition de reprise : la lane hub écrit sur son dashboard.")
+    assert [s1.open_pause(u, NOW) for u in (undated, expired, running, other_date, unit())] == [True, False, True, True, False]
+    assert failed(s1.prove(undated, answer(something_new=RELANCE), NOW)) == ["pause_not_closed"]
+    assert failed(s1.prove(expired, answer(something_new=RELANCE), NOW)) == []        # the expiry is shown, so the relance goes
+    pause = answer("pause", resume_when="la lane hub écrit sur son dashboard")
+    assert failed(s1.prove(undated, pause, NOW)) == []                                # the marker never forces a pause
+    assert failed(s1.prove(undated, answer("session_deep", something_new=""), NOW)) == []
+
+
+def test_a_relance_refused_by_that_gate_is_not_asked_again():
+    gated = unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z",
+                                body="Condition de reprise : la lane hub écrit sur son dashboard.")])
+    calls = []
+
+    def counter(unit_, turns):
+        calls.append(len(turns))
+        return said(answer(something_new="Peux-tu confirmer ?"))                     # fails a repairable check too
+
+    record = s1.triage(gated, counter, NOW, repairs=2)
+    assert (record["proof_ok"], record["repairs"], calls) == (False, 0, [2])
+    assert failed(record["proof"]) == ["carries_something_new", "pause_not_closed"]
+
+
 def test_a_model_failure_drops_the_unit_and_goes_on():
     def broken(unit_, turns):
         return dict(raw="je ne réponds pas en JSON", latency_s=0.1, prompt_tokens=5, completion_tokens=5)
