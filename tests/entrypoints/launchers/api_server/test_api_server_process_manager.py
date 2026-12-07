@@ -62,7 +62,6 @@ def dplb_shm_route_worker(listen_address, sock, args, client_config):
     dp_size = args.data_parallel_size
     lb = PrefillTokenDPLB(
         client_count=client_config["client_count"],
-        max_num_batched_tokens=8192,
         shared_state=shared,
     )
     engines = [bytes([i, 0]) for i in range(dp_size)]
