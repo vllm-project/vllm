@@ -28,6 +28,9 @@ steps:
     VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
     tests/quantization/test_per_token_kv_cache.py
   - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/test_auto_awq.py
+  - >-
+    VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
+    tests/quantization/test_compressed_tensors.py::test_compressed_tensors_wNa16
   - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/test_fp8_per_channel.py
   - >-
     VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s

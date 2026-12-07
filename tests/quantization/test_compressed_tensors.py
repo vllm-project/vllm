@@ -288,18 +288,32 @@ def test_compressed_tensors_w8a8_dynamic_per_token(
 @pytest.mark.parametrize(
     "wNa16_args",
     [
+        pytest.param(
+            (
+                "nm-testing/tinyllama-oneshot-w4a16-channel-v2",
+                "channel",
+                None,
+                8,
+                True,
+            ),
+            marks=pytest.mark.xfail(
+                current_platform.is_xpu(),
+                reason="XPUwNa16 int4 per-channel fails on XPU: ISSUE_URL",
+                strict=True,
+            ),
+        ),
         (
-            "nm-testing/tinyllama-oneshot-w4a16-channel-v2",
+            "nm-testing/tinyllama-oneshot-w8a16-per-channel",
             "channel",
             None,
-            8,
+            4,
             True,
         ),
     ],
 )
 @pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="The tests are skipped on non-CUDA/ROCm platform.",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="The tests are skipped on non-CUDA/ROCm/XPU platform.",
 )
 def test_compressed_tensors_wNa16(vllm_runner, wNa16_args):
     model, strategy, group, pack_factor, symmetric = wNa16_args
