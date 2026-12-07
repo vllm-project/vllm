@@ -3415,3 +3415,66 @@ def test_persistent_topk_strided_fp32_fallback(top_k: int) -> None:
     )
     torch.accelerator.synchronize()
     _assert_exact_topk(logits4_long, out4_long, lengths4_long)
+
+    # 5a) All-NaN (+NaN and sign-set -NaN) strided views across all regimes.
+    for cols5, len5 in (
+        (1024, 1024),
+        (3072, top_k + 256),
+        (16384, top_k + 256),
+        (vis3, 15000),
+    ):
+        for neg_nan in (False, True):
+            storage5 = torch.full(
+                (1, 2 * cols5), float("nan"), dtype=torch.float32, device="cuda"
+            )
+            if neg_nan:
+                storage5.view(torch.int32).fill_(-1)
+            logits5 = storage5[:, ::2]
+            lengths5 = torch.tensor([len5], dtype=torch.int32, device="cuda")
+            out5 = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+            torch.ops._C.persistent_topk(
+                logits5, lengths5, out5, workspace, top_k, cols5
+            )
+            torch.accelerator.synchronize()
+            k5 = min(len5, top_k)
+            valid5 = (out5[0] >= 0) & (out5[0] < len5)
+            assert int(valid5.sum().item()) == k5
+            assert torch.all(valid5 | (out5[0] == -1))
+            valid_idx5 = out5[0][valid5]
+            assert valid_idx5.unique().numel() == k5
+            assert torch.isnan(logits5[0, valid_idx5.long()]).all()
+
+    # 5b) Mixed +NaN/-NaN, +inf, finite, and -inf ordering parity on strided views.
+    for cols5m, len5m in (
+        (3072, top_k + 256),
+        (16384, top_k + 256),
+        (vis3, 15000),
+    ):
+        storage5m = torch.full(
+            (1, 2 * cols5m), float("inf"), dtype=torch.float32, device="cuda"
+        )
+        logits5m = storage5m[:, ::2]
+        logits5m[0, :len5m] = torch.linspace(
+            -100.0, 100.0, len5m, dtype=torch.float32, device="cuda"
+        )
+        logits5m[0, :16] = float("nan")
+        logits5m[0, 16:32].view(torch.int32).fill_(-1)
+        logits5m[0, 32:48] = float("inf")
+        logits5m[0, 48:64] = float("-inf")
+        lengths5m = torch.tensor([len5m], dtype=torch.int32, device="cuda")
+        out5m = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.persistent_topk(
+            logits5m, lengths5m, out5m, workspace, top_k, cols5m
+        )
+        torch.accelerator.synchronize()
+        assert torch.all((out5m[0] >= 0) & (out5m[0] < len5m))
+        assert out5m[0].unique().numel() == top_k
+        actual5m = logits5m[0, out5m[0].long()]
+        expected5m = logits5m[0, :len5m].topk(top_k).values
+        assert int(torch.isnan(actual5m).sum().item()) == 32
+        torch.testing.assert_close(
+            actual5m[~torch.isnan(actual5m)].sort().values,
+            expected5m[~torch.isnan(expected5m)].sort().values,
+            rtol=0,
+            atol=0,
+        )

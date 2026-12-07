@@ -14,16 +14,47 @@
 
 namespace vllm {
 
+static inline __device__ uint32_t rawFloatBits(float x) {
+#ifdef USE_ROCM
+  return __float_as_uint(x);
+#else
+  uint32_t bits;
+  asm("mov.b32 %0, %1;" : "=r"(bits) : "f"(x));
+  return bits;
+#endif
+}
+
+static inline __device__ bool isNaNBits(uint32_t bits) {
+  return (bits & 0x7fffffffu) > 0x7f800000u;
+}
+
+// Total-order top-k key where smaller keys rank higher:
+// all NaNs (0) < +inf (0x007fffff) < finite < -inf (0xff800000).
+static inline __device__ uint32_t floatToOrderedKey(float x) {
+  const uint32_t bits = rawFloatBits(x);
+  if (isNaNBits(bits)) {
+    return 0u;
+  }
+  return (bits & 0x80000000u) ? bits : (~bits & 0x7fffffffu);
+}
+
+static inline __device__ float canonicalizeNaN(float x) {
+  const uint32_t bits = rawFloatBits(x);
+  return isNaNBits(bits) ? __uint_as_float(0x7fffffffu) : x;
+}
+
 template <int step>
 static inline __device__ uint32_t extractBinIdx(float x) {
   if constexpr (step == 0) {
+    if (isNaNBits(rawFloatBits(x))) {
+      return 0u;
+    }
     __half hx = __float2half(x);
     uint16_t bits = __half_as_ushort(hx);
     bits = (bits & 0x8000) ? bits : ~bits & 0x7fff;
     return bits >> 5;
   } else {
-    uint32_t bits = __float_as_uint(x);
-    bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+    const uint32_t bits = floatToOrderedKey(x);
 
     if constexpr (step == 1) {
       return bits >> 21;
@@ -40,8 +71,7 @@ static inline __device__ bool isPartialMatch(float x, uint32_t pattern) {
   if constexpr (shift == 0) {
     return true;
   }
-  uint32_t bits = __float_as_uint(x);
-  bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+  const uint32_t bits = floatToOrderedKey(x);
   return (bits ^ pattern) >> shift == 0;
 }
 
@@ -240,6 +270,7 @@ __device__ bool processHistogramStep(
   auto processBins = [&](float logit, int idx) {
     if (isPartialMatch<patternShift>(logit, logitPattern)) {
       uint32_t binIdx = extractBinIdx<step>(logit);
+      const float cleanLogit = canonicalizeNaN(logit);
       // Only write elements with binIdx < thresholdBinIdx when:
       // 1. This is step 0 and the threshold bin is small enough (no step 1)
       // 2. This is step >= 1 (where pattern matching filters correctly)
@@ -253,7 +284,7 @@ __device__ bool processHistogramStep(
           smemOutput[dstIdx] = indices[idx];
         } else if constexpr (multipleBlocksPerRow) {
           smemOutput[dstIdx] = idx + rowStart;
-          reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
+          reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = cleanLogit;
         } else {
           smemOutput[dstIdx] = idx;
         }
@@ -262,7 +293,7 @@ __device__ bool processHistogramStep(
         // Only fill the final items for sorting if the threshold bin fits
         if (binIdx == thresholdBinIdx && finalBinFits) {
           int dstIdx = atomicAdd(&smemFinalDstIdx[0], 1);
-          smemFinal.items.logits[dstIdx] = logit;
+          smemFinal.items.logits[dstIdx] = cleanLogit;
           if constexpr (mergeBlocks) {
             smemFinal.items.indices[dstIdx] = indices[idx];
           } else if constexpr (multipleBlocksPerRow) {
@@ -280,7 +311,7 @@ __device__ bool processHistogramStep(
               smemOutput[dstIdx] = indices[idx];
             } else if constexpr (multipleBlocksPerRow) {
               smemOutput[dstIdx] = idx + rowStart;
-              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
+              reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = cleanLogit;
             } else {
               smemOutput[dstIdx] = idx;
             }
@@ -380,8 +411,8 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
          rowIt += kNumThreadsPerBlock) {
       if constexpr (multipleBlocksPerRow) {
         outIndices[rowIt] = rowIt + rowStart;
-        outLogits[rowIt] =
-            logits[static_cast<int64_t>(rowIt + rowStart) * stride1];
+        outLogits[rowIt] = canonicalizeNaN(
+            logits[static_cast<int64_t>(rowIt + rowStart) * stride1]);
       } else {
         outIndices[rowIt] = rowIt;
       }
@@ -451,15 +482,17 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
     // sort the final items The logits of the elements to be sorted in the final
     // pass.
     auto insertionSort = [&]() {
-      // Sorting with insertion sort
+      // Sort using total-order keys so NaNs rank deterministically above +inf
+      // without index collisions.
       auto baseIdx = smemFoundTopKValues[0];
       for (int i = threadIdx.x; i < smemFinalDstIdx[0];
            i += kNumThreadsPerBlock) {
         int outIndex = 0;
-        auto logit = smemFinal.items.logits[i];
+        const uint32_t key = floatToOrderedKey(smemFinal.items.logits[i]);
         for (int j = 0; j < smemFinalDstIdx[0]; j++) {
-          auto otherLogit = smemFinal.items.logits[j];
-          if (logit < otherLogit || (logit == otherLogit && i < j)) {
+          const uint32_t otherKey =
+              floatToOrderedKey(smemFinal.items.logits[j]);
+          if (key > otherKey || (key == otherKey && i < j)) {
             outIndex++;
           }
         }
