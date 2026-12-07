@@ -62,6 +62,8 @@ Set `VLLM_STRICT_QUANT_SCHEME=1` (default `0`) to forbid these fallbacks. Kernel
 
 Strict mode only covers dropping or changing a requested activation quantization at kernel selection. It does not cover backends that add activation quantization to a weight-only request, or per-shape and per-batch-size fallbacks inside a selected kernel.
 
+On GPUs with native FP4 support (such as Blackwell / SM120), the weight-only path can also be selected intentionally as an accuracy-vs.-speed knob rather than only as a fallback. For an NVFP4 W4A4 checkpoint, passing `--linear-backend marlin --moe-backend marlin` keeps activations in 16-bit and can produce outputs closer to the unquantized model than W4A4, trading prefill throughput for accuracy; measure both accuracy and speed for your workload.
+
 ## Supported Hardware
 
 The table below shows the compatibility of various quantization implementations with different hardware platforms in vLLM:
