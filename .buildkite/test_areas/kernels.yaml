@@ -748,6 +748,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 60
   source_file_dependencies:
+  - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
   - vllm/model_executor/layers/mamba/checkpoint.py
