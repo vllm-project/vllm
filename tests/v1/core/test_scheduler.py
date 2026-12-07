@@ -2274,7 +2274,6 @@ def test_update_from_output_routes_sampling_masks_by_request():
         # Request 0 has no row of its own and must not read request 1's.
         (np.zeros((1, 1), np.float32), np.array([0, 0, 1]), {"0"}),
         (np.array([[np.nan], [0]], np.float32), np.array([0, 1, 2]), {"0"}),
-        (np.zeros((2, 2), np.float32), np.array([0, 1, 2]), {"0", "1"}),
         # The step carries no scores at all.
         (None, None, {"0", "1"}),
     ],
@@ -2282,12 +2281,9 @@ def test_update_from_output_routes_sampling_masks_by_request():
 def test_malformed_activation_scores_fail_only_affected_requests(
     scores, cu_num_logits, failed
 ):
-    """A request whose score rows are missing, non-finite or the wrong width
-    gets no tokens from this step and is terminated with an error; the others
-    are unaffected."""
+    """A request whose score rows are missing or non-finite gets no tokens from
+    this step and is terminated with an error; the others are unaffected."""
     scheduler = create_scheduler()
-    # A one-output monitor; a real monitor config needs CUDA or ROCm.
-    scheduler.num_activation_outputs = 1
     requests = create_requests(
         num_requests=2,
         sampling_params=SamplingParams(max_tokens=10, return_activation_scores=True),

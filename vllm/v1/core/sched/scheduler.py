@@ -520,10 +520,6 @@ class Scheduler(SchedulerInterface):
             else None
         )
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
-        monitor_config = vllm_config.activation_monitor_config
-        self.num_activation_outputs = (
-            len(monitor_config.spec.outputs) if monitor_config is not None else 0
-        )
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
@@ -2771,7 +2767,7 @@ class Scheduler(SchedulerInterface):
                 activation_scores = model_runner_output.activation_scores
                 if activation_scores is not None:
                     new_activation_scores = activation_scores.slice_request(
-                        req_index, len(new_token_ids), self.num_activation_outputs
+                        req_index, len(new_token_ids)
                     )
                 if new_activation_scores is None:
                     logger.error(

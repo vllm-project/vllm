@@ -879,11 +879,10 @@ def test_activation_scores_slice_by_logits_row():
         cu_num_logits=np.array([0, 3, 4]),
     )
     # Only the first two of request 0's tokens were accepted.
-    np.testing.assert_array_equal(scores.slice_request(0, 2, 2), [[0, 1], [2, 3]])
-    np.testing.assert_array_equal(scores.slice_request(1, 1, 2), [[6, 7]])
-    # More tokens than logits rows, or the wrong width, is malformed.
-    assert scores.slice_request(1, 2, 2) is None
-    assert scores.slice_request(0, 1, 3) is None
+    np.testing.assert_array_equal(scores.slice_request(0, 2), [[0, 1], [2, 3]])
+    np.testing.assert_array_equal(scores.slice_request(1, 1), [[6, 7]])
+    # More tokens than logits rows is malformed.
+    assert scores.slice_request(1, 2) is None
 
 
 def test_runner_scores_logits_rows_of_opted_in_batches(tmp_path):

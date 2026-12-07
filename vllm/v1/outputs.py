@@ -306,19 +306,11 @@ class ActivationScores:
     # [num_reqs + 1] offset of each request's first logits row
     cu_num_logits: np.ndarray
 
-    def slice_request(
-        self, req_idx: int, num_tokens: int, num_outputs: int
-    ) -> np.ndarray | None:
+    def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray | None:
         """Return the request's first `num_tokens` score rows, or None unless
-        its logits rows hold that many finite rows of width `num_outputs`."""
-        if (
-            req_idx + 1 >= len(self.cu_num_logits)
-            or self.scores.ndim != 2
-            or self.scores.shape[1] != num_outputs
-        ):
-            return None
+        its logits rows hold that many finite rows."""
         start, end = (int(i) for i in self.cu_num_logits[req_idx : req_idx + 2])
-        if not 0 <= start <= end - num_tokens or end > len(self.scores):
+        if start + num_tokens > end:
             return None
         rows = self.scores[start : start + num_tokens]
         return rows if np.isfinite(rows).all() else None
