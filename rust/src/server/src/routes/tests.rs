@@ -6103,9 +6103,7 @@ async fn activation_scores_request(
     endpoint: &str,
     stream: bool,
     return_token_ids: bool,
-    ready_response: EngineCoreReadyResponse,
 ) -> (StatusCode, Vec<serde_json::Value>) {
-    let has_monitor = ready_response.supports_activation_scores;
     let mut body = json!({
         "max_tokens": 8,
         "stop": ["!"],
@@ -6121,26 +6119,11 @@ async fn activation_scores_request(
     openai_choices_from_engine_script(
         endpoint,
         body,
-        ready_response,
+        activation_monitor_ready_response(),
         FakeChatBackend::new(),
-        move |dealer, push| {
+        |dealer, push| {
             boxed_test_future(async move {
-                // Without a monitor the frontend should reject the request
-                // before it reaches the engine. If it arrives anyway, answer
-                // it so the test fails on the status instead of hanging.
-                let add = if has_monitor {
-                    recv_engine_message(dealer).await
-                } else {
-                    match tokio::time::timeout(
-                        Duration::from_millis(500),
-                        recv_engine_message(dealer),
-                    )
-                    .await
-                    {
-                        Ok(add) => add,
-                        Err(_) => return,
-                    }
-                };
+                let add = recv_engine_message(dealer).await;
                 let request: EngineCoreRequest =
                     rmp_serde::from_slice(&add[1]).expect("decode request");
                 let params = request.sampling_params.as_ref().expect("sampling params");
@@ -6242,9 +6225,7 @@ async fn openai_returns_activation_scores_cut_at_stop_string() {
         ("/v1/chat/completions", false),
         ("/v1/chat/completions", true),
     ] {
-        let (status, choices) =
-            activation_scores_request(endpoint, stream, true, activation_monitor_ready_response())
-                .await;
+        let (status, choices) = activation_scores_request(endpoint, stream, true).await;
         assert_eq!(status, StatusCode::OK, "{endpoint} stream={stream}");
         let mut token_ids = Vec::new();
         let mut scores = Vec::new();
@@ -6278,10 +6259,8 @@ async fn openai_returns_activation_scores_cut_at_stop_string() {
 #[serial]
 async fn openai_chat_stream_attaches_activation_scores_to_content() {
     let endpoint = "/v1/chat/completions";
-    let (_, with_ids) =
-        activation_scores_request(endpoint, true, true, activation_monitor_ready_response()).await;
-    let (status, without_ids) =
-        activation_scores_request(endpoint, true, false, activation_monitor_ready_response()).await;
+    let (_, with_ids) = activation_scores_request(endpoint, true, true).await;
+    let (status, without_ids) = activation_scores_request(endpoint, true, false).await;
     assert_eq!(status, StatusCode::OK);
     let frames = |choices: &[serde_json::Value]| {
         choices
@@ -6391,21 +6370,32 @@ async fn openai_fails_request_with_missing_activation_score_rows() {
 }
 
 /// Like Python, a score request fails when the engine runs no activation
-/// monitor, rather than succeeding with no scores.
+/// monitor, rather than succeeding with no scores: it is a 400 naming the
+/// parameter, and other requests still run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn openai_rejects_activation_scores_without_monitor() {
+    let (mut app, engine_task) = test_app().await;
     for endpoint in ["/v1/completions", "/v1/chat/completions"] {
         for stream in [false, true] {
-            let (status, _) =
-                activation_scores_request(endpoint, stream, false, default_ready_response()).await;
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "{endpoint} stream={stream}"
-            );
+            let mut body = json!({"stream": stream, "return_activation_scores": true});
+            if endpoint == "/v1/chat/completions" {
+                body["messages"] = json!([{"role": "user", "content": "hi"}]);
+            } else {
+                body["prompt"] = json!("hi");
+            }
+            let (status, json) = post_json(&mut app, endpoint, body).await;
+            let case = format!("{endpoint} stream={stream}: {json}");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+            assert_eq!(json["error"]["param"], "return_activation_scores", "{case}");
+            let message = json["error"]["message"].as_str().expect("error message");
+            assert!(message.contains("--activation-monitor-config"), "{case}");
         }
     }
+
+    let (status, json) = post_json(&mut app, "/v1/completions", json!({"prompt": "hi"})).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
 }
 
 /// Activation scores follow the metadata gating of `token_ids`: with hidden
