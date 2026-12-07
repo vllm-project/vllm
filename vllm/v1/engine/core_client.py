@@ -1818,7 +1818,12 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
         self._prefill_token_lb: PrefillTokenDPLB | None = (
-            PrefillTokenDPLB(client_count)
+            PrefillTokenDPLB(
+                client_count,
+                max_num_batched_tokens=(
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                ),
+            )
             if vllm_config.parallel_config.data_parallel_lb_mode == "prefill_tokens"
             else None
         )

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prefill-token-aware load balancing helper for `DPLBAsyncMPClient`."""
 
+import math
+import random
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
@@ -9,6 +11,14 @@ from itertools import islice
 
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.v1.engine import EngineCoreRequest
+
+# Boltzmann soft-argmin parameters used only with multiple API servers
+# (`client_count > 1`) so concurrent servers spread across similarly loaded
+# ranks instead of all herding onto the same least-loaded rank between
+# coordinator snapshots.
+_SOFTMAX_TEMP_RATIO = 0.20
+_MAX_STEP_TEMP_FLOOR = 8192
+_MAX_EXP_ARG = 50.0
 
 
 class PrefillTokenDPLB:
@@ -19,13 +29,26 @@ class PrefillTokenDPLB:
     spread prefill compute evenly across DP ranks.
 
     With multiple API servers (`client_count > 1`), optimistic updates are
-    local to each client process and `tok_score` rarely ties under backlog, so
-    each server's first pick after a coordinator snapshot may target the same
-    least-loaded rank.
+    local to each client process and `tok_score` rarely ties under backlog.
+    When token loads differ across engines, selection uses Boltzmann
+    soft-argmin sampling (scaled by the mean token load and floored by one
+    prefill step, up to 8192 tokens) so concurrent servers spread across
+    similarly loaded ranks instead of herding onto a single rank. Single-client
+    deployments (`client_count == 1`) and exact token ties (including idle or
+    decode-only states) use deterministic `(tok_score, req_score)` argmin.
     """
 
-    def __init__(self, client_count: int) -> None:
+    def __init__(
+        self,
+        client_count: int,
+        max_num_batched_tokens: int = 2048,
+        rng: random.Random | None = None,
+    ) -> None:
         self.client_count = client_count
+        self._step_temp_floor = float(
+            min(max(1, max_num_batched_tokens), _MAX_STEP_TEMP_FLOOR)
+        )
+        self._rng = rng if rng is not None else random.Random()
         self._inflight_tokens: dict[bytes, dict[str, int]] = defaultdict(dict)
         # Tracks per-engine optimistic increments on the current snapshot list
         # entry so in-transit compensation does not double-count them.
@@ -87,7 +110,11 @@ class PrefillTokenDPLB:
         request: EngineCoreRequest,
     ) -> int:
         num_engines = len(current_counts)
+        tok_scores: list[float] = []
         min_score = (float(sys.maxsize), float(sys.maxsize))
+        min_tok = float(sys.maxsize)
+        max_tok = 0.0
+        tok_sum = 0.0
         eng_index = 0
         for i in range(num_engines):
             idx = (eng_start_index + i) % num_engines
@@ -99,10 +126,33 @@ class PrefillTokenDPLB:
             if waiting:
                 req_score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
             tok_score = self._token_score(entry, eng, inflight)
+            if self.client_count > 1:
+                tok_scores.append(tok_score)
+                tok_sum += tok_score
+                if tok_score < min_tok:
+                    min_tok = tok_score
+                if tok_score > max_tok:
+                    max_tok = tok_score
             score = (tok_score, req_score)
             if score < min_score:
                 min_score = score
                 eng_index = idx
+
+        if self.client_count > 1 and max_tok > min_tok:
+            temp = max(
+                self._step_temp_floor,
+                _SOFTMAX_TEMP_RATIO * (tok_sum / num_engines),
+            )
+            weights = [
+                math.exp(-min(_MAX_EXP_ARG, (t - min_tok) / temp)) for t in tok_scores
+            ]
+            threshold = self._rng.random() * sum(weights)
+            acc = 0.0
+            for i, weight in enumerate(weights):
+                acc += weight
+                if acc >= threshold:
+                    eng_index = (eng_start_index + i) % num_engines
+                    break
 
         prompt_tokens = self._prompt_tokens(request)
         chosen_entry = current_counts[eng_index]
