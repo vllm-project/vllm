@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1345,36 +1345,30 @@ def fastsafetensors_weights_iterator(
     # CU_FILE_HANDLE_NOT_REGISTERED on a filesystem without GDS support).
     # Catch both and fall back to nogds, but only before yielding any
     # tensor -- restarting mid-stream would reload earlier shards.
-    pl = None
     yielded = False
-    group_stack = ExitStack()
-    pg = group_stack.enter_context(
-        _fastsafetensors_process_group(distributed, world_size)
-    )
-    try:
+    with _fastsafetensors_process_group(distributed, world_size) as pg:
+        pl = None
         try:
-            pl = _make_loader(nogds)
-            for name, tensor in pl.iterate_weights():
-                yielded = True
-                yield name, tensor
-        except RuntimeError as e:
-            if nogds or yielded or "gds" not in str(e):
-                raise
-            logger.warning_once(
-                "GDS not enabled, setting `nogds=True`.\n"
-                "For more information, see: https://github.com/foundation-model-stack/"
-                "fastsafetensors?tab=readme-ov-file#basic-api-usages"
-            )
-            if pl is not None:
-                pl.close()
-            pl = _make_loader(nogds=True)
-            yield from pl.iterate_weights()
-    finally:
-        try:
-            if pl is not None:
-                pl.close()
+            try:
+                pl = _make_loader(nogds)
+                for name, tensor in pl.iterate_weights():
+                    yielded = True
+                    yield name, tensor
+            except RuntimeError as e:
+                if nogds or yielded or "gds" not in str(e):
+                    raise
+                logger.warning_once(
+                    "GDS not enabled, setting `nogds=True`.\n"
+                    "For more information, see: https://github.com/foundation-model-stack/"
+                    "fastsafetensors?tab=readme-ov-file#basic-api-usages"
+                )
+                if pl is not None:
+                    pl.close()
+                pl = _make_loader(nogds=True)
+                yield from pl.iterate_weights()
         finally:
-            group_stack.close()
+            if pl is not None:
+                pl.close()
 
 
 _ENGRAM_WEIGHT_RE = re.compile(
