@@ -389,8 +389,8 @@ class DFlashQwen3Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
 
     def can_fuse_qknorm_rope_kv_insert(self) -> bool:
-        """Whether `dflash_qknorm_rope_kv_insert` computes exactly this layer's
-        QK norm, RoPE and KV cache write (the stock ops on a FlashInfer cache)."""
+        """Whether `dflash_qknorm_rope_kv_insert` implements this layer's QK norm,
+        RoPE and KV cache write (the stock ops on a FlashInfer cache)."""
         attn, rope = self.attn, self.rotary_emb
         return (
             current_platform.is_cuda()
@@ -404,6 +404,7 @@ class DFlashQwen3Attention(nn.Module):
                 type(norm) is RMSNorm and norm.has_weight
                 for norm in (self.q_norm, self.k_norm)
             )
+            and isinstance(rope, RotaryEmbedding)
             and type(rope).forward_cuda is RotaryEmbedding.forward_cuda
             and rope.is_neox_style
             and rope.rotary_dim % 8 == 0
@@ -547,6 +548,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
 @support_torch_compile
 class DFlashQwen3Model(nn.Module):
     decoder_layer_cls = DFlashQwen3DecoderLayer
+    # Set after loading (`_build_fused_kv_buffers`).
+    _fused_context_kv_writer: ContextKVWriter | None = None
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
@@ -585,8 +588,6 @@ class DFlashQwen3Model(nn.Module):
         self._fused_kv_weight: torch.Tensor | None = None
         self._fused_kv_bias: torch.Tensor | None = None
         self._k_norm_weights: torch.Tensor
-        self._context_kv_writer = ContextKVWriter()
-        self._fuse_context_kv = False
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.config = speculative_config.draft_model_config.hf_config
@@ -796,20 +797,25 @@ class DFlashQwen3Model(nn.Module):
         # References to inner Attention layers for direct cache writes
         self._attn_layers = [layer.self_attn.attn for layer in self.layers]
 
-        # The fused QK-norm/RoPE/KV-write kernels, where they compute exactly
-        # the stock ops: per layer, and for the context chain below unless a
+        # The fused QK-norm/RoPE/KV-write kernels, where they implement the
+        # stock ops: per layer, and for the context chain below unless a
         # subclass changes it.
         for attn in layers_attn:
-            attn.fuse_qknorm_rope_kv_insert = attn.can_fuse_qknorm_rope_kv_insert()
+            if isinstance(attn, DFlashQwen3Attention):
+                attn.fuse_qknorm_rope_kv_insert = attn.can_fuse_qknorm_rope_kv_insert()
         cls, base = type(self), DFlashQwen3Model
-        self._fuse_context_kv = (
+        fuse_context = (
             cls._project_context_kv is base._project_context_kv
             and cls._normalize_context_k is base._normalize_context_k
             and cls._apply_context_rope is base._apply_context_rope
-            and all(attn.fuse_qknorm_rope_kv_insert for attn in layers_attn)
+            and all(
+                getattr(attn, "fuse_qknorm_rope_kv_insert", False)
+                for attn in layers_attn
+            )
             and all(a.rotary_emb.rotary_dim == self._head_dim for a in layers_attn)
             and len({attn.attn.kv_cache_dtype for attn in layers_attn}) == 1
         )
+        self._fused_context_kv_writer = ContextKVWriter() if fuse_context else None
 
     def context_kv_modules(self) -> list[nn.Module]:
         """The modules whose weights the context K/V path (`combine_hidden_states`
@@ -941,17 +947,18 @@ class DFlashQwen3Model(nn.Module):
         hd = self._head_dim
         nkv = self._num_kv_heads
 
+        writer = self._fused_context_kv_writer
         slots = shared_slot_mapping(context_slot_mapping)
         if (
-            slots is not None
-            and self._fuse_context_kv
+            writer is not None
+            and slots is not None
             and context_states.dtype == torch.bfloat16
         ):
             # One launch for every layer's K norm, RoPE and cache insert.
             all_kv = self._project_context_kv_token_major(
                 context_states, num_ctx, L, nkv, hd
             )
-            self._context_kv_writer(
+            writer(
                 self._attn_layers,
                 all_kv,
                 self._k_norm_weights,
