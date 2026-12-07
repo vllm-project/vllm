@@ -56,8 +56,8 @@ def block_fp8_moe_to_mxfp8_(
     """Requantize 3D block-FP8 MoE weights [E, N, K] to OCP MXFP8 in place.
 
     Each 1x32 group along K of the dequantized weight gets the power-of-two
-    scale 2^ceil(log2(amax / 448)), so no group clips. When ``num_shards > 1``
-    (e.g. gated ``w13``) and ``(N // num_shards) % block_n != 0``, each shard's
+    scale 2^ceil(log2(amax / 448)), so no group clips. When `num_shards > 1`
+    (e.g. gated `w13`) and `(N // num_shards) % block_n != 0`, each shard's
     block scales are padded independently along dim 1 and are requantized
     separately.
 
@@ -65,7 +65,7 @@ def block_fp8_moe_to_mxfp8_(
         weight: [E, N, K] float8_e4m3fn weight, overwritten in place.
         block_scale: [E, scale_n, ceil(K / block_k)] dequantization scales
             (float32 or E8M0).
-        block_size: (block_n, block_k) of ``block_scale``.
+        block_size: (block_n, block_k) of `block_scale`.
         num_shards: Number of N-sharded weights concatenated along dim 1
             (2 for gated w13, 1 for w2 or non-gated w13).
 
@@ -133,10 +133,10 @@ def maybe_convert_xpu_block_fp8_moe_to_mxfp8(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Requantize eligible XPU block-FP8 MoE weights to OCP MXFP8 in place.
 
-    Called from ``XPUExpertsBlockFp8.prepare_fp8_weights`` when
-    ``VLLM_XPU_BLOCK_FP8_AS_MXFP8`` is enabled. Updates
-    ``layer.weight_block_size = [1, 32]`` on conversion so downstream
-    ``make_fp8_moe_quant_config`` and ``make_fp8_moe_kernel`` select the
+    Called from `XPUExpertsBlockFp8.prepare_fp8_weights` when
+    `VLLM_XPU_BLOCK_FP8_AS_MXFP8` is enabled. Updates
+    `layer.weight_block_size = [1, 32]` on conversion so downstream
+    `make_fp8_moe_quant_config` and `make_fp8_moe_kernel` select the
     MXFP8 path; leaves ineligible layers unchanged.
     """
     if not envs.VLLM_XPU_BLOCK_FP8_AS_MXFP8:
