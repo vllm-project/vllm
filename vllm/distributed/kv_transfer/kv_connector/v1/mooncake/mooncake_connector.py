@@ -808,6 +808,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS
 
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # Blocks are copied whole from the producer's KV cache, which its own
+        # cache writer filled. That is canonical only if the producer runs the
+        # same build, KV cache dtype and attention config, so the operator
+        # opts in.
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("canonical_kv") is True
+
     @property
     def supports_transfer_polling(self) -> bool:
         return True
@@ -2610,10 +2619,10 @@ class MooncakeConnectorWorker:
                     storage_is_block_major = False
             else:
                 block_stride = cache.stride(0) * cache.element_size()
-                storage_is_block_major = (
-                    tensor_blocks > 0
-                    and tensor_blocks * block_stride == storage.nbytes()
-                )
+                # Like NIXL, tolerate a sub-block tail: ROCm pads the shared
+                # allocation to a page boundary.
+                tail = storage.nbytes() - tensor_blocks * block_stride
+                storage_is_block_major = tensor_blocks > 0 and 0 <= tail < block_stride
                 hnc_contiguous = (
                     cache.ndim == 4
                     and cache.stride(2) == cache.shape[3]
