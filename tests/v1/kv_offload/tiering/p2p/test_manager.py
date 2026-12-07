@@ -18,7 +18,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.conftest import (
+    elapse_p2p_retention_window,
+    make_offloading_config,
+)
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
@@ -50,10 +53,9 @@ from vllm.v1.kv_offload.tiering.p2p.manager import (
     _RECONNECT_MAX_BACKOFF_S,
     _RETAINED_HOLD_CAP_S,
     _UNBOUND_STORE_TIMEOUT_S,
-    P2PDestInfo,
     P2PSecondaryTierManager,
-    P2PSourceInfo,
-    _annotate_req_context,
+    _parse_dest,
+    _parse_source,
 )
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
@@ -116,11 +118,21 @@ def _remote_decoder_kv_params(kv_request_id: str = "req-1") -> dict:
     return {"remote_decoder": {"kv_request_id": kv_request_id}}
 
 
-def _req_context(kv_params: dict | None = None) -> ReqContext:
-    ctx = ReqContext(req_id="test", kv_transfer_params=kv_params)
-    # Mirror on_new_request: parse the P2P routing state once and cache it,
-    # so lookup/submit_*/on_request_finished can read it back via get_state.
-    _annotate_req_context(ctx)
+def _req_context(kv_params: dict | None = None, req_id: str = "test") -> ReqContext:
+    return ReqContext(req_id=req_id, kv_transfer_params=kv_params)
+
+
+def _open_request(
+    monkeypatch: pytest.MonkeyPatch,
+    mgr: P2PSecondaryTierManager,
+    kv_params: dict | None = None,
+) -> ReqContext:
+    """Start a request on a stubbed manager whose outbound sessions open."""
+    monkeypatch.setattr(
+        mgr, "_get_or_create_session", lambda peer_id: _FakeSession(peer_id=peer_id)
+    )
+    ctx = _req_context(kv_params)
+    mgr.on_new_request(ctx)
     return ctx
 
 
@@ -153,12 +165,14 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._hash_seed = "0"
     mgr._finished_jobs = []
     mgr._failed_req_ids = set()
+    mgr._fetching = {}
     mgr._sessions = {}
     mgr._reaped_sessions = []
     mgr._reconnect_backoff = {}
     mgr._data_plane_faults = {}
     mgr._kv_to_session = {}
     mgr._unbound_stores = {}
+    mgr._skipped_prefill_ids = set()
     mgr._reaped_stores = {}
     mgr._unbound_store_timeout_s = _UNBOUND_STORE_TIMEOUT_S
     mgr._failed_serve_ctxs = []
@@ -203,6 +217,7 @@ def _init_offloading_spec() -> SimpleNamespace:
     """Minimal offloading_spec for driving the real __init__."""
     return SimpleNamespace(
         config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
+        async_init=False,
         blocks_per_chunk=1,
     )
 
@@ -321,39 +336,45 @@ class TestPeerIdFromParams:
 
 
 class TestLookup:
-    def test_lookup_returns_miss_without_kv_params(self):
+    def test_lookup_returns_miss_without_kv_params(self, monkeypatch):
         mgr = _make_manager()
-        ctx = _req_context(kv_params=None)
+        ctx = _open_request(monkeypatch, mgr, kv_params=None)
         assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.MISS
 
-    def test_lookup_returns_miss_without_required_fields(self):
+    def test_lookup_returns_miss_without_required_fields(self, monkeypatch):
         mgr = _make_manager()
-        ctx = _req_context(kv_params={"remote_prefiller": {"remote_host": "x"}})
+        ctx = _open_request(
+            monkeypatch, mgr, kv_params={"remote_prefiller": {"remote_host": "x"}}
+        )
         assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.MISS
 
-    def test_lookup_returns_hit_for_valid_request(self):
+    def test_lookup_returns_hit_for_valid_request(self, monkeypatch):
         mgr = _make_manager()
-        ctx = _req_context(kv_params=_remote_prefiller_kv_params())
+        ctx = _open_request(monkeypatch, mgr, kv_params=_remote_prefiller_kv_params())
         assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.HIT
 
-    def test_lookup_returns_miss_for_failed_request(self):
+    def test_lookup_returns_miss_for_failed_request(self, monkeypatch):
         mgr = _make_manager()
         mgr._failed_req_ids.add("req-1")
-        ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"))
+        ctx = _open_request(
+            monkeypatch, mgr, _remote_prefiller_kv_params(kv_request_id="req-1")
+        )
         assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.MISS
 
-    def test_lookup_returns_hit_for_different_request_id(self):
+    def test_lookup_returns_hit_for_different_request_id(self, monkeypatch):
         mgr = _make_manager()
         mgr._failed_req_ids.add("req-1")
-        ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-2"))
+        ctx = _open_request(
+            monkeypatch, mgr, _remote_prefiller_kv_params(kv_request_id="req-2")
+        )
         assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.HIT
 
-    def test_lookup_returns_miss_without_prefill_key(self):
+    def test_lookup_returns_miss_without_prefill_key(self, monkeypatch):
         """No `remote_prefiller` sub-dict means the request was not routed for
         remote prefill — local prefill should run instead, so lookup()
         returns MISS even when a stale `remote_decoder` block is present."""
         mgr = _make_manager()
-        ctx = _req_context(kv_params=_remote_decoder_kv_params())
+        ctx = _open_request(monkeypatch, mgr, kv_params=_remote_decoder_kv_params())
         assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.MISS
 
 
@@ -447,7 +468,7 @@ class _RecordingParent:
     def lookup(self, key, ctx):
         return LookupResult.MISS
 
-    def create_store_job(self, keys, ctx):
+    def claim_hits(self, keys, ctx):
         raise AssertionError("unreachable")
 
     def on_request_finished(self, ctx) -> None:
@@ -661,6 +682,7 @@ class TestSubmitLoad:
             kv_params=params,
         )
         ctx = job.req_context
+        mgr.on_new_request(ctx)
         assert mgr.lookup(OffloadKey(b"prompt"), ctx) is LookupResult.HIT
 
         mgr.submit_load(job)
@@ -671,7 +693,8 @@ class TestSubmitLoad:
         assert mgr.lookup(OffloadKey(b"prompt"), ctx) is expected
         assert mgr.lookup(OffloadKey(b"generated"), ctx) is expected
         # A fresh request has its own handoff, even with the same transfer ID.
-        fresh = _req_context(kv_params=params)
+        fresh = _req_context(kv_params=params, req_id="fresh")
+        mgr.on_new_request(fresh)
         assert mgr.lookup(OffloadKey(b"prompt"), fresh) is LookupResult.HIT
 
     def test_missing_consumer_flag_fails(self):
@@ -813,14 +836,18 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
 
     expected = [LookupResult.HIT_PENDING, LookupResult.HIT_PENDING, LookupResult.MISS]
     assert prefix_lookup() == expected
-    tiering.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=()))
+    tiering.on_schedule_end(
+        ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
+    )
     assert sent_fetch_rounds() == [0]
 
     # Free space before the deferred rescan: the tail must still MISS.
     primary.complete_write([filler], other, success=False)
     assert primary._get_num_free_chunks() == 1
     assert prefix_lookup() == expected
-    tiering.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=()))
+    tiering.on_schedule_end(
+        ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
+    )
     assert sent_fetch_rounds() == [0]
 
 
@@ -924,6 +951,43 @@ class TestOnRequestFinished:
         assert not results[0].success
         assert mgr._failed_req_ids == set()
 
+    def test_on_request_finished_drops_fetching_state(self, monkeypatch):
+        """Finished consumer state is removed, so reusing the req_id for a
+        local request does not inherit the old routing state."""
+        mgr = _make_manager()
+        ctx = _open_request(monkeypatch, mgr, kv_params=_remote_prefiller_kv_params())
+        assert mgr.lookup(OffloadKey(b"key"), ctx) is LookupResult.HIT
+
+        mgr.on_request_finished(ctx)
+
+        reused = _req_context(kv_params=None, req_id=ctx.req_id)
+        mgr.on_new_request(reused)
+        assert mgr.lookup(OffloadKey(b"key"), reused) is LookupResult.MISS
+
+    def test_submit_store_and_load_after_request_finished(self):
+        """Transfers submitted after on_request_finished still resolve their
+        roles from the job's ReqContext."""
+        mgr = _make_manager()
+        peer_id = "10.0.0.1:8000"
+        session = _FakeSession(peer_id=peer_id, connected=True)
+        mgr._sessions[peer_id] = session
+
+        store_params = _remote_decoder_kv_params(kv_request_id="store-req")
+        store_job = _job_metadata(job_id=1, kv_params=store_params)
+        mgr.on_new_request(store_job.req_context)
+        mgr.on_request_finished(store_job.req_context)
+        mgr.submit_store(store_job)
+        assert "store-req" in mgr._unbound_stores
+        assert mgr._finished_jobs == []
+
+        load_params = _remote_prefiller_kv_params(kv_request_id="load-req")
+        load_job = _job_metadata(job_id=2, kv_params=load_params)
+        mgr.on_new_request(load_job.req_context)
+        mgr.on_request_finished(load_job.req_context)
+        mgr.submit_load(load_job)
+        assert session.requests == [(2, "load-req")]
+        assert mgr._finished_jobs == []
+
     def _make_with_failed(self) -> P2PSecondaryTierManager:
         mgr = _make_manager()
         mgr._failed_req_ids = {"req-1"}
@@ -967,6 +1031,7 @@ class TestOnRequestFinished:
         mgr._sessions[peer_id] = session
         ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"))
         job = _job_metadata(1, kv_params=ctx.kv_transfer_params)
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
         mgr.on_request_finished(job.req_context)
         assert session.finishes == ["req-1"]
@@ -1398,7 +1463,9 @@ class TestHasPendingWork:
             connector_scheduler._reset_fence = {}
             connector_scheduler._manager_results = _ManagerResults(
                 pending=manager.on_schedule_end(
-                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                    ScheduleEndContext(
+                        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                    )
                 )
             )
             connector = object.__new__(OffloadingConnector)
@@ -1464,7 +1531,9 @@ class TestHasPendingWork:
             connector_scheduler._reset_fence = {}
             connector_scheduler._manager_results = _ManagerResults(
                 pending=manager.on_schedule_end(
-                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                    ScheduleEndContext(
+                        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                    )
                 )
             )
             connector = object.__new__(OffloadingConnector)
@@ -1835,7 +1904,11 @@ class TestBidirectionalManager:
             list(mgr_b.get_finished_jobs())
         assert mgr_a._sessions["B:2"].ready
         assert mgr_a.lookup(b"key", ctx) == LookupResult.RETRY
-        mgr_a.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        mgr_a.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
 
         # Stop the server's progress without closing its live connection.
         lookup_clock.now = _LOOKUP_TIMEOUT_S - 1
@@ -1863,7 +1936,11 @@ class TestBidirectionalManager:
         assert not mgr_a._sessions["B:2"].ready
 
         assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
-        mgr_a.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        mgr_a.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
         sent = mgr_a._control._inbound_outbound["B:2"]._outbox  # type: ignore[attr-defined]  # _LoopbackControl
         assert [m[TYPE_KEY] for m in sent] == [ConnectMsg.TYPE]
 
@@ -2007,7 +2084,9 @@ class TestBidirectionalManager:
             old_peer_session = mgr_b._sessions[peer_a]
             assert mgr_a.lookup(b"key", ctx) == LookupResult.RETRY
             mgr_a.on_schedule_end(
-                ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+                )
             )
 
             lookup_clock.now = _LOOKUP_TIMEOUT_S
@@ -2021,7 +2100,7 @@ class TestBidirectionalManager:
                 assert recv_monitor_message(monitor)["event"] == zmq.EVENT_DISCONNECTED
 
             new_ctx = _req_context(
-                _remote_kv_source_kv_params("127.0.0.1", port_b, "req-2")
+                _remote_kv_source_kv_params("127.0.0.1", port_b, "req-2"), "test-2"
             )
             mgr_a.on_new_request(new_ctx)
             poll_until(both_ready)
@@ -2561,7 +2640,9 @@ class TestOnScheduleEnd:
         before_jobs = list(mgr._finished_jobs)
         assert (
             mgr.on_schedule_end(
-                ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+                )
             )
             is None
         )
@@ -2701,6 +2782,7 @@ class TestBindHostPortDefaults:
             ),
         )
         spec = SimpleNamespace(
+            async_init=False,
             blocks_per_chunk=1,
             config=SimpleNamespace(
                 parallel=SimpleNamespace(data_parallel_index=dp_index)
@@ -3452,14 +3534,15 @@ def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock
         secondary_tiers=[example, server],
         tier_poll_interval_s=0,
     )
-    step_end = ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+    step_end = ScheduleEndContext(
+        new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+    )
 
     def peer_lookup(kv_request_id: str) -> LookupResult:
         ctx = ReqContext(
             req_id=kv_request_id,
             kv_transfer_params=_remote_kv_source_kv_params("B", 2, kv_request_id),
         )
-        _annotate_req_context(ctx)
         consumer.on_new_request(ctx)
         for _ in range(3):
             list(consumer.get_finished_jobs())
@@ -3528,13 +3611,14 @@ def _peer_hit(
     step_producer: bool,
 ) -> ReqContext:
     """Drive a consumer lookup until the producer pins key as a HIT."""
-    step_end = ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+    step_end = ScheduleEndContext(
+        new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+    )
     host, port = "B", 2
     ctx = ReqContext(
         req_id="req-peer",
         kv_transfer_params=_remote_kv_source_kv_params(host, port, "req-peer"),
     )
-    _annotate_req_context(ctx)
     consumer.on_new_request(ctx)
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -3568,7 +3652,7 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
         else:
             # The peer releases its lookup pin with an empty fetch.
             consumer.on_request_finished(ctx)
-        tiering.on_schedule_end(ScheduleEndContext([], ()))
+        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         assert list(consumer.get_finished_jobs()) == (
             [JobResult(7, True)] if fetch else []
         )
@@ -3601,7 +3685,7 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
     )
     (producer,) = tiering.secondary_tiers
     primary = tiering.primary_tier
-    step_end = ScheduleEndContext([], ())
+    step_end = ScheduleEndContext([], (), ())
     try:
         seed_ctx = ReqContext(req_id="seed")
         trigger = StoreTrigger.ON_COMPUTE
@@ -3615,9 +3699,10 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
             tiering.on_schedule_end(step_end)
         consumer.submit_load(_job_metadata(10, [fetched], [0], ctx.kv_transfer_params))
         tiering.on_schedule_end(step_end)
-        job = tiering.create_store_job(
-            [fetched, unfetched], _req_context(_remote_decoder_kv_params())
-        )
+        job = tiering._claim(
+            [fetched, unfetched], _req_context(_remote_decoder_kv_params()), 0
+        ).job
+        assert job is not None
         producer.submit_store(job)
         tiering.on_schedule_end(step_end)
         assert list(consumer.get_finished_jobs()) == [JobResult(10, True)]
@@ -3720,7 +3805,7 @@ def drain_transports():
 
 
 @pytest.fixture
-def drain_peers(monkeypatch, drain_transports, manager_lock):
+def drain_peers(monkeypatch, drain_transports, manager_lock, request):
     """Real managers and sessions; only the wire transports are in memory."""
     init_none_hash(sha256)
     a = _LoopbackControl("A:1")
@@ -3735,20 +3820,90 @@ def drain_peers(monkeypatch, drain_transports, manager_lock):
         manager_module, "NixlTransport", lambda *_, **__: next(transports)
     )
     spec = CPUOffloadingSpec(make_offloading_config())
+    second_spec = CPUOffloadingSpec(make_offloading_config())
+    second_spec.async_init = getattr(request, "param", False)
     peers = [
         P2PSecondaryTierManager(
-            spec,
+            peer_spec,
             _parent_ctx(memoryview(bytearray(65536)), manager_lock),
             host=host,
             port=port,
         )
-        for host, port in [("A", 1), ("B", 2)]
+        for peer_spec, host, port in [(spec, "A", 1), (second_spec, "B", 2)]
     ]
     try:
         yield peers
     finally:
         for peer in peers:
             peer.shutdown()
+
+
+@pytest.mark.parametrize("drain_peers", [True], indirect=True)
+def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers, monkeypatch):
+    decoder, prefiller = drain_peers
+    prefill = ReqContext(
+        req_id="prefill", kv_transfer_params=_remote_decoder_kv_params()
+    )
+    assert not prefiller.on_new_request(prefill).receives_stores
+    prefiller.on_request_finished(prefill)
+    elapse_p2p_retention_window(monkeypatch)
+    list(prefiller.get_finished_jobs())
+
+    decode = ReqContext(
+        req_id="decode", kv_transfer_params=_remote_prefiller_kv_params("B", 2)
+    )
+    decoder.on_new_request(decode)
+    prefiller.start_background_init()
+    prefiller._finish_background_init()
+    for _ in range(3):
+        list(decoder.get_finished_jobs())
+        list(prefiller.get_finished_jobs())
+    decoder.submit_load(
+        TieringTransferJob(
+            1,
+            decode,
+            [OffloadKey(b"key")],
+            is_promotion=True,
+            alloc_fn=lambda keys, ctx: (list(keys), np.array([0])),
+        )
+    )
+    list(prefiller.get_finished_jobs())
+    assert list(decoder.get_finished_jobs()) == [JobResult(1, False)]
+
+
+@pytest.mark.parametrize("drain_peers", [True], indirect=True)
+def test_p2p_registration_only_enables_new_requests(drain_peers):
+    ready, warming = drain_peers
+    old = ReqContext(
+        req_id="old",
+        kv_transfer_params=_remote_prefiller_kv_params("B", 2)
+        | _remote_decoder_kv_params(),
+    )
+    new = ReqContext(
+        req_id="new",
+        kv_transfer_params=_remote_prefiller_kv_params("A", 1)
+        | _remote_decoder_kv_params(),
+    )
+    key = OffloadKey(b"key")
+
+    # A ready sibling can populate routing metadata on the same request.
+    assert ready.on_new_request(old).receives_stores
+    assert not warming.on_new_request(old).receives_stores
+    assert warming.lookup(key, old) is LookupResult.MISS
+    warming.start_background_init()
+    warming._finish_background_init()
+    assert warming.is_ready()
+    assert warming.lookup(key, old) is LookupResult.MISS
+    warming.submit_store(
+        TieringTransferJob(1, old, [key], is_promotion=False, chunk_ids=np.array([0]))
+    )
+    assert list(warming.get_finished_jobs()) == [JobResult(1, False)]
+    assert warming.on_new_request(new).policy is OffloadPolicy.REQUEST_LEVEL
+    assert warming.lookup(key, new) is LookupResult.HIT
+    warming.on_request_finished(old)
+    assert warming.lookup(key, new) is LookupResult.HIT
+    warming.on_request_finished(new)
+    ready.on_request_finished(old)
 
 
 @pytest.mark.parametrize("bound", [False, True])
@@ -3816,7 +3971,7 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
         tiering.complete_store(
             store.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
         )
-        tiering.on_schedule_end(ScheduleEndContext([], ()))
+        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         tiering.reset_cache()
         tiering.on_reset_flushed()
         assert all(tiering.lookup(key, ctx) is LookupResult.MISS for key in keys)
@@ -3895,7 +4050,7 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
     key = OffloadKey(b"symmetric")
     local_ctx = ReqContext(req_id="local")
     ctx = _req_context(_remote_kv_source_kv_params("B", 2, "symmetric"))
-    step = ScheduleEndContext([], ())
+    step = ScheduleEndContext([], (), ())
 
     def store():
         output = tiering.prepare_store(
@@ -3963,8 +4118,7 @@ class TestNonDictRoleParamsRejected:
         ],
     )
     def test_non_dict_remote_prefiller_treated_as_absent(self, bad_value):
-        ctx = _req_context(kv_params={"remote_prefiller": bad_value})
-        assert ctx.get_state(P2PSourceInfo) is None
+        assert _parse_source({"remote_prefiller": bad_value}) is None
 
     @pytest.mark.parametrize(
         "bad_value",
@@ -3976,8 +4130,7 @@ class TestNonDictRoleParamsRejected:
         ],
     )
     def test_non_dict_remote_decoder_fails_closed(self, bad_value):
-        ctx = _req_context(kv_params={"remote_decoder": bad_value})
-        dest = ctx.get_state(P2PDestInfo)
+        dest = _parse_dest({"remote_decoder": bad_value})
         assert dest is not None
         assert dest.kv_request_id is None
 
@@ -3991,8 +4144,7 @@ class TestNonDictRoleParamsRejected:
         ],
     )
     def test_non_dict_remote_kv_source_treated_as_absent(self, bad_value):
-        ctx = _req_context(kv_params={"remote_kv_source": bad_value})
-        assert ctx.get_state(P2PSourceInfo) is None
+        assert _parse_source({"remote_kv_source": bad_value}) is None
 
     @pytest.mark.parametrize(
         "bad_params",
@@ -4004,14 +4156,13 @@ class TestNonDictRoleParamsRejected:
         ],
     )
     def test_non_dict_kv_params_treated_as_absent(self, bad_params):
-        ctx = _req_context(kv_params=bad_params)
-        assert ctx.get_state(P2PSourceInfo) is None
-        assert ctx.get_state(P2PDestInfo) is None
+        assert _parse_source(bad_params) is None
+        assert _parse_dest(bad_params) is None
 
     @pytest.mark.parametrize("request_id", [17, ["id"], {"id": "req"}])
     def test_non_string_transfer_ids_do_not_become_routing_keys(self, request_id):
-        source = _req_context(
-            kv_params={
+        source = _parse_source(
+            {
                 "remote_prefiller": {
                     "remote_host": "host",
                     "remote_port": 8000,
@@ -4019,11 +4170,9 @@ class TestNonDictRoleParamsRejected:
                 }
             }
         )
-        assert source.get_state(P2PSourceInfo) is None
+        assert source is None
 
-        dest = _req_context(
-            kv_params={"remote_decoder": {"kv_request_id": request_id}}
-        ).get_state(P2PDestInfo)
+        dest = _parse_dest({"remote_decoder": {"kv_request_id": request_id}})
         assert dest is not None
         assert dest.kv_request_id is None
 
