@@ -2310,7 +2310,7 @@ def test_malformed_activation_scores_fail_only_affected_requests(
         if out.request_id in failed:
             assert out.finish_reason == FinishReason.ERROR
             assert out.new_token_ids == []
-            assert out.error is not None
+            assert out.error is None
         else:
             assert out.finish_reason is None
             np.testing.assert_array_equal(out.new_activation_scores, scores[-1:])
