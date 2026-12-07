@@ -36,7 +36,9 @@ pub use parser::tool::{ToolParser, ToolParserError, ToolParserRegistry};
 pub use parser::unified::UnifiedParserRegistry;
 pub use parser::{ParserSelection, ToolStrictLevel};
 pub use reasoning::{EffortValue, ReasoningControl};
-pub use registry::{ModelRegistry, Registry};
+pub use registry::{
+    InvalidModelRegistry, ModelRegistry, Registry, RegistryKey, RegistryProblem, RegistryRule,
+};
 pub use renderer::hf::ChatTemplateContentFormatOption;
 pub use renderer::{
     ChatRenderer, DynChatRenderer, MediaPartSource, RenderedPrompt, RendererContext,

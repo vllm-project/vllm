@@ -79,6 +79,7 @@ impl RenderConfig {
     /// Validate configuration before initializing renderer/tokenizer backends
     /// or binding a listener, resolving names against `registry`.
     pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
+        registry.validate()?;
         registry.validate_renderer_selection(&self.renderer)?;
         registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if self.max_logprobs.is_some_and(|value| value < -1) {
