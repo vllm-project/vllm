@@ -8,6 +8,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
+from unittest import TestCase
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
@@ -155,7 +156,24 @@ def test_engine_core():
     assert engine_core.scheduler.has_unfinished_requests()
     assert not engine_core.scheduler.has_finished_requests()
 
-    engine_core.abort_requests([request_id])
+    queued_request = make_request()
+    engine_core.add_request(*engine_core.preprocess_add_request(queued_request))
+    assert len(scheduler.waiting) == 1
+
+    with TestCase().assertLogs("vllm.v1.engine.core", level="DEBUG") as logs:
+        engine_core.abort_requests([request_id, queued_request.request_id])
+        engine_core.abort_requests([request_id, "unknown-request"])
+
+    assert sorted(
+        record.getMessage()
+        for record in logs.records
+        if record.msg == "Scheduler aborted request %r."
+    ) == sorted(
+        [
+            f"Scheduler aborted request {request_id!r}.",
+            f"Scheduler aborted request {queued_request.request_id!r}.",
+        ]
+    )
     assert len(scheduler.waiting) == 0
     assert len(scheduler.running) == 0
     assert not engine_core.scheduler.has_unfinished_requests()

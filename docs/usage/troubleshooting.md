@@ -63,6 +63,14 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 
 The DP coordinator's `Received stats for out-of-order step` diagnostic is logged at DEBUG level. Statistics from different engines can arrive in a different step order; this message alone does not indicate a failed request. Set `VLLM_LOGGING_LEVEL=DEBUG` to inspect these reports.
 
+To inspect request aborts in EngineCore, set `VLLM_LOGGING_LEVEL=DEBUG` before
+starting vLLM, or use `VLLM_LOGGING_CONFIG_PATH` to enable DEBUG only for
+`vllm.v1.engine.core`. A `Scheduler aborted request` entry records the internal ID
+of a request that `EngineCore.abort_requests()` moved to the aborted state.
+This includes cleanup after the frontend matches a stop string.
+Bulk aborts during shutdown or scheduler pause use a separate path. KV cache
+cleanup can finish later.
+
 ## GPU-CPU synchronization errors
 
 Set `VLLM_GPU_SYNC_CHECK=error` before starting vLLM to check for unexpected

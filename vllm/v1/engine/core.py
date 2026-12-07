@@ -611,7 +611,12 @@ class EngineCore:
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
-        self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+        aborted_requests = self.scheduler.finish_requests(
+            request_ids, RequestStatus.FINISHED_ABORTED
+        )
+        if logger.isEnabledFor(DEBUG):
+            for request in aborted_requests:
+                logger.debug("Scheduler aborted request %r.", request.request_id)
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
