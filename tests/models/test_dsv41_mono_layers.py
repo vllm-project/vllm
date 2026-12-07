@@ -246,7 +246,9 @@ class MonoProbe:
             if isinstance(m, DeepseekV4DecoderLayer)
         }
 
-    def capture_steps(self, lens: list[int], pin: bool = True) -> None:
+    def capture_steps(
+        self, lens: list[int], pin: bool = True, tie: float = 5e-3
+    ) -> None:
         """Keep each decoder layer's outputs (x, residual) for every decode
         token taken in a decode-only step (the steps the mono path takes),
         keyed by (layer, prompt length, position): a request's step and row
@@ -257,17 +259,12 @@ class MonoProbe:
 
         With `pin` (vLLM's path) it also keeps, under the same keys, each
         row's FFN output under every routing within its tie band: the experts
-        whose biased score is within `tie` of the 6th / 7th midpoint, the same
-        number of them taken, so a flip needs a 6th / 7th gap under 2 * `tie`.
-        Layer 0's FFN input differs by about 0.1% between the paths, which
-        moves scores near 0.8 by about 1e-3: `tie` is 2.5e-3 there. Past it the
-        input carries the earlier layers' differences (0.4-0.7%, more where
-        vLLM's own decodes differ, as at TP8; 1.0-2.5% on gfx942): 1e-2. Each
-        replay runs the whole step with the band's biases pushed by +-100: the
-        scores, and so the routing weights, stay vLLM's. vLLM's own routing is
-        replayed too: the hook's fp32 scores may order two band experts unlike
-        vLLM's router. A band of more than MAX_ROUTINGS routings is not
-        replayed (a flip there fails)."""
+        whose biased score is within `tie` (2.5e-3 at layer 0) of the 6th / 7th
+        midpoint, the same number of them taken, so a flip needs a 6th / 7th
+        gap under 2 * `tie`. Each replay runs the whole step with the band's
+        biases pushed by +-100, so the scores and routing weights stay vLLM's;
+        vLLM's own routing is replayed too. A band of more than MAX_ROUTINGS
+        routings is not replayed (a flip there fails)."""
         from vllm.distributed import get_tp_group
         from vllm.forward_context import get_forward_context
 
@@ -293,7 +290,7 @@ class MonoProbe:
             return keep
 
         def pin_hook(layer_id, layer):
-            tie = 2.5e-3 if layer_id == 0 else 1e-2
+            width = 2.5e-3 if layer_id == 0 else tie
 
             def pin(ffn, args, kwargs):
                 # vLLM's path only (the mono kernels route inside)
@@ -312,7 +309,7 @@ class MonoProbe:
                 score = torch.nn.functional.softplus(logits).sqrt() + bias.float()
                 score, order = get_tp_group().broadcast(score).sort(descending=True)
                 mid = score[:, k - 1 : k + 1].mean(-1, keepdim=True)
-                near, order = ((score - mid).abs() < tie).cpu(), order.cpu()
+                near, order = ((score - mid).abs() < width).cpu(), order.cpu()
                 saved = bias.data.clone()
                 self._pinning = True
                 try:
@@ -612,8 +609,11 @@ def _decode(
     ) as runner:
         eager = graph_sizes is None
         if eager:
+            # past layer 0 a flip needs a 6th / 7th gap under 1e-2, 2e-2 where
+            # the inputs differ more (gfx942, fp8_e4m3 KV)
+            tie = 1e-2 if arch == "gfx942" or kv == "fp8_e4m3" else 5e-3
             runner.llm.collective_rpc(
-                "capture_steps", args=([len(p) for p in prompts], not mono)
+                "capture_steps", args=([len(p) for p in prompts], not mono, tie)
             )
         params = SamplingParams(temperature=0.0, max_tokens=STEPS + 1, logprobs=0)
         decodes = []
@@ -833,38 +833,24 @@ def test_mono_decode_matches_the_model(
         return same
 
     # Each layer's outputs for those tokens, mono against vLLM's path, token by
-    # token. The layer's output x is its MoE's, whose activations the kernels
-    # quantize to MXFP8 by their own convention, so the 0.1% difference of its
-    # input grows to 2% at layer 0, 3.2% at most (TP8, fp8_e4m3 KV, whose
-    # input differs the most): 3.75%. Each later layer takes the previous
-    # one's slightly different output, which random weights amplify (5.5% at
-    # most): 8%. The residual stream differs little: 1% (0.63% at most, by
-    # layer 4).
-    # Those bounds catch a gross error on any token. A small one shows in the
-    # spread instead: with the same weights and prompts the errors' upper
-    # quartile by layer, of x and of the residual stream, is close to the same
-    # every run (CLEAN_UPPER_QUARTILES), and must stay under 1.3x that. A
-    # quarter of the steps' rows off by a few percent moves it: a routing
-    # weight off by 7% on half the rows, an attention that misses a key, a
-    # residual mix with another scale, an indexer fed another row's query.
+    # token. x is the layer's MoE output, whose activations the kernels quantize
+    # to MXFP8 by their own convention: 3% at layer 0 (3.75% with fp8_e4m3 KV,
+    # whose input differs the most), 8% past it (random weights amplify the
+    # previous layer's difference). The residual stream: 1%.
+    # A small error shows in the spread instead: the errors' upper quartile by
+    # layer is close to the same every run (CLEAN_UPPER_QUARTILES) and must
+    # stay under 1.3x that.
     # A token whose top-6 routing is a near-tie may take other experts on one
-    # path, and its x then differs by about 50%: it must match, within the same
-    # bound, vLLM's MoE under one of the routings of the tie band
-    # (`capture_steps`). Its residual stream differs from then on, so the later
-    # layers are exempt for it, and at most a quarter of the tokens may flip.
-    # On gfx942 vLLM's path runs the MoE with bf16 activations, while the
-    # kernels quantize them to MXFP8 before both expert GEMMs, as on CDNA4.
-    # With these random weights that alone moves the FFN output by 4.65%
-    # (5.0% at most over 256 tokens), so layer 0 gets 6% there (5.3% seen).
-    # The later layers' 8% holds on gfx942 too (5.6% seen). The residual
-    # stream then differs by 1.0% after layer 1 and by up to 2.5% after layer
-    # 4: 3%. That moves scores near 0.8 by up to about 2e-2; past layer 0 a
-    # flip there is a 6th / 7th gap under 2e-2, as on CDNA4 (1.1e-2 seen).
-    # And 22% of the tokens flip an expert at some layer, at 8 and at 42 rows
-    # alike, so up to a third may flip there instead of a quarter. Its
-    # quartiles are not bounded (not measured there).
+    # path: its x must then match vLLM's MoE under one of the routings of the
+    # tie band (`capture_steps`), the later layers are exempt for it, and at
+    # most a quarter of the tokens may flip.
+    # On gfx942 vLLM's path runs the MoE with bf16 activations while the
+    # kernels quantize them to MXFP8, which alone moves the FFN output by about
+    # 5%: layer 0 gets 6% there, the residual stream 3%, and up to a third of
+    # the tokens may flip; its quartiles are not bounded.
     gfx942 = arch == "gfx942"
-    res_bound, first_bound = (0.03, 0.06) if gfx942 else (0.01, 0.0375)
+    res_bound = 0.03 if gfx942 else 0.01
+    first_bound = 0.06 if gfx942 else 0.0375 if kv == "fp8_e4m3" else 0.03
     clean = None if gfx942 else CLEAN_UPPER_QUARTILES.get((tp, rows, kv))
     flip_divisor = 3 if gfx942 else 4
     for rank in range(tp):
