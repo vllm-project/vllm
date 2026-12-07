@@ -1374,11 +1374,16 @@ class Qwen2VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessingInfo])
         )
         image_processor = self.info.get_image_processor(**hf_kwargs)
         patch_size = image_processor.patch_size
+        images_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs).get(
+            "images_kwargs", {}
+        )
+        do_resize = images_kwargs.get("do_resize", image_processor.do_resize)
         image_grid_thw = []
         for image in images:
             size, _ = self.info._get_vision_info(
                 image_width=image.width,
                 image_height=image.height,
+                do_resize=do_resize,
                 image_processor=image_processor,
                 mm_kwargs=hf_kwargs,
             )
