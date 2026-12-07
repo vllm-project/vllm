@@ -894,6 +894,7 @@ class TestMaxTokensNotReservation:
         [
             ("generate", {"truncate_prompt_tokens": -1}, 99),
             ("generate", {"truncation": True}, 99),
+            ("generate", {"truncation": True, "max_length": None}, 99),
             ("generate", {"truncation": True, "max_length": 50}, 50),
             ("pooling", {"truncate_prompt_tokens": -1}, 100),
             ("pooling", {"truncation": True}, 100),
