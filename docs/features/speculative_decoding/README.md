@@ -53,8 +53,6 @@ remaining prompt token without draft padding, and reserves zero Mamba draft
 state blocks per request.
 
 The connector must support different numbers of Mamba state blocks on P and D.
-With NIXL, set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both instances.
-Mooncake does not yet support mismatched Mamba state block counts between P and D.
 DFlash's `prefill_context_kv_only` can be enabled separately to save drafter memory.
 
 ## DSpine
