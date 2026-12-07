@@ -218,9 +218,9 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
-        if self.scheduler.connector is not None:  # type: ignore
-            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
-        if self.scheduler.ec_connector is not None:  # type: ignore
+        if self.scheduler.connector is not None:
+            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+        if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
         self.mm_receiver_cache = engine_receiver_cache_from_config(vllm_config)
@@ -2974,15 +2974,24 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        scheduler_state = self.scheduler.collect_dp_state()
+        if scheduler_state is None and (
+            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
 
-        parallel_config = self.vllm_config.parallel_config
-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
-            self.dp_group,
-            has_unfinished=local_unfinished,
-            pending_pause=self.pending_pause,
+        has_unfinished, pause_consensus, scheduler_states = (
+            self.vllm_config.parallel_config.sync_dp_state(
+                self.dp_group,
+                has_unfinished=local_unfinished,
+                pending_pause=self.pending_pause,
+                scheduler_state=scheduler_state,
+            )
         )
+        if scheduler_states is not None:
+            self.scheduler.update_dp_state(
+                scheduler_states, all_idle=not has_unfinished
+            )
 
         if pause_consensus:
             self.ignore_start_dp_wave = True
