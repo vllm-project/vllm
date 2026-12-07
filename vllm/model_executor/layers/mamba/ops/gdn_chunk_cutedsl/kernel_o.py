@@ -367,6 +367,8 @@ class Sm100ChunkOKernel:
             col_indices = col_indices.load().reshape((2, 1))
 
             for global_chunk_id in range(bid, num_global_chunks, grid_x):
+                # Sync before s_g_cu writes so all previous reads finish.
+                cute.arch.barrier(barrier_id=1, number_of_threads=128)
                 if tid_ < BT:
                     seq_id = chunk_indices[global_chunk_id, 0]
                     chunk_id = chunk_indices[global_chunk_id, 1]
@@ -411,9 +413,6 @@ class Sm100ChunkOKernel:
                 _tcgen05.wait_st()
                 _tcgen05.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(mask_mbar)
-                # All mask warps must finish reading s_g_cu before warps 4 and 5
-                # store the next chunk's values at the top of the loop.
-                cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
                 parity ^= 1
 
