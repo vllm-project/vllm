@@ -44,6 +44,7 @@ from vllm.distributed import (
     in_single_pp_stage,
     model_parallel_is_initialized,
 )
+from vllm.distributed.elastic_ep import disk_load
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import (
@@ -1138,7 +1139,7 @@ def safetensors_weights_iterator(
             avail_bytes / 1024**3,
         )
 
-    if should_prefetch:
+    if should_prefetch and not disk_load.active():
         _prefetch_all_checkpoints(
             sorted_files,
             num_prefetch_threads=safetensors_prefetch_num_threads,

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import torch
 
+from vllm.distributed.elastic_ep import disk_load
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -771,6 +772,12 @@ class RoutedExperts(PluggableLayer):
         use_global_sf = _uses_global_input_scale(base_quant_method, weight_name)
 
         if expert_id == -1 and not use_global_sf:
+            if "input_scale" in weight_name and disk_load.active():
+                raise NotImplementedError(
+                    "--elastic-ep-load-weights-from-disk needs activation "
+                    "scales shared across all experts; "
+                    f"{type(base_quant_method).__name__} keeps them per rank."
+                )
             # Failed to load this param since it's not local to this rank
             return False if return_success else None
         # Hereafter, `expert_id` is local physical id

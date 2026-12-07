@@ -555,6 +555,9 @@ class EngineArgs:
     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
     enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
     elastic_ep_max_dp_size: int = ParallelConfig.elastic_ep_max_dp_size
+    elastic_ep_load_weights_from_disk: bool = (
+        ParallelConfig.elastic_ep_load_weights_from_disk
+    )
     enable_dbo: bool = ParallelConfig.enable_dbo
     ubatch_size: int = ParallelConfig.ubatch_size
     dbo_decode_token_threshold: int = ParallelConfig.dbo_decode_token_threshold
@@ -1350,6 +1353,10 @@ class EngineArgs:
         parallel_group.add_argument(
             "--elastic-ep-max-dp-size",
             **parallel_kwargs["elastic_ep_max_dp_size"],
+        )
+        parallel_group.add_argument(
+            "--elastic-ep-load-weights-from-disk",
+            **parallel_kwargs["elastic_ep_load_weights_from_disk"],
         )
         parallel_group.add_argument(
             "--dbo-decode-token-threshold",
@@ -2657,6 +2664,7 @@ class EngineArgs:
             all2all_backend=self.all2all_backend,
             enable_elastic_ep=self.enable_elastic_ep,
             elastic_ep_max_dp_size=self.elastic_ep_max_dp_size,
+            elastic_ep_load_weights_from_disk=self.elastic_ep_load_weights_from_disk,
             enable_dbo=self.enable_dbo,
             enable_shm_tensor_arena=self.enable_shm_tensor_arena,
             ubatch_size=self.ubatch_size,

@@ -24,6 +24,7 @@ from vllm.distributed import (
     get_tp_group,
     get_world_group,
 )
+from vllm.distributed.elastic_ep import disk_load
 from vllm.distributed.elastic_ep.standby_state import (
     create_standby_groups,
     get_standby_dp_group,
@@ -268,8 +269,12 @@ class ElasticEPScalingExecutor:
         finally:
             self._async_executor.shutdown()
 
+    def _load_weights_from_disk(self) -> bool:
+        return self.worker.vllm_config.parallel_config.elastic_ep_load_weights_from_disk
+
     def load_model(self) -> None:
-        self.worker.load_model(load_dummy_weights=True)
+        with disk_load.scale_up_disk_load(self._load_weights_from_disk()):
+            self.worker.load_model(load_dummy_weights=True)
 
     def prepare_reconfiguration(
         self, reconfig_request: ReconfigureDistributedRequest, use_all2all: bool
@@ -328,6 +333,9 @@ class ElasticEPScalingExecutor:
         old_dp_size_tensor = standby_dp_group.tcp_store_group.broadcast(
             old_dp_size_tensor, 0
         )
+
+        if self._load_weights_from_disk():
+            return
 
         num_new_workers = new_dp_size - old_dp_size
         dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
@@ -672,35 +680,36 @@ class ElasticEPScalingExecutor:
         old_dp_size_tensor = dp_group.tcp_store_group.broadcast(old_dp_size_tensor, 0)
         old_dp_size = int(old_dp_size_tensor[0].item())
 
-        # Calculate which existing worker will send to this new worker
-        num_new_workers = new_dp_size - old_dp_size
-        new_worker_idx = dp_rank - old_dp_size
-        num_dst_per_sender = num_new_workers // old_dp_size
-        remainder = num_new_workers % old_dp_size
+        if not self._load_weights_from_disk():
+            # Calculate which existing worker will send to this new worker
+            num_new_workers = new_dp_size - old_dp_size
+            new_worker_idx = dp_rank - old_dp_size
+            num_dst_per_sender = num_new_workers // old_dp_size
+            remainder = num_new_workers % old_dp_size
 
-        if new_worker_idx < remainder * (num_dst_per_sender + 1):
-            sender_rank = new_worker_idx // (num_dst_per_sender + 1)
-        else:
-            sender_rank = (
-                remainder
-                + (new_worker_idx - remainder * (num_dst_per_sender + 1))
-                // num_dst_per_sender
+            if new_worker_idx < remainder * (num_dst_per_sender + 1):
+                sender_rank = new_worker_idx // (num_dst_per_sender + 1)
+            else:
+                sender_rank = (
+                    remainder
+                    + (new_worker_idx - remainder * (num_dst_per_sender + 1))
+                    // num_dst_per_sender
+                )
+
+            model = self.worker.model_runner.get_model()
+            expert_weights = [
+                module.get_expert_weights()
+                for module in model.modules()
+                if is_moe_layer(module)
+            ]
+            batch_transfer_weights(
+                model=model,
+                is_sender=False,
+                peer_rank=sender_rank,
+                dp_group=dp_group,
+                expert_weights=expert_weights,
             )
-
-        model = self.worker.model_runner.get_model()
-        expert_weights = [
-            module.get_expert_weights()
-            for module in model.modules()
-            if is_moe_layer(module)
-        ]
-        batch_transfer_weights(
-            model=model,
-            is_sender=False,
-            peer_rank=sender_rank,
-            dp_group=dp_group,
-            expert_weights=expert_weights,
-        )
-        torch.accelerator.synchronize()
+            torch.accelerator.synchronize()
         if not current_platform.is_rocm():
             self._warm_target_groups(get_dp_group(), get_ep_group())
         if self._can_reuse_fused_moe_kernel():

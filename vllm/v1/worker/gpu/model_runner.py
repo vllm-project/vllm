@@ -46,6 +46,7 @@ from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
 )
+from vllm.distributed.elastic_ep import disk_load
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -415,7 +416,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         **kwargs,
     ) -> None:
         time_before_load = time.perf_counter()
-        if model is None and load_dummy_weights:
+        if model is None and load_dummy_weights and not disk_load.active():
             self.load_config.load_format = "dummy"
         self.eplb.prepare_load()
         eplb_models_added = False

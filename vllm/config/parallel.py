@@ -395,6 +395,11 @@ class ParallelConfig:
     """Enable elastic expert parallelism with stateless NCCL groups for DP/EP."""
     elastic_ep_max_dp_size: int = Field(default=None, ge=1)  # type: ignore[assignment]
     """Maximum data parallel size supported by elastic expert parallelism."""
+    elastic_ep_load_weights_from_disk: bool = False
+    """On elastic EP scale-up, new ranks load their non-expert weights from the
+    checkpoint instead of receiving them from existing ranks, so load-time
+    weight processing runs on real weights. Expert weights still arrive through
+    the EPLB rearrangement. New ranks must be able to read the checkpoint."""
 
     enable_dbo: bool = False
     """Enable dual batch overlap for the model executor."""
@@ -1270,6 +1275,10 @@ class ParallelConfig:
                     " for dense models."
                 )
 
+        if self.elastic_ep_load_weights_from_disk and not self.enable_elastic_ep:
+            raise ValueError(
+                "--elastic-ep-load-weights-from-disk requires --enable-elastic-ep."
+            )
         max_dp_size = self.elastic_ep_max_dp_size
         self.elastic_ep_max_dp_size = (
             max_dp_size

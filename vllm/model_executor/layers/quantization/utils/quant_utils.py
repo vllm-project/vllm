@@ -12,6 +12,7 @@ import torch
 from torch import fx
 
 import vllm.envs as envs
+from vllm.distributed.elastic_ep import disk_load
 from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -89,7 +90,8 @@ def amax_for_moe_activation_quant(
     quantization scale shared across all ranks.
     """
     a_max = a_scale.max().to(torch.float32)
-    if enable_eplb:
+    # A new rank loading from disk on scale-up runs this alone.
+    if enable_eplb and not disk_load.active():
         from vllm.distributed.parallel_state import get_ep_group
 
         torch.distributed.all_reduce(
