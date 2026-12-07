@@ -82,9 +82,8 @@ hidden by the same rule as `token_ids`, so each row scores a token the response
 covers.
 
 Requests fail for `return_activation_scores` with beam search, for prompt-only
-completions (`echo=true, max_tokens=0`), on `/v1/chat/completions/batch`, on
-the token-in/token-out generate API, and on `/v1/chat/completions/render` and
-`/v1/completions/render`.
+completions (`echo=true, max_tokens=0`), on `/v1/chat/completions/batch`, and on
+`/v1/chat/completions/render` and `/v1/completions/render`.
 
 ## Probe format
 
