@@ -115,6 +115,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         if mono_rejection is not None:
             mono_rejection.mono_head = head
         self._mono_head = head
+        head.warm_up()
         logger.info_once(
             "DSv4.1 mono decode: fused LM head + sampling + verify enabled (TP%d).",
             head.tp,

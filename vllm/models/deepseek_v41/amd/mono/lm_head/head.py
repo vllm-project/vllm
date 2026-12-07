@@ -29,7 +29,10 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono.lm_head import kernels as K
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
-from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+from vllm.v1.worker.gpu.sample.logit_bias import (
+    MAX_NUM_STOP_TOKEN_IDS,
+    LogitBiasState,
+)
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 
 logger = init_logger(__name__)
@@ -119,7 +122,9 @@ class MonoLmHead:
         if lm_head is None:
             lm_head = model.language_model.lm_head
         self.vocab_start = int(lm_head.shard_indices.padded_org_vocab_start_index)
-        local = int(lm_head.num_embeddings_per_partition)
+        local = self.local_cols = int(lm_head.num_embeddings_per_partition)
+        mc = vllm_config.model_config
+        self.logits_dtype = mc.head_dtype or mc.dtype
         self.n_valid = max(
             0, min(local, int(lm_head.org_vocab_size) - self.vocab_start)
         )
@@ -146,6 +151,57 @@ class MonoLmHead:
         self.served: Served | None = None
         self.num_served = 0
         self.num_fallback = 0
+
+    def warm_up(self) -> None:
+        """Compile every kernel variant a served step can take (greedy,
+        temperature, top-p, each with min_tokens' stop ids of every width):
+        the startup's steps take the greedy one only."""
+        sampler, dev, rows = self.sampler, self.device, self.width
+        states = sampler.sampling_states
+        bias = _state(sampler, LogitBiasState)
+        stops = [None] + [
+            K.StopIds(
+                bias.stop_token_ids.gpu,
+                bias.num_stop_token_ids.gpu,
+                bias.min_lens.gpu,
+                1 << i,
+            )
+            for i in range(MAX_NUM_STOP_TOKEN_IDS.bit_length())
+        ]
+        logits = torch.empty(rows, self.local_cols, dtype=self.logits_dtype, device=dev)
+        splits = K.num_splits(self.local_cols)
+        i32 = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
+        i64 = torch.zeros(rows, dtype=torch.int64, device=dev)
+        f32 = torch.empty(rows, splits, K.TOPP_RACES, dtype=torch.float32, device=dev)
+        temperature, top_p, seeds = (
+            states.temperature.gpu,
+            states.top_p.gpu,
+            states.seeds.gpu,
+        )
+        for hot, topp in ((False, False), (True, False), (True, True)):
+            if hot and not self.sample_ok:
+                continue
+            races = K.TOPP_RACES if topp else 1
+            words = torch.empty(
+                rows, splits, K.pack_words(races), dtype=torch.int32, device=dev
+            )
+            for stop in stops:
+                K.local_pick(
+                    logits, words, i64, temperature, top_p, seeds, i64, i64,
+                    self.vocab_start, self.n_valid, hot, topp, stop, warmup=True,
+                )  # fmt: skip
+                if topp:
+                    K.mass(
+                        logits, words, f32, i64, temperature, self.vocab_start,
+                        self.n_valid, self.tp, i64, i64, stop, warmup=True,
+                    )  # fmt: skip
+            sampled = torch.empty(1, self.width, dtype=torch.int64, device=dev)
+            K.verify(
+                sampled, i32[:1], i32[:1], words, f32 if topp else None, self.tp,
+                self.local_cols, i32[:2], i64[:1], i32[:rows], i64, i32[:rows],
+                i64, i32[:1], sampler.req_states.prefill_len.gpu, temperature,
+                top_p, seeds, self.synthetic, hot, topp, warmup=True,
+            )  # fmt: skip
 
     # -- per step ---------------------------------------------------------
     def begin(self, input_batch, grammar_output, has_masked: bool) -> None:

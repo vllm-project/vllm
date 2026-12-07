@@ -37,6 +37,8 @@ to the nucleus). If none of the R draws is inside, the greedy token is taken
 over the shard.
 """
 
+import functools
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -72,6 +74,11 @@ class StopIds:
 
 
 _NO_STOP = StopIds(None, None, None, 0)
+
+
+def _launch(kernel, grid, warmup: bool):
+    """`kernel[grid]`, or with `warmup` the compile of that variant only."""
+    return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
 
 
 @triton.jit
@@ -229,13 +236,14 @@ def local_pick(
     sample: bool,
     topp: bool,
     stop: "StopIds | None" = None,
+    warmup: bool = False,
 ) -> None:
     """out: [rows, splits, W] int32 (splits = num_splits(logits.shape[1]))."""
     rows = logits.shape[0]
     races = TOPP_RACES if topp else 1
     splits = num_splits(logits.shape[1])
     assert out.shape == (rows, splits, pack_words(races))
-    _local_pick_kernel[(rows, splits)](
+    _launch(_local_pick_kernel, (rows, splits), warmup)(
         logits,
         logits.stride(0),
         out,
@@ -331,7 +339,7 @@ def _cands_tile(
     return wid, wlg
 
 
-@triton.jit(do_not_specialize=["vocab_start", "n_valid", "NP"])
+@triton.jit(do_not_specialize=["vocab_start", "n_valid", "NP", "rows"])
 def _mass_kernel(
     logits_ptr,
     logits_stride,
@@ -414,11 +422,12 @@ def mass(
     logits_indices: torch.Tensor,
     positions: torch.Tensor,
     stop: "StopIds | None" = None,
+    warmup: bool = False,
 ) -> None:
     """out: [rows, splits, TOPP_RACES] float32."""
     rows = logits.shape[0]
     splits = num_splits(logits.shape[1])
-    _mass_kernel[(rows, splits)](
+    _launch(_mass_kernel, (rows, splits), warmup)(
         logits,
         logits.stride(0),
         gathered,
@@ -565,6 +574,7 @@ def verify(
     synthetic_rates: torch.Tensor | None,
     sample: bool,
     topp: bool,
+    warmup: bool = False,
 ) -> None:
     """sampled: [num_reqs, width]; gathered: [tp, rows, splits, W] int32 of
     the ranks' `local_pick` outputs (splits = num_splits(local_cols))."""
@@ -572,7 +582,7 @@ def verify(
     rows = logits_indices.shape[0]
     races = TOPP_RACES if topp else 1
     splits = num_splits(local_cols)
-    _verify_kernel[(num_reqs,)](
+    _launch(_verify_kernel, (num_reqs,), warmup)(
         sampled,
         sampled.stride(0),
         num_sampled,
