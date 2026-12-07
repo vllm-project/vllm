@@ -640,11 +640,12 @@ def _fail_next_transfer(model_state, before_failing=lambda: None):
     return failure
 
 
-def _complete_rearrangement(state, model_state):
+def _complete_rearrangement(state, model_state, after_start=lambda: None):
     """Start a rearrangement and apply it to the expert weights."""
     weights = model_state.model.weight.detach().clone()
     placement = model_state.physical_to_logical_map.clone()
     state.step()
+    after_start()
     _wait_for(lambda: model_state.pending_result is not None)
     state.step()
     torch.testing.assert_close(model_state.physical_to_logical_map, placement.flip(-1))
@@ -693,6 +694,30 @@ def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycl
 
     _complete_rearrangement(state, model_state)
     assert state.async_worker_recoverable_error is None
+
+
+def test_fault_tolerance_reset_drops_a_queued_async_eplb_rearrangement(ft_async_eplb):
+    """A rearrangement requested while the worker is still in an interrupted
+    cycle stays queued. The next FT reset must drop it: the worker would run it
+    after the recovery as a current one, and step() could not request another.
+    """
+    state, model_state = ft_async_eplb
+    blocked, release = threading.Event(), threading.Event()
+
+    def block():
+        blocked.set()
+        release.wait()
+
+    _fail_next_transfer(model_state, block)
+    state.step()
+    try:
+        assert blocked.wait(60)
+        reset_eplb_async_state(state)
+        state.step()
+        reset_eplb_async_state(state)
+        _complete_rearrangement(state, model_state, release.set)
+    finally:
+        release.set()
 
 
 @pytest.mark.parametrize("ft_async_eplb", [True], indirect=True, ids=["policy_fails"])
