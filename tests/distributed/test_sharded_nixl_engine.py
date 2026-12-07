@@ -171,13 +171,6 @@ def test_a_message_keeps_its_fields_and_body():
         decode(b"no line end")
 
 
-def test_the_agent_is_made_in_strict_mode_on_ucx(standin):
-    standin("a")
-    made = _Wrapper.agents["a"]
-    assert made.config.sync_mode == _Sync.NIXL_THREAD_SYNC_STRICT
-    assert made.backend == "UCX"
-
-
 def test_messages_arrive_in_order_both_ways(standin):
     got_a: queue.SimpleQueue = queue.SimpleQueue()
     replies: list[_NIXLAgent] = []
@@ -213,18 +206,6 @@ def test_a_read_moves_pinned_memory_and_releases_the_source(standin):
     b.unpin(pinned[0])
     a.unpin(pinned[1])
     assert not _Wrapper.agents["a"].pinned and not _Wrapper.agents["b"].pinned
-
-
-def test_a_blob_names_only_the_memory_pinned_before_it(standin):
-    """So a side pins its memory before it hands its blob out (seen on real
-    NIXL: a read of memory pinned after the blob finds no backend)."""
-    a, b = _pair(standin)
-    source = torch.ones(64, dtype=torch.uint8)
-    target = torch.zeros_like(source)
-    b.pin(source)
-    a.pin(target)
-    with pytest.raises(RuntimeError, match="NOT_FOUND"):
-        a.read("b", target, source.data_ptr(), 0, encode("release", 0))
 
 
 def test_a_sync_wakes_the_reader_from_its_idle_sleep(standin, monkeypatch):

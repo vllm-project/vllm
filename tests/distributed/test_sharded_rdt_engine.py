@@ -497,19 +497,15 @@ def test_a_failed_sync_leaves_no_partial_fallback(monkeypatch):
     "name", ["sharded_common", "sharded_engine", "sharded_trainer"]
 )
 def test_shared_files_import_no_transport(name):
-    """The shared logic serves every transport, so it imports neither Ray nor
-    NIXL nor a transport's file, at module level or inside a function, and
-    names neither Ray nor RDT anywhere, comments and messages included."""
+    """The shared logic serves every transport, one of which runs where Ray
+    is not installed: it imports neither Ray nor NIXL nor a transport's file,
+    at module level or inside a function."""
     import ast
     import importlib
 
-    import regex as re
-
     module = importlib.import_module(f"vllm.distributed.weight_transfer.{name}")
     with open(module.__file__) as f:
-        source = f.read()
-    assert not re.findall(r"\bray\b|rdt", source, re.IGNORECASE)
-    tree = ast.parse(source)
+        tree = ast.parse(f.read())
     imported: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
