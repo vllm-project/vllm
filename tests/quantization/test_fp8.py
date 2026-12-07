@@ -59,6 +59,36 @@ MODELS = [
 ]
 
 
+def test_ling_fp8_fused_projection_exclusion(vllm_runner, enable_pickle):
+    """Load real MLA weights without quantizing the excluded source projections."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.transformers_utils.utils import maybe_model_redirect
+
+    def check_projection(model):
+        projection = model.model.layers[3].self_attn.fused_qkv_a_proj
+        assert isinstance(projection.quant_method, UnquantizedLinearMethod)
+        assert projection.weight.dtype == torch.bfloat16
+        assert projection.weight.shape == (832, 1536)
+        assert isinstance(
+            model.model.layers[0].mlp.gate_up_proj.quant_method, Fp8LinearMethod
+        )
+
+    with vllm_runner(
+        maybe_model_redirect("inclusionAI/Ling-3.0-tiny-fp8"),
+        trust_remote_code=True,
+        dtype="bfloat16",
+        hf_overrides={"num_hidden_layers": 4},
+        max_model_len=256,
+        max_num_seqs=1,
+        max_num_batched_tokens=256,
+        gpu_memory_utilization=0.1,
+        kv_cache_memory_bytes=256 * 1024 * 1024,
+        enable_prefix_caching=False,
+        compilation_config={"cudagraph_capture_sizes": [1]},
+    ) as model:
+        model.apply_model(check_projection)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
 @pytest.mark.parametrize("block_quant", [False, True])
 def test_humming_fp8_matches_checkpoint_forward(

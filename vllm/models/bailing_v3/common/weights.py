@@ -53,13 +53,9 @@ def load_bailing_weights(
     weights = _maybe_remap_ling_mxfp4_weight_names(weights, model.quant_config)
     params = dict(model.named_parameters(remove_duplicate=False))
     loaded: set[str] = set()
-    # MLA uses a fused projection even when it is absent from the text
-    # model's quantization mapping.
-    packed = model.packed_modules_mapping.copy()
-    packed.setdefault("fused_qkv_a_proj", ["q_a_proj", "kv_a_proj_with_mqa"])
     stacked = [
         (f".{target}", f".{source}", i)
-        for target, sources in packed.items()
+        for target, sources in model.packed_modules_mapping.items()
         for i, source in enumerate(sources)
     ]
     experts = model.get_expert_mapping()
