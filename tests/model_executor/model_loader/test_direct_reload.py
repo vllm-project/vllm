@@ -157,6 +157,7 @@ def _pad(layer):  # (f): kernel layout larger than the checkpoint's
 def _humming_like(layer):  # (h): converts by name, renames and retires
     restore_source_parameters(layer)
     src = kernel_parameters(layer)  # checkpoint names, live only
+    assert src.keys() == {"weight", "scale_inv", "weight_scale_2"}
     scale = src["scale_inv"] * src["weight_scale_2"]
     tensors = {
         "weight": (src["weight"] * scale).to(torch.bfloat16),
@@ -321,9 +322,10 @@ class TestReloadEqualsColdStart:
     def test_same_checkpoint_is_bit_identical(self):
         model = _cold_start(_checkpoint())
         before = _state(model)
-        _reload(model, _checkpoint())
-        _assert_same(_state(model), before, addresses=True)
-        assert set(_runs(model).values()) == {2}
+        for _ in range(2):
+            _reload(model, _checkpoint())
+            _assert_same(_state(model), before, addresses=True)
+        assert set(_runs(model).values()) == {3}
 
     def test_new_checkpoint_matches_fresh_cold_start(self):
         model = _cold_start(_checkpoint())

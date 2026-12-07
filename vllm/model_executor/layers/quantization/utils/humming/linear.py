@@ -129,7 +129,12 @@ def replace_layer_parameters(
     for name in leftovers:
         retire_parameter(layer, name)
     for name, tensor in tensors.items():
-        if (p := params.get(name)) is not None and p is created.get(name):
+        p = params.get(name)
+        if (
+            p is not None
+            and p is created.get(name)
+            and tensor.untyped_storage().data_ptr() != p.untyped_storage().data_ptr()
+        ):
             # a later step may grow it again: write into its whole storage,
             # contiguous if its strided layout does not fit there
             for t in (tensor, tensor.contiguous()):
