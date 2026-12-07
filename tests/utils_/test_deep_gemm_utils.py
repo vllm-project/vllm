@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import torch
 
 import vllm.utils.deep_gemm as dg
 
@@ -71,3 +72,33 @@ def test_deep_gemm_needs_nvcc_12_9(
     _make_exe(nvcc)
     nvcc.write_text(f"#!/bin/sh\necho 'Cuda compilation tools, release {release}'\n")
     assert dg.is_deep_gemm_supported() is supported
+
+
+def test_alignment_torch_op_arity(monkeypatch: pytest.MonkeyPatch):
+    lib = torch.library.Library("vllm_dg_alignment_test", "FRAGMENT")
+    lib.define("legacy(int? rows=None) -> int")
+    lib.define("modern(int? rows=None, int? groups=None) -> int")
+
+    def legacy(rows=None):
+        if rows == 13:
+            raise RuntimeError("alignment backend failed")
+        return 128 if rows is None else rows
+
+    lib.impl("legacy", legacy, "CompositeExplicitAutograd")
+    lib.impl(
+        "modern",
+        lambda rows, groups: 1000 * rows + groups,
+        "CompositeExplicitAutograd",
+    )
+    monkeypatch.setattr(dg, "_lazy_init", lambda: None)
+    symbol = "_get_theoretical_mk_alignment_for_contiguous_layout_impl"
+    monkeypatch.setattr(dg, symbol, torch.ops.vllm_dg_alignment_test.legacy)
+    query = dg.get_theoretical_mk_alignment_for_contiguous_layout
+    assert query(65, 4) == 17
+    assert query(None, 4) == 128
+    assert query(7) == 7
+    with pytest.raises(RuntimeError, match="alignment backend failed"):
+        query(25, 2)
+
+    monkeypatch.setattr(dg, symbol, torch.ops.vllm_dg_alignment_test.modern)
+    assert query(65, 4) == 65004
