@@ -1848,6 +1848,30 @@ def test_shortest_prefill_first_uses_known_connector_hits(hits, expected):
     assert [r.req_id for r in output.scheduled_new_reqs] == expected
 
 
+def test_shortest_prefill_first_asks_connector_for_lookahead_hits(monkeypatch):
+    """Waiting requests the admission loop has not reached are ordered by the
+    hits the connector reports through its lookahead hook."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    asked = []
+
+    def lookahead(request, num_computed_tokens):
+        asked.append((request.request_id, num_computed_tokens))
+        return {"long": 192, "short": 0}[request.request_id]
+
+    monkeypatch.setattr(
+        scheduler.connector, "lookahead_num_new_matched_tokens", lookahead
+    )
+    scheduler.add_request(short)
+    scheduler.add_request(long)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["long", "short"]
+    assert sorted(asked) == [("long", 0), ("short", 0)]
+
+
 def test_shortest_prefill_first_keeps_preempted_request_in_place():
     """A preempted request keeps its position; others are sorted around it."""
     scheduler, long, short = _long_and_short(scheduling_policy="shortest_prefill_first")

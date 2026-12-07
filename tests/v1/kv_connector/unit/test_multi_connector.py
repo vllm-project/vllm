@@ -337,6 +337,27 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     )
 
 
+@pytest.mark.parametrize(
+    "known, expected",
+    [
+        ((0, 32), 32),
+        ((16, 32), 16),  # the first hit wins, as at admission
+        ((0, 0), 0),
+        ((None, 32), None),  # unknown until every connector knows
+    ],
+)
+def test_lookahead_matched_tokens_forwarded_to_every_connector(
+    mc: MultiConnector, known, expected
+):
+    request = MagicMock(request_id="request")
+    for connector, value in zip(mc._connectors, known):
+        connector.lookahead_num_new_matched_tokens.return_value = value
+
+    assert mc.lookahead_num_new_matched_tokens(request, 16) == expected
+    for connector in mc._connectors:
+        connector.lookahead_num_new_matched_tokens.assert_called_once_with(request, 16)
+
+
 # Helper function to compare directories recursively
 def _compare_directories(dir1: Path, dir2: Path) -> bool:
     """Compares two directories recursively for identical content."""

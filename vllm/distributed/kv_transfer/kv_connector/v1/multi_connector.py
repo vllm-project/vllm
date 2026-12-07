@@ -545,6 +545,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 to_return = (toks, load_async)
         return to_return
 
+    def lookahead_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        # Every connector may start its lookup; the result mirrors
+        # get_num_new_matched_tokens, where the first hit wins.
+        known = [
+            c.lookahead_num_new_matched_tokens(request, num_computed_tokens)
+            for c in self._connectors
+        ]
+        if any(k is None for k in known):
+            return None
+        return next((k for k in known if k > 0), 0)
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

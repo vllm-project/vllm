@@ -14,6 +14,7 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
 # Waiting requests considered per queue and step.
@@ -32,9 +33,9 @@ class ShortestPrefillFirst:
     - the first `WAITING_WINDOW` of waiting and async_kv_waiting: requests in
       the WAITING status, by tokens not covered by their prefix hit. The hit is
       known from the scheduler's last lookup for the request (local plus
-      connector), or, when no connector can add to it, from probing the local
-      prefix cache. Requests whose hit is not known, and blocked or preempted
-      requests, keep their positions.
+      connector), or from probing the local prefix cache plus, with a
+      connector, its `lookahead_num_new_matched_tokens`. Requests whose hit is
+      not known, and blocked or preempted requests, keep their positions.
 
     Sorted requests are only permuted among the positions they already hold.
     Ties go to the earlier arrival. A request waiting longer than `max_wait`
@@ -45,11 +46,13 @@ class ShortestPrefillFirst:
     def __init__(
         self,
         kv_cache_manager: "KVCacheManager",
-        has_connector: bool,
+        connector: "KVConnectorBase_V1 | None",
+        block_size: int,
         max_wait: float,
     ) -> None:
         self.kv_cache_manager = kv_cache_manager
-        self.has_connector = has_connector
+        self.connector = connector
+        self.block_size = block_size
         self.max_wait = max_wait
         # request -> (num_tokens when looked up, prefix hit tokens)
         self._hits: WeakKeyDictionary[Request, tuple[int, int]] = WeakKeyDictionary()
@@ -62,9 +65,16 @@ class ShortestPrefillFirst:
         hit = self._hits.get(request)
         if hit is not None and hit[0] == request.num_tokens:
             return hit[1]
-        if self.has_connector and not request.skip_reading_external_kv:
-            return None
         num_cached = self.kv_cache_manager.get_num_cached_tokens(request)
+        if self.connector is not None and not request.skip_reading_external_kv:
+            # Block-aligned, as admission presents the local hit.
+            num_cached -= num_cached % self.block_size
+            num_external = self.connector.lookahead_num_new_matched_tokens(
+                request, num_cached
+            )
+            if num_external is None:
+                return None
+            num_cached += num_external
         self.record_hit(request, num_cached)
         return num_cached
 

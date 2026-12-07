@@ -886,6 +886,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def lookahead_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int:
+        # Decided by the request's kv_transfer_params alone, without a lookup.
+        return self.get_num_new_matched_tokens(request, num_computed_tokens)[0]
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):

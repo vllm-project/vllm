@@ -461,7 +461,8 @@ class Scheduler(SchedulerInterface):
         self.shortest_prefill_first = (
             ShortestPrefillFirst(
                 self.kv_cache_manager,
-                self.connector is not None,
+                self.connector,
+                self.block_size,
                 self.scheduler_config.shortest_prefill_first_max_wait,
             )
             if self.policy == SchedulingPolicy.SHORTEST_PREFILL_FIRST
