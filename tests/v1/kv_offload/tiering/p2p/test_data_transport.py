@@ -13,7 +13,10 @@ import numpy as np
 import pytest
 
 from vllm.v1.kv_offload.tiering.p2p.data import nixl as nixl_module
-from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
+from vllm.v1.kv_offload.tiering.p2p.data.base import (
+    UCX_ERROR_HANDLING_MODE_KEY,
+    PollResult,
+)
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import NixlTransport
 
 
@@ -1112,7 +1115,9 @@ class TestNixlAgentConfigSelection:
             },
         )
         # The resolved mode is what the handshake advertises.
-        assert transport.ucx_error_handling_mode == "none"
+        assert (
+            transport.connect_compat_fields[UCX_ERROR_HANDLING_MODE_KEY].value == "none"
+        )
 
     def test_ucx_error_handling_mode_defaults_to_peer(self):
         """No ucx_backend_params → transport advertises UCX's default."""
@@ -1126,9 +1131,38 @@ class TestNixlAgentConfigSelection:
         ):
             transport = NixlTransport("test:1", self._make_view())
 
-        assert transport.ucx_error_handling_mode == "peer"
+        assert (
+            transport.connect_compat_fields[UCX_ERROR_HANDLING_MODE_KEY].value == "peer"
+        )
         agent_cls.return_value.create_backend.assert_called_once_with(
             "UCX", {"engine_config": "TLS=^rc_gda", "num_threads": "4"}
+        )
+
+    def test_null_ucx_backend_param_values_mean_unset(self):
+        """JSON null means unset: the key is dropped, not rendered "None".
+
+        A str(None) key would pass the equal-value handshake on both sides
+        and then fail at UCX wireup with an opaque unsupported error.
+        """
+        agent_cls = MagicMock()
+        config_fn = MagicMock(return_value=MagicMock(name="cfg"))
+        with (
+            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent", agent_cls),
+            patch(
+                "vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig", config_fn
+            ),
+        ):
+            transport = NixlTransport(
+                "test:1",
+                self._make_view(),
+                ucx_backend_params={"ucx_error_handling_mode": None},
+            )
+
+        agent_cls.return_value.create_backend.assert_called_once_with(
+            "UCX", {"engine_config": "TLS=^rc_gda", "num_threads": "4"}
+        )
+        assert (
+            transport.connect_compat_fields[UCX_ERROR_HANDLING_MODE_KEY].value == "peer"
         )
 
     @pytest.mark.parametrize("key", ["engine_config", "num_threads", "num_workers"])

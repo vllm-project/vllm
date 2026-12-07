@@ -30,6 +30,10 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
 from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+from vllm.v1.kv_offload.tiering.p2p.data.base import (
+    UCX_ERROR_HANDLING_MODE_KEY,
+    ConnectCompatField,
+)
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
     P2PSession,
@@ -85,6 +89,8 @@ class FakeDataTransport:
         defer_registration: bool = False,
         ucx_error_handling_mode: str = "peer",
     ) -> None:
+        # connect-compat field the session must advertise and validate, as
+        # NixlTransport does (see DataTransport.connect_compat_fields).
         # When True, add_remote_peer_async parks the registration until
         # complete_registrations() resolves it, standing in for the real
         # transport's worker thread.
@@ -94,7 +100,11 @@ class FakeDataTransport:
         self._num_blocks = num_blocks
         self._block_len = block_len
         self._config_fingerprint = config_fingerprint
-        self._ucx_error_handling_mode = ucx_error_handling_mode
+        self.connect_compat_fields = {
+            UCX_ERROR_HANDLING_MODE_KEY: ConnectCompatField(
+                ucx_error_handling_mode, "peer"
+            )
+        }
         self._remote_peers: dict[str, dict] = {}
         self._transfers: dict[int, tuple] = {}
         self._next_id = 0
@@ -120,10 +130,6 @@ class FakeDataTransport:
     @property
     def config_fingerprint(self) -> str:
         return self._config_fingerprint
-
-    @property
-    def ucx_error_handling_mode(self) -> str:
-        return self._ucx_error_handling_mode
 
     def get_agent_metadata(self) -> bytes:
         return b"fake-metadata"
@@ -4154,12 +4160,6 @@ class TestConnectMsgValidation:
         msg = self._valid_msg()
         msg[ConnectMsg.AGENT_METADATA] = "not bytes"
         with pytest.raises(ValueError, match="agent_metadata"):
-            ConnectMsg.validate(msg)
-
-    def test_ucx_err_mode_wrong_type(self):
-        msg = self._valid_msg()
-        msg[ConnectMsg.UCX_ERR_MODE] = 42
-        with pytest.raises(ValueError, match="ucx_error_handling_mode"):
             ConnectMsg.validate(msg)
 
     def test_base_addr_negative(self):

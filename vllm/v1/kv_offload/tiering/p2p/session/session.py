@@ -683,21 +683,21 @@ class P2PSession:
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
                 )
-            # UCX wireup itself rejects mismatched error handling modes
-            # (UCS_ERR_UNSUPPORTED, "asymmetric endpoint configuration") on
-            # every transport, so reject here with a message naming the
-            # knob instead of letting the first transfer fail opaquely.
-            # Absent field = "peer", UCX's default, so peers predating it
-            # interoperate with peers that leave the mode unset.
-            remote_mode = msg.get(ConnectMsg.UCX_ERR_MODE, "peer")
-            local_mode = self._transport.ucx_error_handling_mode
-            if remote_mode != local_mode:
-                raise ValueError(
-                    f"UCX error handling mode mismatch from {self.peer_id}: "
-                    f"remote={remote_mode!r}, local={local_mode!r}. Set the "
-                    "same ucx_backend_params.ucx_error_handling_mode in the "
-                    "p2p tier config on all peers, or remove it everywhere."
-                )
+            # Connect-compat fields: wire values the transport requires
+            # peers to agree on (e.g. the UCX error handling mode, whose
+            # mismatch UCX wireup rejects on every transport). A peer that
+            # omits a field predates it and runs the field's absent_default,
+            # so such peers interoperate with peers that leave the
+            # underlying option unset.
+            for key, field in self._transport.connect_compat_fields.items():
+                remote_value = msg.get(key, field.absent_default)
+                if remote_value != field.value:
+                    raise ValueError(
+                        f"connect compatibility mismatch from "
+                        f"{self.peer_id}: {key}: remote={remote_value!r}, "
+                        f"local={field.value!r}. Configure the same value "
+                        "on all P2P peers, or remove the key everywhere."
+                    )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
                 agent_metadata=msg[ConnectMsg.AGENT_METADATA],
@@ -769,19 +769,23 @@ class P2PSession:
     def _send_connect(self) -> None:
         """Send our ConnectMsg announcing local NIXL metadata."""
         assert self._conn is not None
-        self._conn.send(
+        connect_msg = {
+            TYPE_KEY: ConnectMsg.TYPE,
+            ConnectMsg.PEER_ID: self._local_id,
+            ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
+            ConnectMsg.BASE_ADDR: self._transport.base_addr,
+            ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
+            ConnectMsg.BLOCK_LEN: self._transport.block_len,
+            ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
+            ConnectMsg.HASH_SEED: self._local_hash_seed,
+        }
+        connect_msg.update(
             {
-                TYPE_KEY: ConnectMsg.TYPE,
-                ConnectMsg.PEER_ID: self._local_id,
-                ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
-                ConnectMsg.BASE_ADDR: self._transport.base_addr,
-                ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
-                ConnectMsg.BLOCK_LEN: self._transport.block_len,
-                ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
-                ConnectMsg.HASH_SEED: self._local_hash_seed,
-                ConnectMsg.UCX_ERR_MODE: self._transport.ucx_error_handling_mode,
+                key: field.value
+                for key, field in self._transport.connect_compat_fields.items()
             }
         )
+        self._conn.send(connect_msg)
 
     def _send(self, msg: dict) -> None:
         if self._conn is None or not self._send_ready:

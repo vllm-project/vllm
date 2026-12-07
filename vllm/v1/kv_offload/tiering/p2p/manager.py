@@ -300,11 +300,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 `{"ucx_error_handling_mode": "none"}`). UCX-only branch:
                 rejected when `backends` contains a non-UCX entry. The
                 transport-owned keys `engine_config`, `num_threads` and
-                `num_workers` are rejected. Because UCX wireup rejects
-                endpoints with mismatched error handling modes on every
-                transport, the effective `ucx_error_handling_mode` is
-                verified against each peer during the handshake, like the
-                hash seed — set it identically on all peers or nowhere.
+                `num_workers` are rejected. The effective
+                `ucx_error_handling_mode` is declared as a connect-compat
+                field verified during the handshake, like the hash seed —
+                set it identically on all peers or nowhere.
             unbound_store_timeout_s: Seconds a producer holds stored blocks
                 for a consumer that has not fetched them yet, before
                 `_reap_unbound_stores` drops them. Raise it for
