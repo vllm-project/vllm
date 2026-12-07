@@ -5,7 +5,7 @@
 import math
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -716,7 +716,7 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         self.pause_clear_cache = init_info.pause_clear_cache
 
     @contextmanager
-    def _pause_for_update(self) -> Iterator[None]:
+    def _pause_for_update(self) -> Generator[None]:
         """Pause generation on the sender around the apply; resume on success.
 
         Stays paused on failure, so partial weights never serve.
@@ -746,7 +746,7 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
             ) from e
 
     @contextmanager
-    def _pause_for_init(self) -> Iterator[None]:
+    def _pause_for_init(self) -> Generator[None]:
         """Pause generation on the sender around an init RPC that runs a collective
         on the workers, which could deadlock with live traffic; resume unless the
         caller had already paused it.

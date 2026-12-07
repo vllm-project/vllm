@@ -23,6 +23,7 @@ from vllm.logger import init_logger
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
+    from vllm import LLM
     from vllm.v1.engine import PauseMode
 
 logger = init_logger(__name__)
@@ -232,3 +233,40 @@ class RayVLLMWeightSyncClient:
             ray.get(
                 [h.update_weight_version.remote(weight_version) for h in self.handles]
             )
+
+
+class LLMWeightSyncClient:
+    """Drives an `LLM` in this process, as the `inproc` backend needs."""
+
+    def __init__(self, llm: "LLM") -> None:
+        self.llm = llm
+
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        self.llm.init_weight_transfer_engine({"init_info": init_info})
+
+    def shutdown_weight_transfer_engine(self) -> None:
+        self.llm.shutdown_weight_transfer_engine()
+
+    def start_weight_update(self) -> None:
+        self.llm.start_weight_update()
+
+    def update_weights(self, update_info: WeightTransferUpdatePayload) -> None:
+        self.llm.update_weights({"update_info": update_info})
+
+    def stage_weights(self, update_info: WeightTransferUpdatePayload) -> None:
+        self.llm.stage_weights({"update_info": update_info})
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.llm.finish_weight_update(weight_version)
+
+    # The `LLM` runs in the caller's thread, so it never generates during a sync.
+    def pause_generation(
+        self, mode: "PauseMode" = "keep", clear_cache: bool = True
+    ) -> None:
+        pass
+
+    def resume_generation(self) -> None:
+        pass
+
+    def is_paused(self) -> bool:
+        return False

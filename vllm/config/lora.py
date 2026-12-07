@@ -15,11 +15,12 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, ParallelConfig
     from vllm.config.cache import CacheConfig
     from vllm.sampling_params import SamplingParams
 else:
     ModelConfig = Any
+    ParallelConfig = Any
     CacheConfig = Any
 
 logger = init_logger(__name__)
@@ -178,6 +179,14 @@ class LoRAConfig:
             )
         return self
 
+    def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
+        if parallel_config.enable_eplb:
+            raise ValueError(
+                "EPLB is not supported with LoRA: redundant experts are not "
+                "supported, and LoRA weights are not moved during expert "
+                "rebalancing. Disable --enable-eplb or --enable-lora."
+            )
+
     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
         """Reject MegaMoE backends, which do not support LoRA."""
         moe_backend = kernel_config.moe_backend
@@ -213,4 +222,16 @@ class LoRAConfig:
                 "fused-collective path bypasses the LoRA-wrapped wo_ud and dense "
                 "down_proj layers on decode-sized batches, silently dropping "
                 "their LoRA. Set INKLING_MULTIMEM_AR=0."
+            )
+
+        if not self.enable_tower_connector_lora:
+            return
+
+        mm_config = model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_encoder_tp_mode == "data":
+            # Each rank encodes a different subset of items, while the tower
+            # and connector LoRA mapping covers the whole batch.
+            raise ValueError(
+                "`--enable-tower-connector-lora` does not support "
+                "`--mm-encoder-tp-mode data`. Remove one of them."
             )

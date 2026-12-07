@@ -2,9 +2,8 @@
 
 `stage_weights` lets a backend prepare the next weight version on the inference
 nodes while the engine keeps serving, so the pause only covers the apply. None of
-the in-tree engines (NCCL, IPC, sparse NCCL, sparse disk, sharded RDT, NCCL M2N)
-stage: their
-transfers already fit inside the pause.
+the in-tree engines (NCCL, IPC, sparse NCCL, sparse disk, sharded RDT, NCCL M2N,
+inproc) stage: their transfers already fit inside the pause.
 
 A round with staging looks like this:
 
