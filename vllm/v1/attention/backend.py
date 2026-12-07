@@ -989,6 +989,7 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
 
 
 class AttentionLayer(Protocol):
+    layer_name: str
     kv_cache: torch.Tensor
     _q_scale: torch.Tensor
     _k_scale: torch.Tensor
@@ -1111,7 +1112,7 @@ class AttentionImplBase(ABC, Generic[T]):
     def get_impl_variants(self) -> tuple["AttentionImplBase", ...]:
         return (self,)
 
-    def prepare_for_batch(self, attn_metadata: T | None) -> None:
+    def prepare_for_batch(self, backend: "AttentionBackend | None") -> None:
         """Prepare implementation-specific state for the current batch."""
 
     def reserve_workspace(self) -> None:
@@ -1388,7 +1389,7 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         `MLACommonBackend.forward_mqa`."""
         raise NotImplementedError
 
-    def decode_query_padded_num_heads(self, attn_metadata: T) -> int | None:
+    def decode_query_padded_num_heads(self, backend: "AttentionBackend") -> int | None:
         """Head count forward_mqa pads this step's query to by repeating each
         head, so the caller may hand it the padded query directly; None when
         forward_mqa needs the unpadded query."""

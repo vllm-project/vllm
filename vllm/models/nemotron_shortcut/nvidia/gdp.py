@@ -626,7 +626,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 padded.index_fill_(0, dst, False)
                 slots = slots.masked_fill(padded.view(batch, width), -1)
             spec_slots = (cache_key, (dst, slots, read))
-            backend._gdp_spec_slots = spec_slots  # type: ignore[attr-defined]
+            backend._gdp_spec_slots = spec_slots  # ty: ignore[missing-attribute]
         if dst is not None:
             mixed_vkq, b, a = (
                 _pad_spec_window(t, dst, batch * width) for t in (mixed_vkq, b, a)

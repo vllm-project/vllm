@@ -925,6 +925,7 @@ class FlashAttentionBackend(AttentionBackend):
         buffer = self._scheduler_metadata_buffer
         if buffer is None:
             return scheduler_metadata
+        assert scheduler_metadata is not None
         n = scheduler_metadata.shape[0]
         buffer[:n] = scheduler_metadata
         # Stale entries past n would let thread blocks overwrite the output.

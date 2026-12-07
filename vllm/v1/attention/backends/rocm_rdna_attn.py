@@ -300,10 +300,10 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
         buf[: len(per_request)].copy_(rows, non_blocking=True)
         return buf
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         layer: torch.nn.Module,
-        impl: "RocmRdnaAttentionImpl",
+        impl: TritonAttentionImpl,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -312,6 +312,7 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
         output_block_scale: torch.Tensor | None = None,
     ) -> None:
         """The kernels when they can serve the call, else Triton's forward."""
+        assert isinstance(impl, RocmRdnaAttentionImpl)
         if output_scale is not None or output_block_scale is not None:
             # Quantized output: Triton's.
             super().forward(

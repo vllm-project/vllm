@@ -89,20 +89,20 @@ class AmpereIndexerBackend(DeepseekV41IndexerBackend):
 
     def _build_prefill(
         self,
-        m: CommonAttentionMetadata,
+        cm: CommonAttentionMetadata,
         num_decodes: int,
         num_prefills: int,
         split: ShardQSplit | None,
     ) -> RowShardedPrefillMetadata:
         """The stock prefill chunks under the logits budget, and the TP row
         shares once the step's scoring work reaches `_ROW_SHARD_MIN_WORK`."""
-        compressed_seq_lens = m.seq_lens // self.compress_ratio
+        compressed_seq_lens = cm.seq_lens // self.compress_ratio
         # An upper bound for async-spec extend rows, exact for prefill rows.
-        assert m.seq_lens_cpu_upper_bound is not None
-        seq_lens_cpu = m.seq_lens_cpu_upper_bound
+        assert cm.seq_lens_cpu_upper_bound is not None
+        seq_lens_cpu = cm.seq_lens_cpu_upper_bound
         compressed_seq_lens_cpu = seq_lens_cpu // self.compress_ratio
         query_lens_cpu = torch.diff(
-            m.query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
+            cm.query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
         )
         assert split is None
         chunk_specs = self._split_prefill_chunks(
@@ -116,12 +116,12 @@ class AmpereIndexerBackend(DeepseekV41IndexerBackend):
             chunk = build_prefill_chunk_metadata(
                 req_slice.start,
                 req_slice.stop,
-                m.query_start_loc,
-                m.query_start_loc_cpu,
-                m.seq_lens,
+                cm.query_start_loc,
+                cm.query_start_loc_cpu,
+                cm.seq_lens,
                 compressed_seq_lens,
                 compressed_seq_lens_cpu,
-                m.block_table_tensor,
+                cm.block_table_tensor,
                 self.compress_ratio,
                 query_slice=query_slice,
                 skip_kv_gather=query_slice.start > 0,
@@ -152,11 +152,11 @@ class AmpereIndexerBackend(DeepseekV41IndexerBackend):
         )
 
     def _build_decode(
-        self, m: CommonAttentionMetadata, num_decodes: int, num_decode_tokens: int
+        self, cm: CommonAttentionMetadata, num_decodes: int, num_decode_tokens: int
     ) -> DeepSeekV32IndexerDecodeMetadata:
         """One row per decode token: its causal compressed length (zero for a
         CUDA-graph padding row) and its request's block table."""
-        block_table = m.block_table_tensor
+        block_table = cm.block_table_tensor
         capacity = self.decode_seq_lens_buffer.numel()
         # Token programs fill the rows; the others zero the lengths past them.
         grid = max(
@@ -164,8 +164,8 @@ class AmpereIndexerBackend(DeepseekV41IndexerBackend):
             num_decode_tokens + triton.cdiv(capacity - num_decode_tokens, 256),
         )
         _indexer_decode_metadata_kernel[(grid,)](
-            m.query_start_loc,
-            m.seq_lens,
+            cm.query_start_loc,
+            cm.seq_lens,
             block_table,
             self.decode_seq_lens_buffer,
             self.expanded_block_table_buffer,
@@ -182,7 +182,7 @@ class AmpereIndexerBackend(DeepseekV41IndexerBackend):
         )
         seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
         seq_lens //= self.compress_ratio
-        decode_lens_cpu = torch.diff(m.query_start_loc_cpu[: num_decodes + 1])
+        decode_lens_cpu = torch.diff(cm.query_start_loc_cpu[: num_decodes + 1])
         max_decode_len = int(decode_lens_cpu.max().item())
         uniform = max_decode_len == int(decode_lens_cpu.min().item())
         if self.use_adaptive_verification:

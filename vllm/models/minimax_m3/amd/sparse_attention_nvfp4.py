@@ -115,7 +115,7 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             minimax_m3_nvfp4_sparse_decode_fly,
         )
 
-        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        backend = get_attention_backend(layer.layer_name)
         if backend is None:
             return output  # profiling run; caches unbound
         assert isinstance(backend, MiniMaxM3SparseBackend)
@@ -179,7 +179,7 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             minimax_m3_nvfp4_sparse_decode_fly,
         )
 
-        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        backend = get_attention_backend(layer.layer_name)
         assert isinstance(backend, MiniMaxM3SparseBackend)
         assert backend.num_prefills == 0 and backend.num_decodes > 0
         d = backend.decode

@@ -49,6 +49,9 @@ from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonBackend,
+    )
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
@@ -700,10 +703,7 @@ class DeepseekV32Attention(MLAAttention):
                 if decode_metadata is not None:
                     seq_lens = decode_metadata.seq_lens
                 else:
-                    all_seq_lens = cast(
-                        torch.Tensor,
-                        backend.seq_lens,  # type: ignore[attr-defined]
-                    )
+                    all_seq_lens = cast("SparseMLACommonBackend", backend).seq_lens
                     seq_lens = all_seq_lens[: backend.num_decodes]
                 query_start_loc = backend.query_start_loc[: backend.num_decodes + 1]
             else:

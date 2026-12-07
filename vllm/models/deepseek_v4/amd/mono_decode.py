@@ -20,7 +20,7 @@ same path at every layer (the kernels wait on each other's pushes): the
 conditions read only metadata every rank holds alike.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -48,6 +48,7 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.models.deepseek_v4.amd.model import DeepseekV4DecoderLayer
+    from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 
 logger = init_logger(__name__)
 
@@ -335,10 +336,12 @@ class MonoDecodeLayer:
         attn_backends = fc.attn_backends
         attn = layer.attn
         swa: Any = None
-        comp: Any = None
+        comp: DeepseekV4SparseMLABackend | None = None
         if isinstance(attn_backends, dict):
             swa = attn_backends.get(attn.swa_cache_layer.prefix)
-            comp = attn_backends.get(attn.prefix)
+            comp = cast(
+                "DeepseekV4SparseMLABackend | None", attn_backends.get(attn.prefix)
+            )
         why = None
         if fc.cudagraph_runtime_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
             # a PIECEWISE (breakable) capture is replayed for mixed batches too
@@ -406,6 +409,7 @@ class MonoDecodeLayer:
             assert input_ids is not None
             route = layer.ffn.gate.tid2eid[input_ids[:M]].contiguous()
         if attn.compress_ratio == HCA:
+            assert comp.c128a_global_decode_topk_indices is not None
             topk = comp.c128a_global_decode_topk_indices[:M, 0]
             kw: dict[str, Any] = dict(topk=self.hca_width, global_keys=True)
         else:

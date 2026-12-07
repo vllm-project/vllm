@@ -7,7 +7,7 @@ import unittest.mock
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import torch
@@ -407,7 +407,7 @@ def run_attention_backend(
             query = (query / layer_q_scale).to(current_platform.fp8_dtype())
 
         if not backend_cls.forward_includes_kv_cache_update:
-            impl.do_kv_cache_update(  # type: ignore[attr-defined]
+            cast(Any, impl).do_kv_cache_update(
                 mock_layer,
                 key,
                 value,

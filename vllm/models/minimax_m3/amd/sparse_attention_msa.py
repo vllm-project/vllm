@@ -128,7 +128,7 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
             minimax_m3_sparse_block_page_stride,
         )
 
-        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        backend = get_attention_backend(layer.layer_name)
         if backend is None:
             return output
         assert isinstance(backend, MiniMaxM3SparseBackend)

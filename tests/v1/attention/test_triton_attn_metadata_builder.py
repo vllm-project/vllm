@@ -247,6 +247,7 @@ def test_whisper_block_pooling_preserves_expanded_slot_mapping():
 
     backend.prepare(common)
 
+    assert hasattr(backend, "slot_mapping")
     assert torch.equal(
         backend.slot_mapping, torch.tensor([8, 9, 10, 11, -1, -1, -1, -1])
     )

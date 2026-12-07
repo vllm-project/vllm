@@ -36,6 +36,7 @@ from vllm.utils.torch_utils import (
     np_to_pinned_tensor,
 )
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
     AttentionLayer,
     decode_threshold,
@@ -1287,7 +1288,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl, SharedTopkIndicesBuffer):
         if self.index_group is not None:
             self.index_group.set_logical_topk_ready(self.index_group_index)
 
-    def prepare_for_batch(self, backend: SparseMLACommonBackend | None) -> None:
+    def prepare_for_batch(self, backend: AttentionBackend | None) -> None:
         if self.index_group is not None:
             self.index_group.prepare_for_batch(self.index_group_index, backend)
 

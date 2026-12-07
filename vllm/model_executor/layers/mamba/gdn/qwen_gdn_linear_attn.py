@@ -2519,6 +2519,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2.2: Process non-spec-decode part
         if split_non_spec:
             if self.use_replayssm:
+                assert non_spec_state_indices_tensor is not None
                 out_decode = torch.empty(
                     num_decode_tokens,
                     1,
@@ -2918,6 +2919,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
 
         # 2. Recurrent attention
+        assert non_spec_query_start_loc is not None
         gdn_aiter_fused_rearrange_sigmoid_gated_delta_rule(
             A_log=self.A_log,
             a=a,
@@ -2958,6 +2960,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             if self.conv1d.bias is not None
             else self._aiter_fused_conv_bias
         )
+        assert backend.non_spec_state_indices_tensor is not None
         gdn_aiter_fused_gdn_decode_qkvz(
             qkvz[:num_tokens],
             ba[:num_tokens],

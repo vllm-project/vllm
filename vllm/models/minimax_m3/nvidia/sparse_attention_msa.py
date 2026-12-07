@@ -343,7 +343,7 @@ class MiniMaxM3SparseMSAImpl(MiniMaxM3SparseMSABaseImpl):
         kv_cache: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        backend = get_attention_backend(layer.layer_name)
         if backend is None:
             return output  # profiling run; caches unbound
         assert isinstance(backend, MiniMaxM3SparseBackend)
@@ -509,7 +509,7 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
         output: torch.Tensor,
     ) -> torch.Tensor:
         assert query.dtype == torch.float8_e4m3fn
-        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        backend = get_attention_backend(layer.layer_name)
         if backend is None:
             return output  # profiling run; caches unbound
         assert isinstance(backend, MiniMaxM3SparseBackend)

@@ -327,6 +327,10 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonBackend,
+        SparseMLAPrefillMetadata,
+    )
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
@@ -1235,7 +1239,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and state.prefill is not None
             and (
                 not self.impl.is_sparse
-                or state.prefill.route  # type: ignore[attr-defined]
+                or cast("SparseMLAPrefillMetadata", state.prefill).route
                 is SparseMLAPrefillRoute.DENSE_MHA
             )
             and state.prefill.chunked_context is None
@@ -1328,13 +1332,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 assert self.dcp_manager is not None
                 decode_metadata = state.decode
                 if not use_mha and not self.use_pcp:
-                    seq_lens = cast(torch.Tensor, state.seq_lens)  # type: ignore[attr-defined]
+                    seq_lens = cast("SparseMLACommonBackend", state).seq_lens
                     query_start_loc = state.query_start_loc
                 else:
                     seq_lens = (
                         decode_metadata.seq_lens
                         if decode_metadata is not None
-                        else cast(torch.Tensor, state.seq_lens)[  # type: ignore[attr-defined]
+                        else cast("SparseMLACommonBackend", state).seq_lens[
                             : state.num_decodes
                         ]
                     )
@@ -1430,7 +1434,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         """Decode attention through the step's backend instance, or through the
         impl for a legacy backend."""
         if backend.get_builder_cls() is None:
-            return backend.forward_mqa(  # type: ignore[attr-defined]
+            return cast(MLACommonBackend, backend).forward_mqa(
                 self, self.impl, q, kv_cache
             )
         return self.impl.forward_mqa(  # type: ignore[attr-defined]
@@ -1457,7 +1461,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         return self.dcp_manager.combine(
             out,
             lse,
-            seq_lens=backend.seq_lens[:num_decodes],  # type: ignore[attr-defined]
+            seq_lens=cast("SparseMLACommonBackend", backend).seq_lens[:num_decodes],
             query_start_loc=backend.query_start_loc[: num_decodes + 1],
         )
 
@@ -1782,7 +1786,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, vllm_config.model_config
         )
-        common_kwargs = dict(
+        common_kwargs: dict[str, Any] = dict(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             max_tp_shards=1,

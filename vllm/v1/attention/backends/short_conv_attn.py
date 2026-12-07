@@ -208,9 +208,10 @@ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
         super().prepare(m)
 
         state_indices_d = self.state_indices_tensor_d
+        state_indices_p = self.state_indices_tensor_p
+        assert state_indices_d is not None and state_indices_p is not None
         if state_indices_d.dim() > 1:
             state_indices_d = state_indices_d[:, 0]
-        state_indices_p = self.state_indices_tensor_p
         if self.num_prefills == 0:
             # Decode state indices are padded into a persistent tensor for
             # full CUDA graphs. Keep those rows so the PLE decode receives one

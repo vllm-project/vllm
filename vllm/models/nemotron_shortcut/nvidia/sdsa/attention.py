@@ -380,12 +380,12 @@ class SdsaAttention(nn.Module):
             # DCP: every decode row its own Top-K length, in panels of up to the
             # scratch's rows: the Top-K for every row count, compiled now.
             scores, top = self._dcp_scratch()[:2]
-            key = (scores.shape, top.shape)
-            if key not in _DCP_TOP_K_COMPILED:
+            compiled_key = (scores.shape, top.shape)
+            if compiled_key not in _DCP_TOP_K_COMPILED:
                 lengths = self.decode_requests.new_zeros(len(scores))
                 for count in range(1, len(scores) + 1):
                     _top_k(scores[:count], lengths[:count], top[:count], topk_workspace)
-                _DCP_TOP_K_COMPILED.add(key)
+                _DCP_TOP_K_COMPILED.add(compiled_key)
         elif attn_backends is None:
             # The decode Top-K for every decode row count, compiled now (see
             # reserve): one row per request, and 1 + k.

@@ -1190,7 +1190,6 @@ class _ChainBackend(AttentionBackend):
     an in-place block-table clamp, then gathers."""
 
     get_name = staticmethod(lambda: "CHAIN")
-    get_impl_cls = staticmethod(lambda: None)
 
     def __init__(self, offset: int, max_tokens: int, delay: int = 0):
         self.offset = offset

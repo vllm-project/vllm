@@ -33,7 +33,12 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
-from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    AttentionMetadataBuilder,
+    MultipleOf,
+)
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1275,7 +1280,7 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 
 
-class _TableBuilder:
+class _TableBuilder(AttentionMetadataBuilder):
     requires_block_table_width = False
     supports_update_block_table = False
 
@@ -1379,7 +1384,6 @@ class _DraftAwareBackend(AttentionBackend):
 
     get_builder_cls = staticmethod(lambda: _TableBuilder)
     get_name = staticmethod(lambda: "DRAFT_AWARE")
-    get_impl_cls = staticmethod(lambda: None)
 
 
 def test_kernel_block_sizes_follow_each_groups_layers():

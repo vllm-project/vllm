@@ -217,7 +217,7 @@ def install_backend(backend: KimiK3KDAAttentionBackend, pending: torch.Tensor) -
                 )
                 step = _DeferredStepCommit(context, deferred)
                 backend.recoverssm_context = step  # type: ignore[assignment]
-        backend.recoverssm_deferred = deferred  # type: ignore[attr-defined]
+        backend.recoverssm_deferred = deferred  # ty: ignore[missing-attribute]
 
     backend._get_recoverssm_context = get_context  # type: ignore[method-assign]
     backend.prepare = prepare  # type: ignore[method-assign]

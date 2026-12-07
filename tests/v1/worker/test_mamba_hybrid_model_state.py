@@ -745,7 +745,6 @@ def test_prepare_attn_backends_routes_mamba_prefill_checkpoints_per_group(
 
     class _RecordCommonBackend(AttentionBackend):
         get_name = staticmethod(lambda: "RECORD_COMMON")
-        get_impl_cls = staticmethod(lambda: None)
 
         def prepare(
             self,

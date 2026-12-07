@@ -33,6 +33,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv, largest_power_of_2_divisor, next_power_of_2
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
     AttentionLayer,
     CommonAttentionMetadata,
@@ -3559,10 +3560,11 @@ class AiterMLAImpl(MLACommonImpl):
             and self.qk_rope_head_dim == 64
         )
 
-    def decode_query_padded_num_heads(self, backend: AiterMLABackend) -> int | None:
+    def decode_query_padded_num_heads(self, backend: AttentionBackend) -> int | None:
         """The asm decode's head count when this step pads the query with
         get_mla_padded_q's head repeat. Gluon decode/verify and the DCP routes
         read the unpadded query; non-divisor counts are tiled, not repeated."""
+        assert isinstance(backend, AiterMLABackend)
         decode = backend.decode
         if (
             decode is None
