@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,26 @@ def _call_chat(llm, messages, params: SamplingParams | None = None, **kwargs):
 # =============================================================================
 # Offline chat template defaults and request overrides
 # =============================================================================
+
+
+def test_legacy_template_with_chat_template_config(vllm_runner, tmp_path):
+    template_path = tmp_path / "template.jinja"
+    config = replace(_make_template_config(template_path), chat_template=None)
+    with (
+        pytest.warns(DeprecationWarning, match=r"LLM\(chat_template="),
+        vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            enforce_eager=True,
+            chat_template=template_path,
+            chat_template_config=config,
+        ) as runner,
+    ):
+        llm = runner.llm
+        messages = [{"role": "user", "content": "Hi"}]
+        output = _call_chat(llm, messages, continue_final_message=False)
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            "Hi default", add_special_tokens=False
+        )
 
 
 @pytest.mark.skip_global_cleanup

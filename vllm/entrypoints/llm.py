@@ -106,7 +106,9 @@ class LLM(
         chat_template_config: Default settings for rendering chat, including the
             template, message content format, and template kwargs. The template
             can be inline Jinja, a file path (`str` or `Path`), or a built-in
-            template name. Takes precedence over `chat_template` if both are supplied.
+            template name. A template set in this config takes precedence over
+            `chat_template`, which serves as a fallback when the config leaves
+            the template unset.
         seed: The seed to initialize the random number generator for sampling.
         gpu_memory_utilization: The ratio (between 0 and 1) of GPU memory to
             reserve for the model weights, activations, and KV cache. Higher

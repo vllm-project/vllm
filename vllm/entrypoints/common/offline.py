@@ -66,14 +66,21 @@ class OfflineInferenceMixin:
         chat_template: Path | str | None = None,
     ) -> None:
         if chat_template is not None:
-            warnings.warn(
+            warning = (
                 "LLM(chat_template=...) is deprecated. "
-                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead.",
-                DeprecationWarning,
-                stacklevel=3,
+                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
             )
             if chat_template_config is None:
                 chat_template_config = ChatTemplateConfig(chat_template=chat_template)
+            elif chat_template_config.chat_template is None:
+                chat_template_config = replace(
+                    chat_template_config, chat_template=chat_template
+                )
+            else:
+                warning += (
+                    " chat_template_config.chat_template overrides chat_template."
+                )
+            warnings.warn(warning, DeprecationWarning, stacklevel=3)
         if chat_template_config is not None:
             chat_template_config = replace(
                 chat_template_config,
