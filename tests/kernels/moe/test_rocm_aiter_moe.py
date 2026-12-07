@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from tests.kernels.moe.utils import _interleave_gate_up_rows
 from tests.kernels.utils import _assert_deterministic
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950
@@ -193,6 +194,7 @@ def ref_moe_forward(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     activation: str = "silu",
+    swiglu_limit: float | None = None,
 ) -> torch.Tensor:
     """Float32 mask-based MoE reference for the ROCm fused-MoE kernel."""
     num_tokens, hidden_dim = hidden_states.shape
@@ -222,6 +224,9 @@ def ref_moe_forward(
         gate = gate_up[:, :intermediate_dim]
         up = gate_up[:, intermediate_dim:]
         if activation == "silu":
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(-swiglu_limit, swiglu_limit)
             act = F.silu(gate) * up
         elif activation == "gelu":
             act = F.gelu(gate) * up
@@ -857,21 +862,21 @@ def test_aiter_moe_dispatch_policy_forwarded_to_fused_moe(
 
 
 @pytest.mark.parametrize(
-    ("activation", "biased", "expected_pad"),
+    ("activation", "biased", "expected_pad", "use_mxfp8"),
     [
         # Bias-less (DeepSeek-V4.1): AITER leaves the padded columns unwritten.
-        ("SILU", False, 0),
+        ("SILU", False, 0, False),
+        ("SILU", False, 0, True),
         # Biased (gpt-oss): the pad stays declared, undoubled at TP1.
-        ("SWIGLUOAI", True, 64),
+        ("SWIGLUOAI", True, 64, False),
         # SITU zeroes its own scratch on a non-zero pad.
-        ("SITU", False, 64),
+        ("SITU", False, 64, False),
     ],
 )
 def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
-    activation: str, biased: bool, expected_pad: int
+    activation: str, biased: bool, expected_pad: int, use_mxfp8: bool
 ):
-    """The intermediate pad rocm_aiter_fused_experts hands to AITER for MXFP4
-    W4A16. Until ROCm/aiter#6598 is pinned, a bias-less pad can produce NaN."""
+    """Check the intermediate pad and activation dtype passed to AITER."""
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -879,9 +884,10 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         mxfp4_w4a16_moe_quant_config,
     )
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        derive_aiter_quant_type,
-        rocm_aiter_fused_experts,
+        AiterMxfp4Experts,
+        AiterMxfp4Mxfp8Experts,
     )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
     _assert_aiter_supported()
     num_experts, hidden_dim, padded, unpadded = 4, 256, 640, 576
@@ -890,6 +896,7 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         experts_per_token=2,
         hidden_dim=hidden_dim,
         intermediate_size=padded,
+        activation=MoEActivation[activation],
     )
     moe_config.intermediate_size_per_partition_unpadded = unpadded
     bias1 = torch.zeros(num_experts, 2 * padded, device="cuda") if biased else None
@@ -899,24 +906,34 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         w1_bias=bias1,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
+    experts_cls = AiterMxfp4Mxfp8Experts if use_mxfp8 else AiterMxfp4Experts
+    experts = experts_cls(moe_config, quant_config)
+    workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(
         rocm_aiter_ops, "fused_moe", return_value=hidden_states
     ) as fused_moe_mock:
-        rocm_aiter_fused_experts(
+        experts.apply(
+            output=torch.empty_like(hidden_states),
             hidden_states=hidden_states,
             w1=torch.empty(0, device="cuda"),
             w2=torch.empty(0, device="cuda"),
             topk_weights=torch.ones(8, 2, device="cuda"),
             topk_ids=torch.zeros(8, 2, dtype=torch.int32, device="cuda"),
-            moe_config=moe_config,
-            quant_type=derive_aiter_quant_type(quant_config),
-            activation=MoEActivation[activation],
-            quant_config=quant_config,
-            bias1=bias1,
+            activation=moe_config.activation,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=workspace,
+            workspace2=workspace,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
         )
 
     assert fused_moe_mock.call_args.kwargs["intermediate_pad"] == expected_pad
+    expected_dtype = kMxfp8Dynamic.dtype if use_mxfp8 else None
+    assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == expected_dtype
 
 
 @pytest.mark.skipif(
@@ -1061,13 +1078,13 @@ def _fake_rocm_arch(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("arch", "int4", "mxfp4"),
-    [("gfx942", True, False), ("gfx950", False, True), ("gfx1250", False, False)],
+    ("arch", "mxfp4"),
+    [("gfx942", False), ("gfx950", True), ("gfx1250", False)],
 )
 def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
-    monkeypatch: pytest.MonkeyPatch, arch: str, int4: bool, mxfp4: bool
+    monkeypatch: pytest.MonkeyPatch, arch: str, mxfp4: bool
 ):
-    """MXFP4 on gfx950 only; int4 on gfx942 only, for Kimi-K3's int4 requant."""
+    """MXFP4 on gfx950 only; int4 belongs to AiterInt4Experts."""
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterMxfp4Experts,
     )
@@ -1079,17 +1096,113 @@ def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
 
     _fake_rocm_arch(monkeypatch, arch)
     supports = AiterMxfp4Experts._supports_quant_scheme
-    assert supports(kInt4Static32, None) is int4
+    assert not supports(kInt4Static32, None)
     assert supports(kMxfp4Static, None) is mxfp4
     assert supports(kMxfp4Static, kMxfp4Dynamic) is mxfp4
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
+def test_aiter_int4_experts_support_gfx942_only(
+    monkeypatch: pytest.MonkeyPatch, arch: str
+):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kInt4Static32,
+        kMxfp4Static,
+    )
+
+    _fake_rocm_arch(monkeypatch, arch)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", True)
+    experts = rocm_aiter_moe.AiterInt4Experts
+    assert experts._supports_current_device() is (arch == "gfx942")
+    assert experts._supports_quant_scheme(kInt4Static32, None)
+    assert not experts._supports_quant_scheme(kMxfp4Static, None)
+    assert experts._supports_activation(MoEActivation.SILU)
+    assert not experts._supports_activation(MoEActivation.SWIGLUOAI)
+
+
+@pytest.mark.parametrize(
+    ("honours_activation", "situv2", "supported"),
+    [(True, "a16w4", True), (False, "a16w4", False), (True, "a8w4", False)],
+)
+def test_aiter_int4_experts_situ_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    honours_activation: bool,
+    situv2: str,
+    supported: bool,
+):
+    """SiTU needs an AITER build whose a16wi4 stage 1 takes the activation,
+    and w13 shuffled with gate and up separated, as the weights are."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
+
+    monkeypatch.setattr(
+        rocm_aiter_moe, "_a16wi4_honours_activation", lambda: honours_activation
+    )
+    monkeypatch.setattr(rocm_aiter_ops, "_MOE_SITUV2", situv2)
+    supports = rocm_aiter_moe.AiterInt4Experts._supports_activation
+    assert supports(MoEActivation.SITU) is supported
+
+
+def test_aiter_int4_experts_reject_router_weight_on_input():
+    """The a16wi4 kernels drop doweight_stage1 and scale the output by an
+    uninitialized buffer, so the experts raise before calling AITER."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        int4_w4a16_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
+
+    num_experts, hidden_dim, intermediate_dim, num_tokens = 4, 256, 128, 8
+    experts = rocm_aiter_moe.AiterInt4Experts(
+        make_dummy_moe_config(
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_size=intermediate_dim,
+        ),
+        int4_w4a16_moe_quant_config(
+            w1_scale=torch.empty(0),
+            w2_scale=torch.empty(0),
+            block_shape=[0, 32],
+        ),
+    )
+    hidden_states = torch.zeros(num_tokens, hidden_dim, dtype=torch.bfloat16)
+    workspace = torch.empty(0)
+    with (
+        mock.patch.object(rocm_aiter_ops, "fused_moe") as fused_moe,
+        pytest.raises(AssertionError, match="apply_router_weight_on_input"),
+    ):
+        experts.apply(
+            output=torch.empty_like(hidden_states),
+            hidden_states=hidden_states,
+            w1=torch.empty(0),
+            w2=torch.empty(0),
+            topk_weights=torch.ones(num_tokens, 1),
+            topk_ids=torch.zeros(num_tokens, 1, dtype=torch.int32),
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=workspace,
+            workspace2=workspace,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=True,
+        )
+    fused_moe.assert_not_called()
 
 
 @pytest.mark.parametrize(
     ("backend", "arch", "activation"),
     [
         ("AITER_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
-        # Kimi-K3's MXFP4 experts requantized to int4 at load.
-        ("AITER_MXFP4_BF16", "gfx942", "SITU"),
+        ("AITER_MXFP4_MXFP8", "gfx950", "SILU"),
         ("AITER_MXFP4_MXFP4", "gfx950", "SILU"),
         ("AITER_TRITON_MXFP4_BF16", "gfx942", "SWIGLUOAI"),
         ("AITER_TRITON_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
@@ -1130,8 +1243,15 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
         routing_method=RoutingMethodType.Renormalize,
     )
     mxfp4_backend = Mxfp4MoeBackend[backend]
-    for experts_cls in backend_to_kernel_cls(mxfp4_backend):
-        _validate_mxfp4_experts_config(experts_cls, moe_config, mxfp4_backend)
+    experts_classes = backend_to_kernel_cls(mxfp4_backend)
+    rejections = []
+    for experts_cls in experts_classes:
+        try:
+            _validate_mxfp4_experts_config(experts_cls, moe_config, mxfp4_backend)
+        except ValueError as e:
+            rejections.append(str(e))
+    # A backend may also list EP-only experts (MoRI); one class must accept.
+    assert len(rejections) < len(experts_classes), rejections
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
@@ -1644,6 +1764,161 @@ def test_aiter_fused_moe_block_fp8_accuracy(M, N, K, E, topk, default_vllm_confi
     )
 
     torch.testing.assert_close(out.float(), ref_out, atol=0.035, rtol=0.035)
+
+
+# SwiGLU clamp tests ------------------------------------------------------
+#
+# AITER before v0.1.30 accepts `swiglu_limit` for FP8 SiLU experts and drops it
+# (ROCm/aiter#7019, ROCm/aiter#7361), so these experts must not run on it.
+
+CLAMP_LIMIT = 10.0
+
+
+def _make_fp8_clamp_moe(
+    scale: str, swiglu_limit: float | None, layer_idx: int = 0
+) -> Any:
+    """A real MoE layer whose FP8 experts use `scale` weight scales."""
+    from tests.quantization.utils import quant_config_args
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    quant_config: Any
+    if scale == "block":
+        quant_config = Fp8Config(weight_block_size=[128, 128])
+    elif scale == "tensor":
+        quant_config = Fp8Config()
+    else:
+        quant_config = OnlineQuantizationConfig(
+            quant_config_args(moe="fp8_per_channel_static")
+        )
+    return FusedMoEFactory(
+        num_experts=6,
+        top_k=2,
+        hidden_size=256,
+        intermediate_size=384,
+        params_dtype=torch.bfloat16,
+        quant_config=quant_config,
+        swiglu_limit=swiglu_limit,
+        prefix=f"model.layers.{layer_idx}.mlp.experts",
+    )
+
+
+def _enable_aiter_by_global_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`VLLM_ROCM_USE_AITER=1` alone: AITER MoE is preferred, not required."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE", raising=False)
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("moe_backend", ["aiter", "auto", "triton"])
+@pytest.mark.parametrize("aiter_clamps", [False, True])
+@pytest.mark.parametrize("scale", ["block", "tensor", "channel"])
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_fp8_moe_selection_needs_swiglu_limit_support(
+    scale: str,
+    aiter_clamps: bool,
+    moe_backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+):
+    """FP8 experts of a model that sets `swiglu_limit` are served by AITER only
+    if its kernels apply the limit. Otherwise `auto` selects another backend
+    and an explicit `aiter` is rejected when the layer is built. Experts
+    without a limit stay on AITER."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config.kernel import KernelConfig
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+
+    _enable_aiter_by_global_toggle(monkeypatch)
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "fused_moe_fp8_applies_swiglu_limit",
+        classmethod(lambda cls: aiter_clamps),
+    )
+    default_vllm_config.kernel_config = KernelConfig(moe_backend=moe_backend)
+
+    def selected_backend(swiglu_limit: float | None) -> Fp8MoeBackend:
+        moe = _make_fp8_clamp_moe(scale, swiglu_limit, int(swiglu_limit is None))
+        return moe.routed_experts.quant_method.fp8_backend
+
+    if moe_backend == "triton":
+        assert selected_backend(CLAMP_LIMIT) is Fp8MoeBackend.TRITON
+        return
+    assert selected_backend(None) is Fp8MoeBackend.AITER
+    if aiter_clamps:
+        assert selected_backend(CLAMP_LIMIT) is Fp8MoeBackend.AITER
+    elif moe_backend == "auto":
+        assert selected_backend(CLAMP_LIMIT) is Fp8MoeBackend.TRITON
+    else:
+        with pytest.raises(ValueError, match=r"SwiGLU clamp.*AITER v0\.1\.30"):
+            selected_backend(CLAMP_LIMIT)
+
+
+@pytest.mark.parametrize("scale", ["block", "tensor"])
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_env_fp8_moe_applies_swiglu_limit(
+    scale: str,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+):
+    """With `VLLM_ROCM_USE_AITER=1`, FP8 experts match the clamped reference
+    whichever AITER is installed: on AITER if it applies `swiglu_limit`, on
+    another backend if it would drop it. Dropping the clamp costs ~290%."""
+    from tests.kernels.moe.utils import make_test_weights
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+
+    _enable_aiter_by_global_toggle(monkeypatch)
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    moe = _make_fp8_clamp_moe(scale, CLAMP_LIMIT)
+    layer = moe.routed_experts
+
+    num_experts, intermediate, hidden = 6, 384, 256
+    (w13_ref, w13, w13_scale, _), (w2_ref, w2, w2_scale, _) = make_test_weights(
+        num_experts,
+        intermediate,
+        hidden,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        block_shape=[128, 128] if scale == "block" else None,
+    )
+    scale_name = "weight_scale_inv" if scale == "block" else "weight_scale"
+    layer.w13_weight.data.copy_(w13)
+    layer.w2_weight.data.copy_(w2)
+    for name, value in (("w13", w13_scale), ("w2", w2_scale)):
+        assert value is not None
+        param = getattr(layer, f"{name}_{scale_name}")
+        # Per-tensor w13 holds the expert's scale once per gate/up half.
+        value = value.flatten(1).expand(-1, param[0].numel())
+        param.data.copy_(value.reshape(param.shape))
+    layer.quant_method.process_weights_after_loading(layer)
+
+    # 15x unit inputs put ~65% of the pre-activations beyond the limit.
+    num_tokens = 48
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16) * 15
+    router_logits = torch.randn(num_tokens, num_experts, dtype=torch.bfloat16)
+    with torch.no_grad(), set_forward_context(None, default_vllm_config):
+        out = moe(x, router_logits)
+
+    topk_weights, topk_ids = router_logits.float().softmax(-1).topk(2, dim=-1)
+    topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
+    expected = ref_moe_forward(
+        x, w13_ref, w2_ref, topk_weights, topk_ids, swiglu_limit=CLAMP_LIMIT
+    )
+    error = (out.float() - expected).norm() / expected.norm()
+    assert float(error) < 0.1, float(error)
+    uses_aiter = layer.quant_method.fp8_backend is Fp8MoeBackend.AITER
+    assert uses_aiter == rocm_aiter_ops.fused_moe_fp8_applies_swiglu_limit()
 
 
 # Weight alignment tests --------------------------------------------------

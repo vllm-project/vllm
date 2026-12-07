@@ -230,8 +230,9 @@ impl pb::control_server::Control for ControlServiceImpl {
             model_id: self.state.chat.text().model_id().to_string(),
             served_model_name: self.state.primary_model_name().to_string(),
             served_model_aliases: served.iter().skip(1).cloned().collect(),
-            // GenerateRequest accepts both prompt representations.
-            supports_text_input: true,
+            // Without a tokenizer (`--skip-tokenizer-init`), text prompts,
+            // text output and stop strings are rejected.
+            supports_text_input: self.state.chat.text().has_tokenizer(),
             supports_token_ids_input: true,
             supports_lora: self.ready().supports_lora,
             supports_multimodal: self.state.chat.supports_multimodal(),
@@ -326,7 +327,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
         let client = self.state.engine_core_client();
-        let sources = client.ready_responses().into_iter().filter_map(kv_event_source).collect();
+        let sources = client.ready_responses().into_iter().flat_map(kv_event_sources).collect();
         Ok(Response::new(pb::GetKvEventSourcesResponse { sources }))
     }
 
@@ -523,13 +524,17 @@ impl pb::control_server::Control for ControlServiceImpl {
     }
 }
 
-pub(super) fn kv_event_source(response: &EngineCoreReadyResponse) -> Option<pb::KvEventSource> {
-    let config = response.kv_events_config.as_ref()?;
+/// The engine's ZMQ publisher, and the `KvEvents` stream of this server when
+/// the engine publishes to it.
+pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::KvEventSource> {
+    let Some(config) = response.kv_events_config.as_ref() else {
+        return Vec::new();
+    };
     if !config.enable_kv_cache_events || config.publisher != "zmq" {
-        return None;
+        return Vec::new();
     }
 
-    Some(pb::KvEventSource {
+    let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),
         endpoint: config.endpoint.clone(),
         topic: config.topic.clone(),
@@ -540,7 +545,17 @@ pub(super) fn kv_event_source(response: &EngineCoreReadyResponse) -> Option<pb::
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
-    })
+    }];
+    if config.frontend_endpoint.is_some() {
+        sources.push(pb::KvEventSource {
+            transport: "grpc".to_string(),
+            data_parallel_rank: Some(response.data_parallel_rank),
+            encoding: "protobuf".to_string(),
+            schema_version: 1,
+            ..Default::default()
+        });
+    }
+    sources
 }
 
 #[cfg(test)]
