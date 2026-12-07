@@ -61,6 +61,7 @@ impl HfChatBackend {
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
+                &registry.multimodal,
             )?
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {

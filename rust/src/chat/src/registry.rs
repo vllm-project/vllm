@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::multimodal::{self, MultimodalRegistry};
 use crate::parser::reasoning::{self, ReasoningParserRegistry};
 use crate::parser::tool::{self, ToolParserRegistry};
 use crate::parser::unified::{self, UnifiedParserRegistry};
@@ -121,12 +122,14 @@ pub struct ModelRegistry {
     pub tool_parsers: ToolParserRegistry,
     pub reasoning_parsers: ReasoningParserRegistry,
     pub unified_parsers: UnifiedParserRegistry,
+    pub multimodal: MultimodalRegistry,
 }
 
 impl ModelRegistry {
     /// The generic frontend with no model families: the HF renderer and the
-    /// `hf` parser, which read the checkpoint's chat and response templates;
-    /// `auto` never selects the parser.
+    /// `hf` parser, which read the checkpoint's chat and response templates
+    /// (`auto` never selects the parser), and only `llm-multimodal`'s own
+    /// multimodal specs.
     #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         let mut registry = Self {
@@ -134,6 +137,7 @@ impl ModelRegistry {
             tool_parsers: ToolParserRegistry::default(),
             reasoning_parsers: ReasoningParserRegistry::default(),
             unified_parsers: UnifiedParserRegistry::default(),
+            multimodal: MultimodalRegistry::default(),
         };
         registry
             .unified_parsers
@@ -154,6 +158,7 @@ pub fn register_builtin_models(registry: &mut ModelRegistry) {
     tool::register_builtin(&mut registry.tool_parsers);
     reasoning::register_builtin(&mut registry.reasoning_parsers);
     unified::register_builtin(&mut registry.unified_parsers);
+    multimodal::register_builtin(&mut registry.multimodal);
 }
 
 /// The registry with the built-in model families, for tests.
