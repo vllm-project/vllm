@@ -434,10 +434,6 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
-        # The dedicated arguments take precedence over raw per-call kwargs.
-        template_kwargs = dict(chat_template_kwargs or {})
-        template_kwargs.pop("add_generation_prompt", None)
-        template_kwargs.pop("continue_final_message", None)
         renderer = self.renderer
         config = renderer.chat_template_config or ChatTemplateConfig()
         chat_params = ChatParams(
@@ -454,7 +450,7 @@ class OfflineInferenceMixin:
                     "add_generation_prompt": True,
                     "continue_final_message": False,
                     **(config.default_chat_template_kwargs or {}),
-                    **template_kwargs,
+                    **(chat_template_kwargs or {}),
                 },
                 dict(
                     add_generation_prompt=add_generation_prompt,

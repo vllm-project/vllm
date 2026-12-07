@@ -72,6 +72,23 @@ class TestChatTemplateDefaultsAndOverrides:
             "Hello", add_special_tokens=False
         )
 
+    @pytest.mark.parametrize("method", ["chat", "enqueue_chat"])
+    def test_template_kwargs_override_configured_flags(self, llm, method):
+        result = getattr(llm, method)(
+            self.messages,
+            SamplingParams(max_tokens=1, temperature=0),
+            chat_template_kwargs={
+                "add_generation_prompt": True,
+                "continue_final_message": False,
+            },
+        )
+        if method == "enqueue_chat":
+            result = llm.wait_for_completion()
+        (output,) = result
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            "Hello default assistant", add_special_tokens=False
+        )
+
     def test_legacy_template_attribute_updates_chat_and_enqueue_chat(self, llm):
         original = llm.chat_template
         assert original is not None and "{{ suffix }}" in original
