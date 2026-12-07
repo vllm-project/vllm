@@ -1259,7 +1259,7 @@ def test_decode_bench_connector_hybrid_model_near_full_pool():
         max_model_len=2400,
         max_num_batched_tokens=4096,
         num_gpu_blocks_override=20,
-        gpu_memory_utilization=0.5,
+        gpu_memory_utilization=0.2,
         enable_prefix_caching=True,
         enforce_eager=True,
         kv_transfer_config=KVTransferConfig(
