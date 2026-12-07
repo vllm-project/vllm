@@ -493,3 +493,86 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+@pytest.mark.parametrize("method", ["dspark", "dflash", "dflash2"])
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+def test_qwen4_exp_dspark_config_and_aux_hidden_states(
+    method: str, backend: str
+) -> None:
+    text_config = _text_config(ple_layer_ids=[])
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=text_config,
+            hf_config=text_config,
+            multimodal_config=None,
+        ),
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=False,
+            pipeline_parallel_size=1,
+            enable_dbo=False,
+            ubatch_size=1,
+        ),
+        speculative_config=SimpleNamespace(method=method),
+    )
+    with patch(
+        "vllm.model_executor.models.config."
+        "Qwen3_5ForConditionalGenerationConfig.verify_and_update_config"
+    ):
+        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(cfg)
+
+    mod = import_module(f"vllm.models.qwen4_exp.{backend}.model")
+    assert issubclass(mod.Qwen4ExpModel, mod.EagleModelMixin)
+    assert getattr(mod.Qwen4ExpForCausalLM, "supports_eagle3", False) is True
+
+    model = object.__new__(mod.Qwen4ExpModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(hc_count=2, hidden_size=4)
+    model.use_hc_sequence_parallel = False
+    model.use_sequence_parallel = False
+    model.start_layer = 0
+    model.end_layer = 2
+    model._mtp_hidden_buffer = None
+
+    class _StubHC:
+        def combine(self, h, bo, inj):
+            return h + bo.repeat(1, 2) * inj
+
+        def combine_and_mix(self, h, bo, inj):
+            combined = self.combine(h, bo, inj)
+            return combined, combined[:, :4], None
+
+        def mix(self, h):
+            return h, h[:, :4], None
+
+    class _StubLayer(torch.nn.Module):
+        def __init__(self, delta: float) -> None:
+            super().__init__()
+            self.delta = delta
+            self.mlp_hyper_connection = _StubHC()
+
+        def forward(self, hidden_states, prev_block_output, prev_injection, **_kwargs):
+            if prev_block_output is not None and prev_injection is not None:
+                hidden_states = self.mlp_hyper_connection.combine(
+                    hidden_states, prev_block_output, prev_injection
+                )
+            bo = torch.full((hidden_states.shape[0], 4), self.delta)
+            inj = torch.ones_like(hidden_states)
+            return hidden_states, bo, inj
+
+    model.layers = torch.nn.ModuleList([_StubLayer(1.0), _StubLayer(2.0)])
+    model.hyper_connection_mixer = _StubHC()
+    model._set_aux_hidden_state_layers((0, 1, 2))
+    embeds = torch.ones((3, 4))
+    positions = torch.arange(3)
+    fake_pp = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    with patch(
+        f"vllm.models.qwen4_exp.{backend}.model.get_pp_group", return_value=fake_pp
+    ):
+        sample, aux = model.forward(None, positions, inputs_embeds=embeds)
+
+    assert len(aux) == 3
+    torch.testing.assert_close(aux[0], torch.full((3, 4), 1.0))
+    torch.testing.assert_close(aux[1], torch.full((3, 4), 2.0))
+    torch.testing.assert_close(aux[2], torch.full((3, 4), 4.0))
+    torch.testing.assert_close(sample, torch.full((3, 4), 4.0))
