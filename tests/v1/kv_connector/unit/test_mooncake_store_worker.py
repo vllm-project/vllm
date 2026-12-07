@@ -3690,6 +3690,16 @@ def test_pp_stage_keys_name_their_layers(pp_stage_layouts):
 
 
 @pytest.mark.cpu_test
+def test_store_compression_requires_one_object_per_local_block(pp_stage_layouts):
+    config = {"compression": {"enable-compression-pipeline": True}}
+    layout = pp_stage_layouts(1, 0, config)[0]
+    assert len(layout.local_shard_ids) == 1
+
+    with pytest.raises(ValueError, match="whole-block attention objects"):
+        pp_stage_layouts(1, 0, {**config, "store_pp_size": 2})
+
+
+@pytest.mark.cpu_test
 def test_store_pp_size_shares_keys_between_aligned_partitions(
     pp_stage_layouts, monkeypatch
 ):

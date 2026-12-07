@@ -1932,7 +1932,8 @@ class MooncakeStoreWorker:
         if compression.get("enable-compression-pipeline", False):
             if (
                 len(self.token_dbs) != 1
-                or type(self.token_dbs[0].store_layout) is not RankLocalStoreLayout
+                or not isinstance(self.token_dbs[0].store_layout, RankLocalStoreLayout)
+                or len(self.token_dbs[0].store_layout.local_shard_ids) != 1
                 or self.token_dbs[0].chunk_size != self.block_size
                 or self.enable_group_semantics
                 or self.disk_offload_buffer_budget_bytes is not None
