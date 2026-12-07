@@ -5019,6 +5019,20 @@ steps:
   # PLE and QSA import conflicting HC registrations in a shared process.
   - pytest -v -s tests/models/qwen4_exp/test_ple.py
   - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+
+# A monokernel launch keeps one workgroup on each of the 256 CUs, so it needs a
+# whole GPU: a DPX partition has 128 CUs.
+- label: ":amd: (MI355) Qwen4 Exp Specialized Decode"
+  timeout_in_minutes: 40
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
+  dind: false
+  agent_pool: mi355_1
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/
+  - tests/models/qwen4_exp/amd_specialized_decode/
+  commands:
   # the --monokernel launches (gfx950 only, skipped elsewhere); named one by
   # one so check_test_tethering.py sees each file
   - >-

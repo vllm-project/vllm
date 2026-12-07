@@ -86,6 +86,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     from vllm.platforms import current_platform
 
     from .mono import config as C
+    from .mono.common.plan import BLOCKS
 
     reasons = []
     pc, mc, cc = (
@@ -99,6 +100,12 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         arch = torch.cuda.get_device_properties(0).gcnArchName
         if "gfx950" not in arch:
             reasons.append(f"GPU {arch} (gfx950 only)")
+        cus = torch.cuda.get_device_properties(0).multi_processor_count
+        if cus < BLOCKS:
+            reasons.append(
+                f"{cus} CUs (a whole GPU with {BLOCKS} CUs; a partitioned GPU "
+                "cannot hold every workgroup of a launch at once)"
+            )
     try:
         import flydsl  # noqa: F401
     except ImportError:
