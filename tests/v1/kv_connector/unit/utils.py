@@ -305,7 +305,7 @@ def as_pipeline_stage(
     kv_cache_config.pipeline_stages = tuple(
         KVCacheStage(
             bytes_per_block=sum(
-                group.for_layers(layers).page_size_bytes for group in global_groups
+                group.page_size_bytes for group in kv_cache_config.stage_groups(layers)
             ),
             layers=frozenset(layers),
         )

@@ -96,12 +96,6 @@ def _make_empty_scheduler_output() -> SchedulerOutput:
 def _make_worker(
     kv_cache_config: KVCacheConfig | None, cpu_capacity_bytes: int
 ) -> SimpleCPUOffloadWorker:
-    if isinstance(kv_cache_config, MagicMock):
-        # A stand-in config of one device backing plans blocks of its bytes.
-        tensor = kv_cache_config.kv_cache_tensors[0]
-        kv_cache_config.max_stage_bytes_per_block = (
-            tensor.size // kv_cache_config.num_blocks
-        )
     return SimpleCPUOffloadWorker(None, kv_cache_config, cpu_capacity_bytes)
 
 
@@ -402,6 +396,7 @@ def test_register_shared_kv_cache_storage(monkeypatch, layout: KVCacheLayout):
     layer_names = [f"layer.{i}" for i in range(num_layers)]
     cache_config = MagicMock(
         num_blocks=num_blocks,
+        max_stage_bytes_per_block=num_layers * spec.page_size_bytes,
         kv_cache_tensors=[
             dense_kv_cache_tensor(
                 raw, spec, num_blocks, num_layers, layout, layer_names
@@ -512,6 +507,7 @@ def test_register_kv_cache_storage_with_trailing_padding(monkeypatch):
     worker = _make_worker(
         kv_cache_config=MagicMock(
             num_blocks=num_blocks,
+            max_stage_bytes_per_block=block_bytes,
             kv_cache_tensors=[
                 KVCacheTensor(
                     size=cache_bytes,
@@ -557,6 +553,7 @@ def test_register_separate_kv_head_groups(monkeypatch):
     worker = _make_worker(
         kv_cache_config=MagicMock(
             num_blocks=num_blocks,
+            max_stage_bytes_per_block=num_layers * spec.page_size_bytes,
             kv_cache_tensors=[
                 dense_kv_cache_tensor(
                     raw, spec, num_blocks, num_layers, layout, layer_names
