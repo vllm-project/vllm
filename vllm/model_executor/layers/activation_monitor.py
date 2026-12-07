@@ -27,12 +27,8 @@ from vllm.model_executor.determinism.batch_invariant import (
     addmm_batch_invariant,
     linear_batch_invariant,
 )
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 
-_DTYPES = {
-    "float32": torch.float32,
-    "float16": torch.float16,
-    "bfloat16": torch.bfloat16,
-}
 _WEIGHT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
@@ -57,8 +53,8 @@ class _ProbeRMSNorm(nn.Module):
         super().__init__()
         self.register_buffer("gain", gain, persistent=False)
         self.epsilon = normalization.epsilon
-        self.input_dtype = _DTYPES[normalization.input_dtype]
-        self.output_dtype = _DTYPES[normalization.output_dtype]
+        self.input_dtype = STR_DTYPE_TO_TORCH_DTYPE[normalization.input_dtype]
+        self.output_dtype = STR_DTYPE_TO_TORCH_DTYPE[normalization.output_dtype]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x.to(self.input_dtype).float()
@@ -299,7 +295,7 @@ def load_activation_monitor(
         if rms_norm is not None:
             gain = _check_shape(tensors, "input_norm.weight", (hidden_size,))
             norm = _ProbeRMSNorm(gain, rms_norm)
-        probe = MLPProbe(tensors, _DTYPES[spec.compute_dtype], norm)
+        probe = MLPProbe(tensors, STR_DTYPE_TO_TORCH_DTYPE[spec.compute_dtype], norm)
     # Casting to the compute dtype or folding normalization can overflow.
     for name, tensor in chain(probe.named_parameters(), probe.named_buffers()):
         if not torch.isfinite(tensor).all():
