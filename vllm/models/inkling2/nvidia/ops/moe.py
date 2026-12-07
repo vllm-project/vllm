@@ -5,17 +5,32 @@ expert GEMMs (`trtllm_bmm`) with the activations quantized into it, and the
 top-k combine.
 """
 
+from collections.abc import Iterator
+from typing import Any
+
 import torch
 
+from vllm.config import VllmConfig
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
+from . import eager_token_counts
 from .block_scales import _scale_offsets
-from .linear import _k_group_tile, _prefetch_k_group_tile, k_group_partials
+from .linear import (
+    _k_group_tile,
+    _prefetch_k_group_tile,
+    k_group_partials,
+    num_k_group_partials,
+)
 from .mxfp8 import _mxfp8_block, _store_mxfp8_block
 from .nvfp4 import FP32_MAX, _quantize_block, _quantize_columns, _store_block
 from .seq_parallel import HALO_ROWS, SeqParallel
-from .trtllm_bmm import ExpertPlan, operand
+from .trtllm_bmm import ExpertPlan, expert_plan, operand
 
 
 @triton.jit
@@ -715,7 +730,8 @@ def _fused_route_kernel(
             tl.store(Counters + _TOKENS_DONE, 0)
 
 
-@triton.jit
+# `T` (the batch's tokens) only counts and bounds tokens.
+@triton.jit(do_not_specialize=["T"])
 def _route_tokens_kernel(
     Partials,
     Bias,
@@ -864,6 +880,92 @@ def _scatter_nvfp4_kernel(
     _quantize_row(x, amax, QValues, QScales, rows, H, TILE)
 
 
+def _route_tokens_warmup_inputs(
+    *,
+    vllm_config: VllmConfig,
+    num_experts: int,
+    num_local: int,
+    hidden: int,
+    topk: int,
+    nvfp4: bool,
+    shapes: tuple[tuple[int, int], tuple[int, int]],
+) -> Iterator[dict[str, Any]]:
+    """The routing launches of the batches `route` runs at their exact size
+    (`plan` and the partials' groups vary with it)."""
+    int32 = TritonWarmupTensor(torch.int32)
+    for tokens in eager_token_counts(vllm_config):
+        if tokens <= FUSED_ROUTING_MAX_TOKENS:
+            continue
+        groups = num_k_group_partials(tokens, hidden)
+        yield dict(
+            partials=TritonWarmupTensor(
+                torch.float32, shape=(groups, tokens, num_experts)
+            ),
+            bias=TritonWarmupTensor(torch.float32),
+            expert_bounds=int32,
+            is_padding=TritonWarmupTensor(torch.bool),
+            counts=TritonWarmupTensor(torch.int32, shape=(num_local,)),
+            counters=int32,
+            ids=int32,
+            ranks=int32,
+            weights=TritonWarmupTensor(torch.float32),
+            starts=int32,
+            tiles=int32,
+            route_scale=1.0,
+            topk=topk,
+            plan=expert_plan(tokens, topk, num_local, nvfp4, shapes),
+        )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_route_tokens_kernel, warmup_inputs=_route_tokens_warmup_inputs
+)
+def route_tokens(
+    partials: torch.Tensor,
+    bias: torch.Tensor,
+    expert_bounds: torch.Tensor,
+    is_padding: torch.Tensor | None,
+    counts: torch.Tensor,
+    counters: torch.Tensor,
+    ids: torch.Tensor,
+    ranks: torch.Tensor,
+    weights: torch.Tensor,
+    starts: torch.Tensor,
+    tiles: torch.Tensor,
+    route_scale: float,
+    topk: int,
+    plan: ExpertPlan,
+) -> DispatchSpec:
+    groups, tokens, experts = partials.shape
+    num_local = counts.shape[0]
+    return (tokens,), dict(
+        Partials=partials,
+        Bias=bias,
+        ExpertBounds=expert_bounds,
+        Padding=is_padding,
+        Counts=counts,
+        Counters=counters,
+        Ids=ids,
+        Ranks=ranks,
+        Weights=weights,
+        Starts=starts,
+        Tiles=tiles,
+        T=tokens,
+        route_scale=route_scale,
+        E=experts,
+        E_POW2=triton.next_power_of_2(experts),
+        GROUPS=groups,
+        TOPK=topk,
+        SORT=tokens <= 128,
+        NUM_LOCAL=num_local,
+        LOCAL_POW2=triton.next_power_of_2(num_local),
+        TILE=plan.tile,
+        MAX_CTAS=plan.max_ctas,
+        num_warps=4 if tokens <= 128 else 1,
+        launch_pdl=True,
+    )
+
+
 def route(
     x: torch.Tensor,
     gate_weight: torch.Tensor,
@@ -979,7 +1081,7 @@ def route(
     partials = k_group_partials(x, gate_weight)
     local_pow2 = triton.next_power_of_2(num_local)
     starts = torch.empty(3 * local_pow2, dtype=torch.int32, device=device)
-    _route_tokens_kernel[(tokens,)](
+    route_tokens(
         partials,
         bias,
         expert_bounds,
@@ -991,19 +1093,9 @@ def route(
         weights,
         starts,
         tiles,
-        tokens,
         route_scale,
-        E=experts,
-        E_POW2=triton.next_power_of_2(experts),
-        GROUPS=partials.shape[0],
-        TOPK=topk,
-        SORT=tokens <= 128,
-        NUM_LOCAL=num_local,
-        LOCAL_POW2=local_pow2,
-        TILE=plan.tile,
-        MAX_CTAS=plan.max_ctas,
-        num_warps=4 if tokens <= 128 else 1,
-        launch_pdl=True,
+        topk,
+        plan,
     )
     if nvfp4 and tokens >= NVFP4_SCATTER_MIN_TOKENS:
         _scatter_nvfp4_kernel[(tokens,)](
@@ -1055,7 +1147,9 @@ def route(
     return outputs, quantized
 
 
-@triton.jit
+# `tokens` (the batch's) and `shard` (its token shards') only bound and
+# locate rows.
+@triton.jit(do_not_specialize=["tokens", "shard"])
 def _combine_kernel(
     Down,
     Src2Dst,

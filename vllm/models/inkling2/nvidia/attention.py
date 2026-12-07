@@ -24,6 +24,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.platforms import current_platform
@@ -57,6 +58,7 @@ from .ops.attention import (
     plan_attention,
     plan_decode_attention,
     rel_decode_attention,
+    rel_decode_combine,
 )
 from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
 from .ops.linear import linear
@@ -306,8 +308,44 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if prefix in forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         forward_context[prefix] = self
-        if vllm_config.kernel_config.enable_jit_warmup and use_sm100_kernels():
-            _INKLING2_FA4_REL_ATTENTION_KERNEL.register_warmup()
+        if vllm_config.kernel_config.enable_jit_warmup:
+            if use_sm100_kernels():
+                _INKLING2_FA4_REL_ATTENTION_KERNEL.register_warmup()
+            # The gate and sinks are columns of the whole projection or (full
+            # layers) of its query side.
+            dtype = torch.get_default_dtype()
+            gate_start = sum(self.split_sizes[:2])
+            sinks_start = gate_start + self.split_sizes[2]
+            for width in {sum(self.split_sizes), sum(self.q_side_splits)}:
+                gate_sinks = tuple(
+                    TritonWarmupTensor(
+                        dtype,
+                        aligned=start * dtype.itemsize % 16 == 0,
+                        shape=(1, width),
+                        strides=(width, 1),
+                    )
+                    for start in (gate_start, sinks_start)
+                )
+                decode = dict(
+                    vllm_config=vllm_config,
+                    is_local=is_local,
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    rel_extent=self.rel_extent,
+                    gate_sinks=gate_sinks,
+                )
+                rel_decode_combine.register_warmup(**decode)
+                if not use_sm100_kernels():
+                    rel_attention.register_warmup(
+                        **decode,
+                        kv_cache=lambda: self.kv_cache,
+                        kv_dtype=torch.float8_e4m3fn
+                        if self.fp8_kv
+                        else kv_cache_dtype_str_to_dtype(
+                            cache_dtype, vllm_config.model_config
+                        ),
+                    )
 
     def process_weights_after_loading(self) -> None:
         self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)

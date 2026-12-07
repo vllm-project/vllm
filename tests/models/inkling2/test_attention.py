@@ -8,6 +8,7 @@ The attention reference uses scale-after-add relative bias::
     rel_bias(i, j, h) = rel_logits[i, h, i - j] if 0 <= i - j < rel_extent else 0
 """
 
+import itertools
 from types import SimpleNamespace
 from typing import cast
 
@@ -426,6 +427,118 @@ def test_inkling2_rel_decode_attention(
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out[:num_tokens].float(), expected, atol=1e-2, rtol=1e-2)
     assert (out[num_tokens:] == 0).all()
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "query_lens,num_tokens",
+    [([8, 8, 1, 8, 8], 33), ([3] * 11, 33), ([1, 2], 3), ([11], 16), ([19], 24)],
+)
+@torch.inference_mode()
+def test_rel_decode_warmup_covers_decode_batches(tmp_path, query_lens, num_tokens):
+    """A decode batch, alone at its padded token count or as the exact decode
+    part of a mixed batch, sets the split plan and the kernel variants of
+    `rel_decode_attention`: the registered warmup keys leave none of the
+    split attention (below SM100) or combine variants to compile while
+    serving."""
+    import json
+
+    from tests.models.inkling2.test_model import TINY_CONFIG
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        TritonWarmupTensor,
+    )
+    from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
+    from vllm.models.inkling2.nvidia.ops.attention import (
+        _rel_decode_combine_kernel,
+        plan_decode_attention,
+        rel_decode_attention,
+        rel_decode_combine,
+    )
+    from vllm.models.inkling2.nvidia.ops.attention_sm90 import (
+        _rel_attention_kernel,
+        rel_attention,
+    )
+
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            max_model_len=2048,
+        ),
+        # KV planning enlarges the page past the configured block size.
+        cache_config=CacheConfig(block_size=16),
+    )
+    num_heads, num_kv_heads, page = 24, 8, 64
+    # The gate and sinks are columns of one projection row, as in the layer.
+    q_size = num_heads * HEAD_DIM
+    width = q_size + num_heads + 8
+    gate_sinks = tuple(
+        TritonWarmupTensor(
+            torch.bfloat16,
+            aligned=start * 2 % 16 == 0,
+            shape=(1, width),
+            strides=(width, 1),
+        )
+        for start in (0, q_size)
+    )
+    decode = dict(
+        vllm_config=config,
+        is_local=False,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=HEAD_DIM,
+        rel_extent=REL_EXTENT,
+        gate_sinks=gate_sinks,
+    )
+    num_reqs = len(query_lens)
+    bf16 = dict(dtype=torch.bfloat16, device="cuda")
+    int32 = dict(dtype=torch.int32, device="cuda")
+    kv = torch.zeros(num_reqs, num_kv_heads, page, 2 * HEAD_DIM, **bf16)
+    kernels = {_rel_decode_combine_kernel: (rel_decode_combine, decode)}
+    if not use_sm100_kernels():
+        kv_decode = dict(decode, kv_cache=lambda: kv, kv_dtype=torch.bfloat16)
+        kernels[_rel_attention_kernel] = (rel_attention, kv_decode)
+    for dispatcher, kwargs in kernels.values():
+        for key in dispatcher.get_warmup_keys(**kwargs):
+            dispatcher.compile(key)
+
+    def compiled_variants() -> dict:
+        return {
+            kernel: {
+                key for caches in kernel.device_caches.values() for key in caches[0]
+            }
+            for kernel in kernels
+        }
+
+    warmed = compiled_variants()
+    num_splits = plan_decode_attention(
+        False, num_reqs, max(query_lens), num_heads, num_kv_heads, REL_EXTENT
+    )
+    assert num_splits > 1
+    key_cache, value_cache = kv.transpose(1, 2).split(HEAD_DIM, dim=-1)
+    proj = torch.zeros(num_tokens, width, **bf16)
+    rel_decode_attention(
+        torch.zeros(num_tokens, num_heads, HEAD_DIM, **bf16),
+        key_cache,
+        value_cache,
+        torch.zeros(num_tokens + 128, num_heads, REL_EXTENT + 256, **bf16),
+        proj[:, :q_size],
+        proj[:, q_size : q_size + num_heads],
+        torch.empty(num_tokens, q_size, **bf16),
+        block_table=torch.arange(num_reqs, **int32).view(num_reqs, 1),
+        cache_seqlens=torch.tensor(query_lens, **int32),
+        cu_seqlens_q=torch.tensor([0, *itertools.accumulate(query_lens)], **int32),
+        max_query_len=max(query_lens),
+        num_actual_tokens=sum(query_lens),
+        softmax_scale=HEAD_DIM**-0.5,
+        is_local=False,
+        num_splits=num_splits,
+    )
+    assert compiled_variants() == warmed
 
 
 @requires_rel_attention

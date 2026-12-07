@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 attention kernels: FA4 relative attention, gate/sink, log-scaling."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -13,6 +14,11 @@ from packaging import version
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import (
     _num_warps_bucket,
     bucket_max_seqlen_q,
@@ -1340,28 +1346,119 @@ def _decode_attention(
     if fuse_gate:
         out[num_actual_tokens:].zero_()
         return
+    rel_decode_combine(o_part, lse_part, gate, sinks, out, num_actual_tokens, not draft)
+
+
+def decode_warmup_plans(
+    vllm_config: VllmConfig,
+    is_local: bool,
+    num_heads: int,
+    num_kv_heads: int,
+    rel_extent: int,
+    block: int | None,
+) -> Iterator[tuple[int, int, int]]:
+    """`(max_query_len, num_tokens, num_splits)` of the `_decode_attention`
+    launches: the target's batches of every query length
+    `plan_decode_attention` admits, at their fewest and (padded) most tokens,
+    or the draft's `block`-query requests. Larger target batches of the same
+    split count differ only in their token count."""
+    scheduler_config = vllm_config.scheduler_config
+    max_tokens = scheduler_config.max_num_batched_tokens
+    query_lens = (
+        range(1, _VERIFY_BLOCK_M // (num_heads // num_kv_heads) + 1)
+        if block is None
+        else (block,)
+    )
+    seen = set()
+    for num_reqs in range(1, scheduler_config.max_num_seqs + 1):
+        for query_len in query_lens:
+            num_splits = plan_decode_attention(
+                is_local, num_reqs, query_len, num_heads, num_kv_heads, rel_extent
+            )
+            if block is not None:
+                # The draft runs the plan's 0 (FA4) as one split.
+                yield block, num_reqs * block, max(1, num_splits)
+            elif num_splits and (query_len, num_splits) not in seen:
+                seen.add((query_len, num_splits))
+                # One request has `query_len` queries, the others at least one.
+                yield query_len, num_reqs + query_len - 1, num_splits
+                yield query_len, max_tokens, num_splits
+
+
+def _rel_decode_combine_warmup_inputs(
+    *,
+    vllm_config: VllmConfig,
+    is_local: bool,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rel_extent: int,
+    gate_sinks: tuple[TritonWarmupTensor, TritonWarmupTensor] | None = None,
+    block: int | None = None,
+) -> Iterator[dict[str, Any]]:
+    """The combines of `_decode_attention` (see `decode_warmup_plans`): the
+    gated target's (`gate_sinks`) or the draft's (`block`)."""
+    out = TritonWarmupTensor(
+        vllm_config.model_config.dtype, shape=(1, num_heads * head_dim)
+    )
+    gate, sinks = (out, out) if gate_sinks is None else gate_sinks
+    for _, num_tokens, num_splits in decode_warmup_plans(
+        vllm_config, is_local, num_heads, num_kv_heads, rel_extent, block
+    ):
+        if num_splits > 1:
+            yield dict(
+                o_part=TritonWarmupTensor(
+                    torch.float32,
+                    shape=(num_splits, num_tokens, num_heads, head_dim),
+                ),
+                lse_part=TritonWarmupTensor(torch.float32),
+                gate=gate,
+                sinks=sinks,
+                out=out,
+                num_actual_tokens=num_tokens,
+                gated=gate_sinks is not None,
+            )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_rel_decode_combine_kernel,
+    warmup_inputs=_rel_decode_combine_warmup_inputs,
+)
+def rel_decode_combine(
+    o_part: torch.Tensor,
+    lse_part: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    out: torch.Tensor,
+    num_actual_tokens: int,
+    gated: bool,
+) -> DispatchSpec:
+    """Merge the `(S, T, H, D)` split partials `o_part` into `out`, gated
+    (`gate`, `sinks`) if `gated`; tokens from `num_actual_tokens` on are
+    zeroed."""
+    num_splits, num_tokens, num_heads, head_dim = o_part.shape
     # Small batches spread the merge over more programs; larger ones merge a
     # whole head per (narrow) program.
     if num_tokens * num_heads >= 512:
         block_d, num_warps = head_dim, 2 if num_splits > 32 else 1
     else:
         block_d, num_warps = 32, 4
-    _rel_decode_combine_kernel[(num_tokens, num_heads, head_dim // block_d)](
-        o_part,
-        lse_part,
-        gate,
-        sinks,
-        out,
-        num_tokens,
-        num_actual_tokens,
-        gate.stride(0),
-        sinks.stride(0),
+    return (num_tokens, num_heads, head_dim // block_d), dict(
+        OPart=o_part,
+        LsePart=lse_part,
+        Gate=gate,
+        Sink=sinks,
+        Y=out,
+        num_tokens=num_tokens,
+        num_actual_tokens=num_actual_tokens,
+        stride_gate=gate.stride(0),
+        stride_sink=sinks.stride(0),
         H=num_heads,
         D=head_dim,
         NUM_SPLITS=num_splits,
         BLOCK_S=triton.next_power_of_2(num_splits),
         BLOCK_D=block_d,
-        GATED=not draft,
+        GATED=gated,
         num_warps=num_warps,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )

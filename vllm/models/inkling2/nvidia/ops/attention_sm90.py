@@ -14,8 +14,17 @@ of the rows' visible range, so a split count that depends only on the batch
 holds for every replay of a CUDA graph.
 """
 
+from collections.abc import Callable, Iterator
+from typing import Any
+
 import torch
 
+from vllm.config import VllmConfig
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -80,15 +89,17 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
 
 
 # `BlockTable` and `CuSeqlensQ`: a prefill launch after decoding requests
-# passes views past them, whose pointers are not 16-byte aligned.
+# passes views past them, whose pointers are not 16-byte aligned. The block
+# table's row stride is the runner's, which warmup cannot know.
 @triton.jit(
+    do_not_specialize=["stride_bt"],
     do_not_specialize_on_alignment=[
         "BlockTable",
         "SeqLens",
         "CuSeqlensQ",
         "num_tokens",
         "stride_lse_h",
-    ]
+    ],
 )
 def _rel_attention_kernel(
     Q,
@@ -272,6 +283,78 @@ def _block_m(max_query_len: int, group: int) -> int:
     return 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
 
 
+def _rel_attention_warmup_inputs(
+    *,
+    vllm_config: VllmConfig,
+    is_local: bool,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rel_extent: int,
+    kv_cache: Callable[[], torch.Tensor],
+    kv_dtype: torch.dtype,
+    gate_sinks: tuple[TritonWarmupTensor, TritonWarmupTensor] | None = None,
+    block: int | None = None,
+) -> Iterator[dict[str, Any]]:
+    """The decode launches of `_decode_attention` (see `decode_warmup_plans`):
+    the gated target's (`gate_sinks`) or the draft's (`block`).
+
+    `kv_cache` returns the layer's bound `[blocks, KV heads, page, (K | V)]`
+    cache, whose page KV planning may enlarge past the configured block size.
+    """
+    from .attention import decode_warmup_plans
+
+    dtype = vllm_config.model_config.dtype
+    cache = kv_cache().transpose(1, 2)
+    kv = TritonWarmupTensor(
+        kv_dtype, shape=(1, *cache.shape[1:3], head_dim), strides=cache.stride()
+    )
+    int32 = TritonWarmupTensor(torch.int32)
+    for max_query_len, num_tokens, num_splits in decode_warmup_plans(
+        vllm_config, is_local, num_heads, num_kv_heads, rel_extent, block
+    ):
+        q = TritonWarmupTensor(dtype, shape=(num_tokens, num_heads, head_dim))
+        gated_out = TritonWarmupTensor(dtype, shape=(num_tokens, num_heads * head_dim))
+        if num_splits == 1:
+            out, lse = gated_out, None
+        else:
+            out = TritonWarmupTensor(
+                torch.float32, shape=(num_splits, num_tokens, num_heads, head_dim)
+            )
+            lse = TritonWarmupTensor(
+                torch.float32, shape=(num_splits, num_tokens, num_heads)
+            )
+        rel_logits = None
+        gate = sinks = gated_out
+        if gate_sinks is not None:
+            rel_logits = TritonWarmupTensor(
+                dtype, shape=(num_tokens + 128, num_heads, rel_extent + 256)
+            )
+            gate, sinks = gate_sinks
+        yield dict(
+            q=q,
+            key_cache=kv,
+            value_cache=kv,
+            out=out,
+            lse=lse,
+            rel_logits=rel_logits,
+            gate=gate,
+            sinks=sinks,
+            block_table=int32,
+            cache_seqlens=int32,
+            cu_seqlens_q=int32,
+            max_query_len=max_query_len,
+            softmax_scale=head_dim**-0.5,
+            window=rel_extent if is_local else 0,
+            num_splits=num_splits,
+            mode=MODE_GATED if num_splits == 1 else MODE_PARTIAL,
+        )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_rel_attention_kernel,
+    warmup_inputs=_rel_attention_warmup_inputs,
+)
 def rel_attention(
     q: torch.Tensor,
     key_cache: torch.Tensor,
@@ -290,7 +373,7 @@ def rel_attention(
     window: int,
     num_splits: int,
     mode: int,
-) -> None:
+) -> DispatchSpec:
     """Launch `_rel_attention_kernel` over the requests of `cu_seqlens_q`.
 
     `rel_logits` (sheared, `(T + 128, H, extent + 256)`) is None for the
@@ -349,31 +432,34 @@ def rel_attention(
     else:
         assert out.is_contiguous() and lse.is_contiguous()
         out_strides = (0, 0, 0, 0)
-    _rel_attention_kernel[grid](
-        q,
-        key_cache,
-        value_cache,
-        rel,
-        block_table,
-        cache_seqlens,
-        cu_seqlens_q,
-        out,
-        lse,
-        gate,
-        sinks,
-        softmax_scale,
-        num_tokens,
-        num_splits,
-        q.stride(0),
-        q.stride(1),
-        key_cache.stride(0),
-        key_cache.stride(1),
-        key_cache.stride(2),
-        rel.stride(0),
-        block_table.stride(0),
-        *out_strides,
-        gate.stride(0),
-        sinks.stride(0),
+    return grid, dict(
+        Q=q,
+        K=key_cache,
+        V=value_cache,
+        Rel=rel,
+        BlockTable=block_table,
+        SeqLens=cache_seqlens,
+        CuSeqlensQ=cu_seqlens_q,
+        Out=out,
+        Lse=lse,
+        Gate=gate,
+        Sink=sinks,
+        softmax_scale=softmax_scale,
+        num_tokens=num_tokens,
+        num_splits=num_splits,
+        stride_q_t=q.stride(0),
+        stride_q_h=q.stride(1),
+        stride_kv_blk=key_cache.stride(0),
+        stride_kv_slot=key_cache.stride(1),
+        stride_kv_h=key_cache.stride(2),
+        stride_rel_t=rel.stride(0),
+        stride_bt=block_table.stride(0),
+        stride_out_t=out_strides[0],
+        stride_out_h=out_strides[1],
+        stride_lse_h=out_strides[2],
+        stride_lse_t=out_strides[3],
+        stride_gate=gate.stride(0),
+        stride_sink=sinks.stride(0),
         H=num_heads,
         G=group,
         D=head_dim,

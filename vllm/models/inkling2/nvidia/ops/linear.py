@@ -165,7 +165,8 @@ def _k_group_sum_kernel(
     tl.store(Y + offs, total, mask)
 
 
-@triton.jit
+# `M` (the batch's rows) only bounds the stores.
+@triton.jit(do_not_specialize=["M"])
 def _k_group_tma_kernel(
     XDesc,
     WDesc,
@@ -203,6 +204,13 @@ def _k_group_tma_kernel(
 
 # From this many rows, 128-row TMA tiles over all of K fill the GPU.
 TMA_MIN_TOKENS = 2048
+
+
+def num_k_group_partials(tokens: int, hidden: int) -> int:
+    """G of `k_group_partials` over `tokens` rows of `hidden` columns."""
+    if tokens >= TMA_MIN_TOKENS and current_platform.has_device_capability(90):
+        return 1
+    return triton.cdiv(hidden, 1024) if tokens < 4096 else 1
 
 
 def k_group_partials(
@@ -247,21 +255,21 @@ def k_group_partials(
         return out
     block_m = 16 if tokens <= 128 else 64
     block_n = 32 if tokens <= 16 else 64 if tokens <= 256 else 128
-    groups = triton.cdiv(hidden, 1024)
-    split = groups > 1 and tokens < 4096
+    groups = num_k_group_partials(tokens, hidden)
+    split = groups > 1
     num_warps = 4 if block_n <= 64 else 8
     num_stages = 4 if not split else 3 if block_n <= 64 else 2
     if small_smem:
         num_stages = min(num_stages, 2)
     out = torch.empty(
-        (groups if split else 1, tokens, n),
+        (groups, tokens, n),
         dtype=torch.float32 if split else out_dtype,
         device=x.device,
     )
     grid = (
         triton.cdiv(n, block_n),
         triton.cdiv(tokens, block_m),
-        groups if split else 1,
+        groups,
     )
     _k_group_kernel[grid](
         x,

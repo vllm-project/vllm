@@ -746,6 +746,7 @@ def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int):
         torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
 
 
+@requires_nvfp4
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_eager_tiles_round_launched_tiles(dist_init, fmt: str):
     """`max_ctas` is a constexpr of the routing kernel. At the tiles batches
@@ -754,7 +755,7 @@ def test_eager_tiles_round_launched_tiles(dist_init, fmt: str):
     never launch fewer tiles than they need. Smaller tiles keep the exact
     count."""
     experts = _build_moe(fmt, _random_moe_weights(fmt)).experts
-    trtllm_bmm.expert_plan.cache_clear()
+    bmm_module.expert_plan.cache_clear()
 
     def exact(tokens: int, tile: int) -> int:
         rows = tokens * experts.topk
@@ -763,8 +764,8 @@ def test_eager_tiles_round_launched_tiles(dist_init, fmt: str):
 
     span = 4096
     below = 0
-    for limit, tile in trtllm_bmm._TILES:
-        granule = trtllm_bmm._CTAS_GRANULES.get(tile, 1)
+    for limit, tile in bmm_module._TILES:
+        granule = bmm_module._CTAS_GRANULES.get(tile, 1)
         top = min(limit, below + span)
         seen = set()
         for tokens in range(below + 1, top + 1, 8):
@@ -777,7 +778,7 @@ def test_eager_tiles_round_launched_tiles(dist_init, fmt: str):
         if granule > 1:
             assert len(seen) <= (top - below) * experts.topk // tile // granule + 2
         below = limit
-    assert trtllm_bmm._CTAS_GRANULES.keys() <= {tile for _, tile in trtllm_bmm._TILES}
+    assert bmm_module._CTAS_GRANULES.keys() <= {tile for _, tile in bmm_module._TILES}
 
 
 def _nan_filled(empty):
