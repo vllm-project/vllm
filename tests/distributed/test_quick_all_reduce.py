@@ -17,6 +17,9 @@ import vllm.distributed as vllm_distributed
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  # noqa
+from vllm.distributed.device_communicators import (
+    quick_all_reduce as quick_all_reduce_module,
+)
 from vllm.distributed.device_communicators.quick_all_reduce import (
     KB,
     MB,
@@ -202,10 +205,27 @@ def test_flydsl_pcie_leaves_graph_capture_to_other_backends(
     assert not quick_reduce.uses_flydsl_int4(_bf16(2 * MB))
 
 
-def test_init_flydsl_pcie_configures_codecs_and_threshold(
-    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled
+def _make_flydsl_pcie_init_for_test() -> QuickAllReduce:
+    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce.disabled = True
+    quick_reduce.flydsl_only = False
+    quick_reduce._flydsl_int4 = None
+    quick_reduce.group = None
+    quick_reduce.device = torch.device("cpu")
+    quick_reduce.rank = 0
+    quick_reduce.world_size = 4
+    return quick_reduce
+
+
+@pytest.mark.parametrize("regime, codec", [("INT4", "int4"), ("INT6", "int6")])
+def test_init_flydsl_pcie_configures_selected_codec_and_threshold(
+    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled, regime: str, codec: str
 ):
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", regime)
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", "8")
+    monkeypatch.setattr(
+        quick_all_reduce_module, "get_current_vllm_config_or_none", lambda: None
+    )
     monkeypatch.setattr(
         aiter_ops.rocm_aiter_ops,
         "is_flydsl_quick_reduce_available",
@@ -222,15 +242,9 @@ def test_init_flydsl_pcie_configures_codecs_and_threshold(
         "create_flydsl_quick_all_reduce_int4",
         staticmethod(create),
     )
-    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
-    quick_reduce.disabled = True
-    quick_reduce._flydsl_int4 = None
-    quick_reduce.group = None
-    quick_reduce.device = torch.device("cpu")
-    quick_reduce.rank = 0
-    quick_reduce.world_size = 4
+    quick_reduce = _make_flydsl_pcie_init_for_test()
 
-    quick_reduce._init_flydsl_pcie("int6/int4")
+    quick_reduce._init_flydsl_pcie()
 
     assert built[0].options == {
         "group": None,
@@ -238,8 +252,8 @@ def test_init_flydsl_pcie_configures_codecs_and_threshold(
         "rank": 0,
         "world_size": 4,
         "algorithm": "ring",
-        "rs_codec": "int6",
-        "ag_codec": "int4",
+        "rs_codec": codec,
+        "ag_codec": codec,
         "min_bytes": 8 * MB,
     }
     assert built[0].preloaded
@@ -247,19 +261,73 @@ def test_init_flydsl_pcie_configures_codecs_and_threshold(
     assert not quick_reduce.disabled
 
 
+@pytest.mark.parametrize("regime", ["FP", "NONE", "INT8", "INT3"])
+def test_init_flydsl_pcie_only_selects_supported_lossy_codecs(
+    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled, regime: str
+):
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", regime)
+    monkeypatch.setattr(
+        quick_all_reduce_module, "get_current_vllm_config_or_none", lambda: None
+    )
+
+    def fail_create(**kwargs):
+        raise AssertionError("must not construct a FlyDSL communicator")
+
+    monkeypatch.setattr(
+        aiter_ops.rocm_aiter_ops,
+        "create_flydsl_quick_all_reduce_int4",
+        staticmethod(fail_create),
+    )
+    quick_reduce = _make_flydsl_pcie_init_for_test()
+
+    quick_reduce._init_flydsl_pcie()
+
+    assert quick_reduce.disabled
+    assert not quick_reduce.flydsl_only
+
+
+def test_init_flydsl_pcie_skips_fp16_model_without_constructing_communicator(
+    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled
+):
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT6")
+    monkeypatch.setattr(
+        quick_all_reduce_module,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16)),
+    )
+
+    def fail_create(**kwargs):
+        raise AssertionError("must not construct a FlyDSL communicator")
+
+    monkeypatch.setattr(
+        aiter_ops.rocm_aiter_ops,
+        "create_flydsl_quick_all_reduce_int4",
+        staticmethod(fail_create),
+    )
+    quick_reduce = _make_flydsl_pcie_init_for_test()
+
+    quick_reduce._init_flydsl_pcie()
+
+    assert quick_reduce.disabled
+    assert not quick_reduce.flydsl_only
+    assert quick_reduce._flydsl_int4 is None
+
+
 def test_init_flydsl_pcie_stays_disabled_without_aiter(
     monkeypatch: pytest.MonkeyPatch, envs_cache_disabled
 ):
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT6")
+    monkeypatch.setattr(
+        quick_all_reduce_module, "get_current_vllm_config_or_none", lambda: None
+    )
     monkeypatch.setattr(
         aiter_ops.rocm_aiter_ops,
         "is_flydsl_quick_reduce_available",
         classmethod(lambda cls: False),
     )
-    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
-    quick_reduce.disabled = True
-    quick_reduce._flydsl_int4 = None
+    quick_reduce = _make_flydsl_pcie_init_for_test()
 
-    quick_reduce._init_flydsl_pcie("int6/int6")
+    quick_reduce._init_flydsl_pcie()
 
     assert quick_reduce.disabled
     assert not quick_reduce.flydsl_only

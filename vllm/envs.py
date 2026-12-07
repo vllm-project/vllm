@@ -287,7 +287,6 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
-    VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS: str | None = None
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
@@ -1510,6 +1509,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
+    # On PCIe-only TP4/TP8 groups, INT6 and INT4 select AITER's lossy FlyDSL
+    # ring for contiguous eager BF16 all-reduces of
+    # VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MB) or more.
+    # Smaller payloads and graph capture use the other backends.
     # Recommended for large models to get allreduce
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION": env_with_choices(
         "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION",
@@ -1545,15 +1548,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QuickReduce. This does not affect QuickReduce eligibility.
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
-    ),
-    # Opt-in, lossy "<reduce-scatter>/<all-gather>" wire codecs for AITER's
-    # FlyDSL ring QuickReduce on PCIe-only TP4/TP8 groups. One codec selects
-    # both laps. Routes contiguous eager BF16 all-reduces of
-    # VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MB) or more;
-    # graph capture and smaller payloads use the other backends. Unset by
-    # default, preserving the existing all-reduce route.
-    "VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS": lambda: (
-        os.environ.get("VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS") or None
     ),
     # Enable parallel decode top-16 selection for the MiniMax-M3.1 NVFP4
     # indexer on ROCm gfx950 (MI355X). Set to 1 to enable; disabled by default.

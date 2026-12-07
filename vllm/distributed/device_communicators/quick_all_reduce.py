@@ -48,6 +48,7 @@ class QuickAllReduce:
     _SUPPORTED_DTYPES = [torch.float16, torch.bfloat16]
     # Keep small PCIe collectives exact; quantization only pays at large sizes.
     _FLYDSL_PCIE_MIN_SIZE = 4 * MB
+    _FLYDSL_PCIE_CODECS = {"INT4": "int4", "INT6": "int6"}
     # Set on PCIe-only groups that run AITER's FlyDSL QuickReduce alone.
     flydsl_only = False
     # The following data is based on kernel tests.
@@ -165,13 +166,7 @@ class QuickAllReduce:
         assert current_platform.is_cuda_alike()
         self.fully_connected = current_platform.is_fully_connected(physical_device_ids)
         if self.world_size > 2 and not self.fully_connected:
-            if codecs := envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS:
-                self._init_flydsl_pcie(codecs)
-                return
-            logger.debug(
-                "Custom quick allreduce is disabled because it's not supported "
-                "on more than two PCIe-only GPUs. "
-            )
+            self._init_flydsl_pcie()
             return
 
         self.init_quick_all_reduce()
@@ -281,6 +276,7 @@ class QuickAllReduce:
             device=self.device,
             rank=self.rank,
             world_size=self.world_size,
+            algorithm="mesh",
         )
         # Build the kernels and run one real all-reduce on every rank, so the
         # JIT stays out of the first prefill and out of CUDA graph capture.
@@ -306,16 +302,45 @@ class QuickAllReduce:
             )
         return flydsl_int4
 
-    def _init_flydsl_pcie(self, codecs: str) -> None:
-        """Initialize the opt-in FlyDSL ring route for a PCIe-only group."""
-        if not rocm_aiter_ops.is_flydsl_quick_reduce_available():
-            logger.warning(
-                "VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS is set, but AITER's FlyDSL "
-                "QuickReduce is not available (VLLM_ROCM_USE_AITER=1 on "
-                "gfx942 or gfx950): quick allreduce stays disabled."
+    def _init_flydsl_pcie(self) -> None:
+        """Initialize the selected FlyDSL ring route for a PCIe-only group."""
+        regime = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
+        codec = self._FLYDSL_PCIE_CODECS.get(regime)
+        if codec is None:
+            if regime not in ("FP", "NONE"):
+                logger.warning(
+                    "Custom quick allreduce on PCIe-only TP4/TP8 supports INT4 "
+                    "and INT6, but got %s; quick allreduce stays disabled.",
+                    regime,
+                )
+            else:
+                logger.debug(
+                    "Custom quick allreduce is disabled because it's not supported "
+                    "on more than two PCIe-only GPUs with quantization=%s.",
+                    regime,
+                )
+            return
+
+        vllm_config = get_current_vllm_config_or_none()
+        model_config = getattr(vllm_config, "model_config", None)
+        dtype = getattr(model_config, "dtype", None)
+        if dtype is not None and dtype != torch.bfloat16:
+            logger.debug(
+                "FlyDSL PCIe quick allreduce is disabled: only BF16 models are "
+                "supported, but got %s.",
+                dtype,
             )
             return
-        rs_codec, _, ag_codec = codecs.partition("/")
+
+        if not rocm_aiter_ops.is_flydsl_quick_reduce_available():
+            logger.warning(
+                "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=%s selects AITER's FlyDSL "
+                "QuickReduce on PCIe, but it is not available "
+                "(VLLM_ROCM_USE_AITER=1 on gfx942 or gfx950): quick allreduce "
+                "stays disabled.",
+                regime,
+            )
+            return
         min_size = self._get_qr_min_size(None)
         if min_size is None:
             min_size = self._FLYDSL_PCIE_MIN_SIZE
@@ -325,8 +350,8 @@ class QuickAllReduce:
             rank=self.rank,
             world_size=self.world_size,
             algorithm="ring",
-            rs_codec=rs_codec,
-            ag_codec=ag_codec or rs_codec,
+            rs_codec=codec,
+            ag_codec=codec,
             min_bytes=min_size,
         )
         flydsl.preload()

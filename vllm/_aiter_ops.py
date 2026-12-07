@@ -2738,8 +2738,8 @@ class rocm_aiter_ops:
         """Whether AITER's FlyDSL INT4 QuickReduce can run here.
 
         It runs AITER kernels, so VLLM_ROCM_USE_AITER remains the one switch
-        that turns it off. AITER's QuickAllReduceInt4 supports gfx942 and
-        gfx950 only (CDNA 3 and 4); `> 2` would also admit gfx1250.
+        that turns it off. AITER's FlyQuickAllReduce supports gfx942 and gfx950
+        only (CDNA 3 and 4); `> 2` would also admit gfx1250.
         """
         from vllm.platforms.rocm import get_cdna_version
 
@@ -2747,12 +2747,26 @@ class rocm_aiter_ops:
 
     @staticmethod
     def create_flydsl_quick_all_reduce_int4(
-        *, group: Any, device: Any, rank: int, world_size: int, **options: Any
+        *,
+        group: Any,
+        device: Any,
+        rank: int,
+        world_size: int,
+        algorithm: str | None = None,
+        rs_codec: str | None = None,
+        ag_codec: str | None = None,
+        min_bytes: int | None = None,
     ) -> Any:
         """Create AITER's FlyDSL communicator, omitting unset options."""
-        from aiter.ops.flydsl import QuickAllReduceInt4
+        from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
 
-        return QuickAllReduceInt4(
+        options = {
+            "algorithm": algorithm,
+            "rs_codec": rs_codec,
+            "ag_codec": ag_codec,
+            "min_bytes": min_bytes,
+        }
+        return FlyQuickAllReduce(
             group=group,
             device=device,
             rank=rank,
