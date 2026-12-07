@@ -36,8 +36,15 @@ someone else's figure, not re-measured here; **SUPPOSÉ** = inference.
   `t05`). The two are not interchangeable: the routing reads the section, which the bench
   provides and a real task does not; the montage reads the answers. On this bench the
   verifier buys **deployability, not accuracy**; whether it buys accuracy on a task that
-  carries no section label is the open question, and it is what montage (e) measures.
+  carries no section label is the open question, and it is what montage (e) measured.
   Detail and cost in "Results — verifier montage".
+- **Voltron turns the oracle into a deployment.** Asked to classify each item into one of
+  the five sections, it scores 82/91 = 90.1 % and the harness routes by that class: **80/83
+  on the verified items, the same count with the same three misses as the oracle routing**,
+  for three classifier calls and ~61 s, against 83 verifier calls for the montage. All nine
+  of its classification misses fall inside the same routing arm (tools/fr/qa confusions,
+  all routed to MiniCPM5), so on this bench the deployed routing is indistinguishable from
+  the oracle. Detail in "Results — montage (e)".
 
 ## Inputs
 
@@ -188,15 +195,56 @@ draw, the two candidates in the other order; 10 more calls, **VÉRIFIÉ**, 2026-
   the engine was loaded, the gate came back red 4 times (120 s each). Per item:
   `run-c-swap.items.tsv`. Plan sha256 `803b8a08384d…`, run sha256 `073e4f875b17…`.
 
+## Results — montage (e), Voltron as router
+
+The bench assigns each item a section; a real task does not. Montage (e) asks whether that
+label can be recovered from the task text: Voltron (po-2028) classifies each of the 91
+items into one of the five sections, the harness routes by that class (code → Mellum, the
+rest → MiniCPM5) and scores the routing against the producers' verdicts already on disk.
+**VÉRIFIÉ**, 2026-12-07 06:33–06:35Z, three batches of 32/32/27 items on `/v1/tasks`
+(`type=classify`, `X-Voltron-Probe: 1`), 20.6 / 17.3 / 22.9 s, **0 failed, 0 unparsed
+class**, stages reported by the facade: `a` 27, `b` 64, `c` 0 — no item reached the
+fallback stage the workshop brief said to stop on.
+
+| routing | score on the 83 verified items | wrong |
+|---|:--:|---|
+| oracle (true section) | 80/83 | `f08`, `f09`, `t05` |
+| **Voltron class** | **80/83** | `f08`, `f09`, `t05` |
+| Mellum alone | 77/83 | |
+| MiniCPM5 alone | 78/83 | |
+| ceiling (either producer right) | 82/83 | |
+
+- **Class accuracy 82/91 = 90.1 %**; confusions: tools→qa ×7, fr→qa ×1, qa→fr ×1. All nine
+  misses sit inside the non-code arm, which the routing rule sends to MiniCPM5 either way,
+  so **not one of them changes a route**; `defaulted=0`. The routing therefore equals the
+  oracle on the whole bench, i.e. **88/91** including the 8 niah items MiniCPM5 answers
+  without a verifier.
+- **The routing is the cheap arm**: three classifier calls and 60.8 s of wall time in total
+  for 91 items, against 83 verifier calls and 49.9 min for the montage, for the same score.
+  It is deployable where the oracle was not, because the class is read from the task text.
+- **What it is not**: a better harness than the montage. It is the same 88/91 reached by a
+  different route, and it inherits the producers' own misses (`f08`, `f09`, `t05`), which the
+  verifier also cannot fix on the two it tries. On a distribution where the section is
+  ambiguous (a task that is both code and tools), the 90.1 % is what would move the score;
+  this bench does not contain such an item.
+- Instrument: the router reuses the bench's own producer verdicts, so it scores routing, not
+  answer quality; `router-results.json` holds id, section, predicted class, stage and ok —
+  never model text, never the key. Batch envelopes carry `turns` and `dt_s` only (no token
+  counts), so the cost triplet for the router is wall time, not tokens.
+
 ## What is not measured
 
 - **Swift alone on the same items.** Without that reference, the montage is only compared
   with its producers; whether the verifier is worth its calls against "ask Swift directly"
   is open. The coordinator granted one pass on 2026-12-07 (83 calls, greedy, one call in
   flight, gate before each): not run at the time of writing.
-- Montages (d) (MiniCPM5 twice) and (e) (with Voltron, po-2028): not run. Voltron's service
+- Montage (d) (MiniCPM5 twice): not run. Montage (e) is measured above. Voltron's service
   refuses judgments by contract (`extract`, `classify`, `numbers`, `diff` only), so it
-  cannot replace the verifier: its place as first reader is upstream, as a router.
+  cannot replace the verifier: its place is upstream, as a router.
+- **The router on ambiguous tasks.** This bench has no item that is honestly both code and
+  tools; the 9 misclassifications are all inter-changeable inside the non-code arm. The
+  90.1 % would start to cost score on a distribution with code/tools mixes, and that is not
+  measured.
 - The other three Mellum passes in the verifier montage. The contested items were verified
   twice (both orders), the 73 where both producers pass only once.
 - A semantic agreement gate. Byte identity was measured and settles little; "same answer,
@@ -205,10 +253,9 @@ draw, the two candidates in the other order; 10 more calls, **VÉRIFIÉ**, 2026-
   that wins 2 items for 91 producer calls and 83 verifier calls may lose on cost.
 - Outside the bench. The bench names the section of each item; a real task does not. The
   fixed routing by section is only deployable if something recovers that label from the
-  task itself, which is not measured. Montage (e) — Voltron classifying each item into one
-  of the five sections, the harness routing by that class — is that measurement; it is
-  compared against the oracle routing (80 of 83) and the montage (80 of 83) on the same
-  items.
+  task itself. Montage (e) is that measurement and it holds: Voltron recovers the class at
+  90.1 % and the routing scores 80 of 83, the oracle's own count and misses, for three
+  calls instead of 83.
 
 ## Reproduction
 
@@ -222,6 +269,12 @@ python -I myia_vllm/scripts/testing/harness_select_run.py report --plan PLAN.jso
 python -I myia_vllm/scripts/testing/harness_select_run.py plan --bench <bench.py> --a "A=<pass.jsonl>" --b "B=<pass.jsonl>" --only a_only,b_only,both_fail --swap --out PLAN-swap.json
 python -I myia_vllm/scripts/testing/harness_select_run.py run --plan PLAN-swap.json --out RUN-swap.jsonl --model qwen3.6-35b-a3b --key-config <sk_agent_config.json>
 python -I -m pytest myia_vllm/scripts/tests/test_bench_headroom.py myia_vllm/scripts/tests/test_harness_select_run.py -q
+
+# montage (e): Voltron as router (key read from --env-file, never printed)
+python -I myia_vllm/scripts/testing/voltron_router_run.py --bench <bench.py> --tsv <items.tsv> --dry-run
+python -I myia_vllm/scripts/testing/voltron_router_run.py --bench <bench.py> --tsv <items.tsv> --probe
+python -I myia_vllm/scripts/testing/voltron_router_run.py --bench <bench.py> --tsv <items.tsv> --out router-results.json
+python -I -m pytest myia_vllm/scripts/testing/test_voltron_router_run.py -q
 ```
 
 The run is append-only and resumable: an item already in `RUN.jsonl` is not re-sent.
