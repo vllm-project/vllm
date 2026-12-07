@@ -8,12 +8,13 @@ used for classification and routing.
 
 ### Text-only Models
 
-| Architecture              | ReadStrategy        | Task             | Head              | Example HF Models       |
-|---------------------------|---------------------|------------------|-------------------|-------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash` |
-| `Gemma4ForCausalLM`       | `NextTokenStrategy` | `generate`       | N/A               | `google/gemma-4-E2B-it` |
-| `Qwen3ForCausalLM`        | `NextTokenStrategy` | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc. |
-| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`    | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`    |
+| Architecture              | ReadStrategy        | Task             | Head              | Example HF Models                            |
+|---------------------------|---------------------|------------------|-------------------|----------------------------------------------|
+| `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                      |
+| `Gemma4ForCausalLM`       | `NextTokenStrategy` | `generate`       | N/A               | `google/gemma-4-E2B-it`                      |
+| `Gemma4ForSlotDecision`   | `SlotLMStrategy`    | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1`   |
+| `Qwen3ForCausalLM`        | `NextTokenStrategy` | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc.                      |
+| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`    | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`                         |
 
 ### Multimodal Models
 
@@ -256,7 +257,10 @@ Use OpenAI Python SDK 3.26.0 or newer for `client.decisions.create`.
 `input` accepts a string or an array of user messages with string content or
 `input_text` parts. Answers retain question order and echo `name`, including
 `null` for unnamed questions. Choice values preserve strings and booleans.
-Scores are probability-weighted averages of zero-based level indices.
+Score questions use the model's native score prompt, as on `/v1/systemone`.
+Each level is rendered in request order as its label or `label - description`
+when a description is supplied. The returned score is the probability-weighted
+average of the zero-based level indices.
 
 The request contract follows the OpenAI OpenAPI schemas retrieved on
 October 7, 2026. This MVP supports 1–64 questions and 2–10 score levels.
@@ -425,5 +429,36 @@ vllm serve baselabs/mammoth-1
   decoding, context parallelism, micro-batching, `--prefix-match-unit` and
   `--scheduler-cls` are refused.
 - `instructions` returns 400, as does any `chat_template_kwargs` other than
-  `{"enable_thinking": false}`. `/v1/decisions` reads every question as a
-  choice and returns 400 for score levels with the same label.
+  `{"enable_thinking": false}`. On these models, `/v1/decisions` accepts score
+  levels with the same label when their descriptions distinguish them. Duplicate
+  level text returns 400.
+
+### Bison-1 and Groundhog-1
+
+Base Labs [`baselabs/bison-1`](https://huggingface.co/baselabs/bison-1)
+(31B dense) and
+[`baselabs/groundhog-1`](https://huggingface.co/baselabs/groundhog-1) (26B
+mixture of experts, about 4B active) are Gemma 4 checkpoints whose
+`baseten_modeling_overrides` select `Gemma4ForSlotDecision`.
+
+```bash
+vllm serve baselabs/groundhog-1
+vllm serve baselabs/bison-1 --tensor-parallel-size 2
+```
+
+- `--max-model-len` defaults to the trained 131,072 tokens. At that length
+  bison-1's KV cache does not fit on one H200, so serve it on two GPUs or set a
+  lower `--max-model-len`. groundhog-1 fits on one H200.
+- The full attention layers read the prompt as for Mammoth-1, with chunked
+  prefill off. Sliding-window layers stay causal for text and keep stock Gemma 4
+  image attention. All supported full-attention backends allow prefix caching.
+- On `/v1/systemone` and `/v1/decisions`, media inputs return 400.
+  `/v1/chat/completions` takes images as stock Gemma 4 does.
+- With an fp16 or bf16 model dtype and `--kv-cache-dtype auto`, full attention
+  defaults to FlashAttention 4 on Hopper or FlashInfer with TRT-LLM context
+  kernels on SM100 and SM103 when available. Other configurations use Triton,
+  including SM120 and batch-invariant mode. Triton must support the requested
+  cache format. The same serving flags are restricted as for Mammoth-1.
+  Gemma also requires the hybrid KV cache manager.
+- The `choice`, `instructions` and `chat_template_kwargs` limits are those of
+  Mammoth-1.
