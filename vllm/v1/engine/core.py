@@ -2044,6 +2044,9 @@ class EngineCoreProc(EngineCore):
                 # queue (a compiled grammar or more streaming input): sleep until
                 # an input arrives instead of polling every millisecond. Not with
                 # an input deferred during the step: that one is handled first.
+                # Nothing to step meanwhile: report idle, as for streaming input
+                # (_process_input_queue reports the resume).
+                self._report_idle(True)
                 with get_watch_dog().disable():
                     self._deferred_inputs.append(self.input_queue.get())
             elif not self._deferred_inputs:
