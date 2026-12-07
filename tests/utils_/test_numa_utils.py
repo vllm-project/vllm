@@ -1042,14 +1042,9 @@ class _StopBeforeWorkerStart(Exception):
 
 
 def _worker_start_mode(monkeypatch, vllm_config):
-    """Run MultiprocExecutor._init_executor up to its choice of worker start
-    mode and return (concurrent, numa_bind seen by that choice).
-
-    It stops at the start-mode branch by raising _StopBeforeWorkerStart. If
-    _init_executor starts using an executor attribute this helper does not set
-    before that branch, the test fails loudly with an AttributeError instead."""
+    """Stop at worker launch and return whether it would run concurrently."""
     from vllm.v1.executor import multiproc_executor
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 
     parallel_config = vllm_config.parallel_config
     parallel_config.world_size = parallel_config.local_world_size
@@ -1057,36 +1052,45 @@ def _worker_start_mode(monkeypatch, vllm_config):
     monkeypatch.setattr(
         multiproc_executor, "set_multiprocessing_worker_envs", lambda n: None
     )
-    seen = {}
-    real_check = MultiprocExecutor._can_start_workers_concurrently
 
-    def check(self, inherited_fds):
-        seen["numa_bind"] = self.parallel_config.numa_bind
-        seen["concurrent"] = real_check(self, inherited_fds)
-        raise _StopBeforeWorkerStart
+    def stop_concurrent(*args):
+        raise _StopBeforeWorkerStart(True)
 
-    monkeypatch.setattr(MultiprocExecutor, "_can_start_workers_concurrently", check)
+    def stop_serial(**kwargs):
+        raise _StopBeforeWorkerStart(False)
+
+    monkeypatch.setattr(
+        MultiprocExecutor, "_start_workers_concurrently", stop_concurrent
+    )
+    monkeypatch.setattr(WorkerProc, "make_worker_process", staticmethod(stop_serial))
     executor = object.__new__(MultiprocExecutor)
     executor.vllm_config = vllm_config
     executor.parallel_config = parallel_config
-    with pytest.raises(_StopBeforeWorkerStart):
+    with pytest.raises(_StopBeforeWorkerStart) as exc_info:
         executor._init_executor()
-    return seen["concurrent"], seen["numa_bind"]
+    return exc_info.value.args[0]
 
 
-def test_auto_numa_bind_disables_concurrent_worker_start(monkeypatch):
-    """With automatic binding (numa_bind=None), the executor must resolve it
-    before choosing concurrent worker start: each worker's configure_subprocess
-    swaps the process-wide multiprocessing executable, so threads would race
-    (#67851)."""
+@pytest.mark.parametrize("reject_last_rank", [False, True])
+def test_auto_numa_worker_start_requires_a_binding_for_every_rank(
+    monkeypatch, reject_last_rank
+):
     _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 0, 1, 1], visible_gpus=4)
     monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
+    rejected = ["--preferred="]
+    if reject_last_rank:
+        rejected.append("--cpunodebind=1")
+    monkeypatch.setattr(
+        numa_utils,
+        "_probe_numactl_args",
+        lambda args: all(x not in args for x in rejected),
+    )
     vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
 
-    concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
+    concurrent = _worker_start_mode(monkeypatch, vllm_config)
 
-    assert numa_bind is True
-    assert not concurrent
+    assert concurrent is not reject_last_rank
+    assert vllm_config.parallel_config.numa_bind is True
     assert vllm_config.parallel_config._numa_bind_auto is True
 
 
@@ -1096,7 +1100,7 @@ def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
     vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
 
-    concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
+    concurrent = _worker_start_mode(monkeypatch, vllm_config)
 
-    assert numa_bind is False
+    assert vllm_config.parallel_config.numa_bind is False
     assert concurrent

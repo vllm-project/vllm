@@ -111,27 +111,23 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
 
 
 @pytest.mark.parametrize(
-    "inherited_fds, local_world_size, is_cpu, numa_bind, expected",
+    "inherited_fds, local_world_size, is_cpu, expected",
     [
-        (None, 8, False, False, True),  # spawn, GPU: start concurrently
-        ([], 8, False, False, False),  # fork carries fds between workers
-        (None, 1, False, False, False),  # nothing to overlap
-        (None, 8, True, False, False),  # CPU backend sets OpenMP envs per worker
-        (None, 8, False, True, False),  # NUMA wrapper patches the executable
+        (None, 8, False, True),  # spawn, GPU: start concurrently
+        ([], 8, False, False),  # fork carries fds between workers
+        (None, 1, False, False),  # nothing to overlap
+        (None, 8, True, False),  # CPU backend sets OpenMP envs per worker
     ],
 )
 def test_can_start_workers_concurrently(
-    monkeypatch, inherited_fds, local_world_size, is_cpu, numa_bind, expected
+    monkeypatch, inherited_fds, local_world_size, is_cpu, expected
 ):
     import vllm.v1.executor.multiproc_executor as mp_executor
 
     monkeypatch.setattr(
         mp_executor, "current_platform", SimpleNamespace(is_cpu=lambda: is_cpu)
     )
-    executor: Any = SimpleNamespace(
-        local_world_size=local_world_size,
-        parallel_config=SimpleNamespace(numa_bind=numa_bind),
-    )
+    executor: Any = SimpleNamespace(local_world_size=local_world_size)
 
     assert (
         MultiprocExecutor._can_start_workers_concurrently(executor, inherited_fds)

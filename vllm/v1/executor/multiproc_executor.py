@@ -12,7 +12,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Sequence, Sized
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -228,6 +228,17 @@ class MultiprocExecutor(Executor):
             # For CPU backend only, to setup OpenMP threads affinity
             cpu_omp_manager = OMPProcessManager(self.vllm_config)
 
+            # Resolve automatic binding before any thread can start a worker.
+            numa_utils.resolve_numa_bind(self.parallel_config)
+            concurrent = self._can_start_workers_concurrently(inherited_fds)
+            thread_bindings = None
+            if concurrent and self.parallel_config.numa_bind:
+                if context.get_start_method() == "spawn":
+                    thread_bindings = numa_utils.get_worker_thread_bindings(
+                        self.parallel_config
+                    )
+                concurrent = thread_bindings is not None
+
             def start_worker(local_rank: int) -> UnreadyWorkerProcHandle:
                 global_rank = global_start_rank + local_rank
                 with cpu_omp_manager.configure_omp_envs(
@@ -242,16 +253,14 @@ class MultiprocExecutor(Executor):
                         shared_worker_lock=shared_worker_lock,
                         is_driver_worker=self._is_driver_worker(global_rank),
                         inherited_fds=inherited_fds,
+                        use_numa_wrapper=thread_bindings is None,
                     )
 
-            # Resolve automatic binding (numa_bind=None) before choosing how to
-            # start workers: otherwise it turns on inside each worker's start,
-            # after the check, and the threads race on the multiprocessing
-            # executable (#67851).
-            numa_utils.resolve_numa_bind(self.parallel_config)
-            if self._can_start_workers_concurrently(inherited_fds):
+            if concurrent:
                 # Start workers in parallel to overlap their slow spawn imports.
-                self._start_workers_concurrently(start_worker, unready_workers)
+                self._start_workers_concurrently(
+                    start_worker, unready_workers, thread_bindings
+                )
             else:
                 for local_rank in range(self.local_world_size):
                     unready_worker_handle = start_worker(local_rank)
@@ -351,25 +360,18 @@ class MultiprocExecutor(Executor):
         return rank % self.parallel_config.tensor_parallel_size == 0
 
     def _can_start_workers_concurrently(self, inherited_fds: list[int] | None) -> bool:
-        """Whether the local workers can be started from parallel threads.
-
-        Only safe with spawn (fork passes inherited fds from one worker to the
-        next) and when nothing changes process-global state around each start:
-        OpenMP env setup on the CPU backend and the NUMA numactl wrapper both
-        patch os.environ / the multiprocessing executable per worker.
-        """
+        """Check the constraints from fork's fd tracking and CPU OpenMP setup."""
         return (
             inherited_fds is None
             and self.local_world_size > 1
             and not current_platform.is_cpu()
-            # Already resolved by _init_executor (never None here).
-            and not self.parallel_config.numa_bind
         )
 
     def _start_workers_concurrently(
         self,
         start_worker: Callable[[int], "UnreadyWorkerProcHandle"],
         unready_workers: list["UnreadyWorkerProcHandle"],
+        thread_bindings: list[numa_utils.WorkerNumaBinding] | None = None,
     ) -> None:
         """Start all local workers from threads, raising the first failure.
 
@@ -380,7 +382,12 @@ class MultiprocExecutor(Executor):
         started: list[UnreadyWorkerProcHandle | None] = [None] * self.local_world_size
 
         def start_and_record(local_rank: int) -> None:
-            started[local_rank] = start_worker(local_rank)
+            with (
+                nullcontext()
+                if thread_bindings is None
+                else numa_utils.bind_worker_thread(thread_bindings[local_rank])
+            ):
+                started[local_rank] = start_worker(local_rank)
 
         try:
             with ThreadPoolExecutor(max_workers=self.local_world_size) as pool:
@@ -907,6 +914,7 @@ class WorkerProc:
         shared_worker_lock: LockType,
         is_driver_worker: bool,
         inherited_fds: list[int] | None = None,
+        use_numa_wrapper: bool = True,
     ) -> UnreadyWorkerProcHandle:
         context = get_mp_context()
         # Ready pipe to communicate readiness from child to parent
@@ -937,9 +945,10 @@ class WorkerProc:
             daemon=True,
         )
 
-        # Apply NUMA binding if configured
-        with numa_utils.configure_subprocess(
-            vllm_config, local_rank, process_kind="worker"
+        with (
+            numa_utils.configure_subprocess(vllm_config, local_rank)
+            if use_numa_wrapper
+            else nullcontext()
         ):
             proc.start()
 

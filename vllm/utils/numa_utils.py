@@ -11,14 +11,17 @@ import logging
 import multiprocessing
 import os
 import subprocess
+import sys
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import psutil
+import regex as re
 
 from vllm import envs
+from vllm.utils.cpu_resource_utils import parse_id_list
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
@@ -27,6 +30,13 @@ logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
 _MPOL_DEFAULT = 0
+_WORKER_MEMORY_POLICIES = {
+    "--preferred": 1,
+    "--membind": 2,
+}  # MPOL_PREFERRED, MPOL_BIND
+_NODE_MASK_BITS = ctypes.sizeof(ctypes.c_ulong) * 8
+# Linux reads maxnode - 1 bits from the mask.
+_MAXNODE = ctypes.c_ulong(_NODE_MASK_BITS + 1)
 
 
 @cache
@@ -34,7 +44,7 @@ def get_libnuma():
     libnuma = None
     for libnuma_so in ["libnuma.so", "libnuma.so.1"]:
         try:
-            libnuma = ctypes.CDLL(libnuma_so)
+            libnuma = ctypes.CDLL(libnuma_so, use_errno=True)
         except OSError:
             libnuma = None
         if libnuma is not None:
@@ -42,7 +52,7 @@ def get_libnuma():
     return libnuma
 
 
-def _get_mempolicy() -> int | None:
+def _get_mempolicy(nodemask: ctypes.c_ulong | None = None) -> int | None:
     """Return the current memory-policy mode, or None if it cannot be read."""
     try:
         libnuma = get_libnuma()
@@ -50,7 +60,11 @@ def _get_mempolicy() -> int | None:
             return None
         mode = ctypes.c_int()
         ret = libnuma.get_mempolicy(
-            ctypes.byref(mode), None, ctypes.c_ulong(0), None, ctypes.c_ulong(0)
+            ctypes.byref(mode),
+            ctypes.byref(nodemask) if nodemask is not None else None,
+            _MAXNODE if nodemask is not None else ctypes.c_ulong(0),
+            None,
+            ctypes.c_ulong(0),
         )
         return mode.value if ret == 0 else None
     except Exception:
@@ -552,6 +566,105 @@ def _resolve_numactl_args(numactl_args: str) -> str:
             return candidate
     logger.warning("numactl probes failed; starting without NUMA binding.")
     return ""
+
+
+class WorkerNumaBinding(NamedTuple):
+    cpus: list[int]
+    mode: int = _MPOL_DEFAULT
+    nodemask: int = 0
+
+
+def _worker_thread_binding(args: str) -> WorkerNumaBinding | None:
+    """Translate the CPU and optional single-node memory flags for a worker."""
+    if not args:
+        return None
+    cpu_arg, *memory_args = args.split()
+    flag, _, cpulist = cpu_arg.partition("=")
+    try:
+        if flag == "--cpunodebind" and re.fullmatch(r"[0-9]+", cpulist):
+            cpulist = Path(
+                f"/sys/devices/system/node/node{cpulist}/cpulist"
+            ).read_text()
+        elif flag != "--physcpubind" or not re.fullmatch(r"[0-9,-]+", cpulist):
+            return None
+        cpus = parse_id_list(cpulist.strip())
+    except (OSError, ValueError):
+        return None
+    if not cpus:
+        return None
+    if not memory_args:
+        return WorkerNumaBinding(cpus)
+    if len(memory_args) != 1:
+        return None
+    flag, _, node = memory_args[0].partition("=")
+    mode = _WORKER_MEMORY_POLICIES.get(flag)
+    if mode is None or not re.fullmatch(r"[0-9]+", node):
+        return None
+    node_id = int(node)
+    if node_id >= _NODE_MASK_BITS:
+        return None
+    return WorkerNumaBinding(cpus, mode, 1 << node_id)
+
+
+def get_worker_thread_bindings(
+    parallel_config: "ParallelConfig",
+) -> list[WorkerNumaBinding] | None:
+    """Prepare every local rank before any thread starts, or keep wrapper starts."""
+    from shutil import which
+
+    if which("numactl") is None:
+        return None
+    bindings = []
+    for local_rank in range(parallel_config.local_world_size):
+        args = _get_numactl_worker_args(parallel_config, local_rank)
+        binding = _worker_thread_binding(_resolve_numactl_args(args))
+        if binding is None:
+            return None
+        bindings.append(binding)
+    if any(binding.mode for binding in bindings):
+        libnuma = get_libnuma()
+        if (
+            libnuma is None
+            or libnuma.numa_max_node() >= _NODE_MASK_BITS
+            or _get_mempolicy(ctypes.c_ulong()) is None
+        ):
+            return None
+    return bindings
+
+
+@contextmanager
+def bind_worker_thread(binding: WorkerNumaBinding):
+    """Set affinity and memory policy inherited by a spawned child."""
+    if sys.platform != "linux":
+        raise RuntimeError("Worker thread binding requires Linux")
+    cpus, mode, nodemask = binding
+    original_cpus = os.sched_getaffinity(0)
+    original_mask = ctypes.c_ulong()
+    original_mode = _get_mempolicy(original_mask) if mode else None
+    if mode and original_mode is None:
+        raise OSError("Cannot read the starting thread's NUMA memory policy")
+    libnuma = get_libnuma() if mode else None
+    os.sched_setaffinity(0, cpus)
+    try:
+        if libnuma is not None and libnuma.set_mempolicy(
+            mode, ctypes.byref(ctypes.c_ulong(nodemask)), _MAXNODE
+        ):
+            error = ctypes.get_errno()
+            raise OSError(
+                error, f"Cannot set worker memory policy: {os.strerror(error)}"
+            )
+        try:
+            yield
+        finally:
+            if libnuma is not None and libnuma.set_mempolicy(
+                original_mode, ctypes.byref(original_mask), _MAXNODE
+            ):
+                error = ctypes.get_errno()
+                raise OSError(
+                    error, f"Cannot restore thread memory policy: {os.strerror(error)}"
+                )
+    finally:
+        os.sched_setaffinity(0, original_cpus)
 
 
 def resolve_numa_bind(
