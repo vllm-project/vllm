@@ -255,7 +255,7 @@ def test_sizing_step_measures_torch_reserve_growth():
     kv_cache.buffer = SimpleNamespace(device=torch.device("cuda"))
     runner = SimpleNamespace(extensible_kv_cache=kv_cache, device=torch.device("cuda"))
     kept = []
-    with _measure_sizing_step(runner):  # type: ignore[arg-type]
+    with _measure_sizing_step(runner):
         workspace = torch.empty(512 * mib, dtype=torch.uint8, device="cuda")
         del workspace
         kept.append(torch.empty(100 * mib, dtype=torch.uint8, device="cuda"))
@@ -307,8 +307,8 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, connector_reserve_gib):
     )
 
     num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cpu"),
         init_free_memory=10 * gib,
         requested_memory=9 * gib,
@@ -372,8 +372,8 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
     )
 
     extensible_kv_cache.measure_kv_cache_blocks(
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cpu"),
         init_free_memory=init_free_gib * gib,
         requested_memory=int(80 * gib * (utilization or 1.0)),
@@ -433,8 +433,8 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     )
     measure = functools.partial(
         extensible_kv_cache.measure_kv_cache_blocks,
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cuda", 0),
         init_free_memory=110 * gib,
         requested_memory=96 * gib,
@@ -649,6 +649,39 @@ def test_release_and_recommit_for_sleep(vmm):
         kv_cache.recommit()
         assert kv_cache.physical_bytes >= kv_cache.size
         assert torch.count_nonzero(views[0]) == 0
+    finally:
+        kv_cache.free()
+
+
+@requires_cuda
+def test_release_and_recommit_allows_colocated_allocation_on_gpu(vmm):
+    """Releasing the physical pages lifts torch's allocator cap so colocated
+    code can allocate past it, even across repeated releases; recommitting
+    restores it."""
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    device = torch.device("cuda")
+    kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
+    cap_bytes, over_cap_bytes = 64 << 20, 256 << 20
+    try:
+        allocate_kv_cache(
+            config, device, KVCacheLayout.LBNHC, allocate=kv_cache.allocate
+        )
+        kv_cache.commit(NUM_BLOCKS)
+        kv_cache.set_torch_memory_limit(cap_bytes)
+        torch.accelerator.empty_cache()
+        with pytest.raises(torch.OutOfMemoryError):
+            torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
+
+        kv_cache.release_physical()
+        kv_cache.release_physical()
+        assert kv_cache.torch_memory_limit is None
+        torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
+        torch.accelerator.empty_cache()
+
+        kv_cache.recommit()
+        assert kv_cache.torch_memory_limit == cap_bytes
+        with pytest.raises(torch.OutOfMemoryError):
+            torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
     finally:
         kv_cache.free()
 

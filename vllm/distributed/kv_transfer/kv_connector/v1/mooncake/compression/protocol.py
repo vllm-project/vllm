@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import msgspec
 
@@ -13,7 +13,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.compression import BufferSpan
 if TYPE_CHECKING:
     from zmq.asyncio import Socket
 
-KVPart = Literal[0, 1]
 ReqId = str
 TransferId = str
 
