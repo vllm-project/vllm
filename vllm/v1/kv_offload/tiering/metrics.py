@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    PRIMARY_TIER,
     OffloadingConnectorStats,
 )
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
@@ -18,7 +19,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 
 TierLabel = tuple[str]
-PRIMARY_TIER_LABEL: TierLabel = ("0:primary",)
+PRIMARY_TIER_LABEL: TierLabel = (PRIMARY_TIER,)
 
 
 class _JobMetadataLike(Protocol):

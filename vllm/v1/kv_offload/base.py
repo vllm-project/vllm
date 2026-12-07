@@ -543,6 +543,14 @@ class OffloadingManager(ABC):
         """
         return [{}]
 
+    def tier_readiness(self) -> Sequence[tuple[str, bool]]:
+        """Return (tier label, ready) for each tier behind the primary one.
+
+        A tier is ready once it takes lookups and stores. The scheduler reports
+        the primary tier itself, and reads this with `lock` held.
+        """
+        return ()
+
     def shutdown(self) -> None:
         """Shutdown the manager and release any resources.
 

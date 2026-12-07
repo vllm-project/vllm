@@ -2038,6 +2038,31 @@ def test_tiering_manager_reports_the_primary_series_with_no_secondary_tier():
     assert manager.config_info() == [{"tier": "0:primary"}]
 
 
+def test_tiering_manager_reports_each_secondary_tier_ready():
+    """Readiness uses the info metric's tier labels. The scheduler reports the
+    primary tier, so the manager leaves it out."""
+    mock_region = _mock_mmap_region(5)
+    secondary_tiers = [
+        MetricsSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            primary_kv_view=mock_region.create_kv_memoryview(),
+            tier_type="test_metrics",
+        )
+        for _ in range(2)
+    ]
+    manager = TieringOffloadingManager(
+        primary_tier=CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=mock_region
+        ),
+        secondary_tiers=secondary_tiers,
+    )
+
+    assert manager.tier_readiness() == [
+        ("1:test_metrics", True),
+        ("2:test_metrics", True),
+    ]
+
+
 def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():
     """This manager holds one primary tier, so two mappings would give two
     series with one tier label. If the two mappings agree on every declared

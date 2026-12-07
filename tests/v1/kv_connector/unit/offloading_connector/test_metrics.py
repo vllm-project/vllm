@@ -8,6 +8,9 @@ import pytest
 from prometheus_client import Counter, Gauge, Histogram
 
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorLogging
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingWorkerMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     KV_OFFLOAD_CONFIG_INFO,
     OffloadingConnectorStats,
@@ -28,6 +31,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
+from vllm.v1.outputs import KVConnectorOutput
 
 LOAD_BYTES = _TransferMetricName.LOAD_BYTES
 LOAD_TIME = _TransferMetricName.LOAD_TIME
@@ -38,6 +42,7 @@ STORE_SIZE = _TransferMetricName.STORE_SIZE
 STORES_SKIPPED = "vllm:kv_offload_stores_skipped"
 PENDING_STORES = "vllm:kv_offload_pending_stores"
 LOOKUP_LATENCY = "vllm:kv_offload_lookup_latency_seconds"
+TIER_READY = "vllm:kv_offload_tier_ready"
 MY_COUNTER = "my_counter"
 MY_LABEL = "my_label"
 
@@ -1122,3 +1127,56 @@ def test_scheduler_sends_the_config_info_once(request_runner):
     assert stats is not None
     assert stats.data[_StatsKey.INFO] == [{}]
     assert runner.connector_scheduler.get_stats() is None
+
+
+def test_scheduler_reports_the_primary_tier_ready_without_async_init(
+    request_runner,
+):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+
+    stats = runner.connector_scheduler.get_stats()
+
+    assert stats is not None
+    assert stats.data[_StatsKey.DATA][TIER_READY] == {("0:primary",): 1}
+
+
+def test_scheduler_reports_a_secondary_tier_ready_after_the_primary(
+    request_runner,
+):
+    """A secondary tier reads 0 until every worker is ready, whatever the
+    manager says. A payload carries the series only when one of them moved."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        worker_count=2,
+        extra_config_overrides={"async_init": True},
+    )
+    scheduler = runner.connector_scheduler
+    ready = {"1:p2p": False, "2:obj": False}
+    runner.manager.tier_readiness.side_effect = lambda: list(ready.items())
+
+    def report_ready(rank: int) -> None:
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(ready_ranks={rank})
+            )
+        )
+
+    def tier_ready() -> dict[tuple[str, ...], int] | None:
+        stats = scheduler.get_stats()
+        return None if stats is None else stats.data[_StatsKey.DATA].get(TIER_READY)
+
+    assert tier_ready() == {("0:primary",): 0, ("1:p2p",): 0, ("2:obj",): 0}
+    report_ready(0)
+    ready["1:p2p"] = True
+    assert tier_ready() is None
+    report_ready(1)
+    assert tier_ready() == {("0:primary",): 1, ("1:p2p",): 1, ("2:obj",): 0}
+    ready["2:obj"] = True
+    assert tier_ready() == {("0:primary",): 1, ("1:p2p",): 1, ("2:obj",): 1}
+    assert tier_ready() is None

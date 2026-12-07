@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    PRIMARY_TIER,
     OffloadingConnectorStats,
     _ConnectorMetricName,
     _TransferMetricName,
@@ -268,6 +269,9 @@ class OffloadingConnectorScheduler:
         # process. A Prometheus child holds the values it received, so one
         # payload is enough.
         self._info_sent = False
+        # Tier readiness rides on the first payload and on each one after a
+        # tier turns ready, for the same reason.
+        self._tier_ready_sent: tuple[tuple[str, int], ...] = ()
 
         full_attention_groups: list[int] = []
         sliding_window_groups: list[int] = []
@@ -1603,6 +1607,7 @@ class OffloadingConnectorScheduler:
 
         with self._manager_locked():
             manager_stats = self.manager.get_stats()
+            tier_ready = self._tier_ready()
         if manager_stats is not None:
             if stats is None:
                 stats = manager_stats
@@ -1617,7 +1622,26 @@ class OffloadingConnectorScheduler:
             stats.set_info(self.manager.config_info())
             self._info_sent = True
 
+        if tier_ready != self._tier_ready_sent:
+            if stats is None:
+                stats = OffloadingConnectorStats()
+            for tier, ready in tier_ready:
+                stats.set_gauge(_ConnectorMetricName.TIER_READY, ready, (tier,))
+            self._tier_ready_sent = tier_ready
+
         return stats
+
+    def _tier_ready(self) -> tuple[tuple[str, int], ...]:
+        """Return (tier label, 1 if ready else 0) for every tier, primary first.
+
+        The primary tier is ready once every worker is. A secondary tier moves
+        its data through the primary tier, so it counts only from then on.
+        """
+        primary = int(self._offloading_enabled)
+        secondary = self.manager.tier_readiness()
+        return ((PRIMARY_TIER, primary),) + tuple(
+            (tier, primary * int(ready)) for tier, ready in secondary
+        )
 
     def request_finished(
         self,
