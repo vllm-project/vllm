@@ -389,8 +389,8 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
             return why
         return None
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
-    if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
-        return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+    if backend != Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
+        return f"needs the AITER_MXFP4_MXFP8 MoE backend, not {backend}"
     return None
 
 
