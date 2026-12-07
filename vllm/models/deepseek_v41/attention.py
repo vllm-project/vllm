@@ -16,7 +16,6 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.model_executor.layers import indexer_overlap
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -53,6 +52,7 @@ if TYPE_CHECKING:
 
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -596,7 +596,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # FULL CUDA graph decode steps of indexer layers reorder their front
         # end around the indexer.
         self.reorder_front_end = (
-            not self.use_pcp
+            self.indexer is not None
+            and not self.use_pcp
             and not vllm_config.parallel_config.use_ubatching
             and vllm_config.speculative_config is None
         )
@@ -966,13 +967,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         latent is ready, main-cache insertion overlaps indexer preparation;
         both cache writes finish before sparse attention reads either cache.
         """
-        attn_metadata = get_forward_context().attn_metadata
+        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
         indexer = self.indexer
         if (
             self.reorder_front_end
-            and indexer is not None
-            and indexer_overlap.captured_decode_metadata(indexer.k_cache.prefix)
-            is not None
+            and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
         ):
             self._prepare_and_attn_reordered(
                 hidden_states,

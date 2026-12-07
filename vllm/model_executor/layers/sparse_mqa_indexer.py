@@ -19,13 +19,12 @@ from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
-    candidate_blocks_to_sparse_indices,
     has_deep_select,
     sparse_mqa_logits_paged_decode,
     sparse_mqa_logits_prefill_chunk,
 )
-from vllm.model_executor.layers import indexer_overlap
 from vllm.model_executor.layers.sparse_attn_indexer import (
+    CandidateStream,
     _gather_workspace_shapes,
     kv_cache_as_quant_view,
 )
@@ -41,7 +40,6 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadata,
-    SparseMQARowsMetadata,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -128,10 +126,13 @@ class SparseMQAIndexer(nn.Module):
         self.candidate_block_size = candidate_block_size
         vllm_config = get_current_vllm_config()
         self.use_fp4_cache = dsa_indexer_uses_fp4(vllm_config)
-        indexer_overlap.init_candidate_stream(
-            not vllm_config.parallel_config.use_ubatching
+        # Micro-batch threads would share the candidate stream.
+        if (
+            CandidateStream.current is None
+            and not vllm_config.parallel_config.use_ubatching
             and vllm_config.speculative_config is None
-        )
+        ):
+            CandidateStream.current = CandidateStream()
         # Set by a caller that has already reset the step's top-k rows.
         self.skip_topk_buffer_clear = False
 
@@ -158,7 +159,8 @@ class SparseMQAIndexer(nn.Module):
         assert isinstance(metadata, DeepseekV41SparseIndexerMetadata), (
             "SparseMQAIndexer needs DeepseekV41SparseIndexerBackend metadata"
         )
-        indexer_overlap.join_candidates()
+        candidates = CandidateStream.current
+        expanded = candidates.join() if candidates is not None else None
         assert k is None, "the model writes the indexer K cache"
         if self.use_fp4_cache:
             # MXFP4 values go to DeepGEMM as int8 (its packed-FP4 tag).
@@ -218,16 +220,26 @@ class SparseMQAIndexer(nn.Module):
             assert decode_rows.row_indices is not None
             num_rows = decode_rows.row_ke.shape[0]
             if num_rows > 0:
-                if indexer_overlap.take_expanded(decode_rows):
-                    # Expanded on the candidate stream; the schedule is built here, as
-                    # DeepGEMM cannot create that stream's workspace in a capture.
-                    decode_rows.kernel_metadata = decode_schedule(
-                        self, decode_rows, sparse_block_kv, decode_rows.sparse_indices
+                decode_kv = kv_cache_as_quant_view(
+                    kv_cache, self.head_dim, self.use_fp4_cache
+                )
+                if decode_rows is expanded:
+                    # The candidate stream expanded the candidates. DeepGEMM
+                    # cannot create that stream's workspace in a capture, so the
+                    # schedule is built here.
+                    decode_rows.kernel_metadata = get_paged_sparse_mqa_logits_metadata(
+                        decode_rows.row_ke,
+                        decode_rows.block_table,
+                        decode_rows.row_indices,
+                        decode_kv.shape[1],
+                        decode_rows.sparse_indices,
+                        k_dtype,
+                        sparse_block_kv,
                     )
                 decode_rows.kernel_metadata = sparse_mqa_logits_paged_decode(
                     q_values[:num_rows].unsqueeze(1),
                     q_scale[:num_rows].unsqueeze(1),
-                    kv_cache_as_quant_view(kv_cache, self.head_dim, self.use_fp4_cache),
+                    decode_kv,
                     weights[:num_rows],
                     decode_rows.row_ke,
                     decode_rows.block_table,
@@ -244,48 +256,3 @@ class SparseMQAIndexer(nn.Module):
                     kernel_metadata=decode_rows.kernel_metadata,
                 )
         return topk_indices_buffer
-
-
-def expand_decode_candidates(
-    rows: SparseMQARowsMetadata,
-    candidate_blocks: torch.Tensor,
-    candidate_block_size: int,
-    sparse_block_kv: int,
-    scratch: bool = False,
-) -> torch.Tensor:
-    """The first step of `sparse_mqa_logits_paged_decode`: expand the decode
-    rows' candidate blocks into `rows.sparse_indices` / `rows.end` and return
-    the former; with `scratch`, zero candidates into private outputs instead."""
-    candidates = candidate_blocks[: rows.row_ke.shape[0]]
-    sparse_indices, end = rows.sparse_indices, rows.end
-    if scratch:
-        candidates = torch.zeros_like(candidates)
-        sparse_indices, end = torch.empty_like(sparse_indices), torch.empty_like(end)
-    candidate_blocks_to_sparse_indices(
-        candidates,
-        rows.row_ks,
-        rows.row_ke,
-        candidate_block_size,
-        sparse_block_kv,
-        out=(sparse_indices, end),
-    )
-    return sparse_indices
-
-
-def decode_schedule(
-    op: SparseMQAIndexer,
-    rows: SparseMQARowsMetadata,
-    sparse_block_kv: int,
-    sparse_indices: torch.Tensor,
-) -> torch.Tensor:
-    """The second step of `sparse_mqa_logits_paged_decode`: the DeepGEMM
-    schedule of `op`'s decode rows over `sparse_indices`."""
-    return get_paged_sparse_mqa_logits_metadata(
-        rows.row_ke,
-        rows.block_table,
-        rows.row_indices,
-        op.k_cache.kv_cache.shape[1],
-        sparse_indices,
-        torch.int8 if op.use_fp4_cache else current_platform.fp8_dtype(),
-        sparse_block_kv,
-    )

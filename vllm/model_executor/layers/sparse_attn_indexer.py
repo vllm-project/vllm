@@ -4,7 +4,7 @@
 
 import math
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -42,7 +42,9 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
-from vllm.model_executor.layers import indexer_overlap
+from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
+    candidate_blocks_to_sparse_indices,
+)
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -84,6 +86,10 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     dense_logits_rows,
+)
+from vllm.v1.attention.backends.mla.sparse_indexer import (
+    DeepseekV41SparseIndexerMetadata,
+    SparseMQARowsMetadata,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -454,13 +460,6 @@ def _decode_chunk_ranges(
     return ranges
 
 
-def _decode_candidate_score_dtype(topk_backend: str) -> torch.dtype | None:
-    """The score dtype of the unchunked decode path's candidate selection."""
-    return (
-        torch.float32 if topk_backend in ("auto", "cooperative", "persistent") else None
-    )
-
-
 def _varlen_decode_rows(
     q: torch.Tensor,
     q_scale: torch.Tensor | None,
@@ -623,6 +622,31 @@ def should_skip_indexer_scoring(
         and getattr(mla_metadata, "num_decode_tokens", -1) == 0
         and not torch.cuda.is_current_stream_capturing()
     )
+
+
+class CandidateStream:
+    """Side stream for the candidate source's decode selection in FULL CUDA
+    graph steps: the selection, and its expansion into the first consumer's
+    sparse block ids, run there beside the source's top-k. The consumers
+    (`SparseMQAIndexer`) create it, so a pipeline stage without them selects
+    inline, and join it before reading the candidates."""
+
+    current: ClassVar["CandidateStream | None"] = None
+
+    def __init__(self) -> None:
+        self.stream = torch.cuda.Stream()
+        self.done = torch.cuda.Event()
+        # The rows the pending work expanded, and the tensors it reads, held
+        # until the first consumer joins.
+        self.expanded: SparseMQARowsMetadata | None = None
+        self.keep: tuple = ()
+
+    def join(self) -> SparseMQARowsMetadata | None:
+        """Wait for the pending work, if any; return the rows it expanded."""
+        expanded, self.expanded, self.keep = self.expanded, None, ()
+        if expanded is not None:
+            torch.cuda.current_stream().wait_event(self.done)
+        return expanded
 
 
 @eager_break_during_capture
@@ -1349,38 +1373,8 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 logits_dtype,
             )
-            q = (padded_q_quant_cast, padded_q_scale)
-            if indexer_overlap.consume_deferred_topk_request():
-                # Defer the stock scan and top-k below.
-                def stock_scan_topk() -> None:
-                    scores = fp8_fp4_paged_mqa_logits(
-                        q,
-                        kv_cache,
-                        decode_weights,
-                        seq_lens,
-                        decode_metadata.block_table,
-                        decode_metadata.schedule_metadata,
-                        max_model_len=decode_width,
-                        logits_dtype=logits_dtype,
-                        indices=decode_metadata.indices,
-                    )
-                    if not get_indexer_topk(topk_backend).takes_bf16_logits(
-                        scores, topk_tokens, scores.shape[0]
-                    ):
-                        scores = as_fp32_logits(scores, seq_lens.view(-1))
-                    get_indexer_topk(topk_backend)(
-                        scores,
-                        seq_lens,
-                        next_n,
-                        topk_indices_buffer[:num_padded_tokens, :topk_tokens],
-                        topk_tokens,
-                        attn_metadata_narrowed.max_seq_len,
-                    )
-
-                indexer_overlap.defer_stock_topk(stock_scan_topk, (*q, decode_weights))
-                return topk_indices_buffer
             logits = fp8_fp4_paged_mqa_logits(
-                q,
+                (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
                 decode_weights,
                 seq_lens,
@@ -1406,10 +1400,9 @@ def sparse_attn_indexer(
             row_repeat = next_n if vis.numel() != num_rows else 1
             vis = vis[:num_rows]
             decode_candidates = candidate_blocks[:num_rows]
-            if candidate_write and indexer_overlap.candidate_defer_allowed():
-                # Defer the candidate selection and the first consumer's block-id
-                # expansion to the candidate stream.
-                def select_and_expand() -> None:
+            if candidate_write:
+
+                def select() -> None:
                     _select_candidate_blocks(
                         logits,
                         None,
@@ -1418,24 +1411,38 @@ def sparse_attn_indexer(
                         candidate_block_size,
                         decode_candidates,
                         row_repeat,
-                        score_dtype=_decode_candidate_score_dtype(topk_backend),
-                    )
-                    indexer_overlap.expand_sparse_decode_rows(
-                        attn_metadata_narrowed, candidate_blocks, candidate_block_size
+                        score_dtype=(
+                            torch.float32
+                            if topk_backend in ("auto", "cooperative", "persistent")
+                            else None
+                        ),
                     )
 
-                indexer_overlap.defer_candidates(select_and_expand, (logits, vis))
-            elif candidate_write:
-                _select_candidate_blocks(
-                    logits,
-                    None,
-                    vis,
-                    decode_candidates.shape[1],
-                    candidate_block_size,
-                    decode_candidates,
-                    row_repeat,
-                    score_dtype=_decode_candidate_score_dtype(topk_backend),
-                )
+                side = CandidateStream.current
+                if (
+                    side is None
+                    or forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+                ):
+                    select()
+                else:
+                    assert isinstance(
+                        attn_metadata_narrowed, DeepseekV41SparseIndexerMetadata
+                    )
+                    rows = attn_metadata_narrowed.sparse_decode
+                    assert rows is not None
+                    side.stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(side.stream):
+                        select()
+                        candidate_blocks_to_sparse_indices(
+                            candidate_blocks[: rows.row_ke.shape[0]],
+                            rows.row_ks,
+                            rows.row_ke,
+                            candidate_block_size,
+                            attn_metadata_narrowed.sparse_block_kv,
+                            out=(rows.sparse_indices, rows.end),
+                        )
+                        side.done.record()
+                    side.expanded, side.keep = rows, (logits, vis)
             else:
                 _apply_candidate_mask(
                     logits,
