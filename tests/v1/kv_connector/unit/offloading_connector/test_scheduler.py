@@ -22,6 +22,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     generate_store_output,
     make_kv_cache_group,
     mamba_layer,
+    record_transfers,
     sliding_window_layer,
     to_keys,
 )
@@ -118,7 +119,10 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     RequestOffloadingContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
+    TierFilter,
     get_offload_block_hash,
     get_offload_group_idx,
     make_offload_key,
@@ -610,6 +614,25 @@ def test_create_req_context_preserves_kv_hints():
     assert _create_req_context(request, MagicMock()).kv_hints is kv_hints
 
 
+def test_req_context_keeps_load_tier_filter_positional():
+    load_tier_filter = TierFilter(matchers=())
+    context = ReqContext("req", None, None, load_tier_filter)
+
+    assert context.load_tier_filter is load_tier_filter
+    assert context.session_id is None
+
+
+def test_create_req_context_preserves_session_id():
+    request = MagicMock(
+        request_id="req",
+        kv_transfer_params=None,
+        kv_hints=None,
+        session_id="session-1",
+    )
+
+    assert _create_req_context(request, MagicMock()).session_id == "session-1"
+
+
 def _on_compute(scheduler: OffloadingConnectorScheduler) -> OnComputeStoreHandler:
     handler = scheduler._store_handlers[StoreTrigger.ON_COMPUTE]
     assert isinstance(handler, OnComputeStoreHandler)
@@ -793,8 +816,8 @@ def test_handoff_handler_is_absent_without_handoffs(request_runner):
     assert list(runner.connector_scheduler._store_handlers) == [StoreTrigger.ON_COMPUTE]
 
 
-@pytest.mark.parametrize("cow_reuse", [False, True])
-def test_aligned_boundary_store_flushes_before_block_reuse(cow_reuse):
+@pytest.mark.parametrize("reuse_kind", ["block_table", "cow", "prefill_checkpoint"])
+def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     scheduler = _make_partial_tail_scheduler()
     _make_partial_tail_request(scheduler)
     _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -812,8 +835,10 @@ def test_aligned_boundary_store_flushes_before_block_reuse(cow_reuse):
     [job_id] = meta.store_jobs
 
     output = SchedulerOutput.make_empty()
-    if cow_reuse:
+    if reuse_kind == "cow":
         output.kv_cache_block_copies = [KVCacheBlockCopy(98, 99)]
+    elif reuse_kind == "prefill_checkpoint":
+        output.mamba_prefill_checkpoints = {1: {"req": (16, 99)}}
     else:
         output.scheduled_cached_reqs.req_ids = ["req"]
         output.scheduled_cached_reqs.new_block_ids = [([], [99])]
@@ -1538,6 +1563,7 @@ def test_pending_attention_outside_hit_keeps_shared_prefix_junction():
     ready = [keys[0][0], keys[0][1], keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
     pending = [keys[0][2]]
     manager = spec.get_manager()
+    assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
         manager.prepare_store(ready, producer, trigger=StoreTrigger.ON_COMPUTE)
@@ -1574,6 +1600,7 @@ def test_unconfirmed_attention_does_not_register_junction():
     pending = [make_offload_key(first_hash, 0)]
     ready = [make_offload_key(first_hash, 1)]
     manager = spec.get_manager()
+    assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
         manager.prepare_store(pending, producer, trigger=StoreTrigger.ON_COMPUTE)
@@ -1866,6 +1893,16 @@ def test_external_cache_hit_sources_reconcile_different_group_chunk_sizes(
 @pytest.mark.parametrize(
     ("ranges", "expected"),
     [
+        pytest.param(
+            [(4, 8, "host"), (8, 12, "host"), (12, 16, "host")],
+            {CacheHitSource.HOST: 12},
+            id="adjacent-same-source-ranges",
+        ),
+        pytest.param(
+            [(0, 8, "host"), (8, 12, "host"), (8, 12, "disk"), (12, 20, "host")],
+            {CacheHitSource.HOST: 8, CacheHitSource.DISK: 4},
+            id="clipped-adjacent-run-with-overlapping-tier",
+        ),
         pytest.param(
             [(8, 12, "host"), (0, 8, "host"), (4, 10, "host")],
             {CacheHitSource.HOST: 8, CacheHitSource.EXTERNAL_UNSPECIFIED: 4},
@@ -2342,6 +2379,7 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
     pending_boundary = 16 if expected_hit < 16 else 32
     pending_key = make_offload_key(request.block_hashes[pending_boundary // 4 - 1], 0)
     ready_keys = [key for key in keys if not pending_anchor or key != pending_key]
+    assert isinstance(scheduler.manager, CPUOffloadingManager)
     store = scheduler.manager.prepare_store(
         ready_keys, context, trigger=StoreTrigger.ON_COMPUTE
     )
@@ -2522,6 +2560,18 @@ def _store_in_flight(scheduler) -> set[int]:
     return store_jobs
 
 
+def _report_raw_events(manager: MagicMock, raw_events: list[OffloadingEvent]) -> None:
+    """Make the mocked manager report, and clear, raw_events in each StepResult."""
+
+    def on_step_end(context: StepEndContext) -> StepResult:
+        record_transfers(manager, context)
+        events = list(raw_events)
+        raw_events.clear()
+        return StepResult(events=events)
+
+    manager.on_step_end.side_effect = on_step_end
+
+
 def _report_jobs(scheduler, output, job_ids: set[int]) -> None:
     scheduler.update_from_output(
         output,
@@ -2608,6 +2658,52 @@ def test_cache_reset_without_in_flight_jobs_holds_nothing():
 
         assert scheduler.reset_prefix_cache(reset_connector=True)
 
+        assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
+def test_cascade_from_the_last_store_keeps_engine_stepping():
+    """The store reports reach the manager in one call, and the cascade they
+    start keeps the engine stepping until the secondary tier is done."""
+    scheduler, manager = _make_tiering_engine_scheduler([{"type": "example"}])
+    try:
+        stored = _store_in_flight(scheduler)
+        output = scheduler.schedule()
+        with patch.object(
+            manager, "on_step_end", wraps=manager.on_step_end
+        ) as on_step_end:
+            _report_jobs(scheduler, output, stored)
+        [(context,)] = [c.args for c in on_step_end.call_args_list]
+        assert len(context.transfers) == len(stored)
+        assert manager.has_pending_work()
+        assert scheduler.has_requests()
+
+        for _ in range(10):
+            if not scheduler.has_requests():
+                break
+            output = scheduler.schedule()
+            scheduler.update_from_output(output, create_model_runner_output([]))
+        assert not scheduler.has_requests()
+        assert not manager.has_pending_work()
+    finally:
+        scheduler.shutdown()
+
+
+def test_cache_reset_that_drains_the_cascades_goes_idle():
+    """A reset that drains the cascades in flight leaves no pending work, so
+    the engine takes no further step for them."""
+    scheduler, manager = _make_tiering_engine_scheduler([{"type": "example"}])
+    try:
+        stored = _store_in_flight(scheduler)
+        output = scheduler.schedule()
+        _report_jobs(scheduler, output, stored)
+        assert manager.has_pending_work()
+        assert scheduler.has_requests()
+
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+
+        assert not manager.has_pending_work()
         assert not scheduler.has_requests()
     finally:
         scheduler.shutdown()
@@ -3065,51 +3161,110 @@ def test_step_releases_the_manager_before_the_model_runs(request_runner):
     assert lock.__enter__.call_count == lock.__exit__.call_count
 
 
-def test_has_pending_push_work_does_not_open_the_step_region(request_runner):
-    """It must take a short region, never the step-scoped one.
-
-    The engine asks this before schedule() and returns early when the answer is
-    False, so a step-scoped acquire here would never reach the release in
-    build_connector_meta and would hold the manager for good.
-    """
+def test_has_pending_push_work_follows_the_manager_report(request_runner):
+    """It returns the pending flag the manager last reported without entering
+    the manager, and True before the first report."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=10,
         async_scheduling=False,
     )
     scheduler = runner.connector_scheduler
-    runner.manager.has_pending_work.return_value = False
-
-    assert scheduler.has_pending_push_work() is False
-    assert scheduler._step_region is None
     lock = runner.manager.lock
-    assert lock.__enter__.call_count == lock.__exit__.call_count
+    assert scheduler.has_pending_push_work() is True
+
+    runner.manager.on_schedule_end.return_value = False
+    runner.scheduler.schedule()
+    assert scheduler.has_pending_push_work() is False
+
+    runner.manager.on_step_end.side_effect = None
+    runner.manager.on_step_end.return_value = StepResult(pending=True)
+    scheduler.update_connector_output(KVConnectorOutput())
+    entered = lock.__enter__.call_count
+    assert scheduler.has_pending_push_work() is True
+    assert lock.__enter__.call_count == entered
 
 
-def test_take_events_drains_the_manager_inside_the_region(request_runner):
-    """take_events must not hold the manager across its own iteration.
-
-    manager.take_events() is a generator whose backing list is cleared once
-    exhausted, so draining it lazily would both pin the manager for as long as
-    the consumer takes and lose events appended in the meantime.
-    """
+def test_results_reported_before_a_read_add_up(request_runner):
+    """Events and stats from several StepResults are all handed out by the
+    next take_events() and get_stats()."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=10,
         async_scheduling=False,
     )
     scheduler = runner.connector_scheduler
-    runner.manager.take_events.return_value = iter(())
-    runner.manager.reset_mock()
+    runner.manager.on_step_end.side_effect = None
+    for i in range(2):
+        stats = OffloadingConnectorStats()
+        stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
+        key = make_offload_key(bytes([i]) * 32, 0)
+        runner.manager.on_step_end.return_value = StepResult(
+            events=[OffloadingEvent(keys=[key], medium=Medium.CPU, removed=True)],
+            stats=stats,
+        )
+        scheduler.update_connector_output(KVConnectorOutput())
 
+    assert len(list(scheduler.take_events())) == 2
+    reported = scheduler.get_stats()
+    assert reported is not None
+    assert reported.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
+    assert runner.manager.on_step_end.call_count == 2
+
+
+def test_step_without_transfers_asks_the_manager_once(request_runner):
+    """get_stats() and take_events() share one StepResult when the step
+    reported no transfers, and a later read asks for a new one."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    scheduler = runner.connector_scheduler
+    key = make_offload_key(b"\x01" * 32, 0)
+    stats = OffloadingConnectorStats()
+    stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
+    runner.manager.on_step_end.side_effect = None
+    runner.manager.on_step_end.return_value = StepResult(
+        events=[OffloadingEvent(keys=[key], medium=Medium.CPU, removed=True)],
+        stats=stats,
+    )
+
+    reported = scheduler.get_stats()
     events = list(scheduler.take_events())
 
-    assert events == []
-    assert runner.manager.take_events.call_count == 1
-    assert scheduler._step_region is None
-    lock = runner.manager.lock
-    assert lock.__enter__.call_count == 1
-    assert lock.__exit__.call_count == 1
+    runner.manager.on_step_end.assert_called_once_with(StepEndContext())
+    assert reported is not None
+    assert reported.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+    assert [type(event) for event in events] == [BlockRemoved]
+    runner.manager.on_step_end.return_value = StepResult()
+    assert list(scheduler.take_events()) == []
+    assert runner.manager.on_step_end.call_count == 2
+
+
+def test_step_after_an_event_drain_asks_the_manager_again(request_runner):
+    """A take_events() between steps does not leave the next step's
+    get_stats() with a result from before its schedule()."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    scheduler = runner.connector_scheduler
+    runner.manager.on_step_end.side_effect = None
+    runner.manager.on_step_end.return_value = StepResult()
+    assert list(scheduler.take_events()) == []
+
+    stats = OffloadingConnectorStats()
+    stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
+    runner.manager.on_step_end.return_value = StepResult(stats=stats)
+    runner.scheduler.schedule()
+    reported = scheduler.get_stats()
+    assert list(scheduler.take_events()) == []
+
+    assert reported is not None
+    assert reported.reduce().get(_ConnectorMetricName.ALLOCATION_FAILURE) == 1
+    assert runner.manager.on_step_end.call_count == 2
 
 
 def test_scheduler_reports_lookup_async_delay_on_resolve(request_runner):
@@ -3139,7 +3294,6 @@ def test_max_offload_tokens_zero_does_not_record_pending_lookups(request_runner)
         async_scheduling=False,
     )
     runner.manager.lookup.return_value = LookupResult.RETRY
-    runner.manager.take_events.return_value = []
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output(keys)
     )
@@ -3172,13 +3326,8 @@ def test_abort_before_hit_uses_placeholder_then_later_hit_heals_removal(
         blocks_per_chunk=2,
     )
     raw_events: list[OffloadingEvent] = []
-
-    def take_raw_events():
-        yield from raw_events
-        raw_events.clear()
-
+    _report_raw_events(runner.manager, raw_events)
     runner.manager.lookup.return_value = LookupResult.RETRY
-    runner.manager.take_events.side_effect = take_raw_events
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
     )
@@ -3255,12 +3404,8 @@ def test_promotion_hit_precedes_stored_event_translation(
         raw_events.append(OffloadingEvent(keys=[key], medium=Medium.CPU, removed=False))
         return LookupResult.HIT
 
-    def take_raw_events():
-        yield from raw_events
-        raw_events.clear()
-
     runner.manager.lookup.side_effect = lookup
-    runner.manager.take_events.side_effect = take_raw_events
+    _report_raw_events(runner.manager, raw_events)
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
         generate_store_output([])
     )
@@ -3577,7 +3722,11 @@ def test_req_context_counts_live_until_request_finished(registered):
         num_tokens=80,
     )
     request = RequestStub(
-        request_id="req", kv_transfer_params=None, kv_hints=None, **counts
+        request_id="req",
+        kv_transfer_params=None,
+        kv_hints=None,
+        session_id=None,
+        **counts,
     )
     request_ref = weakref.ref(request)
     scheduler = object.__new__(OffloadingConnectorScheduler)
@@ -5188,7 +5337,7 @@ def test_async_load_fences_block_writes(
     spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
     if layout == "gdn-mtp":
         config.cache_config.prefix_match_unit = 4
-        config.cache_config.prefix_cache_retention_interval = 4
+        config.cache_config.prefix_cache_retention_interval = None
         set_mtp_config(config)
         spec = replace(spec, dtype=torch.bfloat16)
         other_group = make_kv_cache_group(
@@ -5222,7 +5371,7 @@ def test_async_load_fences_block_writes(
     )
     if layout == "gdn-mtp":
         cache.cache_hit_alignment_tokens = 4
-        cache.prefix_cache_retention_interval = 4
+        cache.prefix_cache_retention_interval = None
     assert cache.needs_kv_cache_zeroing == (layout != "swa")
     scheduler = create_scheduler(config, kv_cache_config=cache, hash_block_size=4)
     request.addfinalizer(scheduler.shutdown)
@@ -5767,6 +5916,114 @@ def test_offload_prompt_only(request_runner, async_scheduling: bool):
         for key in call.args[0]
     }
     assert len(offered_keys) == num_prompt_blocks
+
+
+class _IndexCountingList(list):
+    def __init__(self, items):
+        super().__init__(items)
+        self.num_index_reads = 0
+
+    def __getitem__(self, idx):
+        if isinstance(idx, int):
+            self.num_index_reads += 1
+        return super().__getitem__(idx)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_stale_block_scan_stops_at_offload_token_limit(
+    request_runner, async_scheduling: bool
+):
+    """With offload_prompt_only, no decode block is ever stored, so the stale
+    sliding-window block scan must not re-read a decoding request's decode
+    blocks on every step, which costs reads quadratic in its decode length.
+    """
+    block_size = 4
+    num_prompt_blocks = 3
+    num_decode_blocks = 64
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=200,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            ),
+        ],
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+    block_ids: list[_IndexCountingList] = []
+
+    def count_block_id_reads() -> None:
+        if block_ids:
+            return
+        (req_status,) = runner.connector_scheduler._req_status.values()
+        (group_state,) = req_status.group_states
+        group_state.block_ids = _IndexCountingList(group_state.block_ids)
+        block_ids.append(group_state.block_ids)
+
+    runner.new_request(token_ids=[0] * block_size * num_prompt_blocks)
+    runner.run(
+        decoded_tokens=[0] * block_size * num_decode_blocks,
+        expected_stored=(0, 1, 2),
+        post_step_fn=count_block_id_reads,
+    )
+
+    assert block_ids[0].num_index_reads < num_decode_blocks
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_aborted_session_update_stores_no_reallocated_block(
+    request_runner, async_scheduling: bool
+):
+    """A streaming update raises a session's offload_prompt_only limit over its
+    last turn's decode. Aborted before it is scheduled again, the session
+    stores from those positions, so none of them may still name a
+    sliding-window block that was freed and reallocated during the decode.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=8,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            ),
+        ],
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+
+    runner.new_request(token_ids=[0] * 3 * block_size, req_id="s", resumable=True)
+    runner.run(decoded_tokens=[0] * block_size, expected_stored=(0, 1, 2))
+    # The 7 usable GPU blocks are reallocated while the window slides.
+    runner.run(decoded_tokens=[0] * 15 * block_size + [EOS_TOKEN_ID])
+
+    runner.new_request(token_ids=[1] * block_size, req_id="s", resumable=True)
+    runner.scheduler.finish_requests(("s",), RequestStatus.FINISHED_ABORTED)
+    # Only blocks the session holds, or freed and never reallocated, are
+    # stored. Async scheduling also reallocates block 12.
+    first_kept = 13 if async_scheduling else 12
+    runner.run(decoded_tokens=[], expected_stored=tuple(range(first_kept, 19)))
 
 
 def _make_access_mode_scheduler(
@@ -7756,7 +8013,7 @@ def _make_lookahead_hybrid_engine(lookahead=1):
     )
     config.scheduler_config.async_scheduling = False
     config.cache_config.prefix_match_unit = 4
-    config.cache_config.prefix_cache_retention_interval = 16
+    config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.enable_prefix_caching = True
     set_mtp_config(config, lookahead)
     caches = make_kv_cache_config(
@@ -7766,7 +8023,7 @@ def _make_lookahead_hybrid_engine(lookahead=1):
         num_blocks=32,
     )
     caches.cache_hit_alignment_tokens = 4
-    caches.prefix_cache_retention_interval = 16
+    caches.prefix_cache_retention_interval = None
     group = caches.kv_cache_groups[1]
     group.manager_config = group.manager_config.replace_params(
         num_speculative_blocks=1, num_prefill_checkpoint_blocks=1

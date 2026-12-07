@@ -21,7 +21,6 @@ from transformers import (
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -54,9 +53,6 @@ from .utils import (
     maybe_prefix,
 )
 
-logger = init_logger(__name__)
-
-IMAGE_TOKEN_INDEX = -200
 DEFAULT_IMAGE_TOKEN = "<image>"
 
 # The HF processor replaces "<image>" with IMAGE_TOKEN_INDEX (-200) in input_ids.

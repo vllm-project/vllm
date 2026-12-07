@@ -22,6 +22,7 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -54,6 +55,8 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
 )
+
+logger = init_logger(__name__)
 
 
 def _remap_ignored_layers(
@@ -150,7 +153,7 @@ def _make_draft_vllm_config(
                 "quantized_layers",
                 _remap_quantized_layers(quantized_layers, mtp_start_layer_idx),
             )
-        if draft_quant_config.get_name() == "quark":
+        if draft_quant_config.get_name() in ("quark", "compressed-tensors"):
             draft_quant_config.apply_vllm_mapper(
                 WeightsMapper(
                     orig_to_new_prefix={
@@ -189,6 +192,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         config: Qwen4ExpTextConfig = model_config.hf_text_config
 
         self.config = config
+        # --monokernel full mode: the drafter's steps as launches (MonoDraft), built
+        # at the first eager forward after load; False once refused
+        kc = getattr(vllm_config, "kernel_config", None)
+        self.mono = None if getattr(kc, "monokernel", False) else False
+        self._vllm_config = vllm_config
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
         self.vocab_size = config.vocab_size
@@ -252,7 +260,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
             hidden_size=config.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=torch.get_default_dtype(),
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -422,6 +430,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
+                quant_config=self.quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
 
@@ -476,3 +485,38 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
 
 
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
+
+
+_compiled_call = Qwen4ExpMTP.__call__
+
+
+def _mono_call(self, *args, **kwargs):
+    """--monokernel: a planned draft step runs the launches; every other step the
+    (compiled) drafter."""
+    pred = self.model
+    if pred.mono is False:
+        return _compiled_call(self, *args, **kwargs)
+    if pred.mono is None:
+        if torch.cuda.is_current_stream_capturing():
+            return _compiled_call(self, *args, **kwargs)
+        from .specialized_decode import runtime
+
+        pred.mono = False
+        try:
+            pred.mono = runtime.MonoDraft(pred, pred._vllm_config)
+        except ValueError as e:
+            logger.warning("%s; the drafter runs unfused", e)
+        if pred.mono is False:
+            return _compiled_call(self, *args, **kwargs)
+    names = ("input_ids", "positions", "hidden_states", "intermediate_tensors")
+    a = dict(zip(names, args)) | kwargs
+    if a.get("intermediate_tensors") is None and a.get("inputs_embeds") is None:
+        step = pred.mono.plan(
+            a["positions"], a.get("input_ids"), a.get("hidden_states")
+        )
+        if step is not None:
+            return pred.mono.forward(step, a["hidden_states"])
+    return _compiled_call(self, *args, **kwargs)
+
+
+Qwen4ExpMTP.__call__ = _mono_call
