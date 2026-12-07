@@ -1906,8 +1906,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
+            # One more block for the retained latest prompt checkpoint.
             return (
-                2
+                3
                 + decode_hold
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
@@ -1959,6 +1960,11 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Per running request, `(num_tokens, block)` of its latest reusable
+        # prompt checkpoint, on which it holds one extra reference so that the
+        # checkpoint outlives the request's own reference until it is
+        # superseded or the request is freed.
+        self._retained_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2003,6 +2009,10 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_hit[request_id] = get_block_hash(
                 new_computed_blocks[-1].block_hash
             )
+            if self.prefix_caching:
+                self._retain_table_checkpoint(
+                    request_id, len(self.req_to_blocks[request_id]) - 1
+                )
 
     @classmethod
     def find_longest_cache_hit(
@@ -2532,6 +2542,11 @@ class MambaManager(SingleTypeKVCacheManager):
         """Drain pending detached prefill checkpoints for this step."""
         pending = self._pending_prefill_checkpoints
         self._pending_prefill_checkpoints = {}
+        # Drained checkpoints run with this step, so they become retainable
+        # now; an un-drained one may still be rolled back.
+        for request_id, (_, block) in pending.items():
+            if block.block_hash_num_tokens is not None:
+                self._retain_checkpoint(request_id, block)
         return pending
 
     def estimate_cached_tokens(self, request_id: str) -> int:
@@ -2573,6 +2588,12 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        # The retained checkpoint's extra reference goes back with the
+        # request's blocks, under the same fence. It goes first: it is an
+        # earlier state than the remaining table blocks, so the reverse-order
+        # free releases it last.
+        retained = self._retained_checkpoints.pop(request_id, None)
+        retained_blocks = [] if retained is None else [retained[1]]
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
@@ -2599,7 +2620,7 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        return retained_blocks + super().pop_blocks_for_free(request_id)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -2615,6 +2636,29 @@ class MambaManager(SingleTypeKVCacheManager):
         self._pending_boundary_state_offloads.append(
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
         )
+
+    def _retain_checkpoint(self, request_id: str, block: KVCacheBlock) -> None:
+        """Take an extra reference on `block`, a cached prompt checkpoint of
+        the request, and drop the one on the checkpoint it supersedes. The
+        request's own references are retired as usual; only the last of all
+        references returns the block to the pool, so no fence is needed."""
+        num_tokens = block.block_hash_num_tokens
+        assert num_tokens is not None
+        retained = self._retained_checkpoints.get(request_id)
+        if retained is not None and retained[0] >= num_tokens:
+            return
+        self.block_pool.touch([block])
+        self._retained_checkpoints[request_id] = (num_tokens, block)
+        if retained is not None:
+            self.block_pool.free_blocks([retained[1]])
+
+    def _retain_table_checkpoint(self, request_id: str, block_idx: int) -> None:
+        """Retain table slot `block_idx` if it is cached at its own block end.
+        A sub-block partial tail is the running state; a CoW later moves its
+        cache entry to a copy, so it is not a durable checkpoint."""
+        block = self.req_to_blocks[request_id][block_idx]
+        if block.block_hash_num_tokens == (block_idx + 1) * self.block_size:
+            self._retain_checkpoint(request_id, block)
 
     def cache_blocks(
         self,
@@ -2650,6 +2694,20 @@ class MambaManager(SingleTypeKVCacheManager):
                     self._record_cached_boundary(request.request_id, block)
                 else:
                     self.cached_blocks_this_step.add(block.block_hash)
+        if self.prefix_caching:
+            # Retain the newest prompt state this step cached in the table.
+            blocks = self.req_to_blocks[request.request_id]
+            num_prompt_blocks = min(num_tokens, request.num_prompt_tokens) // (
+                self.block_size
+            )
+            for idx in range(
+                min(num_prompt_blocks, len(blocks)) - 1,
+                num_cached_blocks_before - 1,
+                -1,
+            ):
+                if blocks[idx].block_hash is not None:
+                    self._retain_table_checkpoint(request.request_id, idx)
+                    break
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
