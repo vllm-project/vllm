@@ -46,11 +46,8 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-<<<<<<< HEAD
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
-=======
 from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
->>>>>>> 46f5311bb3 (feat: opt-in KV load/recompute policy with dual-threshold window)
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
