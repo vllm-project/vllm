@@ -1273,101 +1273,95 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
         self.act = get_act_fn("gelu_pytorch_tanh")
         self.linear_2 = nn.Linear(inter_4x, self.embed_dim, bias=True)
 
-    def _apply_window_attention(
-        self,
-        valid_states: torch.Tensor,
-        H: int,
-        W: int,
-    ) -> torch.Tensor:
-        D = valid_states.shape[-1]
-        wh, ww = self.window_kernel_size
-        nh, nw = H // wh, W // ww
-        num_windows = nh * nw
-
-        x = valid_states.view(H, W, D)
-        x = x.view(nh, wh, nw, ww, D).permute(0, 2, 1, 3, 4).contiguous()
-        x = x.view(num_windows, wh * ww, D)
-
-        x = self.self_attn(x)
-
-        x = x.view(nh, nw, wh, ww, D).permute(0, 2, 1, 3, 4).contiguous()
-        return x.view(H * W, D)
-
-    def _apply_mlp_downsample(
-        self,
-        valid_states: torch.Tensor,
-        H: int,
-        W: int,
-    ) -> torch.Tensor:
-        D = valid_states.shape[-1]
-        wh, ww = self.window_kernel_size
-        nh, nw = H // wh, W // ww
-
-        x = valid_states.view(H, W, D)
-        x = x.view(nh, wh, nw, ww, D).permute(0, 2, 1, 3, 4).contiguous()
-
-        residual = x.reshape(nh * nw, wh * ww, D).mean(dim=1)
-        x = x.reshape(nh * nw, wh * ww * D)
-
-        x = self.pre_norm(x)
-        x = self.linear_1(x)
-        x = self.act(x)
-        x = self.linear_2(x)
-        return x + residual
-
     def forward(
         self,
         hidden_states: torch.Tensor,
         tgt_sizes: torch.Tensor,
         attention_mask: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        B, _L, D = hidden_states.shape
+        batch_size, _seq_len, embed_dim = hidden_states.shape
         device = hidden_states.device
         dtype = hidden_states.dtype
+        wh, ww = self.window_kernel_size
+        win_area = wh * ww
 
-        all_merged = []
-        new_tgt_sizes = torch.zeros_like(tgt_sizes)
+        sizes = [(int(h), int(w)) for h, w in tgt_sizes.tolist()]
+        if not sizes:
+            return hidden_states[:, :0, :], tgt_sizes.clone(), attention_mask
 
-        for b in range(B):
-            H, W = tgt_sizes[b].tolist()
-            hs = hidden_states[b, : H * W, :]
-
-            residual = hs
-            hs = self.layer_norm1(hs)
-            hs = residual + self._apply_window_attention(hs, H, W)
-
-            wh, ww = self.window_kernel_size
-            new_H, new_W = H // wh, W // ww
-            all_merged.append(self._apply_mlp_downsample(hs, H, W))
-            new_tgt_sizes[b] = torch.tensor(
-                [new_H, new_W],
-                device=tgt_sizes.device,
-                dtype=tgt_sizes.dtype,
-            )
-
-        new_num_patches = new_tgt_sizes[:, 0] * new_tgt_sizes[:, 1]
-        new_max_patches = int(new_num_patches.max().item())
-        new_hidden = torch.zeros(
-            B,
-            new_max_patches,
-            D,
-            device=device,
-            dtype=dtype,
+        new_sizes = [(h // wh, w // ww) for h, w in sizes]
+        new_tgt_sizes = torch.tensor(
+            new_sizes, device=tgt_sizes.device, dtype=tgt_sizes.dtype
         )
-        for b, merged in enumerate(all_merged):
-            new_hidden[b, : merged.shape[0], :] = merged
+        win_counts = [nh * nw for nh, nw in new_sizes]
+        new_max_patches = max(win_counts)
+
+        # Partition all valid tokens into (total_windows, wh * ww, D) once so
+        # window attention and MLP downsampling both run in a single batched
+        # pass without unpermuting and repermuting between stages.
+        uniform = all(s == sizes[0] for s in sizes)
+        if uniform:
+            h, w = sizes[0]
+            nh, nw = new_sizes[0]
+            windows = (
+                hidden_states[:, : h * w, :]
+                .reshape(batch_size, nh, wh, nw, ww, embed_dim)
+                .permute(0, 1, 3, 2, 4, 5)
+                .reshape(batch_size * nh * nw, win_area, embed_dim)
+            )
+        else:
+            window_chunks = [
+                hidden_states[b, : h * w, :]
+                .reshape(nh, wh, nw, ww, embed_dim)
+                .permute(0, 2, 1, 3, 4)
+                .reshape(nh * nw, win_area, embed_dim)
+                for b, ((h, w), (nh, nw)) in enumerate(zip(sizes, new_sizes))
+            ]
+            windows = torch.cat(window_chunks, dim=0)
+
+        # 1. Batched window self-attention (chunked if total_windows is very
+        # large to stay within CUDA attention grid limits).
+        normed = self.layer_norm1(windows)
+        max_attn_windows = 32768
+        if windows.shape[0] <= max_attn_windows:
+            attn_out = self.self_attn(normed)
+        else:
+            attn_out = torch.cat(
+                [
+                    self.self_attn(normed[i : i + max_attn_windows])
+                    for i in range(0, windows.shape[0], max_attn_windows)
+                ],
+                dim=0,
+            )
+        windows = windows + attn_out
+
+        # 2. Batched MLP spatial downsampling directly on window-grouped tokens.
+        residual = windows.mean(dim=1)
+        x = windows.reshape(-1, win_area * embed_dim)
+        x = self.pre_norm(x)
+        x = self.linear_1(x)
+        x = self.act(x)
+        x = self.linear_2(x)
+        merged = x + residual
+
+        if uniform:
+            new_hidden = merged.reshape(batch_size, new_max_patches, embed_dim)
+        else:
+            new_hidden = torch.zeros(
+                batch_size, new_max_patches, embed_dim, device=device, dtype=dtype
+            )
+            offset = 0
+            for b, count in enumerate(win_counts):
+                new_hidden[b, :count, :] = merged[offset : offset + count]
+                offset += count
 
         # Build new attention mask after spatial downsampling
         new_attention_mask: torch.Tensor | None = None
         if attention_mask is not None:
-            mask = torch.zeros(
-                B,
-                new_max_patches,
-                dtype=torch.bool,
-                device=device,
+            new_num_patches = torch.tensor(win_counts, device=device, dtype=torch.long)
+            mask = (
+                torch.arange(new_max_patches, device=device) < new_num_patches[:, None]
             )
-            for b in range(B):
-                mask[b, : int(new_num_patches[b].item())] = True
             min_val = torch.finfo(dtype).min
             new_attention_mask = (~mask).to(dtype=dtype) * min_val
             new_attention_mask = new_attention_mask[:, None, None, :]
@@ -1434,34 +1428,43 @@ class MiniCPMV4_6Merger(nn.Module):
 
         """
         m1, m2 = self.merge_kernel_size
-        results = []
+        sizes = [(int(h), int(w)) for h, w in tgt_sizes.tolist()]
+        batch_size = len(sizes)
+        if batch_size == 0:
+            return []
 
-        for b in range(len(tgt_sizes)):
-            h, w = tgt_sizes[b].tolist()
-            n_patches = h * w
-            hs = hidden_states[b, :n_patches, :]
+        uniform = all(s == sizes[0] for s in sizes)
+        if uniform:
+            cur_h, cur_w = sizes[0]
+            x = hidden_states[:, : cur_h * cur_w, :]
+            for mlp in self.mlp:
+                cur_h, cur_w = cur_h // m1, cur_w // m2
+                x = (
+                    x.reshape(batch_size, cur_h, m1, cur_w, m2, -1)
+                    .permute(0, 1, 3, 2, 4, 5)
+                    .reshape(batch_size * cur_h * cur_w, m1 * m2 * x.shape[-1])
+                )
+                x = mlp(x)
+            return list(x.reshape(batch_size, cur_h * cur_w, -1).unbind(0))
 
-            hs = hs.reshape(h // m1, m1, w // m2, m2, -1)
-            hs = hs.permute(0, 2, 1, 3, 4).reshape(
-                (h // m1) * (w // m2),
-                m1 * m2 * hs.shape[-1],
-            )
-            hs = self.mlp[0](hs)
+        # Heterogeneous slice shapes: pack valid tokens across all slices so
+        # each downsample MLP runs as a single batched GEMM instead of B calls.
+        cur_sizes = sizes
+        chunks = [hidden_states[b, : h * w, :] for b, (h, w) in enumerate(cur_sizes)]
+        for mlp in self.mlp:
+            next_sizes = [(h // m1, w // m2) for h, w in cur_sizes]
+            grouped = [
+                chunk.reshape(nh, m1, nw, m2, -1)
+                .permute(0, 2, 1, 3, 4)
+                .reshape(nh * nw, m1 * m2 * chunk.shape[-1])
+                for chunk, (nh, nw) in zip(chunks, next_sizes)
+            ]
+            out = mlp(torch.cat(grouped, dim=0))
+            counts = [nh * nw for nh, nw in next_sizes]
+            chunks = list(out.split(counts, dim=0))
+            cur_sizes = next_sizes
 
-            if self.times > 1:
-                cur_h, cur_w = h // m1, w // m2
-                for t in range(1, self.times):
-                    cur_h, cur_w = cur_h // m1, cur_w // m2
-                    hs = hs.reshape(cur_h, m1, cur_w, m2, -1)
-                    hs = hs.permute(0, 2, 1, 3, 4).reshape(
-                        cur_h * cur_w,
-                        m1 * m2 * hs.shape[-1],
-                    )
-                    hs = self.mlp[t](hs)
-
-            results.append(hs)
-
-        return results
+        return chunks
 
 
 @MULTIMODAL_REGISTRY.register_processor(
