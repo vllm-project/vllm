@@ -16,6 +16,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
@@ -572,6 +573,24 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
+        tracked_experts = []
+        if model_config.quantization is None and self.enable_weights_track is not False:
+            tracked_experts = [
+                module
+                for module in model.modules()
+                if isinstance(module, RoutedExperts)
+            ]
+        for module in tracked_experts:
+            module.begin_checkpoint_shard_tracking()
+        try:
+            self._load_and_check_weights(model, model_config)
+        finally:
+            for module in tracked_experts:
+                module.end_checkpoint_shard_tracking()
+
+    def _load_and_check_weights(
+        self, model: nn.Module, model_config: ModelConfig
+    ) -> None:
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 
         self.counter_after_loading_weights = time.perf_counter()
@@ -606,6 +625,11 @@ class DefaultModelLoader(BaseModelLoader):
                 if isinstance(module, StackedColumnParallelLinear):
                     weights_to_load.update(
                         f"{name}.{shard_id}" for shard_id in module.pop_missing_shards()
+                    )
+                if isinstance(module, RoutedExperts):
+                    prefix = f"{name}." if name else ""
+                    weights_to_load.update(
+                        prefix + shard for shard in module.missing_checkpoint_shards()
                     )
                 # ignore online quantization scales
                 quant_method = getattr(module, "quant_method", None)
