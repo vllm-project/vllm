@@ -172,12 +172,14 @@ def test_simulated_bias_buffer_is_not_overwritten(
     experts = root.experts.routed_experts
     simulated_bias = experts.e_score_correction_bias
     assert "e_score_correction_bias" in experts._non_persistent_buffers_set
-    if not convert_dtype:
+    if convert_dtype:
+        assert simulated_bias.dtype == torch.float64
+    else:
         assert isinstance(simulated_bias, torch.nn.Buffer)
     torch.testing.assert_close(
-        simulated_bias.cpu(), torch.zeros_like(simulated_bias), rtol=0, atol=0
+        simulated_bias, torch.zeros_like(simulated_bias), rtol=0, atol=0
     )
-    torch.testing.assert_close(bias.cpu(), torch.zeros(4), rtol=0, atol=0)
+    torch.testing.assert_close(bias, torch.zeros_like(bias), rtol=0, atol=0)
     assert "experts.routed_experts.e_score_correction_bias" in loaded
     DefaultModelLoader(LoadConfig()).track_weights_loading(root, loaded)
 
