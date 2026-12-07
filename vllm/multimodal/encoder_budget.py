@@ -202,8 +202,6 @@ class MultiModalBudget:
 
         if modality is None:
             modality = self.get_modality_with_max_tokens()
-        if max_items_per_batch is None:
-            max_items_per_batch = self.mm_max_items_per_batch[modality]
 
         num_profile_items = max(self.mm_max_items_per_batch[modality], 1)
         # Don't use `max_items_per_batch` here to avoid redundant computation
@@ -215,6 +213,16 @@ class MultiModalBudget:
             ),
         )
         dummy_mm_item = dummy_mm_inputs["mm_kwargs"][modality][0]
+        if max_items_per_batch is None:
+            num_embeds = sum(
+                p.get_num_embeds()
+                for p in dummy_mm_inputs["mm_placeholders"].get(modality, ())
+            )
+            max_items_per_batch = (
+                self._get_max_items(modality, num_embeds)[1]
+                if num_embeds
+                else self.mm_max_items_per_batch[modality]
+            )
 
         # We use the cache so that the item is saved to the cache,
         # but not read from the cache
