@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import heapq
+import itertools
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from enum import Enum
+from typing import Any
 
 from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request
@@ -262,3 +264,39 @@ def create_request_queue(
     else:
         raise ValueError(f"Unknown scheduling policy: {policy}")
     return queue if tally is None else TalliedRequestQueue(queue, tally)
+
+
+def sort_among_slots(
+    requests: list[Request], key: Callable[[Request], Any]
+) -> list[Request] | None:
+    """Stably sort the requests whose `key` is not None among the positions
+    they hold; the others keep theirs, so nothing moves past them.
+
+    Returns the new order, or None if it is unchanged.
+    """
+    keyed = [(i, k) for i, r in enumerate(requests) if (k := key(r)) is not None]
+    if len(keyed) < 2:
+        return None
+    slots = [i for i, _ in keyed]
+    order = [i for i, _ in sorted(keyed, key=lambda item: item[1])]
+    if order == slots:
+        return None
+    reordered = list(requests)
+    for slot, source in zip(slots, order):
+        reordered[slot] = requests[source]
+    return reordered
+
+
+def sort_queue_head(
+    queue: RequestQueue, window: int | None, key: Callable[[Request], Any]
+) -> None:
+    """`sort_among_slots` applied to the first `window` requests (all if None)
+    of a FCFS-ordered queue."""
+    head = list(queue if window is None else itertools.islice(queue, window))
+    reordered = sort_among_slots(head, key)
+    if reordered is None:
+        return
+    # One pass to drop the whole head, then re-insert it in the new order;
+    # removing each request individually would be quadratic.
+    queue.remove_requests(head)
+    queue.prepend_requests(reversed(reordered))
