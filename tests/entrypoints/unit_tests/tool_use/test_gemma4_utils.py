@@ -80,6 +80,19 @@ def test_parse_fallback_skips_unclosed_call_and_continues():
     assert parse_tool_calls(text) == [{"name": "ok", "arguments": {"x": "42"}}]
 
 
+def test_parse_fallback_unclosed_call_ignores_quoted_inner_call():
+    # Outer `}` of `write` is missing, so `call:ping{}` is inside `<|"|>...<|"|>`
+    # and must not be extracted; a subsequent unquoted `call:ok{}` is recovered.
+    only_unclosed = 'call:write{text:<|"|>example call:ping{}<|"|>'
+    assert parse_tool_calls(only_unclosed) == []
+
+    with_trailing_valid = 'call:write{text:<|"|>example call:ping{}<|"|> call:ok{}'
+    assert parse_tool_calls(with_trailing_valid) == [{"name": "ok", "arguments": {}}]
+
+    unclosed_quote = 'call:write{text:<|"|>example call:ping{}'
+    assert parse_tool_calls(unclosed_quote) == []
+
+
 def test_parse_fallback_truncated_mid_call_returns_empty():
     assert parse_tool_calls("call:f{a:{b:1},c:2") == []
 
