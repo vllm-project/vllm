@@ -66,6 +66,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import re
 import subprocess
@@ -516,6 +517,29 @@ def _spec_ok(s, val):
     return True
 
 
+def _normalize_extract_value(spec, value):
+    """Normalize only canonical numeric strings that fail their original spec."""
+    if not spec or not isinstance(value, str) or _spec_ok(spec, value):
+        return value
+    kind = spec.get("type")
+    integer = r"(?:0|-[1-9][0-9]*|[1-9][0-9]*)"
+    if kind == "integer" and re.fullmatch(integer, value):
+        try:
+            return int(value)
+        except ValueError:
+            return value
+    if kind == "number" and re.fullmatch(
+            rf"(?:{integer}|-?(?:0|[1-9][0-9]*)\.[0-9]+)", value):
+        try:
+            result = float(value) if "." in value else int(value)
+            if isinstance(result, float) and not math.isfinite(result):
+                return value
+            return result
+        except ValueError:
+            return value
+    return value
+
+
 _SEP_MILLIERS = "    "  # espace, insécable, fine insécable, fine
 
 
@@ -644,9 +668,16 @@ def build_contract(t):
             extra = [k for k in obj if k not in fields]
             if missing or extra:
                 return False, f"clés manquantes {missing}, en trop {extra}"
+            # Une chaîne numérique canonique (#705 point 5) suit la règle des
+            # Nombres, pas celle des chaînes : une source écrite « 1 250 » est
+            # souvent rendue "1250". Le contrôle des chiffres, lui, lit la
+            # chaîne d'origine.
+            normalized = {f: _normalize_extract_value(contract["spec"].get(f), obj[f])
+                          for f in fields}
             if contract["verbatim"]:
                 bad = [k for k, v in obj.items()
-                       if isinstance(v, str) and str(v) not in data]
+                       if isinstance(v, str) and str(v) not in data
+                       and isinstance(normalized[k], str)]
                 if bad:
                     return False, f"valeurs non verbatim (reformulées): {bad}"
                 # Nombres (#694) : le verbatim ne couvrait que les chaînes, donc
@@ -663,7 +694,13 @@ def build_contract(t):
                     return False, ("valeurs numériques absentes des Données "
                                    f"(inventées ?): {inv}")
             if contract["spec"]:
-                bad = [f for f in fields if not _spec_ok(contract["spec"].get(f), obj[f])]
+                if contract["verbatim"]:
+                    inv = {f: obj[f] for f in fields
+                           if isinstance(obj[f], str) and not isinstance(normalized[f], str)
+                           and not _number_in_data(obj[f], data)}
+                    if inv:
+                        return False, f"valeurs numériques absentes des Données (inventées ?): {inv}"
+                bad = [f for f in fields if not _spec_ok(contract["spec"].get(f), normalized[f])]
                 if bad:
                     # la contrainte part dans le FEEDBACK, jamais dans le premier
                     # prompt : mesuré 04/12, une ligne de contraintes ajoutée au
@@ -1054,7 +1091,10 @@ def run_task(t):
         # une sortie de coordinateur (stage c, jamais préremplie).
         objs = rb.extract_json_objs((pre or "") + ans) or rb.extract_json_objs(ans)
         if objs:
-            ans = json.dumps(objs[0], ensure_ascii=False)
+            obj = objs[0]
+            obj = {f: _normalize_extract_value(contract["spec"].get(f), value)
+                   for f, value in obj.items()}
+            ans = json.dumps(obj, ensure_ascii=False)
     return {"ok": ok, "stage": stage, "answer": ans,
             "detail": detail + duo_trace + coord_note,
             "turns": turns, "dt_s": round(time.time() - t0, 2)}
