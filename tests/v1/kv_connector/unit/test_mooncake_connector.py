@@ -35,6 +35,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_utils,
     transfer_engine_registry,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.cache_layout import (
+    SeparateLayerCacheLayout,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     _SHARED_REGION_GROUP_ID,
     KVConnectorRole,
@@ -2832,6 +2835,47 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
             assert worker.kv_block_len_per_layer == [spec.page_size_bytes] * 2
             assert worker.registered_layer_names == list(kv_caches)
             assert worker.registered_layer_indices == [0, 1]
+
+
+def test_register_kv_caches_accepts_separate_layer_tensors():
+    """A layer split into separate tensors registers one region per tensor."""
+    spec = FullAttentionSpec(
+        block_size=maybe_update_block_size(16),
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    layer_names = [
+        "model.layers.0.self_attn",
+        "model.layers.1.self_attn",
+    ]
+    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, reg):
+        for layer_name in layer_names:
+            worker._layer_specs[layer_name] = spec
+        kv_caches = {}
+        expected_ptrs = []
+        for layer_name in layer_names:
+            k_cache = torch.zeros(
+                (2, spec.block_size, spec.num_kv_heads, spec.head_size),
+                dtype=spec.dtype,
+            )
+            v_cache = torch.zeros_like(k_cache)
+            kv_caches[layer_name] = (k_cache, v_cache)
+            expected_ptrs += [k_cache.data_ptr(), v_cache.data_ptr()]
+
+        with patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
+            "mooncake_connector.get_layer_cache_layout",
+            return_value=SeparateLayerCacheLayout(),
+        ):
+            worker.register_kv_caches(kv_caches)
+
+        reg.assert_called_once()
+        registered_ptrs, _ = reg.call_args[0]
+        assert registered_ptrs == expected_ptrs
+        assert worker.kv_caches_base_addr == expected_ptrs
+        component_bytes = spec.page_size_bytes // 2
+        assert worker.kv_block_len_per_layer == [component_bytes] * 4
 
 
 def test_register_noncontiguous_packed_allows_matching_pp():

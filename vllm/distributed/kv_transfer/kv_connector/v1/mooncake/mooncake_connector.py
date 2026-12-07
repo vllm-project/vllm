@@ -50,6 +50,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.cache_layout import (
+    get_layer_cache_layout,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     MooncakeBootstrapServer,
     RegisterWorkerPayload,
@@ -3428,7 +3431,13 @@ class MooncakeConnectorWorker:
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
 
-        for layer_name, cache in kv_caches.items():
+        layout = get_layer_cache_layout()
+        layer_tensors = (
+            (layer_name, cache)
+            for layer_name, layer_cache in kv_caches.items()
+            for cache in layout.iter_layer_tensors(layer_name, layer_cache)
+        )
+        for layer_name, cache in layer_tensors:
             layer_index = extract_layer_index(layer_name)
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
@@ -3442,6 +3451,7 @@ class MooncakeConnectorWorker:
             self._log_debug_cache_registration(layer_name, cache)
             group_index = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
             storage = cache.untyped_storage()
+            explicit_block_len = layout.block_length(layer_spec, cache)
             storage_addr = storage.data_ptr()
             host_group = self.kv_cache_config.transfer_groups[group_index].host_resident
             if not (skip_host and host_group) and storage_addr not in seen_storage_ptrs:
@@ -3562,7 +3572,9 @@ class MooncakeConnectorWorker:
                 block_len = region_cache.stride(0) * region_cache.element_size()
                 region_base_addresses.append(base_addr)
 
-                if isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
+                if explicit_block_len is not None:
+                    kv_block_len = explicit_block_len
+                elif isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
                     ratio = (
                         self._physical_blocks_for_group(
                             self.kv_cache_config.transfer_groups[group_index]
