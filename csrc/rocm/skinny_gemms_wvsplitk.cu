@@ -71,6 +71,14 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
 #define WVSPLITK_CFG(_THRDS, _WVPRGRP, _YTILE, _UNRL, _N) \
   WVSPLITK_CFG_AC(_THRDS, _WVPRGRP, _YTILE, _UNRL, _N, 8)
 
+// bf16 on gfx942 (no packed bf16 dot) takes YTILE 1:
+// - at 6-8 rows always: the YTILE 2/3/4 rows and UNRL 4 spill there (UNRL 4
+//   runs 3-5x slower than hipBLASLt), so they take UNRL 2;
+// - at 1-5 rows on LDS-resident activations and K >= 2048 weights of up to
+//   10240 rows, where a YTILE x UNRL sweep on MI300X found it up to 19% faster
+//   than the rows below (UNRL 4 up to 4 rows, UNRL 2 at 5). Single-row weights
+//   are mixed there (-27%..+6% across N, a few tenths of a us either way).
+//
 // bf16 at N=5 on wave64 spills at YTILE 3/4 on gfx90a/gfx942 (no packed bf16
 // dot there), so it stays at YTILE 2. gfx950 has the packed dot and takes
 // the generic rows. fp16 and wave32 do not spill.
@@ -80,7 +88,11 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
 #define WVSPLIT_TILE_GENERIC(_THRDS, _WVPRGRP, _sYT, __N)            \
   {                                                                  \
     bool fit_lds = (Kbp_in * N_in <= max_lds_len);                   \
-    if (_sYT <= 1)                                                   \
+    if (_THRDS == 64 && std::is_same_v<fptype, __hip_bfloat16> &&    \
+        on_gfx942() &&                                               \
+        (__N >= 6 || (fit_lds && K_in >= 2048 && M_in <= 10240)))    \
+      WVSPLITK_CFG(_THRDS, _WVPRGRP, 1, (__N <= 4) ? 4 : 2, __N)     \
+    else if (_sYT <= 1)                                              \
       WVSPLITK_CFG(_THRDS, _WVPRGRP, 1, 4, __N)                      \
     else if (__N == 5 && _THRDS == 64 &&                             \
              std::is_same_v<fptype, __hip_bfloat16> && !on_gfx950()) \
@@ -161,6 +173,17 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
         break;
       case 5:
         WVSPLIT_TILE(sYT, 5)
+        break;
+      // 6-8 rows: which archs and shapes reach them is decided by the
+      // Python dispatch (rocm_unquantized_gemm_impl).
+      case 6:
+        WVSPLIT_TILE(sYT, 6)
+        break;
+      case 7:
+        WVSPLIT_TILE(sYT, 7)
+        break;
+      case 8:
+        WVSPLIT_TILE(sYT, 8)
         break;
       default:
         throw std::runtime_error(

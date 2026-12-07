@@ -435,3 +435,44 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
     grids = [call.args[2] for call in wvsplitkrc_mock.call_args_list]
     assert grids == ([cu_count] if takes_wvsplitkrc else [])
     assert torch.equal(out, ref)
+
+
+def _on_gfx942() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
+
+
+@pytest.mark.skipif(not _on_gfx942(), reason="6-8 row routing is gfx942-only")
+@pytest.mark.parametrize(
+    "n,m,k,wvsplitk",
+    [
+        (6, 1024, 2048, True),
+        (8, 12288, 640, True),
+        (6, 9216, 2048, False),  # >= 8M weight elements
+        (8, 2048, 4096, False),
+        (8, 8192, 256, False),  # K < 512
+        (6, 2048, 6144, False),  # K * N past LDS
+    ],
+)
+def test_rocm_unquantized_gemm_gfx942_6to8_rows(n, m, k, wvsplitk):
+    """bf16 GEMMs of 6-8 rows take wvSplitK on gfx942 only inside the rule.
+
+    The dispatch output is compared bit for bit with both candidate kernels,
+    which differ on these inputs.
+    """
+    import vllm._custom_ops as ops
+    from vllm.utils.platform_utils import num_compute_units
+
+    torch.manual_seed(0)
+    x = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
+    weight = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
+
+    skinny = ops.wvSplitK(weight, x, num_compute_units(), None)
+    generic = torch.nn.functional.linear(x, weight)
+    assert not torch.equal(skinny, generic)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    assert torch.equal(out, skinny if wvsplitk else generic)

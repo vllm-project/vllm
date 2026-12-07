@@ -12,7 +12,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.rocm import (
     ROCmFP8ScaledMMLinearKernel,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import on_gfx950, on_mi3xx, on_rdna4
+from vllm.platforms.rocm import on_gfx942, on_gfx950, on_mi3xx, on_rdna4
 from vllm.utils.platform_utils import num_compute_units
 
 # Global per-test cleanup costs more than the tests themselves.
@@ -439,6 +439,45 @@ def test_rocm_wvsplitk_kernel(
     # Accumulation error in fp16 GEMM scales with sqrt(K)
     atol = torch.finfo(dtype).eps * math.sqrt(k)
     torch.testing.assert_close(out, ref_out, atol=atol, rtol=1e-2)
+
+
+# 6-8 rows on gfx942 (wave64, YTILE 1, UNRL 2), and the gfx942 bf16 YTILE 1 rows
+# at 1-5 rows. Covers decode shapes of a hybrid MoE trunk (K = 256..8192, odd M),
+# a marginal LDS fit (K * N = 32K), and the K-chunked variant (K * N > LDS).
+NKM_FACTORS_WVSPLITK_GFX942 = [
+    (6, 2048, 12288),
+    (7, 2048, 640),
+    (8, 2048, 9216),
+    (8, 4096, 2048),
+    (8, 8192, 272),
+    (6, 512, 2048),
+    (8, 256, 8192),
+    (7, 4096 + 16, 4096 + 1),
+    (8, 4096, 4096 + 1),
+    (8, 16384 * 2, 8192),
+    (1, 2048, 9216),
+    (3, 2048, 12288),
+    (5, 8192, 272),
+    (2, 2048, 16384),
+]
+
+
+@pytest.mark.parametrize("n,k,m", NKM_FACTORS_WVSPLITK_GFX942)
+@pytest.mark.parametrize(
+    "dtype,padded_a,padded_b,bias_mode,xnorm",
+    OPTIONS_WVSPLITK,
+)
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and on_gfx942()),
+    reason="the YTILE 1 and 6-8 row tiles are tuned for gfx942",
+)
+def test_rocm_wvsplitk_gfx942_kernel(
+    n, k, m, dtype, padded_a, padded_b, bias_mode, xnorm, seed
+):
+    test_rocm_wvsplitk_kernel(
+        n, k, m, dtype, padded_a, padded_b, bias_mode, xnorm, seed
+    )
 
 
 @pytest.mark.parametrize("n,k,m", NKM_FACTORS_WVSPLITK_CU_COUNT)

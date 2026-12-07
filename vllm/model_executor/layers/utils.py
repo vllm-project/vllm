@@ -477,6 +477,22 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+def wvsplitk_6to8_rows_ok(n: int, m: int, k: int, dtype: torch.dtype) -> bool:
+    """Route bf16 GEMMs of 6-8 rows on gfx942 to wvSplitK when they fit LDS.
+
+    On MI300X hipBLASLt jumps by up to 2x at 6 rows, while wvSplitK (YTILE 1)
+    grows slowly with rows: it beats hipBLASLt up to 8 rows on weights below
+    8M elements. Larger weights and K < 512 stay on hipBLASLt, which wins
+    there.
+    """
+    if not (6 <= n <= 8 and dtype == torch.bfloat16):
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    lds_elems = 32 * 1024  # 64 KiB of bf16
+    return on_gfx942() and k >= 512 and k * n <= lds_elems and m * k < 8 * 1024 * 1024
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -569,7 +585,7 @@ def rocm_unquantized_gemm_impl(
         and weight_ok_for_wvsplitk
         and (bias is None or bias.is_contiguous())
         and (m == 1 or m > 8)
-        and 0 < n <= 5
+        and (0 < n <= 5 or wvsplitk_6to8_rows_ok(n, m, k, x.dtype))
         and lmhead_skinny_guard_permits(weight, n)
     )
 

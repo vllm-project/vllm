@@ -144,6 +144,15 @@ inline bool on_gfx1150_class() {
   return result;
 }
 
+inline bool on_gfx942() {
+  static const bool result = [] {
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx942") != std::string::npos;
+  }();
+  return result;
+}
+
 inline bool on_gfx950() {
   static const bool result = [] {
     const auto* dprops = at::cuda::getCurrentDeviceProperties();
