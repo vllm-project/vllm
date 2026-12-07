@@ -520,6 +520,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )
         .unwrap();
         Self {
@@ -543,6 +544,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &tool_call_parser,
             &reasoning_parser,
+            &crate::builtin_registry(),
         )
         .unwrap();
         self
@@ -712,6 +714,7 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -769,6 +772,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("step5_vl multimodal info is registered");
@@ -1191,6 +1195,9 @@ fn generative_scoring_script(
                 received.push(decode_add_request(&recv_engine_message(dealer).await));
             }
             received.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+            // Like the engine, every row in the step has the step's widest
+            // width, padded with token 0 at -inf.
+            let width = label_logprobs.iter().map(Vec::len).max().unwrap_or(0);
             let outputs = received
                 .iter()
                 .zip(&label_logprobs)
@@ -1203,6 +1210,10 @@ fn generative_scoring_script(
                     // The sampled token first, then the requested ones.
                     let entries = std::iter::once((labels[0], logprobs[0]))
                         .chain(labels.iter().copied().zip(logprobs.iter().copied()))
+                        .chain(std::iter::repeat_n(
+                            (0, f32::NEG_INFINITY),
+                            width - logprobs.len(),
+                        ))
                         .map(|(token_id, logprob)| TokenLogprob {
                             token_id,
                             logprob,
@@ -1706,8 +1717,7 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
-        "/v1/messages/render",
+    const ROUTES: [&str; 3] = [
         "/v1/responses/render",
         "/v1/chat/completions/derender",
         "/v1/completions/derender",
@@ -2009,9 +2019,9 @@ fn add_lora_script(
     }
 }
 
-/// With scale-out enabled, the engine-backed server renders chat and
-/// completions with its own processors, so the engine's context window bounds
-/// the output budget; with scale-out disabled both routes answer 403.
+/// With scale-out enabled, the engine-backed server renders chat, completions
+/// and Messages with its own processors, so the engine's context window bounds
+/// the output budget; with scale-out disabled the routes answer 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn scale_out_render_routes_follow_scale_out_gate() {
@@ -2066,8 +2076,30 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "max_tokens");
 
+    let messages = json!({"model": "model", "messages": [{"role": "user", "content": "hello"}]});
+    let mut body = messages.clone();
+    body["max_tokens"] = json!(8);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["request_id"].as_str().unwrap().starts_with("chatcmpl-"),
+        "{json}"
+    );
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let mut body = messages;
+    body["max_tokens"] = json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_tokens");
+
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/messages/render",
+    ] {
         let response = disabled
             .clone()
             .call(
@@ -3232,11 +3264,12 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             files,
             "glm-test".into(),
             vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Glm5Next,
+                renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
                 language_model_only: true,
                 ..Default::default()
             },
             Arc::new(tokenizer.clone()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     );
