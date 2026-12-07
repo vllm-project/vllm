@@ -1584,17 +1584,22 @@ class AsyncLLM(EngineClient):
         while not staging_finished(await self.engine_core.staging_status_async()):
             await asyncio.sleep(_STAGING_POLL_INTERVAL_S)
 
-    async def start_weight_update(self) -> None:
-        """Start a new weight update."""
+    async def start_weight_update(self, weight_version: str | None = None) -> None:
+        """Start a new weight update. Repeating a start for this version does
+        nothing until the update receives a chunk."""
         # Check staging on all ranks first, so a failed stage raises before any
         # rank starts.
         await self._wait_for_staging()
-        await self.collective_rpc("start_weight_update")
+        kwargs = None if weight_version is None else {"weight_version": weight_version}
+        await self.collective_rpc("start_weight_update", kwargs=kwargs)
 
-    async def start_draft_weight_update(self) -> None:
+    async def start_draft_weight_update(
+        self, weight_version: str | None = None
+    ) -> None:
         """Start a new weight update targeting the speculative draft model."""
         await self._wait_for_staging()
-        await self.collective_rpc("start_draft_weight_update")
+        kwargs = None if weight_version is None else {"weight_version": weight_version}
+        await self.collective_rpc("start_draft_weight_update", kwargs=kwargs)
 
     async def update_weights(self, request: WeightTransferUpdateRequest) -> None:
         """Batched weight update for RL training.
