@@ -790,7 +790,7 @@ src/
 ├── config.rs                # Validated config, goodput/ramp-up parsing
 ├── benchmark.rs             # Core orchestrator (schedule, spawn, collect, verify, profile)
 ├── mm_processor.rs          # Offline mm preprocessing benchmark (mm-processor subcommand)
-├── multi_turn.rs            # Multi-turn conversation orchestrator (channel workers)
+├── multi_turn.rs            # One task per conversation with a shared limit on in-flight requests
 ├── compare.rs               # Result diff (--compare file_a.json file_b.json)
 ├── sweep.rs                 # Parameter sweep (--sweep-max-concurrency, --sweep-request-rate)
 ├── multi_run.rs             # Multi-run statistics (--num-runs N)
