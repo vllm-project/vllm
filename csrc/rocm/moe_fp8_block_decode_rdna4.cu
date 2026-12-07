@@ -9,12 +9,15 @@
 //               group). The gate and up rows are reduced with
 //               v_dot4_f32_fp8_fp8 against the FP8 activations that the
 //               modular kernel already quantized per 128 values, scaled by
-//               a_scale * w_scale per 128-wide block, and h = silu(gate) * up
-//               is written in fp32 (it is not re-quantized).
+//               a_scale * w_scale per 128-wide block. Like TritonExperts,
+//               gate and up are rounded to the output dtype and
+//               h = silu(gate) * up is kept in fp32.
 //   2. down:    one block per (token, 4 output columns), one wave per top-k
-//               slot. Weights are converted to fp32 and multiplied with the
-//               fp32 h. The slots are weighted and summed in LDS in slot
-//               order and the output is written once.
+//               slot. Each wave quantizes its slot's h to FP8 per 128 values
+//               as silu_and_mul_per_block_quant does and reduces it with
+//               v_dot4_f32_fp8_fp8 against w2. Each slot's output is weighted
+//               and rounded to the output dtype, and the slots are summed in
+//               LDS in slot order, as the Triton down GEMM and moe_sum do.
 //
 // Each row of w13 / w2 is read in 16-byte chunks. A row has C = K / 16 chunks;
 // LPR lanes (32, 16 or 8, the largest dividing C) share a row, so a wave
@@ -67,7 +70,8 @@ constexpr int kChunkBytes = 16;  // one 128-bit load
 [[maybe_unused]] constexpr int kChunksPerBlock = kBlock / kChunkBytes;
 constexpr int kMaxTopK = 16;  // one wave per slot
 constexpr int kGateUpWaves = 4;
-constexpr int kDownRows = 4;  // output columns per block
+constexpr int kDownRows = 4;       // output columns per block
+constexpr float kFp8Max = 448.0f;  // float8_e4m3fn
 
 typedef int u128 __attribute__((ext_vector_type(4)));
 
@@ -92,7 +96,7 @@ struct Routing {
 
 // grid (ceil(I / (kGateUpWaves * 32 / LPR)), M * top_k), block kGateUpWaves
 // waves. A wave covers 32 / LPR intermediate columns, LPR lanes per column.
-template <int LPR, int KI>
+template <typename T, int LPR, int KI>
 __global__ void __launch_bounds__(kGateUpWaves* kWave)
     moe_fp8_block_gate_up_kernel(const uint8_t* __restrict__ x,
                                  const float* __restrict__ x_scale,
@@ -155,8 +159,12 @@ __global__ void __launch_bounds__(kGateUpWaves* kWave)
       acc[part] += VLLM_SHFL_XOR_SYNC_WIDTH(acc[part], o, kWave);
   }
   const int col = (blockIdx.x * kGateUpWaves + wave) * kCols + col_in_wave;
-  if (sub == 0 && col < I)
-    h[(int64_t)ms * I + col] = acc[0] / (1.f + __expf(-acc[0])) * acc[1];
+  if (sub == 0 && col < I) {
+    const float g = static_cast<float>(static_cast<T>(acc[0]));
+    const float up = static_cast<float>(static_cast<T>(acc[1]));
+    const float sigmoid = 1.0f / (1.0f + expf(-g));
+    h[(int64_t)ms * I + col] = g * sigmoid * up;
+  }
 #else
   UNREACHABLE_CODE
 #endif
@@ -218,19 +226,43 @@ __global__ void __launch_bounds__(kMaxTopK* kWave)
         hv[4 * q + 2] = v.z;
         hv[4 * q + 3] = v.w;
       }
+      // silu_and_mul_per_block_quant: the 128 values of a block are the
+      // chunks of 8 consecutive lanes (LPR is a multiple of 8).
+      float amax = 0.f;
+  #pragma unroll
+      for (int q = 0; q < 16; ++q) amax = fmaxf(amax, fabsf(hv[q]));
+  #pragma unroll
+      for (int o = 1; o < kChunksPerBlock; o <<= 1)
+        amax = fmaxf(amax, VLLM_SHFL_XOR_SYNC_WIDTH(amax, o, kWave));
+      const float a_s = fmaxf(amax / kFp8Max, 1.0f / (kFp8Max * 512.0f));
+      // h / a_s rounded as the IEEE division (Markstein: the correctly
+      // rounded reciprocal, then one FMA correction of the quotient), and
+      // converted to FP8 by the hardware, round to nearest even like c10.
+      const float rcp = 1.0f / a_s;
+      int hq[4];
+  #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float v[4];
+  #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const float x = hv[4 * j + b];
+          const float q0 = x * rcp;
+          const float q = fmaf(fmaf(-q0, a_s, x), rcp, q0);
+          v[b] = fmaxf(-kFp8Max, fminf(q, kFp8Max));
+        }
+        int packed = __builtin_amdgcn_cvt_pk_fp8_f32(v[0], v[1], 0, false);
+        hq[j] = __builtin_amdgcn_cvt_pk_fp8_f32(v[2], v[3], packed, true);
+      }
   #pragma unroll
       for (int y = 0; y < YT; ++y) {
         const int n = min(nb + g * YT + y, K - 1);
         float d = 0.f;
   #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(w[y][i][j], false);
-          const auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(w[y][i][j], true);
-          d += lo[0] * hv[4 * j] + lo[1] * hv[4 * j + 1] +
-               hi[0] * hv[4 * j + 2] + hi[1] * hv[4 * j + 3];
-        }
-        acc[y] += d * w2_scale[((int64_t)e * (K / kBlock) + n / kBlock) * ib +
-                               c / kChunksPerBlock];
+        for (int j = 0; j < 4; ++j)
+          d = __builtin_amdgcn_dot4_f32_fp8_fp8(hq[j], w[y][i][j], d);
+        acc[y] += d * a_s *
+                  w2_scale[((int64_t)e * (K / kBlock) + n / kBlock) * ib +
+                           c / kChunksPerBlock];
       }
     }
   }
@@ -243,7 +275,8 @@ __global__ void __launch_bounds__(kMaxTopK* kWave)
   }
   if (sub == 0) {
   #pragma unroll
-    for (int y = 0; y < YT; ++y) part[s][g * YT + y] = acc[y] * weight;
+    for (int y = 0; y < YT; ++y)
+      part[s][g * YT + y] = static_cast<float>(static_cast<T>(acc[y] * weight));
   }
   __syncthreads();
 
@@ -312,7 +345,7 @@ void launch(at::Tensor& out, const at::Tensor& x, const at::Tensor& x_scale,
         constexpr int KI = decltype(ki)::value;
         constexpr int cols = kGateUpWaves * (kWave / LPR);
         const dim3 grid((I + cols - 1) / cols, M * top_k);
-        moe_fp8_block_gate_up_kernel<LPR, KI>
+        moe_fp8_block_gate_up_kernel<T, LPR, KI>
             <<<grid, kGateUpWaves * kWave, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(x.data_ptr()),
                 x_scale.data_ptr<float>(),
