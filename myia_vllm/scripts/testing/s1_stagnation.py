@@ -304,13 +304,14 @@ def shown(unit, room):
 
     def take(pid, text, limit):
         nonlocal used
-        if used + len(text) + len(pid) + 60 <= limit:          # 60: the passage's line and its share of a header
-            kept[pid], used = text, used + len(text) + len(pid) + 60
+        if used + len(text) + len(pid) + 60 > limit:          # 60: the passage's line and its share of a header
+            return False
+        kept[pid], used = text, used + len(text) + len(pid) + 60
+        return True
 
     for pid, text in allp:
-        if pid[0] not in "TB":
-            break
-        take(pid, text, room // 4)
+        if pid[0] not in "TB" or not take(pid, text, room // 4):
+            break                    # a head is a prefix: no passage of the body is shown after a gap
     tail = lambda letter: [p for p in allp if p[0][0] == letter][::-1]
     for pid, text in tail("C") + tail("R") + [p for p in tail("B") if p[0] not in kept]:
         take(pid, text, room)
