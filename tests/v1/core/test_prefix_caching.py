@@ -908,6 +908,38 @@ def test_hisparse_import_promotion_keeps_cached_prefixes():
     assert num_computed == num_tokens - HISPARSE_BLOCK_SIZE
 
 
+def test_hisparse_import_promotion_preserves_cached_blocks_in_open_slabs():
+    config = make_hisparse_kv_cache_config(64, 64)
+    config.slab_sharing = "shared"
+    for group in config.kv_cache_groups[1:]:
+        group.blocks_per_slab = 4
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+    )
+    n = 8 * HISPARSE_BLOCK_SIZE
+    imported = make_request("import", list(range(n + 1)), HISPARSE_BLOCK_SIZE, sha256)
+    assert allocate_external_prefix(manager, imported, n + 1) is not None
+
+    prefix = make_request("prefix", list(range(n, 2 * n)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, prefix, n) is not None
+    _publish_hisparse_pages(manager)
+    coordinator = get_hisparse_coordinator(manager)
+    pool = coordinator.gpu_pool
+    indexer = manager.get_blocks("prefix").blocks[1]
+    pool.touch(indexer[:1])
+    manager.free(prefix)
+    assert indexer[0].block_id // 4 in pool.free_blocks_by_slab
+    assert all(pool.get_cached_block(h, [1]) for h in prefix.block_hashes)
+
+    coordinator.finish_host_import("import", failed=False)
+    assert all(_resident_block_ids(manager, "import"))
+    assert all(pool.get_cached_block(h, [1]) for h in prefix.block_hashes)
+    pool.free_blocks(indexer[:1])
+
+
 def test_hisparse_aborted_promotion_keeps_pages_until_restored():
     """An abort cannot recycle GPU pages a queued promotion still writes."""
     manager = make_hisparse_kv_cache_manager(256, 16)
@@ -7717,7 +7749,7 @@ def test_slab_cached_slab_is_not_counted_as_uncached():
     manager.free(req_a)
 
     # Two never-used slabs come before the one whose blocks are cached.
-    assert manager.block_pool.get_num_uncached_free_blocks(limit=3) == 2
+    assert manager.slab_pool.get_num_uncached_free_slabs(limit=3) == 2
 
 
 def test_slab_admission_rejects_more_slabs_than_are_free():

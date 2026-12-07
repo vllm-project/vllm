@@ -555,7 +555,8 @@ class HiSparseCoordinator:
         self._adopt_pending_copies(request_id, state)
         if not self._can_read_from_host(request_id):
             if (
-                self.gpu_pool.get_num_free_blocks() >= self.transition_watermark
+                self.gpu_pool.slab_pool.get_num_free_slabs()
+                >= self.transition_watermark
                 and not self._fills_admission_window(request_id)
             ):
                 return
@@ -768,19 +769,18 @@ class HiSparseCoordinator:
             for page_idx, blocks in zip(candidates, zip(*columns))
             if all(block.is_null for block in blocks)
         ]
-        k = self.gpu_pool.blocks_per_slab
+        pool = self.gpu_pool
+        k = pool.blocks_per_slab
         spare_slabs = min(
-            self.gpu_pool.get_num_free_blocks() - self.transition_watermark,
-            self.gpu_pool.get_num_uncached_free_blocks(
+            pool.slab_pool.get_num_free_slabs() - self.transition_watermark,
+            pool.slab_pool.get_num_uncached_free_slabs(
                 cdiv(len(pages) * num_managers, k)
             ),
         )
         pages = pages[: max(spare_slabs, 0) * k // num_managers]
         if not pages:
             return []
-        blocks = self.gpu_pool._allocate_blocks(
-            len(pages) * num_managers, open_slabs=[]
-        )
+        blocks = pool._allocate_blocks(len(pages) * num_managers, open_slabs=[])
         for slot, manager in enumerate(self.resident_managers):
             adopted = manager.adopt_resident_pages(
                 request_id, pages, blocks[slot::num_managers]

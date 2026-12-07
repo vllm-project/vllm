@@ -257,28 +257,27 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
     ("source_alignment", "hot_alignment"),
     [(None, 576 * 2), (MultipleOf(64), 64 * 576 * 2), (MultipleOf(32), 32 * 576 * 2)],
 )
-def test_hisparse_packs_hot_layers_up_to_largest_device_page(
-    source_alignment, hot_alignment
+@pytest.mark.parametrize("num_indexers", [1, 2])
+def test_hisparse_packs_layers_with_equivalent_page_alignment(
+    source_alignment, hot_alignment, num_indexers, monkeypatch
 ):
-    """Hybrid models share the device pool with larger non-MLA pages; hot
-    layers must pack up to that page, not one group per index group, and
-    indexer blocks fill it. Hot blocks are whole rows apart unless the
-    attention kernel reads fixed pages."""
+    """Equivalent hot pages share a table regardless of which indexer supplies top-k."""
     mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
     specs: dict[str, KVCacheSpec] = {}
     for layer in range(2):
         specs[f"model.layers.{layer}.self_attn"] = MLAAttentionSpec(
             head_size=576,
             cache_role=SparseCacheRole.SPARSE,
-            is_index_group_leader=True,
-            block_stride_alignment=source_alignment,
+            is_index_group_leader=layer < num_indexers,
+            block_stride_alignment=source_alignment if layer == 0 else hot_alignment,
             **mla,
         )
-        specs[f"model.layers.{layer}.self_attn.indexer"] = MLAAttentionSpec(
-            head_size=128,
-            cache_role=SparseCacheRole.INDEXER,
-            **mla,
-        )
+        if layer < num_indexers:
+            specs[f"model.layers.{layer}.self_attn.indexer"] = MLAAttentionSpec(
+                head_size=128,
+                cache_role=SparseCacheRole.INDEXER,
+                **mla,
+            )
     specs["model.layers.2.self_attn"] = AttentionSpec(
         block_size=64, num_kv_heads=1, head_size=4096, dtype=torch.bfloat16
     )
@@ -287,6 +286,16 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     config.cache_config.kv_cache_layout = "BLHNC"
     config.model_config.hf_text_config.index_topk = 128
 
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"host_pool_gib": 1},
+    )
     groups = get_kv_cache_groups(
         config, {name: full_layer(spec) for name, spec in specs.items()}
     )
@@ -306,7 +315,19 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
             "dense": full_layer(spec),
         }
     )
-    assert indexer_group.blocks_per_slab == 32
+    assert indexer_group.blocks_per_slab == 64 // num_indexers
+    (resident_group,) = (g for g in groups if g.manager_cls is HiSparseResidentManager)
+    assert resident_group.blocks_per_slab == hot_groups[0].blocks_per_slab
+    cache = kv_cache_planning.get_kv_cache_config_from_groups(config, groups, 8)
+    resident, hot = (
+        next(t for t in cache.kv_cache_tensors if t.layers == group.layer_names)
+        for group in (resident_group, hot_groups[0])
+    )
+    assert (resident.offset, resident.layer_stride, resident.block_stride) == (
+        hot.offset,
+        hot.layer_stride,
+        hot.block_stride,
+    )
 
 
 @pytest.mark.parametrize(

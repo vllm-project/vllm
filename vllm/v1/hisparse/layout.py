@@ -134,22 +134,23 @@ def get_hisparse_page_layer_configs(
         blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
     )
     layer_configs: dict[str, KVCacheLayerConfig] = {}
-    previous_hot = None
+    previous_page = None
     for name, spec in source_specs.items():
         hot = HiSparseHotPageSpec(
             block_size=gpu_block_size,
             page_size=spec.page_size_bytes,
             block_stride_alignment=spec.block_stride_alignment,
         )
-        if not spec.is_index_group_leader and previous_hot not in (None, hot):
+        page = replace(hot, block_stride_alignment=hot.get_block_stride_alignment())
+        if not spec.is_index_group_leader and previous_page not in (None, page):
             raise ValueError("HiSparse layers sharing row indices need matching pages.")
-        previous_hot = hot
+        previous_page = page
         # Promotion reinterprets the resident block through the hot layer's view.
         layer_configs[f"{name}{HISPARSE_RESIDENT_SUFFIX}"] = KVCacheLayerConfig(
-            resident_manager, hot
+            resident_manager, page
         )
         layer_configs[f"{name}{HISPARSE_HOT_SUFFIX}"] = KVCacheLayerConfig(
-            hot_manager, hot
+            hot_manager, page
         )
     return layer_configs
 

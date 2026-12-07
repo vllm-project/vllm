@@ -10,6 +10,7 @@ import torch
 from tests.conftest import VllmRunner, narrow_dummy_fp8_init
 from tests.utils import create_new_process_for_each_test
 from vllm.config import AttentionConfig, HiSparseConfig, KVTransferConfig
+from vllm.config.cache import SlabSharing
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
 )
@@ -109,12 +110,15 @@ def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
     reason="HiSparse is not supported on this platform",
 )
 @pytest.mark.parametrize(
-    "with_offloading,attention_backend",
+    "with_offloading,attention_backend,slab_sharing",
     [
-        pytest.param(False, None, id="standalone"),
-        pytest.param(True, None, id="offload"),
+        pytest.param(False, None, "exclusive", id="standalone"),
+        pytest.param(True, None, "exclusive", id="offload"),
+        pytest.param(True, None, "shared", id="offload-shared"),
         # Offloading does not touch the attention kernels: FA4 runs standalone.
-        pytest.param(False, "FLASH_ATTN_MLA_SPARSE_FA4", id="standalone-fa4"),
+        pytest.param(
+            False, "FLASH_ATTN_MLA_SPARSE_FA4", "exclusive", id="standalone-fa4"
+        ),
     ],
 )
 @create_new_process_for_each_test()
@@ -123,6 +127,7 @@ def test_hisparse_spill_and_prefix_restore(
     vllm_runner: type[VllmRunner],
     with_offloading: bool,
     attention_backend: str | None,
+    slab_sharing: SlabSharing,
 ):
     """Spilled prefixes restore and FULL-graph decode writes reach host KV.
 
@@ -177,6 +182,7 @@ def test_hisparse_spill_and_prefix_restore(
         ),
         kv_transfer_config=kv_transfer_config,
         attention_backend=attention_backend,
+        slab_sharing=slab_sharing,
         block_size=64,
         max_model_len=320,
         max_num_batched_tokens=1024,

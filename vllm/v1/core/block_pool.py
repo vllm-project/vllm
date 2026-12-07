@@ -131,6 +131,15 @@ class SlabPool:
     def get_num_free_slabs(self) -> int:
         return self.free_slab_queue.num_free_blocks
 
+    def get_num_uncached_free_slabs(self, limit: int) -> int:
+        """Count up to `limit` slabs that `take` can reuse without eviction."""
+        count = 0
+        for slab in self.free_slab_queue.iter_blocks_after(None):
+            if count >= limit or self.cached_counts[slab.block_id]:
+                break
+            count += 1
+        return count
+
     def take(self, refs: list[int]) -> list[KVCacheBlock]:
         """Take free slabs, the i-th with `refs[i]` of its blocks referenced."""
         slabs = self.free_slab_queue.popleft_n(len(refs))
@@ -1127,16 +1136,6 @@ class BlockPool:
     def get_num_free_blocks(self) -> int:
         """Number of free slabs, each holding `blocks_per_slab` free blocks."""
         return self.slab_pool.get_num_free_slabs()
-
-    def get_num_uncached_free_blocks(self, limit: int) -> int:
-        """Count, up to `limit`, the leading free slabs without a cached block,
-        which `get_new_blocks` hands out before any cached prefix block."""
-        count = 0
-        for slab in self.slab_pool.free_slab_queue.iter_blocks_after(None):
-            if count >= limit or self.slab_pool.cached_counts[slab.block_id]:
-                break
-            count += 1
-        return count
 
     def get_usage(self) -> float:
         """Get the KV cache usage.
