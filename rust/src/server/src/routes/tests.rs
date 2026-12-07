@@ -6005,7 +6005,6 @@ async fn openai_non_stream_returns_routed_experts_cut_at_stop_string() {
     }
 }
 
-/// A ready response from an engine that runs a two-column activation monitor.
 fn activation_monitor_ready_response() -> EngineCoreReadyResponse {
     EngineCoreReadyResponse {
         supports_activation_scores: true,
