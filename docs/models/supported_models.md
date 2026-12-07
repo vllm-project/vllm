@@ -519,6 +519,21 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     Currently, the ROCm version of vLLM supports Mistral and Mixtral only for context lengths up to 4096.
 
 !!! note
+    On eight AMD Instinct MI350X GPUs, serve the `Amazon-FMR/Ergo` MXFP4 checkpoint
+    with TP8+EP8 using a ROCm build with AITER's CK-Tile ReLU² kernels.
+
+    ```bash
+    VLLM_USE_RUST_FRONTEND=0 VLLM_ROCM_USE_AITER=1 vllm serve Amazon-FMR/Ergo \
+      --tensor-parallel-size 8 --enable-expert-parallel --moe-backend aiter \
+      --attention-backend ROCM_AITER_FA --kv-cache-dtype fp8 \
+      --kv-cache-dtype-skip-layers sliding_window --max-model-len 1M \
+      --reasoning-parser ergo --tool-call-parser ergo --enable-auto-tool-choice
+    ```
+
+    A 1M-token context requires enough GPU memory for the KV cache. Use
+    `--max-model-len auto` to select a context length that fits available memory.
+
+!!! note
     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
 
 !!! note
