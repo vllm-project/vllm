@@ -5,6 +5,7 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 
 from vllm import PoolingParams
@@ -159,6 +160,31 @@ async def test_unload_lora_adapter_not_found():
     assert isinstance(response, ErrorResponse)
     assert response.error.type == "NotFoundError"
     assert response.error.code == HTTPStatus.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_unload_dp_lora_in_use_returns_conflict():
+    """A DEP adapter with unfinished requests is busy, not a server error."""
+    from vllm.lora.dp_manager import DPLoRASlots
+
+    serving_models, engine_client = await _async_serving_models_init_with_mock()
+    engine_client.vllm_config = SimpleNamespace(is_dp_ep_lora=True)
+    await serving_models.load_lora_adapter(
+        LoadLoRAAdapterRequest(lora_name="adapter1", lora_path="/path/to/adapter1")
+    )
+    lora_id = serving_models.lora_requests["adapter1"].lora_int_id
+    with pytest.raises(ValueError) as busy:
+        DPLoRASlots(1).update(
+            "remove", msgspec.msgpack.encode(lora_id), {lora_id}, set()
+        )
+    engine_client.remove_lora.side_effect = busy.value
+
+    response = await serving_models.unload_lora_adapter(
+        UnloadLoRAAdapterRequest(lora_name="adapter1")
+    )
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == HTTPStatus.CONFLICT
+    assert "adapter1" in serving_models.lora_requests
 
 
 class _ConcretePoolingServing(PoolingBaseServing):

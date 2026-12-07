@@ -21,6 +21,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import LORA_IN_USE
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -242,7 +243,23 @@ class OpenAIServingModels:
             if error_check_ret is not None:
                 return error_check_ret
 
-            # Safe to delete now since we hold the lock
+            config = getattr(self.engine_client, "vllm_config", None)
+            if config is not None and config.is_dp_ep_lora:
+                try:
+                    await self.engine_client.remove_lora(
+                        self.lora_requests[lora_name].lora_int_id
+                    )
+                except Exception as exc:
+                    busy = LORA_IN_USE in str(exc)
+                    return create_error_response(
+                        message=str(exc),
+                        err_type="Conflict" if busy else "InternalServerError",
+                        status_code=HTTPStatus.CONFLICT
+                        if busy
+                        else HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+
+            # Keep the name registered if coordinated removal failed.
             del self.lora_requests[lora_name]
             logger.info("Removed LoRA adapter: name '%s'", lora_name)
             return f"Success: LoRA adapter '{lora_name}' removed successfully."
