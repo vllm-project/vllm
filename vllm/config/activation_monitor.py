@@ -295,7 +295,8 @@ class ActivationMonitorConfig:
 
     def verify_with_speculative_config(self, spec_config: "SpeculativeConfig") -> None:
         if spec_config.enable_adaptive_verification:
-            # Not yet validated with a monitor for any speculator.
+            # Trims logits rows on the device only, so the host cu_num_logits_np
+            # that lays out the scores would be an upper bound.
             raise NotImplementedError(
                 "Activation monitors do not support adaptive verification"
             )
