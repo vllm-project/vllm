@@ -1138,6 +1138,16 @@ def _compile(hidden: int, sinkhorn_iters: int, tile: int) -> Callable:
 _KERNELS: dict[tuple[int, int, int], Callable] = {}
 
 
+def warmup_mhc_boundary(
+    hidden: int, sinkhorn_iters: int, capture_sizes: list[int]
+) -> None:
+    for tokens in capture_sizes:
+        if 0 < tokens <= MAX_TOKENS:
+            key = (hidden, sinkhorn_iters, boundary_tile(tokens))
+            if key not in _KERNELS:
+                _KERNELS[key] = _compile(*key)
+
+
 def mhc_shifted_post_pre_boundary(
     x: torch.Tensor,
     residual: torch.Tensor,
