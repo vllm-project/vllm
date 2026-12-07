@@ -315,6 +315,18 @@ Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 Mi
 
 [`rlhf_sparse_nccl.py`](../../../../examples/rl/rlhf_sparse_nccl.py) demonstrates per-expert checkpoint patches with a Qwen3 MoE TP2/EP2 engine.
 
+## torch_dist
+
+`WeightTransferConfig(backend="torch_dist")` runs the dense NCCL protocol above
+(same init info, packed broadcasting, broadcasting ranks) over a stateless
+`torch.distributed` group on the platform's own collective backend (`xccl` on
+Intel XPU, `nccl` on CUDA). Use it on accelerators without NCCL, where the
+`nccl` backend refuses to start. Trainers use `TorchDistTrainerInitInfo`, or
+`torch_dist_engine.trainer_init` if they drive the rendezvous themselves; only
+the `master_address`/`master_port` rendezvous is supported. The communicator
+waits for each broadcast to finish before the next, because oneCCL deadlocks
+when the sender runs more than a few collectives ahead.
+
 ## Limitations
 
 - **A broadcaster failure is fatal.** See

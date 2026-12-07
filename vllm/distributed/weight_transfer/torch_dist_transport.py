@@ -1,20 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""`torch.distributed` transport for the NCCL weight-transfer backend.
+"""`torch.distributed` transport for the `torch_dist` weight-transfer backend.
 
-`PyNcclCommunicator` loads `libnccl` itself, so the `nccl` backend can only move
-weights on CUDA and ROCm. On any other accelerator the communicator disables
-itself and every collective becomes a no-op -- a whole update round then reports
-success while the workers keep serving stale weights.
-
-The backend does not actually need NCCL, though: the engines only ever ask their
-communicator to `broadcast`, and every accelerator torch supports already has a
-collective library behind `torch.distributed` (`xccl` on XPU). So keep the
-backend and swap the transport. That matters because the RL control plane lives
-in the trainer -- TRL and friends pick `backend="nccl"`, name NCCL in their
-config schemas, and reach `packed_nccl_broadcast_producer` directly -- so a
-separate backend name would need every trainer to learn about it, while a
-transport chosen by the platform works with the trainers that exist today.
+`PyNcclCommunicator` loads `libnccl` itself, so the `nccl` backend only runs on
+CUDA and ROCm. The NCCL engines only ever ask their communicator to `broadcast`,
+though, and every accelerator torch supports has a collective library behind
+`torch.distributed` (`xccl` on XPU, `nccl` on CUDA). This transport gives the
+NCCL engines' protocol that wire, so `torch_dist` runs wherever torch does.
 
 The group is stateless
 (`stateless_init_torch_distributed_process_group`), as in the NCCL engine: the

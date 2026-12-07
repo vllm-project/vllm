@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the `torch.distributed` transport of the NCCL weight-transfer backend.
+"""Tests for the `torch_dist` weight-transfer backend and its transport.
 
-The backend moves weights with `PyNcclCommunicator` on CUDA/ROCm and over
-`torch.distributed` (`xccl`, ...) on accelerators that have no NCCL. These tests
-cover the platform dispatch and the transport's own behaviour without needing an
-accelerator; the collectives themselves are exercised by the two-device tests.
+`torch_dist` runs the NCCL backend's protocol over `torch.distributed` (`xccl`
+on XPU, ...). These tests cover backend wiring and the transport's own behaviour
+without needing an accelerator; the collectives themselves are exercised by the
+multi-device tests.
 """
 
 import atexit
@@ -17,7 +17,12 @@ import torch
 
 import vllm.distributed.utils as distributed_utils
 import vllm.distributed.weight_transfer.nccl_common as nccl_common
+import vllm.distributed.weight_transfer.torch_dist_engine as torch_dist_engine
 import vllm.distributed.weight_transfer.torch_dist_transport as torch_dist_transport
+from vllm.distributed.weight_transfer.factory import (
+    WeightTransferEngineFactory,
+    WeightTransferTrainerFactory,
+)
 from vllm.distributed.weight_transfer.torch_dist_transport import TorchDistTransport
 from vllm.platforms import current_platform
 
@@ -41,49 +46,74 @@ def _make_transport(process_group=None) -> TorchDistTransport:
     return comm
 
 
-class TestPlatformDispatch:
-    """Which transport each platform gets, for each rendezvous mode."""
+@pytest.fixture
+def fake_create(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    """Record the `TorchDistTransport.create` arguments instead of joining."""
+    seen: dict[str, object] = {}
 
-    def test_tcp_rendezvous_uses_torch_dist_off_cuda(
-        self, not_cuda_alike, monkeypatch: pytest.MonkeyPatch
-    ):
-        sentinel = object()
-        seen: dict[str, object] = {}
-
-        def fake_create(master_address, master_port, rank, world_size, device):
-            seen.update(
-                master_address=master_address,
-                master_port=master_port,
-                rank=rank,
-                world_size=world_size,
-                device=device,
-            )
-            return sentinel
-
-        monkeypatch.setattr(
-            torch_dist_transport.TorchDistTransport, "create", fake_create
+    def create(master_address, master_port, rank, world_size, device):
+        seen.update(
+            master_address=master_address,
+            master_port=master_port,
+            rank=rank,
+            world_size=world_size,
+            device=device,
         )
+        return MagicMock()
 
-        got = nccl_common.stateless_init_process_group(
-            "127.0.0.1", 12345, rank=1, world_size=2, device=0
+    monkeypatch.setattr(TorchDistTransport, "create", create)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    return seen
+
+
+class TestBackend:
+    def test_factories_resolve_torch_dist(self):
+        assert (
+            WeightTransferEngineFactory._resolve_engine("torch_dist")
+            is torch_dist_engine.TorchDistWeightTransferEngine
         )
+        assert (
+            WeightTransferTrainerFactory._resolve_engine("torch_dist")
+            is torch_dist_engine.TorchDistTrainerWeightTransferEngine
+        )
+        assert torch_dist_engine.TorchDistTrainerInitInfo.backend == "torch_dist"
 
-        assert got is sentinel
-        assert seen == {
+    def test_trainer_joins_over_the_transport(self, fake_create):
+        torch_dist_engine.trainer_init(
+            {"master_address": "127.0.0.1", "master_port": 12345, "world_size": 3},
+            rank=1,
+        )
+        assert fake_create == {
             "master_address": "127.0.0.1",
             "master_port": 12345,
             "rank": 1,
-            "world_size": 2,
+            "world_size": 3,
             "device": 0,
         }
 
-    def test_uid_rendezvous_raises_off_cuda(self, not_cuda_alike):
-        # An ncclUniqueId is only meaningful to NCCL, so there is nothing to fall
-        # back to here -- unlike the TCPStore rendezvous, which any backend joins.
-        with pytest.raises(NotImplementedError, match="ncclGetUniqueId"):
-            nccl_common.uid_init_process_group(
-                b"\x00" * 128, rank=0, world_size=2, device=0
+    def test_worker_joins_at_its_group_rank(self, fake_create):
+        engine = torch_dist_engine.TorchDistWeightTransferEngine.__new__(
+            torch_dist_engine.TorchDistWeightTransferEngine
+        )
+        engine.parallel_config = MagicMock(data_parallel_index=1, world_size=2, rank=1)
+        init_info = torch_dist_engine.TorchDistWeightTransferInitInfo(
+            master_address="127.0.0.1", master_port=12345, rank_offset=1, world_size=5
+        )
+        engine._open_worker_group(init_info)
+        # rank_offset + dp_index * (TP * PP) + rank within the DP group
+        assert fake_create["rank"] == 1 + 1 * 2 + 1
+        assert fake_create["world_size"] == 5
+
+    def test_rejects_unique_id_rendezvous(self):
+        # An ncclUniqueId is only meaningful to NCCL.
+        with pytest.raises(ValueError, match="nccl_unique_id_b64"):
+            torch_dist_engine.TorchDistWeightTransferInitInfo(
+                nccl_unique_id_b64="AA==", rank_offset=1, world_size=2
             )
+
+    def test_nccl_points_to_torch_dist_off_cuda(self, not_cuda_alike):
+        with pytest.raises(RuntimeError, match="torch_dist"):
+            nccl_common._require_usable_communicator(MagicMock(disabled=True))
 
 
 class TestCreate:
