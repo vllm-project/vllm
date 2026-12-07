@@ -94,8 +94,8 @@ class ObjStoreConfig:
 class AzureBlobStoreConfig:
     """Connection parameters for the NIXL Azure Blob backend.
 
-    When ``connection_string`` is empty, the NIXL AZURE_BLOB plugin uses
-    ``account_url`` with the Azure default credential chain.
+    When `connection_string` is empty, the NIXL AZURE_BLOB plugin uses
+    `account_url` with the Azure default credential chain.
     """
 
     nixl_backend: ClassVar[str] = "AZURE_BLOB"
