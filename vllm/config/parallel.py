@@ -305,10 +305,11 @@ class ParallelConfig:
     `"prefill_tokens"` is intended for prefill-only / disaggregated P-nodes
     with heterogeneous prompt lengths; on aggregated or decode deployments it
     ranks a zero-prefill decode-heavy rank ahead of any rank with a prompt in
-    flight. With multiple API servers (`--api-server-count > 1`), non-tied
-    token scores use Boltzmann soft-argmin sampling to avoid concurrent
-    servers herding onto the same least-loaded rank between coordinator
-    snapshots."""
+    flight. With multiple co-located API servers (`--api-server-count > 1`),
+    servers share atomic dispatch counters in local shared memory so routing
+    uses exact-conservation deterministic argmin without collisions; when
+    shared memory is unavailable (e.g. multi-host front-ends), non-tied token
+    scores fall back to Boltzmann soft-argmin sampling."""
     is_moe_model: bool | None = None
     """Whether the deployed model is MoE (if known)."""
     enable_hc_sp: bool = False
