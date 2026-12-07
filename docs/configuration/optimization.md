@@ -16,6 +16,28 @@ vLLM provides 4 optimization levels (`-O0`, `-O1`, `-O2`, `-O3`) that allow user
 
 For more information, see the [optimization level documentation](../design/optimization_levels.md).
 
+## Qwen4 Monokernel on Intel XPU
+
+On two Intel Battlemage GPUs with peer access, `--monokernel` enables
+whole-layer decode for Qwen4-35B-A3B with TP2, online per-tensor FP8 weights,
+and BF16 activations and KV cache. Use a `vllm-xpu-kernels` build that
+provides the `qwen4_mono` operators.
+
+```bash
+vllm serve Qwen/Qwen4-35B-A3B \
+    --trust-remote-code --tokenizer-mode qwen4 \
+    --tensor-parallel-size 2 \
+    --quantization fp8_per_tensor --dtype bfloat16 --kv-cache-dtype auto \
+    --language-model-only --max-model-len 33280 --max-num-seqs 8 \
+    --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --monokernel
+```
+
+The fast path handles up to eight physical decode rows, including graph
+padding. MTP verification counts the draft and bonus rows across requests.
+Prefill, mixed steps, and decode steps above eight rows use the standard XPU
+path, so the scheduler can serve larger batches.
+
 ## Faster Startup
 
 Beyond the optimization levels, three mechanisms reduce time-to-first-token on repeated boots of the same (model, config, hardware) combination:
