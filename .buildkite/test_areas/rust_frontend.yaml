@@ -151,7 +151,7 @@ steps:
   - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenize_matches_chat.py
   # The Rust frontend loads runtime LoRA paths only under VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES and
   # rejects beam search.
-  - VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=/ pytest -v -s tests/entrypoints/serve/lora/test_lora_adapters.py -k "not test_beam_search_with_lora_adapters"
+  - VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=/ pytest -v -s tests/entrypoints/serve/lora/test_lora_adapters.py -k "not test_beam_search_with_lora_adapters and not cache_key"
   # test_v2_endpoint_accepts_valid_api_token calls /v2/embed; the Rust frontend serves no pooling routes.
   - pytest -v -s tests/entrypoints/serve/middleware/test_optional_middleware.py -k "not test_v2_endpoint_accepts_valid_api_token"
   # The Rust frontend ignores --api-server-count and runs one server, so this only checks the flag is accepted.

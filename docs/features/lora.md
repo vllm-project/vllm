@@ -284,6 +284,41 @@ curl -X POST http://localhost:8000/v1/load_lora_adapter \
 }'
 ```
 
+### Prefix Caching Across Adapter Versions
+
+Prefix-cache block hashes include the adapter name and path, so new weights loaded under the same name and path would otherwise reuse KV computed with the old ones. To prevent this, set `lora_cache_key` on `LoRARequest` to a value unique to the weights, such as a training step. It is added to the block hashes, so each version only hits its own blocks, including blocks offloaded by vLLM's KV offloading, which is keyed by block hash. The blocks of other adapters are unaffected, and no prefix-cache reset is needed.
+
+```python
+from vllm.lora.request import LoRARequest
+
+lora_request = LoRARequest(
+    lora_name="my-adapter",
+    lora_int_id=1,
+    lora_path="/path/to/adapter",
+    load_inplace=True,
+    lora_cache_key="step-42",
+)
+```
+
+Pass this request to the engine's `add_lora`. From then on the engine keys every request for that `lora_int_id` with the new key, whatever key the request itself carries. Requests that are already running when the weights change are preempted: they recompute their KV with the new weights and then continue generating, so no block computed with the old weights is cached under the new key or the other way around. Tokens they generated before the update are kept.
+
+With the Python frontend, `/v1/load_lora_adapter` also accepts an optional `lora_cache_key`:
+
+```bash
+curl -X POST http://localhost:8000/v1/load_lora_adapter \
+    -H "Content-Type: application/json" \
+    -d '{
+        "lora_name": "my-adapter",
+        "lora_path": "/path/to/adapter",
+        "load_inplace": true,
+        "lora_cache_key": "step-42"
+    }'
+```
+
+Prepare the updated weights before loading them, and use a new key for each weight version. `load_inplace` still controls whether an existing adapter may be replaced; the key only identifies its weights for prefix caching. Generation requests continue to select the adapter by name and do not need to supply the key. Omitting the key preserves the existing behavior and does not automatically protect same-path weight updates from stale cache reuse.
+
+`lora_cache_key` is not yet available through the Rust frontend or the SageMaker `/adapters` compatibility endpoint.
+
 ## New format for `--lora-modules`
 
 In the previous version, users would provide LoRA modules via the following format, either as a key-value pair or in JSON format. For example:

@@ -9,6 +9,7 @@ from contextlib import suppress
 import openai  # use the official client for correctness check
 import pytest
 import pytest_asyncio
+from prometheus_client.parser import text_string_to_metric_families
 
 from tests.utils import RemoteOpenAIServer
 
@@ -32,7 +33,7 @@ BADREQUEST_CASES = [
 ]
 
 
-@pytest.fixture(scope="module", params=[True])
+@pytest.fixture(scope="module", params=[()])
 def server_with_lora_modules_json(request, qwen3_lora_files):
     # Define the json format LoRA module configurations
     lora_module_1 = {
@@ -58,10 +59,16 @@ def server_with_lora_modules_json(request, qwen3_lora_files):
         "2",
         "--max-num-seqs",
         "64",
+        "--enable-prefix-caching",
+        "--enable-prompt-tokens-details",
     ]
+    args.extend(request.param)
 
     # Enable the /v1/load_lora_adapter endpoint
-    envs = {"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True"}
+    envs = {
+        "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+        "VLLM_SERVER_DEV_MODE": "1",
+    }
 
     with RemoteOpenAIServer(MODEL_NAME, args, env_dict=envs) as remote_server:
         yield remote_server
@@ -71,6 +78,19 @@ def server_with_lora_modules_json(request, qwen3_lora_files):
 async def client(server_with_lora_modules_json):
     async with server_with_lora_modules_json.get_async_client() as async_client:
         yield async_client
+
+
+async def _load_lora_version(client, name, path, key):
+    await client.post(
+        "load_lora_adapter",
+        cast_to=str,
+        body={
+            "lora_name": name,
+            "lora_path": str(path),
+            "load_inplace": True,
+            "lora_cache_key": key,
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -152,6 +172,151 @@ async def test_load_lora_adapter_with_same_name_replaces_inplace(
 
 
 @pytest.mark.asyncio
+async def test_load_lora_adapter_cache_key_isolates_weight_versions(
+    client: openai.AsyncOpenAI,
+    qwen3_meowing_lora_files,
+    qwen3_woofing_lora_files,
+    tmp_path,
+):
+    """Same-path weight updates must not reuse the previous version's KV."""
+    adapter_name = "versioned-adapter"
+    adapter_path = tmp_path / "adapter"
+    messages = [
+        {"content": "Follow the instructions to make animal noises", "role": "system"},
+        {"content": "Make your favorite animal noise. " * 32, "role": "user"},
+    ]
+
+    for version, (source, expected) in enumerate(
+        [
+            (qwen3_meowing_lora_files, "Meow Meow Meow"),
+            (qwen3_woofing_lora_files, "Woof Woof Woof"),
+        ]
+    ):
+        shutil.copytree(source, adapter_path, dirs_exist_ok=True)
+        await _load_lora_version(client, adapter_name, adapter_path, f"step-{version}")
+        for repeat in range(2):
+            completion = await client.chat.completions.create(
+                model=adapter_name,
+                messages=messages,
+                max_tokens=10,
+                temperature=0,
+            )
+            assert completion.usage is not None
+            details = completion.usage.prompt_tokens_details
+            assert details is not None
+            if repeat == 0:
+                assert details.cached_tokens == 0
+            else:
+                assert details.cached_tokens > 0
+            assert expected in completion.choices[0].message.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_with_lora_modules_json",
+    [
+        pytest.param(
+            ("--max-loras", "2", "--max-num-seqs", "2"),
+            id="two-running-one-queued",
+        )
+    ],
+    indirect=True,
+)
+async def test_load_lora_adapter_cache_key_updates_existing_requests(
+    client: openai.AsyncOpenAI,
+    server_with_lora_modules_json: RemoteOpenAIServer,
+    qwen3_meowing_lora_files,
+    qwen3_woofing_lora_files,
+    tmp_path,
+):
+    """Recompute decoding requests, rekey queued ones, and leave other LoRAs alone."""
+    server = server_with_lora_modules_json
+    adapter_name = "updating-adapter"
+    other_name = "unchanged-adapter"
+    adapter_path = tmp_path / "adapter"
+    shutil.copytree(qwen3_meowing_lora_files, adapter_path)
+    messages = [
+        {"content": "Follow the instructions to make animal noises", "role": "system"},
+        {"content": "Make your favorite animal noise. " * 32, "role": "user"},
+    ]
+    queued_messages = [
+        messages[0],
+        {
+            "content": "Make your favorite animal noise. Queue version check. " * 32,
+            "role": "user",
+        },
+    ]
+    for name in (adapter_name, other_name):
+        await _load_lora_version(client, name, adapter_path, "step-1")
+
+    async def generate(model, request_messages, max_tokens=1024):
+        return await client.chat.completions.create(
+            model=model,
+            messages=request_messages,
+            max_tokens=max_tokens,
+            temperature=0,
+            extra_body={"ignore_eos": True, "min_tokens": max_tokens},
+        )
+
+    async def wait_for_counts(running, waiting, min_generated=0):
+        async with asyncio.timeout(30):
+            while True:
+                metrics = {
+                    sample.name: sample.value
+                    for family in text_string_to_metric_families(
+                        await client.get(server.url_for("metrics"), cast_to=str)
+                    )
+                    for sample in family.samples
+                }
+                if (
+                    metrics["vllm:num_requests_running"] == running
+                    and metrics["vllm:num_requests_waiting"] == waiting
+                    and metrics["vllm:generation_tokens_total"] >= min_generated
+                ):
+                    return metrics
+                await asyncio.sleep(0.01)
+
+    warmed = await generate(adapter_name, queued_messages, 10)
+    assert "Meow Meow Meow" in warmed.choices[0].message.content
+    tasks = [
+        asyncio.create_task(generate(name, messages))
+        for name in (adapter_name, other_name)
+    ]
+    try:
+        running = await wait_for_counts(2, 0)
+        tasks.append(asyncio.create_task(generate(adapter_name, queued_messages, 10)))
+        # Observe decode progress, not just admission to running.
+        before = await wait_for_counts(
+            2, 1, running["vllm:generation_tokens_total"] + 16
+        )
+        await client.post(
+            server.url_for("pause?mode=keep&clear_cache=false"), cast_to=dict
+        )
+        shutil.copytree(qwen3_woofing_lora_files, adapter_path, dirs_exist_ok=True)
+        await _load_lora_version(client, adapter_name, adapter_path, "step-2")
+        await client.post(server.url_for("resume"), cast_to=dict)
+        updated, other, queued = await asyncio.wait_for(
+            asyncio.gather(*tasks), timeout=120
+        )
+        after = await wait_for_counts(0, 0)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.post(server.url_for("resume"), cast_to=dict)
+
+    assert (
+        after["vllm:num_preemptions_total"] - before["vllm:num_preemptions_total"] == 1
+    )
+    assert updated.usage is not None and updated.usage.completion_tokens == 1024
+    assert "Meow" in other.choices[0].message.content
+    assert "Woof" not in other.choices[0].message.content
+    assert "Woof Woof Woof" in queued.choices[0].message.content
+    assert queued.usage is not None and queued.usage.prompt_tokens_details is not None
+    assert queued.usage.prompt_tokens_details.cached_tokens == 0
+
+
+@pytest.mark.asyncio
 async def test_load_lora_adapter_with_load_inplace_false_errors(
     client: openai.AsyncOpenAI, qwen3_meowing_lora_files
 ):
@@ -174,6 +339,7 @@ async def test_load_lora_adapter_with_load_inplace_false_errors(
             body={
                 "lora_name": adapter_name,
                 "lora_path": qwen3_meowing_lora_files,
+                "lora_cache_key": "new-version",
             },
         )
 
