@@ -8,6 +8,7 @@
 #include "torch_utils.h"
 
 #include "persistent_topk.cuh"
+#include "bounded_radix_topk.cuh"
 #include "sampled_topk.cuh"
 
 namespace {
@@ -35,9 +36,15 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     max_smem_per_block = device_prop->sharedMemPerBlockOptin;
   }
 
+#ifdef USE_ROCM
+  constexpr int kMinBf16Smem = 128 * 1024;
+#else
+  constexpr int kMinBf16Smem = 48 * 1024;
+#endif
   STD_TORCH_CHECK(
-      sizeof(InT) == sizeof(float) || max_smem_per_block >= 128 * 1024,
-      "bfloat16 persistent_topk requires 128 KiB shared memory");
+      sizeof(InT) == sizeof(float) || max_smem_per_block >= kMinBf16Smem,
+      "bfloat16 persistent_topk requires at least ", kMinBf16Smem / 1024,
+      " KiB shared memory");
 
   // Allow static fallback storage in addition to the 128 KiB dynamic buffer.
 #ifdef USE_ROCM
@@ -70,6 +77,36 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
         static_cast<uint32_t>(TopK), static_cast<uint32_t>(stride), stream);
     STD_TORCH_CHECK(status == cudaSuccess,
                     "FilteredTopK failed: ", cudaGetErrorString(status));
+#ifndef USE_ROCM
+  } else if (max_smem_per_block < 128 * 1024 &&
+             max_smem_per_block >= 48 * 1024) {
+    if (num_rows == 0) return;
+    const auto base = reinterpret_cast<uintptr_t>(input);
+    uint32_t vec_size = 1;
+    if (stride % 4 == 0 && base % (4 * sizeof(InT)) == 0)
+      vec_size = 4;
+    else if (stride % 2 == 0 && base % (2 * sizeof(InT)) == 0)
+      vec_size = 2;
+    const uint32_t max_cols = static_cast<uint32_t>(
+        std::min<int64_t>(std::max<int64_t>(max_seq_len, 0), logits.size(1)));
+    namespace B = vllm::bounded_radix_topk;
+    if (vec_size == 4) {
+      B::bounded_radix_topk_kernel<TopK, 4, InT>
+          <<<num_rows, B::kThreads, 0, stream>>>(
+              input, lengths.const_data_ptr<int32_t>(),
+              output.mutable_data_ptr<int32_t>(), stride, max_cols);
+    } else if (vec_size == 2) {
+      B::bounded_radix_topk_kernel<TopK, 2, InT>
+          <<<num_rows, B::kThreads, 0, stream>>>(
+              input, lengths.const_data_ptr<int32_t>(),
+              output.mutable_data_ptr<int32_t>(), stride, max_cols);
+    } else {
+      B::bounded_radix_topk_kernel<TopK, 1, InT>
+          <<<num_rows, B::kThreads, 0, stream>>>(
+              input, lengths.const_data_ptr<int32_t>(),
+              output.mutable_data_ptr<int32_t>(), stride, max_cols);
+    }
+#endif
   } else {
     STD_TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
     STD_TORCH_CHECK(
