@@ -33,7 +33,7 @@ use vllm_proto as pb;
 use self::pb::control_client::ControlClient;
 use self::pb::inference_client::InferenceClient;
 
-/// How long `GrpcLlm` waits for the worker's `ModelInfo` before asking again.
+/// How long `GrpcLlm` waits for the worker's `ModelInfo` when it turns serving.
 const MODEL_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
@@ -46,9 +46,9 @@ pub struct GrpcLlm {
     channel: Channel,
     info: LlmInfo,
     health: watch::Sender<bool>,
-    /// Whether the worker has a tokenizer, which matching stop strings needs.
-    /// Read from its `ModelInfo` whenever it turns serving.
-    worker_has_tokenizer: Arc<AtomicBool>,
+    /// Whether the worker matches stop strings, which needs a tokenizer. Read
+    /// from its `ModelInfo` whenever it turns serving; `false` while unknown.
+    worker_matches_stop_strings: Arc<AtomicBool>,
 }
 
 impl GrpcLlm {
@@ -75,8 +75,8 @@ impl GrpcLlm {
             fingerprint: None,
         };
         let (ready, readiness) = watch::channel(false);
-        let worker_has_tokenizer = Arc::new(AtomicBool::new(true));
-        let has_tokenizer = Arc::clone(&worker_has_tokenizer);
+        let worker_matches_stop_strings = Arc::new(AtomicBool::new(false));
+        let matches_stop_strings = Arc::clone(&worker_matches_stop_strings);
         let mut health = HealthClient::new(channel.clone());
         let mut control = ControlClient::new(channel.clone());
         let readiness_task = tokio::spawn(async move {
@@ -98,18 +98,21 @@ impl GrpcLlm {
                             )
                             .await
                             .unwrap_or_else(|_| Err(Status::deadline_exceeded("no ModelInfo")));
-                            match tokenizer_from_model_info(info.map(tonic::Response::into_inner)) {
-                                Ok(tokenizer) => has_tokenizer.store(tokenizer, Ordering::Relaxed),
-                                // Ask again after the delay below rather than
-                                // turn ready on a guess.
-                                Err(status) => {
-                                    tracing::warn!(
-                                        error = %status.as_report(),
-                                        "cannot read the remote worker's ModelInfo, retrying"
-                                    );
-                                    break;
-                                }
-                            }
+                            // Readiness follows the worker's health alone; without
+                            // `ModelInfo`, the text layer matches stop strings itself.
+                            let has_tokenizer = tokenizer_from_model_info(
+                                info.map(tonic::Response::into_inner),
+                            )
+                            .unwrap_or_else(|status| {
+                                tracing::warn!(
+                                    error = %status.as_report(),
+                                    "cannot read the remote worker's ModelInfo; until it turns \
+                                     serving again, the frontend matches stop strings itself and \
+                                     cancels the request on a match"
+                                );
+                                false
+                            });
+                            matches_stop_strings.store(has_tokenizer, Ordering::Relaxed);
                         }
                         set_ready(serving);
                     }
@@ -124,7 +127,7 @@ impl GrpcLlm {
             _readiness_task: AbortOnDropHandle::new(readiness_task),
             info,
             health: watch::channel(true).0,
-            worker_has_tokenizer,
+            worker_matches_stop_strings,
         }
     }
 }
@@ -161,9 +164,10 @@ impl Llm for GrpcLlm {
             return Err(Error::Unsupported { field: "n > 1" });
         }
         reject_unsupported_fields(&request)?;
-        if !self.worker_has_tokenizer.load(Ordering::Relaxed) {
-            // The worker would reject them. The text layer above matches them
-            // instead and drops the stream on a match.
+        if !self.worker_matches_stop_strings.load(Ordering::Relaxed) {
+            // A worker without a tokenizer would reject them, and one not known
+            // to have it may. The text layer above matches them instead and
+            // drops the stream on a match.
             request.stop_strings = None;
         }
         let external_request_id = std::mem::take(&mut request.request_id);
@@ -360,7 +364,7 @@ fn remote_error(message: impl Into<String>) -> Error {
 }
 
 /// Whether the worker has the tokenizer that matching stop strings needs, from
-/// its answer to `GetModelInfo`, or the error to ask again on.
+/// its answer to `GetModelInfo`, or the error that leaves it unknown.
 fn tokenizer_from_model_info(
     info: std::result::Result<pb::ModelInfo, Status>,
 ) -> std::result::Result<bool, Status> {
@@ -390,6 +394,7 @@ fn status_to_llm_error(status: Status) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use tonic_health::server::HealthReporter;
     use vllm_llm::GenerateOutputStreamExt as _;
 
     use super::*;
@@ -442,8 +447,36 @@ mod tests {
         ]
     }
 
-    #[tokio::test]
-    async fn health_generate_follows_the_remote_inference_health() {
+    /// A `vllm.Control` that fails every call with `Internal`.
+    #[derive(Clone)]
+    struct FailingControl;
+
+    impl tonic::server::NamedService for FailingControl {
+        const NAME: &'static str = "vllm.Control";
+    }
+
+    impl<B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for FailingControl {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<std::result::Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: tonic::codegen::http::Request<B>) -> Self::Future {
+            std::future::ready(Ok(Status::internal("control failed").into_http()))
+        }
+    }
+
+    /// A server whose `vllm.Inference` health serves, with `FailingControl`
+    /// only with `failing_control`, and a `GrpcLlm` on it.
+    async fn serving_remote(
+        failing_control: bool,
+    ) -> (GrpcLlm, HealthReporter, AbortOnDropHandle<()>) {
         let (reporter, health) = tonic_health::server::health_reporter();
         reporter.set_service_status("vllm.Inference", ServingStatus::Serving).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -452,13 +485,20 @@ mod tests {
             let stream = listener.accept().await.map(|(stream, _)| stream);
             Some((stream, listener))
         });
-        let server = AbortOnDropHandle::new(tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(health)
-                .serve_with_incoming(incoming),
-        ));
+        let router = tonic::transport::Server::builder()
+            .add_service(health)
+            .add_optional_service(failing_control.then_some(FailingControl));
+        let server = AbortOnDropHandle::new(tokio::spawn(async move {
+            router.serve_with_incoming(incoming).await.unwrap();
+        }));
         let llm =
             GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(16).unwrap()).unwrap();
+        (llm, reporter, server)
+    }
+
+    #[tokio::test]
+    async fn health_generate_follows_the_remote_inference_health() {
+        let (llm, reporter, server) = serving_remote(false).await;
         let mut readiness = llm.subscribe_readiness();
         let timeout = Duration::from_secs(1);
 
@@ -473,9 +513,25 @@ mod tests {
         drop(server);
     }
 
+    /// A worker whose `ModelInfo` cannot be read still turns ready, and the
+    /// frontend keeps the stop strings, as for a worker without a tokenizer.
+    #[tokio::test]
+    async fn unreadable_model_info_keeps_stop_strings_in_the_frontend() {
+        let (llm, _reporter, server) = serving_remote(true).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            llm.subscribe_readiness().wait_for(|ready| *ready),
+        )
+        .await
+        .expect("the worker turns ready")
+        .unwrap();
+        assert!(!llm.worker_matches_stop_strings.load(Ordering::Relaxed));
+        drop(server);
+    }
+
     /// The worker's `ModelInfo` decides. A server without `vllm.Control` in
-    /// front of it counts as having a tokenizer, and any other failure is
-    /// asked again.
+    /// front of it counts as having a tokenizer, and any other failure leaves
+    /// it unknown.
     #[test]
     fn tokenizer_from_model_info_assumes_one_without_control() {
         let info = |supports_text_input| {
