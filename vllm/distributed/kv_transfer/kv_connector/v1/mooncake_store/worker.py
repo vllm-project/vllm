@@ -1897,12 +1897,11 @@ class MooncakeStoreWorker:
         assert vllm_config.kv_transfer_config is not None
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         model_config = vllm_config.model_config
-        stage = self._kv_cache_config.pipeline_stages[pp_rank]
-        global_groups = self._kv_cache_config.global_kv_cache_groups
+        stage_groups = self._kv_cache_config.stage_groups(
+            self._kv_cache_config.pipeline_stages[pp_rank]
+        )
         groups = [
-            replace(global_groups[group_id], block_size=group.block_size).for_layers(
-                stage.layers
-            )
+            replace(stage_groups[group_id], block_size=group.block_size)
             for group_id, group in zip(
                 self._kv_cache_config.prefix_cacheable_group_ids,
                 self._kv_cache_groups,

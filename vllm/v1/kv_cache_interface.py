@@ -1010,17 +1010,17 @@ class KVCacheConfig:
 
     def for_workers(
         self,
-        worker_layers: Iterable[Iterable[str]],
+        worker_layers: Iterable[Container[str]],
         worker_kv_cache_tensors: Iterable[list[KVCacheTensor]],
     ) -> list[KVCacheConfig]:
         """The configuration of each worker, given the layers it holds and its
         KV cache tensors."""
-        stages = {stage.layers: stage for stage in self.pipeline_stages}
+        groups = self.global_kv_cache_groups
         return [
             replace(
                 self,
                 kv_cache_tensors=kv_cache_tensors,
-                kv_cache_groups=self.stage_groups(stages[frozenset(layers)]),
+                kv_cache_groups=[group.for_layers(layers) for group in groups],
             )
             for layers, kv_cache_tensors in zip(
                 worker_layers, worker_kv_cache_tensors, strict=True

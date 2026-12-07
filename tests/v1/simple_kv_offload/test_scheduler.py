@@ -2980,9 +2980,8 @@ def _make_two_group_scheduler(
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     if enable_kv_cache_events:
         vllm_config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
-    # _derive_cpu_config() scales the requested capacity against
-    # kv_cache_tensors[0].size, so express it as a multiple of that tensor's
-    # per-block size to get exactly num_cpu_blocks.
+    # _derive_cpu_config() divides the capacity by the stage's bytes per block,
+    # which `as_single_stage` takes from the tensor: exactly num_cpu_blocks.
     cpu_capacity_bytes = tensors[0].size // num_gpu_blocks * num_cpu_blocks
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,

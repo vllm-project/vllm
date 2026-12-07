@@ -355,9 +355,6 @@ class EngineCore:
                 vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
             )
         )
-        scheduler_kv_cache_config.kv_cache_layout = (
-            vllm_config.cache_config.kv_cache_layout
-        )
 
         # If auto-fit reduced max_model_len, sync the new value to workers.
         # This is needed because workers were spawned before memory profiling

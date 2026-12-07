@@ -829,6 +829,7 @@ def test_workers_share_the_whole_model_stages():
         worker_configs, layer_configs, worker_kv_cache_tensors, strict=True
     ):
         assert config.pipeline_stages is kv_cache_config.pipeline_stages
+        assert config.kv_cache_layout == "LBNHC"
         assert tensors and config.kv_cache_tensors is tensors
         assert {
             name for group in config.kv_cache_groups for name in group.layer_names

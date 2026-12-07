@@ -1321,6 +1321,7 @@ def _combine_kv_cache_configs(
         kv_cache_configs[0],
         kv_cache_tensors=[],
         kv_cache_groups=list(global_kv_cache_groups),
+        kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         kv_tp_replicas=kv_cache_groups_tp_replicas(
             global_kv_cache_groups,
             parallel_config.tensor_parallel_size,
