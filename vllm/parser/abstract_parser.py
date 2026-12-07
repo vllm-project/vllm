@@ -26,6 +26,7 @@ from vllm.entrypoints.generate.base.protocol import (
     ExtractedToolCallInformation,
     FunctionCall,
     FunctionDefinition,
+    ToolArgumentsForm,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
@@ -379,6 +380,20 @@ class DelegatingParser(Parser):
             return request.tool_choice.function.name
         raise ValueError("Invalid tool_choice for function name extraction.")
 
+    @staticmethod
+    def _named_tool_arguments_form(
+        request: ChatCompletionRequest | ResponsesRequest,
+    ) -> ToolArgumentsForm:
+        # only the tool-derived constraint guarantees the Responses custom shim
+        if isinstance(request, ResponsesRequest) and (
+            not request._text_format_from_tool_parser
+            or request.text is None
+            or request._parser_structured_outputs is not None
+        ):
+            return "text"
+
+        return "json"
+
     def _make_tool_call_id(self, function_name: str) -> str | None:
         state = self._stream_state
         if state.tool_call_id_type != "kimi_k2":
@@ -432,7 +447,7 @@ class DelegatingParser(Parser):
                     id=self._make_tool_call_id(function_name),
                     name=function_name,
                     arguments=content,
-                    arguments_form="json",
+                    arguments_form=self._named_tool_arguments_form(request),
                 )
             )
             content = None
@@ -753,6 +768,7 @@ class DelegatingParser(Parser):
                 tool_call_idx=tool_call_idx,
                 tool_call_id_type=tool_call_id_type,
                 tokenizer=self.model_tokenizer,
+                arguments_form=self._named_tool_arguments_form(request),
             )
             return delta_message, function_name_returned
 

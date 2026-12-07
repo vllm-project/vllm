@@ -158,11 +158,10 @@ class Hermes2ProToolParser(ToolParser):
                 overlap = partial_tag_overlap(raw, self.tool_call_end_token)
                 if overlap:
                     raw = raw[:-overlap]
-                # trailing whitespace may belong to a still-open argument string
+                # ignore padding only for the completeness check: whitespace in
+                # an unfinished argument string is part of the streamed value
                 tc_json = raw.lstrip()
-                # Valid JSON without closing tag = complete body,
-                # tag tokens just haven't arrived yet.
-                is_complete = is_complete_json(tc_json) if tc_json else False
+                is_complete = bool(tc_json) and is_complete_json(tc_json.rstrip())
                 results.append((tc_json, is_complete))
                 break
         return results

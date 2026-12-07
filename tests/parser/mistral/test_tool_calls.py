@@ -26,8 +26,12 @@ from mistral_common.protocol.instruct.tool_calls import (
 from mistral_common.protocol.instruct.tool_calls import (
     ToolChoiceEnum as MistralToolChoiceEnum,
 )
+from openai.types.responses import CustomTool
 from partial_json_parser.core.options import Allow
 
+from tests.entrypoints.unit_tests.openai.responses.test_streaming_events import (
+    _run_through_processor,
+)
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -39,7 +43,12 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.openai.responses.streaming_events import (
+    SimpleStreamingEventProcessor,
+)
+from vllm.entrypoints.openai.responses.utils import build_response_output_items
 from vllm.exceptions import VLLMValidationError
+from vllm.parser.abstract_parser import Parser
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.mistral import MistralParser, mistral_config
@@ -656,7 +665,7 @@ def test_pre_v11_argument_forms_follow_each_call(
         (tc.function.name, tc.function.arguments, tc.function.arguments_form)
         for tc in result.tool_calls
     ] == [
-        ("raw", partial_input, "complete_string"),
+        ("raw", partial_input, "text"),
         ("wrapped", '{"input": "abc"}', "json"),
     ]
 
@@ -674,7 +683,7 @@ def test_pre_v11_argument_forms_follow_each_call(
                 forms[call.index].add(call.arguments_form)
 
     assert streamed == {0: partial_input, 1: partial_input}
-    assert forms == {0: {"complete_string"}, 1: {"json"}}
+    assert forms == {0: {"text"}, 1: {"json"}}
 
 
 @pytest.mark.parametrize(
@@ -2762,27 +2771,19 @@ def _malformed_matrix_request() -> ChatCompletionRequest:
     )
 
 
-def _stream_via_parse_delta(
-    parser: MistralParser,
+def _iter_parse_deltas(
+    parser: Parser,
     tokenizer: MistralTokenizer,
-    model_output: str,
-    request: ChatCompletionRequest,
-) -> tuple[str, list[str | None], list[str]]:
-    """Feed `model_output` through `parser.parse_delta` token-by-token.
+    all_token_ids: list[int],
+    request: ChatCompletionRequest | ResponsesRequest,
+) -> Generator[DeltaMessage, None, None]:
+    """Feed generated token IDs through `parser.parse_delta` token-by-token.
 
     This is the exact API production serving drives on every generated
     token (see `ParserEngine.parse_delta`), unlike
     `extract_tool_calls_streaming` which some legacy call sites drive with
     pre-computed previous/current text windows.
     """
-    parser.initialize_streaming()
-    all_token_ids = encode_mistral_output(tokenizer, model_output)
-
-    content = ""
-    tool_call_idx = -1
-    names: list[str | None] = []
-    args: list[str] = []
-
     previous_tokens = None
     prefix_offset = 0
     read_offset = 0
@@ -2808,8 +2809,24 @@ def _stream_via_parse_delta(
             prompt_token_ids=[1],
             finished=finished,
         )
-        if delta_message is None:
-            continue
+        if delta_message is not None:
+            yield delta_message
+
+
+def _stream_via_parse_delta(
+    parser: MistralParser,
+    tokenizer: MistralTokenizer,
+    model_output: str,
+    request: ChatCompletionRequest,
+) -> tuple[str, list[str | None], list[str]]:
+    parser.initialize_streaming()
+    content = ""
+    tool_call_idx = -1
+    names: list[str | None] = []
+    args: list[str] = []
+
+    token_ids = encode_mistral_output(tokenizer, model_output)
+    for delta_message in _iter_parse_deltas(parser, tokenizer, token_ids, request):
         if delta_message.content:
             content += delta_message.content
         for tool_call in delta_message.tool_calls or []:
@@ -2824,6 +2841,59 @@ def _stream_via_parse_delta(
                     args[tool_call.index] += tool_call.function.arguments
 
     return content, names, args
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["bulk", "stream"])
+@pytest.mark.parametrize("separator", ["", "[ARGS]"], ids=["fallback", "explicit"])
+@pytest.mark.parametrize("payload", ["abc ", "abc [ARGS] "], ids=["plain", "literal"])
+def test_v11_truncated_custom_tool_input(mistral_tokenizer, stream, separator, payload):
+    request = ResponsesRequest(
+        input="run",
+        tools=[CustomTool(type="custom", name="run")],
+        tool_choice="auto",
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="mistral",
+        enable_auto_tools=True,
+        tokenizer=mistral_tokenizer,
+    )
+    assert parser_cls is not None
+    parser = parser_cls(mistral_tokenizer, request.tools)
+    prefix = f"[TOOL_CALLS]run{separator}"
+    arguments = '{"input":"' + payload
+    model_output = prefix + arguments
+    token_ids = encode_mistral_output(mistral_tokenizer, prefix)
+    # encode payload marker spellings as text, not control tokens
+    token_ids.extend(mistral_tokenizer.encode(arguments, add_special_tokens=False))
+
+    if not stream:
+        reasoning, content, calls = parser.parse(
+            model_output,
+            request,
+            enable_auto_tools=True,
+            model_output_token_ids=token_ids,
+        )
+        [item] = build_response_output_items(
+            reasoning, content, calls, tools=request.tools, finish_reason="length"
+        )
+        assert item.type == "custom_tool_call"
+        assert (item.name, item.input) == ("run", payload)
+        return
+
+    processor = SimpleStreamingEventProcessor(tools=request.tools)
+    events = []
+    for delta in _iter_parse_deltas(parser, mistral_tokenizer, token_ids, request):
+        events.extend(_run_through_processor(processor, delta))
+    events.extend(processor.close_current("incomplete"))
+
+    [item] = processor.output_items
+    assert item.type == "custom_tool_call"
+    assert (item.name, item.input) == ("run", payload)
+    [done] = [e for e in events if e.type == "response.custom_tool_call_input.done"]
+    assert (done.item_id, done.input) == (item.id, payload)
+    deltas = [e for e in events if e.type == "response.custom_tool_call_input.delta"]
+    assert {e.item_id for e in deltas} == {item.id}
+    assert "".join(e.delta for e in deltas) == payload
 
 
 _MALFORMED_MATRIX_CASES = [

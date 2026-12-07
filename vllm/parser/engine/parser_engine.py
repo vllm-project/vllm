@@ -19,6 +19,7 @@ from vllm.entrypoints.generate.base.protocol import (
     DeltaToolCall,
     ExtractedToolCallInformation,
     FunctionCall,
+    ToolArgumentsForm,
     ToolCall,
 )
 from vllm.logger import init_logger
@@ -155,6 +156,8 @@ class ParserEngine(Parser):
     """
 
     _streaming_engine_cls: type[StreamingParserEngine] = StreamingParserEngine
+    # set only when the parser knows the form of its emitted arguments
+    _tool_arguments_form: ToolArgumentsForm | None = None
 
     def __init__(
         self,
@@ -1014,6 +1017,9 @@ class ParserEngine(Parser):
             if reasoning is not None:
                 kwargs["reasoning"] = reasoning
             if tool_call_deltas:
+                if self._tool_arguments_form is not None:
+                    for call in tool_call_deltas:
+                        call.arguments_form = self._tool_arguments_form
                 kwargs["tool_calls"] = tool_call_deltas
             return DeltaMessage(**kwargs)
         return None
@@ -1335,7 +1341,11 @@ class ParserEngine(Parser):
                 tool_calls.append(
                     ToolCall(
                         id=slot.id,
-                        function=FunctionCall(name=name, arguments=args_json),
+                        function=FunctionCall(
+                            name=name,
+                            arguments=args_json,
+                            arguments_form=self._tool_arguments_form,
+                        ),
                     )
                 )
 

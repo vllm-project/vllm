@@ -163,7 +163,7 @@ def _pre_v11_function_calls(parsed: Any) -> list[FunctionCall]:
         name = tool_call.get("name")
         arguments = tool_call.get("arguments")
         arguments_form: ToolArgumentsForm = (
-            "complete_string" if isinstance(arguments, str) else "json"
+            "text" if isinstance(arguments, str) else "json"
         )
         if arguments is None:
             arguments = "{}"
@@ -369,6 +369,9 @@ class MistralParser(ParserEngine):
             self.parse_coro = ijson.parse_coro(
                 self.update_stream_state_pre_v11_tokenizer()
             )
+        else:
+            # both native framings carry a JSON object, not an extracted string
+            self._tool_arguments_form = "json"
         self.tool_call_regex = re.compile(r"\[{.*}\]", re.DOTALL)
 
     def adjust_request(
@@ -812,7 +815,7 @@ class MistralParser(ParserEngine):
                 current_tool_call.function.arguments = (
                     self.current_tool_string_arguments
                 )
-                current_tool_call.arguments_form = "complete_string"
+                current_tool_call.arguments_form = "text"
                 self.current_tool_string_arguments = None
             if self.streaming_state == StreamingState.PARSING_NAME_COMPLETED:
                 self.streaming_state = StreamingState.WAITING_FOR_TOOL_KEY
@@ -973,11 +976,12 @@ class MistralParser(ParserEngine):
         JSON value with `raw_decode` and drop any trailing output, mirroring
         the pre-v11 path (fixes gh#48975).
         """
-        stripped = raw_args.strip()
+        stripped = raw_args.lstrip()
         if not stripped:
             return "{}"
         try:
             _, end = json.JSONDecoder().raw_decode(stripped)
         except json.JSONDecodeError:
-            return stripped
+            # trailing whitespace may be part of a truncated JSON string
+            return stripped.rstrip() if self._is_pre_v11 else stripped
         return stripped[:end]

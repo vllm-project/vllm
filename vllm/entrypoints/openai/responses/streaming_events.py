@@ -1173,8 +1173,8 @@ def emit_simple_tool_call_delta(
         # sent in full with the item's done event.
         return []
     if state.tool_call_is_custom:
-        if state.tool_call_arguments_form == "complete_string":
-            # a complete raw string may itself look like an unfinished JSON wrapper
+        if state.tool_call_arguments_form == "text":
+            # a literal input may itself look like an unfinished JSON wrapper
             return []
         return _emit_custom_tool_input_delta(state, _custom_tool_input_prefix(state))
     return [

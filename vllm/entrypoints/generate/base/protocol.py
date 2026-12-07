@@ -314,7 +314,8 @@ class FunctionDefinition(OpenAIBaseModel):
         return data
 
 
-ToolArgumentsForm: TypeAlias = Literal["json", "complete_string"]
+# text may contain a serialized wrapper, but only a complete one can be decoded
+ToolArgumentsForm: TypeAlias = Literal["json", "text"]
 
 
 class FunctionCall(OpenAIBaseModel):
@@ -324,7 +325,6 @@ class FunctionCall(OpenAIBaseModel):
     id: str | None = Field(default=None, exclude=True)
     name: str
     arguments: str
-    # internal provenance: JSON text (possibly partial) or an extracted string value
     arguments_form: ToolArgumentsForm | None = Field(default=None, exclude=True)
 
 

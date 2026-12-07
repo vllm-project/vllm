@@ -9,6 +9,7 @@ from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
     DeltaToolCall,
+    ToolArgumentsForm,
 )
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.utils.mistral import is_mistral_tokenizer
@@ -27,6 +28,7 @@ def extract_named_tool_call_streaming(
     tool_call_idx: int | None,
     tool_call_id_type: str,
     tokenizer: "TokenizerLike",
+    arguments_form: ToolArgumentsForm = "json",
     tool_call_array_index: int = 0,
 ) -> tuple[DeltaMessage | None, bool]:
     """Build a streaming tool-call delta for forced named tool choice."""
@@ -34,7 +36,7 @@ def extract_named_tool_call_streaming(
         delta_tool_call = DeltaToolCall(
             function=DeltaFunctionCall(arguments=delta_text),
             index=tool_call_array_index,
-            arguments_form="json",
+            arguments_form=arguments_form,
         )
     else:
         if is_mistral_tokenizer(tokenizer):
@@ -56,7 +58,7 @@ def extract_named_tool_call_streaming(
                 arguments=delta_text,
             ),
             index=tool_call_array_index,
-            arguments_form="json",
+            arguments_form=arguments_form,
         )
         function_name_returned = True
     return (
