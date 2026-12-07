@@ -122,3 +122,31 @@ def test_reasoning(
 
     assert reasoning == param_dict["reasoning"]
     assert content == param_dict["content"]
+
+
+@pytest.mark.parametrize(
+    "delta_text, reasoning, content",
+    [
+        # </think>, <response> and </response> arrive in one multi-token delta,
+        # for example with speculative decoding.
+        ("abc</think>\n\n<response>\ndef\n</response>\n", "abc", "\ndef\n"),
+        ("abc</think>\n<response>def</response>", "abc", "def"),
+        # No <response>: the closing tag is still cut off.
+        ("abc</think>def</response>", "abc", "def"),
+    ],
+)
+def test_streaming_multi_token_delta_with_response_tags(
+    ernie45_tokenizer, delta_text: str, reasoning: str, content: str
+):
+    parser: ReasoningParser = ReasoningParserManager.get_reasoning_parser(parser_name)(
+        ernie45_tokenizer
+    )
+    token_ids = ernie45_tokenizer.encode(delta_text, add_special_tokens=False)
+
+    delta = parser.extract_reasoning_streaming(
+        "", delta_text, delta_text, [], token_ids, token_ids
+    )
+
+    assert delta is not None
+    assert delta.reasoning == reasoning
+    assert delta.content == content
