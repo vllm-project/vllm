@@ -243,6 +243,7 @@ Triton otherwise:
 VLLM_ROCM_USE_AITER=1 vllm serve mistralai/Mistral-Large-4-1T-A52B \
   --tensor-parallel-size 4 --quantization-config.moe.weight int4_per_group_32
 ```
+
 !!! info
 
     Re-quantization is available for both linear and MoE layers.
