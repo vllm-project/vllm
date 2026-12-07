@@ -14,7 +14,7 @@ import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.logger import init_logger
 from vllm.renderers import BaseRenderer
-from vllm.renderers.chat_utils import load_chat_template
+from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 from vllm.renderers.fingerprint import (
     build_manifest,
     collect_files,
@@ -133,10 +133,10 @@ def _flags(
     model_config: ModelConfig,
     args: Namespace,
     renderer: BaseRenderer,
-    chat_template: str | None,
-    default_chat_template_kwargs: dict[str, Any] | None,
     disabled_thinking_effort: str,
 ) -> dict[str, Any]:
+    # The template settings as the renderer applies them.
+    template = renderer.chat_template_config or ChatTemplateConfig()
     mm_config = model_config.multimodal_config
     language_model_only = bool(mm_config and mm_config.language_model_only)
     multimodal_active = mm_config is not None and not language_model_only
@@ -146,16 +146,16 @@ def _flags(
         "tokenizer_mode": args.tokenizer_mode,
         "config_format": args.config_format,
         "trust_remote_code": args.trust_remote_code,
-        "chat_template": _configured_chat_template(args, chat_template),
+        "chat_template": _configured_chat_template(args, template.chat_template),
         "chat_template_fallback": (
             _builtin_chat_template(model_config, renderer)
-            if chat_template is None
+            if template.chat_template is None
             else None
         ),
-        "chat_template_content_format": args.chat_template_content_format,
-        "default_chat_template_kwargs": default_chat_template_kwargs or None,
+        "chat_template_content_format": template.chat_template_content_format,
+        "default_chat_template_kwargs": template.default_chat_template_kwargs or None,
         "reasoning_parser": _configured_reasoning_parser(args),
-        "reasoning_effort_map": args.reasoning_effort_map or None,
+        "reasoning_effort_map": template.reasoning_effort_map or None,
         "anthropic_disabled_thinking_effort": disabled_thinking_effort,
         "exclude_tools_when_tool_choice_none": args.exclude_tools_when_tool_choice_none,
         "hf_overrides": args.hf_overrides or None,
@@ -168,7 +168,7 @@ def _flags(
             mm_config.video_pruning_method if mm_config and pruning_rate else None
         ),
         "max_model_len": model_config.max_model_len if multimodal_active else None,
-        "trust_request_chat_template": args.trust_request_chat_template,
+        "trust_request_chat_template": template.trust_request_chat_template,
     }
 
 
@@ -177,20 +177,16 @@ async def compute_render_fingerprint(
     args: Namespace,
     renderer: BaseRenderer,
     online_renderer: "OnlineRenderer",
-    *,
-    chat_template: str | None,
-    default_chat_template_kwargs: dict[str, Any] | None,
 ) -> RenderFingerprint | None:
     """Build the manifest from the resolved sources and the render flags.
 
     Args:
         model_config: The server's model config.
         args: Parsed CLI arguments; flags are recorded as configured.
-        renderer: The renderer that produces prompts.
+        renderer: The renderer that produces prompts; its chat template
+            config holds the template settings.
         online_renderer: Renders the probe prompts that show what
             `--anthropic-disabled-thinking-effort` does to a prompt.
-        chat_template: Text of `--chat-template`, if given.
-        default_chat_template_kwargs: The server's default template kwargs.
 
     Returns:
         The fingerprint, or None when it cannot be computed: the server has
@@ -216,8 +212,6 @@ async def compute_render_fingerprint(
             model_config,
             args,
             renderer,
-            chat_template=chat_template,
-            default_chat_template_kwargs=default_chat_template_kwargs,
             disabled_thinking_effort=disabled_thinking_effort,
         )
     except (OSError, ValueError, TypeError) as e:
@@ -230,8 +224,6 @@ def _compute(
     args: Namespace,
     renderer: BaseRenderer,
     *,
-    chat_template: str | None,
-    default_chat_template_kwargs: dict[str, Any] | None,
     disabled_thinking_effort: str,
 ) -> RenderFingerprint:
     token = model_config.hf_token
@@ -249,14 +241,7 @@ def _compute(
 
     manifest = build_manifest(
         collect_files(tokenizer_dir, config_dir, model_dir),
-        _flags(
-            model_config,
-            args,
-            renderer,
-            chat_template,
-            default_chat_template_kwargs,
-            disabled_thinking_effort,
-        ),
+        _flags(model_config, args, renderer, disabled_thinking_effort),
     )
     tag = renderer_tag(
         version=VLLM_VERSION,
