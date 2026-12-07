@@ -349,12 +349,17 @@ def FusedMoEFactory(
                 )
                 else 1.0
             ),
+            # MoERunner appends the shared-expert gate logits only in this case.
+            has_shared_expert_gate=gate is not None and shared_expert_gate is not None,
             zero_expert_type=zero_expert_type,
             num_logical_experts=logical_num_experts,
             hash_indices_table=hash_indices_table,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
         )
+    elif eplb_state is not None and router.eplb_state is None:
+        # A caller-built router still needs the layer's EPLB state to map experts.
+        router.eplb_state = eplb_state
 
     if params_dtype is None:
         params_dtype = torch.get_default_dtype()

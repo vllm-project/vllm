@@ -439,7 +439,7 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
         # Graph replays only handle pixel inputs, not precomputed embeddings.
         mm_config = self.multimodal_config
-        pixels_only = mm_config is None or not mm_config.enable_mm_embeds
+        pixels_only = mm_config is None or not mm_config.is_mm_embeds_enabled("image")
         return EncoderCudaGraphConfig(
             modalities=["image"] if graph_safe and pixels_only else [],
             buffer_keys=[
@@ -814,10 +814,6 @@ class PixtralForConditionalGeneration(
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self._require_language_model_eagle3()
         self.language_model.set_aux_hidden_state_layers(layers)
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        self._require_language_model_eagle3()
-        return self.language_model.get_eagle3_aux_hidden_state_layers()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         _vision_encoder_stacked_params = [
@@ -1453,7 +1449,6 @@ class PatchMerger(nn.Module):
         mlp_input_dim = vision_encoder_dim * (spatial_merge_size**2)
 
         self.spatial_merge_size = spatial_merge_size
-        self.mlp_input_dim = mlp_input_dim
 
         self.merging_layer = ReplicatedLinear(
             mlp_input_dim, vision_encoder_dim, bias=use_mlp_bias, return_bias=False
