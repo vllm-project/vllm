@@ -49,3 +49,47 @@ def test_serialize_vllm_model_forwards_model_revision(
 
     assert snapshot_download.call_args.args == ("repo/model",)
     assert snapshot_download.call_args.kwargs["revision"] == "pinned-revision"
+
+
+def test_serialize_extra_artifacts_skips_every_weight_format(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from huggingface_hub.utils import filter_repo_objects
+
+    snapshot_download = Mock()
+    monkeypatch.setattr(
+        tensorizer,
+        "hf_api",
+        lambda: SimpleNamespace(snapshot_download=snapshot_download),
+    )
+    tensorizer_args = SimpleNamespace(tensorizer_dir="/tmp/out", stream_kwargs={})
+
+    tensorizer.serialize_extra_artifacts(tensorizer_args, "facebook/opt-125m")
+
+    # The files in facebook/opt-125m; the three weight files are 250 MB each.
+    repo_files = [
+        "tf_model.h5",
+        "pytorch_model.bin",
+        "flax_model.msgpack",
+        "vocab.json",
+        "merges.txt",
+        "LICENSE.md",
+        "README.md",
+        ".gitattributes",
+        "tokenizer_config.json",
+        "config.json",
+        "special_tokens_map.json",
+        "generation_config.json",
+    ]
+    downloaded = filter_repo_objects(
+        repo_files,
+        ignore_patterns=snapshot_download.call_args.kwargs["ignore_patterns"],
+    )
+    assert sorted(downloaded) == [
+        "config.json",
+        "generation_config.json",
+        "merges.txt",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+        "vocab.json",
+    ]
