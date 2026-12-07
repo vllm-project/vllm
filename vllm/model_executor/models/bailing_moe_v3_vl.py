@@ -13,8 +13,6 @@ import torch.nn as nn
 from transformers import AutoProcessor, BatchFeature
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import MultiModalDummyOptions
-from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -198,31 +196,6 @@ class BailingMoeV3VLDummyInputsBuilder(Qwen2_5_VLDummyInputsBuilder):
         num_images = mm_counts.get("image", 0)
         num_videos = mm_counts.get("video", 0)
         return IMAGE_PLACEHOLDER * num_images + VIDEO_PLACEHOLDER * num_videos
-
-    def get_dummy_mm_data(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-        mm_options: MultiModalDummyOptions,
-    ) -> MultiModalDataDict:
-        target_width, target_height = self.info.get_image_size_with_most_features()
-        return {
-            "image": self._get_dummy_images(
-                width=target_width,
-                height=target_height,
-                num_images=mm_counts.get("image", 0),
-                overrides=mm_options.get("image"),
-            ),
-            "video": self._get_dummy_videos(
-                width=target_width,
-                height=target_height,
-                num_frames=self.info.get_num_frames_with_most_features(
-                    seq_len, mm_counts.get("video", 0)
-                ),
-                num_videos=mm_counts.get("video", 0),
-                overrides=mm_options.get("video"),
-            ),
-        }
 
 
 class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessingInfo]):

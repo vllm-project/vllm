@@ -432,6 +432,7 @@ def test_get_image_size_with_most_features(
         ),
         ("Qwen/Qwen2.5-VL-3B-Instruct", 20000, {"videos_kwargs": {"do_resize": False}}),
         ("LGAI-EXAONE/EXAONE-4.5-33B", 20000, None),
+        ("inclusionAI/Ling-3.0-flash-VL", 2048, None),
     ],
 )
 def test_max_video_tokens_fills_context(
