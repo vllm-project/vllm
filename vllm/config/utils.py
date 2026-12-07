@@ -114,16 +114,16 @@ def _runtime_default_to_none(value: Any, handler: Callable) -> Any:
     return None if value is _RUNTIME_DEFAULT else handler(value)
 
 
-def RuntimeDefault(**kwargs: Any) -> Any:
+def RuntimeDefault() -> Any:
     """Declare a config field whose value is decided at runtime.
 
     The annotation is the resolved type. The field must be set by the end of
     `VllmConfig.__post_init__`, which raises otherwise. Passing `None` means
-    unset. `kwargs` are forwarded to `pydantic.Field` and constrain set values.
+    unset.
     """
     field_info = cast(
         FieldInfo,
-        PydanticField(default=_RUNTIME_DEFAULT, validate_default=False, **kwargs),
+        PydanticField(default=_RUNTIME_DEFAULT, validate_default=False),
     )
     field_info.metadata += [
         WrapValidator(_none_to_runtime_default),

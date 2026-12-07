@@ -2578,6 +2578,7 @@ class VllmConfig:
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
         self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
+        # Must stay last, after every RuntimeDefault field has been resolved.
         assert_runtime_defaults_resolved(self)
 
     def _set_max_num_scheduled_tokens(self):

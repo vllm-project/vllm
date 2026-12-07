@@ -121,8 +121,7 @@ class DecodeConfig:
     cache_dtypes: CacheDtypes
     # Rows a request occupies in a decode step: 1 + the DSpark draft tokens.
     query_len: int
-    # Tune the executor's FlashInfer GEMMs at build
-    # (kernel_config.enable_flashinfer_autotune).
+    # Tune the executor's FlashInfer GEMMs at build.
     autotune: bool
     # Compile the executor's JIT kernels for every row count at build.
     jit_warmup: bool

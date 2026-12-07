@@ -566,7 +566,7 @@ def test_get_attr_docs_rejects_non_class():
 
 @config
 class RuntimeDefaultConfig:
-    size: int = RuntimeDefault(gt=0)
+    size: int = RuntimeDefault()
     """A size decided at runtime."""
 
 
@@ -576,7 +576,7 @@ def test_runtime_default_unset_until_set():
     assert is_runtime_default(RuntimeDefaultConfig(size=None).size)
     assert RuntimeDefaultConfig(size=4).size == 4
     with pytest.raises(ValidationError):
-        RuntimeDefaultConfig(size=0)
+        RuntimeDefaultConfig(size="four")
 
 
 def test_runtime_default_survives_copy_and_serializes_as_none():

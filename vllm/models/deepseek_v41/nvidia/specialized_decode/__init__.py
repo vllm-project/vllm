@@ -52,8 +52,7 @@ MIN_FLASHINFER_VERSION = "0.7.2"
 
 @dataclass(frozen=True, slots=True)
 class DecodeConfig:
-    # Tune the executor's FlashInfer GEMMs at build
-    # (kernel_config.enable_flashinfer_autotune).
+    # Tune the executor's FlashInfer GEMMs at build.
     autotune: bool
     # Compile the mHC pre-norm kernels of the executor's row counts.
     jit_warmup: bool
