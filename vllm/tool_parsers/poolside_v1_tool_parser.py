@@ -74,10 +74,6 @@ class PoolsideV1ToolParser(ToolParser):
 
         self.tool_calls_start_token = self.tool_call_start_token
 
-        self.func_call_regex = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
-        self.func_detail_regex = re.compile(
-            r"<tool_call>\s*([^\n<]+?)\s*\n?\s*(<arg_key>.*?)?</tool_call>", re.DOTALL
-        )
         self.func_arg_regex = re.compile(
             r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL
         )
@@ -179,25 +175,72 @@ class PoolsideV1ToolParser(ToolParser):
             request.skip_special_tokens = False
         return request
 
+    def _complete_tool_call_blocks(self, model_output: str) -> list[str]:
+        """Return each complete `<tool_call>...</tool_call>` block.
+
+        A `</tool_call>` inside an open `<arg_value>` belongs to the argument
+        string, not to the enclosing call, matching the streaming scanner.
+        """
+        blocks: list[str] = []
+        pos = 0
+        while (start := model_output.find(self.tool_call_start_token, pos)) != -1:
+            i = start + len(self.tool_call_start_token)
+            while True:
+                val_start = model_output.find(self.arg_val_start, i)
+                end = model_output.find(self.tool_call_end_token, i)
+                if end == -1:
+                    return blocks
+                if val_start != -1 and val_start < end:
+                    val_end = model_output.find(
+                        self.arg_val_end, val_start + len(self.arg_val_start)
+                    )
+                    if val_end == -1:
+                        break
+                    i = val_end + len(self.arg_val_end)
+                else:
+                    break
+            blocks.append(model_output[start : end + len(self.tool_call_end_token)])
+            pos = end + len(self.tool_call_end_token)
+        return blocks
+
+    def _parse_tool_call_block(self, block: str) -> tuple[str, str] | None:
+        """Split a complete tool-call block into its name and args region."""
+        body = block[
+            len(self.tool_call_start_token) : -len(self.tool_call_end_token)
+        ].lstrip()
+        cut = len(body)
+        for sep in ("\n", "<"):
+            idx = body.find(sep)
+            if idx != -1:
+                cut = min(cut, idx)
+        name = body[:cut].strip()
+        if not name:
+            return None
+        args_start = body.find(self.arg_key_start)
+        if args_start == -1:
+            return name, ""
+        if body[cut:args_start].strip():
+            return None
+        return name, body[args_start:]
+
     def extract_tool_calls(
         self,
         model_output: str,
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
-        matched_tool_calls = self.func_call_regex.findall(model_output)
+        matched_tool_calls = self._complete_tool_call_blocks(model_output)
         logger.debug("model_output: %s", model_output)
         try:
             tool_calls: list[ToolCall] = []
             for match in matched_tool_calls:
-                tc_detail = self.func_detail_regex.search(match)
-                if not tc_detail:
+                tc_detail = self._parse_tool_call_block(match)
+                if tc_detail is None:
                     logger.warning(
                         "Failed to parse tool call details from: %s",
                         match,
                     )
                     continue
-                tc_name = tc_detail.group(1).strip()
-                tc_args = tc_detail.group(2)
+                tc_name, tc_args = tc_detail
                 pairs = self.func_arg_regex.findall(tc_args) if tc_args else []
                 arg_dct: dict[str, Any] = {}
                 for key, value in pairs:

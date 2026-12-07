@@ -388,3 +388,70 @@ def test_nullable_string_keeps_raw_text(raw: str, expected: Any, stream: bool) -
     else:
         calls = parser.extract_tool_calls(output, request).tool_calls
     assert [json.loads(c.function.arguments) for c in calls] == [{"note": expected}]
+
+
+def test_non_streaming_parses_value_containing_tool_call_end_tag() -> None:
+    request = _build_chat_request(tool_choice="auto")
+    parser = _make_parser(request)
+
+    content = "printf '<tool_call>not-a-call</tool_call>' && echo done\n"
+    model_output = (
+        "<tool_call>write_file\n"
+        "<arg_key>content</arg_key>\n"
+        f"<arg_value>{content}</arg_value>\n"
+        "</tool_call>"
+    )
+
+    result = parser.extract_tool_calls(model_output, request)
+
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.name == "write_file"
+    assert json.loads(result.tool_calls[0].function.arguments) == {"content": content}
+
+
+def test_non_streaming_parses_calls_after_value_with_end_tag() -> None:
+    request = _build_chat_request(tool_choice="auto")
+    parser = _make_parser(request)
+
+    first = "echo '</tool_call>' > out.txt"
+    second = "plain"
+    model_output = (
+        "<tool_call>write_file\n"
+        "<arg_key>content</arg_key>\n"
+        f"<arg_value>{first}</arg_value>\n"
+        "</tool_call>\n"
+        "<tool_call>write_file\n"
+        "<arg_key>content</arg_key>\n"
+        f"<arg_value>{second}</arg_value>\n"
+        "</tool_call>"
+    )
+
+    result = parser.extract_tool_calls(model_output, request)
+
+    assert result.tools_called
+    assert [json.loads(tc.function.arguments) for tc in result.tool_calls] == [
+        {"content": first},
+        {"content": second},
+    ]
+
+
+def test_non_streaming_matches_streaming_with_embedded_end_tag() -> None:
+    request = _build_chat_request(tool_choice="auto")
+    parser = _make_parser(request)
+
+    content = "echo '</tool_call>' > out.txt"
+    model_output = (
+        "<tool_call>write_file\n"
+        "<arg_key>content</arg_key>\n"
+        f"<arg_value>{content}</arg_value>\n"
+        "</tool_call>"
+    )
+
+    non_streaming = parser.extract_tool_calls(model_output, request)
+    streaming = run_tool_extraction_streaming(parser, list(model_output), request)
+
+    assert non_streaming.tools_called and streaming.tool_calls
+    non_streaming_args = json.loads(non_streaming.tool_calls[0].function.arguments)
+    streaming_args = json.loads(streaming.tool_calls[0].function.arguments)
+    assert non_streaming_args == streaming_args == {"content": content}
