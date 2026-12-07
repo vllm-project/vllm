@@ -129,7 +129,7 @@ Startup fails for:
 - platforms other than CUDA and ROCm
 
 Requests fail for `return_activation_scores` when the engine has no
-activation monitor.
+activation monitor, and on the token-in/token-out generate API.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are
