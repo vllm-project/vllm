@@ -74,7 +74,7 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.kv_hints.actions import SetPriority
+from vllm.v1.kv_hints.actions import ClearPriority, SetPriority
 from vllm.v1.kv_hints.dispatch import KvHintDispatcher, UnsupportedExecutor
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
@@ -412,12 +412,20 @@ class Scheduler(SchedulerInterface):
             if not isinstance(manager, MambaManager)
         )
         self.kv_hint_dispatcher = KvHintDispatcher()
-        # Placeholder until a G1 priority executor exists; hints run through
+        # Placeholders until a G1 priority executor exists; hints run through
         # their hooks and report unsupported.
         self.kv_hint_dispatcher.register(
             "vllm.set_priority",
             "1.0",
             SetPriority,
+            UnsupportedExecutor(
+                frozenset({"GPU"}), reason="No G1 priority executor is configured"
+            ),
+        )
+        self.kv_hint_dispatcher.register(
+            "vllm.clear_priority",
+            "1.0",
+            ClearPriority,
             UnsupportedExecutor(
                 frozenset({"GPU"}), reason="No G1 priority executor is configured"
             ),

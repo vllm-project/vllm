@@ -4,28 +4,33 @@
 import msgspec
 import pytest
 
-from vllm.v1.kv_hints.actions import SetPriority
+from vllm.v1.kv_hints.actions import ClearPriority, SetPriority
 from vllm.v1.kv_hints.fields import BlockHashes, OutputTokens, TokenRange
 
 pytestmark = pytest.mark.cpu_test
 
 
-def _payload(blocks: dict, **overrides) -> dict:
+_ACTION_FIELDS: dict[type, dict] = {
+    SetPriority: {"priority": 50, "ttl_unit": "sec", "ttl_value": 60},
+    ClearPriority: {},
+}
+
+
+def _payload(blocks: dict, action: type = SetPriority, **overrides) -> dict:
     return {
         "apply_at": "completion",
         "blocks": blocks,
         "location": "GPU",
-        "priority": 50,
-        "ttl_unit": "sec",
-        "ttl_value": 60,
+        **_ACTION_FIELDS[action],
         **overrides,
     }
 
 
-def _decode(payload: dict) -> SetPriority:
-    return msgspec.convert(payload, type=SetPriority, strict=True)
+def _decode(payload: dict, action: type = SetPriority):
+    return msgspec.convert(payload, type=action, strict=True)
 
 
+@pytest.mark.parametrize("action", [SetPriority, ClearPriority])
 @pytest.mark.parametrize(
     ("apply_at", "blocks", "expected"),
     [
@@ -43,11 +48,22 @@ def _decode(payload: dict) -> SetPriority:
         ("completion", {"type": "output_tokens"}, OutputTokens()),
     ],
 )
-def test_each_blocks_type_decodes_at_its_allowed_hooks(apply_at, blocks, expected):
-    action = _decode(_payload(blocks, apply_at=apply_at))
+def test_each_blocks_type_decodes_at_its_allowed_hooks(
+    action, apply_at, blocks, expected
+):
+    decoded = _decode(_payload(blocks, action, apply_at=apply_at), action)
 
-    assert action.apply_at == apply_at
-    assert action.blocks == expected
+    assert decoded.apply_at == apply_at
+    assert decoded.blocks == expected
+
+
+@pytest.mark.parametrize("action", [SetPriority, ClearPriority])
+@pytest.mark.parametrize(
+    "blocks", [{"type": "token_range", "start": 0}, {"type": "output_tokens"}]
+)
+def test_blocks_the_request_creates_are_rejected_at_admission(action, blocks):
+    with pytest.raises(msgspec.ValidationError, match="apply_at: completion"):
+        _decode(_payload(blocks, action, apply_at="admission"), action)
 
 
 def test_block_hashes_keep_all_64_bits_from_json():
@@ -71,14 +87,6 @@ def test_priority_is_optional_and_defaults_to_the_lowest(priority, expected):
 @pytest.mark.parametrize(
     "payload",
     [
-        pytest.param(
-            _payload({"type": "token_range", "start": 0}, apply_at="admission"),
-            id="token-range-at-admission",
-        ),
-        pytest.param(
-            _payload({"type": "output_tokens"}, apply_at="admission"),
-            id="output-tokens-at-admission",
-        ),
         pytest.param(
             _payload({"type": "output_tokens"}, apply_at="ingress"), id="apply-at"
         ),

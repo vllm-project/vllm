@@ -16,9 +16,9 @@ class SetPriority(  # type: ignore[call-arg]
 
     Copies without a priority are evicted first, in the policy's own order.
     Copies with a priority are evicted after them, lowest priority first, and
-    the policy's own order breaks ties. A priority ends only when its TTL
-    ends. The executor decides which earlier priorities a hint can change, for
-    example by session ID.
+    the policy's own order breaks ties. A priority ends when its TTL ends or
+    when `vllm.clear_priority` clears it. The executor decides which earlier
+    priorities a hint can change or clear, for example by session ID.
     """
 
     apply_at: ApplyAt
@@ -30,6 +30,30 @@ class SetPriority(  # type: ignore[call-arg]
     priority: Annotated[int, msgspec.Meta(ge=1, le=100)] = 1
     # Options for the executor, such as a hard pin. The executor decides what
     # they mean.
+    extra_args: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.apply_at == "admission" and not isinstance(self.blocks, BlockHashes):
+            raise ValueError(
+                "token_range and output_tokens name blocks that the request "
+                "creates, so they need apply_at: completion"
+            )
+
+
+class ClearPriority(  # type: ignore[call-arg]
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True
+):
+    """`vllm.clear_priority`: clear an eviction priority on cached copies.
+
+    The named copies return to the normal eviction policy once no priority
+    remains on them. The executor decides which earlier priorities a hint can
+    clear, for example by session ID.
+    """
+
+    apply_at: ApplyAt
+    blocks: Blocks
+    location: Location
+    # Options for the executor. The executor decides what they mean.
     extra_args: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
