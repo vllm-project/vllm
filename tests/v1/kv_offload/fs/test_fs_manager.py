@@ -35,7 +35,11 @@ def _key(i: int) -> OffloadKey:
 
 
 def _file_mapper(
-    root_dir: str, tp_size: int = 1, pp_size: int = 1, rank: int = 0
+    root_dir: str,
+    tp_size: int = 1,
+    pp_size: int = 1,
+    pcp_size: int = 1,
+    rank: int = 0,
 ) -> FileMapper:
     return FileMapper(
         root_dir=root_dir,
@@ -44,7 +48,7 @@ def _file_mapper(
         blocks_per_file=1,
         tp_size=tp_size,
         pp_size=pp_size,
-        pcp_size=1,
+        pcp_size=pcp_size,
         dcp_size=1,
         rank=rank,
         dtype="float16",
@@ -189,7 +193,7 @@ def test_reset_cache_drops_index_and_in_flight_stores(manager):
     assert output.keys_to_store == [stored, in_flight]
 
 
-def test_on_step_end_completes_stores_and_ignores_loads(manager):
+def test_on_step_end_completes_stores_and_ignores_successful_loads(manager):
     stored, failed, loaded = _key(1), _key(2), _key(3)
     manager.prepare_store([stored, failed], _CTX, trigger=_TRIGGER)
 
@@ -227,15 +231,18 @@ def test_failed_load_is_forgotten(manager, mapper):
     assert output is not None and output.keys_to_store == [key]
 
 
-@pytest.mark.parametrize("tp_size,pp_size", [(2, 1), (1, 2), (2, 2)])
-def test_disk_hit_requires_every_rank_file(tmp_path, tp_size, pp_size):
+@pytest.mark.parametrize(
+    "tp_size,pp_size,pcp_size", [(2, 1, 1), (1, 2, 1), (1, 1, 2), (2, 2, 1)]
+)
+def test_disk_hit_requires_every_rank_file(tmp_path, tp_size, pp_size, pcp_size):
     """Each worker loads its own file, so the scheduler (rank 0) reports a disk
     HIT only once every rank's file exists, e.g. not after one rank's store
     failed or a crash between ranks' writes."""
     root, key = str(tmp_path), _key(1)
-    num_ranks = tp_size * pp_size
+    num_ranks = tp_size * pp_size * pcp_size
     rank_mappers = [
-        _file_mapper(root, tp_size, pp_size, rank) for rank in range(num_ranks)
+        _file_mapper(root, tp_size, pp_size, pcp_size, rank)
+        for rank in range(num_ranks)
     ]
     for rank_mapper in rank_mappers[:-1]:
         _write_file(rank_mapper, key)
@@ -261,3 +268,32 @@ def test_single_rank_lookup_ignores_other_ranks(tmp_path):
         assert list(lookup.batch_lookup([key], _CTX)) == [True]
     finally:
         lookup.shutdown()
+
+
+def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
+    """In one batch, each key hits only on its own complete set of files, here
+    at TP=2 with one key missing _r0 and another missing _r1."""
+    root = str(tmp_path)
+    r0, r1 = _file_mapper(root, tp_size=2), _file_mapper(root, tp_size=2, rank=1)
+    only_r1, only_r0, both = _key(1), _key(2), _key(3)
+    for mapper, key in [(r1, only_r1), (r0, only_r0), (r0, both), (r1, both)]:
+        _write_file(mapper, key)
+    lookup = FsAsyncLookupManager(r0, tier_type="fs", all_ranks=True)
+    try:
+        keys = [only_r1, only_r0, both]
+        assert list(lookup.batch_lookup(keys, _CTX)) == [False, False, True]
+    finally:
+        lookup.shutdown()
+
+
+def test_disk_hit_checks_this_engines_ranks(tmp_path):
+    """With external_launcher and DP=2 at TP=2, the second replica owns ranks 2
+    and 3, so the first replica's files must not make it hit."""
+    root, key = str(tmp_path), _key(1)
+    for rank in (0, 1):
+        _write_file(_file_mapper(root, tp_size=2, rank=rank), key)
+    manager = FSOffloadingManager(_file_mapper(root, tp_size=2, rank=2))
+    try:
+        assert _resolve(manager, key) is LookupResult.MISS
+    finally:
+        manager.shutdown()

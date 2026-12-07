@@ -32,14 +32,22 @@ class FsAsyncLookupManager(AsyncLookupManager):
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
         fm = self._file_mapper
-        groups = [
+        key_paths = [
             fm.get_all_rank_file_names(k) if self._all_ranks else [fm.get_file_name(k)]
             for k in keys
         ]
-        paths = [p for g in groups for p in g]
-        if _HAS_BATCH_LOOKUP_C:
-            # C extension: GIL released for the entire faccessat() batch.
-            found = iter(batch_lookup_C(paths))
-        else:
-            found = map(os.path.exists, paths)
-        return [all([next(found) for _ in g]) for g in groups]
+        found = [True] * len(keys)
+        # One rank at a time, probing only keys whose files all exist so far.
+        for rank_paths in zip(*key_paths):
+            alive = [i for i, hit in enumerate(found) if hit]
+            if not alive:
+                break
+            paths = [rank_paths[i] for i in alive]
+            if _HAS_BATCH_LOOKUP_C:
+                # C extension: GIL released for the entire faccessat() batch.
+                hits = batch_lookup_C(paths)
+            else:
+                hits = map(os.path.exists, paths)
+            for i, hit in zip(alive, hits, strict=True):
+                found[i] = hit
+        return found
