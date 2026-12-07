@@ -14,8 +14,15 @@ steps:
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/kernels/linear
   - tests/quantization
+  - tests/kernels/quantization/test_triton_w4a16.py
+  - tests/kernels/quantization/test_w4a16_kernel_selection.py
   commands:
+  - >-
+    pytest -v -s
+    tests/kernels/quantization/test_triton_w4a16.py
+    tests/kernels/quantization/test_w4a16_kernel_selection.py
   # - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py
   - >-
     VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s

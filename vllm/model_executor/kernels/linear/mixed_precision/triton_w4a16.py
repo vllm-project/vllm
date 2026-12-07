@@ -321,10 +321,11 @@ def triton_w4a16_gemm(
 
 
 class TritonW4A16LinearKernel(MPLinearKernel):
-    """Triton-based W4A16 GEMM kernel for ROCm (MI300 and newer).
+    """Triton-based W4A16 GEMM kernel for ROCm (MI300 and newer) and XPU.
 
     Supports GPTQ-format int4 weights (uint4b8 symmetric, uint4 asymmetric)
-    and, on ROCm, symmetric int8 weights (uint8b128) with grouped quantization.
+    and, on ROCm and XPU, symmetric int8 weights (uint8b128) with grouped
+    quantization.
     Weight tensors are transposed from the compressed-tensors checkpoint layout
     to the kernel's [K, N//pack] layout.
     """
@@ -338,8 +339,8 @@ class TritonW4A16LinearKernel(MPLinearKernel):
 
     @classmethod
     def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
-        if not (current_platform.is_rocm() or current_platform.is_cuda()):
-            return False, "TritonW4A16LinearKernel requires CUDA or ROCm"
+        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+            return False, "TritonW4A16LinearKernel requires CUDA, ROCm or XPU"
 
         if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
@@ -350,10 +351,10 @@ class TritonW4A16LinearKernel(MPLinearKernel):
                 ),
             )
 
-        if not current_platform.is_rocm() and (
+        if current_platform.is_cuda() and (
             c.weight_type.size_bits == 8 or c.group_size == 16
         ):
-            return False, "8-bit weights and group size 16 are ROCm-only"
+            return False, "8-bit weights and group size 16 are ROCm/XPU-only"
 
         if c.act_type not in (torch.float16, torch.bfloat16):
             return False, "Only float16/bfloat16 activations are supported"

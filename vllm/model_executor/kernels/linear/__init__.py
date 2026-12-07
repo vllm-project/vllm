@@ -592,6 +592,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
         XPUwNa16LinearKernel,
+        TritonW4A16LinearKernel,
     ],
     PlatformEnum.CPU: [
         Dynamic4bitLinearKernel,
