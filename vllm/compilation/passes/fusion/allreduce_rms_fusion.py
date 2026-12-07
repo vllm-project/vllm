@@ -1540,9 +1540,7 @@ class AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
         return _replacement
 
 
-class AiterAllreduceFusedAddRMSNormPerTokenQuantFP8Pattern(
-    BasePattern, VllmPatternReplacement
-):
+class AiterAllreduceFusedAddRMSNormPerTokenQuantFP8Pattern(VllmPatternReplacement):
     """Fuse AllReduce + RMSNorm (fused_add) + per-token FP8 quant into
     a single AITER custom op.
 
@@ -1553,13 +1551,7 @@ class AiterAllreduceFusedAddRMSNormPerTokenQuantFP8Pattern(
     Lowers to `rocm_aiter_fused_allreduce_rmsnorm_quant_per_token`.
     """
 
-    def __init__(
-        self,
-        epsilon: float,
-        dtype: torch.dtype,
-        device: str | None,
-    ) -> None:
-        super().__init__(dtype, device)
+    def __init__(self, epsilon: float, dtype: torch.dtype) -> None:
         self.epsilon = epsilon
         self.dtype = dtype
         self.FUSED_AR_RMS_QUANT_OP = (
@@ -1577,7 +1569,11 @@ class AiterAllreduceFusedAddRMSNormPerTokenQuantFP8Pattern(
 
     def get_inputs(self) -> list[torch.Tensor]:
         # residual, input, weight
-        return [self.empty(5, 16), self.empty(5, 16), self.empty(16)]
+        return [
+            self.empty(5, 16, dtype=self.dtype),
+            self.empty(5, 16, dtype=self.dtype),
+            self.empty(16, dtype=self.dtype),
+        ]
 
     @property
     def pattern(self):
@@ -1722,9 +1718,7 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
             if supports_per_token_quant:
                 self.register(
                     AiterAllreduceFusedAddRMSNormPerTokenQuantFP8Pattern(
-                        epsilon,
-                        self.model_dtype,
-                        self.device,
+                        epsilon, self.model_dtype
                     )
                 )
 
