@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config.weight_transfer import WeightTransferConfig
+from vllm.device_allocator.alloc_conf import non_expandable_allocations
 from vllm.distributed.weight_transfer.base import (
     ParamMeta,
     WeightTransferEngine,
@@ -516,9 +517,15 @@ class ShardedRDTWeightTransferEngine(
         self._slot_bytes = slot = max((b.nbytes for b in buckets), default=0)
         if not slot:
             return
-        arena = torch.empty(
-            self._num_buffers * slot, dtype=torch.uint8, device=self.device
-        )
+        # NIXL cannot register what expandable segments hand out: UCX's ROCm
+        # transports only take plain HSA pointers, so a VMM pointer reads as
+        # host memory and `rocm_cpy` fails with `NIXL_ERR_BACKEND`. The
+        # extensible KV cache turns them on for the rest of the process once it
+        # caps the allocator, which is before this engine plans.
+        with non_expandable_allocations():
+            arena = torch.empty(
+                self._num_buffers * slot, dtype=torch.uint8, device=self.device
+            )
         register_nixl_memory(arena)
         self._arena = arena
         for b in buckets:
