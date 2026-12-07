@@ -54,7 +54,12 @@ def _draft_cache_config(vllm_config: VllmConfig) -> CacheConfig:
             target_cache_dtype,
             draft_cache_dtype,
         )
-    return replace(cache_config, cache_dtype=draft_cache_dtype)
+    # Shallow copy instead of replace(): replace() rebuilds CacheConfig and
+    # drops init=False state such as kv_cache_layout and
+    # user_specified_block_size.
+    draft_cache_config = copy.copy(cache_config)
+    draft_cache_config.cache_dtype = draft_cache_dtype
+    return draft_cache_config
 
 
 def with_draft_dtype(vllm_config: VllmConfig, dtype: torch.dtype) -> VllmConfig:
