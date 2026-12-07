@@ -257,14 +257,13 @@ void rotary_embedding_out(torch::stable::Tensor& positions,
                           int64_t head_size,
                           torch::stable::Tensor& cos_sin_cache, bool is_neox);
 
-void fused_qk_norm_rope(torch::stable::Tensor& qkv, int64_t num_heads_q,
-                        int64_t num_heads_k, int64_t num_heads_v,
-                        int64_t head_dim, double eps,
-                        torch::stable::Tensor& q_weight,
-                        torch::stable::Tensor& k_weight,
-                        torch::stable::Tensor& cos_sin_cache, bool is_neox,
-                        torch::stable::Tensor& position_ids,
-                        int64_t forced_token_heads_per_warp);
+void fused_qk_norm_rope(
+    torch::stable::Tensor& qkv, int64_t num_heads_q, int64_t num_heads_k,
+    int64_t num_heads_v, int64_t head_dim, double eps,
+    torch::stable::Tensor& q_weight, torch::stable::Tensor& k_weight,
+    std::optional<torch::stable::Tensor> const& cos_sin_cache, bool is_neox,
+    std::optional<torch::stable::Tensor> const& position_ids,
+    int64_t forced_token_heads_per_warp);
 
 void fused_deepseek_v4_kv_rope_insert(
     torch::stable::Tensor const& kv, torch::stable::Tensor& k_cache,
@@ -459,7 +458,8 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor const& num_accepted_tokens,
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
-    double scale, double norm_eps, const std::string& output_gate_activation);
+    double scale, double norm_eps, const std::string& output_gate_activation,
+    bool enable_pdl);
 
 #endif
 
