@@ -206,6 +206,20 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         num_groups, _ = self._get_video_groups(seq_len, num_videos, video_kwargs)
         return num_groups * int(video_kwargs["temporal_patch_size"])
 
+    def get_dummy_seq_len(
+        self,
+        seq_len: int,
+        max_encoder_tokens: int | None = None,
+    ) -> int:
+        max_tokens = self.get_mm_max_tokens_per_item(seq_len, {"video": 1})["video"]
+        if max_encoder_tokens is None or max_encoder_tokens >= max_tokens:
+            return seq_len
+        video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
+        _, _, text_tokens = self._get_video_limits(seq_len, 1, video_kwargs)
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        num_text_tokens = text_tokens[-(-max_encoder_tokens // max_group_tokens)]
+        return min(seq_len, max_encoder_tokens + num_text_tokens)
+
     @cached_property
     def _video_text_tokens(self) -> list[int]:
         return [1]

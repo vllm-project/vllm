@@ -5,7 +5,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from vllm.config import SchedulerConfig, VllmConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.encoder_budget import MultiModalBudget
 
 from ...utils import build_model_context
 
@@ -265,3 +267,47 @@ def test_unlimited_loader_frames_keep_dummy_prompt_within_context():
     dummy = processor.get_dummy_mm_inputs({"video": 1})
 
     assert len(dummy["prompt_token_ids"]) <= 8191
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs", "shapes", "max_profiled_tokens"),
+    [(16, [(128, 280, 336)] * 2, 16384), (1, [(128, 336, 336)], 9216)],
+)
+def test_profile_covers_videos_scheduled_together(
+    max_num_seqs: int, shapes: list[tuple[int, int, int]], max_profiled_tokens: int
+):
+    ctx = build_model_context(
+        MODEL_ID,
+        model_config_kwargs={
+            "max_model_len": 32768,
+            "media_io_kwargs": {"video": {"num_frames": 128}},
+        },
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=32768,
+        max_num_batched_tokens=16384,
+        max_num_seqs=max_num_seqs,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    processor = budget.processor
+    scheduled = sum(
+        processor(
+            processor.dummy_inputs.get_dummy_text({"video": 1}),
+            mm_items=processor.info.parse_mm_data({"video": [_video(*shape)]}),
+            hf_processor_mm_kwargs={},
+        )["mm_placeholders"]["video"][0].get_num_embeds()
+        for shape in shapes
+    )
+    merge_size = processor.info.get_hf_processor().video_processor.merge_size
+    profiled = sum(
+        int(item.get_data()["video_grid_thw"].prod()) // merge_size**2
+        for _, item in budget.get_dummy_encoder_profile_inputs()
+    )
+
+    assert scheduled <= profiled <= max_profiled_tokens
