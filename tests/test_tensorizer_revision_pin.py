@@ -66,11 +66,17 @@ def test_serialize_extra_artifacts_skips_every_weight_format(
 
     tensorizer.serialize_extra_artifacts(tensorizer_args, "facebook/opt-125m")
 
-    # The files in facebook/opt-125m; the three weight files are 250 MB each.
+    # facebook/opt-125m's files, plus weight formats other repos ship
+    # (gpt2 has all three) and tokenizer files that must be kept.
     repo_files = [
         "tf_model.h5",
         "pytorch_model.bin",
         "flax_model.msgpack",
+        "onnx/decoder_model.onnx",
+        "rust_model.ot",
+        "model-q4.gguf",
+        "tokenizer.json",
+        "tokenizer.model",
         "vocab.json",
         "merges.txt",
         "LICENSE.md",
@@ -90,6 +96,8 @@ def test_serialize_extra_artifacts_skips_every_weight_format(
         "generation_config.json",
         "merges.txt",
         "special_tokens_map.json",
+        "tokenizer.json",
+        "tokenizer.model",
         "tokenizer_config.json",
         "vocab.json",
     ]
