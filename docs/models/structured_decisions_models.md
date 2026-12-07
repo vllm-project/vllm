@@ -261,7 +261,8 @@ Use OpenAI Python SDK 3.26.0 or newer for `client.decisions.create`.
 `null` for unnamed questions. Choice values preserve strings and booleans.
 Score questions use the model's native score prompt, as on `/v1/systemone`.
 Each level is rendered in request order as its label or `label - description`
-when a description is supplied. The returned score is the probability-weighted
+when a description is supplied, except on [Decision 3.0](#decision-30), which
+shows only the label. The returned score is the probability-weighted
 average of the zero-based level indices.
 
 The request contract follows the OpenAI OpenAPI schemas retrieved on
