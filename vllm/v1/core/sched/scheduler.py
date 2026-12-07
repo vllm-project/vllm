@@ -1383,7 +1383,13 @@ class Scheduler(SchedulerInterface):
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
-                    break
+                    if self.connector is None:
+                        break
+                    # Keep scanning for connector lookups and async KV loads.
+                    # This request waits only for capacity, so is not deferred.
+                    skip_request(request_queue)
+                    self.deferred_waiting.discard(request)
+                    continue
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
