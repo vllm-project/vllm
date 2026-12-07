@@ -43,6 +43,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(
+    ("counts", "capacity", "graph_mode", "expected"),
+    [
+        ([1] * 8, 1024, "FULL", 1),
+        ([17] + [0] * 7, 1024, "FULL", 3),
+        ([1024] * 8, 1024, "FULL", 1024),
+        ([0] * 8, 1024, "FULL", None),
+        ([8] * 8, 1024, "NONE", None),
+        ([8] * 8, 1024, "PIECEWISE", None),
+        ([513] + [1] * 7, 512, "FULL", None),
+        ([1025] + [1] * 7, 2048, "FULL", None),
+    ],
+)
+def test_ergo_fused_ep_policy_uses_dp_wide_rows(counts, capacity, graph_mode, expected):
+    from vllm.config import CUDAGraphMode
+    from vllm.models.ergo.amd.fused_ep import fused_ep_rows_hint
+
+    assert fused_ep_rows_hint(counts, capacity, CUDAGraphMode[graph_mode]) == expected
+
+
 # Helpers -----------------------------------------------------------------
 
 
