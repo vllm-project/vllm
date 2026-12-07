@@ -676,7 +676,7 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _merged_matches_two_launches(
-    vllm_runner, monkeypatch, tp: int = 8, kv: str = "auto"
+    vllm_runner, monkeypatch, tp: int, kv: str, drafts: int
 ) -> None:
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
@@ -694,8 +694,8 @@ def _merged_matches_two_launches(
     # fp8_e4m3 KV rows go through aiter's sparse MLA on vLLM's path
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     g = torch.Generator().manual_seed(0)
-    # one request, then two at once: 7 then 14 target rows, 6 then 12 draft
-    # rows
+    # one request, then two at once: 1 + drafts then twice that target rows,
+    # drafts then twice that draft rows
     prompts = [
         torch.randint(1000, 60000, (n,), generator=g).tolist()
         for n in (1000, 1300, 1700)
@@ -721,7 +721,7 @@ def _merged_matches_two_launches(
         enable_prefix_caching=False,
         kv_cache_memory_bytes=2 << 30,
         kv_cache_dtype=kv,
-        speculative_config={"method": "dspark", "num_speculative_tokens": 6},
+        speculative_config={"method": "dspark", "num_speculative_tokens": drafts},
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
             "max_cudagraph_capture_size": 16,
@@ -931,9 +931,11 @@ def test_mono_decode_matches_the_model(
                     assert q < 1.3 * c, f"rank {rank} layer {i} {what} {q} vs {c}"
 
     # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP4 and TP8
-    # (`mono_decode.MERGE_WIDTHS`).
+    # (`mono_decode.MERGE_WIDTHS`): the widths of 6 drafts on the default KV
+    # layout, those of 5 drafts (the CI recipe) on both.
     if (tp, rows) in ((4, 8), (8, 8)) and arch == "cdna4":
-        _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv)
+        for drafts in (6, 5) if kv == "auto" else (5,):
+            _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv, drafts)
 
 
 def test_mono_decode_matches_the_model_fp8_per_channel(

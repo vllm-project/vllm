@@ -775,7 +775,7 @@ def test_merge_widths_cover_every_step_width(tp, draft):
     step = 5 if draft else 6
     widths = md.MERGE_WIDTHS[(tp, draft)]
     six = step + 1
-    assert widths == tuple(sorted({*range(step, md.MAX_ROWS + 1, step), six, 2 * six}))
+    assert widths == tuple(sorted({*(step * n for n in range(1, 9)), six, 2 * six}))
     assert all(SLICES + 2 * rows <= BLOCKS for rows in widths)
 
 

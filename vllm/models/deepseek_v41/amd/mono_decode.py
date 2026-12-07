@@ -92,7 +92,7 @@ def _routed_inter_942() -> int:
 def _merge_widths(draft: bool) -> tuple[int, ...]:
     five = 5 if draft else 6  # rows a request of 5 drafts
     six = five + 1  # and of 6 drafts
-    return tuple(sorted({*range(five, MAX_ROWS + 1, five), six, 2 * six}))
+    return tuple(sorted({*(five * n for n in range(1, 9)), six, 2 * six}))
 
 
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
