@@ -1379,6 +1379,7 @@ def get_hf_image_processor_config(
 
             local_dir = snapshot_download(
                 model_id=model,
+                revision=revision,
                 allow_patterns=["*config*.json"],
             )
         return get_image_processor_config(

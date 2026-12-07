@@ -652,10 +652,15 @@ def test_get_hf_image_processor_config_modelscope_remote_id(monkeypatch):
     with patch.object(
         config_module, "get_image_processor_config", return_value=sentinel
     ) as mocked:
-        result = config_module.get_hf_image_processor_config("Qwen/Qwen4-35B-A3B-FP8")
+        result = config_module.get_hf_image_processor_config(
+            "Qwen/Qwen4-35B-A3B-FP8", revision="v1.2.3"
+        )
     assert result is sentinel
     snapshot_download.assert_called_once()
     assert snapshot_download.call_args.kwargs.get("allow_patterns") == ["*config*.json"]
+    # The pinned revision must reach snapshot_download so the config matches
+    # the weights/tokenizer revision.
+    assert snapshot_download.call_args.kwargs.get("revision") == "v1.2.3"
     assert mocked.call_args.args[0] == "/fake/snapshot"
 
 
