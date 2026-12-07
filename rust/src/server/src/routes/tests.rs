@@ -6605,6 +6605,63 @@ async fn generate_expands_content_parts_after_features() {
     engine_task.finish().await;
 }
 
+/// With the SHM processor cache, an image prepared from raw media carries a
+/// cache address instead of `pixel_values`. It still reaches an engine that
+/// is no EC or KV consumer: only inline features face the encoder-input gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+            .expect("decode render response");
+    let placeholder = &rendered["features"]["mm_placeholders"]["image"][0];
+    let offset = placeholder["offset"].as_u64().unwrap() as usize;
+    let length = placeholder["length"].as_u64().unwrap() as usize;
+    let mut token_ids: Vec<u32> =
+        serde_json::from_value(rendered["token_ids"].clone()).expect("decode token IDs");
+    token_ids.splice(offset..offset + length, [151655]);
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            // Room for the image's 4.8 MB of `pixel_values`.
+            data_buffer_size: 1 << 24,
+            max_object_size: 1 << 23,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-generate-shm-content-parts",
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert!(data.contains_key("address"), "{:?}", data.keys());
+            assert!(!features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat.with_mm_processor_cache(Some(cache))),
+        "/inference/v1/generate",
+        json!({
+            "token_ids": token_ids,
+            "content_parts": [{"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "image-1"}],
+            "sampling_params": {},
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
 /// A `content_parts` placeholder before the last `features` range is left
 /// unexpanded, so its image finds no placeholder: a 400, as in Python.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

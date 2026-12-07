@@ -518,8 +518,8 @@ impl ChatLlm {
     /// Raw content is preprocessed; inline features are checked against model
     /// capabilities, modality limits, and the final prompt positions. With
     /// both, raw content expands only the tokens after the last feature range.
-    /// Features without the model's encoder input need an engine that allows
-    /// missing multimodal embeddings.
+    /// Inline features without the model's encoder input need an engine that
+    /// allows missing multimodal embeddings.
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
@@ -539,22 +539,25 @@ impl ChatLlm {
             multimodal::preprocessed::validate_features(&mut media.preprocessed, token_ids.len())?;
             return Ok(Some(media.preprocessed));
         }
-        let features = self.processor.prepare_media(media, token_ids).await?;
-        self.check_encoder_inputs(features.as_deref().unwrap_or_default())?;
-        Ok(features)
+        self.check_encoder_inputs(&media.preprocessed)?;
+        self.processor.prepare_media(media, token_ids).await
     }
 
-    /// Reject features without the model's encoder input unless the engine
-    /// allows missing multimodal embeddings, as an EC or KV consumer does.
+    /// Reject inline features without the model's encoder input unless the
+    /// engine allows missing multimodal embeddings, as an EC or KV consumer
+    /// does.
+    ///
+    /// Features prepared here from raw media are not checked: with the SHM
+    /// processor cache, their data is a cache address instead of the encoder
+    /// input.
     fn check_encoder_inputs(&self, features: &[MmFeatureSpec]) -> Result<()> {
-        if features.is_empty() || self.text.llm().info().allow_missing_mm_embeddings {
+        if self.text.llm().info().allow_missing_mm_embeddings {
             return Ok(());
         }
-        let info = self
-            .processor
-            .backend
-            .multimodal_model_info()
-            .ok_or(Error::UnsupportedMultimodalRenderer)?;
+        // Without a processor, preparing the features reports the error.
+        let Some(info) = self.processor.backend.multimodal_model_info() else {
+            return Ok(());
+        };
         match features.iter().find(|feature| info.lacks_encoder_input(feature)) {
             Some(feature) => Err(Error::MissingEncoderInput {
                 modality: feature.modality.as_str().to_owned(),
@@ -594,7 +597,6 @@ impl ChatLlm {
             output_processors,
             prompt_text,
         } = self.processor.prepare(request, n, self.text.request_processor()).await?;
-        self.check_encoder_inputs(text_request.mm_features.as_deref().unwrap_or_default())?;
         METRICS.renderer.observe_request_render_duration(
             self.served_model_name(),
             RenderRequestType::Chat,
