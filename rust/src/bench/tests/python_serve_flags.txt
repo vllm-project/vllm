@@ -42,6 +42,11 @@
 --metric-percentiles
 --min-p
 --model
+--multi-turn
+--multi-turn-delay-ms
+--multi-turn-max-turns
+--multi-turn-min-turns
+--multi-turn-num-turns
 --no-oversample
 --no-reranker
 --no-self-timed
@@ -49,6 +54,7 @@
 --num-prompts
 --num-warmups
 --output-len
+--per-turn-input-len
 --percentile-metrics
 --plot-dataset-stats
 --plot-timeline

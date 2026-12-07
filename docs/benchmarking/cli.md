@@ -783,6 +783,66 @@ Responses API does not accept.
     a reasoning model. The server still generates reasoning tokens but emits no
     events for them, so the whole reasoning phase is absorbed into TTFT.
 
+#### Multi-Turn Conversation Benchmark
+
+`--multi-turn` replays synthetic conversations turn by turn against
+`/v1/chat/completions` (`--dataset-name random`). Each turn sends the full
+history: the earlier user messages plus the assistant replies the server
+actually generated, so the context (and the prefix cache reuse) grows with
+every turn. The flags follow the Rust `vllm-bench` client.
+
+```bash
+# 64 conversations of 2-6 turns; 1024-token first message,
+# 256-token follow-ups, 128-token replies, 500 ms think time between turns.
+vllm bench serve \
+  --backend openai-chat \
+  --endpoint /v1/chat/completions \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --dataset-name random \
+  --random-input-len 1024 \
+  --per-turn-input-len 256 \
+  --random-output-len 128 \
+  --num-prompts 64 \
+  --multi-turn \
+  --multi-turn-min-turns 2 \
+  --multi-turn-max-turns 6 \
+  --multi-turn-delay-ms 500 \
+  --max-concurrency 16
+```
+
+- `--num-prompts` is the number of conversations. All conversations start at
+  once; `--request-rate` and ramp-up are not supported.
+- `--max-concurrency` bounds the number of in-flight turn requests across all
+  conversations, not the number of active conversations. A conversation that is
+  waiting out `--multi-turn-delay-ms` does not hold a slot.
+- Conversations draw their turn count uniformly from
+  `[--multi-turn-min-turns, --multi-turn-max-turns]` (both default to
+  `--multi-turn-num-turns`, 3). `--random-prefix-len` adds a prefix shared by
+  all conversations to the first turn.
+- Unless `--ignore-eos` or a `min_tokens` in `--extra-body` is given, each turn
+  sets `min_tokens` to its output length, so the history grows predictably.
+- A failed turn ends its conversation; the remaining turns are reported as
+  skipped. Turns that exceed the server's `--max-model-len` fail this way.
+- Only the streamed text content of a reply is sent back as the assistant
+  message. A reply that cannot be replayed fails its turn: a stream that ends
+  without `[DONE]` or the usage chunk (possibly truncated), a reply with tool
+  calls, or a reply without text content (for example, reasoning only).
+- Each request carries `X-Session-ID: <conversation id>` and the request id
+  `<conversation id>-turn<N>`; with `--lora-modules`, all turns of a
+  conversation use the same adapter.
+
+The usual overall metrics cover every turn request. The output adds
+conversation-level counts and durations, and a per-turn table (turn 1, 2, ...)
+with the mean input/output tokens and TTFT, TPOT, ITL, and E2EL statistics.
+As in the Rust client, a conversation's duration runs from the start of the
+benchmark (including the wait for a concurrency slot) to the end of its last
+sent turn, and covers failed conversations too; the conversation throughput
+counts completed conversations only.
+With `--save-result`, these are stored under the `multi_turn` key; with
+`--save-detailed`, the result also gets `conversation_ids`, `turn_indices`, and
+`conversation_details` (one record per conversation, with the failed turn and
+error, if any).
+
 #### Running With Sampling Parameters
 
 When using OpenAI-compatible backends such as `vllm`, optional sampling

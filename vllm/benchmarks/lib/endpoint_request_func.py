@@ -109,6 +109,12 @@ class RequestFuncOutput:
     server_ttft: float | None = None
     input_audio_duration: float = 0.0  # in seconds
     num_input_sequences: int = 1
+    # Set by the streaming chat request function: whether the stream ended
+    # with `[DONE]` or the final usage chunk rather than at an early EOF.
+    stream_completed: bool = False
+    # Set by the streaming chat request function: whether the reply carried
+    # tool or function calls.
+    has_tool_calls: bool = False
 
 
 def _update_server_metrics(
@@ -476,7 +482,9 @@ async def async_request_openai_chat_completions(
 
                         chunk = message.removeprefix("data: ")
 
-                        if chunk != "[DONE]":
+                        if chunk == "[DONE]":
+                            output.stream_completed = True
+                        else:
                             timestamp = time.perf_counter()
                             data = json.loads(chunk)
                             _update_server_metrics(output, data)
@@ -486,7 +494,12 @@ async def async_request_openai_chat_completions(
                             elif (
                                 choices := data.get("choices")
                             ) and _choice_has_streamed_output(choices[0]):
-                                content = choices[0]["delta"].get("content")
+                                delta = choices[0]["delta"]
+                                content = delta.get("content")
+                                if delta.get("tool_calls") or delta.get(
+                                    "function_call"
+                                ):
+                                    output.has_tool_calls = True
                                 # First token
                                 if not first_chunk_received:
                                     first_chunk_received = True
@@ -501,6 +514,8 @@ async def async_request_openai_chat_completions(
                                 # the trailing usage chunk carries no token.
                                 most_recent_timestamp = timestamp
                             elif usage := data.get("usage"):
+                                # The usage chunk is sent after the last token.
+                                output.stream_completed = True
                                 output.output_tokens = usage.get("completion_tokens")
                                 if (pt := usage.get("prompt_tokens")) is not None:
                                     output.prompt_len = pt

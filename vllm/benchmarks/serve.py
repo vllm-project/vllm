@@ -44,6 +44,7 @@ import numpy as np
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
+from vllm.benchmarks.datasets.multi_turn import Conversation
 from vllm.benchmarks.lib.endpoint_request_func import (
     ASYNC_REQUEST_FUNCS,
     OPENAI_COMPATIBLE_BACKENDS,
@@ -51,6 +52,17 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     RequestFuncInput,
     RequestFuncOutput,
     async_request_profile,
+)
+from vllm.benchmarks.lib.multi_turn import (
+    ConversationResult,
+    add_multi_turn_args,
+    assign_conversation_loras,
+    calculate_multi_turn_metrics,
+    conversation_details,
+    load_conversations,
+    print_multi_turn_metrics,
+    run_conversations,
+    validate_multi_turn_args,
 )
 from vllm.benchmarks.lib.ready_checker import wait_for_endpoint
 from vllm.benchmarks.lib.utils import (
@@ -878,7 +890,15 @@ async def benchmark(
     ssl_context: ssl.SSLContext | bool | None = None,
     self_timed: bool = False,
     probe_request_rate: float = 0.0,
+    conversations: list[Conversation] | None = None,
+    multi_turn_delay_ms: float = 0.0,
 ):
+    """Run the benchmark.
+
+    With `conversations`, runs multi-turn mode: `input_requests` holds the
+    first turn of each conversation (used for the ready check and warmups),
+    and each conversation's turns are sent sequentially with growing history.
+    """
     try:
         request_func = ASYNC_REQUEST_FUNCS[endpoint_type]
     except KeyError:
@@ -1024,8 +1044,8 @@ async def benchmark(
     print("Starting main benchmark run...")
 
     lora_modules_iter: Iterator[str] | None = None
-    if lora_modules:
-        lora_modules_list = list(lora_modules)
+    lora_modules_list = list(lora_modules) if lora_modules else []
+    if lora_modules_list and conversations is None:
         if lora_assignment == "round-robin":
             # Deterministic round-robin assignment across requests.
             lora_modules_iter = iter(
@@ -1069,7 +1089,12 @@ async def benchmark(
     spec_decode_metrics_before = await fetch_spec_decode_metrics(base_url, session)
     diffusion_metrics_before = await fetch_diffusion_metrics(base_url, session)
 
-    pbar = None if disable_tqdm else tqdm(total=len(input_requests))
+    num_main_requests = (
+        sum(len(c.turns) for c in conversations)
+        if conversations is not None
+        else len(input_requests)
+    )
+    pbar = None if disable_tqdm else tqdm(total=num_main_requests)
 
     semaphore = (
         asyncio.Semaphore(max_concurrency)
@@ -1133,63 +1158,96 @@ async def benchmark(
             }
         )
 
-    async for request, current_request_rate in get_request(
-        input_requests,
-        request_rate,
-        burstiness,
-        ramp_up_strategy,
-        ramp_up_start_rps,
-        ramp_up_end_rps,
-        self_timed,
-    ):
-        if ramp_up_strategy is not None:
-            current_int_rps = int(current_request_rate)
-            if current_int_rps > last_int_rps:
-                timestamp = datetime.now().isoformat()
-                for rps_val in range(last_int_rps + 1, current_int_rps + 1):
-                    rps_change_events.append({"rps": rps_val, "timestamp": timestamp})
-                last_int_rps = current_int_rps
-        prompt, prompt_len, output_len, mm_content, request_id = (
-            request.prompt,
-            request.prompt_len,
-            request.expected_output_len,
-            request.multi_modal_data,
-            request.request_id,
-        )
-        per_request_extra_body = _merge_overrides(extra_body, request.request_overrides)
-        req_model_id, req_model_name = model_id, model_name
-        if lora_modules_iter:
-            req_lora_module = next(lora_modules_iter)
-            req_model_id, req_model_name = req_lora_module, req_lora_module
-
-        mm_content_typed: dict[str, Any] | list[dict[str, Any]] | None = None
-        if isinstance(mm_content, (dict, list)):
-            mm_content_typed = mm_content
-
-        request_func_input = RequestFuncInput(
-            model=req_model_id,
-            model_name=req_model_name,
-            prompt=prompt,
+    outputs: list[RequestFuncOutput]
+    multi_turn_results: list[ConversationResult] | None = None
+    if conversations is not None:
+        request_template = RequestFuncInput(
+            model=model_id,
+            model_name=model_name,
+            prompt="",
             api_url=api_url,
-            prompt_len=prompt_len,
-            output_len=output_len or 0,
+            prompt_len=0,
+            output_len=0,
             logprobs=logprobs,
-            multi_modal_content=mm_content_typed,
             ignore_eos=ignore_eos,
             extra_headers=extra_headers,
-            extra_body=per_request_extra_body,
-            request_id=request_id,
-            chat_messages=request.chat_messages,
+            extra_body=extra_body,
         )
-        request_arrival_time = time.perf_counter()
-        tasks.append(
-            asyncio.create_task(
-                limited_request_func(
-                    request_func_input, session, pbar, request_arrival_time
+        multi_turn_results = await run_conversations(
+            conversations,
+            request_func,
+            request_template,
+            session,
+            max_concurrency=max_concurrency,
+            delay_s=multi_turn_delay_ms / 1000.0,
+            lora_modules=assign_conversation_loras(
+                len(conversations), lora_modules_list, lora_assignment
+            ),
+            pbar=pbar,
+        )
+        outputs = [o for r in multi_turn_results for o in r.outputs]
+    else:
+        async for request, current_request_rate in get_request(
+            input_requests,
+            request_rate,
+            burstiness,
+            ramp_up_strategy,
+            ramp_up_start_rps,
+            ramp_up_end_rps,
+            self_timed,
+        ):
+            if ramp_up_strategy is not None:
+                current_int_rps = int(current_request_rate)
+                if current_int_rps > last_int_rps:
+                    timestamp = datetime.now().isoformat()
+                    for rps_val in range(last_int_rps + 1, current_int_rps + 1):
+                        rps_change_events.append(
+                            {"rps": rps_val, "timestamp": timestamp}
+                        )
+                    last_int_rps = current_int_rps
+            prompt, prompt_len, output_len, mm_content, request_id = (
+                request.prompt,
+                request.prompt_len,
+                request.expected_output_len,
+                request.multi_modal_data,
+                request.request_id,
+            )
+            per_request_extra_body = _merge_overrides(
+                extra_body, request.request_overrides
+            )
+            req_model_id, req_model_name = model_id, model_name
+            if lora_modules_iter:
+                req_lora_module = next(lora_modules_iter)
+                req_model_id, req_model_name = req_lora_module, req_lora_module
+
+            mm_content_typed: dict[str, Any] | list[dict[str, Any]] | None = None
+            if isinstance(mm_content, (dict, list)):
+                mm_content_typed = mm_content
+
+            request_func_input = RequestFuncInput(
+                model=req_model_id,
+                model_name=req_model_name,
+                prompt=prompt,
+                api_url=api_url,
+                prompt_len=prompt_len,
+                output_len=output_len or 0,
+                logprobs=logprobs,
+                multi_modal_content=mm_content_typed,
+                ignore_eos=ignore_eos,
+                extra_headers=extra_headers,
+                extra_body=per_request_extra_body,
+                request_id=request_id,
+                chat_messages=request.chat_messages,
+            )
+            request_arrival_time = time.perf_counter()
+            tasks.append(
+                asyncio.create_task(
+                    limited_request_func(
+                        request_func_input, session, pbar, request_arrival_time
+                    )
                 )
             )
-        )
-    outputs: list[RequestFuncOutput] = await asyncio.gather(*tasks)
+        outputs = await asyncio.gather(*tasks)
 
     if pbar is not None:
         pbar.close()
@@ -1545,6 +1603,21 @@ async def benchmark(
             e2els_including_queue,
         )
 
+    if multi_turn_results is not None:
+        multi_turn_metrics = calculate_multi_turn_metrics(
+            multi_turn_results, benchmark_duration, selected_percentiles
+        )
+        print_multi_turn_metrics(multi_turn_metrics)
+        result["multi_turn"] = multi_turn_metrics
+        # Per-request lists above are flattened in (conversation, turn) order.
+        result["conversation_ids"] = [
+            r.conversation_id for r in multi_turn_results for _ in r.outputs
+        ]
+        result["turn_indices"] = [
+            i + 1 for r in multi_turn_results for i in range(len(r.outputs))
+        ]
+        result["conversation_details"] = conversation_details(multi_turn_results)
+
     if diffusion_stats is not None:
         print("{s:{c}^{n}}".format(s="Diffusion Decoding", n=50, c="-"))
         for label, key, value_fmt in (
@@ -1785,7 +1858,10 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "initiated, this argument will control how many are actually allowed "
         "to execute at a time. This means that when used in combination, the "
         "actual request rate may be lower than specified with --request-rate, "
-        "if the server is not processing requests fast enough to keep up.",
+        "if the server is not processing requests fast enough to keep up. "
+        "With --multi-turn, this bounds in-flight turn requests across all "
+        "conversations (not active conversations); a conversation waiting "
+        "out --multi-turn-delay-ms does not hold a slot.",
     )
 
     parser.add_argument(
@@ -2060,8 +2136,11 @@ def add_cli_args(parser: FlexibleArgumentParser):
         choices=["random", "round-robin"],
         help="Strategy for assigning LoRA modules to requests. "
         "'random' (default) selects a LoRA at random for each request. "
-        "'round-robin' cycles through LoRA modules deterministically.",
+        "'round-robin' cycles through LoRA modules deterministically. "
+        "With --multi-turn, one LoRA is assigned per conversation.",
     )
+
+    add_multi_turn_args(parser)
 
     parser.add_argument(
         "--ramp-up-strategy",
@@ -2198,6 +2277,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         if args.ramp_up_strategy == "exponential" and args.ramp_up_start_rps == 0:
             raise ValueError("For exponential ramp-up, the start RPS cannot be 0.")
 
+    validate_multi_turn_args(args)
+
     label = args.label
 
     if args.base_url is not None:
@@ -2284,10 +2365,12 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         args.prefix_repetition_output_len = args.output_len
 
     # when using random datasets, default to ignoring EOS
-    # so generation runs to the requested length
+    # so generation runs to the requested length. Multi-turn mode pins each
+    # reply length with a per-turn min_tokens instead.
     if (
         args.dataset_name in ("random", "random-mm")
         and args.backend in OPENAI_COMPATIBLE_BACKENDS
+        and not args.multi_turn
     ):
         args.ignore_eos = True
 
@@ -2315,9 +2398,27 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         args.self_timed = False
 
     # Load the dataset.
-    input_requests = get_samples(args, tokenizer)
+    conversations: list[Conversation] | None = None
+    if args.multi_turn:
+        conversations = load_conversations(args, tokenizer)
+        # The first turns drive the ready check and warmups.
+        input_requests = [
+            SampleRequest(
+                prompt=c.turns[0].user_message,
+                prompt_len=c.turns[0].user_message_len,
+                expected_output_len=c.turns[0].expected_output_len,
+                request_id=f"{c.conversation_id}-turn0",
+            )
+            for c in conversations
+        ]
+        print(
+            f"Multi-turn: {len(conversations)} conversations, "
+            f"{sum(len(c.turns) for c in conversations)} turns."
+        )
+    else:
+        input_requests = get_samples(args, tokenizer)
 
-    if args.dataset_name in ("random", "prefix_repetition"):
+    if args.dataset_name in ("random", "prefix_repetition") and not args.multi_turn:
         input_requests = await _align_prompts_to_server_tokenizer(
             base_url, model_id, input_requests, ssl_context
         )
@@ -2401,6 +2502,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         ssl_context=ssl_context,
         self_timed=args.self_timed,
         probe_request_rate=args.probe_request_rate,
+        conversations=conversations,
+        multi_turn_delay_ms=args.multi_turn_delay_ms if args.multi_turn else 0.0,
     )
 
     # Save config and results to json
@@ -2438,6 +2541,16 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         result_json["ramp_up_strategy"] = args.ramp_up_strategy
         result_json["ramp_up_start_rps"] = args.ramp_up_start_rps
         result_json["ramp_up_end_rps"] = args.ramp_up_end_rps
+
+    if args.multi_turn:
+        result_json["multi_turn_config"] = {
+            "dataset_name": args.dataset_name,
+            "num_conversations": args.num_prompts,
+            "min_turns": args.multi_turn_min_turns,
+            "max_turns": args.multi_turn_max_turns,
+            "delay_ms": args.multi_turn_delay_ms,
+            "per_turn_input_len": args.per_turn_input_len,
+        }
 
     # Merge with benchmark result
     result_json = {**result_json, **benchmark_result}
@@ -2542,6 +2655,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
             "errors",
             "server_queue_times",
             "server_ttfts",
+            "conversation_ids",
+            "turn_indices",
+            "conversation_details",
         ]:
             if field in result_json:
                 del result_json[field]
