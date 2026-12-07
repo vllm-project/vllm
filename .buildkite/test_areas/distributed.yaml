@@ -85,6 +85,11 @@ steps:
       - tests/distributed/test_sharded_rdt_producer.py
       - tests/distributed/test_sharded_rdt_trainer.py
       - vllm/platforms/rocm.py
+      # The allocator policy decides whether the arena `_pin_arena` registers is
+      # registrable at all: #69994 turned on expandable segments from these
+      # files and broke registration until #72525.
+      - vllm/device_allocator/
+      - vllm/v1/worker/extensible_kv_cache.py
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
