@@ -51,21 +51,21 @@ class DFlashSpeculator(DraftModelSpeculator):
             and speculator_config.base_method == "dflash"
             and speculator_config.pcp_unsupported_reason(parallel_config) is None
         )
+        draft_eplb_overrides: dict[str, Any] = {}
         if (
             self._replicated_pcp_draft
             and parallel_config.enable_eplb
             and parallel_config.tensor_parallel_size == 1
             and parallel_config.data_parallel_size == 1
-            and (
-                not speculative_config.draft_enable_eplb
-                or not speculator_config.supports_draft_eplb(
+            and not (
+                speculative_config.draft_enable_eplb
+                and speculator_config.supports_draft_eplb(
                     speculative_config.draft_model_config
                 )
             )
         ):
-            # Resolve draft EPLB before collapsing the draft topology to one rank.
-            parallel_config = replace(
-                parallel_config,
+            # Validate the single-rank draft with its EPLB settings applied.
+            draft_eplb_overrides.update(
                 enable_eplb=False,
                 enable_elastic_ep=False,
                 eplb_config=replace(
@@ -77,6 +77,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             parallel_config,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
+            **draft_eplb_overrides,
         )
         super().__init__(vllm_config, device)
 
