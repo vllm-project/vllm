@@ -1192,8 +1192,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_HTTP_TIMEOUT_KEEP_ALIVE", "5")
     ),
     # Maximum request body size in bytes accepted by the HTTP API server; 0
-    # removes the limit. Only enforced by the Rust frontend; the Python
-    # frontend has no limit.
+    # removes the limit. Enforced on both the Rust frontend (defaults to
+    # 32 MiB when unset) and the Python frontend (unlimited unless set via
+    # `--http-max-request-body-size` or this environment variable). The
+    # `--http-max-request-body-size` CLI flag takes precedence.
     "VLLM_HTTP_MAX_REQUEST_BODY_SIZE": lambda: int(
         os.environ.get("VLLM_HTTP_MAX_REQUEST_BODY_SIZE", str(32 * 1024 * 1024))
     ),

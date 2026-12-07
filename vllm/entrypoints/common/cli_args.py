@@ -391,6 +391,12 @@ class FrontendArgs(BaseFrontendArgs):
     h11_max_header_count: int = H11_MAX_HEADER_COUNT_DEFAULT
     """Maximum number of HTTP headers allowed in a request for h11 parser.
     Helps mitigate header abuse. Default: 256."""
+    http_max_request_body_size: int | None = None
+    """Maximum size (bytes) of an HTTP request body accepted by the API server.
+    Oversized requests are rejected with HTTP 413 before the body is buffered
+    in memory. When unset, falls back to `VLLM_HTTP_MAX_REQUEST_BODY_SIZE` if
+    set in the environment (otherwise unlimited on the Python frontend, or
+    32 MiB on the Rust frontend). Set to `0` to disable the limit."""
     enable_offline_docs: bool = False
     """
     Enable offline FastAPI documentation for air-gapped environments.
@@ -597,6 +603,13 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         raise ValueError(
             "Error: --sse-keep-alive-interval must be a non-negative integer "
             "(0 disables keep-alive comments)."
+        )
+
+    http_max_request_body_size = getattr(args, "http_max_request_body_size", None)
+    if http_max_request_body_size is not None and http_max_request_body_size < 0:
+        raise ValueError(
+            "Error: --http-max-request-body-size must be a non-negative integer "
+            "(0 disables the limit)."
         )
 
     if getattr(args, "enable_per_request_metrics", False) and getattr(
