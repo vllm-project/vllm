@@ -62,20 +62,21 @@ module prefix and decoder layer indices before constructing quantized layers.
     Mamba2-specific choice takes precedence over `--linear-backend`; attention
     and MoE layers keep their configured backends. The choice applies to both
     prefill and decode and uses one Marlin weight representation. LoRA,
-    batch-invariant mode, preprocessed checkpoints and disabled Marlin kernels
-    retain their existing selection.
+    batch-invariant mode and listing `MarlinNvFp4LinearKernel` in
+    `VLLM_DISABLED_KERNELS` retain their existing selection.
 
-    On SM121 (GB10), BF16 Bolt projections also use Marlin launch profiles for
-    prefill and decode, sized using the device's SM count. Input prefill groups
-    the aligned bulk of a request separately from its final partial tile group.
-    On SM120, measured profiles cover input decode, grouped input prefill parts
-    of at least 256 rows using 64-row tiles, output decode where eligible, and
-    output sizes of 81–96 and 113–127 rows. Other shapes retain ordinary Marlin
-    dispatch.
-    These shape-based profiles apply to any matching Marlin call,
-    independently of Mamba2 backend selection. Unsupported layouts,
-    batch-invariant mode and insufficient workspace retain ungrouped Marlin
-    dispatch.
+    On SM121 (GB10), Marlin also uses tuned prefill and decode launch
+    profiles, sized by the device's SM count, for GEMMs with N=18560/K=4096,
+    N=4096/K=8192 or N=10368/K=4096. On SM120, a measured subset covers the
+    first two shapes: input parts of at most 8 rows, grouped input prefill
+    parts of at least 256 rows using 64-row tiles, output decode where
+    eligible, and output sizes of 81–96 and 113–127 rows. The profiles apply
+    to any Marlin call of at most 8192 rows with one of these shapes, BF16
+    activations and output, NVFP4 weights with FP8 group-16 scales, contiguous
+    activations, FP32 reduction without atomic adds, and no bias or zero
+    points, independently of Mamba2 backend selection. Other calls,
+    batch-invariant mode and insufficient workspace or shared memory keep
+    ordinary Marlin dispatch.
 
 !!! note
     For models quantized to MXFP8 with BF16 activations on SM100-family GPUs,

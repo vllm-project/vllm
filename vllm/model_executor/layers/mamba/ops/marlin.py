@@ -11,7 +11,6 @@ from vllm.model_executor.layers.fusion.quant_activation import expose_input_quan
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Static
-from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -23,7 +22,6 @@ def select_mamba_marlin_kernels(layer, config) -> None:
         not current_platform.is_cuda()
         or envs.VLLM_BATCH_INVARIANT
         or config.lora_config is not None
-        or is_weights_pre_processed()
     ):
         return
     capability = current_platform.get_device_capability()
