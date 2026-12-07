@@ -21,11 +21,12 @@ from vllm.models.qwen4_exp.amd.specialized_decode.mono.common.plan import (  # n
     BLOCKS,
 )
 
-if torch.cuda.get_device_properties(0).multi_processor_count < BLOCKS:
-    pytest.skip(
-        f"a whole GPU with {BLOCKS} CUs (a partitioned GPU cannot hold every "
-        "workgroup of a launch at once)",
-        allow_module_level=True,
+_cus = torch.cuda.get_device_properties(0).multi_processor_count
+if _cus < BLOCKS:
+    pytest.fail(
+        f"needs a whole GPU with {BLOCKS} CUs and this one has {_cus} (a "
+        "partitioned GPU cannot hold every workgroup of a launch at once)",
+        pytrace=False,
     )
 
 from vllm.models.qwen4_exp.amd.specialized_decode.mono import layout as LY  # noqa: E402
