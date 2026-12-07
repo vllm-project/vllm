@@ -18,7 +18,6 @@ import subprocess
 import sys
 import time
 
-import ray
 import requests
 
 
@@ -40,6 +39,8 @@ def launch_vllm_serve(
     child inherits our env, so it joins the same Ray cluster (RAY_ADDRESS below)
     and picks up the editable vLLM install via the venv interpreter.
     """
+    import ray  # here only: the other helpers also serve examples without Ray
+
     vllm_bin = os.path.join(os.path.dirname(sys.executable), "vllm")
     if not os.path.exists(vllm_bin):
         vllm_bin = shutil.which("vllm") or "vllm"

@@ -37,8 +37,14 @@ import subprocess
 import sys
 import time
 
-import requests
 import torch
+from rdt_vllm_serve import (
+    http_generate,
+    pause_generation,
+    resume_generation,
+    shutdown_server,
+    wait_for_server,
+)
 from rdt_weight_source import CheckpointNameSource
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -102,48 +108,17 @@ def start_vllm_server() -> subprocess.Popen:
     return subprocess.Popen(cmd, env=env)
 
 
-def wait_for_server(proc: subprocess.Popen, timeout: float = 1800) -> None:
-    """Block until `/health` returns 200, failing fast if the server exits."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"vllm serve exited early (code {proc.returncode})")
-        try:
-            if requests.get(f"{VLLM_ENDPOINT}/health", timeout=5).status_code == 200:
-                print("[serve] server is healthy", flush=True)
-                return
-        except requests.RequestException:
-            pass
-        time.sleep(3)
-    raise RuntimeError("vllm serve did not become healthy in time")
-
-
 def generate() -> list[str]:
-    """Greedy `/v1/completions` for each prompt; returns the generated texts."""
-    outs = []
-    for prompt in PROMPTS:
-        response = requests.post(
-            f"{VLLM_ENDPOINT}/v1/completions",
-            json={
-                "model": MODEL_NAME,
-                "prompt": prompt,
-                "max_tokens": 16,
-                "temperature": 0,
-            },
-            timeout=120,
-        )
-        response.raise_for_status()
-        outs.append(response.json()["choices"][0]["text"])
-    return outs
+    return http_generate(VLLM_ENDPOINT, MODEL_NAME, PROMPTS)
 
 
 def sync(engine, label: str) -> None:
     """One weight sync with generation paused around it."""
-    requests.post(f"{VLLM_ENDPOINT}/pause", params={"mode": "abort"}, timeout=60)
+    pause_generation(VLLM_ENDPOINT)
     t0 = time.perf_counter()
     engine.send_weights()
     print(f"[sync] {label} took {time.perf_counter() - t0:.3f}s", flush=True)
-    requests.post(f"{VLLM_ENDPOINT}/resume", timeout=60)
+    resume_generation(VLLM_ENDPOINT)
 
 
 def show(label: str, outputs: list[str]) -> None:
@@ -162,7 +137,7 @@ def main() -> None:
     server = start_vllm_server()
     engine = None
     try:
-        wait_for_server(server)
+        wait_for_server(VLLM_ENDPOINT, server)
         before = generate()
         show("BEFORE sync (vLLM's own dummy init)", before)
 
@@ -205,12 +180,7 @@ def main() -> None:
     finally:
         if engine is not None:
             engine.shutdown()
-        print("[serve] shutting down vllm serve", flush=True)
-        server.terminate()
-        try:
-            server.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            server.kill()
+        shutdown_server(server)
 
 
 if __name__ == "__main__":

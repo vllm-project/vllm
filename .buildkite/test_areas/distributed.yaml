@@ -62,10 +62,14 @@ steps:
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/distributed/test_sharded_rdt_producer.py
   - tests/distributed/test_sharded_rdt_trainer.py
+  - tests/distributed/test_sharded_nixl_engine.py
+  - tests/distributed/test_sharded_nixl_trainer.py
   commands:
   - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
   - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
   - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+  - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
   mirror:
     amd:
       automatic_shard: true
@@ -84,6 +88,8 @@ steps:
       - tests/model_executor/model_loader/test_load_plan.py
       - tests/distributed/test_sharded_rdt_producer.py
       - tests/distributed/test_sharded_rdt_trainer.py
+      - tests/distributed/test_sharded_nixl_engine.py
+      - tests/distributed/test_sharded_nixl_trainer.py
       - vllm/platforms/rocm.py
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
@@ -92,6 +98,8 @@ steps:
       - pytest -v -s tests/distributed/test_sharded_rdt_engine.py
       - pytest -v -s tests/distributed/test_sharded_rdt_producer.py
       - pytest -v -s tests/distributed/test_sharded_rdt_trainer.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_engine.py
+      - pytest -v -s tests/distributed/test_sharded_nixl_trainer.py
 
 - label: ":nvidia: (L4) Distributed DP Basic"
   key: distributed-dp-tests-2-gpus
