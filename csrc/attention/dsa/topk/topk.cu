@@ -13,6 +13,40 @@
 
 namespace {
 
+#ifndef USE_ROCM
+template <int TopK, typename InT>
+void launch_bounded_radix(const InT* input,
+                          const torch::stable::Tensor& lengths,
+                          torch::stable::Tensor& output, int64_t num_rows,
+                          int64_t stride, uint32_t max_cols,
+                          cudaStream_t stream) {
+  if (num_rows == 0) return;
+  const auto base = reinterpret_cast<uintptr_t>(input);
+  uint32_t vec_size = 1;
+  if (stride % 4 == 0 && base % (4 * sizeof(InT)) == 0)
+    vec_size = 4;
+  else if (stride % 2 == 0 && base % (2 * sizeof(InT)) == 0)
+    vec_size = 2;
+  namespace B = vllm::bounded_radix_topk;
+  if (vec_size == 4) {
+    B::bounded_radix_topk_kernel<TopK, 4, InT>
+        <<<num_rows, B::kThreads, 0, stream>>>(
+            input, lengths.const_data_ptr<int32_t>(),
+            output.mutable_data_ptr<int32_t>(), stride, max_cols);
+  } else if (vec_size == 2) {
+    B::bounded_radix_topk_kernel<TopK, 2, InT>
+        <<<num_rows, B::kThreads, 0, stream>>>(
+            input, lengths.const_data_ptr<int32_t>(),
+            output.mutable_data_ptr<int32_t>(), stride, max_cols);
+  } else {
+    B::bounded_radix_topk_kernel<TopK, 1, InT>
+        <<<num_rows, B::kThreads, 0, stream>>>(
+            input, lengths.const_data_ptr<int32_t>(),
+            output.mutable_data_ptr<int32_t>(), stride, max_cols);
+  }
+}
+#endif
+
 template <int TopK, typename InT>
 void launch_persistent_topk(const torch::stable::Tensor& logits,
                             const torch::stable::Tensor& lengths,
@@ -57,6 +91,32 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
       num_rows > 64 &&
       max_seq_len >= vllm::sampled_topk::kMinSampledLength<TopK>;
 #endif
+#ifndef USE_ROCM
+  const uint32_t bounded_max_cols = static_cast<uint32_t>(
+      std::min<int64_t>(std::max<int64_t>(max_seq_len, 0), logits.size(1)));
+  // For tiny batches of long rows (>= 64K) that fit inside a single multi-CTA
+  // wave of persistent_topk_kernel, splitting each row across multiple CTAs
+  // keeps idle SMs busy and beats 1-CTA-per-row bounded radix at long sequence
+  // lengths (e.g., rows <= 2 at 96K-139K on 48-SM GB10, or rows <= 8 at
+  // 65K-139K on 188-SM RTX PRO 6000). Once rows exceed one wave, multi-CTA
+  // serializes and 1-CTA-per-row bounded radix wins decisively (1.3x-7.2x).
+  bool prefer_multi_cta = false;
+  if (max_smem_per_block < 128 * 1024 && max_smem_per_block >= 48 * 1024 &&
+      num_rows > 0 && num_rows <= 8 && bounded_max_cols >= 65536 &&
+      stride >= 65536) {
+    const int cap_smem =
+        (num_rows <= 4)
+            ? std::min(max_smem_per_block, static_cast<int>(P::kSmemMedium))
+            : std::min(max_smem_per_block, 48 * 1024);
+    const size_t avail = static_cast<size_t>(cap_smem) - P::kFixedSmemLarge;
+    const uint32_t chunk_elems = std::max<uint32_t>(
+        static_cast<uint32_t>(avail / sizeof(uint32_t)), P::kThreadsPerBlock);
+    const uint32_t est_ctas_per_row =
+        (static_cast<uint32_t>(stride) + chunk_elems - 1) / chunk_elems;
+    prefer_multi_cta =
+        (static_cast<int64_t>(num_rows) * est_ctas_per_row) < num_sms;
+  }
+#endif
   if (use_sampled && max_smem_per_block >= 144 * 1024) {
     auto kernel = vllm::sampled_topk::sampled_topk_kernel<TopK, InT>;
     constexpr size_t smem_size =
@@ -79,33 +139,9 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
                     "FilteredTopK failed: ", cudaGetErrorString(status));
 #ifndef USE_ROCM
   } else if (max_smem_per_block < 128 * 1024 &&
-             max_smem_per_block >= 48 * 1024) {
-    if (num_rows == 0) return;
-    const auto base = reinterpret_cast<uintptr_t>(input);
-    uint32_t vec_size = 1;
-    if (stride % 4 == 0 && base % (4 * sizeof(InT)) == 0)
-      vec_size = 4;
-    else if (stride % 2 == 0 && base % (2 * sizeof(InT)) == 0)
-      vec_size = 2;
-    const uint32_t max_cols = static_cast<uint32_t>(
-        std::min<int64_t>(std::max<int64_t>(max_seq_len, 0), logits.size(1)));
-    namespace B = vllm::bounded_radix_topk;
-    if (vec_size == 4) {
-      B::bounded_radix_topk_kernel<TopK, 4, InT>
-          <<<num_rows, B::kThreads, 0, stream>>>(
-              input, lengths.const_data_ptr<int32_t>(),
-              output.mutable_data_ptr<int32_t>(), stride, max_cols);
-    } else if (vec_size == 2) {
-      B::bounded_radix_topk_kernel<TopK, 2, InT>
-          <<<num_rows, B::kThreads, 0, stream>>>(
-              input, lengths.const_data_ptr<int32_t>(),
-              output.mutable_data_ptr<int32_t>(), stride, max_cols);
-    } else {
-      B::bounded_radix_topk_kernel<TopK, 1, InT>
-          <<<num_rows, B::kThreads, 0, stream>>>(
-              input, lengths.const_data_ptr<int32_t>(),
-              output.mutable_data_ptr<int32_t>(), stride, max_cols);
-    }
+             max_smem_per_block >= 48 * 1024 && !prefer_multi_cta) {
+    launch_bounded_radix<TopK, InT>(input, lengths, output, num_rows, stride,
+                                    bounded_max_cols, stream);
 #endif
   } else {
     STD_TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
@@ -198,10 +234,18 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     if (num_groups == 0) num_groups = 1;
     uint32_t total_ctas = num_groups * ctas_per_group;
 
-    // If the cooperative launch wouldn't fit, use the generic decode kernel on
-    // low-smem devices or FilteredTopK where its 128 KiB requirement is met.
+    // If the cooperative launch wouldn't fit, use the bounded radix kernel
+    // (or generic decode kernel on <48 KiB SMEM devices) on low-smem devices,
+    // or FilteredTopK where its 128 KiB requirement is met.
     if (needs_cooperative && total_ctas > hw_resident_cap) {
       if (max_smem_per_block < 128 * 1024) {
+#ifndef USE_ROCM
+        if (max_smem_per_block >= 48 * 1024) {
+          launch_bounded_radix<TopK, InT>(input, lengths, output, num_rows,
+                                          stride, bounded_max_cols, stream);
+          return;
+        }
+#endif
         const int64_t next_n = lengths.dim() == 2 ? lengths.size(1) : 1;
         top_k_per_row_decode(logits, next_n, lengths, output, num_rows,
                              logits.stride(0), logits.stride(1), TopK);

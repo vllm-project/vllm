@@ -45,7 +45,10 @@ def _assert_exact_topk_set(
 @pytest.mark.parametrize(
     ("num_rows", "vis_len", "stride"),
     [
+        (1, 139392, 139392),  # Single-row long context (single-wave multi-CTA)
+        (2, 65536, 65536),  # Small-batch 64K context (single-wave multi-CTA)
         (3, 5000, 139392),  # Static CUDA-graph QSA decode width >> visible_blocks
+        (16, 65536, 65536),  # Medium batch long context (bounded radix)
         (32, 4097, 8192),  # Unaligned visible length + padding
         (128, 6000, 8192),  # Prefill batch (>32 rows)
         (4, 120, 4096),  # vis < top_k -> padded with -1
