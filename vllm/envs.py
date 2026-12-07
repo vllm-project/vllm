@@ -1361,7 +1361,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE": lambda: os.getenv(
         "VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE", "fp32"
     ).lower(),
-    # Deprecated, will be removed in v0.35.0, refer to #67529.
+    # Deprecated, will be removed in v0.36.0, refer to #67529.
     "VLLM_ROCM_MUSE_MOE_ONLINE_QUANT": lambda: os.getenv(
         "VLLM_ROCM_MUSE_MOE_ONLINE_QUANT", ""
     ).lower(),
@@ -1384,11 +1384,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_AITER_LINEAR_HIPBMM": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_LINEAR_HIPBMM", "False").lower() in ("true", "1")
     ),
-    # Deprecated, will be removed in v0.35.0, refer to #67529.
+    # Deprecated, will be removed in v0.36.0, refer to #67529.
     "VLLM_FP8_MOE_REQUANT": env_with_choices(
         "VLLM_FP8_MOE_REQUANT", "none", ["none", "mxfp4"], case_sensitive=False
     ),
-    # Deprecated, will be removed in v0.35.0, refer to #67529.
+    # Deprecated, will be removed in v0.36.0, refer to #67529.
     "VLLM_FP8_MOE_REQUANT_ACT": env_with_choices(
         "VLLM_FP8_MOE_REQUANT_ACT",
         "a8w4",

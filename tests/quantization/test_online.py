@@ -3800,7 +3800,7 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
     )
 
 
-# TODO: Remove in v0.35.0
+# TODO: Remove in v0.36.0
 @pytest.mark.parametrize(
     "act, expected",
     [
@@ -3831,7 +3831,7 @@ def test_deprecated_fp8_moe_requant_env_redirects_to_quantization_config(
     assert fp8_moe_requant_args() == quant_config_args(moe=expected)
 
 
-# TODO: Remove in v0.35.0
+# TODO: Remove in v0.36.0
 @pytest.mark.skip_global_cleanup
 def test_deprecated_fp8_moe_requant_env_warns_and_applies_to_block_fp8_on_rocm(
     caplog, monkeypatch
@@ -3849,7 +3849,7 @@ def test_deprecated_fp8_moe_requant_env_warns_and_applies_to_block_fp8_on_rocm(
     assert weight_utils._deprecated_env_online_args(block) == quant_config_args(
         moe="mxfp4"
     )
-    assert "will be removed in vLLM v0.35.0" in caplog.text
+    assert "will be removed in vLLM v0.36.0" in caplog.text
     assert '--quantization-config \'{"moe":"mxfp4"}\'' in caplog.text
 
     # Only block-FP8 checkpoints on ROCm were affected by the env vars.

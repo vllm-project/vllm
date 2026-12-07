@@ -14,7 +14,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 logger = init_logger(__name__)
 
-REMOVAL_VERSION = "v0.35.0"
+REMOVAL_VERSION = "v0.36.0"
 
 
 def _warn(env_names: str, config: dict) -> None:
