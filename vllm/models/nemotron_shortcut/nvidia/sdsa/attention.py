@@ -208,7 +208,7 @@ class SdsaAttention(nn.Module):
         super().__init__()
         if sdsa_config.indexer_dtype not in INDEXER_FORMATS:
             raise ValueError(
-                "SdsaAttention needs the k cache dtype, nvfp4 or bf16, got "
+                "SdsaAttention needs the k cache dtype, nvfp4, fp8 or bf16, got "
                 f"{sdsa_config.indexer_dtype!r}"
             )
         self.sdsa_config = sdsa_config
@@ -434,8 +434,10 @@ class SdsaAttention(nn.Module):
             num_query_rows += len(prefill.query_rows)
         # Prefill tiles' padding rows hold no query; zeroed, their scores are 0.
         new_rows = key.new_empty if prefill is None else key.new_zeros
-        if key_scales is None:  # BF16, as it is
-            packed_query = new_rows(num_query_rows, key_cache.shape[2])
+        if key_scales is None:  # BF16 as it is, or FP8
+            packed_query = new_rows(
+                num_query_rows, key_cache.shape[2], dtype=key_cache.dtype
+            )
             write_index_qk(
                 key[:num_keys],
                 slots,
