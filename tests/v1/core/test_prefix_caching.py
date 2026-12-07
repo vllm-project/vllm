@@ -964,6 +964,39 @@ def test_hisparse_keeps_resident_pages_until_hot_buffer_is_allocated(enable_cach
     assert "first" in coordinator.take_residency_updates(["first"])
 
 
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+def test_hisparse_reusing_half_a_slab_keeps_its_sibling_resident(sharing):
+    config = make_hisparse_kv_cache_config(16, 16)
+    config.slab_sharing = sharing
+    config.kv_cache_groups[2:] = [
+        replace(group, blocks_per_slab=2) for group in config.kv_cache_groups[2:]
+    ]
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=128,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+        enable_caching=True,
+    )
+    tokens = 5 * HISPARSE_BLOCK_SIZE
+    request = make_request("packed", list(range(tokens)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, request, tokens) is not None
+    _publish_hisparse_pages(manager)
+    coordinator = get_hisparse_coordinator(manager)
+    assert coordinator.get_num_reclaimable_slabs("packed") == 1
+    coordinator.hot_managers[0].preallocate("packed")
+    coordinator.update_residency("packed")
+
+    # Pages 2 and 3 occupy one slab. Page 3 is still in the active tail.
+    row = coordinator.resident_managers[0].get_residency_row("packed")
+    old, sibling = row[2:4]
+    pool = coordinator.gpu_pool
+    free = pool.slab_pool.get_num_free_slabs()
+    assert (old.ref_cnt, sibling.ref_cnt) == (0, 1)
+    assert pool.get_new_blocks(1, sibling) == [old]
+    assert pool.slab_pool.get_num_free_slabs() == free
+    assert _resident_block_ids(manager, "packed")[2:4] == [0, sibling.block_id]
+
+
 @pytest.mark.parametrize("packed_indexer", [False, True])
 def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
     packed_indexer,
@@ -1016,7 +1049,7 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
     gross_budget = indexer_slabs + 4 * num_resident_groups
     assert 2 * num_resident_groups <= free < gross_budget
     reclaimable = (4 - len(shared_pages)) * num_resident_groups
-    assert coordinator.get_num_reclaimable_blocks(request.request_id) == reclaimable
+    assert coordinator.get_num_reclaimable_slabs(request.request_id) == reclaimable
 
     # Leave headroom in the packed case so admission must credit preallocated Hot.
     reserved = 3 if packed_indexer else 0
@@ -1068,7 +1101,7 @@ def test_hisparse_reclaim_must_fund_full_sequence(shared_pages, admitted):
     for hot in coordinator.hot_managers:
         hot.require_hot(request.request_id)
     assert manager.block_pool.get_num_free_blocks() == 10
-    assert coordinator.get_num_reclaimable_blocks(request.request_id) == 12 - 3 * len(
+    assert coordinator.get_num_reclaimable_slabs(request.request_id) == 12 - 3 * len(
         shared_pages
     )
 

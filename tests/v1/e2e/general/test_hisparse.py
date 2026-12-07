@@ -139,9 +139,10 @@ def test_hisparse_spill_and_prefix_restore(
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
 
     target = [1000 + i % 64 for i in range(257)]
+    # Evict the target from the packed GPU indexer before testing a CPU reload.
     pressure = [
         [2000 + request_idx * 128 + i % 64 for i in range(257)]
-        for request_idx in range(4)
+        for request_idx in range(32 if with_offloading else 4)
     ]
     hisparse_connector = {
         "kv_connector": "HiSparseConnector",
@@ -180,7 +181,7 @@ def test_hisparse_spill_and_prefix_restore(
         max_model_len=320,
         max_num_batched_tokens=1024,
         max_num_seqs=4,
-        num_gpu_blocks_override=128,
+        num_gpu_blocks_override=32 if with_offloading else 128,
         disable_log_stats=False,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,

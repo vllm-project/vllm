@@ -299,6 +299,13 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
     assert indexer_group.block_size == 64
+    name, spec = next(iter(indexer_group.kv_cache_specs.items()))
+    assert not kv_cache_planning.can_share_block_table(
+        {
+            name: KVCacheLayerConfig(indexer_group.manager_config, spec),
+            "dense": full_layer(spec),
+        }
+    )
     assert indexer_group.blocks_per_slab == 32
 
 
@@ -370,6 +377,17 @@ def test_hisparse_indexer_pages_divide_pool_block(
         assert indexer.block_stride % 16 == 0
         hot = next(
             t for t in cache.kv_cache_tensors if t.layers[0].endswith(".hisparse_hot")
+        )
+        resident = next(
+            t
+            for t in cache.kv_cache_tensors
+            if t.layers[0].endswith(".hisparse_resident")
+        )
+        assert hot.blocks_per_slab == resident.blocks_per_slab > 1
+        assert (
+            hot.block_stride
+            == resident.block_stride
+            == slab_bytes // hot.blocks_per_slab
         )
         assert hot.block_stride % (576 * 2) == 0
 

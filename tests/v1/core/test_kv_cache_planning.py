@@ -285,36 +285,30 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         for group in cache_config.kv_cache_groups
         if group.manager_cls is HiSparseHotManager
     ]
-    assert {tuple(group.layer_names) for group in hot_groups} == {
-        (f"{name}.hisparse_hot",) for name in source_names
+    (hot_group,) = hot_groups
+    assert set(hot_group.layer_names) == {
+        f"{name}.hisparse_hot" for name in source_names
     }
-    # One decode query plus one selection's LRU slack: 70 rows occupy five
-    # 16-token blocks, without reducing the 35 selected token slots.
-    assert all(
-        group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
-        for group in hot_groups
-    )
+    # Both layers share five 16-token blocks for 35 selected rows plus LRU slack.
+    assert hot_group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
 
 
 @pytest.mark.parametrize(
     "max_model_len,num_gpu_blocks,ok",
     [
-        (8192, 160, False),
-        (8192, 1000, True),
-        (32768, 656, False),
-        (32768, 657, True),
-        (-1, 657, True),
+        (8192, 68, False),
+        (8192, 69, True),
+        (32768, 139, False),
+        (32768, 140, True),
+        (-1, 140, True),
     ],
 )
 def test_hisparse_pool_must_fit_max_model_len(
     monkeypatch, max_model_len, num_gpu_blocks, ok
 ):
-    """Each resident group takes its own blocks from HiSparse's shared GPU pool,
-    so a pool that fits only the indexer pages must be rejected at startup.
-    Resident pages are capped at the in-flight window: at 32768 tokens with 2048
-    in flight, one request needs 512 indexer + 4 x 32 resident + 16 hot blocks,
-    plus the null block. Auto-fit (-1) must pick a length that passes the same
-    check."""
+    """The four layers share 32 resident and four hot blocks. The indexer needs
+    32 slabs at 8192 tokens (128 blocks, four per slab) or 103 at 32768
+    (512 blocks, five per slab). The null slab adds one to each minimum."""
     monkeypatch.setattr(
         current_platform,
         "get_hisparse_backend_cls",

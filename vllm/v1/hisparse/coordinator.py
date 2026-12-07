@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -159,7 +160,10 @@ class HiSparseCoordinator:
             self.max_spill_pages = max_model_len // resident_block_size
             # Requests start reading from host once the shared pool runs this
             # low, so admissions find evictable pages rather than pinned ones.
-            hot_cost = sum(manager.blocks_per_request for manager in hot_managers)
+            hot_cost = sum(
+                cdiv(m.blocks_per_request, m.block_pool.blocks_per_slab)
+                for m in hot_managers
+            )
             self.transition_watermark = max(hot_cost, kv_cache_config.num_blocks // 10)
 
         # Host copies handed to the worker, by destination block id, until it
@@ -486,18 +490,22 @@ class HiSparseCoordinator:
         for hot_manager in self.hot_managers:
             hot_manager.require_hot(request_id)
 
-    def get_num_reclaimable_blocks(self, request_id: str) -> int:
-        """Clean resident blocks a hot-first allocation can release immediately."""
+    def get_num_reclaimable_slabs(self, request_id: str) -> int:
+        """Full slabs that unpinning this request can return to the free pool."""
         state = self.request_states.get(request_id)
         if state is None:
             return 0
-        return sum(
-            block.ref_cnt == 1
+        k = self.gpu_pool.blocks_per_slab
+        released = Counter(
+            block.block_id // k
             for _, blocks in self._iter_unpinnable_pages(
                 request_id, state, state.pinned_clean
             )
             for block in blocks
+            if block.ref_cnt == 1
         )
+        # Free slots in open slabs may already count toward admission.
+        return sum(count == k for count in released.values())
 
     def try_preallocate_hot(
         self,
@@ -513,7 +521,10 @@ class HiSparseCoordinator:
         upfront = 0
         fulfilled = 0
         for manager in self.hot_managers:
-            missing = manager.get_num_required_blocks(request_id)
+            missing = cdiv(
+                manager.get_num_required_blocks(request_id),
+                manager.block_pool.blocks_per_slab,
+            )
             upfront += missing
             if manager.needs_hot(
                 request_id, total_computed_tokens, num_local_computed_tokens
@@ -522,7 +533,7 @@ class HiSparseCoordinator:
         if not upfront or upfront > available:
             return False
         shortfall += upfront - fulfilled
-        if self.get_num_reclaimable_blocks(request_id) < shortfall:
+        if self.get_num_reclaimable_slabs(request_id) < shortfall:
             return False
         for manager in self.hot_managers:
             manager.preallocate(request_id)
@@ -757,14 +768,19 @@ class HiSparseCoordinator:
             for page_idx, blocks in zip(candidates, zip(*columns))
             if all(block.is_null for block in blocks)
         ]
-        spare = min(
+        k = self.gpu_pool.blocks_per_slab
+        spare_slabs = min(
             self.gpu_pool.get_num_free_blocks() - self.transition_watermark,
-            self.gpu_pool.get_num_uncached_free_blocks(len(pages) * num_managers),
+            self.gpu_pool.get_num_uncached_free_blocks(
+                cdiv(len(pages) * num_managers, k)
+            ),
         )
-        pages = pages[: max(spare, 0) // num_managers]
+        pages = pages[: max(spare_slabs, 0) * k // num_managers]
         if not pages:
             return []
-        blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)
+        blocks = self.gpu_pool._allocate_blocks(
+            len(pages) * num_managers, open_slabs=[]
+        )
         for slot, manager in enumerate(self.resident_managers):
             adopted = manager.adopt_resident_pages(
                 request_id, pages, blocks[slot::num_managers]
@@ -1173,9 +1189,7 @@ def get_hisparse_coordinator(
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
-    assert all(
-        manager.block_pool is kv_cache_manager.block_pool
-        for manager in (*coordinator.hot_managers, *coordinator.resident_managers)
-    )
+    device_managers = (*coordinator.hot_managers, *coordinator.resident_managers)
+    assert len({manager.block_pool for manager in device_managers}) <= 1
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator

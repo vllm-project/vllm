@@ -4,9 +4,10 @@
 
 import math
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from fractions import Fraction
-from functools import reduce
+from functools import partial, reduce
 from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
@@ -246,11 +247,25 @@ _MAX_SLAB_BLOCKS = 4
 _MAX_GROUPS_PER_BUCKET = 8
 
 
+def _grouping_cost(
+    groups: list[KVCacheGroup], layout: KVCacheLayout, block_counts: Iterable[int]
+) -> tuple[Fraction, int]:
+    """Estimated bytes per request, then bytes per slab to break width ties."""
+    slab_bytes = _get_kv_cache_bytes_per_slab(groups, layout)
+    slabs = sum(
+        (
+            Fraction(count, group.blocks_per_slab)
+            for count, group in zip(block_counts, groups)
+        ),
+        Fraction(),
+    )
+    return slabs * slab_bytes, slab_bytes
+
+
 def _assign_slabs(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
-) -> tuple[Fraction, list[KVCacheGroup]]:
-    """Choose how many blocks of every group one slab holds, and return the
-    bytes the blocks of a `max_model_len` request then take with the groups.
+) -> list[KVCacheGroup]:
+    """Choose how many blocks of every group one slab holds.
 
     A slab is regions of `width` bytes: one region holding whole blocks when
     block-outermost, a region per layer otherwise. Every width that is a whole
@@ -271,10 +286,16 @@ def _assign_slabs(
     held = [
         group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
     ]
+    shared = {
+        i
+        for i, group in enumerate(kv_cache_groups)
+        if any(spec.requires_shared_block_stride for spec in group.distinct_specs)
+    }
     # A request of these managers can hold blocks beyond the ones it uses.
     slabbed = [
-        issubclass(group.manager_cls, (FullAttentionManager, SlidingWindowManager))
-        for group in kv_cache_groups
+        i not in shared
+        and issubclass(group.manager_cls, (FullAttentionManager, SlidingWindowManager))
+        for i, group in enumerate(kv_cache_groups)
     ]
 
     def assign(width: int) -> list[KVCacheGroup]:
@@ -283,15 +304,6 @@ def _assign_slabs(
             for group, unit, several in zip(kv_cache_groups, units, slabbed)
         ]
 
-    def cost(width: int) -> tuple[Fraction, int]:
-        groups = assign(width)
-        slab_bytes = _get_kv_cache_bytes_per_slab(groups, layout)
-        slabs = sum(
-            (Fraction(n, group.blocks_per_slab) for n, group in zip(held, groups)),
-            Fraction(),
-        )
-        return slabs * slab_bytes, slab_bytes
-
     largest = max(units)
     widths = {largest} | {
         m * unit
@@ -299,8 +311,20 @@ def _assign_slabs(
         if several
         for m in range(cdiv(largest, unit), _MAX_SLAB_BLOCKS * largest // unit + 1)
     }
-    width = min(sorted(widths), key=cost)
-    return cost(width)[0], assign(width)
+    groups = min(
+        (assign(w) for w in sorted(widths)),
+        key=partial(_grouping_cost, layout=layout, block_counts=held),
+    )
+    if shared:
+        # Fill the chosen slab at one stride that satisfies all sharing groups.
+        slab_bytes = _get_kv_cache_bytes_per_slab(groups, layout)
+        max_packing = slab_bytes // max(units[i] for i in shared)
+        for k in range(max_packing, 0, -1):
+            for i in shared:
+                groups[i] = replace(groups[i], blocks_per_slab=k)
+            if _get_kv_cache_bytes_per_slab(groups, layout) <= slab_bytes:
+                break
+    return groups
 
 
 def _get_kv_cache_bytes_per_slab(
@@ -555,19 +579,32 @@ def get_kv_cache_groups(
         # Attention-free models have no KV cache groups.
         return []
 
-    if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
-        source, *device_groups = hisparse_groups
+    host_groups = []
+    candidate_groupings: Iterable[list[KVCacheGroup]]
+    if groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
         if vllm_config.cache_config.kv_cache_layout is None:
-            return hisparse_groups
-        _, device_groups = _assign_slabs(vllm_config, device_groups)
-        return [source, *device_groups]
-
-    if can_share_block_table(layer_configs):
-        # All layers need the same number of token slots (e.g., all layers are
-        # full attention, or all layers are sliding window attention with the
-        # same window size). Put all layers into one group.
+            return groups
+        host_groups = [g for g in groups if g.host_resident]
+        candidate_groupings = [[g for g in groups if not g.host_resident]]
+    elif can_share_block_table(layer_configs):
         return [KVCacheGroup.from_layers(layer_configs)]
+    else:
+        candidate_groupings = _iter_candidate_groupings(vllm_config, layer_configs)
 
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+
+    def bytes_per_request(groups: list[KVCacheGroup]) -> Fraction:
+        counts = (g.max_allocated_blocks_per_request(vllm_config) for g in groups)
+        estimate, _ = _grouping_cost(groups, layout, counts)
+        return estimate
+
+    packed = (_assign_slabs(vllm_config, grouping) for grouping in candidate_groupings)
+    return host_groups + min(packed, key=bytes_per_request)
+
+
+def bucket_kv_cache_layers(
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[dict[str, KVCacheLayerConfig]]:
     # One group per block table; hidden-state layers get groups of their own.
     buckets: list[dict[str, KVCacheLayerConfig]] = []
     for name, layer_config in layer_configs.items():
@@ -582,6 +619,13 @@ def get_kv_cache_groups(
                 break
         else:
             buckets.append({name: layer_config})
+    return buckets
+
+
+def _iter_candidate_groupings(
+    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+) -> Iterator[list[KVCacheGroup]]:
+    buckets = bucket_kv_cache_layers(layer_configs)
     # Layer-outermost groups all start at a slab's first region, so a group
     # with fewer layers than another leaves regions of its slabs unused. Try
     # splitting every bucket into groups of at most `size` layers, for each size
@@ -595,22 +639,15 @@ def get_kv_cache_groups(
             for bucket in buckets
             for num_groups in range(1, _MAX_GROUPS_PER_BUCKET + 1)
         }
-    candidates = []
     for size in sorted(sizes, reverse=True):
         num_groups = [cdiv(len(bucket), size) for bucket in buckets]
         if max(num_groups) > _MAX_GROUPS_PER_BUCKET:
             continue
-        candidates.append(
-            _assign_slabs(
-                vllm_config,
-                [
-                    KVCacheGroup.from_layers(dict(list(bucket.items())[i::n]))
-                    for bucket, n in zip(buckets, num_groups)
-                    for i in range(n)
-                ],
-            )
-        )
-    return min(candidates, key=lambda candidate: candidate[0])[1]
+        yield [
+            KVCacheGroup.from_layers(dict(list(bucket.items())[i::n]))
+            for bucket, n in zip(buckets, num_groups)
+            for i in range(n)
+        ]
 
 
 def get_kv_cache_groups_from_builder(

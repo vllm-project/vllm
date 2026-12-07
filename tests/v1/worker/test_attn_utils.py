@@ -1078,7 +1078,7 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
         page_spec = page_spec_cls(block_size=2, page_size=32)
         pages.append((f"layer.hisparse_{suffix}", page_spec, manager_config, False))
     config = KVCacheConfig(
-        num_blocks=4,
+        num_blocks=2,
         hisparse_host_num_blocks=3,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -1087,11 +1087,18 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
                 layer_stride=32,
                 block_stride=32,
                 host_resident=host,
+                blocks_per_slab=1 if host else 2,
             )
             for name, _, _, host in pages
         ],
         kv_cache_groups=[
-            new_kv_cache_group([name], page_spec, manager, host_resident=host)
+            new_kv_cache_group(
+                [name],
+                page_spec,
+                manager,
+                host_resident=host,
+                blocks_per_slab=1 if host else 2,
+            )
             for name, page_spec, manager, host in pages
         ],
     )
@@ -1135,6 +1142,12 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
         host_pool=host_pool,
     )
 
+    assert handle.view is not None and runtime.hot is not None
+    resident = handle.view.cache
+    resident[2].zero_()
+    runtime.hot.cache[3].fill_(7)
+    assert resident[2].count_nonzero() == 0
+    assert (resident[3] == 7).all()
     assert runtime.host_cache.data_ptr() == caches["layer"].data_ptr()
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 

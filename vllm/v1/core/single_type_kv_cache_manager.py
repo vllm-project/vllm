@@ -2907,6 +2907,10 @@ class SinkFullAttentionManager(FullAttentionManager):
         assert sink_len > 0 and sink_len % self.block_size == 0
 
 
+class HiSparseIndexerManager(FullAttentionManager):
+    """Full-attention allocation with a separate block table for the device indexer."""
+
+
 class HiSparseSourceManager(FullAttentionManager):
     """Host-tier manager with a private pool; publishes hashes once durable.
 
@@ -3081,6 +3085,10 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
 
     coordinator: "HiSparseCoordinator | None" = None
     zeroes_new_blocks: ClassVar[bool] = False
+
+    @classmethod
+    def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
+        return len(set(specs)) == 1
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
