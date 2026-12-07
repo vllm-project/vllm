@@ -522,7 +522,10 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "Param2MoEForCausalLM": _HfExamplesInfo(
         "bharatgenai/Param2-17B-A2.4B-Thinking",
-        trust_remote_code=True,
+        min_transformers_version="5.25.0",
+        transformers_version_reason={
+            "vllm": "Needs https://github.com/huggingface/transformers/pull/46395"
+        },
     ),
     "PhiForCausalLM": _HfExamplesInfo("microsoft/phi-2"),
     "Phi3ForCausalLM": _HfExamplesInfo("microsoft/Phi-3-mini-4k-instruct"),
