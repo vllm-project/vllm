@@ -226,7 +226,8 @@ extend-exclude = ["tests/models/fixtures/*", "tests/prompts/*", "tests/tokenizer
     "rust/src/chat/src/renderer/deepseek_v32/fixtures/*", "rust/src/parser/**",
     "rust/src/text/src/output/decoded.rs",
     "rust/src/tokenizer/src/incremental.rs",
-    "recipes/models/*"]
+    "recipes/models/*",
+    "csrc/cpu/sve/cpu_erf_data.hpp"]
 ignore-hidden = false
 
 [tool.typos.default]
