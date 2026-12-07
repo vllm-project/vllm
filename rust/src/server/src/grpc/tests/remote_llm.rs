@@ -408,7 +408,8 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
 }
 
 /// The gRPC protocol carries no activation scores, so asking for them is a 400
-/// rather than a response without them.
+/// rather than a response without them. The engine never answers, so a request
+/// that gets past the check times out instead of hanging the test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_rejects_activation_scores() {
@@ -418,16 +419,17 @@ async fn remote_llm_rejects_activation_scores() {
         })
         .await;
     let body = json!({"model": "test-model", "prompt": "hello", "return_activation_scores": true});
-    let response = app
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .expect("build request"),
-        )
+    let request = app.call(
+        Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build request"),
+    );
+    let response = tokio::time::timeout(Duration::from_secs(10), request)
         .await
+        .expect("rejected before it reaches the engine")
         .expect("call app");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
