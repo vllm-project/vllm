@@ -19,7 +19,10 @@ from vllm.config import CacheConfig, LoadConfig, SpeculativeConfig
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
+from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    _draft_cache_config,
+    load_dflash_model,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 
 pytestmark = pytest.mark.cpu_test
@@ -120,12 +123,18 @@ def test_dflash_drops_inherited_nvfp4_kv_cache_dtype(target_dtype):
     cfg = _make_config(target_dtype, draft_dtype=None, kv_cache_layout="HND")
 
     loaded = _capture_dflash_load_config(cfg)
+    assert loaded.cache_config is not cfg.cache_config
     assert loaded.cache_config.cache_dtype == "auto"
+    assert loaded.cache_config.kv_cache_layout == "HND"
+    assert not loaded.cache_config.user_specified_block_size
     assert cfg.cache_config.cache_dtype == target_dtype
+    assert cfg.cache_config.kv_cache_layout == "HND"
 
     attn_cfg = _make_dflash_speculator(cfg).attn_vllm_config
+    assert attn_cfg.cache_config is not cfg.cache_config
     assert attn_cfg.cache_config.cache_dtype == "auto"
     assert attn_cfg.cache_config.kv_cache_layout == "HND"
+    assert not attn_cfg.cache_config.user_specified_block_size
     assert cfg.cache_config.cache_dtype == target_dtype
 
 
@@ -135,12 +144,45 @@ def test_dflash_explicit_kv_cache_dtype_override_wins(draft_dtype):
 
     loaded = _capture_dflash_load_config(cfg)
     assert loaded.cache_config.cache_dtype == draft_dtype
+    assert loaded.cache_config.kv_cache_layout == "HND"
+    assert not loaded.cache_config.user_specified_block_size
+    if draft_dtype != "nvfp4":
+        assert loaded.cache_config is not cfg.cache_config
+    else:
+        assert loaded.cache_config is cfg.cache_config
     assert cfg.cache_config.cache_dtype == "nvfp4"
+    assert cfg.cache_config.kv_cache_layout == "HND"
 
     attn_cfg = _make_dflash_speculator(cfg).attn_vllm_config
     assert attn_cfg.cache_config.cache_dtype == draft_dtype
     assert attn_cfg.cache_config.kv_cache_layout == "HND"
+    assert not attn_cfg.cache_config.user_specified_block_size
     assert cfg.cache_config.cache_dtype == "nvfp4"
+
+
+@pytest.mark.parametrize(
+    ("target_dtype", "draft_dtype"),
+    [
+        ("nvfp4", None),
+        ("nvfp4_4over6", None),
+        ("auto", "fp8"),
+        ("bfloat16", "fp8"),
+        ("fp8", "bfloat16"),
+    ],
+)
+def test_draft_cache_config_preserves_resolved_layout_and_init_false_fields(
+    target_dtype, draft_dtype
+):
+    cfg = _make_config(target_dtype, draft_dtype=draft_dtype, kv_cache_layout="HND")
+    expected_dtype = "auto" if draft_dtype is None else draft_dtype
+
+    draft_cache = _draft_cache_config(cfg)
+    assert draft_cache is not cfg.cache_config
+    assert draft_cache.cache_dtype == expected_dtype
+    assert draft_cache.kv_cache_layout == "HND"
+    assert not draft_cache.user_specified_block_size
+    assert cfg.cache_config.cache_dtype == target_dtype
+    assert cfg.cache_config.kv_cache_layout == "HND"
 
 
 @pytest.mark.parametrize(
