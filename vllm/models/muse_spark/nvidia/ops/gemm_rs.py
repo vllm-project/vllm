@@ -11,10 +11,17 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.kernels.linear.mmrs import MMRSKernel
+from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
+    from vllm.forward_context import ForwardContext
     from vllm.models.common.ops.gemm_rs_ar import GemmRsAr
 
 logger = init_logger(__name__)
@@ -116,3 +123,52 @@ def maybe_create_gemm_rs(
         pc.tensor_parallel_size,
     )
     return MuseSparkGemmRs(kernel)
+
+
+class MuseSparkMMRSKernel(MMRSKernel):
+    """MMRS adapter dispatching through the model-owned `MuseSparkGemmRs`.
+
+    `initialize` lazily creates the shared workspace on the first kernel
+    bound; every layer on this rank then reuses the same `MuseSparkGemmRs`.
+    """
+
+    @classmethod
+    def can_implement(
+        cls, layer: RowParallelLinear, vllm_config: VllmConfig
+    ) -> bool:
+        return MuseSparkGemmRs.supports_projection(layer)
+
+    def initialize(self, layer: RowParallelLinear, vllm_config: VllmConfig) -> bool:
+        gemm_rs = _shared_workspace(vllm_config, layer)
+        if gemm_rs is None:
+            return False
+        self._gemm_rs = gemm_rs
+        return True
+
+    def should_run(
+        self, x: torch.Tensor, forward_context: "ForwardContext | None"
+    ) -> bool:
+        return self._gemm_rs.should_run(x)
+
+    def __call__(self, x: torch.Tensor, layer: RowParallelLinear) -> torch.Tensor:
+        return self._gemm_rs(x, layer.weight)
+
+
+_workspace: MuseSparkGemmRs | None = None
+_workspace_ready = False
+
+
+def _shared_workspace(
+    vllm_config: VllmConfig, projection: LinearBase
+) -> MuseSparkGemmRs | None:
+    """The process-wide GEMM-RS workspace, created collectively once."""
+    global _workspace, _workspace_ready
+    if not _workspace_ready:
+        _workspace = maybe_create_gemm_rs(vllm_config, [projection])
+        _workspace_ready = True
+    return _workspace
+
+
+LinearKernelRegistry.register(
+    "mmrs", MuseSparkMMRSKernel, model_types={"muse_spark_text"}
+)

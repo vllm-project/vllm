@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from einops import rearrange
@@ -83,6 +83,9 @@ from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
 
 logger = init_logger(__name__)
 
@@ -603,6 +606,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         prefix: str = "",
         aux_stream: torch.cuda.Stream | None = None,
         run_gemm_rs_ar: bool = False,
+        mmrs_factory: "MMRSFactory | None" = None,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
         self.use_recoverssm = self.cache_config.use_kda_recoverssm
@@ -919,10 +923,17 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self.hidden_size,
             bias=False,
             quant_config=self.quant_config,
+            # Under sequence parallel the layer owns the reduce-scatter at
+            # its output: fused through the bound MMRS kernel when it
+            # accepts the forward, explicit otherwise.
+            reduce_results=mmrs_factory is None,
+            mmrs_factory=mmrs_factory,
             prefix=f"{prefix}.o_proj",
         )
         self.gemm_rs_ar = None
-        if run_gemm_rs_ar:
+        # The replicated-token GEMM-AR stays model-side; the sequence
+        # parallel reduce-scatter is covered by the MMRS kernel above.
+        if run_gemm_rs_ar and mmrs_factory is None:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
                 get_gemm_rs_ar,
             )

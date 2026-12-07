@@ -58,7 +58,9 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
@@ -128,6 +130,7 @@ from vllm.models.muse_spark.nvidia.ops.cute_dsl.qk_norm import (
     qk_norm,
     supports_qk_norm,
 )
+from vllm.models.muse_spark.nvidia.ops.gemm_rs import MuseSparkMMRSKernel  # noqa: F401
 from vllm.models.muse_spark.nvidia.ops.mnnvl_fusions import (
     maybe_create_all_gather_dual_norm,
     maybe_create_all_gather_norm_quant,
@@ -1067,6 +1070,9 @@ class MuseSparkAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        is_sequence_parallel_output: bool = False,
+        sp_min_tokens: int = 0,
+        mmrs_factory: "MMRSFactory | None" = None,
     ) -> None:
         super().__init__()
         self.layer_idx = extract_layer_index(prefix)
@@ -1193,11 +1199,15 @@ class MuseSparkAttention(nn.Module):
             output_size=self.hidden_size,
             bias=False,
             quant_config=quant_config,
+            # Sequence-parallel output: the layer owns the reduce-scatter,
+            # fused through the bound MMRS kernel when it accepts the
+            # forward; the replicated small-batch path all-reduces instead.
+            reduce_results=not is_sequence_parallel_output,
+            mmrs_factory=mmrs_factory,
             prefix=f"{prefix}.o_proj",
         )
-        self.is_sequence_parallel_output = False
-        self.sp_min_tokens = 0
-        self.gemm_rs = None
+        self.is_sequence_parallel_output = is_sequence_parallel_output
+        self.sp_min_tokens = sp_min_tokens
 
         # get_rope caches by key, so target layers share one fp32 table.
         self.rotary_emb: RotaryEmbedding | None = None
@@ -1417,17 +1427,27 @@ class MuseSparkAttention(nn.Module):
         sp_active = is_sequence_parallel_active(
             self.is_sequence_parallel_output, attn_output.shape[0], self.sp_min_tokens
         )
-        if (
-            sp_active
-            and self.gemm_rs is not None
-            and self.gemm_rs.supports_projection(self.o_proj)
-            and self.gemm_rs.should_run(attn_output)
-        ):
-            return self.gemm_rs(attn_output, self.o_proj.weight)
-        output, _ = self.o_proj(attn_output)
         if sp_active:
-            output = sp_reduce_scatter(output)
-        elif self.is_sequence_parallel_output and reduce_output:
+            fused = self.o_proj.try_fused_gemm_comm(
+                attn_output, get_forward_context()
+            )
+            if fused is not None:
+                return fused
+            output, _ = self.o_proj(attn_output)
+            # Layers without an MMRS factory (draft layers) reduce-scatter
+            # explicitly; the factory-backed fallback already did inside the
+            # layer.
+            if self.o_proj._mmrs_factory is None:
+                output = sp_reduce_scatter(output)
+            return output
+        # Below the SP token threshold the batch stays replicated, so the
+        # projection all-reduces instead of reduce-scattering.
+        if self.o_proj.reduce_results:
+            # Replicated-prefix layer: the projection all-reduces itself.
+            output, _ = self.o_proj(attn_output)
+            return output
+        output = self.o_proj.quant_method.apply(self.o_proj, attn_output, bias=None)
+        if reduce_output:
             output = tensor_model_parallel_all_reduce(output)
         return output
 
@@ -1464,6 +1484,9 @@ class MuseSparkDecoderLayer(nn.Module):
         self.layer_idx = extract_layer_index(prefix)
         self.hidden_size = config.hidden_size
 
+        self.is_sequence_parallel = is_sequence_parallel_enabled(vllm_config)
+        self.sp_min_tokens = get_trtllm_token_threshold(vllm_config) + 1
+        self.is_sequence_parallel_input = self.is_sequence_parallel
         self.self_attn = MuseSparkAttention(
             config=config,
             max_position_embeddings=(
@@ -1477,6 +1500,15 @@ class MuseSparkDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
+            is_sequence_parallel_output=self.is_sequence_parallel,
+            sp_min_tokens=self.sp_min_tokens,
+            # Draft layers keep the unfused reduce-scatter; only the target
+            # model's attention o_proj opts into the shared GEMM-RS workspace.
+            mmrs_factory=(
+                MMRSFactory()
+                if self.is_sequence_parallel and not is_draft
+                else None
+            ),
         )
         self.is_moe_layer = (
             (
@@ -1547,14 +1579,6 @@ class MuseSparkDecoderLayer(nn.Module):
         self.all_gather_dual_norm: Any | None = None
         # Set by the model to fuse the o_proj all-reduce into the FFN boundary.
         self.all_reduce_dual_norm: Any | None = None
-
-        self.is_sequence_parallel = is_sequence_parallel_enabled(vllm_config)
-        self.sp_min_tokens = get_trtllm_token_threshold(vllm_config) + 1
-        self.is_sequence_parallel_input = self.is_sequence_parallel
-        self.self_attn.is_sequence_parallel_output = self.is_sequence_parallel
-        self.self_attn.sp_min_tokens = self.sp_min_tokens
-        if self.is_sequence_parallel:
-            self.self_attn.o_proj.reduce_results = False
 
         if not is_draft or config.use_residual_gate:
             self.add_attn = MuseSparkNormPreservingResidualConnection(
@@ -1751,22 +1775,6 @@ class MuseSparkModel(LlamaModel):
         self._configure_column_gather()
         self._configure_pooler_gather()
         self._configure_attn_all_reduce()
-        if self.is_sequence_parallel:
-            from vllm.models.muse_spark.nvidia.ops.gemm_rs import (
-                maybe_create_gemm_rs,
-            )
-
-            attention_layers = [
-                layer.self_attn
-                for layer in islice(self.layers, self.start_layer, self.end_layer)
-            ]
-            gemm_rs = maybe_create_gemm_rs(
-                vllm_config, [attn.o_proj for attn in attention_layers]
-            )
-            if gemm_rs is not None:
-                for attn in attention_layers:
-                    if gemm_rs.supports_projection(attn.o_proj):
-                        attn.gemm_rs = gemm_rs
 
     def _configure_replicated_prefix(self) -> None:
         # Layer 0 (BF16 runner) stays replicated until layer 1's attention RS.
@@ -1785,6 +1793,10 @@ class MuseSparkModel(LlamaModel):
         first.is_sequence_parallel = False
         first.self_attn.is_sequence_parallel_output = False
         first.self_attn.o_proj.reduce_results = True
+        # The o_proj no longer owns a collective; drop the bound MMRS kernel
+        # so a later fused-RS lookup cannot fire on the replicated path.
+        first.self_attn.o_proj._mmrs_factory = None
+        first.self_attn.o_proj._mmrs_kernel = None
         first.feed_forward.is_sequence_parallel = False
         second.is_sequence_parallel_input = False
 

@@ -112,6 +112,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
 
@@ -147,6 +148,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         use_rope: bool = False,
         non_causal_multi_token_decode: bool = False,
         run_gemm_rs_ar: bool = False,
+        mmrs_factory: "MMRSFactory | None" = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -301,10 +303,17 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
+            # Under sequence parallel the layer owns the reduce-scatter at
+            # its output: fused through the bound MMRS kernel when it
+            # accepts the forward, explicit otherwise.
+            reduce_results=mmrs_factory is None,
+            mmrs_factory=mmrs_factory,
             prefix=f"{prefix}.o_proj",
         )
         self.gemm_rs_ar = None
-        if run_gemm_rs_ar:
+        # The replicated-token GEMM-AR stays model-side; the sequence
+        # parallel reduce-scatter is covered by the MMRS kernel above.
+        if run_gemm_rs_ar and mmrs_factory is None:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
                 get_gemm_rs_ar,
             )

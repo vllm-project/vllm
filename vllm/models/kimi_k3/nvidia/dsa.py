@@ -12,7 +12,7 @@ and `weights_proj` into the merged `wkv_index`.
 """
 
 import math
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -72,6 +72,9 @@ from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
     get_sparse_mla_index_group_max_rows,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
 
 logger = init_logger(__name__)
 
@@ -444,6 +447,7 @@ class KimiK3DSAAttention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         reduce_results: bool = True,
+        mmrs_factory: "MMRSFactory | None" = None,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream: torch.cuda.Stream | None = None,
     ) -> None:
@@ -523,6 +527,7 @@ class KimiK3DSAAttention(nn.Module):
             self.hidden_size,
             bias=False,
             reduce_results=reduce_results,
+            mmrs_factory=mmrs_factory,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )

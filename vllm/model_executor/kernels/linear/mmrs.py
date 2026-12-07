@@ -10,11 +10,11 @@ falls back to the QuantMethod GEMM followed by a plain reduce-scatter
 whenever no kernel is selected or `should_run` declines a particular forward.
 """
 
-from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.kernels.linear.collective import CollectiveLinearKernel
 from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
 from vllm.platforms import current_platform
@@ -44,17 +44,35 @@ class GemmRsArMMRSKernel(MMRSKernel):
     GEMM-RS implementation.
     """
 
+    def __init__(
+        self,
+        min_tokens: int | None = None,
+        max_tokens: int | None = None,
+    ) -> None:
+        """Optional token window on top of the backend's own threshold.
+
+        Models that measured a break-even point above the backend default
+        register a subclass with the window baked in (see the model's
+        `LinearKernelRegistry` registration) instead of accepting every
+        forward the backend would fuse.
+        """
+        self.min_tokens = min_tokens
+        self.max_tokens = max_tokens
+
     @classmethod
     def can_implement(
         cls, layer: "RowParallelLinear", vllm_config: "VllmConfig"
     ) -> bool:
         # Config-level gates only, mirroring maybe_init_gemm_rs_ar;
         # weight-level checks run in initialize through GemmRsAr.can_run once
-        # the workspace exists.
+        # the workspace exists. The kernel reads the base weight and has no
+        # LoRA epilogue, so it is unavailable when LoRA is enabled.
         parallel_config = vllm_config.parallel_config
         tp_size = parallel_config.tensor_parallel_size
         return (
-            current_platform.is_cuda()
+            envs.VLLM_ENABLE_GEMM_RS
+            and vllm_config.lora_config is None
+            and current_platform.is_cuda()
             and current_platform.is_device_capability_family(100)
             and not parallel_config.use_ubatching
             and vllm_config.model_config.dtype == torch.bfloat16
@@ -92,6 +110,11 @@ class GemmRsArMMRSKernel(MMRSKernel):
         data = x.data if isinstance(x, QuantizedActivation) else x
         if not isinstance(data, torch.Tensor) or data.ndim != 2:
             return False
+        num_tokens = data.shape[0]
+        if self.min_tokens is not None and num_tokens < self.min_tokens:
+            return False
+        if self.max_tokens is not None and num_tokens > self.max_tokens:
+            return False
         return self._gemm_rs_ar.should_run(data)
 
     def __call__(self, x: torch.Tensor, layer: "RowParallelLinear") -> torch.Tensor:
@@ -105,29 +128,20 @@ class GemmRsArMMRSKernel(MMRSKernel):
         warmup_gemm_rs_ar()
 
 
-class MMRSFactory(ABC):
-    """Factory creating an MMRS kernel for one RowParallelLinear.
+class MMRSFactory:
+    """The factory selecting an MMRS kernel for one RowParallelLinear.
 
-    Models opt a layer into fused GEMM + reduce-scatter by passing a factory
-    to `RowParallelLinear(..., mmrs_factory=...)`. A model with its own fused
-    kernel passes its own factory; otherwise `DefaultMMRSFactory` picks a
-    built-in kernel from the layer's quant method, dtype, weight layout and
-    hardware capabilities.
+    Models opt a layer into fused GEMM + reduce-scatter by passing this
+    factory to `RowParallelLinear(..., mmrs_factory=...)`. The kernel is
+    selected through `LinearKernelRegistry`: built-in backends are generic,
+    and a model needing its own kernel registers it there for its model
+    type.
     """
 
-    @abstractmethod
     def create(
         self, layer: "RowParallelLinear", vllm_config: "VllmConfig"
     ) -> "MMRSKernel | None":
         """Create the kernel for `layer`, or None to keep the unfused path."""
-
-
-class DefaultMMRSFactory(MMRSFactory):
-    """The default factory: select a built-in kernel through the registry."""
-
-    def create(
-        self, layer: "RowParallelLinear", vllm_config: "VllmConfig"
-    ) -> "MMRSKernel | None":
         kernel = LinearKernelRegistry.create("mmrs", layer, vllm_config)
         assert kernel is None or isinstance(kernel, MMRSKernel)
         return kernel

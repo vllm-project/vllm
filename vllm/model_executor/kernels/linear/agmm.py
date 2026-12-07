@@ -9,7 +9,6 @@ back to a plain all-gather followed by the QuantMethod GEMM whenever no
 kernel is selected or `should_run` declines a particular forward.
 """
 
-from abc import ABC, abstractmethod
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -121,29 +120,19 @@ class SymmMemAGMMKernel(AGMMKernel):
         return sp_all_gather_matmul(x, layer.weight)
 
 
-class AGMMFactory(ABC):
-    """Factory creating an AGMM kernel for one ColumnParallelLinear.
+class AGMMFactory:
+    """The factory selecting an AGMM kernel for one ColumnParallelLinear.
 
-    Models opt a layer into fused all-gather + GEMM by passing a factory to
-    `ColumnParallelLinear(..., agmm_factory=...)`. A model with its own fused
-    kernel passes its own factory; otherwise `DefaultAGMMFactory` picks a
-    built-in kernel from the layer's quant method, dtype, weight layout and
-    hardware capabilities.
+    Models opt a layer into fused all-gather + GEMM by passing this factory
+    to `ColumnParallelLinear(..., agmm_factory=...)`. The kernel is selected
+    through `LinearKernelRegistry`: built-in backends are generic, and a
+    model needing its own kernel registers it there for its model type.
     """
 
-    @abstractmethod
     def create(
         self, layer: "ColumnParallelLinear", vllm_config: "VllmConfig"
     ) -> "AGMMKernel | None":
         """Create the kernel for `layer`, or None to keep the unfused path."""
-
-
-class DefaultAGMMFactory(AGMMFactory):
-    """The default factory: select a built-in kernel through the registry."""
-
-    def create(
-        self, layer: "ColumnParallelLinear", vllm_config: "VllmConfig"
-    ) -> "AGMMKernel | None":
         kernel = LinearKernelRegistry.create("agmm", layer, vllm_config)
         assert kernel is None or isinstance(kernel, AGMMKernel)
         return kernel

@@ -12,9 +12,8 @@ registration order.
 Built-in kernels are registered through `_ensure_defaults`, an explicit
 idempotent step run on the first `create` call, so selection never depends on
 the import order of backend modules. This registry is the selection mechanism
-behind `DefaultAGMMFactory` / `DefaultMMRSFactory`; models with their own
-fused kernels inject a custom `AGMMFactory` / `MMRSFactory` into the linear
-layer instead of registering here.
+behind `AGMMFactory` / `MMRSFactory`; a model needing its own fused kernel
+registers it here for its model type.
 """
 
 from dataclasses import dataclass
