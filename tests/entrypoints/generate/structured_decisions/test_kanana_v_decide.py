@@ -79,7 +79,7 @@ def make_strategy(tokenizer, encode=None, renderer=None) -> KananaVDecideStrateg
         renderer=renderer
         or SimpleNamespace(get_tokenizer=lambda: tokenizer, _executor=EXECUTOR)
     )
-    return KananaVDecideStrategy(ReadContext(engine, online, None, "auto", {}))
+    return KananaVDecideStrategy(ReadContext(engine, online))
 
 
 @pytest.mark.parametrize(
