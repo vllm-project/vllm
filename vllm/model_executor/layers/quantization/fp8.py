@@ -207,6 +207,16 @@ class Fp8Config(QuantizationConfig):
                 and self.weight_block_size is not None
                 and current_platform.is_rocm()
             ):
+                from vllm.model_executor.layers.quantization.online.requantization import (  # noqa: E501
+                    is_requantization_source,
+                )
+
+                if is_requantization_source():
+                    raise ValueError(
+                        f"{prefix}: VLLM_FP8_MOE_REQUANT=mxfp4 conflicts with the "
+                        "online MoE quantization in --quantization-config; set "
+                        "only one."
+                    )
                 from vllm.model_executor.layers.quantization.online.fp8_requant import (  # noqa: E501
                     Fp8BlockExpertsAsMxfp4FusedMoE,
                 )
@@ -689,7 +699,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     ) -> None:
         # Shuffle weights to runtime format.
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,
@@ -697,7 +707,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w2_scale=w2_scale,
             w13_input_scale=w13_input_scale,
             w2_input_scale=w2_input_scale,
-            experts_cls=self.experts_cls,
         )
 
         # Replace parameters with updated versions. Note that this helper
