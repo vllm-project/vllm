@@ -264,18 +264,25 @@ def run_mixed_prefill_decode_warmup(
     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
+    max_num_reqs = model_runner.max_num_reqs
     if spread_prefills:
-        num_requested = _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, 1)
+        # The scheduler admits at most max_num_active_seqs requests into a step,
+        # e.g. so that the DFlash/DSpark draft pass, a row per query token of
+        # every request, fits in max_num_batched_tokens.
+        max_num_active_seqs = model_runner.scheduler_config.max_num_active_seqs
+        if max_num_active_seqs is not None:
+            max_num_reqs = min(max_num_reqs, max_num_active_seqs)
+        num_requested = _cap_num_warmup_reqs(model_runner, max_num_reqs, 1)
         if num_requested <= cdiv(num_tokens, max_prefill_len):
             return False
     else:
         num_requested = cdiv(num_tokens - decode_query_len, max_prefill_len)
     if with_decode and prefill_only_fallback:
         # The decode request takes a slot a further prefill could fill.
-        with_decode = num_requested < model_runner.max_num_reqs
+        with_decode = num_requested < max_num_reqs
     num_decode_reqs = int(with_decode)
     decode_scheduled_tokens = num_decode_reqs * decode_query_len
-    max_prefill_reqs = model_runner.max_num_reqs - num_decode_reqs
+    max_prefill_reqs = max_num_reqs - num_decode_reqs
     if spread_prefills:
         # As the scheduler admits them: a token and its draft slots each.
         num_prefill_reqs = min(
