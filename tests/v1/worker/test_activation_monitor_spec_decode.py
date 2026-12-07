@@ -23,7 +23,10 @@ from vllm.config import (
 )
 from vllm.model_executor.layers.activation_monitor import load_activation_monitor
 from vllm.sampling_params import SamplingParams
-from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
+from vllm.v1.worker.gpu.activation_monitor import (
+    ActivationMonitorRunner,
+    init_activation_monitor,
+)
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
@@ -120,8 +123,9 @@ def test_monitor_rejects_unsupported_speculation(tmp_path, method, kwargs, match
 
 @pytest.mark.parametrize("method", ["dflash", "eagle3"])
 def test_drafter_and_monitor_share_residual_taps(tmp_path, dist_init, method):
-    """The decoder returns the drafter's and the probe's layers once each, in
-    forward order, and each consumer reads its own."""
+    """With the runner built by init_activation_monitor, the decoder returns
+    the drafter's and the probe's layers once each, in forward order, and
+    each consumer reads its own."""
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -134,24 +138,31 @@ def test_drafter_and_monitor_share_residual_taps(tmp_path, dist_init, method):
     set_eagle3_aux_hidden_state_layers(model, spec_config)
     assert model.model.aux_hidden_state_layers == (1, 3)
 
+    hidden = _TINY_QWEN3["hidden_size"]
     config = _write_probe(
         tmp_path,
         {
-            "layers.2.weight": torch.randn(1, HIDDEN),
-            "layers.3.weight": torch.randn(1, HIDDEN),
+            "layers.2.weight": torch.randn(1, hidden),
+            "layers.3.weight": torch.randn(1, hidden),
         },
         architecture="linear",
         tap_ids=["layer.2.input", "layer.3.input"],
     )
-    runner = ActivationMonitorRunner(
-        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+    runner = init_activation_monitor(
+        model,
+        SimpleNamespace(
+            activation_monitor_config=config,
+            parallel_config=ParallelConfig(),
+            model_config=spec_config.target_model_config,
+            speculative_config=spec_config,
+        ),
+        CPU,
     )
-    runner.set_aux_layers(model, spec_config)
     assert model.model.aux_hidden_state_layers == (1, 2, 3)
     assert runner.drafter_aux_indices == [0, 2]
 
     # The drafter reads layers 1 and 3, and the probe layers 2 and 3.
-    aux_hidden_states = [torch.randn(4, HIDDEN) for _ in range(3)]
+    aux_hidden_states = [torch.randn(4, hidden) for _ in range(3)]
     torch.testing.assert_close(
         GPUModelRunner._drafter_aux_hidden_states(
             SimpleNamespace(activation_monitor=runner), aux_hidden_states
