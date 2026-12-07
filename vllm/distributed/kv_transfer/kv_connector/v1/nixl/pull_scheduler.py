@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _has_remote_blocks(params: dict[str, Any]) -> bool:
+    """Whether params name remote blocks along with the remote to read them from."""
+    return bool(params.get("remote_block_ids")) and all(
+        p in params
+        for p in ("remote_engine_id", "remote_request_id", "remote_host", "remote_port")
+    )
+
+
 class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     """Pull-specific scheduler logic (READ-based KV transfer)."""
 
@@ -69,16 +77,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         if (
             params is not None
             and params.get("do_remote_decode")
-            and params.get("remote_block_ids")
-            and all(
-                p in params
-                for p in (
-                    "remote_engine_id",
-                    "remote_request_id",
-                    "remote_host",
-                    "remote_port",
-                )
-            )
+            and _has_remote_blocks(params)
         ):
             # Decode node has kv blocks for part of prefill request, so, provide them
             # as an external token count to scheduler.
@@ -129,21 +128,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # NOTE: when accelerator is not directly supported by Nixl,
             # prefilled blocks need to be saved to host memory before transfer.
             self._reqs_need_save[request.request_id] = request
-        elif params.get("do_remote_prefill") or (
-            params.get("do_remote_decode")
-            and self.is_bidirectional_kv_xfer_enabled
-            and not params.get("_remote_blocks_processed")
-        ):
+        elif self._reads_remote_blocks(params):
             if params.get("remote_block_ids"):
-                if all(
-                    p in params
-                    for p in (
-                        "remote_engine_id",
-                        "remote_request_id",
-                        "remote_host",
-                        "remote_port",
-                    )
-                ):
+                if _has_remote_blocks(params):
                     # If remote_blocks and num_external_tokens = 0, we have
                     # a full prefix cache hit on the local node. We need to call
                     # send_notif in _read_blocks to free the memory on the remote node.
@@ -193,6 +180,17 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             params["do_remote_prefill"] = False
             params["_remote_blocks_processed"] = True
 
+    def _reads_remote_blocks(self, params: dict[str, Any]) -> bool:
+        """Whether this request still has to read (or release) remote blocks."""
+        return bool(
+            params.get("do_remote_prefill")
+            or (
+                params.get("do_remote_decode")
+                and self.is_bidirectional_kv_xfer_enabled
+                and not params.get("_remote_blocks_processed")
+            )
+        )
+
     def request_finished(
         self,
         request: "Request",
@@ -221,17 +219,12 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # normal path cleans up in update_connector_output.
         self._stop_heartbeat(request.request_id)
 
-        if params.get("do_remote_prefill"):
-            # If do_remote_prefill is still True when the request is finished,
-            # update_state_after_alloc must not have been called (the request
-            # must have been aborted before it was scheduled, e.g. via the
-            # abort_immediately path used to clean up KV-transfer requests
-            # rejected at the D-side serving layer).
-            # To avoid stranding the prefill blocks in the prefill instance,
-            # we must add empty block_ids to _reqs_need_recv so that our
-            # worker side will notify and free blocks in the prefill instance.
+        if self._reads_remote_blocks(params) and _has_remote_blocks(params):
+            # Aborted before update_state_after_alloc ran: send an empty recv so
+            # the worker tells the remote to free its blocks.
             self._reqs_need_recv[request.request_id] = (request, [], (), False)
             params["do_remote_prefill"] = False
+            params["_remote_blocks_processed"] = True
             return False, None
 
         if is_d_node and not self.is_bidirectional_kv_xfer_enabled:

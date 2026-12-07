@@ -305,6 +305,47 @@ def test_abort_p_side_non_length_capped():
     assert_scheduler_empty(scheduler)
 
 
+@pytest.mark.parametrize(
+    "kind,notifies",
+    [
+        ("d_side", True),
+        ("p_side_turn2", True),
+        ("p_side_turn1", False),
+        ("p_side_turn2_no_host", False),
+    ],
+)
+def test_abort_before_schedule_releases_remote_blocks(kind, notifies):
+    """A request aborted before it is scheduled must still tell the remote to
+    release the blocks it pinned for us (D for a turn-2 P request, P for a D
+    request). A turn-1 P request has no remote blocks, and one without the
+    remote's address cannot be notified: both are skipped without crashing."""
+    vllm_config = create_vllm_config(kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG)
+    scheduler = create_scheduler(vllm_config)
+    BS = vllm_config.cache_config.block_size
+    if kind.startswith("p_side_turn2"):
+        req = _make_p_node_turn2_request(1, BS, num_tokens=BS * 4)
+        if kind == "p_side_turn2_no_host":
+            assert req.kv_transfer_params is not None
+            del req.kv_transfer_params["remote_host"]
+    else:
+        req = create_request(
+            request_id=1,
+            block_size=BS,
+            num_tokens=BS * 4,
+            do_remote_prefill=kind == "d_side",
+            do_remote_decode=kind == "p_side_turn1",
+        )
+    scheduler.add_request(req)
+    scheduler.finish_requests([req.request_id], RequestStatus.FINISHED_ABORTED)
+
+    meta = scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert (req.request_id in meta.reqs_to_recv) == notifies
+    if notifies:
+        assert not any(meta.reqs_to_recv[req.request_id].local_block_ids)
+    assert_scheduler_empty(scheduler)
+
+
 def test_remote_blocks_exceed_prompt_tokens():
     """D provides more remote tokens than P's prompt needs.
     P caps external tokens to prompt length."""
