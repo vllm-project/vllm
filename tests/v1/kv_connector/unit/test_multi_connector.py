@@ -743,6 +743,7 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "num_push_writer_errors": [],
             }
         }
 
@@ -771,6 +772,7 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "num_push_writer_errors": [],
             },
             "MockConnector": {"mock_field": [1, 2, 3]},
         }
@@ -804,6 +806,7 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "num_push_writer_errors": [],
             },
         }
 
@@ -827,6 +830,7 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "num_push_writer_errors": [],
             }
         )
         mock_stats = MockConnectorStats(data={"mock_field": [1, 2, 3]})
@@ -860,6 +864,7 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "num_push_writer_errors": [],
             }
         )
 
@@ -895,6 +900,7 @@ class TestMultiConnectorStats:
                 "num_kv_expired_reqs": [],
                 "num_notifications_after_expiry": [],
                 "num_declined_expired_reads": [],
+                "num_push_writer_errors": [],
             },
             "ExampleConnector": {"some_field": [1, 2, 3]},
         }
@@ -953,6 +959,7 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "num_push_writer_errors": [],
                     }
                 )
             }
@@ -972,6 +979,7 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "num_push_writer_errors": [],
                     }
                 )
             }
@@ -1007,6 +1015,7 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "num_push_writer_errors": [],
                     }
                 )
             }
@@ -1037,6 +1046,7 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "num_push_writer_errors": [],
                     }
                 )
             }
@@ -1067,6 +1077,7 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "num_push_writer_errors": [],
                     }
                 )
             }
@@ -1100,6 +1111,7 @@ class TestMultiConnectorStats:
                         "num_kv_expired_reqs": [],
                         "num_notifications_after_expiry": [],
                         "num_declined_expired_reads": [],
+                        "num_push_writer_errors": [],
                     }
                 )
             }

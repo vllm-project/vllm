@@ -43,6 +43,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_kv_expired_reqs": [],
             "num_notifications_after_expiry": [],
             "num_declined_expired_reads": [],
+            "num_push_writer_errors": [],
         }
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
@@ -78,6 +79,10 @@ class NixlKVConnectorStats(KVConnectorStats):
         """Record a remote read declined because the remote's lease ran out."""
         self.data["num_declined_expired_reads"].append(1)
 
+    def record_push_writer_error(self):
+        """Record a push writer pass that raised and will be retried."""
+        self.data["num_push_writer_errors"].append(1)
+
     def clone_and_reset(self) -> "NixlKVConnectorStats":
         old = copy.copy(self)
         self.reset()
@@ -93,6 +98,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             and len(self.data["num_kv_expired_reqs"]) == 0
             and len(self.data["num_notifications_after_expiry"]) == 0
             and len(self.data["num_declined_expired_reads"]) == 0
+            and len(self.data["num_push_writer_errors"]) == 0
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
@@ -304,6 +310,18 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             counter_nixl_num_declined_expired_reads, self.per_engine_labelvalues
         )
 
+        counter_nixl_num_push_writer_errors = self._counter_cls(
+            name="vllm:nixl_num_push_writer_errors",
+            documentation="Number of push writer thread passes that raised and "
+            "were retried with backoff. Errors that belong to one request fail "
+            "that request instead and are not counted here. NOTE: This metric "
+            "is tracked only in push mode.",
+            labelnames=labelnames,
+        )
+        self.counter_nixl_num_push_writer_errors = create_metric_per_engine(
+            counter_nixl_num_push_writer_errors, self.per_engine_labelvalues
+        )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         for prom_obj, list_item_key in zip(
             [
@@ -328,6 +346,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 self.counter_nixl_num_kv_expired_reqs,
                 self.counter_nixl_num_notifications_after_expiry,
                 self.counter_nixl_num_declined_expired_reads,
+                self.counter_nixl_num_push_writer_errors,
             ],
             [
                 # Transfer, handshake and notification failures are grouped:
@@ -343,6 +362,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 ("num_kv_expired_reqs",),
                 ("num_notifications_after_expiry",),
                 ("num_declined_expired_reads",),
+                ("num_push_writer_errors",),
             ],
         ):
             for counter_item_key in counter_item_keys:

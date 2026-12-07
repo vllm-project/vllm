@@ -2198,6 +2198,7 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     stats.record_kv_expired_req()
     stats.record_notification_after_expiry()
     stats.record_declined_expired_read()
+    stats.record_push_writer_error()
     prom.observe(stats.data, engine_idx=0)
 
     def counter_value(name: str) -> float:
@@ -2211,6 +2212,7 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     assert counter_value("vllm:nixl_num_kv_expired_reqs_total") == 1.0
     assert counter_value("vllm:nixl_num_notifications_after_expiry_total") == 1.0
     assert counter_value("vllm:nixl_num_declined_expired_reads_total") == 1.0
+    assert counter_value("vllm:nixl_num_push_writer_errors_total") == 1.0
 
 
 @patch(
