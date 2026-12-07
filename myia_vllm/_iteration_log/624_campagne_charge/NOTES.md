@@ -169,3 +169,153 @@ single c-item costs ~7 calls per 3 min.
   no engine; CI job `voltron-harness-tests`)
 * campaign report: `D:\vllm-data\bench\seat-po2028\work\campagne_624_20261206T151810Z.{json,log}`
 * diagnostic: `D:\vllm-data\bench\seat-po2028\work\diag_624_n1_20261206T1545Z.{json,log}`
+
+---
+
+# Re-run of 2026-12-07 — window 03:17Z → 05:25Z, under ai-01's stage-c budget
+
+Budget (ai-01, 06/12 16:16Z, answer (a)): ≤ 180 stage-c calls on the window, ≤ 2 in flight
+at Swift, prompt ≤ 32 K tokens, stop on `swift_capacity_gate.py` = `red`.
+
+| item | value |
+|---|---|
+| driver | v2, PR #737, sha256 `0d74786e…`, D1–D6 fixed, 44 tests |
+| corpus | **432** unique headers (digest of 07/12 02:44:21Z: the 372 of 06/12 + 60) |
+| stage a | voltron-1.1-mini on `127.0.0.1:5028`, seat po-2028 |
+| stage b / c | frognano-4b (hub) / swift-1.5-27b (ai-01) — reached **only** in A' and C |
+| adoption counter | `/v1/usage` of prod re-read before/after: **unchanged** (6 424 / 6 385) |
+
+## Two façades, because the façade has no per-request stage bound
+
+A load at N=16…64 on the prod façade cannot promise "≤ 2 in flight at Swift": the
+escalation a → b → c is decided per call inside `run_task`. So:
+
+* **a-only** — a second instance of the *same code* as prod on `127.0.0.1:5031`, started
+  by a seat-side wrapper (`work\campagne_facade_a_only.py`, not committed) that blanks
+  the hub key, the hub URL and the second reader, and gives it its own jobs/usage
+  directory. **0 call to frognano-4b, 0 to Swift**, by construction.
+* **prod full chain** (`:5029`), sequential only, each step launched only if the gate is
+  not `red`: A' (N=1, cap 12) and C (soak N=2, cap 60).
+
+**Stage-c calls in the window: 0 (A' 0, C 0) for ≤ 180; never more than 2 in flight.**
+
+## Stage a only — the wave passes (432 items per wave, ok/s)
+
+| N | pass 1 (04:22–04:25Z) | pass 2 (04:42–04:43Z) | pass 3 (04:55–04:56Z) | spread |
+|---:|---:|---:|---:|---:|
+| 1 | **1.66** (259.0 s) — first run, 03:53Z | — | — | — |
+| 6 | **5.76** (74.2 s) | — | — | — |
+| 16 | **10.71** (39.8 s) | **13.29** (32.0 s) | **13.77** (31.2 s) | 22.2 % |
+| 32 | **16.75** (25.5 s) | **16.47** (26.1 s) | **18.66** (22.8 s) | 11.7 % |
+| 48 | **19.67** (21.7 s) | **20.27** (21.0 s) | **22.09** (19.2 s) | 11.0 % |
+| 64 | **23.78** (18.0 s) | **22.80** (18.7 s) | **24.92** (17.2 s) | 8.5 % |
+
+p50 / p95 (s), pass 1 → pass 3: N=16 1.248/2.815 → 0.991/2.213; N=32 1.562/3.580 →
+1.410/3.174; N=48 2.003/4.469 → 1.774/3.908; N=64 2.142/4.767 → 2.026/4.440.
+Failure 0.5–1.6 % per wave. KV peak 19.1–19.8 % at N=48, 25.2–25.8 % at N=64. The
+engine's queue is touched from N=48 up (waiting peak 14 at N=48, 16 at N=64 in pass 3).
+
+## Stage a only — the soaks (steady state)
+
+| soak | N | load | calls | ok/s | p50 s | p95 s | fail | buckets of 300 s | GPU mem / util | KV peak |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|
+| 1 | 16 | 1 020 s | 18 192 | **17.68** | 0.755 | 1.672 | 0.9 % | 17.42 / 16.03 / 19.10 / 18.88 (120 s) | 7 214 MiB / 65–77 % | 6.2 % |
+| 2 | 48 | 360 s | 11 346 | **31.38** | 1.319 | 2.927 | 0.4 % | 31.49 / 30.83 (60 s) | 7 218 MiB / 55–59 % | 16.6 % |
+| 3 | 64 | 300 s | 9 600 | **31.60** | 1.715 | 3.924 | 1.2 % | 31.60 | 7 221 MiB / 50 % | 22.6 % |
+
+Façade RSS 32.0 → 35.1 MB across the three soaks. All three complete, none suspended.
+
+**45 186 stage-a calls in the window** (13 waves × 432 + 39 138 soak calls + the 432 of
+the first run), 0.9–1.2 % gate failure in the soaks.
+
+## What this establishes, and what it does not
+
+Established (measured):
+
+* **the knee of stage a is N=48.** Sustained throughput goes 17.68 → 31.38 → 31.60 ok/s
+  at N=16 / 48 / 64: N=64 adds +0.7 % for +30 % on p50 (1.319 → 1.715 s).
+* GPU utilisation **falls** with N while memory stays flat at ~7.2 GiB: 65–77 % at N=16,
+  55–59 % at N=48, 50 % at N=64. Past N=48 the engine is not GPU-bound.
+* wave figures are ramp figures: the N=16 wave reads 10.71–13.77 ok/s where the soak
+  holds 17.68 with a lower p50 (0.755 s).
+* **the N=64 drop of 06/12 (14.77) is not reproduced**: 22.80–24.92 ok/s in three waves.
+  One 25 s wave was not a measurement of N=64.
+* pass-to-pass spread shrinks as N grows: 22.2 % at N=16 (pass 1 ran first), 8.5 % at
+  N=64. Three passes 12 min apart, not "at different hours" as the issue asks.
+* against 06/12 (372 items, full chain): same curve, slightly higher p50 on 07/12 at
+  every N up to 48 (0.487 → 0.511 s at N=1, 1.878 → 2.003 s at N=48).
+
+Not established:
+
+* **what bounds stage a past N=48.** Measured: flat throughput, half-idle GPU, a queue
+  that appears from N=48. The cause (CPU-side scheduling, the engine's running cap,
+  decode step cost at large batch) is **not measured** — no profile was taken.
+* **correctness**: `ok` is still the gate's verdict, not truth (#663: 42.5 % exact
+  `titre` on this corpus).
+* the 0.4–1.6 % stage-a failures are the items the gate refuses twice; on the full
+  chain they are rescued upstream (06/12: 0.0 % failure). They are not losses for a
+  caller, they are the escalation budget.
+* the other contracts: this is `extract` only. `classify`, `numbers`, `diff`, the chat
+  façade and the 50/50 mix are **still unmeasured under load**.
+
+## Full chain on prod — A' and C (gated)
+
+Gate during the a-only run (informational there, 35 readings): `yellow` 4, **`red` 30**,
+`green` 1 — Swift was saturated by its own fleet for most of the window (waiting 1–4,
+KV 80–96 %). The a-only run sends it nothing.
+
+* **A' (04:56:19Z, gate `yellow` at departure)**: N=1, full chain, cap 12. **57 calls in
+  ~29 s: 56 a, 1 b, 0 c**, then the gate read `red` and stayed there: load suspended,
+  clean stop at 121 s (`gate red depuis plus de 120 s`), 375 items skipped.
+* **C (04:58:53Z, gate `yellow` at departure)**: soak N=2, full chain, cap 60. **114 calls
+  in 30 s of load: 113 a, 1 b, 0 c — 3.76 ok/s, p50 0.474 s, p95 1.034 s, 0.0 % failure**,
+  then the gate read `red` again: suspension, clean stop at 121 s (05:01:25Z), soak
+  incomplete. The time on hold is excluded from the load time (D1), which is why the two
+  later buckets read 0 ok/s without being failures.
+
+**0 call reached Swift in the window, for a budget of 180.** The budget was not what
+limited the full chain tonight: the gate was. Of 171 full-chain calls, 169 resolved at
+stage a and 2 at stage b.
+
+## Instrument notes of this window
+
+* **D6, found by the run and fixed in PR #737.** The first launch (03:53:21Z) stopped
+  itself after its N=1 wave on `compteur d'adoption bouge : ['first']`: the façade
+  rewrites `first` on every write of its usage file, probe calls included (`first`
+  03:53:20 → 03:57:41 → 03:58:19 with `tasks_total` at 0). Invisible on prod, where
+  `first` dates from 11/19. The stop rule now reads the counting keys only. That N=1
+  wave had completed before the read that stopped the run: it is the N=1 line above.
+* the second run started at 04:21:58Z for a 03:56Z target: 18 min of window went to D6
+  and to the seat's tool latency (4–15 min per call). The soaks were cut accordingly
+  (17 / 6 / 5 min for 25 / 12 / 8 planned).
+* the same latency ruled out piloting A' and C call by call: a detached script
+  (`work\chaine_624_after.ps1`, not committed) waited for the a-only driver, stopped the
+  campaign instance after checking its command line, and launched each step only if the
+  gate was not `red` and the hour allowed it.
+* cosmetic: an em dash the driver prints comes out as `ÔÇö` in a redirected `.log`
+  (console code page). The JSON report is clean UTF-8.
+* measured once, worth knowing: the campaign instance refused `voltron-harness` as an
+  engine model. That id is the one the prod façade *serves*; the engine's aliases are
+  `voltron-1.1-mini` and `voltron-1-mini`.
+
+## Files (07/12)
+
+* plan and its amendments: `D:\vllm-data\bench\seat-po2028\work\plan_624_20261207.md`
+* a-only: `work\campagne_624_20261207T0353ZB.{json,log}` (the N=1 wave) and
+  `work\campagne_624_20261207T0413ZB2.{json,log}` (everything else)
+* full chain: `work\campagne_624_20261207T0500ZA.{json,log}` (A') and
+  `work\campagne_624_20261207T0505ZC.{json,log}` (C)
+* chain log: `work\chaine_624_after.log`
+
+## Next
+
+* the issue's exit criterion — a table per contract, two passes at different hours,
+  spreads recorded — is met for `extract` on stage a **up to this**: three passes 12 min
+  apart, not at different hours, and one contract of five. `classify`, `numbers`, `diff`,
+  the chat façade and the 50/50 mix are unmeasured under load. The a-only façade makes
+  them measurable without any stage-c budget.
+* the full chain was only sampled (171 calls): the gate was `red` at 30 of 35 readings.
+  A sustained full-chain figure needs a quiet Swift, or a per-request stage bound in the
+  façade — still the real lever.
+* what bounds stage a past N=48 (flat throughput, half-idle GPU) needs a profile, not
+  more load.
