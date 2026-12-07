@@ -636,9 +636,16 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 got[:M].view_as(want), want, rtol=1e-4, atol=1e-5
             )
         same_in = moe_out(normed)
-        # relative errors about 3x what the kernels show (0.3-0.5%)
-        assert _cos(o[1], res2) > 0.9999 and _rel(o[1], res2) < 0.01, tag
-        assert _cos(normed, xf) > 0.999 and _rel(normed, xf) < 0.012, tag
+        # relative errors about 3x what the kernels show (0.3-0.5%). Over plain
+        # rows the kernels and vLLM's fp8 dots each round q and P to e4m3 and
+        # are 0.6-0.7% apart. A window-only layer (ratio 0) attends 128 keys
+        # where the others attend 640, so its attention is twice the share of
+        # the residual: the two are 1.2-1.3% apart there, in the layer's output
+        # and in the FFN's input, as far as each is from vLLM's bf16 dots.
+        wide = 2 if plain_fp8_kv and not ratio else 1
+        assert _cos(o[1], res2) > 1 - wide * 1e-4, tag
+        assert _rel(o[1], res2) < wide * 0.01, tag
+        assert _cos(normed, xf) > 0.999 and _rel(normed, xf) < wide * 0.012, tag
         # TODO: back to cos > 0.9999, rel < 0.015 once
         # https://github.com/ROCm/aiter/issues/6548 is fixed: aiter's fused-FP8
         # stage-1 MoE kernels use another MXFP8 scale rule (1.53% at TP4)
