@@ -936,7 +936,9 @@ def _prepare_dflash_inputs_kernel(
     ).to(tl.int64)
     # A null block is never a writable cache slot. This can occur when a
     # sliding-window block table contains evicted/global padding entries.
-    q_resident = is_query & (q_block_id != 0)
+    # Neither is a position past the context limit: its clamped block lookup
+    # would land on the slot of an earlier position.
+    q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
     local_q_slot = cp_local_slot(
         query_pos,
         q_block_id,
@@ -982,9 +984,10 @@ def _prepare_dflash_inputs_kernel(
             tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len),
         )
         # Copy sampling state.
+        draft_temp = tl.load(temperature_ptr + req_state_idx)
         tl.store(
             out_temperature_ptr + req_state_idx,
-            tl.load(temperature_ptr + req_state_idx),
+            draft_temp,
         )
         tl.store(out_seeds_ptr + req_state_idx, tl.load(seeds_ptr + req_state_idx))
 
