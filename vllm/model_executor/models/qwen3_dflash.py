@@ -395,7 +395,6 @@ class DFlashQwen3Attention(nn.Module):
         return (
             current_platform.is_cuda()
             and attn.attn_backend.get_name() == "FLASHINFER"
-            and not attn.impl.is_kvcache_nvfp4
             and attn.kv_sharing_target_layer_name is None
             and attn.impl.dcp_world_size == 1
             and attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
