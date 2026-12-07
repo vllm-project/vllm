@@ -579,3 +579,65 @@ def test_dcp_routed_experts_match_tp(vllm_runner, dcp_size: int, monkeypatch):
     assert overlap.mean() >= 0.9, f"{overlap.mean()=}"
     assert overlap.mean(axis=-1).min() >= 0.5, f"{overlap.mean(axis=-1).min()=}"
     assert shifted.mean() < 0.8 * overlap.mean(), f"{shifted.mean()=}"
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
+)
+@create_new_process_for_each_test()
+def test_flash_attn_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
+    """DCP with FP8 KV must generate correctly across prefill chunks.
+
+    Regression test for #72141: with DCP and an FP8 KV cache, the
+    FlashAttention backend passed an FP8 query to flash_attn_varlen_func
+    together with unquantized new K/V, which asserts matching dtypes.
+    """
+    if num_gpus_available < 2:
+        pytest.skip("DCP requires two GPUs")
+
+    prompts = [
+        "def add(a, b):\n    return a + b\n\n" * 16 + "def subtract(a, b):\n    ",
+        "def fibonacci(n):\n    ",
+    ]
+    outputs = {}
+    for name, dcp_size in (("tp", 1), ("dcp", 2)):
+        with vllm_runner(
+            "bigcode/tiny_starcoder_py",
+            dtype="bfloat16",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+            kv_cache_dtype="fp8",
+            attention_config={"backend": "FLASH_ATTN"},
+            max_model_len=512,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+            kv_cache_memory_bytes=128 * 1024 * 1024,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+            disable_custom_all_reduce=True,
+        ) as model:
+            result = model.generate_greedy_logprobs(
+                prompts, max_tokens=8, num_logprobs=5
+            )
+            for token_ids, _, logprobs in result:
+                assert token_ids
+                assert all(
+                    math.isfinite(logprob.logprob)
+                    for token_logprobs in logprobs
+                    for logprob in token_logprobs.values()
+                )
+            outputs[name] = result
+
+    check_logprobs_close(
+        outputs_0_lst=outputs["tp"],
+        outputs_1_lst=outputs["dcp"],
+        name_0="tp",
+        name_1="dcp",
+    )
