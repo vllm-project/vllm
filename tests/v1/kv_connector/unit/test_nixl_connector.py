@@ -1926,6 +1926,30 @@ class TestNixlHandshake:
         )
 
 
+def _wait_for_transfer(
+    connector: NixlConnector,
+    dummy_ctx: ForwardContext,
+    request_id: str,
+    max_iterations: int = 2,
+) -> None:
+    """Poll until the request's transfer completes.
+
+    Raises AssertionError if the transfer does not complete within
+    max_iterations polls. A stalled transfer must fail loudly, never pass
+    silently.
+    """
+    # Clear metadata before start_load_kv to prevent reprocessing same request
+    connector.bind_connector_metadata(NixlConnectorMetadata())
+    for _ in range(max_iterations):
+        # Need to call start_load_kv to process completed handshakes
+        connector.start_load_kv(dummy_ctx)
+        _, done_recving = connector.get_finished(finished_req_ids=set())
+        if len(done_recving) > 0 and request_id in done_recving:
+            return
+        time.sleep(0.1)  # Small delay to allow background handshake to complete
+    raise AssertionError("Transfer did not complete within expected iterations")
+
+
 # NOTE: resource cleanup in mp backend is a bit finicky, so the order in which
 # we put here is important. First run ray, it will clean up the resources, then
 # the rest of the tests.
@@ -1978,18 +2002,7 @@ def test_kv_connector_stats(default_vllm_config, dist_init):
     connector.start_load_kv(dummy_ctx)
 
     # Verify stats are recorded after transfer is complete
-    max_iterations = 2
-    # Clear metadata before start_load_kv to prevent reprocessing same request
-    connector.bind_connector_metadata(NixlConnectorMetadata())
-    for _ in range(max_iterations):
-        # Need to call start_load_kv to process completed handshakes
-        connector.start_load_kv(dummy_ctx)
-        _, done_recving = connector.get_finished(finished_req_ids=set())
-        if len(done_recving) > 0 and request_id in done_recving:
-            break
-        time.sleep(0.1)  # Small delay to allow background handshake to complete
-    else:
-        raise AssertionError("Transfer did not complete within expected iterations")
+    _wait_for_transfer(connector, dummy_ctx, request_id)
 
     # Now check that stats were recorded
     stats_after_transfer = connector.get_kv_connector_stats()
@@ -2002,6 +2015,75 @@ def test_kv_connector_stats(default_vllm_config, dist_init):
     # Verify stats are reset after retrieval
     stats_after_reset = connector.get_kv_connector_stats()
     assert stats_after_reset is None
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_stalled_transfer_raises(default_vllm_config, dist_init):
+    """A transfer that never completes must fail loudly.
+
+    Regression test for the shared `_wait_for_transfer` helper: its
+    for-else used to be `assert "Transfer did not complete..."`, a bare
+    string literal that is always truthy, so a stalled transfer passed
+    silently.
+    """
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+
+    connector = NixlConnector(
+        vllm_config,
+        KVConnectorRole.WORKER,
+        make_kv_cache_config(block_size=block_size),
+    )
+    connector.connector_worker = FakeNixlConnectorWorker(
+        vllm_config, connector.engine_id, hand_shake_latency=0
+    )
+    worker = connector.connector_worker
+    assert worker is not None
+
+    # Never let the fake transfer report DONE, so the request stays in flight.
+    wrapper = worker.nixl_wrapper
+    assert isinstance(wrapper, FakeNixlWrapper)
+    wrapper._cycles_before_xfer_done = 10**9
+
+    request_id = "test_req_stalled_transfer"
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id=request_id,
+        local_block_ids=([0],),
+        kv_transfer_params={
+            "remote_block_ids": ([0],),
+            "remote_engine_id": FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
+            "remote_request_id": f"prefill-{request_id}",
+            "remote_host": "localhost",
+            "remote_port": 1234,
+            "remote_tp_size": 1,
+        },
+    )
+    connector.bind_connector_metadata(metadata)
+
+    dummy_ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+    )
+    connector.start_load_kv(dummy_ctx)
+
+    # Wait until the transfer is actually in flight, so the stall below is
+    # real and not just a handshake that never started.
+    deadline = time.perf_counter() + 10
+    while request_id not in worker._recving_transfers:
+        assert time.perf_counter() < deadline, "Transfer never started"
+        connector.start_load_kv(dummy_ctx)
+        time.sleep(0.05)
+
+    # `_wait_for_transfer` clears the metadata itself before polling.
+    with pytest.raises(
+        AssertionError, match="Transfer did not complete within expected iterations"
+    ):
+        _wait_for_transfer(connector, dummy_ctx, request_id)
 
 
 @patch(
