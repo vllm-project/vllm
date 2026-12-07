@@ -7,7 +7,7 @@
 
 import pytest
 
-from tests.utils import multi_gpu_test
+from tests.utils import create_new_process_for_each_test, multi_gpu_only
 from vllm import SamplingParams
 from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
@@ -52,7 +52,9 @@ def make_add_lora_request(name: str, path: str):
     )
 
 
-@multi_gpu_test(num_gpus=2)
+# Keep the GPU-count guard, but avoid multi_gpu_test's default fork on CUDA.
+@multi_gpu_only(num_gpus=2)
+@create_new_process_for_each_test(method="spawn")
 def test_multi_loras_with_tp_sync(vllm_runner):
     with vllm_runner(
         MODEL_PATH,

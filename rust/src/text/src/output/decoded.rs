@@ -279,8 +279,13 @@ pub async fn decoded_text_event_stream(
         let spec_decode_metrics = output.spec_decode_metrics.map(|metrics| *metrics);
         let mut finish_reason = output.finish_reason;
         let mut stop_str_matched = false;
-        let suppress_terminal_stop_token = finish_reason.as_ref().is_some_and(|r| r.is_stop())
-            && !decode_options.include_stop_str_in_output;
+        // A backend that matched a stop string itself, such as a remote server
+        // given the stop strings, ends on the token that completes the string,
+        // which stays decodable so that the match below finds it too.
+        let suppress_terminal_stop_token = matches!(
+            finish_reason,
+            Some(FinishReason::Stop(None | Some(StopReason::TokenId(_))))
+        ) && !decode_options.include_stop_str_in_output;
         let decodable_token_ids = if suppress_terminal_stop_token {
             // Match Python V1 token-stop detokenization by keeping the stop token
             // in metadata while excluding it from user-visible text.
@@ -1181,6 +1186,35 @@ mod tests {
         .await;
         assert_eq!(output.text, "hell");
         assert!(output.finish_reason.is_stop());
+    }
+
+    /// A backend that matched a stop string itself, like a remote server given
+    /// the stop strings, ends on the token that completes the string. The text
+    /// keeps that token, so it is cut where the backend stopped.
+    #[tokio::test]
+    async fn stream_stop_string_matched_by_the_backend() {
+        let prompt: Arc<[u32]> = Arc::from([]);
+        let stop = FinishReason::Stop(Some(StopReason::Text("ll".to_string())));
+        let raw_stream = stream::iter(vec![Ok(GenerateOutput::for_test(
+            Some(prompt),
+            ascii_tokens("hell"),
+            Some(stop.clone()),
+        ))]);
+        let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
+
+        let output = decoded_text_event_stream(
+            "test".into(),
+            tokenizer,
+            raw_stream,
+            opts(&["ll"], 0),
+            false,
+        )
+        .collect_output()
+        .await
+        .unwrap();
+
+        assert_eq!(output.text, "he");
+        assert_eq!(output.finish_reason, stop);
     }
 
     // --- min_tokens + stop string interaction ---
