@@ -17,16 +17,19 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
 from vllm.models.nemotron_h.common.model import NemotronHForCausalLM
 from vllm.models.nemotron_h.common.solospec_draft import (
-    LoRAFactors,
-    LoRALinear,
     NemotronHDraftModel,
-    SoloSpecLoRA,
+    adapter_targets,
     kept_layers,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu.spec_decode.solospec.config import SETTINGS_FILE
+from vllm.v1.worker.gpu.spec_decode.solospec.lora import (
+    LoRAFactors,
+    LoRALinear,
+    SoloSpecLoRA,
+)
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 
@@ -120,6 +123,12 @@ def _write_adapter(
     return factors
 
 
+def _load(path, target) -> SoloSpecLoRA:
+    """The adapter in `path` for `target`, in BF16."""
+    targets = adapter_targets(target.config.hybrid_override_pattern)
+    return SoloSpecLoRA(str(path), target, targets, torch.bfloat16)
+
+
 @torch.inference_mode()
 def test_adapter_maps_onto_the_target_layers(target, tmp_path):
     """q, k and v update their slices of qkv_proj, the other modules their own
@@ -131,7 +140,7 @@ def test_adapter_maps_onto_the_target_layers(target, tmp_path):
     factors = _write_adapter(
         tmp_path, _hf_sizes(target.config, "backbone"), alpha_pattern={in_proj: 64}
     )
-    lora = SoloSpecLoRA(str(tmp_path), target, torch.bfloat16)
+    lora = _load(tmp_path, target)
 
     q = target.config.num_attention_heads * target.config.head_dim
     kv = target.config.num_key_value_heads * target.config.head_dim
@@ -184,13 +193,28 @@ def test_adapter_maps_onto_the_target_layers(target, tmp_path):
 
 
 @torch.inference_mode()
-def test_adapter_for_other_modules_is_refused(target, tmp_path):
-    """One error names every module that SoloSpec cannot update: those of MoE
-    layers, and a module of another layer type."""
+@pytest.mark.parametrize(
+    "refused, error",
+    [
+        # A module of another layer type.
+        (["model.layers.0.mixer.q_proj"], "cannot apply the adapter"),
+        # Modules of MoE layers, which vLLM's LoRA loader refuses by name.
+        (
+            [
+                "model.layers.2.mixer.gate",
+                "model.layers.2.mixer.shared_experts.up_proj",
+                "model.layers.2.mixer.experts.0.up_proj",
+            ],
+            "expected target modules",
+        ),
+    ],
+)
+def test_adapter_for_other_modules_is_refused(target, tmp_path, refused, error):
+    """One error names every module that SoloSpec cannot update."""
     config = target.config
     hidden = config.hidden_size
     sizes = _hf_sizes(config)
-    refused = {
+    other_sizes = {
         "model.layers.0.mixer.q_proj": sizes["model.layers.1.mixer.q_proj"],
         "model.layers.2.mixer.gate": (hidden, config.n_routed_experts),
         "model.layers.2.mixer.shared_experts.up_proj": (
@@ -203,11 +227,14 @@ def test_adapter_for_other_modules_is_refused(target, tmp_path):
         ),
     }
     supported = "model.layers.0.mixer.out_proj"
-    _write_adapter(tmp_path, {supported: sizes[supported], **refused})
-    with pytest.raises(ValueError, match="also targets") as error:
-        SoloSpecLoRA(str(tmp_path), target, torch.bfloat16)
-    assert all(name in str(error.value) for name in refused)
-    assert supported not in str(error.value)
+    _write_adapter(
+        tmp_path,
+        {supported: sizes[supported], **{name: other_sizes[name] for name in refused}},
+    )
+    with pytest.raises(ValueError, match=error) as excinfo:
+        _load(tmp_path, target)
+    assert all(name in str(excinfo.value) for name in refused)
+    assert supported not in str(excinfo.value)
 
 
 @torch.inference_mode()
@@ -228,7 +255,7 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
     torch.manual_seed(0)
     sizes = _hf_sizes(target.config)
     factors = _write_adapter(tmp_path, sizes)
-    lora = SoloSpecLoRA(str(tmp_path), target, torch.bfloat16)
+    lora = _load(tmp_path, target)
     layer = target.get_submodule(layer_name)
     parent, leaf = layer_name.rsplit(".", 1)
     # The checkpoint's q, k and v load into the shards "q", "k" and "v".

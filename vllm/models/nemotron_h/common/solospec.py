@@ -17,9 +17,10 @@ import torch.nn as nn
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
+from vllm.v1.worker.gpu.spec_decode.solospec.lora import SoloSpecLoRA
 from vllm.v1.worker.gpu.spec_decode.solospec.mamba import SoloSpecMambaDraftBuffers
 
-from .solospec_draft import NemotronHDraftModel, SoloSpecLoRA, kept_layers
+from .solospec_draft import NemotronHDraftModel, adapter_targets, kept_layers
 
 if TYPE_CHECKING:
     from .model import NemotronHForCausalLM
@@ -38,7 +39,12 @@ class NemotronHSoloSpecDraft:
         vllm_config = target.vllm_config
         layers = target.model.layers
         kept = kept_layers(len(layers), list(skip_layers))
-        lora = SoloSpecLoRA(adapter_dir, target, vllm_config.model_config.dtype)
+        lora = SoloSpecLoRA(
+            adapter_dir,
+            target,
+            adapter_targets(target.config.hybrid_override_pattern),
+            vllm_config.model_config.dtype,
+        )
         self.model: nn.Module = NemotronHDraftModel(target, lora, kept)
         self.mamba_buffers: SoloSpecMambaDraftBuffers | None = None
         if any(isinstance(m, MambaMixer2) for m in target.modules()):

@@ -3,178 +3,33 @@
 """The SoloSpec draft model of a Nemotron-H target.
 
 The draft pass runs the target's own decoder layers over the draft block,
-with a trained LoRA adapter added to some of their linear layers. The draft
-model calls the target's submodules and adds the adapter's low-rank product
-itself, so the target's modules, forward and graphs stay unchanged.
+with a trained LoRA adapter added to some of their linear layers
+(`vllm/v1/worker/gpu/spec_decode/solospec/lora.py`).
 """
 
-import os
-from itertools import accumulate
-from typing import NamedTuple
-
-import regex as re
-import safetensors
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from vllm.lora.peft_helper import PEFTHelper
-from vllm.lora.utils import parse_fine_tuned_lora_name
 from vllm.utils.torch_utils import _encode_layer_name
+from vllm.v1.worker.gpu.spec_decode.solospec.lora import (
+    LoRAFactors,
+    LoRALinear,
+    SoloSpecLoRA,
+)
 
 # The linear layers that an adapter can update, by decoder layer type
 # (the letters of `hybrid_override_pattern`): Mamba and attention.
 _TARGETS = {"M": ("in_proj", "out_proj"), "*": ("q_proj", "k_proj", "v_proj", "o_proj")}
-# The output slices of the target's `qkv_proj`, in order.
-_QKV = ("q_proj", "k_proj", "v_proj")
-_MODULE_NAME = re.compile(r"model\.layers\.(\d+)\.mixer\.(\w+)")
 
 
-class LoRAFactors(NamedTuple):
-    """The factors of one adapter module, and where its product goes."""
-
-    lora_a: torch.Tensor
-    """A, [rank, input size]."""
-    lora_b: torch.Tensor
-    """B with the adapter's scale, [output rows, rank]."""
-    offset: int
-    """The first output column of the target layer that B's rows update."""
-
-
-class SoloSpecLoRA:
-    """The SoloSpec adapter: a PEFT LoRA adapter for the Mamba `in_proj` and
-    `out_proj` and the attention `q_proj`, `k_proj`, `v_proj` and `o_proj` of a
-    Nemotron-H target. Each module maps onto a linear layer of the language
-    model; q, k and v map onto slices of `qkv_proj`. The factors stay on the
-    CPU in `dtype`, with the adapter's scale in B."""
-
-    def __init__(
-        self, adapter_path: str, language_model: nn.Module, dtype: torch.dtype
-    ) -> None:
-        peft = PEFTHelper.from_local_dir(adapter_path, max_position_embeddings=None)
-        errors = peft._validate_features()
-        if peft.bias != "none":
-            errors.append("SoloSpec does not support an adapter bias.")
-        if errors:
-            raise ValueError(" ".join(errors))
-
-        mapper = language_model.hf_to_vllm_mapper.get_rename_mapper()
-        modules: dict[str, dict[bool, torch.Tensor]] = {}
-        ranks_and_scales: dict[str, tuple[int, float]] = {}
-        path = os.path.join(adapter_path, "adapter_model.safetensors")
-        if not os.path.isfile(path):
-            raise ValueError(
-                f"SoloSpec reads the adapter's LoRA factors from {path}, which does "
-                "not exist."
-            )
-        with safetensors.safe_open(path, framework="pt") as f:
-            keys = list(f.keys())
-            if other := sorted(
-                key
-                for key in keys
-                if not key.endswith((".lora_A.weight", ".lora_B.weight"))
-            ):
-                raise ValueError(
-                    "SoloSpec takes LoRA factors (lora_A and lora_B weights) only. "
-                    f"The adapter in {adapter_path} also holds {len(other)} other "
-                    f"tensors, for example {other[:3]}."
-                )
-            for key in keys:
-                name, is_a = parse_fine_tuned_lora_name(key, mapper)
-                modules.setdefault(name, {})[is_a] = f.get_tensor(key)
-                # Rank and alpha patterns match the names before the mapping.
-                peft_name, _ = parse_fine_tuned_lora_name(key)
-                ranks_and_scales[name] = peft.get_rank_and_scaling(peft_name)
-
-        pattern = language_model.config.hybrid_override_pattern
-        unsupported = sorted(name for name in modules if not _is_target(name, pattern))
-        if unsupported:
-            raise ValueError(
-                "SoloSpec applies an adapter to the in_proj and out_proj of Mamba "
-                "layers and the q_proj, k_proj, v_proj and o_proj of attention "
-                f"layers only. The adapter in {adapter_path} also targets "
-                f"{unsupported}."
-            )
-
-        self.factors: dict[str, list[LoRAFactors]] = {}
-        """The factors of each adapted linear layer, by its name in the
-        language model, in the order of their output columns."""
-        for name, tensors in sorted(modules.items()):
-            if tensors.keys() != {True, False}:
-                raise ValueError(f"The SoloSpec adapter's {name} lacks A or B.")
-            lora_a, lora_b = tensors[True], tensors[False]
-            rank, scale = ranks_and_scales[name]
-            parent, leaf = name.rsplit(".", 1)
-            layer_name = f"{parent}.qkv_proj" if leaf in _QKV else name
-            layer = language_model.get_submodule(layer_name)
-            if leaf in _QKV:
-                index = _QKV.index(leaf)
-                sizes = layer.output_partition_sizes
-                offset, rows = sum(sizes[:index]), sizes[index]
-            else:
-                offset, rows = 0, layer.output_size_per_partition
-            inputs = layer.input_size_per_partition
-            if lora_a.shape != (rank, inputs) or lora_b.shape != (rows, rank):
-                raise ValueError(
-                    f"The SoloSpec adapter's {name} has A {tuple(lora_a.shape)} "
-                    f"and B {tuple(lora_b.shape)}, but its rank is {rank} and the "
-                    f"target's {name} maps {inputs} to {rows} features."
-                )
-            self.factors.setdefault(layer_name, []).append(
-                LoRAFactors(
-                    lora_a.to(dtype), (scale * lora_b.float()).to(dtype), offset
-                )
-            )
-        for factors in self.factors.values():
-            factors.sort(key=lambda factor: factor.offset)
-
-
-def _is_target(name: str, pattern: str) -> bool:
-    """Whether SoloSpec can apply an adapter module with this name: a linear
-    layer in `_TARGETS` of a decoder layer of its type."""
-    match = _MODULE_NAME.fullmatch(name)
-    if match is None or int(match[1]) >= len(pattern):
-        return False
-    return match[2] in _TARGETS.get(pattern[int(match[1])], ())
-
-
-class LoRALinear(nn.Module):
-    """A linear layer of the target with the adapter's update: the layer's own
-    product, plus (x Aᵀ) Bᵀ of each adapter module in the output columns that
-    the module updates. The layer computes its product with its own weight and
-    kernel, in its own format; the update reads the same plain input. The A of
-    all modules are stacked, so x Aᵀ is one product."""
-
-    def __init__(self, linear: nn.Module, factors: list[LoRAFactors]) -> None:
-        super().__init__()
-        self.linear = linear
-        device = next(linear.parameters()).device
-        lora_a = torch.cat([f.lora_a for f in factors]) if factors else None
-        self.register_buffer(
-            "lora_a", None if lora_a is None else lora_a.to(device), persistent=False
-        )
-        for i, factor in enumerate(factors):
-            self.register_buffer(
-                f"lora_b_{i}", factor.lora_b.to(device), persistent=False
-            )
-        ranks = [0, *accumulate(f.lora_a.shape[0] for f in factors)]
-        # (first and last column of x Aᵀ, first output column) of each module.
-        self.parts = tuple(
-            (ranks[i], ranks[i + 1], f.offset) for i, f in enumerate(factors)
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """The layer's output with the adapter's update added in place."""
-        output, _ = self.linear(x)
-        if self.lora_a is None:
-            return output
-        projected = F.linear(x, self.lora_a)
-        for i, (start, end, offset) in enumerate(self.parts):
-            lora_b = getattr(self, f"lora_b_{i}")
-            output[:, offset : offset + lora_b.shape[0]].addmm_(
-                projected[:, start:end], lora_b.t()
-            )
-        return output
+def adapter_targets(pattern: str) -> set[str]:
+    """The modules of a target with this `hybrid_override_pattern` that the
+    draft model can adapt."""
+    return {
+        f"model.layers.{i}.mixer.{name}"
+        for i, layer_type in enumerate(pattern)
+        for name in _TARGETS.get(layer_type, ())
+    }
 
 
 def _pre_norm(
