@@ -217,11 +217,11 @@ steps:
       commands:
       - pytest -v -s tests/kernels/test_bf16x3_router_gemm_rocm.py
 
-- label: ":nvidia: (H100) FlashInfer CuTe-DSL SM90 MoE"
+- label: ":nvidia: (H200 MIG 18GB) FlashInfer CuTe-DSL SM90 MoE"
   key: kernels-flashinfer-cutedsl-sm90-moe-h100
   automatic_shard: true
   timeout_in_minutes: 30
-  device: h100
+  device: h200_18gb
   source_file_dependencies:
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_sm90_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
@@ -533,11 +533,11 @@ steps:
         --ignore=tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
         tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
 
-- label: ":nvidia: (H100) Attention DiffKV Kernels"
+- label: ":nvidia: (H200 MIG 18GB) Attention DiffKV Kernels"
   key: kernels-attention-diffkv-test-h100
   automatic_shard: true
   timeout_in_minutes: 20
-  device: h100
+  device: h200_18gb
   num_devices: 1
   source_file_dependencies:
   - vllm/v1/attention/ops/triton_unified_attention_diffkv.py
@@ -713,8 +713,9 @@ steps:
   - vllm/config
   working_dir: "/vllm-workspace/"
   commands:
+    # test_modular_oai_triton_moe.py requires SM90+ and runs in
+    # kernels-fp8-moe-test-1xh100.
     - pytest -v -s tests/kernels/moe --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
-    - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
   mirror:
     amd:
       label: ":amd: (MI300 DPX) MoE Kernels"
@@ -741,6 +742,17 @@ steps:
       - vllm/model_executor/layers/quantization/utils/quant_utils.py
       depends_on:
       - image-build-amd
+      # AITER experts only join the modular kernel combinations when AITER MoE
+      # is enabled at collection time.
+      commands:
+      - >-
+        pytest -v -s tests/kernels/moe
+        --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
+        --ignore=tests/kernels/moe/test_modular_kernel_combinations.py
+      - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
+      - >-
+        VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
+        pytest -v -s tests/kernels/moe/test_modular_kernel_combinations.py -k "not multigpu"
 
 - label: ":nvidia: (H200 MIG 35GB) Mamba Kernels"
   device: h200_35gb
@@ -883,12 +895,12 @@ steps:
           tests/kernels/attention/test_minimax_m3_nvfp4_index.py
           tests/kernels/attention/test_minimax_m3_nvfp4_sparse_decode.py
 
-- label: ":nvidia: (H100) MiniMax-M3 Sparse Prefill Kernels"
+- label: ":nvidia: (H200 MIG 18GB) MiniMax-M3 Sparse Prefill Kernels"
   key: kernels-minimax-m3-sparse-prefill-h100
   automatic_shard: true
   timeout_in_minutes: 15
   working_dir: "/vllm-workspace/"
-  device: h100
+  device: h200_18gb
   num_devices: 1
   source_file_dependencies:
   - vllm/models/minimax_m3/common/indexer.py
@@ -1151,19 +1163,33 @@ steps:
   commands:
   - pytest -v -s tests/kernels/moe/test_moe.py
 
-- label: ":nvidia: (H100) [Nightly] FP8 MoE Kernels"
+# test_cutlass_moe.py LARGE_MNK_FACTORS allocates ~75 GiB simultaneously (needs
+# 80GB H100), and test_modular_oai_triton_moe.py queries NVML memory directly
+# (fails with NVMLError_NoPermission on MIG); the other 6 files fit on 35GB MIG.
+- label: ":nvidia: (H100) [Nightly] FP8 MoE Kernels (Large Cutlass & OAI Triton)"
   key: kernels-fp8-moe-test-1xh100
   automatic_shard: true
-  timeout_in_minutes: 40
+  timeout_in_minutes: 30
   device: h100
   num_devices: 1
   optional: true
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/moe/test_cutlass_moe.py
+    - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
+
+# No AMD mirror: ROCm FP8 MoE coverage runs in standalone amd-fp8-moe-kernels-mi355 (test_flashinfer is CUDA-only).
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] FP8 MoE Kernels"
+  key: kernels-fp8-moe-test-h200-35gb
+  automatic_shard: true
+  timeout_in_minutes: 45
+  device: h200_35gb
+  num_devices: 1
+  optional: true
+  working_dir: "/vllm-workspace/"
+  commands:
     - pytest -v -s tests/kernels/moe/test_flashinfer.py
     - pytest -v -s tests/kernels/moe/test_gpt_oss_triton_kernels.py
-    - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
     - pytest -v -s tests/kernels/moe/test_moe.py
     # - pytest -v -s kernels/moe/test_block_fp8.py - failing on main
     - pytest -v -s tests/kernels/moe/test_block_int8.py
@@ -1244,10 +1270,57 @@ steps:
       - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_rocm_mxfp4_moe_oracle -k AITER_MXFP4
       - pytest -v -s tests/kernels/moe/test_flydsl_moe.py
 
-- label: ":nvidia: (H100) FusedMoE Layer Kernels"
-  key: kernels-fusedmoe-layer-test-2-h100s
+# Single-GPU SM90 FusedMoE layer tests (<1 GiB VRAM, ~90% of test_moe_layer.py
+# runtime) run on 18GB H200 MIG instead of idling a second H100.
+- label: ":nvidia: (H200 MIG 18GB) FusedMoE Layer Kernels (1 GPU)"
+  key: kernels-fusedmoe-layer-test-1-gpu
   automatic_shard: true
   timeout_in_minutes: 60
+  device: h200_18gb
+  num_devices: 1
+  source_file_dependencies:
+  - csrc/quantization/w8a8/cutlass/moe/
+  - csrc/moe/
+  - tests/kernels/moe
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/quantization/
+  - vllm/distributed/device_communicators/
+  - vllm/config
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer_no_parallel
+    - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_group_configs_by_buffer_requirements
+    - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[1]'
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) FusedMoE Layer Kernels (1 GPU)"
+      dind: false
+      automatic_shard: true
+      device: mi355_dpx
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - csrc/moe/
+      - csrc/rocm/
+      - tests/kernels/moe
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/quantization/
+      - vllm/distributed/
+      - vllm/config/
+      - vllm/forward_context.py
+      - vllm/v1/worker/workspace.py
+      - vllm/utils/import_utils.py
+      - vllm/utils/math_utils.py
+      - vllm/utils/torch_utils.py
+      - vllm/platforms/
+      - vllm/_aiter_ops.py
+
+- label: ":nvidia: (H100) FusedMoE Layer Kernels (2 GPUs)"
+  key: kernels-fusedmoe-layer-test-2-h100s
+  automatic_shard: true
+  timeout_in_minutes: 40
   device: h100
   num_devices: 2
   source_file_dependencies:
@@ -1260,10 +1333,11 @@ steps:
   - vllm/config
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/moe/test_moe_layer.py
+    - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer
+    - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[2]'
   mirror:
     amd:
-      label: ":amd: (MI355) FusedMoE Layer Kernels"
+      label: ":amd: (MI355) FusedMoE Layer Kernels (2 GPUs)"
       dind: false
       automatic_shard: true
       device: mi355_2
@@ -1286,9 +1360,6 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/platforms/
       - vllm/_aiter_ops.py
-      commands:
-      # MoRI graph cases run in the Fault Tolerance group's healthy EP baseline.
-      - pytest -v -s tests/kernels/moe/test_moe_layer.py -k "not test_moe_layer_mori_graph"
 
 - label: ":nvidia: (B200) FusedMoE Layer Kernels"
   key: kernels-fusedmoe-layer-test-2-b200s

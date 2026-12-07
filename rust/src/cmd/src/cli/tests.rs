@@ -3310,6 +3310,17 @@ fn frontend_args_json_rejects_unsupported_fields() {
         );
 }
 
+#[test]
+fn frontend_args_json_marks_prompt_token_ids_unsupported() {
+    expect!["invalid JSON arguments: enable_prompt_token_ids: argument is not implemented in Rust frontend yet"]
+        .assert_eq(
+            &parse_runtime_args_json(
+                r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_prompt_token_ids":true}"#,
+            )
+            .unwrap_err(),
+        );
+}
+
 /// Python args that have no meaningful Rust equivalent are accepted on both the
 /// `vllm-rs serve` and the `--args-json` paths.
 #[test]
