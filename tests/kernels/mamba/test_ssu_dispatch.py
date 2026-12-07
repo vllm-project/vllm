@@ -978,6 +978,36 @@ def test_shared_fp8_prefill_tiny_rows_keep_valid_scales():
     )
 
 
+def test_shared_prefill_one_variant_for_every_index_offset():
+    """Mixed batches slice the state indices at num_decodes, so the index
+    pointer is not always 16-byte aligned. That must not compile a new kernel
+    variant during serving."""
+    _require_cuda()
+    from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+        _dequantize_checkpoint,
+        _quantize_checkpoint,
+        dequantize_ssm_state,
+        quantize_ssm_state,
+    )
+
+    dev = torch.accelerator.current_device_index()
+    kernels = (_quantize_checkpoint, _dequantize_checkpoint)
+    state = torch.zeros(8, 2, 64, 128, dtype=torch.int8, device="cuda")
+    scales = torch.ones(8, 2, 64, device="cuda")
+    source = torch.randn(2, 2, 64, 128, device="cuda")
+    ids = torch.arange(1, 8, dtype=torch.int32, device="cuda")
+    has_initial = torch.ones(8, dtype=torch.bool, device="cuda")
+    counts = None
+    for start in range(4):
+        quantize_ssm_state(source, state, scales, ids[start : start + 2])
+        dequantize_ssm_state(
+            state, scales, ids[start : start + 2], has_initial[start : start + 2]
+        )
+        now = [len(k.device_caches[dev][0]) for k in kernels]
+        assert counts is None or now == counts
+        counts = now
+
+
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_shared_prefill_selected_slots_and_reuse(dtype):
     """Pack, gather, and replace prefill states without touching padding."""

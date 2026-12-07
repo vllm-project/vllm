@@ -7,7 +7,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+# Index slices start at num_decodes in mixed batches: one variant for any offset.
+@triton.jit(do_not_specialize_on_alignment=["destinations", "sources"])
 def _quantize_checkpoint(
     source,
     state,
@@ -82,7 +83,7 @@ def quantize_ssm_state(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["indices", "has_initial"])
 def _dequantize_checkpoint(
     state,
     scales,
