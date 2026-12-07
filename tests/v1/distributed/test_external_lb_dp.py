@@ -555,7 +555,7 @@ async def test_external_elastic_ep_local_range_routes_after_old_size_stats():
             )
             client.shutdown()
             await asyncio.gather(
-                *tasks,
+                *(task for task in tasks if task is not None),
                 return_exceptions=True,
             )
             client.resources.ctx.term()
