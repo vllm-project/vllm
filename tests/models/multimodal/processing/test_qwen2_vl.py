@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import weakref
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any
@@ -1060,6 +1062,29 @@ def test_metadata_only_keeps_probe_results_per_image_processor(invalid_first: bo
         )
 
 
+def test_metadata_only_releases_probe_results_with_their_processor(monkeypatch):
+    """Probe results do not keep a dropped image processor alive."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    image_processor = deepcopy(info.get_image_processor())
+    side = image_processor.patch_size * image_processor.merge_size
+    # A real HF call keeps the processor in a Transformers method cache.
+    # The stub isolates the lifetime of the probe results themselves.
+    monkeypatch.setattr(qwen2_vl, "_probe_saved_settings", lambda *args: True)
+    assert qwen2_vl._hf_accepts_saved_settings(image_processor, {}, side)
+    assert image_processor in qwen2_vl._PROBE_RESULTS
+    released = weakref.ref(image_processor)
+
+    del image_processor
+    gc.collect()
+
+    assert released() is None
+    assert len(qwen2_vl._PROBE_RESULTS) == 0
+
+
 def test_metadata_only_falls_back_for_other_model_types(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1206,12 +1231,22 @@ def test_metadata_only_does_not_transform_the_input_images(
     ],
 )
 @pytest.mark.parametrize(
-    "size", [(1, 1), (27, 29), (200, 1), (1, 201), (57, 3001), (4000, 3000)]
+    "size",
+    [
+        (0, 280),
+        (280, 0),
+        (1, 1),
+        (27, 29),
+        (200, 1),
+        (1, 201),
+        (57, 3001),
+        (4000, 3000),
+    ],
 )
 def test_metadata_only_matches_full_processing_at_size_edges(
     model_id: str, size: tuple[int, int]
 ):
-    """Tiny, odd, extreme aspect ratio and large images keep the HF result."""
+    """Empty, tiny, odd, extreme aspect ratio and large images keep the HF result."""
     ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     images = [Image.new("RGB", size)]

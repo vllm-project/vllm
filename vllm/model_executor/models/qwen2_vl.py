@@ -1336,10 +1336,10 @@ def image_grids_from_sizes(
     """Compute `image_grid_thw` from image sizes, without the pixel transform.
 
     Returns `None` when the full HF processor is needed: other models or
-    modalities, image embeddings, array or tensor images, images sent only by
-    UUID, any image option such as `max_pixels`, or an image processor that
-    does not resize, patchifies differently from the vision config, or has a
-    saved setting that HF would reject.
+    modalities, image embeddings, array or tensor images, empty images, images
+    sent only by UUID, any image option such as `max_pixels`, or an image
+    processor that does not resize, patchifies differently from the vision
+    config, or has a saved setting that HF would reject.
     """
     if info.get_hf_config().model_type not in _METADATA_ONLY_MODEL_TYPES:
         return None
@@ -1402,6 +1402,9 @@ def image_grids_from_sizes(
         return None
     grids = []
     for image in images:
+        # The resize math divides by the image sides, so an empty image goes to HF.
+        if image.width == 0 or image.height == 0:
+            return None
         try:
             resized, _ = info._get_vision_info(
                 image_width=image.width,
