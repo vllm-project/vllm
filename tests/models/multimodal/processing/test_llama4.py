@@ -168,6 +168,15 @@ def test_image_metadata_only_roundtrip(
     assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
     assert remote["mm_placeholders"] == raw["mm_placeholders"]
     assert "pixel_values" not in remote["mm_kwargs"].get_data()
+    # On an EC miss, only items with embeddings can fall back to local input.
+    resolver = PlaceholderMetadataResolver(ctx.model_config)
+    for item, position in zip(
+        remote["mm_kwargs"]["image"], remote["mm_placeholders"]["image"]
+    ):
+        feature = MultiModalFeatureSpec(
+            data=item, modality="image", identifier="", mm_position=position
+        )
+        assert resolver.has_encoder_input(feature) == with_embeddings
     if with_embeddings:
         for item, embedding in zip(remote["mm_kwargs"]["image"], embeddings):
             assert item is not None
@@ -195,14 +204,13 @@ def test_image_metadata_only_rejects_misshaped_embeds():
     """Packed embedding rows must match the total size of the tile grids."""
     ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 2})
     ctx.model_config.multimodal_config.enable_mm_embeds = True
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-    num_rows = processor.info.get_patch_per_chunk(
-        processor.info.get_hf_config().vision_config
-    )
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+    assert isinstance(info, Mllama4ProcessingInfo)
+    num_rows = info.get_patch_per_chunk(info.get_hf_config().vision_config)
     hidden_size = ctx.model_config.get_hidden_size()
     packed = {
         "aspect_ratios": torch.tensor([[1, 1], [1, 1]]),
         "image_embeds": torch.zeros(2 * num_rows + 1, hidden_size),
     }
     with pytest.raises(ValueError, match="image_embeds must have shape"):
-        processor.info.parse_mm_data({"image": packed})
+        info.parse_mm_data({"image": packed})

@@ -582,8 +582,9 @@ class Mllama4MultiModalDataParser(MultiModalDataParser):
                     raise ValueError(
                         "aspect_ratios must contain positive integer [rows, cols] pairs"
                     )
-                data = {**data, "patches_per_image": _get_patches_per_image(ratios)}
-                rows = int(data["patches_per_image"].sum()) * self.patches_per_chunk
+                rows = (
+                    int(_get_patches_per_image(ratios).sum()) * self.patches_per_chunk
+                )
                 embeds = data.get("image_embeds")
                 if embeds is not None and embeds.shape != (
                     rows,
@@ -1085,9 +1086,12 @@ class Llama4ForConditionalGeneration(
     def embed_multimodal(self, **kwargs) -> MultiModalEmbeddings:
         if (image_embeds := kwargs.get("image_embeds")) is not None:
             assert isinstance(image_embeds, torch.Tensor)
-            patches_per_image = kwargs["patches_per_image"]
-            assert isinstance(patches_per_image, torch.Tensor)
-            num_tokens = patches_per_image * self.get_image_patches_per_chunk()
+            aspect_ratios = kwargs["aspect_ratios"]
+            assert isinstance(aspect_ratios, torch.Tensor)
+            num_tokens = (
+                _get_patches_per_image(aspect_ratios)
+                * self.get_image_patches_per_chunk()
+            )
             return image_embeds.split(num_tokens.flatten().tolist())
         image_input = self._parse_and_validate_image_input(**kwargs)
         if image_input is None:
