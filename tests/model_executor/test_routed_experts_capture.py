@@ -194,7 +194,9 @@ def test_public_binding_binds_target_model_router(monkeypatch):
     monkeypatch.setattr(fused_moe_layer, "MoERunner", DummyFusedMoE)
     calls = []
     capturer = types.SimpleNamespace(
-        capture=lambda *args: calls.append(args), pcp_uses_sequence_parallel_moe=False
+        capture=lambda *args: calls.append(args),
+        pcp_size=1,
+        pcp_uses_sequence_parallel_moe=False,
     )
 
     bind_routed_experts_capturer(
@@ -364,7 +366,9 @@ def _bind_monolithic(
     layer = _MonolithicMoE(experts)
     bind_routed_experts_capturer(
         SimpleNamespace(modules=lambda: [layer]),
-        SimpleNamespace(capture=capture, pcp_uses_sequence_parallel_moe=False),
+        SimpleNamespace(
+            capture=capture, pcp_size=1, pcp_uses_sequence_parallel_moe=False
+        ),
     )
     return layer
 
@@ -998,6 +1002,38 @@ def test_pcp_sequence_parallel_capture_recovers_the_local_rows(num_local_tokens)
     torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 0], expected)
     torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 1], expected)
     assert (capturer.device_buffer[num_local_tokens:] == -1).all()
+
+
+def test_pcp_binding_uses_the_moe_layers_sequence_parallel_layout(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import layer as fused_moe_layer
+
+    class SequenceParallelMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_id = 0
+            self.router = _make_router()
+            self._quant_method = _make_modular_routed_experts().quant_method
+            self.moe_config = SimpleNamespace(is_sequence_parallel=True)
+            self.routing_rows_are_ep_gathered = False
+
+    monkeypatch.setattr(fused_moe_layer, "MoERunner", SequenceParallelMoE)
+    layer = SequenceParallelMoE()
+    capturer = _capturer_with_buffer(dp_rank=1, tp_size=2, pcp_size=2, pcp_rank=1)
+    bind_routed_experts_capturer(layer, capturer)
+    assert layer.router.capture_fn is not None
+
+    dp_metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, 5]))
+    ctx = _forward_context(dp_metadata=dp_metadata)
+    tp_rows = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+    with (
+        override_forward_context(ctx),
+        patch(f"{_REC_MODULE}.get_tp_group") as tp_group,
+    ):
+        tp_group.return_value.all_gather.return_value = tp_rows
+        layer.router.capture_fn(tp_rows[3:])
+
+    torch.testing.assert_close(capturer.device_buffer[:5, 0], tp_rows[:5])
+    assert (capturer.device_buffer[5:, 0] == -1).all()
 
 
 def test_pcp_capture_keeps_an_empty_dp_ranks_rows_empty():

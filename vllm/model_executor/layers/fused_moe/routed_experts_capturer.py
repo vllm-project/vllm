@@ -363,10 +363,7 @@ def bind_routed_experts_capturer(
             num_bound += 1
             continue
         capture_fn: Callable[[torch.Tensor], None]
-        if (
-            capturer.pcp_uses_sequence_parallel_moe
-            and module.moe_config.is_sequence_parallel
-        ):
+        if capturer.pcp_size > 1 and module.moe_config.is_sequence_parallel:
 
             def capture_sp_rows(
                 topk_ids: torch.Tensor, layer: MoERunner = module

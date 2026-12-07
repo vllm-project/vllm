@@ -1326,6 +1326,15 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
+        if (
+            self.parallel_config.prefill_context_parallel_size > 1
+            and self.parallel_config.distributed_executor_backend == "external_launcher"
+            and self.aux_output_config.object_key_prefix is None
+        ):
+            raise ValueError(
+                "external_launcher cannot deliver inline routed experts "
+                "with prefill context parallelism."
+            )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""

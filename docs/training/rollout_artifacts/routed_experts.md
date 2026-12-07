@@ -18,6 +18,8 @@ Startup fails with a `ValueError` unless:
 
 Startup rejects adaptive speculative verification and PP > 1. Regular speculative decoding is supported. PCP and DCP can be enabled together on compatible attention backends. With sequence-parallel MoE, PCP requires a standard MoE runner that provides the layout of routing rows.
 
+Startup also rejects inline routed-expert output with `external_launcher` when PCP > 1.
+
 KV connectors are not rejected, including the prefill/decode ones (`NixlConnector`, `MoRIIOConnector`, `MooncakeConnector`, ...). In a prefill/decode deployment, however, the decode engine holds no rows for the KV the prefill engine computed. It accepts that KV only up to `routed_experts_prompt_start` and computes the rest of the prompt again, so the output is correct but the prefill work past that position is lost.
 
 ### Backend row restoration
