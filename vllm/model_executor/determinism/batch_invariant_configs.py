@@ -1318,6 +1318,15 @@ _HOPPER_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
     ),
 )
 
+_AMPERE_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
+    block_k=64,
+    m_buckets=(
+        (16, _MatmulMConfig(16, 64, 4, 5)),
+        (32, _MatmulMConfig(32, 64, 4, 5)),
+        (64, _MatmulMConfig(64, 64, 4, 5)),
+    ),
+)
+
 
 class _MoEConfig(NamedTuple):
     block_m: int
@@ -1389,7 +1398,11 @@ def resolve_tuned_matmul_configs() -> None:
     capability = (
         current_platform.get_device_capability() if current_platform.is_cuda() else None
     )
-    arch_family = _get_tuned_matmul_arch_family(capability)
+    arch_family = (
+        "ampere"
+        if capability == DeviceCapability(8, 0)
+        else _get_tuned_matmul_arch_family(capability)
+    )
     _TUNED_MATMUL_ARCH_FAMILY = arch_family
     if arch_family is None:
         _TUNED_MATMUL_CONFIGS_FOR_DEVICE = None
@@ -1412,12 +1425,17 @@ def _get_matmul_config(
     if dtype != torch.bfloat16:
         return default
     device_configs = _TUNED_MATMUL_CONFIGS_FOR_DEVICE
-    if device_configs is None:
+    if device_configs is None and _TUNED_MATMUL_ARCH_FAMILY != "ampere":
         return default
-    shape_config = device_configs.get((N, K))
+    shape_config = device_configs.get((N, K)) if device_configs is not None else None
     if shape_config is None:
         if _TUNED_MATMUL_ARCH_FAMILY == "hopper":
             shape_config = _HOPPER_GENERIC_MATMUL_CONFIG
+        elif _TUNED_MATMUL_ARCH_FAMILY == "ampere":
+            shape_config = _AMPERE_GENERIC_MATMUL_CONFIG
+            # Larger generic tiles can regress on some operand layouts.
+            if shape_config.m_buckets[-1][0] < M:
+                return default
         else:
             return default
     # Values above the tuned range reuse the largest bucket;
