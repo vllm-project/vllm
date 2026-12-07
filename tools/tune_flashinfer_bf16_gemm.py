@@ -21,7 +21,7 @@ Usage:
     python tools/tune_flashinfer_bf16_gemm.py --model M --tp 4 --mtp 1 2 3 --out F.json
     python tools/tune_flashinfer_bf16_gemm.py --model M --tp 1 4 --out F.json
     python tools/tune_flashinfer_bf16_gemm.py --model M --tp 1 --gpus 8 --out F.json
-    python tools/tune_flashinfer_bf16_gemm.py --validate-only --mtp 1 2 --out F.json
+    python tools/tune_flashinfer_bf16_gemm.py --validate-only --model M --out F.json
 
 --tp only selects the shapes (how the weights are split); the GEMMs are tuned one
 at a time, so any TP size can be tuned on one GPU. With --gpus N the shapes are
@@ -30,8 +30,9 @@ file.
 
 If the output file already exists, the (N, K, M) points it holds are kept and only
 the missing ones are measured, so the script can be restarted after an
-interruption or run again with more --mtp values. Results are saved after every
-shape (with --gpus, into `<out>.parts/` until the final merge).
+interruption or run again with more --mtp values. The winners of every shape are
+saved as soon as they pass validation (with --gpus, into `<out>.parts/` until the
+final merge); a winner that is not validated yet is not saved.
 
 Profiling: FlashInfer's v1 autotuner enumerates the runners and tactics, prepares
 the inputs, picks the winners and writes the file; only its per-tactic timing is
@@ -53,8 +54,11 @@ the descriptor, which cuDNN plan executed and whether it failed and fell back.
 It passes only if the expected runner and tactic ran, nothing was profiled, no
 fallback happened and the result matches `torch.mm`. A point that fails is
 reported and left out of the file, so a rerun tunes it again, and the script
-exits with a nonzero status. `--validate-only` checks an existing file the same
-way without changing it.
+exits with a nonzero status. The final check covers the whole expected schedule,
+every shape at every M bucket: a missing shape or point fails it too.
+`--validate-only` checks an existing file the same way without changing it; it
+needs the expected shapes (--model and --tp, or --shapes-json) and the --mtp of
+the tuning.
 
 Files tuned by earlier versions of this script (FlashInfer's own cold-L2 timing)
 are not upgraded in place: the points a file already holds are kept and never
@@ -68,7 +72,6 @@ import gc
 import hashlib
 import json
 import os
-import shutil
 import statistics
 import subprocess
 import sys
@@ -368,24 +371,40 @@ def buckets_for(num_speculative_tokens: list[int]) -> tuple[int, ...]:
     return tuple(sorted(buckets))
 
 
+def tuning_buckets(args: argparse.Namespace) -> tuple[int, ...]:
+    if args.buckets:
+        return tuple(sorted({int(m) for m in args.buckets.split(",")}))
+    return buckets_for(args.mtp)
+
+
 _POINT = re.compile(r"\(\((\d+), (\d+)\), \((\d+), (\d+)\)")
+
+
+def read_json(path: str, default):
+    if not os.path.isfile(path):
+        return default
+    with open(path) as f:
+        return json.load(f)
+
+
+def point_of(key: str) -> tuple[int, int, int] | None:
+    """The (N, K, M) of a bf16 GEMM entry's file key, else None."""
+    if not key.startswith("('bf16_gemm_pdl'"):
+        return None
+    match = _POINT.search(key)
+    if match and match.group(2) == match.group(3):
+        m, k, _, n = map(int, match.groups())
+        return (n, k, m)
+    return None
 
 
 def measured_points(path: str) -> set[tuple[int, int, int]]:
     """(N, K, M) points that a tuning file already holds a winner for."""
-    if not os.path.isfile(path):
-        return set()
-    with open(path) as f:
-        data = json.load(f)
-    points = set()
-    for key in data:
-        if not key.startswith("('bf16_gemm_pdl'"):
-            continue
-        match = _POINT.search(key)
-        if match and match.group(2) == match.group(3):
-            m, k, _, n = map(int, match.groups())
-            points.add((n, k, m))
-    return points
+    return points_of(read_json(path, {}))
+
+
+def points_of(data: dict) -> set[tuple[int, int, int]]:
+    return {p for p in map(point_of, data) if p is not None}
 
 
 class ClockNotRecovered(BaseException):
@@ -773,21 +792,55 @@ def validate_point(
 
 def tuned_entries(path: str) -> dict[tuple[int, int, int], tuple[str, str, object]]:
     """(N, K, M) -> (file key, runner, tactic) of the bf16 GEMM entries of a file."""
+    return entries_of(read_json(path, {}))
+
+
+def entries_of(
+    data: dict, loaded: dict | None = None
+) -> dict[tuple[int, int, int], tuple[str, str, object]]:
+    """The file key includes the runner, so a point can have one entry per
+    runner; given the `loaded` file, the one not from it (the tuner's own
+    result, which its lookup prefers) is taken."""
     from flashinfer.autotuner.autotuner import _json_to_tactic
 
-    if not os.path.isfile(path):
-        return {}
-    with open(path) as f:
-        data = json.load(f)
     entries = {}
     for key, value in data.items():
-        if not key.startswith("('bf16_gemm_pdl'"):
+        point = point_of(key)
+        if point is None:
             continue
-        match = _POINT.search(key)
-        if match and match.group(2) == match.group(3):
-            m, k, _, n = map(int, match.groups())
-            entries[(n, k, m)] = (key, value[0], _json_to_tactic(value[1]))
+        fresh = loaded is not None and (loaded.get(key) or [None])[:2] != value[:2]
+        if point not in entries or fresh:
+            entries[point] = (key, value[0], _json_to_tactic(value[1]))
     return entries
+
+
+def write_tuning_file(path: str, data: dict) -> None:
+    """Write a FlashInfer autotune JSON file atomically, in its layout: metadata
+    first, entries sorted, a generation hash of the content."""
+    ordered: dict = {"_metadata": data.get("_metadata", {})}
+    if data.get("_records"):
+        ordered["_records"] = data["_records"]
+    for key in sorted(k for k in data if not k.startswith("_")):
+        ordered[key] = data[key]
+    source = json.dumps(ordered, sort_keys=True, separators=(",", ":")).encode()
+    ordered["_generation"] = hashlib.sha256(source).hexdigest()
+    with open(f"{path}.tmp", "w") as f:
+        json.dump(ordered, f, indent=2)
+    os.replace(f"{path}.tmp", path)
+
+
+def record_verdicts(path: str, verdicts: list[tuple[str, list, bool]]) -> None:
+    """Append [key, [runner, tactic], passed, time] to `<path>.verdicts.json`.
+
+    A --gpus worker starts from the merge of everything validated so far, so a
+    winner it rejects can have copies in the output, the seed and the other
+    workers' files; the parent removes every copy (`merged_configs`)."""
+    log = f"{path}.verdicts.json"
+    entries = read_json(log, [])
+    entries += [[key, value, ok, time.time_ns()] for key, value, ok in verdicts]
+    with open(f"{log}.tmp", "w") as f:
+        json.dump(entries, f)
+    os.replace(f"{log}.tmp", log)
 
 
 def drop_entries(path: str, keys: set[str]) -> None:
@@ -865,25 +918,48 @@ def load_tuning_file(path: str, as_vllm: bool) -> bool:
 
 
 def validate_file(
-    path: str, buckets: tuple[int, ...], drop_invalid: bool, as_vllm: bool = False
+    path: str,
+    buckets: tuple[int, ...],
+    shapes: list[tuple[int, int]],
+    drop_invalid: bool,
+    as_vllm: bool = False,
 ) -> int:
-    """Check every expected point of a tuning file in this (fresh) process:
-    every (N, K) of the file at every bucket. Returns the number of failures."""
+    """Check the whole expected schedule in this (fresh) process: every expected
+    (N, K) at every bucket must be in the file and pass; other entries of the
+    file are checked too. Returns the number of failures."""
     start = time.perf_counter()
     entries = tuned_entries(path)
+    if not shapes or not buckets:
+        print("INVALID: no expected shapes or buckets to check", flush=True)
+        return 1
+    if not entries:
+        print(f"INVALID: {path} has no bf16 GEMM entries", flush=True)
+        return 1
     if not load_tuning_file(path, as_vllm):
         print(f"INVALID: FlashInfer did not load {path}", flush=True)
         return max(1, len(entries))
-    shapes = sorted({(n, k) for n, k, _ in entries})
+    expected = set(shapes)
     invalid: list[dict] = []
-    for n, k in shapes:
+    points = 0
+    for n, k in sorted(expected | {(n, k) for n, k, _ in entries}):
+        present = tuple(m for m in buckets if (n, k, m) in entries)
+        checked = buckets if (n, k) in expected else present
+        points += len(checked)
+        if not present:
+            gone = ["shape missing from the tuning file"]
+            invalid += [
+                dict(m=m, n=n, k=k, runner=None, tactic=None, key=None, problems=gone)
+                for m in checked
+            ]
+            continue
         a = torch.randn(max(buckets), k, device="cuda", dtype=torch.bfloat16) * 0.1
         w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.1
-        invalid += validate_shape(a, w, buckets, entries)
+        invalid += validate_shape(a, w, checked, entries)
         del a, w
     seconds = time.perf_counter() - start
     print(
-        f"validated {len(shapes) * len(buckets)} points of {path} in a fresh process "
+        f"validated {points} points ({len(expected)} expected shapes x "
+        f"{len(buckets)} buckets) of {path} in a fresh process "
         f"in {seconds:.1f} s: {len(invalid)} invalid",
         flush=True,
     )
@@ -894,21 +970,38 @@ def validate_file(
     return len(invalid)
 
 
-def validate_in_fresh_process(args: argparse.Namespace) -> None:
+def bucket_args(args: argparse.Namespace) -> list[str]:
+    """The options that select the M buckets, for a child process."""
+    extra = ["--buckets", args.buckets] if args.buckets else []
+    return ["--mtp", *map(str, args.mtp), *extra]
+
+
+def validate_in_fresh_process(
+    args: argparse.Namespace, shapes: list[tuple[int, int]]
+) -> None:
     """Check the final file in a clean process: no autotuner state, cuDNN graph or
-    cuBLASLt algorithm cache of the tuning process. Points that fail are removed
-    from the file (a rerun tunes them again) and the script exits nonzero."""
+    cuBLASLt algorithm cache of the tuning process. The expected schedule is
+    every shape of the run at every bucket, so a missing shape or point fails.
+    Points that fail are removed from the file (a rerun tunes them again) and
+    the script exits nonzero."""
+    shapes_file = f"{args.out}.expected-shapes.json"
+    with open(shapes_file, "w") as f:
+        json.dump(shapes, f)
     command = [
         sys.executable,
         __file__,
         "--validate-only",
         "--drop-invalid",
-        "--mtp",
-        *map(str, args.mtp),
+        "--shapes-json",
+        shapes_file,
+        *bucket_args(args),
         "--out",
         args.out,
     ]
-    code = subprocess.run(command).returncode
+    try:
+        code = subprocess.run(command).returncode
+    finally:
+        os.remove(shapes_file)
     if code:
         sys.exit(
             f"validation of {args.out} failed; rerun to tune the invalid points again"
@@ -919,23 +1012,26 @@ def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
     from flashinfer import autotune, mm_bf16
     from flashinfer.autotuner import AutoTuner
 
-    buckets = buckets_for(args.mtp)
+    buckets = tuning_buckets(args)
     torch.accelerator.set_device_index(0)
     clock = SmClock(torch.accelerator.current_device_index())
     start = time.perf_counter()
     failed = []
     invalid: list[dict] = []
-    rejected: set[str] = set()
     validation_s = 0.0
     tuner = AutoTuner.get()
-    if os.path.isfile(args.out):
-        tuner.load_configs(args.out)  # the points measured before are kept
-
-    def checkpoint() -> None:
-        # Saved after every shape, so it survives a kill. The tuner keeps the
-        # rejected winners in memory, so they are removed from every save.
-        tuner.save_configs(args.out)
-        drop_entries(args.out, rejected)
+    # The points measured before are kept: those of the output, which only ever
+    # gets validated winners; a --gpus worker loads the seed instead, the merge
+    # of everything validated so far, as its part may hold winners that another
+    # worker has rejected since.
+    known = args.seed if args.worker else args.out
+    loaded = read_json(known, {}) if known else {}
+    if loaded:
+        tuner.load_configs(known)
+    # The tuner's state is saved here, not into the output, which receives a
+    # shape's winners only after they pass: a run stopped in between leaves the
+    # new winners out, so the next one tunes them again.
+    scratch = f"{args.out}.scratch.json"
 
     for i, (n, k) in enumerate(shapes):
         t = time.perf_counter()
@@ -967,21 +1063,38 @@ def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
                     print(f"n={n} k={k} attempt {attempt}: {e}", flush=True)
             else:
                 failed.append((n, k))
-        checkpoint()
-        # Check the new winners before they count as measured: tuning off, as
-        # vLLM runs them, outside the timed profiling.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(scratch)  # save_configs merges an existing file in
+        tuner.save_configs(scratch)
+        state = read_json(scratch, {})
+        entries = {
+            p: e for p, e in entries_of(state, loaded).items() if p[:2] == (n, k)
+        }
+        # Check the shape's winners, new and loaded, before they count as
+        # measured: tuning off, as vLLM runs them, outside the timed profiling.
         v = time.perf_counter()
         bad = validate_shape(
-            a,
-            w,
-            tuple(m for m in buckets if (n, k, m) in tuned_entries(args.out)),
-            tuned_entries(args.out),
+            a, w, tuple(m for m in buckets if (n, k, m) in entries), entries
         )
         validation_s += time.perf_counter() - v
-        if bad:
-            invalid += bad
-            rejected |= {x["key"] for x in bad}
-            checkpoint()
+        invalid += bad
+        rejected = {x["key"] for x in bad}
+        keys = [key for key, _, _ in entries.values()]
+        if args.worker:
+            # Before the part is written: a rejection must not be lost.
+            record_verdicts(
+                args.out, [(key, state[key][:2], key not in rejected) for key in keys]
+            )
+        out = read_json(args.out, {})
+        out.setdefault("_metadata", state.get("_metadata", {}))
+        if state.get("_records"):
+            out["_records"] = state["_records"]
+        # One entry per point: FlashInfer would take any other runner's entry
+        # of it first. Rejected winners are left out.
+        for key in [x for x in out if point_of(x) in entries]:
+            del out[key]
+        out.update({key: state[key] for key in keys if key not in rejected})
+        write_tuning_file(args.out, out)
         seconds = round(time.perf_counter() - t, 1)
         print(
             f"[{i + 1}/{len(shapes)}] n={n} k={k} {seconds} s, "
@@ -1001,6 +1114,8 @@ def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
         f"{clock.max_wait_s:.2f} s); winner validation {validation_s:.1f} s"
     )
     release_cudnn_graphs()
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(scratch)
     if invalid:
         report_invalid(args.out, invalid)
     if failed or invalid:
@@ -1023,30 +1138,64 @@ def split_shapes(
     return [g for g in groups if g]
 
 
-def merge_tuning_files(paths: list[str], out: str) -> None:
-    """Merge FlashInfer autotune JSON files written by the workers."""
+def merged_configs(paths: list[str], verdict_logs: list[str]) -> dict:
+    """Merge FlashInfer autotune JSON files. A winner whose last verdict
+    (`record_verdicts`) rejects it is left out wherever it appears; of the
+    entries of one point, the one validated last wins, else the later file's."""
+    last: dict[tuple[str, str], tuple[int, bool]] = {}
+    for log in verdict_logs:
+        for key, value, ok, t in read_json(log, []):
+            ident = (key, json.dumps(value))
+            if ident not in last or t >= last[ident][0]:
+                last[ident] = (t, ok)
     metadata: dict = {}
     records: dict = {}
     configs: dict = {}
-    for path in paths:
-        with open(path) as f:
-            data = json.load(f)
+    # Per point, not per key: the key includes the runner (`entries_of`).
+    rank: dict[object, tuple[int, int]] = {}
+    chosen: dict[object, str] = {}
+    for i, path in enumerate(paths):
+        data = read_json(path, {})
         metadata = metadata or data.get("_metadata", {})
         for namespace, items in data.get("_records", {}).items():
             records.setdefault(namespace, {}).update(items)
-        # FlashInfer reads only the runner and the tactic of an entry; the profiling
-        # policy and the timings after them are not used at serving time.
-        configs.update({k: v[:2] for k, v in data.items() if not k.startswith("_")})
-    merged: dict = {"_metadata": metadata}
-    if records:
-        merged["_records"] = records
-    for key in sorted(configs):
-        merged[key] = configs[key]
-    source = json.dumps(merged, sort_keys=True, separators=(",", ":")).encode()
-    merged["_generation"] = hashlib.sha256(source).hexdigest()
-    with open(f"{out}.tmp", "w") as f:
-        json.dump(merged, f, indent=2)
-    os.replace(f"{out}.tmp", out)
+        for key, value in data.items():
+            if key.startswith("_"):
+                continue
+            # FlashInfer reads only the runner and the tactic of an entry; the
+            # profiling policy and the timings after them are not used at serving.
+            value = value[:2]
+            t, ok = last.get((key, json.dumps(value)), (-1, True))
+            slot = point_of(key) or key
+            if ok and (slot not in rank or (t, i) >= rank[slot]):
+                configs.pop(chosen.get(slot, key), None)
+                configs[key], rank[slot], chosen[slot] = value, (t, i), key
+    return {"_metadata": metadata, "_records": records, **configs}
+
+
+def merge_tuning_files(
+    paths: list[str], out: str, verdict_logs: list[str] | None = None
+) -> None:
+    write_tuning_file(out, merged_configs(paths, verdict_logs or []))
+
+
+def known_sources(out: str) -> tuple[list[str], list[str]]:
+    """The files a run continues from, oldest first: the output and, after an
+    interrupted --gpus run, its seed and the workers' parts; and the workers'
+    verdict logs."""
+    parts_dir = f"{out}.parts"
+    names = sorted(os.listdir(parts_dir)) if os.path.isdir(parts_dir) else []
+    seed = os.path.join(parts_dir, "seed.json")
+    sources = [p for p in (out, seed) if os.path.isfile(p)]
+    sources += [
+        os.path.join(parts_dir, x) for x in names if re.fullmatch(r"part-\d+\.json", x)
+    ]
+    logs = [
+        os.path.join(parts_dir, x)
+        for x in names
+        if re.fullmatch(r"part-\d+\.json\.verdicts\.json", x)
+    ]
+    return sources, logs
 
 
 def tune_on_gpus(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
@@ -1056,45 +1205,41 @@ def tune_on_gpus(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> Non
         sys.exit(f"--gpus {args.gpus} but only {len(devices)} GPUs are visible")
     groups = split_shapes(shapes, args.gpus)
     start = time.perf_counter()
-    # The parts stay next to the output until the final merge, so an interrupted
-    # run is continued from them. Every worker starts from everything known so far.
+    # The parts and the workers' verdicts stay next to the output until the final
+    # merge, so an interrupted run is continued from them. Every worker starts
+    # from the merge of everything validated so far (the seed, read only) and
+    # writes only the winners it validated into its part.
     parts_dir = f"{args.out}.parts"
     os.makedirs(parts_dir, exist_ok=True)
-    known = [p for p in [args.out] if os.path.isfile(p)]
-    known += sorted(
-        os.path.join(parts_dir, f)
-        for f in os.listdir(parts_dir)
-        if f.startswith("part-") and f.endswith(".json")
-    )
     seed = os.path.join(parts_dir, "seed.json")
-    if known:
-        merge_tuning_files(known, seed)
+    sources, logs = known_sources(args.out)
+    if sources:
+        merge_tuning_files(sources, seed, logs)
     workers = []
     for i, group in enumerate(groups):
         shapes_file = os.path.join(parts_dir, f"shapes-{i}.json")
         out_file = os.path.join(parts_dir, f"part-{i}.json")
         with open(shapes_file, "w") as f:
             json.dump(group, f)
-        if known:
-            shutil.copyfile(seed, out_file)
         command = [
             sys.executable,
             __file__,
             "--shapes-json",
             shapes_file,
             "--worker",
-            "--mtp",
-            *map(str, args.mtp),
+            *bucket_args(args),
+            *(["--seed", seed] if sources else []),
             "--out",
             out_file,
         ]
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": devices[i]}
         print(f"GPU {devices[i]}: {len(group)} shapes", flush=True)
-        workers.append((subprocess.Popen(command, env=env), out_file))
-    codes = [worker.wait() for worker, _ in workers]
+        workers.append(subprocess.Popen(command, env=env))
+    codes = [worker.wait() for worker in workers]
     if any(codes):
         sys.exit(f"worker exit codes: {codes}; rerun to continue from {parts_dir}")
-    merge_tuning_files([out_file for _, out_file in workers], args.out)
+    sources, logs = known_sources(args.out)
+    merge_tuning_files(sources, args.out, logs)
     for name in os.listdir(parts_dir):
         os.remove(os.path.join(parts_dir, name))
     os.rmdir(parts_dir)
@@ -1140,8 +1285,9 @@ def main() -> None:
     parser.add_argument(
         "--validate-only",
         action="store_true",
-        help="check every point of --out (as run after tuning) and exit nonzero "
-        "if any fails; --mtp must match the tuning",
+        help="check the expected schedule in --out (as run after tuning): every "
+        "shape of --model/--tp or --shapes-json at every bucket of --mtp, which "
+        "must match the tuning; exit nonzero if a point is missing or fails",
     )
     # Internal: a --gpus worker (the parent validates the merged file), and
     # removal of invalid points by the fresh-process validation after tuning.
@@ -1153,28 +1299,32 @@ def main() -> None:
         help="with --validate-only: load the file as vLLM serving does, which "
         "accepts library versions other than the tuning's (only the GPU must match)",
     )
-    # Internal (tests): the buckets of --validate-only instead of --mtp's.
+    # Internal: the merged winners a --gpus worker starts from (read only), and
+    # (tests) a comma-separated list of M buckets instead of --mtp's.
+    parser.add_argument("--seed", default="", help=argparse.SUPPRESS)
     parser.add_argument("--buckets", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.validate_only:
-        buckets = (
-            tuple(int(m) for m in args.buckets.split(","))
-            if args.buckets
-            else buckets_for(args.mtp)
-        )
+        if not (args.model or args.shapes_json):
+            parser.error(
+                "--validate-only needs the expected shapes: --model and --tp as "
+                "tuned, or --shapes-json"
+            )
+        shapes = collect_shapes(args)
         torch.accelerator.set_device_index(0)
-        invalid = validate_file(args.out, buckets, args.drop_invalid, args.as_vllm)
+        invalid = validate_file(
+            args.out, tuning_buckets(args), shapes, args.drop_invalid, args.as_vllm
+        )
         sys.exit(1 if invalid else 0)
     shapes = collect_shapes(args)
-    buckets = buckets_for(args.mtp)
+    buckets = tuning_buckets(args)
     extra = sorted(extra_buckets(args.mtp))
     print(f"{len(buckets)} M buckets, {len(extra)} from --mtp {args.mtp}: {extra}")
-    measured = measured_points(args.out)
-    parts_dir = f"{args.out}.parts"
-    if os.path.isdir(parts_dir):
-        for name in os.listdir(parts_dir):
-            if name.startswith("part-") and name.endswith(".json"):
-                measured |= measured_points(os.path.join(parts_dir, name))
+    # Without the rejected winners of an interrupted --gpus run (`merged_configs`);
+    # a worker goes by its seed, which is that merge.
+    sources, logs = ([args.seed], []) if args.worker else known_sources(args.out)
+    measured = points_of(merged_configs(sources, logs))
+    resume = os.path.isdir(f"{args.out}.parts")
     todo = [
         (n, k) for n, k in shapes if any((n, k, m) not in measured for m in buckets)
     ]
@@ -1184,13 +1334,13 @@ def main() -> None:
         f"{done} of {points} points already measured, {len(todo)} of "
         f"{len(shapes)} shapes still have something to measure"
     )
-    if todo:
-        if args.gpus > 1:
-            tune_on_gpus(args, todo)
-        else:
-            tune(args, todo)
+    if (todo or resume) and (args.gpus > 1 or resume):
+        # An interrupted --gpus run is finished the same way, merge included.
+        tune_on_gpus(args, todo)
+    elif todo:
+        tune(args, todo)
     if not args.worker:
-        validate_in_fresh_process(args)
+        validate_in_fresh_process(args, shapes)
 
 
 if __name__ == "__main__":
