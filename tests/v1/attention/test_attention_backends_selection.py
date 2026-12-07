@@ -45,6 +45,7 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
             enable_prefix_caching=False,
             use_replayssm=use_replayssm,
         ),
+        compilation_config=SimpleNamespace(static_forward_context={}),
         num_speculative_tokens=3,
     )
 

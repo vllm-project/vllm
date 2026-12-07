@@ -14,6 +14,7 @@ from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.worker.test_utils import _TestReplaySSMMixer
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaConfig
+from vllm.model_executor.layers.mamba.abstract import MambaBase, TwoSlotStateCopy
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncsByType,
@@ -1099,6 +1100,137 @@ def test_gpu_context_ignores_auxiliary_cache_tensors() -> None:
         conv_state.data_ptr(),
         temporal_state.data_ptr(),
     ]
+
+
+class _RecordingStateCopy(TwoSlotStateCopy):
+    """Records the inputs of each call, as they were when called."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, list[Any]]] = []
+
+    def _record(self, name: str, *args: Any) -> None:
+        self.calls.append(
+            (name, [a.clone() if isinstance(a, torch.Tensor) else a for a in args])
+        )
+
+    def precopy(self, num_reqs, state_idx, src_col, token_bias, idx_mapping) -> None:
+        self._record("precopy", num_reqs, state_idx, src_col, token_bias, idx_mapping)
+
+    def postprocess(
+        self,
+        num_reqs,
+        num_accepted_tokens,
+        state_idx,
+        new_num_computed_tokens,
+        idx_mapping,
+    ) -> None:
+        self._record(
+            "postprocess",
+            num_reqs,
+            num_accepted_tokens,
+            state_idx,
+            new_num_computed_tokens,
+            idx_mapping,
+        )
+
+
+class _TwoSlotLayer(MambaBase):
+    mamba_type = MambaAttentionBackendEnum.GDN_ATTN
+    use_two_slot_spec_state = True
+
+    def __init__(self, conv_state: torch.Tensor, temporal_state: torch.Tensor):
+        self.kv_cache = (conv_state, temporal_state)
+        self.state_copy = _RecordingStateCopy()
+
+    def get_state_shape(self):
+        return tuple(tuple(state.shape[1:]) for state in self.kv_cache)
+
+    def get_state_dtype(self):
+        return tuple(state.dtype for state in self.kv_cache)
+
+    def make_two_slot_state_copy(self, layers, block_tables, block_size):
+        self.copy_inputs = (layers, block_tables, block_size)
+        return self.state_copy
+
+
+def test_two_slot_layer_refuses_other_temporal_states() -> None:
+    """The align kernels skip every temporal state once a two-slot layer copies
+    its own, so a layer whose temporal state they copy cannot join it."""
+    cfg = _TestConfig(num_layers=2)
+    device = torch.device("cpu")
+    names = ["layer_0", "layer_1"]
+    _, _, convs, temporals, _, forward_context = _make_dual_states(cfg, names, device)
+    forward_context["layer_0"] = _TwoSlotLayer(convs[0], temporals[0])
+    kv_cache_config = _make_kv_cache_config(cfg, names)
+    ctx = _make_gpu_ctx(cfg, kv_cache_config, device, forward_context)
+
+    with pytest.raises(ValueError, match="two-slot"):
+        ctx.initialize_from_forward_context(
+            kv_cache_config,
+            forward_context,
+            _COPY_FUNCS,
+            [torch.zeros(1, 1, dtype=torch.int32)],
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_two_slot_layer_copies_its_own_temporal_state() -> None:
+    """The align copies leave a two-slot layer's temporal state to its
+    `TwoSlotStateCopy`, called after each kernel with that kernel's inputs (the
+    postprocess with the accepted counts from before the kernel resets them),
+    and copy its convolution state as for any other layer."""
+    cfg = _TestConfig(num_layers=1)
+    device = torch.device("cuda")
+    conv_ref, temporal_ref, conv, temporal, fwd_ref, _ = _make_dual_layer_state(
+        cfg, device
+    )
+    temporal_before = temporal.clone()
+    layer = _TwoSlotLayer(conv, temporal)
+    kv_cache_config = _make_kv_cache_config(cfg, ["layer_0"])
+    block_table = torch.arange(cfg.num_blocks, dtype=torch.int32, device=device).view(
+        cfg.max_num_reqs, -1
+    )
+    contexts = []
+    for forward_context in (fwd_ref, {"layer_0": layer}):
+        ctx = _make_gpu_ctx(cfg, kv_cache_config, device, forward_context)
+        ctx.initialize_from_forward_context(
+            kv_cache_config, forward_context, _COPY_FUNCS, [block_table]
+        )
+        contexts.append(ctx)
+    assert contexts[0].two_slot_state_copy is None
+    assert contexts[1].two_slot_state_copy is layer.state_copy
+    assert layer.copy_inputs == ([(layer, 0)], [block_table], cfg.block_size)
+
+    def t(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    # Request 0 moves its running block from column 0 to 1 after accepting 2
+    # drafts; request 1 stays in column 0.
+    precopy_args = (2, t([1, 0]), t([0, 0]), t([2, 0]), None)
+    # Accepting 3 tokens up to 33 reaches the end of block column 1: request 0
+    # runs in column 2, request 1 in column 1 (the kernel then resets its
+    # count). Request 2 reaches no block end.
+    accepted = t([3, 3, 2] + [1] * (cfg.max_num_reqs - 3))
+    state_idx, new_computed, idx_mapping = t([2, 1, 0]), t([33, 33, 10]), t([0, 1, 2])
+    for ctx in contexts:
+        live_accepted = accepted.clone()
+        ctx.run_fused_precopy(*precopy_args)
+        ctx.run_fused_postprocess_align(
+            3, live_accepted, state_idx, new_computed, idx_mapping
+        )
+
+    torch.testing.assert_close(conv, conv_ref, rtol=0, atol=0)
+    assert torch.equal(temporal, temporal_before)
+    assert not torch.equal(temporal_ref, temporal_before)
+    (precopy, pre_args), (postprocess, post_args) = layer.state_copy.calls
+    assert (precopy, postprocess) == ("precopy", "postprocess")
+    assert pre_args[0] == 2 and pre_args[4] is None
+    for got, want in zip(pre_args[1:4], precopy_args[1:4]):
+        assert torch.equal(got, want)
+    assert live_accepted[:3].tolist() == [3, 1, 2]
+    assert post_args[0] == 3 and torch.equal(post_args[1], accepted)
+    for got, want in zip(post_args[2:], (state_idx, new_computed, idx_mapping)):
+        assert torch.equal(got, want)
 
 
 def _run_gpu_postprocess(
