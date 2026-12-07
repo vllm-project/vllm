@@ -636,6 +636,12 @@ def _pp_stage_kv_cache_config(layer: str) -> KVCacheConfig:
     )
 
 
+def _handshake_report(connector: UMBPStoreConnector) -> UMBPHandshakeMetadata:
+    report = connector.get_handshake_metadata()
+    assert report is not None
+    return report
+
+
 def _pp_vllm_config(extra: dict, rank: int = 0) -> SimpleNamespace:
     return _vllm_config(extra, rank=rank, pipeline_parallel_size=2, world_size=2)
 
@@ -672,17 +678,22 @@ def test_standalone_pp_stages_share_one_namespace(monkeypatch, pp_collectives):
         assert pp_collectives == ["node_check"] * 2
         shared = UMBPNamespace.for_pipeline(stage_namespaces)
         reports = {
-            (pp_rank, 0): worker.get_handshake_metadata()
+            (pp_rank, 0): _handshake_report(worker)
             for pp_rank, worker in enumerate(workers)
         }
         assert {report.namespace for report in reports.values()} == {shared.value}
 
         scheduler.set_xfer_handshake_metadata_pp_aware(reports)
 
+        assert scheduler.connector_scheduler is not None
         codec = scheduler.connector_scheduler.codec
+        assert codec is not None
         assert codec.namespace == shared
         for pp_rank, worker in enumerate(workers):
-            key = worker.connector_worker.codec.key(b"a")
+            assert worker.connector_worker is not None
+            worker_codec = worker.connector_worker.codec
+            assert worker_codec is not None
+            key = worker_codec.key(b"a")
             assert f":pp{pp_rank}:" in key
             assert key in codec.keys_for_topology(
                 b"a", scheduler.connector_scheduler.topology, [0]
@@ -793,21 +804,25 @@ def test_pp_handshake_uses_global_cacheable_group_specs(
             )
         scheduler.set_xfer_handshake_metadata_pp_aware(
             {
-                (rank // 2, rank % 2): worker.get_handshake_metadata()
+                (rank // 2, rank % 2): _handshake_report(worker)
                 for rank, worker in enumerate(workers)
             }
         )
         assert all(
             config.prefix_cacheable_group_ids == (0,) for config in stage_configs
         )
+        assert scheduler.connector_scheduler is not None
         codec = scheduler.connector_scheduler.codec
+        assert codec is not None
         assert codec.replicated_groups == ({0} if all_replicated else set())
         keys = codec.keys_for_topology(
             b"block", RankTopology(tp_size=2, pp_size=2), [0]
         )
         assert len(set(keys)) == (2 if all_replicated else 4)
         for rank, worker in enumerate(workers):
+            assert worker.connector_worker is not None
             worker_codec = worker.connector_worker.codec
+            assert worker_codec is not None
             assert worker_codec.key(b"block") in keys
             assert worker_codec.stores_group(0) == (not all_replicated or rank % 2 == 0)
     finally:
