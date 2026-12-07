@@ -1329,13 +1329,14 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
+        # DCP shards only the KV cache: every DCP rank routes the full batch, and
+        # rows are keyed by logical token position and DCP-scaled block hashes.
+        # PCP shards the tokens themselves, which the capturer cannot restore.
+        if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
-                "context parallelism (DCP/PCP > 1)."
+                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "does not gather PCP-sharded token rows."
             )
 
     def _verify_direct_reload_compat(self) -> None:
@@ -1460,6 +1461,32 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None or not model_config.enable_trace_replay:
             return
+
+    def _verify_prefill_hold(self) -> None:
+        # Only the DP engine core feeds the hold; anywhere else it never holds.
+        if not self.scheduler_config.enable_prefill_hold:
+            return
+        if self.parallel_config.data_parallel_size == 1 or (
+            self.model_config is not None and not self.model_config.is_moe
+        ):
+            raise ValueError(
+                "enable_prefill_hold requires data parallelism "
+                "(data_parallel_size > 1) on a MoE model."
+            )
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "pipeline_parallel_size > 1."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is not None and (
+            kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
+        ):
+            logger.warning(
+                "enable_prefill_hold has no effect on a prefill-only or "
+                "decode-only instance: it holds prefills only while they would "
+                "stall running decodes."
+            )
 
     def _check_supports_watermarking(
         self,
@@ -1725,6 +1752,7 @@ class VllmConfig:
 
         self._verify_sampling_replay_config()
         self._verify_trace_replay_config()
+        self._verify_prefill_hold()
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
