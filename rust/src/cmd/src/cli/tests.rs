@@ -3281,6 +3281,8 @@ fn noop_args_are_accepted() {
         "--enable-offline-docs",
         "--disable-endpoint-plugins",
         "sagemaker",
+        "--disable-endpoint-plugins",
+        "all",
         "--aggregate-engine-logging",
         "--uvicorn-log-level",
         "debug",
@@ -3297,7 +3299,7 @@ fn noop_args_are_accepted() {
         "--output-listener-fd",
         "999998",
         "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"disable_endpoint_plugins":["sagemaker"],"aggregate_engine_logging":true,"uvicorn_log_level":"debug"}"#,
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"disable_endpoint_plugins":["sagemaker","all"],"aggregate_engine_logging":true,"uvicorn_log_level":"debug"}"#,
     ])
     .expect("no-op fields are accepted");
 }

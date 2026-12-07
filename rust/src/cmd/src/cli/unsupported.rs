@@ -433,7 +433,7 @@ pub struct ServerUnsupportedArgs {
     ///
     /// Accepted as a no-op: the Rust frontend has no built-in Python endpoint
     /// plugins to disable.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, overrides_with = "disable_endpoint_plugins")]
     pub disable_endpoint_plugins: Option<Noop>,
 
     /// Maximum size (bytes) of an incomplete HTTP event (header or body) for

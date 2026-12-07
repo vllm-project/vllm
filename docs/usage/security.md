@@ -443,7 +443,7 @@ vLLM supports dynamically loading and unloading LoRA adapters at runtime via the
 
 vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` entry point group (see [Endpoint Plugins](../design/endpoint_plugins.md) for how to write one). An endpoint plugin can register arbitrary FastAPI routes, including routes that reach the engine via `EngineClient.collective_rpc`, so it must be treated as part of the server's trusted code base and not as sandboxed or reviewed input.
 
-**Out-of-tree endpoint plugins require explicit allowlisting.** Set `VLLM_PLUGINS` to the names of the plugins you want to load. The Python frontend enables built-in endpoint plugins by default. Use `--disable-endpoint-plugins` with a built-in plugin name or `all` to disable them.
+**Out-of-tree endpoint plugins require explicit allowlisting.** Set `VLLM_PLUGINS` to the names of the plugins you want to load. The Python frontend enables built-in endpoint plugins by default; use `--disable-endpoint-plugins` with a built-in plugin name (such as `sagemaker`) or `all` to disable them. `--disable-endpoint-plugins` applies only to built-in plugins and rejects unknown names at startup.
 
 ### Recommended Security Practices
 
@@ -451,6 +451,7 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 2. **Audit routes before deploying.** A plugin's `attach_router` can add routes under any path, including ones that duplicate existing `/v1/*` paths. There is currently no route conflict enforcement (tracked as a follow-up to RFC [#46565](https://github.com/vllm-project/vllm/issues/46565)), so a malicious or buggy plugin can **shadow a core route** and silently replace its behavior. Prefer plugins that namespace their routes under a distinct prefix (e.g. `/plugins/<plugin-name>/...`) instead of reusing `/v1/...` and review `app.routes` after startup if you need certainty about what is actually being served.
 3. **Treat plugin routes like any other unauthenticated by default surface.** `--api-key` only protects the `/v1`, `/v2`, `/inference`, and `/cohere` path prefixes (see [API Key Authentication Limitations](#api-key-authentication-limitations)). A plugin route outside those prefixes is unauthenticated unless the plugin implements its own authentication. Deploy behind a reverse proxy that allowlists only the plugin routes you intend to expose externally.
 4. **Remember the `vllm.general_plugins` pairing.** A plugin that also needs new engine side behavior ships that half separately via `vllm.general_plugins` which loads in every worker process under the default (load all unless restricted) posture. Allowlisting the endpoint plugin does not by itself restrict its paired engine side plugin. Need to review both.
+5. **Review `configure_app` hooks carefully.** A plugin's optional `configure_app(app)` hook runs after core middleware (including `AuthenticationMiddleware`) is installed, so middleware added there wraps and executes before core authentication.
 
 ## gRPC Interface
 

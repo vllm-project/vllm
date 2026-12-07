@@ -397,3 +397,45 @@ async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     assert response.status_code == 200
     assert response.json() == {"scheduler_config": ["cfg-a", "cfg-b"]}
     assert fake_engine_client.rpc_calls == [("get_scheduler_config", (), {})]
+
+
+def test_endpoint_plugin_configure_app_runs_after_middleware(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`configure_app` runs after core middleware and tolerates returning `None`."""
+    observed: list[tuple[str, int]] = []
+
+    class _ReturningPlugin(DummyAdminEndpointPlugin):
+        name = "returning_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> FastAPI:
+            observed.append(("returning", len(app.user_middleware)))
+            app.state.configure_returning_called = True
+            return app
+
+    class _InPlacePlugin(DummyAdminEndpointPlugin):
+        name = "in_place_configure_plugin"
+
+        def configure_app(self, app: FastAPI) -> None:
+            observed.append(("in_place", len(app.user_middleware)))
+            app.state.configure_in_place_called = True
+
+    monkeypatch.setenv("VLLM_PLUGINS", "returning_plugin,in_place_plugin")
+    monkeypatch.setattr(
+        "vllm.plugins.load_plugins_by_group",
+        _fake_loader(
+            {
+                "returning_plugin": _ReturningPlugin,
+                "in_place_plugin": _InPlacePlugin,
+            }
+        ),
+    )
+
+    args = _build_args("--disable-endpoint-plugins", "all")
+    app = build_app(args, supported_tasks=())
+
+    assert isinstance(app, FastAPI)
+    assert app.state.configure_returning_called is True
+    assert app.state.configure_in_place_called is True
+    assert [name for name, _ in observed] == ["returning", "in_place"]
+    assert all(middleware_count > 0 for _, middleware_count in observed)

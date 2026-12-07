@@ -58,12 +58,19 @@ def test_disable_endpoint_plugins_cli(serve_parser):
             "--disable-endpoint-plugins",
             "sagemaker",
             "--disable-endpoint-plugins",
-            "other",
+            "all",
             "Qwen/Qwen3-0.6B",
         ]
     )
-    assert args.disable_endpoint_plugins == ["sagemaker", "other"]
+    assert args.disable_endpoint_plugins == ["sagemaker", "all"]
     assert args.model_tag == "Qwen/Qwen3-0.6B"
+    validate_parsed_serve_args(args)
+
+    invalid_args = serve_parser.parse_args(
+        ["--disable-endpoint-plugins", "sagemker", "Qwen/Qwen3-0.6B"]
+    )
+    with pytest.raises(ValueError, match="unknown built-in endpoint plugin"):
+        validate_parsed_serve_args(invalid_args)
 
 
 ### Test config parsing

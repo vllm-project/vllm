@@ -54,7 +54,14 @@ BUILTIN_ENDPOINT_PLUGINS: dict[str, str] = {
 }
 
 
-def _normalize_disabled_plugins(disabled_plugins: Iterable[str] | None) -> set[str]:
+def parse_disabled_builtin_endpoint_plugins(
+    disabled_plugins: Iterable[str] | None,
+) -> set[str]:
+    """Parse and validate `--disable-endpoint-plugins` entries.
+
+    Raises `ValueError` on unknown built-in plugin names so typos fail closed
+    instead of silently leaving built-in routes enabled.
+    """
     if not disabled_plugins:
         return set()
     normalized: set[str] = set()
@@ -63,6 +70,12 @@ def _normalize_disabled_plugins(disabled_plugins: Iterable[str] | None) -> set[s
             name = name.strip()
             if name:
                 normalized.add(name)
+    valid_names = set(BUILTIN_ENDPOINT_PLUGINS) | {"all"}
+    if unknown := sorted(normalized - valid_names):
+        raise ValueError(
+            "Error: --disable-endpoint-plugins has unknown built-in endpoint "
+            f"plugin(s) {unknown}; valid values are {sorted(valid_names)}."
+        )
     return normalized
 
 
@@ -77,7 +90,7 @@ def load_builtin_endpoint_plugins(
     or with `"all"` via `--disable-endpoint-plugins`. Disabled plugins are not
     imported.
     """
-    disabled = _normalize_disabled_plugins(disabled_plugins)
+    disabled = parse_disabled_builtin_endpoint_plugins(disabled_plugins)
     if "all" in disabled:
         return []
 
@@ -230,7 +243,9 @@ def configure_endpoint_plugins_app(app: FastAPI) -> FastAPI:
     for plugin in getattr(app.state, "endpoint_plugins", []):
         configure_app = getattr(plugin, "configure_app", None)
         if callable(configure_app):
-            app = configure_app(app)
+            configured = configure_app(app)
+            if configured is not None:
+                app = configured
     return app
 
 

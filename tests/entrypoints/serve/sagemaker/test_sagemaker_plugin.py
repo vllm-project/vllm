@@ -78,9 +78,8 @@ def test_sagemaker_plugin_satisfies_protocol():
     [
         (None, ["sagemaker"]),
         ([], ["sagemaker"]),
-        (["other"], ["sagemaker"]),
         (["sagemaker"], []),
-        (["other, sagemaker"], []),
+        (["sagemaker, all"], []),
         (["all"], []),
     ],
 )
@@ -89,6 +88,12 @@ def test_load_builtin_endpoint_plugins_disable_matrix(
 ):
     plugins = load_builtin_endpoint_plugins(("generate",), disabled_plugins=disabled)
     assert [p.name for p in plugins] == expected_names
+
+
+@pytest.mark.parametrize("disabled", [["other"], ["other, sagemaker"]])
+def test_load_builtin_endpoint_plugins_rejects_unknown_name(disabled: list[str]):
+    with pytest.raises(ValueError, match="unknown built-in endpoint plugin"):
+        load_builtin_endpoint_plugins(("generate",), disabled_plugins=disabled)
 
 
 @pytest.mark.parametrize("disable_arg", ["sagemaker", "all"])
@@ -131,6 +136,7 @@ def test_sagemaker_plugin_runs_by_default(tmp_path: Path):
     assert (tmp_path / MARKER).exists()
     assert "/ping" in probe["paths"]
     assert "/invocations" in probe["paths"]
+    assert "/adapters" in probe["paths"]
     assert "/v1/load_lora_adapter" in probe["paths"]
 
 

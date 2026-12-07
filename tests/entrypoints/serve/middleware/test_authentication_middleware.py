@@ -16,6 +16,7 @@ from vllm.entrypoints.serve.middleware.authenticate import (
     GUARDED_PREFIX,
     AuthenticationMiddleware,
 )
+from vllm.plugins.endpoint_plugins.interface import attach_endpoint_plugins
 from vllm.tasks import POOLING_TASKS, SupportedTask
 
 # ---------------------------------------------------------------------------
@@ -81,16 +82,21 @@ def task_routes(request, monkeypatch) -> tuple[str, list[tuple[str, list[str]]]]
 
     app = FastAPI()
     args = Namespace()
+    model_config = MockModelConfig()
     app.state = Namespace()
     app.state.args = args
+    app.state.supported_tasks = (task,)
+    app.state.model_config = model_config
 
-    # Register routers for this specific task (development mode already enabled).
+    # Register routers and built-in endpoint plugins for this specific task
+    # (development mode already enabled).
     register_api_routers(
         args,
         app,
         supported_tasks=(task,),
-        model_config=MockModelConfig(),
+        model_config=model_config,
     )
+    attach_endpoint_plugins(app, (task,), include_builtins=True)
 
     routes = get_all_http_routes(app)
     return task, routes
