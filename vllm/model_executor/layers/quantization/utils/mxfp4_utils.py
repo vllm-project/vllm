@@ -332,16 +332,16 @@ def dequantize_mxfp4_moe_weights(
 
     """
     num_experts = w13_weight.shape[0]
-    # The fp32 nibble lookups and their stacked copy, plus the `out_dtype` result.
+    # int64 codes, fp32 values and the `out_dtype` result per unpacked value.
     expert_values = 2 * (w13_weight[0].numel() + w2_weight[0].numel())
-    expert_bytes = expert_values * (4 + 4 + out_dtype.itemsize)
+    expert_bytes = expert_values * (8 + 4 + out_dtype.itemsize)
     experts_per_chunk = max(1, _DEQUANT_CHUNK_BYTES // expert_bytes)
     for start in range(0, num_experts, experts_per_chunk):
         experts = slice(start, min(start + experts_per_chunk, num_experts))
         yield (
             experts,
-            dequantize_mxfp4_e8m0(w13_weight[experts], w13_scale[experts], out_dtype),
-            dequantize_mxfp4_e8m0(w2_weight[experts], w2_scale[experts], out_dtype),
+            dequantize_mxfp4_weight(w13_weight[experts], w13_scale[experts], out_dtype),
+            dequantize_mxfp4_weight(w2_weight[experts], w2_scale[experts], out_dtype),
         )
 
 
