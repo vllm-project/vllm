@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections import Counter
-from collections.abc import Collection, Generator, Iterable, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -389,6 +389,8 @@ class OffloadingConnectorScheduler:
         # used by _lookup
         self._full_attention_groups: tuple[int, ...] = tuple(full_attention_groups)
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
+        # Bound by the connector once the scheduler's KV cache manager exists.
+        self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
@@ -1955,6 +1957,17 @@ class OffloadingConnectorScheduler:
         # seeing a non-empty object the way they do today.
         yield from self._events_tracker.take_events(manager_events)
 
+    def bind_core_block_ids(
+        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]]
+    ) -> None:
+        """Bind the scheduler's lookup of a request's current block ids.
+
+        Args:
+            core_block_ids: returns one list of block ids per KV cache group.
+
+        """
+        self._core_block_ids = core_block_ids
+
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
         # reset_cache cannot be called in the middle of a schedule step.
@@ -1963,14 +1976,21 @@ class OffloadingConnectorScheduler:
         assert not self._current_batch_load_jobs
         assert not self._current_batch_sync_loads
         assert not self._current_batch_write_candidate_block_ids
+        # Checked before anything is reset, so an unbound scheduler fails
+        # without leaving the manager and request state half reset.
+        core_block_ids = self._core_block_ids
+        if self._sliding_window_groups:
+            assert core_block_ids is not None, "bind_core_block_ids was not called"
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses
         # nothing; it simply skips rounds until the reset completes.
         with self._manager_locked():
-            self._reset_cache()
+            self._reset_cache(core_block_ids)
 
-    def _reset_cache(self) -> None:
+    def _reset_cache(
+        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None
+    ) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
 
@@ -1983,9 +2003,23 @@ class OffloadingConnectorScheduler:
         # Reset offloading manager cache
         self.manager.reset_cache()
 
-        for status in self._req_status.values():
+        for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
+            # The ON_COMPUTE store handler restarts from chunk 0 below.
+            # Sliding-window blocks before its progress may have been freed and
+            # reused without being zeroed, so take the scheduler's ids.
+            if self._sliding_window_groups:
+                # reset_cache checked the binding before anything was reset.
+                assert core_block_ids is not None
+                core_ids = core_block_ids(req_id)
+                for config_group_idx in self._sliding_window_groups:
+                    group_config = self.config.kv_group_configs[config_group_idx]
+                    ids = core_ids[group_config.group_idx]
+                    block_ids = status.group_states[config_group_idx].block_ids
+                    block_ids[:] = [
+                        ids[j] if j < len(ids) else 0 for j in range(len(block_ids))
+                    ]
 
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter

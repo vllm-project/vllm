@@ -136,7 +136,7 @@ class CPUAttentionBackend(AttentionBackend):
         for layer in get_layers_from_vllm_config(
             vllm_config, Attention, layer_names
         ).values():
-            layer.isa = self.isa  # type: ignore
+            layer.isa = self.isa
         attn_type = get_attn_type_from_layers(vllm_config, layer_names)
         self.is_cross_attention: Final = attn_type == AttentionType.ENCODER_DECODER
         self.is_encoder_only_attention: Final = attn_type == AttentionType.ENCODER_ONLY
@@ -286,7 +286,7 @@ class CPUAttentionBackend(AttentionBackend):
                 key_cache,
                 value_cache,
                 self.slot_mapping,
-                layer.isa,  # type: ignore
+                layer.isa,
                 k_scale=layer._k_scale_float,
                 v_scale=layer._v_scale_float,
                 kv_cache_dtype=impl.kv_cache_dtype,
@@ -305,12 +305,12 @@ class CPUAttentionBackend(AttentionBackend):
             query=query[:num_actual_tokens],
             key_cache=key_cache,
             value_cache=value_cache,
-            output=output[:num_actual_tokens],  # type: ignore
+            output=output[:num_actual_tokens],
             query_start_loc=self.query_start_loc,
             seq_lens=self.seq_lens,
             scale=impl.scale,
             causal=self.causal,
-            alibi_slopes=impl.alibi_slopes,  # type: ignore
+            alibi_slopes=impl.alibi_slopes,
             sliding_window=impl.sliding_window,
             block_table=self.block_table,
             softcap=impl.logits_soft_cap,
@@ -400,7 +400,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
             key_cache,
             value_cache,
             slot_mapping,
-            layer.isa,  # type: ignore
+            layer.isa,
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
             kv_cache_dtype=self.kv_cache_dtype,

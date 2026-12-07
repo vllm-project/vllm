@@ -328,7 +328,6 @@ class FlexAttentionBackend(AttentionBackend):
         # GPU->CPU sync from repeat_interleave's data-dependent output size.
         self.query_start_loc_cpu = cm.query_start_loc_cpu
         self.block_table = cm.block_table_tensor
-        self.slot_mapping = cm.slot_mapping
         self.num_blocks_per_seq: torch.Tensor = cdiv(cm.seq_lens, self.block_size)
         self.total_cache_tokens = num_gpu_blocks * self.block_size
         self.num_blocks = num_gpu_blocks

@@ -1545,6 +1545,8 @@ def test_mamba_checkpoint_cut(
     assert p_req.num_prompt_tokens == expected
 
     d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_req.kv_transfer_params is not None
+    d_req.kv_transfer_params["transfer_id"] = "xfer-0"
     assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
 
 

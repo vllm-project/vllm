@@ -1868,7 +1868,6 @@ class FlashInferBackend(AttentionBackend):
             self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         )
         self.num_actual_tokens = num_actual_tokens
-        self.slot_mapping = common_attn_metadata.slot_mapping
         self.num_decodes = num_decodes
         self.num_decode_tokens = num_decode_tokens
         self.num_prefills = num_prefills

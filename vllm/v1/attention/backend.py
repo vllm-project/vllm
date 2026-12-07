@@ -1436,7 +1436,7 @@ def subclass_attention_backend(
     attention_backend_cls: type[AttentionBackend],
     overrides: dict[str, Any],
 ) -> type[AttentionBackend]:
-    name: str = name_prefix + attention_backend_cls.__name__  # type: ignore
+    name: str = name_prefix + attention_backend_cls.__name__
     # Keep the identity of the underlying class: attention groups are keyed by
     # `full_cls_name()`, so two backends of the same name from different
     # modules must not share one group.

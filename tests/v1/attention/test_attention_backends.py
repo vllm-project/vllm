@@ -412,7 +412,7 @@ def run_attention_backend(
                 key,
                 value,
                 kv_cache,
-                instance.forward_context_entry.slot_mapping,
+                common_attn_metadata.slot_mapping,
             )
 
         def run() -> torch.Tensor:

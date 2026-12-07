@@ -296,7 +296,6 @@ class TritonAttentionBackend(AttentionBackend):
         self.max_seq_len = cm.max_seq_len
         self.seq_lens = cm.seq_lens
         self.block_table = cm.block_table_tensor
-        self.slot_mapping = cm.slot_mapping
         self.causal = cm.causal
 
         output = self._softmax_segm_output_buf

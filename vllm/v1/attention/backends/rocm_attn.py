@@ -176,7 +176,6 @@ class RocmAttentionBackend(AttentionBackend):
         self.max_seq_len = cm.max_seq_len
         self.seq_lens = cm.seq_lens
         self.block_table = cm.block_table_tensor
-        self.slot_mapping = cm.slot_mapping
         # DFlash drafting sets this to False.
         self.causal = cm.causal
         if for_cudagraph_capture:

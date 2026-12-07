@@ -197,6 +197,7 @@ def create_whisper_attention_backend_with_block_pooling(
             slot_mapping=slot_mapping,
         )
         underlying_attn_backend.prepare(self, pooled, for_cudagraph_capture, **kwargs)
+        self.slot_mapping = slot_mapping
         self.forward_context_entry.slot_mapping = slot_mapping
 
     def write_kv_cache(impl, layer, key, value, slot_mapping) -> None:
