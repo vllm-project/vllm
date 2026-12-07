@@ -840,9 +840,12 @@ def test_linear_backend_kernel_map_covers_registered_provider_kernels():
     provider_backends: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("Aiter", ("aiter",)),
         ("B12x", ("b12x",)),
+        ("Conch", ("conch",)),
         ("Cutlass", ("cutlass",)),
         ("DeepGemm", ("deep_gemm",)),
         ("Emulation", ("emulation",)),
+        ("Exllama", ("exllama",)),
+        ("Fbgemm", ("fbgemm",)),
         (
             "FlashInfer",
             (
@@ -854,9 +857,13 @@ def test_linear_backend_kernel_map_covers_registered_provider_kernels():
             ),
         ),
         ("Humming", ("humming",)),
+        ("Machete", ("machete",)),
         ("Marlin", ("marlin",)),
         ("Triton", ("triton",)),
         ("XPU", ("xpu", "xpu_woq")),
+    )
+    assert {b for _, bs in provider_backends for b in bs} | {"torch"} == set(
+        _LINEAR_BACKEND_KERNEL_MAP
     )
     registries = (
         _POSSIBLE_INT8_KERNELS,
