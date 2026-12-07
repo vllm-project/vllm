@@ -6,10 +6,14 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use uuid::Uuid;
+use vllm_engine_core_client::EngineCoreClient;
+use vllm_engine_core_client::protocol::handshake::PrefixHashConfig;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
-use vllm_engine_core_client::protocol::request::{EngineCoreRequest, ReasoningParserKwargs};
+use vllm_engine_core_client::protocol::request::{
+    BlockHash, EngineCoreRequest, ReasoningParserKwargs,
+};
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 
 use crate::error::{Error, Result};
@@ -42,6 +46,9 @@ pub struct GenerateRequest {
     pub arrival_time: Option<f64>,
     /// Optional salt used to partition prefix-cache entries for this request.
     pub cache_salt: Option<String>,
+    /// Hashes computed in-process by [`crate::Llm::hash_prompt`]. A local
+    /// engine reuses them only if its configuration and the prompt match.
+    pub block_hashes: Option<PromptBlockHashes>,
     /// Optional tracing headers to forward to engine-core and downstream
     /// observability hooks.
     pub trace_headers: Option<BTreeMap<String, String>>,
@@ -65,6 +72,55 @@ pub struct GenerateRequest {
     pub lora_request: Option<LoraRequest>,
 }
 
+/// Prompt hashes tied to the inputs and engine configuration used to compute them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptBlockHashes {
+    hashes: Vec<BlockHash>,
+    config: PrefixHashConfig,
+    token_ids: Vec<u32>,
+    cache_salt: Option<String>,
+    lora: Option<LoraRequest>,
+}
+
+impl PromptBlockHashes {
+    /// Return full-block hashes for prefix matching before submission.
+    pub fn as_slice(&self) -> &[BlockHash] {
+        &self.hashes
+    }
+
+    pub(crate) fn compute(client: &EngineCoreClient, request: &GenerateRequest) -> Option<Self> {
+        if !request.is_token_only() {
+            return None;
+        }
+        let config = client.prefix_hash_config()?.clone();
+        let hashes = client.hash_prompt_tokens(
+            &request.prompt_token_ids,
+            request.cache_salt.as_deref(),
+            request.lora_request.as_ref(),
+        )?;
+        Some(Self {
+            hashes,
+            config,
+            token_ids: request.prompt_token_ids.clone(),
+            cache_salt: request.cache_salt.clone(),
+            lora: request.lora_request.clone(),
+        })
+    }
+
+    fn into_compatible_hashes(
+        self,
+        request: &GenerateRequest,
+        config: Option<&PrefixHashConfig>,
+    ) -> Option<Vec<BlockHash>> {
+        (config == Some(&self.config)
+            && request.is_token_only()
+            && self.token_ids == request.prompt_token_ids
+            && self.cache_salt == request.cache_salt
+            && self.lora == request.lora_request)
+            .then_some(self.hashes)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedGenerateRequest {
     pub engine_request: EngineCoreRequest,
@@ -73,13 +129,25 @@ pub(crate) struct PreparedGenerateRequest {
 }
 
 impl GenerateRequest {
+    fn is_token_only(&self) -> bool {
+        self.mm_features.as_ref().is_none_or(Vec::is_empty)
+    }
+
     /// Validate and lower this request into the raw engine-core request format.
-    pub(crate) fn prepare(self, randomize_request_id: bool) -> Result<PreparedGenerateRequest> {
+    pub(crate) fn prepare(
+        mut self,
+        randomize_request_id: bool,
+        hash_config: Option<&PrefixHashConfig>,
+    ) -> Result<PreparedGenerateRequest> {
         if self.prompt_token_ids.is_empty() {
             return Err(Error::EmptyPromptTokenIds {
                 request_id: self.request_id,
             });
         }
+        let block_hashes = self
+            .block_hashes
+            .take()
+            .and_then(|hashes| hashes.into_compatible_hashes(&self, hash_config));
         let GenerateRequest {
             request_id,
             prompt_token_ids,
@@ -87,6 +155,7 @@ impl GenerateRequest {
             mm_features,
             arrival_time,
             cache_salt,
+            block_hashes: _,
             trace_headers,
             priority,
             data_parallel_rank,
@@ -129,9 +198,7 @@ impl GenerateRequest {
                 reasoning_ended,
                 reasoning_parser_kwargs,
                 abort_immediately: false,
-                // Computed by the engine-core client, which knows the engine's
-                // prefix hash config.
-                block_hashes: None,
+                block_hashes,
             },
         })
     }
@@ -170,12 +237,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde_json::json;
+    use vllm_engine_core_client::protocol::handshake::PrefixHashConfig;
     use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
-    use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+    use vllm_engine_core_client::protocol::lora::LoraRequest;
+    use vllm_engine_core_client::protocol::request::{BlockHash, ReasoningParserKwargs};
     use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
     use vllm_engine_core_client::test_utils::decode_prompt_token_ids;
 
-    use super::GenerateRequest;
+    use super::{GenerateRequest, PromptBlockHashes};
     use crate::error::Error;
 
     fn sample_request() -> GenerateRequest {
@@ -186,6 +255,7 @@ mod tests {
             mm_features: None,
             arrival_time: Some(42.5),
             cache_salt: Some("salt".to_string()),
+            block_hashes: None,
             trace_headers: Some(BTreeMap::from([(
                 "x-trace-id".to_string(),
                 "abc".to_string(),
@@ -219,7 +289,7 @@ mod tests {
 
     #[test]
     fn prepare_builds_engine_core_request() {
-        let prepared = sample_request().prepare(true).unwrap();
+        let prepared = sample_request().prepare(true, None).unwrap();
 
         assert_eq!(&*prepared.prompt_token_ids, &[11, 22, 33]);
 
@@ -263,7 +333,7 @@ mod tests {
         let mut request = sample_request();
         request.prompt_token_ids.clear();
 
-        let error = request.prepare(true).unwrap_err();
+        let error = request.prepare(true, None).unwrap_err();
         assert!(matches!(
             error,
             Error::EmptyPromptTokenIds { request_id } if request_id == "req-1"
@@ -272,7 +342,7 @@ mod tests {
 
     #[test]
     fn prepare_can_preserve_external_request_id() {
-        let prepared = sample_request().prepare(false).unwrap();
+        let prepared = sample_request().prepare(false, None).unwrap();
 
         let request = prepared.engine_request;
         assert_eq!(request.external_req_id.as_deref(), Some("req-1"));
@@ -284,9 +354,67 @@ mod tests {
         let mut request = sample_request();
         request.mm_features = Some(Vec::new());
 
-        let prepared = request.prepare(false).unwrap();
+        let prepared = request.prepare(false, None).unwrap();
 
         assert_eq!(prepared.engine_request.mm_features, Some(Vec::new()));
+    }
+
+    #[test]
+    fn prepare_reuses_hashes_only_for_matching_input_and_config() {
+        let mut request = sample_request();
+        let config = PrefixHashConfig {
+            hash_algo: "sha256_cbor".to_owned(),
+            hash_block_size: 2,
+            none_hash: BlockHash(vec![0; 32]),
+            num_lookahead_tokens: 0,
+        };
+        let hashes = vec![BlockHash(vec![1; 32])];
+        request.block_hashes = Some(PromptBlockHashes {
+            hashes: hashes.clone(),
+            config: config.clone(),
+            token_ids: request.prompt_token_ids.clone(),
+            cache_salt: request.cache_salt.clone(),
+            lora: None,
+        });
+
+        let mismatched_config = PrefixHashConfig {
+            hash_block_size: 4,
+            ..config.clone()
+        };
+        let changed_salt = GenerateRequest {
+            cache_salt: None,
+            ..request.clone()
+        };
+        let changed_tokens = GenerateRequest {
+            prompt_token_ids: vec![11, 33, 22],
+            ..request.clone()
+        };
+        let changed_lora = GenerateRequest {
+            lora_request: Some(LoraRequest {
+                lora_name: "adapter".to_owned(),
+                lora_int_id: 1,
+                lora_path: "adapter-path".to_owned(),
+                base_model_name: None,
+                load_inplace: false,
+                is_3d_lora_weight: false,
+            }),
+            ..request.clone()
+        };
+        for (request, config) in [
+            (request.clone(), None),
+            (request.clone(), Some(&mismatched_config)),
+            (changed_salt, Some(&config)),
+            (changed_tokens, Some(&config)),
+            (changed_lora, Some(&config)),
+        ] {
+            let prepared = request.prepare(false, config).unwrap();
+            assert_eq!(prepared.engine_request.block_hashes, None);
+        }
+
+        // Selecting another rank does not change the hash inputs.
+        request.data_parallel_rank = Some(3);
+        let prepared = request.prepare(false, Some(&config)).unwrap();
+        assert_eq!(prepared.engine_request.block_hashes, Some(hashes));
     }
 
     #[test]
@@ -323,7 +451,7 @@ mod tests {
             let mut request = sample_request();
             request.sampling_params.extra_args = kv_transfer_params
                 .map(|params| [("kv_transfer_params".to_string(), params)].into());
-            let actual = request.prepare(false).unwrap().remote_prefill_cached_tokens();
+            let actual = request.prepare(false, None).unwrap().remote_prefill_cached_tokens();
             assert_eq!(actual, expected, "{name}");
         }
     }
