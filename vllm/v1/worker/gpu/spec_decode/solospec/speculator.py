@@ -18,6 +18,7 @@ the target's graph and replays one FULL CUDA graph per batch size
 """
 
 from collections.abc import Callable
+from difflib import get_close_matches
 from functools import partial
 from typing import Any
 
@@ -46,6 +47,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
+    SoloSpecSettings,
     SoloSpecSpeculatorConfig,
     unmet_requirements,
 )
@@ -95,13 +97,21 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             raise ValueError(
                 f"SoloSpec requires {'; '.join(unmet)}. Adapter: {self.adapter_dir}."
             )
-        if ignored := sorted(self.settings.model_extra or {}):
-            logger.warning(
-                "SoloSpec ignores %s in the adapter's settings: they configure "
-                "draft paths that SoloSpec does not have. MoE layers route each "
-                "draft row as the target routes a token.",
-                ignored,
-            )
+        for key in sorted(self.settings.model_extra or {}):
+            if close := get_close_matches(key, SoloSpecSettings.model_fields, n=1):
+                logger.warning(
+                    "SoloSpec ignores %r in the adapter's settings. It looks like "
+                    "a typo of %r.",
+                    key,
+                    close[0],
+                )
+            else:
+                logger.warning(
+                    "SoloSpec ignores %r in the adapter's settings: it configures "
+                    "a draft path that SoloSpec does not have. MoE layers route "
+                    "each draft row as the target routes a token.",
+                    key,
+                )
         super().__init__(vllm_config, device)
         self.mask_token_id = self.settings.mask_token_id
         self.draft: SoloSpecDraft | None = None
