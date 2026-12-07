@@ -59,6 +59,7 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
@@ -6465,6 +6466,26 @@ def _make_pure_swa_manager(block_size, sliding_window, num_blocks=100, **kwargs)
         hash_block_size=block_size,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eviction", "reset"])
+def test_waiting_prefill_tracks_sliding_window_cache_changes(reset):
+    manager = _make_pure_swa_manager(block_size=16, sliding_window=32, num_blocks=6)
+    estimator = WaitingPrefillEstimator(manager, prefix_replay_tokens=0)
+    prompt = list(range(65))
+    waiting = make_request("waiting", prompt, 16, sha256)
+    writer = make_request("writer", prompt, 16, sha256)
+    assert estimator.num_prefill_tokens(waiting) == 65
+
+    assert manager.allocate_slots(writer, 65) is not None
+    assert estimator.num_prefill_tokens(waiting) == 1
+    manager.free(writer)
+    if reset:
+        assert manager.reset_prefix_cache()
+    else:
+        other = make_request("other", [100] * 65, 16, sha256)
+        assert manager.allocate_slots(other, 65) is not None
+    assert estimator.num_prefill_tokens(waiting) == 65
 
 
 def test_pure_swa_retention_interval_caches_sparse_tails():
