@@ -403,6 +403,18 @@ class RequestSpecDecodeMetrics:
             histogram=[0] * (num_spec_tokens + 1),
         )
 
+    def snapshot(self) -> "RequestSpecDecodeMetrics":
+        """Return an independent copy safe to emit before request completion."""
+        return RequestSpecDecodeMetrics(
+            num_spec_tokens=self.num_spec_tokens,
+            histogram=self.histogram.copy(),
+            num_draft_tokens=self.num_draft_tokens,
+            per_step_accepted=self.per_step_accepted.copy(),
+            per_step_drafted=self.per_step_drafted.copy(),
+            num_verified_tokens=self.num_verified_tokens,
+            per_step_verified=self.per_step_verified.copy(),
+        )
+
     def observe(
         self,
         num_draft_tokens: int,

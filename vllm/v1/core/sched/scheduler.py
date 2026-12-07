@@ -2855,10 +2855,20 @@ class Scheduler(SchedulerInterface):
                         stop_reason=request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
+                        # Frontend stop-string matching can terminate a request
+                        # on an intermediate EngineCoreOutput (finish_reason is
+                        # None), so emit a snapshot when custom stop strings are
+                        # configured (#70291).
                         spec_decode_metrics=(
                             request.spec_decode_metrics
                             if finish_reason is not None
-                            else None
+                            else (
+                                request.spec_decode_metrics.snapshot()
+                                if request.spec_decode_metrics is not None
+                                and request.sampling_params is not None
+                                and request.sampling_params.stop
+                                else None
+                            )
                         ),
                         kv_transfer_params=kv_transfer_params,
                         ec_transfer_params=ec_transfer_params,

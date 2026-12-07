@@ -152,3 +152,66 @@ def test_completion_output_carries_spec_decode_metrics():
     out = _completion_output(spec_decode_metrics=metrics)
     assert out.spec_decode_metrics is metrics
     assert _completion_output().spec_decode_metrics is None
+
+
+def test_snapshot_is_isolated_from_subsequent_observations():
+    # Regression for #70291: intermediate snapshots emitted when custom stop
+    # strings are configured must not be mutated by later verification steps.
+    s = RequestSpecDecodeMetrics.new(num_spec_tokens=3)
+    s.observe(num_draft_tokens=3, num_accepted=2, num_verified_tokens=3, detailed=True)
+    snap = s.snapshot()
+
+    s.observe(num_draft_tokens=3, num_accepted=3, num_verified_tokens=3, detailed=True)
+    assert snap.histogram == [0, 0, 1, 0]
+    assert snap.num_draft_tokens == 3
+    assert snap.num_verified_tokens == 3
+    assert snap.per_step_accepted == [2]
+    assert snap.per_step_drafted == [3]
+    assert snap.per_step_verified == [3]
+    assert s.histogram == [0, 0, 1, 1]
+    assert s.per_step_accepted == [2, 3]
+
+
+def test_scheduler_emits_spec_decode_metrics_for_custom_stop_strings():
+    """Regression for #70291: when custom stop strings are set, non-terminal
+    EngineCoreOutput must carry a spec_decode_metrics snapshot so frontend
+    stop-string termination preserves per-request speculative decoding stats."""
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    scheduler = create_scheduler()
+    scheduler.spec_decode_metrics_level = "detailed"
+    (req_with_stop,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        max_tokens=16,
+        req_ids=["with_stop"],
+    )
+    (req_no_stop,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        max_tokens=16,
+        req_ids=["no_stop"],
+    )
+    req_with_stop.sampling_params.stop = ["STOP"]
+    req_with_stop.spec_decode_metrics = RequestSpecDecodeMetrics.new(num_spec_tokens=3)
+    req_no_stop.spec_decode_metrics = RequestSpecDecodeMetrics.new(num_spec_tokens=3)
+    scheduler.add_request(req_with_stop)
+    scheduler.add_request(req_no_stop)
+
+    sched_out = scheduler.schedule()
+    engine_outputs = scheduler.update_from_output(
+        sched_out,
+        ModelRunnerOutput(
+            req_ids=["with_stop", "no_stop"],
+            sampled_token_ids=[[10], [11]],
+        ),
+    )
+    by_id = {o.request_id: o for o in engine_outputs[0].outputs}
+    assert by_id["with_stop"].finish_reason is None
+    assert by_id["with_stop"].spec_decode_metrics is not None
+    assert (
+        by_id["with_stop"].spec_decode_metrics is not req_with_stop.spec_decode_metrics
+    )
+    assert by_id["no_stop"].finish_reason is None
+    assert by_id["no_stop"].spec_decode_metrics is None
