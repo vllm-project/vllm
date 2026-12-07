@@ -113,6 +113,7 @@ def _check_shape(layer, workspace, rope, device, rows, width):
     combined = torch.empty_like(hidden)
     output = torch.empty((rows, 2048), dtype=BF16, device=device)
     injection = torch.empty((rows, 4), dtype=BF16, device=device)
+    torch.xpu.synchronize(device)
     dist.barrier()
     layer.qsa(
         hidden,
@@ -193,6 +194,9 @@ def _run_rank(rank, rendezvous):
                 mrope_interleaved=True,
             ).to(device)
         ops = torch.ops.qwen4_mono
+        # Load both short QSA variants before coordinating peer launches.
+        resources = ops.kernel_resources(True)
+        assert len(resources) == 4 and resources[0] >= 32, resources
         workspace = torch.empty(ops.workspace_bytes(), dtype=torch.uint8, device=device)
         control = torch.zeros(ops.control_words(), dtype=torch.int32, device=device)
         ipc = region(1, group)
@@ -201,7 +205,10 @@ def _run_rank(rank, rendezvous):
         )
         for rows, width in ((1, 1), (8, 1), (4, 4)):
             _check_shape(layer, workspace, rope, device, rows, width)
-            assert int(ipc.health()[0]) == 0
+            health = int(ipc.health()[0]) & 0xFFFFFFFF
+            assert health == 0, (
+                f"rank {rank}, rows {rows}, width {width}, health=0x{health:08x}"
+            )
     finally:
         group.destroy()
         dist.destroy_process_group()
