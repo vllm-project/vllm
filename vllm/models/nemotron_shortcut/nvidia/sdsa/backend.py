@@ -289,6 +289,7 @@ class SdsaHiSparseMetadataBuilder(SdsaPagesMetadataBuilder):
                 common.seq_lens[num_decodes:],
                 block_size,
                 hisparse_staging_block_capacity(seq_lens_cpu[num_decodes:], block_size),
+                first_request=num_decodes,
             )
         return SdsaHiSparsePagesMetadata(
             num_actual_tokens=common.num_actual_tokens,
@@ -1596,9 +1597,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 host_rows = cache.runtime.host_cache.view(
                     -1, attn_metadata.block_size, cache.runtime.row_width
                 )
-                staged = cache.stage_prefill_rows(
-                    host_rows, plan, attn_metadata.num_decodes
-                ).reshape(-1, cache.runtime.row_width)
+                staged = cache.stage_prefill_rows(host_rows, plan).reshape(-1, cache.runtime.row_width)
                 (prefill_k, prefill_v), prefill_scales = nvfp4_row_views(
                     staged, self.head_size
                 )
@@ -1733,9 +1732,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 host_rows = cache.runtime.host_cache.view(
                     -1, attn_metadata.block_size, cache.runtime.row_width
                 )
-                staged = cache.stage_prefill_rows(
-                    host_rows, plan, attn_metadata.num_decodes
-                ).reshape(-1, 1, 1, 2 * self.head_size)
+                staged = cache.stage_prefill_rows(host_rows, plan).reshape(-1, 1, 1, 2 * self.head_size)
                 if self.fp8_kv:
                     staged = staged.view(torch.float8_e4m3fn)
                 key_cache, value_cache = staged.split(self.head_size, dim=-1)
