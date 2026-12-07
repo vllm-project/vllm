@@ -100,6 +100,7 @@ steps:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark.txt
+      - pytest -s -v tests/watermarking/test_watermarking_e2e.py
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Large Models"
   key: lm-eval-large-models-4xh100
@@ -271,6 +272,12 @@ steps:
   - vllm/models/deepseek_v41/
   autorun_on_main: true
   working_dir: "/vllm-workspace/"
+  # DeepSeek-V4.1-Flash has >50GB safetensors shards, which huggingface_hub
+  # refuses to download via regular HTTP when HF_HUB_DISABLE_XET=1 is set by
+  # the isolated pod controller. Re-enable Xet directly against huggingface.co.
+  env:
+    HF_HUB_DISABLE_XET: "0"
+    HF_ENDPOINT: "https://huggingface.co"
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-pcp.txt
   - pytest -v -s tests/distributed/test_deepseek_v41_multimodal_pcp.py
@@ -370,6 +377,11 @@ steps:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark-dspark-tp2.txt
+      - >-
+        pytest -s -v
+        tests/watermarking/test_compatibility.py
+        tests/watermarking/test_engine_compatibility.py
+        tests/watermarking/test_parallel_compatibility.py
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Spec Decode"
   key: lm-eval-spec-decode-4xb200
@@ -396,6 +408,12 @@ steps:
   - vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
   - vllm/v1/worker/gpu/spec_decode/speculator.py
   working_dir: "/vllm-workspace/"
+  # DeepSeek-V4.1-Flash-NVFP4 has >50GB safetensors shards, which huggingface_hub
+  # refuses to download via regular HTTP when HF_HUB_DISABLE_XET=1 is set by
+  # the isolated pod controller. Re-enable Xet directly against huggingface.co.
+  env:
+    HF_HUB_DISABLE_XET: "0"
+    HF_ENDPOINT: "https://huggingface.co"
   commands:
   - PYTHONPATH=/vllm-workspace pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-spec-decode.txt
   mirror:
