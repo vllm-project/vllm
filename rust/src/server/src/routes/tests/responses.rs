@@ -96,6 +96,25 @@ async fn responses_log_outputs_logs_complete_outputs_and_stream_deltas() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn responses_log_outputs_omits_hidden_reasoning_deltas() {
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        reasoning_then_content_output_specs(),
+        "/v1/responses",
+        json!({"input": "hello", "stream": true, "include_reasoning": false}),
+    )
+    .await;
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 105]
+        INFO message=generated response stream="delta" output="Hi"
+        DEBUG message=generated response details stream="delta" token_ids=[33]
+        INFO message=generated response stream="delta" output="!" finish_reason="length"
+        INFO message=generated response stream="complete" output="Hi!" finish_reason="length""#]]
+    .assert_eq(&logs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn responses_log_outputs_without_deltas_respects_max_log_len() {
     let mut logs = Vec::new();
     for stream in [false, true] {

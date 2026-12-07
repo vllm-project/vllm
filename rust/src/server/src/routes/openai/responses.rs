@@ -32,10 +32,7 @@ use futures::{Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{error, info, trace};
 use tracing_futures::Instrument as _;
-use vllm_chat::{
-    AssistantBlockKind, ChatEvent, ChatEventStream, ChatEventStreamTrait, ChatTokenUsage,
-    FinishReason,
-};
+use vllm_chat::{ChatEvent, ChatEventStream, ChatEventStreamTrait, ChatTokenUsage, FinishReason};
 use vllm_llm::RequestTimestamps;
 
 use self::convert::{build_response, build_usage, prepare_responses_request};
@@ -345,7 +342,7 @@ async fn responses_event_stream(
                 match &event {
                     ChatEvent::BlockDelta { kind, delta, .. } => {
                         if let Some(delta_log) = delta_log.as_mut()
-                            && *kind != AssistantBlockKind::ToolCall
+                            && items.shows_block_delta(*kind)
                         {
                             delta_log.current.push_block_delta(*kind, delta);
                         }
