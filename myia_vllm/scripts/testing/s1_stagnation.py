@@ -65,9 +65,12 @@ SECRET = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|Bearer\s+\S+"
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}")
 SYSTEM = """Tu tries un artefact GitHub (issue ou PR) pour le balayage de stagnation d'une lane d'agents.
-- Trois sorties existent, jamais aucune : "relancer" (une communication d'initiative qui apporte du neuf : un fait, une échéance passée, une demande en forme fermée), "session_deep" (le point est re-scanné en surface à chaque cycle sans progrès : il demande une session dédiée), "pause" (une pause datée, motivée, avec sa condition de reprise : déjà écrite dans le fil, ou à consigner).
-- Un critère qui attend le user vit au registre (dashboard global), jamais dans le corps d'une issue : decision = "registre".
-- Une relance qui recopie un message précédent n'est pas une relance.
+Trois sorties existent, jamais aucune. Choisis par la définition, pas par le ton du fil :
+- "relancer" : la prochaine action est un message que la lane peut envoyer maintenant, sans travail nouveau : un fait, une échéance passée, une demande en forme fermée. C'est la sortie par défaut d'un artefact ouvert sans activité depuis 48 h.
+- "session_deep" : déjà relancé plusieurs fois sans progrès : il demande une session dédiée, avec son périmètre et son livrable. Rare.
+- "pause" : une pause explicite, datée et motivée, portant sa condition de reprise, déjà écrite dans le fil (« on reprend quand X ») ou à consigner. « Attendre de voir » n'est jamais une pause.
+- "registre" : le fil demande une décision au user (arbitrage, GO, oui/non) : la question vit au registre global (dashboard global), jamais dans le corps d'une issue.
+Règle de départage, dans cet ordre : (1) si le fil nomme sa propre condition de reprise (« on reprend quand/dès que X », « bloqué jusqu'à X », une date), réponds "pause" et recopie-la dans resume_when ; (2) plusieurs relances déjà faites sans progrès : "session_deep" ; (3) sinon "relancer". Attendre un tiers n'est pas une pause : chez un mainteneur, la relance est le commentaire qu'on lui doit. Une relance qui recopie un message précédent n'est pas une relance.
 Tous les agents de la flotte publient sous le même compte GitHub : qui parle se lit dans le texte (signature de lane), pas dans le login.
 Réponds avec un seul objet JSON, sans texte autour :
 {"decision": "", "ball": "", "ball_who": "", "evidence_ids": [""], "reason": "", "something_new": "", "resume_when": ""}
