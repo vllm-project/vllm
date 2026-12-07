@@ -14,6 +14,7 @@ from packaging.version import Version
 from PIL import Image as PILImage
 from torch import nn
 from transformers import MiniCPMV4_6Config
+from transformers.image_utils import SizeDict
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -78,6 +79,299 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import is_vit_use_data_parallel
+
+_FAST_PREPROC_ALLOWED_KWARGS = frozenset(
+    {
+        "downsample_mode",
+        "max_slice_nums",
+        "scale_resolution",
+        "patch_size",
+        "slice_mode",
+        "use_image_id",
+        "do_resize",
+        "resample",
+        "do_rescale",
+        "rescale_factor",
+        "do_normalize",
+        "image_mean",
+        "image_std",
+        "do_convert_rgb",
+        "return_tensors",
+    }
+)
+
+
+def _fast_patchify_4d(images: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """Vectorized NaViT patchify: (N, C, H, W) -> (N, C, P, (H//P)*(W//P)*P).
+
+    Bit-exact with ``MiniCPMV4_6ImageProcessor.reshape_by_patch`` without
+    ``F.unfold`` im2col overhead.
+    """
+    n, c, h, w = images.shape
+    gh, gw = h // patch_size, w // patch_size
+    return (
+        images.reshape(n, c, gh, patch_size, gw, patch_size)
+        .permute(0, 1, 3, 2, 4, 5)
+        .reshape(n, c, patch_size, gh * gw * patch_size)
+    )
+
+
+def _can_use_fast_preprocess(
+    image_processor: Any, proc_kwargs: Mapping[str, object]
+) -> bool:
+    if not set(proc_kwargs).issubset(_FAST_PREPROC_ALLOWED_KWARGS):
+        return False
+    if proc_kwargs.get("return_tensors") not in (None, "pt"):
+        return False
+    if not proc_kwargs.get("do_resize", getattr(image_processor, "do_resize", True)):
+        return False
+    required = (
+        "get_sliced_grid",
+        "find_best_resize",
+        "get_refine_size",
+        "resize",
+        "rescale_and_normalize",
+    )
+    return all(hasattr(image_processor, attr) for attr in required)
+
+
+def _try_image_to_rgb_1chw_uint8(image: Any) -> torch.Tensor | None:
+    if isinstance(image, PILImage.Image):
+        if image.mode != "RGB":
+            return None
+        arr = np.array(image, dtype=np.uint8, copy=True)
+        return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+    if isinstance(image, np.ndarray):
+        if image.dtype != np.uint8 or image.ndim != 3:
+            return None
+        if not image.flags.writeable:
+            image = image.copy()
+        if image.shape[-1] == 3:
+            return torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0)
+        if image.shape[0] == 3:
+            return torch.from_numpy(image).unsqueeze(0)
+        return None
+    if (
+        isinstance(image, torch.Tensor)
+        and image.dtype == torch.uint8
+        and image.device.type == "cpu"
+        and image.ndim == 3
+    ):
+        if image.shape[-1] == 3:
+            return image.permute(2, 0, 1).unsqueeze(0)
+        if image.shape[0] == 3:
+            return image.unsqueeze(0)
+    return None
+
+
+def _try_video_to_rgb_nchw_uint8(video: Any) -> torch.Tensor | None:
+    if isinstance(video, np.ndarray):
+        if video.dtype != np.uint8 or video.ndim != 4 or video.shape[0] == 0:
+            return None
+        if not video.flags.writeable:
+            video = video.copy()
+        if video.shape[-1] == 3:
+            return torch.from_numpy(video).permute(0, 3, 1, 2)
+        if video.shape[1] == 3:
+            return torch.from_numpy(video)
+        return None
+    if isinstance(video, torch.Tensor):
+        if (
+            video.dtype != torch.uint8
+            or video.device.type != "cpu"
+            or video.ndim != 4
+            or video.shape[0] == 0
+        ):
+            return None
+        if video.shape[-1] == 3:
+            return video.permute(0, 3, 1, 2)
+        if video.shape[1] == 3:
+            return video
+        return None
+    if isinstance(video, (list, tuple)) and len(video) > 0:
+        first = video[0]
+        if isinstance(first, PILImage.Image):
+            size0 = first.size
+            if not all(
+                isinstance(f, PILImage.Image) and f.mode == "RGB" and f.size == size0
+                for f in video
+            ):
+                return None
+            arrays = [np.asarray(f, dtype=np.uint8) for f in video]
+            return torch.from_numpy(np.stack(arrays, axis=0)).permute(0, 3, 1, 2)
+        if isinstance(first, np.ndarray):
+            shape0 = first.shape
+            if (
+                first.dtype != np.uint8
+                or first.ndim != 3
+                or not all(
+                    isinstance(f, np.ndarray)
+                    and f.dtype == np.uint8
+                    and f.shape == shape0
+                    for f in video
+                )
+            ):
+                return None
+            stacked = np.stack(video, axis=0)
+            if stacked.shape[-1] == 3:
+                return torch.from_numpy(stacked).permute(0, 3, 1, 2)
+            if stacked.shape[1] == 3:
+                return torch.from_numpy(stacked)
+            return None
+        if isinstance(first, torch.Tensor):
+            shape0 = first.shape
+            if (
+                first.dtype != torch.uint8
+                or first.device.type != "cpu"
+                or first.ndim != 3
+                or not all(
+                    isinstance(f, torch.Tensor)
+                    and f.dtype == torch.uint8
+                    and f.device.type == "cpu"
+                    and f.shape == shape0
+                    for f in video
+                )
+            ):
+                return None
+            stacked = torch.stack(list(video), dim=0)
+            if stacked.shape[-1] == 3:
+                return stacked.permute(0, 3, 1, 2)
+            if stacked.shape[1] == 3:
+                return stacked
+            return None
+    return None
+
+
+def _fast_preprocess_uniform_frames(
+    frames_nchw: torch.Tensor,
+    image_processor: Any,
+    proc_kwargs: Mapping[str, object],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized 4D preprocessing for uniform RGB uint8 frames/images.
+
+    Matches ``MiniCPMV4_6ImageProcessor`` bit-for-bit while batching resize,
+    rescale/normalize, and zero-im2col patchification across all ``N`` frames
+    and packing directly into ``(total_slices, C, P, l_max)``.
+    """
+    n, c, h, w = frames_nchw.shape
+    patch_size = int(proc_kwargs.get("patch_size", image_processor.patch_size))
+    scale_resolution = int(
+        proc_kwargs.get("scale_resolution", image_processor.scale_resolution)
+    )
+    max_slice_nums = int(
+        proc_kwargs.get("max_slice_nums", image_processor.max_slice_nums)
+    )
+    slice_mode = bool(proc_kwargs.get("slice_mode", image_processor.slice_mode))
+    downsample_mode = str(
+        proc_kwargs.get("downsample_mode", image_processor.downsample_mode)
+    )
+    resample = proc_kwargs.get("resample", image_processor.resample)
+    do_rescale = bool(proc_kwargs.get("do_rescale", image_processor.do_rescale))
+    rescale_factor = float(
+        proc_kwargs.get("rescale_factor", image_processor.rescale_factor)
+    )
+    do_normalize = bool(proc_kwargs.get("do_normalize", image_processor.do_normalize))
+    image_mean = proc_kwargs.get("image_mean", image_processor.image_mean)
+    image_std = proc_kwargs.get("image_std", image_processor.image_std)
+
+    best_grid = (
+        image_processor.get_sliced_grid((h, w), max_slice_nums, scale_resolution)
+        if slice_mode
+        else None
+    )
+    source_h, source_w = image_processor.find_best_resize(
+        (h, w),
+        scale_resolution,
+        patch_size,
+        downsample_mode=downsample_mode,
+        allow_upscale=(best_grid is None),
+    )
+
+    # For a single upscaled image, torchvision's 3D NCHW resize avoids
+    # channels-last upscale overhead on CPU.
+    src_in = (
+        frames_nchw[0] if (n == 1 and source_h * source_w >= h * w) else frames_nchw
+    )
+    source = image_processor.resize(
+        src_in,
+        size=SizeDict(height=source_h, width=source_w),
+        resample=resample,
+    )
+    if source.ndim == 3:
+        source = source.unsqueeze(0)
+    source = image_processor.rescale_and_normalize(
+        source.float(),
+        do_rescale,
+        rescale_factor,
+        do_normalize,
+        image_mean,
+        image_std,
+    )
+    source_pv = _fast_patchify_4d(source, patch_size)
+    source_ts = [source_h // patch_size, source_w // patch_size]
+
+    if best_grid is None:
+        tgt_sizes = torch.tensor([source_ts] * n, dtype=torch.long)
+        return source_pv, tgt_sizes
+
+    grid_y, grid_x = best_grid
+    n_tiles = grid_y * grid_x
+    refine_h, refine_w = image_processor.get_refine_size(
+        (h, w),
+        best_grid,
+        scale_resolution,
+        patch_size,
+        downsample_mode=downsample_mode,
+        allow_upscale=True,
+    )
+    ref_in = (
+        frames_nchw[0] if (n == 1 and refine_h * refine_w >= h * w) else frames_nchw
+    )
+    refine = image_processor.resize(
+        ref_in,
+        size=SizeDict(height=refine_h, width=refine_w),
+        resample=resample,
+    )
+    if refine.ndim == 3:
+        refine = refine.unsqueeze(0)
+    refine = image_processor.rescale_and_normalize(
+        refine.float(),
+        do_rescale,
+        rescale_factor,
+        do_normalize,
+        image_mean,
+        image_std,
+    )
+    ph, pw = refine_h // grid_y, refine_w // grid_x
+    tiles = (
+        refine.reshape(n, c, grid_y, ph, grid_x, pw)
+        .permute(0, 2, 4, 1, 3, 5)
+        .reshape(n * n_tiles, c, ph, pw)
+    )
+    tiles_pv = _fast_patchify_4d(tiles, patch_size).reshape(
+        n, n_tiles, c, patch_size, -1
+    )
+    tile_ts = [ph // patch_size, pw // patch_size]
+
+    l_src = source_pv.shape[-1]
+    l_tile = tiles_pv.shape[-1]
+    l_max = max(l_src, l_tile)
+    out = torch.zeros(
+        n,
+        1 + n_tiles,
+        c,
+        patch_size,
+        l_max,
+        dtype=source_pv.dtype,
+        device=source_pv.device,
+    )
+    out[:, 0, :, :, :l_src] = source_pv
+    out[:, 1:, :, :, :l_tile] = tiles_pv
+    out = out.reshape(n * (1 + n_tiles), c, patch_size, l_max)
+
+    per_frame_ts = [source_ts] + [tile_ts] * n_tiles
+    tgt_sizes = torch.tensor(per_frame_ts * n, dtype=torch.long)
+    return out, tgt_sizes
 
 
 def _minicpmv4_6_field_config(hf_inputs: Mapping[str, torch.Tensor]):
@@ -375,8 +669,19 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
             image_proc_kwargs["max_slice_nums"] = image_max_slice
         per_image_pixel_values: list[torch.Tensor] = []
         per_image_tgt_sizes: list[torch.Tensor] = []
+        can_fast = _can_use_fast_preprocess(image_processor, image_proc_kwargs)
         for image_idx, image in enumerate(parsed_images):
             _check_aspect_ratio(parsed_images.get_image_size(image_idx), "image")
+            if can_fast:
+                img_1chw = _try_image_to_rgb_1chw_uint8(image)
+                if img_1chw is not None:
+                    out, ts_long = _fast_preprocess_uniform_frames(
+                        img_1chw, image_processor, image_proc_kwargs
+                    )
+                    per_image_pixel_values.append(out)
+                    per_image_tgt_sizes.append(ts_long)
+                    continue
+
             ip_out = image_processor([image], **image_proc_kwargs)
             pv = ip_out["pixel_values"]  # (1, C, P, sum_W)
             ts = ip_out["target_sizes"]  # (n_slices, 2)
@@ -450,9 +755,28 @@ class MiniCPMV4_6MultiModalProcessor(MiniCPMVMultiModalProcessor):
         per_video_pixel_values: list[torch.Tensor] = []
         per_video_tgt_sizes: list[torch.Tensor] = []
         per_video_image_sizes: list[torch.Tensor] = []
+        can_fast = _can_use_fast_preprocess(image_processor, video_mm_kwargs)
 
         for video in parsed_videos:
-            # video is iterable of frames (PIL Image or numpy array).
+            # Fast 4D vectorized path for uniform RGB uint8 video frames.
+            if can_fast:
+                frames_nchw = _try_video_to_rgb_nchw_uint8(video)
+                if frames_nchw is not None:
+                    num_frames, _c, h, w = frames_nchw.shape
+                    _check_aspect_ratio(ImageSize(w, h), "video")
+                    out, ts_all = _fast_preprocess_uniform_frames(
+                        frames_nchw, image_processor, video_mm_kwargs
+                    )
+                    per_video_pixel_values.append(out)
+                    per_video_tgt_sizes.append(ts_all)
+                    per_video_image_sizes.append(
+                        torch.tensor([[w, h]], dtype=torch.long, device="cpu")
+                        .expand(num_frames, 2)
+                        .clone()
+                    )
+                    continue
+
+            # Fallback: video with heterogeneous frame sizes/types/kwargs.
             all_slices: list[torch.Tensor] = []
             ts_list: list[torch.Tensor] = []
             frame_sizes: list[torch.Tensor] = []

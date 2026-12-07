@@ -348,3 +348,134 @@ def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
 
     assert len(outputs) == 1
     assert len(outputs[0].outputs[0].token_ids) > 0
+
+
+@pytest.mark.parametrize("shape", [(1, 3, 28, 42), (4, 3, 448, 448), (2, 3, 224, 336)])
+@pytest.mark.parametrize("patch_size", [14, 7])
+def test_fast_patchify_4d_matches_reshape_by_patch(
+    shape: tuple[int, int, int, int], patch_size: int
+):
+    from transformers import MiniCPMV4_6ImageProcessor
+
+    from vllm.model_executor.models.minicpmv4_6 import _fast_patchify_4d
+
+    torch.manual_seed(0)
+    x = torch.randn(*shape)
+    ip = MiniCPMV4_6ImageProcessor()
+    got = _fast_patchify_4d(x, patch_size)
+    ref = torch.stack([ip.reshape_by_patch(img, patch_size) for img in x], dim=0)
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("max_slice_nums", [1, 9])
+@pytest.mark.parametrize("downsample_mode", ["16x", "4x"])
+def test_fast_preprocess_video_bit_exact_with_image_processor(
+    max_slice_nums: int, downsample_mode: str
+):
+    import numpy as np
+    from transformers import MiniCPMV4_6ImageProcessor
+
+    from vllm.model_executor.models.minicpmv4_6 import (
+        _can_use_fast_preprocess,
+        _fast_preprocess_uniform_frames,
+        _try_video_to_rgb_nchw_uint8,
+    )
+
+    ip = MiniCPMV4_6ImageProcessor()
+    rng = np.random.default_rng(123)
+    video = rng.integers(0, 256, size=(4, 480, 640, 3), dtype=np.uint8)
+    proc_kwargs = {
+        "max_slice_nums": max_slice_nums,
+        "downsample_mode": downsample_mode,
+    }
+    assert _can_use_fast_preprocess(ip, proc_kwargs)
+
+    frames_nchw = _try_video_to_rgb_nchw_uint8(video)
+    assert frames_nchw is not None
+    got_pv, got_ts = _fast_preprocess_uniform_frames(frames_nchw, ip, proc_kwargs)
+
+    # Stock per-frame reference
+    all_slices = []
+    ts_list = []
+    for frame in video:
+        ip_out = ip([frame], **proc_kwargs)
+        pv = ip_out["pixel_values"].squeeze(0)
+        ts = ip_out["target_sizes"].to(torch.long)
+        widths = (ts[:, 0] * ts[:, 1] * ip.patch_size).tolist()
+        all_slices.extend(torch.split(pv, widths, dim=-1))
+        ts_list.append(ts)
+    l_max = max(s.shape[-1] for s in all_slices)
+    ref_pv = torch.zeros(
+        len(all_slices),
+        all_slices[0].shape[0],
+        all_slices[0].shape[1],
+        l_max,
+        dtype=all_slices[0].dtype,
+    )
+    for i, s in enumerate(all_slices):
+        ref_pv[i, :, :, : s.shape[-1]] = s
+    ref_ts = torch.cat(ts_list, dim=0)
+
+    assert torch.equal(got_ts, ref_ts)
+    assert torch.equal(got_pv, ref_pv)
+
+
+@pytest.mark.parametrize("size", [(224, 224), (1200, 600), (640, 480)])
+def test_fast_preprocess_pil_image_bit_exact_with_image_processor(
+    size: tuple[int, int],
+):
+    import numpy as np
+    from PIL import Image
+    from transformers import MiniCPMV4_6ImageProcessor
+
+    from vllm.model_executor.models.minicpmv4_6 import (
+        _fast_preprocess_uniform_frames,
+        _try_image_to_rgb_1chw_uint8,
+    )
+
+    ip = MiniCPMV4_6ImageProcessor()
+    rng = np.random.default_rng(7)
+    arr = rng.integers(0, 256, size=(size[1], size[0], 3), dtype=np.uint8)
+    pil_img = Image.fromarray(arr, mode="RGB")
+    proc_kwargs = {"downsample_mode": "16x", "max_slice_nums": 9}
+
+    img_1chw = _try_image_to_rgb_1chw_uint8(pil_img)
+    assert img_1chw is not None
+    got_pv, got_ts = _fast_preprocess_uniform_frames(img_1chw, ip, proc_kwargs)
+
+    ip_out = ip([pil_img], **proc_kwargs)
+    pv = ip_out["pixel_values"].squeeze(0)
+    ref_ts = ip_out["target_sizes"].to(torch.long)
+    widths = (ref_ts[:, 0] * ref_ts[:, 1] * ip.patch_size).tolist()
+    slices = torch.split(pv, widths, dim=-1)
+    l_max = max(s.shape[-1] for s in slices)
+    ref_pv = torch.zeros(len(slices), pv.shape[0], pv.shape[1], l_max, dtype=pv.dtype)
+    for i, s in enumerate(slices):
+        ref_pv[i, :, :, : s.shape[-1]] = s
+
+    assert torch.equal(got_ts, ref_ts)
+    assert torch.equal(got_pv, ref_pv)
+
+
+def test_fast_preprocess_guards_fallback_safely():
+    from PIL import Image
+    from transformers import MiniCPMV4_6ImageProcessor
+
+    from vllm.model_executor.models.minicpmv4_6 import (
+        _can_use_fast_preprocess,
+        _try_image_to_rgb_1chw_uint8,
+        _try_video_to_rgb_nchw_uint8,
+    )
+
+    ip = MiniCPMV4_6ImageProcessor()
+    assert not _can_use_fast_preprocess(ip, {"do_resize": False})
+    assert not _can_use_fast_preprocess(ip, {"return_tensors": "np"})
+    assert not _can_use_fast_preprocess(ip, {"unknown_kwarg": 1})
+
+    # Mixed frame sizes must fall back to the per-frame path.
+    mixed = [Image.new("RGB", (320, 240)), Image.new("RGB", (640, 480))]
+    assert _try_video_to_rgb_nchw_uint8(mixed) is None
+    # Non-RGB PIL inputs fall back so HF's exact convert_to_rgb handles alpha.
+    rgba_img = Image.new("RGBA", (320, 240))
+    assert _try_image_to_rgb_1chw_uint8(rgba_img) is None
+    assert _try_video_to_rgb_nchw_uint8([rgba_img]) is None
