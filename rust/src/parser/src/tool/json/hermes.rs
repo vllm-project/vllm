@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::DecodedText;
 use xgrammar_structural_tag::format::Format;
 
 use super::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
 use crate::output_grammar::{self, OutputGrammarContext};
-use crate::tool::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{
+    Result, StructuralTagBuilder, Tool, ToolParser, ToolParserContext, ToolParserOutput,
+};
 
 const HERMES_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     parser_name: "Hermes",
@@ -43,16 +45,13 @@ impl HermesToolParser {
             inner: JsonToolCallParser::new(HERMES_CONFIG),
         }
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for HermesToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
         Some(xgrammar_structural_tag::Model::Hermes.builder())
     }
@@ -62,7 +61,7 @@ impl ToolParser for HermesToolParser {
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<Format>> {
         let format =
-            output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx)?;
+            output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx, false)?;
         Ok(format.map(with_template_call_separators))
     }
 
@@ -261,8 +260,7 @@ mod tests {
 
         let error = parser.finish().unwrap_err();
 
-        expect!["tool parser parsing failed: incomplete Hermes tool call"]
-            .assert_eq(&error.to_report_string());
+        expect!["incomplete Hermes tool call"].assert_eq(&error.to_report_string());
     }
 
     #[test]

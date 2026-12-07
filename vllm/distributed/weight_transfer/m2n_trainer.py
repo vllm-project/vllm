@@ -33,6 +33,8 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NParamMeta,
     M2NWireParam,
     Placements,
+    agree_destination_placements,
+    candidate_placements,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_runtime_ready_agreement,
@@ -41,16 +43,13 @@ from vllm.distributed.weight_transfer.m2n_common import (
     create_m2n_communicator,
     expected_local_shape,
     import_m2n,
+    m2n_param_meta,
     prepare_m2n_local_runtime,
-    publish_destination_placements,
     resolve_layout,
     source_plan_digest,
     to_mesh,
     to_placements,
-    validate_local_buffer,
-    validate_transfer_plan,
 )
-from vllm.distributed.weight_transfer.m2n_source import M2NWeightSource
 from vllm.distributed.weight_transfer.nccl_common import (
     decode_nccl_unique_id,
     stateless_init_metadata_group,
@@ -82,14 +81,8 @@ class M2NTrainerInitInfo(TrainerInitInfo):
     """Trainer ranks + all inference workers."""
     num_trainer_ranks: int = 1
     dst_mesh_dims: tuple[int, int] | None = None
-    """How the inference ranks are laid out: axis 0 replicates and axis 1
-    shards. The trainer declares it so both sides describe the destination
-    identically; defaults to a flat `(num_workers, 1)`, which is all a
-    replicated destination needs.
-
-    Destination meshes remain common to every parameter; per-parameter
-    destination meshes are intentionally future work.
-    """
+    """Inference mesh (axis 0 replicates, axis 1 shards), common to every
+    parameter; defaults to `(num_workers, 1)`."""
     nccl_unique_id_b64: str | None = field(default=None, repr=False)
     """Optional UID for the NCCL data plane; TCP remains the metadata plane."""
     max_cta: int | None = None
@@ -159,7 +152,9 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
     """Trainer-side engine: sends every rank's local shard, once per parameter.
 
     Called on every trainer rank. All ranks join the communicator and run every
-    reshard; only rank 0 touches the control plane.
+    reshard; only rank 0 touches the control plane. The source's `iter_local()`
+    supplies the shards and its metadata the layouts; every parameter must be
+    owned by all trainer ranks, in rank order.
     """
 
     init_info_cls = M2NTrainerInitInfo
@@ -168,11 +163,12 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self,
         *,
         client: VLLMWeightSyncClient,
-        source: M2NWeightSource,
+        source: WeightSource,
         is_sender: bool,
+        rank: int = 0,
     ) -> None:
         """Hold the client and source; `trainer_init` fills in the group."""
-        super().__init__(client=client, source=source, is_sender=is_sender)
+        super().__init__(client=client, source=source, is_sender=is_sender, rank=rank)
         self.group: Any = None
         self._m2n: Any = None
         self._handle: Any = None
@@ -180,7 +176,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._wire_params: list[M2NWireParam] = []
         self._source_digest = ""
         self._dst_mesh: M2NMesh | None = None
-        self._dst_placements: list[Placements | None] = []
+        self._dst_placements: list[Placements | None] | None = None
         self._metadata_group: StatelessProcessGroup | None = None
         self._num_trainer_ranks = 0
 
@@ -192,38 +188,43 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> Self:
-        """Build the engine and rendezvous with the inference side.
-
-        Runs on *every* trainer rank. Rank 0 additionally ships the transfer
-        plan to the workers and drives the control plane; the other ranks only
-        build local state and join the communicator. Every rank participates
-        in every reshard and sends its local shard.
-
-        Build a local validation envelope, start the worker RPC without
-        waiting, join the metadata rendezvous, and require unanimous source,
-        data-plane, and runtime readiness before constructing NCCL.
-        """
+        """Build the engine on every trainer rank, rendezvous with the workers,
+        and run the initial sync that agrees destination placements. Rank 0 also
+        drives the worker control plane."""
+        if source is None:
+            raise ValueError(
+                "nccl_m2n trainer weight transfer requires a WeightSource."
+            )
         engine = cls(
             client=client,
-            source=cast(M2NWeightSource, source),
+            source=source,
             is_sender=init_info.is_sender,
+            rank=init_info.rank,
         )
         engine._initialize(init_info, source)
+        try:
+            engine.send_weights()
+        except BaseException:
+            try:
+                engine.shutdown()
+            except BaseException:
+                logger.exception("failed to clean up nccl_m2n after initial sync")
+            raise
         return engine
 
     def _initialize(
         self,
         init_info: M2NTrainerInitInfo,
-        source: WeightSource | None,
+        source: WeightSource,
     ) -> None:
         """Run source validation, metadata agreement, and NCCL rendezvous."""
         self._num_trainer_ranks = init_info.num_trainer_ranks
         local_source_error: str | None = None
         try:
-            if not isinstance(source, M2NWeightSource):
+            if not source.implements_iter_local():
                 raise TypeError(
-                    "nccl_m2n needs per-parameter layouts, so its source must "
-                    f"be an M2NWeightSource; got {type(source).__name__}"
+                    "nccl_m2n sends each rank's local shard, but "
+                    f"{type(source).__name__} does not implement iter_local()"
                 )
             self._m2n = import_m2n()
             self._prepare_source_plan(source, init_info.num_trainer_ranks)
@@ -266,8 +267,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 local_error=local_source_error,
             )
 
-            # Retain the common destination mesh and the merged NCCL publication
-            # of per-parameter placements.
             self._dst_mesh = M2NMesh(
                 init_info.destination_mesh_dims, init_info.num_trainer_ranks
             )
@@ -295,28 +294,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             check_runtime_ready_agreement(metadata_group, runtime_error)
             assert nccl is not None and device is not None and handle is not None
             group = create_m2n_communicator(nccl, metadata_group, unique_id_bytes)
-            destination_placements = self._receive_destination_plan(
-                group,
-                init_info.num_trainer_ranks,
-                torch.device("cuda", device),
-            )
-
-            complete_plan_error: str | None = None
-            try:
-                assert self._dst_mesh is not None
-                validate_transfer_plan(
-                    self._metas, self._dst_mesh, destination_placements
-                )
-            except Exception as exc:
-                complete_plan_error = f"{type(exc).__name__}: {exc}"
-            assert self._dst_mesh is not None
-            check_complete_plan_agreement(
-                metadata_group,
-                plan_digest,
-                self._dst_mesh,
-                destination_placements,
-                complete_plan_error,
-            )
 
             if init_future is not None:
                 init_future.result()
@@ -355,24 +332,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._metadata_group = metadata_group
         self._handle = handle
         self.group = group
-        self._dst_placements = destination_placements
-
-    def _receive_destination_plan(
-        self, group: Any, first_worker_rank: int, device: torch.device
-    ) -> list[Placements | None]:
-        """Receive the inference-side per-parameter placements."""
-        # The first inference worker publishes one placement per parameter.
-        # Every trainer rank receives the complete plan in this single,
-        # initialization-time broadcast.
-        placements = publish_destination_placements(
-            group,
-            device,
-            torch.cuda.current_stream(),
-            first_worker_rank,
-            None,
-            len(self._metas),
-        )
-        return placements
 
     def _worker_init_info(self, init_info: M2NTrainerInitInfo) -> dict[str, Any]:
         """Handshake payload: rendezvous, both meshes, and the transfer plan."""
@@ -391,17 +350,14 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         return {key: value for key, value in payload.items() if value is not None}
 
     def _prepare_source_plan(
-        self, source: M2NWeightSource, num_trainer_ranks: int
+        self, source: WeightSource, num_trainer_ranks: int
     ) -> None:
         """Build and validate this rank's immutable source plan."""
-        self._metas = source.metadata()
+        self._metas = [
+            m2n_param_meta(meta, num_trainer_ranks) for meta in source.metadata
+        ]
         names: set[str] = set()
         for meta in self._metas:
-            if not isinstance(meta, M2NParamMeta):
-                raise TypeError(
-                    "nccl_m2n source metadata must contain M2NParamMeta "
-                    f"entries, got {type(meta).__name__}"
-                )
             if meta.name in names:
                 raise ValueError(
                     "nccl_m2n source metadata contains duplicate parameter "
@@ -409,18 +365,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 )
             names.add(meta.name)
             check_transferable(meta.name, meta.dtype, meta.shape)
-            layout = meta.source_layout
-            if layout.mesh.start_rank != 0:
-                raise ValueError(
-                    f"parameter '{meta.name}' source mesh must start at rank 0, "
-                    f"got {layout.mesh.start_rank}"
-                )
-            if layout.mesh.size != num_trainer_ranks:
-                raise ValueError(
-                    f"parameter '{meta.name}' source mesh covers "
-                    f"{layout.mesh.size} ranks, but there are "
-                    f"{num_trainer_ranks} trainer ranks"
-                )
             expected_local_shape(meta)
         self._wire_params = [
             M2NWireParam(
@@ -524,11 +468,28 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 "nccl_m2n worker update failed on trainer rank zero: " + error
             )
 
+    def _agree_destination_plan(self) -> list[Placements | None]:
+        """Join the workers' first-update placement and complete-plan agreement."""
+        assert self._metadata_group is not None and self._dst_mesh is not None
+        candidates = [
+            candidate_placements(meta, self._dst_mesh) for meta in self._metas
+        ]
+        placements = agree_destination_placements(
+            self._metadata_group, self._metas, self._dst_mesh, candidates
+        )
+        check_complete_plan_agreement(
+            self._metadata_group, self._source_digest, self._dst_mesh, placements
+        )
+        return placements
+
     def _send(self) -> None:
         """Reshard each local shard into its worker-planned destination."""
         assert self.group is not None
         assert self._dst_mesh is not None
         assert self.source is not None
+        if self._dst_placements is None:
+            self._dst_placements = self._agree_destination_plan()
+        planned = self._dst_placements
         m2n = self._m2n
         stream = torch.cuda.current_stream()
 
@@ -536,36 +497,33 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         # Optimizer work may have used another CUDA stream. Make prior writes
         # visible before a provider materializes current-stream local shards.
         torch.accelerator.synchronize(device_index)
-        inflight_buffers: list[Any] = []
         sent = 0
-        for index, (name, buffer) in enumerate(self.source):
-            if index >= len(self._metas):
+        for name, shard in self.source.iter_local():
+            if sent >= len(self._metas):
                 raise RuntimeError(
-                    "weight source yielded more parameters than metadata() "
+                    "weight source yielded more parameters than metadata "
                     f"declared (first extra parameter: '{name}')"
                 )
-            meta = self._metas[index]
+            meta = self._metas[sent]
             if name != meta.name:
                 raise RuntimeError(
-                    f"weight source yielded '{name}' at position {index}, but "
+                    f"weight source yielded '{name}' at position {sent}, but "
                     f"its metadata declared '{meta.name}'; the source must "
                     "iterate in a stable order"
                 )
-            validate_local_buffer(m2n, meta, buffer)
+            local_shape = expected_local_shape(meta)
+            if shard.dtype != meta.dtype or tuple(shard.shape) != local_shape:
+                raise ValueError(
+                    f"parameter '{name}' source returned {shard.dtype} "
+                    f"{tuple(shard.shape)}, but its layout implies {meta.dtype} "
+                    f"{local_shape}"
+                )
             src_mesh, src_placements = resolve_layout(
                 meta.source_layout.mesh, meta.source_layout.placements
             )
-            dst_mesh, dst_placements = resolve_layout(
-                self._dst_mesh, self._dst_placements[index]
-            )
-            raw_pointer_args = {}
-            if isinstance(buffer, int):
-                raw_pointer_args = {
-                    "src_local_shape": expected_local_shape(meta),
-                    "src_dtype": meta.dtype,
-                }
+            dst_mesh, dst_placements = resolve_layout(self._dst_mesh, planned[sent])
             m2n.reshard(
-                buffer,
+                shard,
                 None,
                 self.group,
                 stream,
@@ -574,22 +532,15 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 dst_mesh=to_mesh(m2n, dst_mesh),
                 dst_placements=to_placements(m2n, dst_placements),
                 handle=self._handle,
-                **raw_pointer_args,
             )
-            # Let allocator-aware buffers recycle storage in stream order.
-            # Other object owners must stay alive until the final synchronize;
-            # raw-pointer lifetime remains the source's responsibility.
-            record_stream = getattr(buffer, "record_stream", None)
-            if callable(record_stream):
-                record_stream(stream)
-            elif not isinstance(buffer, int):
-                inflight_buffers.append(buffer)
+            # Let the allocator recycle the shard's storage in stream order.
+            shard.record_stream(stream)
             sent += 1
 
         if sent != len(self._metas):
             missing = self._metas[sent].name
             raise RuntimeError(
-                f"weight source yielded {sent} parameters, but metadata() "
+                f"weight source yielded {sent} parameters, but metadata "
                 f"declared {len(self._metas)} (first missing: '{missing}')"
             )
 
@@ -603,7 +554,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         handle, self._handle = self._handle, None
         group, self.group = self.group, None
         self._metadata_group = None
-        self._dst_placements = []
+        self._dst_placements = None
         self._dst_mesh = None
         self._m2n = None
 
