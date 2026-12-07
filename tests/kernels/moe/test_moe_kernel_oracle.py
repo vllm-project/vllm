@@ -10,9 +10,7 @@ No MoE kernel is launched and nothing is platform specific: kernel probing and
 prepare/finalize construction are stubbed out.
 """
 
-import os
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -20,15 +18,9 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
-from tests.quantization.utils import quant_config_args
-from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
-from vllm.config.model import ModelConfig
-from vllm.config.quantization import (
-    QuantizationConfigArgs,
-    QuantSpec,
-    layer_target_spec_scope,
-)
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
@@ -46,9 +38,6 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
 )
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
     Rdna3Int4Int8Experts,
-)
-from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-    aiter_mxfp4_q_dtype_a,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
@@ -83,10 +72,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     Mxfp4MoEKernelOracle,
-    _filter_by_activation,
-    _runs_activation,
     make_mxfp4_moe_kernel,
-    select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     _BACKEND_NAME_MAP,
@@ -130,8 +116,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
     kMxfp4Dynamic,
-    kMxfp4Static,
-    kMxfp8Dynamic,
     kNvfp4Dynamic,
     kNvfp4Static,
 )
@@ -1032,202 +1016,6 @@ def test_humming_moe_executed_activation_follows_conversion(monkeypatch):
     assert executed(kFp8Static128BlockSym, kFp8Dynamic128Sym) is None
 
 
-_FP8 = current_platform.fp8_dtype()
-_MXFP8_MOE = {"moe": {"weight": "mxfp4", "activation": "mxfp8"}}
-_NULL_MOE = {"moe": {"weight": "mxfp4", "activation": None}}
-_UNSET_MOE = {"moe": "mxfp4"}
-_TARGETS = {"targets": {"re:.*experts": "mxfp4"}}
-_SILU = MoEActivation.SILU
-_SWIGLUOAI = MoEActivation.SWIGLUOAI
-
-
-def _aiter_on_gfx950() -> bool:
-    if not is_aiter_found_and_supported():
-        return False
-    from vllm.platforms.rocm import on_gfx950
-
-    return on_gfx950()
-
-
-@pytest.mark.skipif(
-    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
-)
-@pytest.mark.parametrize(
-    "config, layer_spec, strict, model_type, activation, expected",
-    [
-        # From `quantization_config.moe`: MXFP8 -> fp8, null -> bf16.
-        pytest.param(_MXFP8_MOE, None, "0", None, _SILU, _FP8, id="mxfp8"),
-        pytest.param(_NULL_MOE, None, "0", None, _SILU, torch.bfloat16, id="null"),
-        pytest.param(_MXFP8_MOE, None, "1", None, _SILU, _FP8, id="mxfp8-strict"),
-        # Without a request, the model's default activation: MXFP8, except
-        # AITER's own policy for gpt-oss, unless strict mode adds none.
-        pytest.param(_UNSET_MOE, None, "0", None, _SILU, _FP8, id="unset"),
-        pytest.param({}, None, "0", "gpt_oss", _SWIGLUOAI, None, id="unset-gpt-oss"),
-        pytest.param(
-            _UNSET_MOE,
-            None,
-            "0",
-            "gpt_oss",
-            _SWIGLUOAI,
-            _FP8,
-            id="unset-online-gpt-oss",
-        ),
-        pytest.param(
-            {}, None, "1", "gpt_oss", _SWIGLUOAI, torch.bfloat16, id="unset-strict"
-        ),
-        # The layer's `targets` spec wins over the global `quantization_config.moe`,
-        # which a `targets` config leaves unset.
-        pytest.param(
-            _TARGETS,
-            QuantSpec(weight=kMxfp4Static, activation=kMxfp8Dynamic),
-            "0",
-            None,
-            _SILU,
-            _FP8,
-            id="layer-mxfp8",
-        ),
-        pytest.param(
-            {},
-            QuantSpec(activation=None),
-            "0",
-            "gpt_oss",
-            _SWIGLUOAI,
-            torch.bfloat16,
-            id="layer-null-gpt-oss",
-        ),
-        # SiTUv2 selects its dtype from AITER_SITUV2_*.
-        pytest.param(_NULL_MOE, None, "0", None, MoEActivation.SITU, None, id="situ"),
-    ],
-)
-@pytest.mark.skip_global_cleanup
-def test_aiter_mxfp4_q_dtype_a_follows_the_layer_request(
-    config,
-    layer_spec,
-    strict,
-    model_type,
-    activation,
-    expected,
-    default_vllm_config,
-    monkeypatch,
-) -> None:
-    """Interleaved AITER MXFP4 MoE runs with the layer's requested activation, at
-    any token count: BF16 for `activation: null`, MXFP8 for `mxfp8`."""
-    default_vllm_config.model_config = ModelConfig()
-    default_vllm_config.model_config.quantization_config = quant_config_args(**config)
-    if model_type is not None:
-        monkeypatch.setattr(
-            default_vllm_config.model_config.hf_config, "model_type", model_type
-        )
-    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", strict)
-    moe_config = make_dummy_moe_config(activation=activation)
-    with layer_target_spec_scope(layer_spec):
-        assert aiter_mxfp4_q_dtype_a(moe_config) == expected
-
-
-# layout -> (activation keys it executes, on gfx950, SiTUv2 mode, DSv4 A4W4)
-_AITER_LAYOUTS: dict[str, tuple[set[Any], bool, str, bool]] = {
-    "interleaved": ({None, kMxfp8Dynamic}, True, "auto", False),
-    "interleaved-off-gfx950": ({None}, False, "auto", False),
-    "dsv4-a4w4": ({kMxfp4Dynamic}, True, "auto", True),
-    "situ-a4w4": ({kMxfp4Dynamic}, True, "a4w4", False),
-    "situ-a8w4": ({kMxfp8Dynamic}, True, "a8w4", False),
-    "situ-a16w4": ({None}, True, "a16w4", False),
-}
-
-
-@pytest.mark.skipif(
-    not is_aiter_found_and_supported(), reason="Requires supported ROCm AITER"
-)
-@pytest.mark.parametrize("layout", list(_AITER_LAYOUTS))
-@pytest.mark.parametrize("requested_key", [None, kMxfp4Dynamic, kMxfp8Dynamic])
-@pytest.mark.parametrize("strict", ["0", "1"])
-@pytest.mark.skip_global_cleanup
-def test_aiter_activation_matching_uses_the_layer_layout(
-    layout, requested_key, strict, default_vllm_config, monkeypatch
-) -> None:
-    """`AITER_MXFP4_BF16` only matches the activation its layer layout executes:
-    MXFP8 on gfx950 for the interleaved layout, whatever the DSv4 A4W4 and SiTUv2
-    layouts select otherwise. Strict mode forbids falling back to BF16, and an
-    explicit `activation: null` is only served by a layout that runs BF16."""
-    served, gfx950, situ_mode, dsv4 = _AITER_LAYOUTS[layout]
-    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", strict)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: gfx950)
-    backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
-    try:
-        with patch.dict(os.environ, {"VLLM_ROCM_USE_AITER_MOE_SITUV2": situ_mode}):
-            rocm_aiter_ops.refresh_env_variables()
-            config = make_dummy_moe_config(
-                num_experts=4,
-                experts_per_token=2,
-                hidden_dim=256,
-                intermediate_size=256,
-                activation=(
-                    MoEActivation.SITU if situ_mode != "auto" else MoEActivation.SILU
-                ),
-            )
-            config.use_mxfp4_w4a4_dsv4 = dsv4
-            # `AITER_MXFP4_BF16` only serves BF16 (pinned per call); MXFP8 goes
-            # to `AITER_MXFP4_MXFP8`, and A_MIXED serves no request at all.
-            matches = requested_key is None and None in served
-            assert _runs_activation(backend, requested_key, config) is matches
-            assert _runs_activation(
-                Mxfp4MoeBackend.AITER_MXFP4_MXFP8, requested_key, config
-            ) is (requested_key == kMxfp8Dynamic and kMxfp8Dynamic in served)
-            assert not _runs_activation(
-                Mxfp4MoeBackend.AITER_MXFP4_A_MIXED, requested_key, config
-            )
-            selected = _filter_by_activation(
-                [backend], requested_key, config, explicit_null=requested_key is None
-            )
-            # A layout that executes BF16 is a fallback for any other request,
-            # which strict mode forbids.
-            fallback = strict == "0" and None in served
-            assert (backend in selected) is (matches or fallback)
-    finally:
-        rocm_aiter_ops.refresh_env_variables()
-
-
-@pytest.mark.skipif(
-    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
-)
-@pytest.mark.parametrize(
-    "model_type, expected",
-    [
-        pytest.param(
-            "qwen3_moe", Mxfp4MoeBackend.AITER_MXFP4_MXFP8, id="model-defaults-mxfp8"
-        ),
-        pytest.param(
-            "gpt_oss", Mxfp4MoeBackend.AITER_MXFP4_A_MIXED, id="gpt-oss-policy"
-        ),
-    ],
-)
-@pytest.mark.skip_global_cleanup
-def test_unrequested_activation_keeps_the_model_default_backend(
-    model_type, expected, default_vllm_config, monkeypatch
-) -> None:
-    """Without an activation request, a model that defaults to MXFP8 keeps the
-    fixed-MXFP8 backend, while gpt-oss keeps AITER's token-count policy (no
-    `quant_dtype_a`) on `AITER_MXFP4_BF16`."""
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
-    rocm_aiter_ops.refresh_env_variables()
-    default_vllm_config.model_config = ModelConfig()
-    default_vllm_config.model_config.quantization_config = quant_config_args()
-    monkeypatch.setattr(
-        default_vllm_config.model_config.hf_config, "model_type", model_type
-    )
-    gpt_oss = model_type == "gpt_oss"
-    config = make_dummy_moe_config(
-        num_experts=8,
-        experts_per_token=2,
-        hidden_dim=256,
-        intermediate_size=256,
-        activation=_SWIGLUOAI if gpt_oss else _SILU,
-    )
-    assert select_mxfp4_moe_backend(config)[0] is expected
-    assert aiter_mxfp4_q_dtype_a(config) is (None if gpt_oss else _FP8)
-
-
 def test_hpc_clamp_rejected_during_backend_selection():
     """Exclude HPC before selection so automatic mode can use another kernel."""
     from vllm.model_executor.layers.fused_moe.hpc_moe import HPCExperts
@@ -1282,3 +1070,136 @@ def test_fp8_weights_without_prepare_hook_are_unchanged():
         TritonExperts, torch.nn.Module(), *weights, None, None
     )
     assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+@pytest.fixture
+def _aiter_enabled(monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+
+
+def _aiter_on_gfx950() -> bool:
+    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm.platforms.rocm import on_gfx950
+
+    return is_aiter_found_and_supported() and on_gfx950()
+
+
+@pytest.mark.skipif(
+    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
+)
+@pytest.mark.parametrize(
+    "moe_spec, model_type, expected",
+    [
+        # The requested activation decides.
+        pytest.param({"activation": None}, None, "AITER_MXFP4_BF16", id="null"),
+        pytest.param({"activation": "mxfp8"}, None, "AITER_MXFP4_MXFP8", id="mxfp8"),
+        pytest.param(
+            {"activation": None},
+            "gpt_oss",
+            "AITER_MXFP4_BF16",
+            id="null-gpt-oss",
+        ),
+        pytest.param(
+            {"activation": "mxfp8"},
+            "gpt_oss",
+            "AITER_MXFP4_MXFP8",
+            id="mxfp8-gpt-oss",
+        ),
+        # Without one, the model default: AITER's token-count policy for gpt-oss,
+        # MXFP8 otherwise.
+        pytest.param({}, "gpt_oss", "AITER_MXFP4_A_MIXED", id="unset-gpt-oss"),
+        pytest.param({}, None, "AITER_MXFP4_MXFP8", id="unset"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_aiter_mxfp4_activation_selects_the_backend(
+    moe_spec, model_type, expected, default_vllm_config, monkeypatch, _aiter_enabled
+) -> None:
+    """`--quantization-config.moe.activation` reaches the AITER MXFP4 kernels."""
+    from tests.quantization.utils import quant_config_args
+    from vllm.config.model import ModelConfig
+
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config.quantization_config = quant_config_args(
+        moe=moe_spec
+    )
+    monkeypatch.setattr(
+        default_vllm_config.model_config.hf_config, "model_type", model_type
+    )
+    config = make_dummy_moe_config(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=(
+            MoEActivation.SWIGLUOAI if model_type == "gpt_oss" else MoEActivation.SILU
+        ),
+    )
+    backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(config)
+    assert backend is Mxfp4MoeBackend[expected]
+
+
+@pytest.mark.skipif(
+    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
+)
+@pytest.mark.parametrize(
+    "backend, expected",
+    [
+        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_BF16, "bf16", id="bf16"),
+        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_MXFP8, "fp8", id="mxfp8"),
+        # A-MIXED keeps AITER's token count, A4W4 its separated dtype.
+        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_A_MIXED, None, id="a-mixed"),
+        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_MXFP4, None, id="a4w4"),
+    ],
+)
+def test_aiter_mxfp4_q_dtype_a_follows_the_backend(backend, expected) -> None:
+    """The backend selection picked fixes the dtype AITER is passed, so a pinned
+    `--moe-backend` cannot disagree with the kernel."""
+    import torch as _torch
+
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        aiter_mxfp4_q_dtype_a,
+    )
+
+    moe_config = make_dummy_moe_config(activation=MoEActivation.SILU)
+    want = {"bf16": _torch.bfloat16, "fp8": current_platform.fp8_dtype()}.get(expected)
+    assert aiter_mxfp4_q_dtype_a(moe_config, backend) == want
+
+
+@pytest.mark.skipif(
+    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
+)
+@pytest.mark.skip_global_cleanup
+def test_aiter_mxfp4_per_layer_targets_activation(
+    default_vllm_config, monkeypatch, _aiter_enabled
+) -> None:
+    """A `quantization_config.targets` activation override applies to that layer
+    only, so two experts of one model can run different activations."""
+    from tests.quantization.utils import quant_config_args
+    from vllm.config.model import ModelConfig
+    from vllm.config.quantization import layer_target_spec_scope
+
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config.quantization_config = quant_config_args()
+    monkeypatch.setattr(
+        default_vllm_config.model_config.hf_config, "model_type", "gpt_oss"
+    )
+    layer_spec = QuantSpec(activation=None)
+    config = make_dummy_moe_config(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=64,
+        intermediate_size=64,
+        activation=MoEActivation.SWIGLUOAI,
+    )
+    with layer_target_spec_scope(layer_spec):
+        assert mxfp4_oracle.select_mxfp4_moe_backend(config)[0] is (
+            Mxfp4MoeBackend.AITER_MXFP4_BF16
+        )
+    assert mxfp4_oracle.select_mxfp4_moe_backend(config)[0] is (
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED
+    )

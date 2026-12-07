@@ -421,9 +421,10 @@ def mxfp4_w4a16_extra_kwargs(
         "bias2": quant_config.w2_bias,
     }
     if moe_config.activation != MoEActivation.SITU:
-        q_dtype_a = kMxfp8Dynamic.dtype if use_mxfp8 else q_dtype_a
-        if q_dtype_a is None and quant_config.deferred_activation_key == kMxfp8Dynamic:
+        if quant_config.deferred_activation_key == kMxfp8Dynamic:
             # MoRI EPv1 already quantized the activations before dispatch.
+            q_dtype_a = kMxfp8Dynamic.dtype
+        elif use_mxfp8:
             q_dtype_a = kMxfp8Dynamic.dtype
         if q_dtype_a is not None:
             kwargs["q_dtype_a"] = q_dtype_a

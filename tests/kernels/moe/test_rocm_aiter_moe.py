@@ -905,8 +905,10 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         w1_bias=bias1,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
-    experts_cls = AiterMxfp4Experts if use_mxfp8 else AiterMxfp4Experts
-    experts = experts_cls(moe_config, quant_config)
+    experts = AiterMxfp4Experts(moe_config, quant_config)
+    # The kernel factory stamps this from the selected backend; this test builds
+    # the experts directly, so pin it here.
+    experts.q_dtype_a = kMxfp8Dynamic.dtype if use_mxfp8 else None
     workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(
