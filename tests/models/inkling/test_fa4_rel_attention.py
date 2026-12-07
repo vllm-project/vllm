@@ -26,6 +26,7 @@ from vllm.models.inkling.nvidia.ops.fa4_rel_attention import (
     _INKLING_FA4_REL_ATTENTION_KERNEL,
     _use_sheared_bias,
     inkling_fa4_num_splits,
+    use_triton_rel_attention,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -96,6 +97,20 @@ def test_sheared_bias_architecture_selection(monkeypatch, major, expected):
         assert _use_sheared_bias() is expected
     finally:
         _use_sheared_bias.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("major", "expected"),
+    [(8, True), (9, False), (10, False), (11, False), (12, True)],
+)
+def test_triton_rel_attention_architecture_selection(monkeypatch, major, expected):
+    """FA4 has no paged relative-attention forward on SM8x or SM12x (#51405)."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(major=major, minor=0),
+    )
+    assert use_triton_rel_attention() is expected
 
 
 @pytest.fixture

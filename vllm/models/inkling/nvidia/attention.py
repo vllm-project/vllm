@@ -18,7 +18,6 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     kv_cache_dtype_str_to_dtype,
@@ -39,6 +38,7 @@ from .ops.fa4_rel_attention import (
     _INKLING_FA4_REL_ATTENTION_KERNEL,
     bucket_max_seqlen_q,
     inkling_fa4_num_splits,
+    use_triton_rel_attention,
 )
 from .ops.qkvr_prep import fused_qkvr_prep
 from .sconv_swa_attn import _K, _V, InklingConvState, InklingSconvMetadata
@@ -175,10 +175,10 @@ class InklingAttention(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
         self.kv_cache = torch.tensor([])  # replaced by bind_kv_cache
 
-        # SM8x never runs the FA4 kernel, so there is nothing to warm up.
+        # SM8x and SM12x never run the FA4 kernel, so there is nothing to warm up.
         if (
             vllm_config.kernel_config.enable_jit_warmup
-            and not current_platform.is_device_capability_family(80)
+            and not use_triton_rel_attention()
         ):
             _INKLING_FA4_REL_ATTENTION_KERNEL.register_warmup()
 
