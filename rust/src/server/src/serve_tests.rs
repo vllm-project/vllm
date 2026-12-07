@@ -41,6 +41,7 @@ impl TestLlm {
                 max_model_len: 4096,
                 model_dtype: None,
                 supports_lora: false,
+                supports_lora_by_name: false,
                 allow_missing_mm_embeddings: false,
                 is_kv_consumer: false,
                 writes_aux_objects: false,
@@ -101,6 +102,16 @@ impl Llm for TestLlm {
         self.shut_down.store(true, Ordering::SeqCst);
         Ok(())
     }
+}
+
+fn test_model_dir() -> tempfile::TempDir {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    model_dir
 }
 
 /// A config that serves the model in `model_dir`, which only needs a
@@ -182,12 +193,7 @@ async fn status_over_unix(socket: &Path, method: &str, uri: &str, body: &str) ->
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provided_llm_is_served_and_shut_down() {
-    let model_dir = tempfile::tempdir().expect("create temp dir");
-    std::fs::write(
-        model_dir.path().join("config.json"),
-        r#"{"model_type":"qwen3","vocab_size":128}"#,
-    )
-    .expect("write config.json");
+    let model_dir = test_model_dir();
     let socket = model_dir.path().join("server.sock");
     let config = server_config(model_dir.path(), &socket);
     let (llm, shut_down) = TestLlm::tracked();
@@ -216,4 +222,27 @@ async fn provided_llm_is_served_and_shut_down() {
     shutdown.cancel();
     server.await.expect("join server").expect("serve");
     assert!(shut_down.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn remote_lora_prefix_requires_backend_that_resolves_lora_by_name() {
+    let model_dir = test_model_dir();
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    config.remote_lora_model_prefix = Some("lora/".to_string());
+    let (llm, _) = TestLlm::tracked();
+    let server = Server::new(config, LlmSource::Provided(llm), crate::builtin_registry());
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        server.serve(CancellationToken::new()),
+    )
+    .await
+    .expect("startup should finish")
+    .expect_err("reject a backend that cannot resolve LoRA by name");
+    assert_eq!(
+        error.to_string(),
+        "--remote-lora-model-prefix requires a backend that resolves LoRA by name",
+    );
+    assert!(!socket.exists());
 }

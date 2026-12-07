@@ -15007,6 +15007,7 @@ fn test_llm_info() -> LlmInfo {
         max_model_len: 4096,
         model_dtype: None,
         supports_lora: true,
+        supports_lora_by_name: false,
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,
         writes_aux_objects: false,

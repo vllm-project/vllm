@@ -1285,11 +1285,20 @@ async fn remote_completions_selects_lora_loaded_on_worker() {
             .await
             .is_err(),
     );
-    assert!(
-        remote_llm_app(&channel, &model_names, Default::default(), Some(""))
+    for prefix in ["", " \t", " lora/", "lora/\t", "\u{a0}lora/"] {
+        let error = remote_llm_app(&channel, &model_names, Default::default(), Some(prefix))
             .await
-            .is_err(),
-    );
+            .expect_err("reject invalid prefix");
+        assert_eq!(
+            error.to_string(),
+            "--remote-lora-model-prefix must be non-empty and have no \
+             leading or trailing whitespace",
+            "prefix {prefix:?}",
+        );
+    }
+    let _ = remote_llm_app(&channel, &model_names, Default::default(), Some("my lora/"))
+        .await
+        .expect("accept internal whitespace in the prefix");
 
     let legacy = remote_llm_app(&channel, &model_names, permissive, None)
         .await

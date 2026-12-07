@@ -120,11 +120,12 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         if let Some(prefix) = prefix.as_deref() {
             ensure!(
-                !prefix.trim().is_empty(),
-                "--remote-lora-model-prefix must not be empty"
+                !prefix.is_empty() && prefix == prefix.trim(),
+                "--remote-lora-model-prefix must be non-empty and have no \
+                 leading or trailing whitespace"
             );
             ensure!(
-                self.llm().supports_lora_by_name(),
+                self.llm().info().supports_lora_by_name,
                 "--remote-lora-model-prefix requires a backend that resolves LoRA by name"
             );
             if let Some(name) = self.served_model_names.iter().find(|name| name.starts_with(prefix))

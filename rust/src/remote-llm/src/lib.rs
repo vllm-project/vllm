@@ -69,6 +69,7 @@ impl GrpcLlm {
             max_model_len: max_model_len.get(),
             model_dtype: None,
             supports_lora: false,
+            supports_lora_by_name: true,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
             writes_aux_objects: false,
@@ -137,10 +138,6 @@ impl GrpcLlm {
 impl Llm for GrpcLlm {
     fn info(&self) -> &LlmInfo {
         &self.info
-    }
-
-    fn supports_lora_by_name(&self) -> bool {
-        true
     }
 
     fn subscribe_health(&self) -> watch::Receiver<bool> {
