@@ -46,7 +46,7 @@ from .model import (
     get_spec_layer_idx_from_weight_name,
 )
 from .modelopt_dequant import (
-    dequantize_bf16_targets,
+    BF16TargetDequantizer,
     is_modelopt_mixed,
     stacked_bf16_target_fn,
 )
@@ -259,6 +259,11 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         )
         self.config = vllm_config.model_config.hf_text_config
         self.quant_config = vllm_config.quant_config
+        # ModelOpt mixed-precision checkpoints quantize the MTP layer's
+        # attention and indexer, which this model holds in BF16.
+        self.modelopt_dequantizer = (
+            BF16TargetDequantizer() if is_modelopt_mixed(self.quant_config) else None
+        )
         self.model = Glm5NextMultiTokenPredictor(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -390,14 +395,14 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
                 yield name, loaded_weight
 
         stream = mtp_weights()
-        if is_modelopt_mixed(self.quant_config):
-            # ModelOpt mixed-precision checkpoints quantize the MTP layer's
-            # attention and indexer, which this model holds in BF16.
-            stream = dequantize_bf16_targets(
+        if self.modelopt_dequantizer is not None:
+            stream = self.modelopt_dequantizer(
                 stream, stacked_bf16_target_fn(params_dict, stacked_params_mapping)
             )
         for name, loaded_weight in stream:
-            spec_layer = spec_layer_of[name]
+            spec_layer = spec_layer_of.get(name)
+            if spec_layer is None:  # dequantized from parts of an earlier call
+                spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
             if self.use_mega_moe and ".shared_experts." in name:
                 mlp = self.get_submodule(name.partition(".shared_experts.")[0])
                 loaded_params.add(
@@ -479,5 +484,7 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         return loaded_params
 
     def process_weights_after_loading(self) -> None:
+        if self.modelopt_dequantizer is not None:
+            self.modelopt_dequantizer.finish()
         for mlp in self.moe_mlp_layers:
             mlp.finalize_mega_moe_weights()

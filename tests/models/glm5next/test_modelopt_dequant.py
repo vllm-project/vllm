@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from vllm.models.glm5next.common.modelopt_dequant import (
-    dequantize_bf16_targets,
+    BF16TargetDequantizer,
     dequantize_to_bf16,
     stacked_bf16_target_fn,
 )
@@ -99,7 +99,7 @@ def test_stream_buffers_out_of_order_and_passes_others_through():
         ("native.weight", w),  # quantized but not a BF16 target: untouched
         ("native.weight_scale", s),
     ]
-    out = list(dequantize_bf16_targets(stream, lambda module: module != "native"))
+    out = list(BF16TargetDequantizer()(stream, lambda module: module != "native"))
     assert [n for n, _ in out] == [
         "x.bias",
         "a.weight",
@@ -114,16 +114,30 @@ def test_stream_buffers_out_of_order_and_passes_others_through():
 
 def test_stream_keeps_loader_kwargs_on_passthrough():
     item: tuple[Any, ...] = ("x.bias", torch.zeros(1), {"shard_id": 0})
-    assert list(dequantize_bf16_targets([item], lambda module: True)) == [item]
+    assert list(BF16TargetDequantizer()([item], lambda module: True)) == [item]
 
 
-def test_stream_raises_on_incomplete_module():
+def test_parts_split_across_load_weights_calls():
+    """`AutoWeightsLoader` calls a child once per contiguous run of its prefix,
+    so a weight and its scale can arrive in different `load_weights()` calls.
+    The module completes in the later call; only `finish()` checks for
+    incomplete modules."""
+    dequantizer = BF16TargetDequantizer()
+    first = [("a.weight", _fp8(torch.ones(2, 32))), ("x.bias", torch.zeros(3))]
+    assert [n for n, _ in dequantizer(first, lambda module: True)] == ["x.bias"]
+    second = [("a.weight_scale", torch.full((2, 1), 127, dtype=torch.uint8))]
+    out = list(dequantizer(second, lambda module: True))
+    assert [n for n, _ in out] == ["a.weight"]
+    assert torch.equal(out[0][1].cpu(), torch.ones(2, 32, dtype=torch.bfloat16))
+    dequantizer.finish()
+
+
+def test_finish_raises_on_incomplete_module_and_resets():
+    dequantizer = BF16TargetDequantizer()
+    list(dequantizer([("m.weight", _fp8(torch.ones(1, 32)))], lambda module: True))
     with pytest.raises(ValueError, match="incomplete"):
-        list(
-            dequantize_bf16_targets(
-                [("m.weight", _fp8(torch.ones(1, 32)))], lambda module: True
-            )
-        )
+        dequantizer.finish()
+    dequantizer.finish()  # a reload starts clean
 
 
 def test_stacked_target_detection():

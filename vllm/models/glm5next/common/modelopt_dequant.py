@@ -124,62 +124,77 @@ def dequantize_to_bf16(parts: dict[str, torch.Tensor]) -> torch.Tensor:
     raise ValueError(f"unsupported quantized weight dtype {weight.dtype}")
 
 
-def dequantize_bf16_targets(
-    weights: Iterable[tuple[str, torch.Tensor]],
-    is_bf16_target: Callable[[str], bool],
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield `weights` with quantized BF16-target modules dequantized.
+class BF16TargetDequantizer:
+    """Dequantizes the quantized BF16-target modules of a weight stream.
 
     `is_bf16_target(module)` says whether the checkpoint module (name without
     the `.weight` suffix) loads into a parameter the model holds in BF16.
     For those modules the quantized `weight` and its scales are buffered until
     complete, then yielded as one BF16 `<module>.weight`; their
     `input_scale` is dropped. Every other tensor passes through unchanged.
+
+    `AutoWeightsLoader` calls a child's `load_weights()` once per contiguous
+    run of its prefix, so a module's parts may arrive in different calls. The
+    buffer therefore lives on the owning module across calls, and `finish()`
+    checks it once the whole checkpoint is loaded.
     """
-    pending: dict[str, dict[str, torch.Tensor]] = {}
-    done: set[str] = set()
-    num_dequantized = 0
-    for item in weights:
-        name, tensor = item[0], item[1]
-        split = _split(name)
-        if split is None:
-            yield item
-            continue
-        module, part = split
-        if module in done:
-            if part == "weight":
-                raise ValueError(f"{name} seen twice")
-            continue  # a late input_scale or extra scale of a finished module
-        entry = pending.get(module)
-        if entry is None:
-            if part == "weight" and not _is_quantized_weight(tensor):
-                yield item  # already BF16
-                continue
-            if not is_bf16_target(module):
+
+    def __init__(self) -> None:
+        self._pending: dict[str, dict[str, torch.Tensor]] = {}
+        self._done: set[str] = set()
+
+    def __call__(
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+        is_bf16_target: Callable[[str], bool],
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        pending, done = self._pending, self._done
+        for item in weights:
+            name, tensor = item[0], item[1]
+            split = _split(name)
+            if split is None:
                 yield item
                 continue
-            entry = pending[module] = {}
-        entry[part] = tensor
-        if "weight" not in entry or "weight_scale" not in entry:
-            continue
-        if entry["weight"].dtype == torch.uint8 and "weight_scale_2" not in entry:
-            continue
-        del pending[module]
-        done.add(module)
-        num_dequantized += 1
-        yield (f"{module}.weight", dequantize_to_bf16(entry))
-    if pending:
-        missing = {m: sorted(p) for m, p in list(pending.items())[:5]}
-        raise ValueError(
-            f"{len(pending)} quantized modules are incomplete in the checkpoint "
-            f"(module: parts present), e.g. {missing}"
-        )
-    if num_dequantized:
-        logger.info_once(
-            "Dequantized %d ModelOpt-quantized modules that this model holds in "
-            "BF16 (attention / indexer / vision).",
-            num_dequantized,
-        )
+            module, part = split
+            if module in done:
+                if part == "weight":
+                    raise ValueError(f"{name} seen twice")
+                continue  # a late input_scale or extra scale of a finished module
+            entry = pending.get(module)
+            if entry is None:
+                if part == "weight" and not _is_quantized_weight(tensor):
+                    yield item  # already BF16
+                    continue
+                if not is_bf16_target(module):
+                    yield item
+                    continue
+                entry = pending[module] = {}
+            entry[part] = tensor
+            if "weight" not in entry or "weight_scale" not in entry:
+                continue
+            if entry["weight"].dtype == torch.uint8 and "weight_scale_2" not in entry:
+                continue
+            del pending[module]
+            done.add(module)
+            yield (f"{module}.weight", dequantize_to_bf16(entry))
+
+    def finish(self) -> None:
+        """Fail on modules whose parts never all arrived, then reset for the
+        next load. Called from the owner's `process_weights_after_loading`."""
+        pending, num_dequantized = self._pending, len(self._done)
+        self._pending, self._done = {}, set()
+        if pending:
+            missing = {m: sorted(p) for m, p in list(pending.items())[:5]}
+            raise ValueError(
+                f"{len(pending)} quantized modules are incomplete in the checkpoint "
+                f"(module: parts present), e.g. {missing}"
+            )
+        if num_dequantized:
+            logger.info_once(
+                "Dequantized %d ModelOpt-quantized modules that this model holds "
+                "in BF16 (attention / indexer / vision).",
+                num_dequantized,
+            )
 
 
 def stacked_bf16_target_fn(

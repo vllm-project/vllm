@@ -107,7 +107,7 @@ from ..nvidia.specialized_decode.runtime import specialized_decode_config
 from .attention import Glm5NextMLAAttention
 from .kda import Glm5NextLinearAttention
 from .modelopt_dequant import (
-    dequantize_bf16_targets,
+    BF16TargetDequantizer,
     is_modelopt_mixed,
     stacked_bf16_target_fn,
 )
@@ -894,6 +894,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         _validate_supported_config(config)
         self.config = config
         self.quant_config = vllm_config.quant_config
+        # ModelOpt mixed-precision checkpoints (e.g. FP4-Local) quantize the
+        # KDA / MLA / indexer projections, which this model holds in BF16.
+        self.modelopt_dequantizer = (
+            BF16TargetDequantizer() if is_modelopt_mixed(self.quant_config) else None
+        )
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
@@ -1050,6 +1055,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             return hidden_states, aux_hidden_states
         return hidden_states
 
+    def process_weights_after_loading(self) -> None:
+        if self.modelopt_dequantizer is not None:
+            self.modelopt_dequantizer.finish()
+
     def split_mhc_fns(self) -> None:
         for layer in self._active_layers:
             if isinstance(layer, Glm5NextDecoderLayer):
@@ -1114,10 +1123,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if self.config.mla_use_nope and self.config.qk_rope_head_dim > 0:
             kv_a_pad_size = self.config.qk_rope_head_dim
 
-        if is_modelopt_mixed(self.quant_config):
-            # ModelOpt mixed-precision checkpoints (e.g. FP4-Local) quantize the
-            # KDA / MLA / indexer projections, which this model holds in BF16.
-            weights = dequantize_bf16_targets(
+        if self.modelopt_dequantizer is not None:
+            weights = self.modelopt_dequantizer(
                 weights, stacked_bf16_target_fn(params_dict, stacked_params_mapping)
             )
 
