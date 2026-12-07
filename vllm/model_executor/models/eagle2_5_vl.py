@@ -3,8 +3,8 @@
 # Adapted from NVIDIA Eagle2.5-VL model
 # https://huggingface.co/nvidia/Eagle2.5-8B
 
-from collections.abc import Iterable
-from typing import Annotated, Literal, TypeAlias
+from collections.abc import Hashable, Iterable
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
 
 import torch
 import torch.nn as nn
@@ -24,6 +24,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -33,7 +34,20 @@ from .internvl import (
     BaseInternVLMultiModalProcessor,
     BaseInternVLProcessingInfo,
 )
-from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    StageMissingLayer,
+    init_vllm_registered_model,
+    maybe_prefix,
+)
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
 
 
 class Eagle2_5_VLImagePixelInputs(TensorSchema):
@@ -123,7 +137,11 @@ class Eagle2_5_VLMultiModalProcessor(
     dummy_inputs=Eagle2_5_VLDummyInputsBuilder,
 )
 class Eagle2_5_VLForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsLoRA,
+    SupportsEncoderCudaGraph,
 ):
     """Eagle2.5-VL model for conditional generation.
 
@@ -157,6 +175,7 @@ class Eagle2_5_VLForConditionalGeneration(
         image_size = (
             getattr(config, "force_image_size", None) or config.vision_config.image_size
         )
+        self.image_size = image_size
         patch_size = config.vision_config.patch_size
         self.patch_size = patch_size
         self.downsample_ratio = getattr(config, "downsample_ratio", 0.5)
@@ -412,3 +431,178 @@ class Eagle2_5_VLForConditionalGeneration(
             connector="mlp1",
             tower_model="vision_model",
         )
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = int(self.config.text_config.hidden_size)
+        if isinstance(self.vision_model, StageMissingLayer) or isinstance(
+            self.mlp1, StageMissingLayer
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in (self.vision_model, self.mlp1)
+            for p in module.parameters()
+        )
+        has_dynamic_fp8 = any(
+            bool(getattr(layer.self_attn.attn, "_fp8_dynamic_scale", False))
+            for layer in self.vision_model.vision_model.encoder.layers
+        )
+        modalities = (
+            ["image"] if (weights_on_accelerator and not has_dynamic_fp8) else []
+        )
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=["pixel_values_flat"] if modalities else [],
+            out_hidden_size=out_hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self.num_image_token
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max_budget)
+
+    def _get_eagle2_5_patches_list(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[int]:
+        """Return per-image tile counts as a plain list of ints."""
+        patches = mm_kwargs.get("image_num_patches", [])
+        if isinstance(patches, torch.Tensor):
+            return [int(n) for n in patches.tolist()]
+        return [int(n) for n in patches]
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list["EncoderItemSpec"]:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        return [
+            EncoderItemSpec(
+                input_size=n,
+                output_tokens=n * self.num_image_token,
+            )
+            for n in self._get_eagle2_5_patches_list(mm_kwargs)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values_flat"]
+        raw_patches = mm_kwargs.get("image_num_patches", [])
+        patches_list = self._get_eagle2_5_patches_list(mm_kwargs)
+
+        if not indices:
+            empty_patches: torch.Tensor | list[int] = (
+                raw_patches[:0] if isinstance(raw_patches, torch.Tensor) else []
+            )
+            return {
+                "pixel_values_flat": pixel_values[:0],
+                "image_num_patches": empty_patches,
+            }
+
+        if indices == list(range(len(patches_list))):
+            return {
+                "pixel_values_flat": pixel_values,
+                "image_num_patches": raw_patches,
+            }
+
+        cum_patches = [0]
+        for n in patches_list:
+            cum_patches.append(cum_patches[-1] + n)
+
+        selected_pv = torch.cat(
+            [pixel_values[cum_patches[i] : cum_patches[i + 1]] for i in indices]
+        )
+        selected_patches: torch.Tensor | list[int] = (
+            raw_patches[indices]
+            if isinstance(raw_patches, torch.Tensor)
+            else [patches_list[i] for i in indices]
+        )
+        return {
+            "pixel_values_flat": selected_pv,
+            "image_num_patches": selected_patches,
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> "EncoderCudaGraphCaptureInputs":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        del max_batch_size, max_frames_per_batch, path, axis_keys
+        total_tiles = max(token_budget // self.num_image_token, 1)
+        input_dtype = self.vision_model.vision_model.input_norm.input_dtype or dtype
+        dummy_pixel_values = torch.zeros(
+            total_tiles,
+            3,
+            self.image_size,
+            self.image_size,
+            device=device,
+            dtype=input_dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values_flat": dummy_pixel_values},
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> "EncoderCudaGraphReplayBuffers":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        del max_batch_size, max_frames_per_batch, path
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values_flat": mm_kwargs["pixel_values_flat"]},
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        out = self.extract_feature(values["pixel_values_flat"])
+        return out.view(-1, self.config.text_config.hidden_size)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        out = self.extract_feature(mm_kwargs["pixel_values_flat"])
+        return out.view(-1, self.config.text_config.hidden_size)
