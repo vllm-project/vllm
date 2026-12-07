@@ -12,9 +12,9 @@ use std::collections::HashMap;
 
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
-    Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
-    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
-    deserialize_text_or_list,
+    Function, FunctionChoice, HostedToolReference, ImageDetail, InputAudio, ReasoningEffort,
+    StringOrArray, ToolChoiceValue, ToolReference, VllmXargs, default_true,
+    deserialize_request_top_k, deserialize_text_or_list,
 };
 use itertools::Either;
 use serde::de::{self, Deserializer};
@@ -137,7 +137,7 @@ pub enum ServiceTier {
 /// [`ResponsesResponse`], so they need no per-field plumbing in between.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResponseEchoFields {
-    /// Accepted without built-in tools, which it would limit.
+    /// Only echoed: it limits hosted tool calls, and hosted tools never run.
     #[serde(default)]
     pub max_tool_calls: Option<u32>,
     /// Size-checked in validation.
@@ -263,6 +263,10 @@ pub enum ResponseToolChoice {
     /// `none` / `auto` / `required`.
     Value(ToolChoiceValue),
     Object(ResponseToolChoiceObject),
+    /// A hosted tool such as `{"type": "web_search_preview"}`. It never runs
+    /// here, so like Python without a tool server the model gets no tool to
+    /// call, and the choice is echoed as sent.
+    Hosted(HostedToolReference),
 }
 
 /// Object form of [`ResponseToolChoice`].
@@ -284,8 +288,8 @@ pub enum ResponseToolChoiceObject {
 ///
 /// `background`, `store=true` retention, and `previous_response_id` require
 /// server-side state, which this stateless frontend does not provide; see
-/// `validate.rs`. `max_tool_calls` limits built-in tool calls only, so with
-/// function tools alone it is accepted and echoed.
+/// `validate.rs`. Hosted tools are accepted and echoed but never run, so
+/// `max_tool_calls`, which limits them, is only echoed.
 /// `reasoning.encrypted_content`, `reasoning.summary`, and `text.verbosity`
 /// are accepted for Codex/Python compatibility, without generating encrypted
 /// state, summaries, or applying a verbosity policy. Other `include` values

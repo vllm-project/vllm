@@ -70,21 +70,23 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
     }
 
     // Accepted no-ops, as in Python: encrypted reasoning is not generated
-    // (Codex also replays plaintext reasoning items), and hosted tools never
-    // run, so they have no outputs to include.
-    const ACCEPTED_INCLUDES: [&str; 4] = [
+    // (Codex also replays plaintext reasoning items), hosted tools never run,
+    // so they have no outputs to include, and input images are not echoed.
+    // TODO: Support `message.output_text.logprobs`.
+    const ACCEPTED_INCLUDES: [&str; 5] = [
         "reasoning.encrypted_content",
         "code_interpreter_call.outputs",
         "computer_call_output.output.image_url",
         "file_search_call.results",
+        "message.input_image.image_url",
     ];
     if let Some(include) = &request.include
-        && include.iter().any(|field| !ACCEPTED_INCLUDES.contains(&field.as_str()))
+        && let Some(field) =
+            include.iter().find(|field| !ACCEPTED_INCLUDES.contains(&field.as_str()))
     {
-        // TODO: Support output logprobs.
         bail_invalid_request!(
             param = "include",
-            "only {} are accepted; output logprobs are not supported by this frontend",
+            "include value `{field}` is not supported; accepted values: {}",
             ACCEPTED_INCLUDES.join(", ")
         );
     }
@@ -182,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn max_tool_calls_is_accepted_without_builtin_tools() {
+    fn max_tool_calls_is_accepted() {
         let mut request = base_request();
         request.echo.max_tool_calls = Some(1);
         assert!(validate_request(&request).is_ok());
@@ -197,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn include_accepts_hosted_tool_outputs_but_not_logprobs() {
+    fn include_accepts_no_op_values_but_not_logprobs() {
         let include = |values: Value| {
             let request = serde_json::from_value(json!({"input": "hello", "include": values}))
                 .expect("deserialize request");
@@ -209,7 +211,8 @@ mod tests {
                 "reasoning.encrypted_content",
                 "code_interpreter_call.outputs",
                 "computer_call_output.output.image_url",
-                "file_search_call.results"
+                "file_search_call.results",
+                "message.input_image.image_url"
             ]))
             .is_ok()
         );

@@ -559,50 +559,49 @@ pub struct AllowedTool {
 }
 
 /// Tool reference of the Responses API `allowed_tools` tool choice.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ToolReference {
     #[serde(rename = "function")]
     Function { name: String },
-    #[serde(rename = "mcp")]
-    Mcp {
-        server_label: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-    },
-    #[serde(rename = "file_search")]
-    FileSearch,
-    #[serde(rename = "web_search_preview")]
-    WebSearchPreview,
-    #[serde(rename = "computer_use_preview")]
-    ComputerUsePreview,
-    #[serde(rename = "code_interpreter")]
-    CodeInterpreter,
-    #[serde(rename = "image_generation")]
-    ImageGeneration,
+    #[serde(untagged)]
+    Hosted(HostedToolReference),
 }
 
-impl ToolReference {
-    /// Get a unique identifier for this tool reference.
-    pub fn identifier(&self) -> String {
-        match self {
-            ToolReference::Function { name } => format!("function:{name}"),
-            ToolReference::Mcp {
-                server_label,
-                name: Some(n),
-            } => format!("mcp:{server_label}:{n}"),
-            ToolReference::Mcp {
-                server_label,
-                name: _,
-            } => format!("mcp:{server_label}"),
-            ToolReference::FileSearch => "file_search".to_string(),
-            ToolReference::WebSearchPreview => "web_search_preview".to_string(),
-            ToolReference::ComputerUsePreview => "computer_use_preview".to_string(),
-            ToolReference::CodeInterpreter => "code_interpreter".to_string(),
-            ToolReference::ImageGeneration => "image_generation".to_string(),
-        }
-    }
+/// A reference to a hosted tool (`{"type": "mcp", "server_label": ...}`,
+/// `{"type": "web_search_preview"}`, ...) in a Responses tool choice.
+/// Hosted tools never run in this frontend, so the model cannot call one.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct HostedToolReference {
+    #[serde(rename = "type")]
+    pub tool_type: HostedToolType,
+    /// The tool's other fields.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
+}
+
+/// The hosted tool types of the OpenAI Responses API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedToolType {
+    ApplyPatch,
+    CodeInterpreter,
+    Computer,
+    ComputerUse,
+    ComputerUsePreview,
+    FileSearch,
+    ImageGeneration,
+    LocalShell,
+    Mcp,
+    ProgrammaticToolCalling,
+    Shell,
+    WebSearch,
+    #[serde(rename = "web_search_2025_08_26")]
+    WebSearch20250826,
+    WebSearchPreview,
+    #[serde(rename = "web_search_preview_2025_03_11")]
+    WebSearchPreview20250311,
 }
 
 // ============================================================================
