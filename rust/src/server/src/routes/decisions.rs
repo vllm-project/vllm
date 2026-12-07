@@ -5,8 +5,9 @@
 //! probability of each answer to questions about a text, read from the
 //! next-token logprobs of the option labels.
 //!
-//! The Python launcher passes the model's selected [`crate::DecisionsReadStrategy`].
-//! Without one, both endpoints answer 501.
+//! Generic next-token and Liquid d1 text reads are supported. The Python launcher
+//! passes the strategy Python's `select_read_strategy` picks for the model
+//! ([`crate::DecisionsReadStrategy`]); without one, this answers 501.
 
 mod liquid;
 mod next_token;

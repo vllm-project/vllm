@@ -204,11 +204,12 @@ async fn build_state(
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
         .with_mm_processor_cache(mm_processor_cache);
 
-    let decisions = config.decisions_read_strategy.and_then(|strategy| {
-        NextTokenReads::probe(&chat, strategy)
+    let decisions = match config.decisions_read_strategy {
+        Some(strategy) => (NextTokenReads::probe(&chat, strategy))
             .inspect_err(|error| warn!("/v1/systemone and /v1/decisions are off: {error}"))
-            .ok()
-    });
+            .ok(),
+        None => None,
+    };
 
     let mut state = AppState::new(served_model_names, chat)
         .with_model_path(config.model.clone())
