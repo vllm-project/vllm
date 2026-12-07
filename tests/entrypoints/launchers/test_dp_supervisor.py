@@ -83,6 +83,8 @@ def _make_unit_args(**overrides) -> argparse.Namespace:
         "tensor_parallel_size": 1,
         "pipeline_parallel_size": 1,
         "prefill_context_parallel_size": 1,
+        "numa_bind_nodes": None,
+        "numa_bind_cpus": None,
         "uvicorn_log_level": "info",
         "shutdown_timeout": 5.0,
         "disable_uvicorn_access_log": False,
@@ -121,6 +123,8 @@ def _make_args(**overrides) -> argparse.Namespace:
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
         prefill_context_parallel_size=1,
+        numa_bind_nodes=None,
+        numa_bind_cpus=None,
         uvicorn_log_level="warning",
         shutdown_timeout=0.0,
         disable_uvicorn_access_log=False,
@@ -219,14 +223,20 @@ def test_gpu_numa_bindings_follow_device_ids_order():
     assert child.numa_bind_cpus == ["0-3"]
 
 
-@pytest.mark.parametrize("binding", ["numa_bind_nodes", "numa_bind_cpus"])
-def test_build_multi_port_external_lb_child_args_rejects_incomplete_numa_bindings(
-    binding,
+@pytest.mark.parametrize(
+    ("bindings", "flag"),
+    [
+        ({"numa_bind_nodes": [0] * 7}, "--numa-bind-nodes"),
+        ({"numa_bind_cpus": ["0-3"] * 7}, "--numa-bind-cpus"),
+    ],
+)
+def test_validate_multi_port_external_lb_args_rejects_incomplete_numa_bindings(
+    bindings, flag
 ):
-    args = _make_unit_args(**{binding: []})
+    args = _make_unit_args(tensor_parallel_size=2, **bindings)
 
-    with pytest.raises(ValueError, match=f"--{binding.replace('_', '-')}"):
-        _build_vllm_dp_server_args(args, local_rank=2)
+    with pytest.raises(ValueError, match=f"{flag} has 7 entries for 8 local GPUs"):
+        validate_multi_port_external_lb_args(args)
 
 
 def test_run_vllm_dp_server_uses_python_server_by_default(monkeypatch):
