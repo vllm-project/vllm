@@ -73,10 +73,9 @@ class HadamardTransform(torch.nn.Module):
         self._validate_input_transforms()
 
     def process_weights_after_loading(self):
+        # required by torch.compile
+        self.weight.process_weights_after_loading()
         for partition in self.weight.partitions.values():
-            # required by torch.compile
-            self.weight.process_weights_after_loading()
-
             # Merge normalization scale directly into weight, must be done only once
             data_ptr = partition.data.data_ptr()
             if data_ptr not in HadamardTransform.scaled_data_ptrs:
@@ -162,3 +161,8 @@ class HadamardTransform(torch.nn.Module):
             for partition in self.weight.partitions.values():
                 if partition.data.data_ptr() != first_data.data_ptr():
                     raise ValueError("")
+
+
+SharedWeightParameter.register_on_partition_loaded(
+    HadamardTransform.scaled_data_ptrs.discard
+)
