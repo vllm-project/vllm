@@ -461,6 +461,17 @@ class GenerateRequest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _reject_activation_scores(self) -> "GenerateRequest":
+        # TODO: return activation scores on the generate API.
+        if self.sampling_params.return_activation_scores:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported on the generate "
+                "and render APIs.",
+                parameter="return_activation_scores",
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_parse_context_fields(self) -> "GenerateRequest":
         """Fail on fields from a newer `/render` only where they are read."""
         if self.parse_context is None or not (
