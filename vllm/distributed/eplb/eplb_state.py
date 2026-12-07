@@ -244,6 +244,14 @@ class EplbModelState:
     2 * layer while transferring the layer, plus 1 once it is published. -1
     until the worker starts the first layer.
     """
+    pending_physical_to_logical_map: torch.Tensor | None = None
+    """
+    Synchronous EPLB with `layers_per_chunk`: the placement still being
+    migrated, one chunk of layers per step, or None when no migration is
+    in progress.
+    """
+    next_chunk_layer: int = 0
+    """First layer of the next chunk of `pending_physical_to_logical_map`."""
     num_unpadded_tokens_tensors: list[torch.Tensor] | None = None
     """
     Per-ubatch scalar int32 tensors holding the number of real (non-padding)
@@ -414,6 +422,12 @@ class EplbState:
         """
         The flag indicates whether the EPLB is running in async mode.
         """
+        self.step_has_prefill: bool = False
+        """Whether the current step's batch schedules prefill tokens on this
+        rank; set by the model runner before the forward (`set_step_kind`)."""
+        self.step_any_prefill: bool = False
+        """Whether some EP rank's batch schedules prefill tokens this step,
+        identical on every rank; set with `step_has_prefill`."""
         self.rearrange_event: CpuGpuEvent = CpuGpuEvent()
         """
         Event to signal when a new rearrangement is needed for the async thread.
@@ -670,6 +684,12 @@ class EplbState:
         )
         self.model_states[hash_config_cached(model_config)] = model_state
 
+    def set_step_kind(self, has_prefill: bool, any_prefill: bool) -> None:
+        """Record whether the coming step schedules prefill tokens on this rank
+        and on any EP rank, for `eplb_config.prefill_only`."""
+        self.step_has_prefill = has_prefill
+        self.step_any_prefill = any_prefill
+
     def prepare_forward(
         self,
         model_config: ModelConfig,
@@ -801,8 +821,14 @@ class EplbState:
                 )
 
         # Update the expert load sliding window
+        prefill_only = self.parallel_config.eplb_config.prefill_only
         if not is_dummy:
             should_record = self._should_record_current_step(log_stats=log_stats)
+            if prefill_only and not self.step_has_prefill:
+                # Drop the load of a step without prefill on this rank.
+                should_record = False
+                for eplb_model_state in self.model_states.values():
+                    eplb_model_state.expert_load_pass.zero_()
             for eplb_model_state in self.model_states.values():
                 if should_record:
                     eplb_model_state.expert_load_window[
@@ -815,11 +841,31 @@ class EplbState:
                 if self.expert_load_window_step >= self.expert_load_window_size:
                     self.expert_load_window_step = 0
 
+        # Only steps with prefill on some EP rank count under prefill_only. The
+        # flag is agreed across the EP group, so every rank counts alike.
+        counts = not prefill_only or self.step_any_prefill
+        self.step_has_prefill = self.step_any_prefill = False
+        if not counts:
+            self._update_layer_should_record(log_stats=log_stats)
+            return
+
         # Step the expert rearrangement step
         # Note that even if this is a dummy step, we still increment the
         # rearrangement step and perform rearrangement to ensure all ranks are
         # performing collective communication.
         self.expert_rearrangement_step += 1
+
+        if self._chunked_rearrangement_in_progress():
+            # Every rank steps (dummy steps included), so the chunks stay in
+            # lockstep across the EP group.
+            for eplb_model_state in self.model_states.values():
+                if eplb_model_state.pending_physical_to_logical_map is not None:
+                    self._migrate_next_chunk(eplb_model_state)
+            if not self._chunked_rearrangement_in_progress():
+                # Start the next interval after the final commit, as async does.
+                self.expert_rearrangement_step = 0
+            self._update_layer_should_record(log_stats=log_stats)
+            return
 
         if self.is_async:
             # Run _move_to_workspace if all ranks have finished transferring the
@@ -853,6 +899,69 @@ class EplbState:
             self.rearrange()
 
         self._update_layer_should_record(log_stats=log_stats)
+
+    def _chunked_rearrangement_in_progress(self) -> bool:
+        if self.is_async or self.parallel_config.eplb_config.layers_per_chunk is None:
+            return False
+        return any(
+            model_state.pending_physical_to_logical_map is not None
+            for model_state in self.model_states.values()
+        )
+
+    def _num_placed_layers(self, eplb_model_state: EplbModelState) -> int:
+        """MoE layers a rearrangement places: those before the model's
+        `eplb_layer_end` under `prefill_only`, else all of them."""
+        num_moe_layers = eplb_model_state.model.num_moe_layers
+        end = getattr(eplb_model_state.model, "eplb_layer_end", None)
+        if not self.parallel_config.eplb_config.prefill_only or end is None:
+            return num_moe_layers
+        return min(int(end), num_moe_layers)
+
+    def _migrate_next_chunk(self, eplb_model_state: EplbModelState) -> None:
+        """Migrate and commit the next `layers_per_chunk` layers of the
+        pending placement."""
+        new_physical_to_logical_map = eplb_model_state.pending_physical_to_logical_map
+        assert new_physical_to_logical_map is not None
+        layers_per_chunk = self.parallel_config.eplb_config.layers_per_chunk
+        assert layers_per_chunk is not None
+        num_moe_layers = self._num_placed_layers(eplb_model_state)
+        start = eplb_model_state.next_chunk_layer
+        end = min(start + layers_per_chunk, num_moe_layers)
+        ep_group = get_ep_group().device_group
+        is_main_rank = ep_group.rank() == 0
+        if is_main_rank:
+            start_event = torch.Event(enable_timing=True)
+            end_event = torch.Event(enable_timing=True)
+            start_event.record()
+
+        rearrange_expert_weights_inplace(
+            eplb_model_state.physical_to_logical_map[start:end],
+            new_physical_to_logical_map[start:end],
+            eplb_model_state.model.expert_weights[start:end],
+            eplb_model_state.expert_buffer,
+            ep_group,
+            eplb_model_state.communicator,
+        )
+        for layer in range(start, end):
+            eplb_model_state._commit_eplb_maps_for_layer(
+                new_physical_to_logical_map[layer], layer
+            )
+        eplb_model_state.next_chunk_layer = end
+        if end == num_moe_layers:
+            eplb_model_state.pending_physical_to_logical_map = None
+            eplb_model_state.next_chunk_layer = 0
+
+        if is_main_rank:
+            end_event.record()
+            end_event.synchronize()
+            logger.info(
+                "Rearranged experts of %s layers %d-%d of %d in %.2f s.",
+                eplb_model_state.model_name,
+                start,
+                end - 1,
+                num_moe_layers,
+                start_event.elapsed_time(end_event) / 1000.0,
+            )
 
     def _async_rearrangement_in_progress(self) -> bool:
         return self.is_async and any(
@@ -1086,6 +1195,11 @@ class EplbState:
                     old_physical_to_logical_map = (
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
+                # Layers past the placed ones keep their placement.
+                num_placed = self._num_placed_layers(eplb_model_state)
+                kept_physical_to_logical_map = old_physical_to_logical_map[num_placed:]
+                load_window_cpu = load_window_cpu[:num_placed]
+                old_physical_to_logical_map = old_physical_to_logical_map[:num_placed]
                 new_physical_to_logical_map = self.policy.rebalance_experts(
                     EplbStats(
                         global_expert_load_window=load_window_cpu,
@@ -1122,7 +1236,23 @@ class EplbState:
                             proposed_imbalance,
                         )
 
-                if not skip_rearrange:
+                new_physical_to_logical_map = torch.cat(
+                    [new_physical_to_logical_map, kept_physical_to_logical_map]
+                )
+                layers_per_chunk = self.parallel_config.eplb_config.layers_per_chunk
+                if (
+                    not skip_rearrange
+                    and layers_per_chunk is not None
+                    and not is_profile
+                    and rank_mapping is None
+                ):
+                    # Migrate the first chunk now and the rest in the next steps.
+                    eplb_model_state.pending_physical_to_logical_map = (
+                        new_physical_to_logical_map
+                    )
+                    eplb_model_state.next_chunk_layer = 0
+                    self._migrate_next_chunk(eplb_model_state)
+                elif not skip_rearrange:
                     # Update expert weights
                     rearrange_expert_weights_inplace(
                         eplb_model_state.physical_to_logical_map,

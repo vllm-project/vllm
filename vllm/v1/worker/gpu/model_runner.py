@@ -1934,6 +1934,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # Dummy batches never count as prefill.
+        step_has_prefill = (
+            not dummy_run
+            and batch_req_state is not None
+            and batch_req_state.has_prefill
+        )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1950,6 +1956,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            has_prefill=step_has_prefill,
         )
 
         if batch_desc.num_tokens == 0:
@@ -2167,7 +2174,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Update the EPLB meta.
         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None
         self.eplb.prepare_forward(
-            self.model_config, input_batch.num_tokens, ubatch_slices
+            self.model_config,
+            input_batch.num_tokens,
+            ubatch_slices,
+            has_prefill=step_has_prefill,
+            any_prefill=(
+                dp_sync_state.any_prefill
+                if dp_sync_state is not None
+                else step_has_prefill
+            ),
         )
 
         self.step_timing.record_batch(

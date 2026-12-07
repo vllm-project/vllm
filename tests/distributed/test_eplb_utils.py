@@ -588,6 +588,56 @@ def test_commit_eplb_maps_for_layer_does_not_sync_host():
         torch.cuda.set_sync_debug_mode(prev_mode)
 
 
+class _TwoLayerEplbTestModel(_EplbTestModel):
+    """Two MoE layers, 4 logical experts in 6 slots over 2 ranks."""
+
+    eplb_layer_end: int | None = None
+
+    def __init__(self):
+        super().__init__(num_experts=4, num_redundant=2)
+        self.num_moe_layers = 2
+        self.expert_weights = [
+            [torch.zeros(self.num_local_physical_experts, 1)] for _ in range(2)
+        ]
+
+
+def _two_layer_eplb_state(
+    monkeypatch, **eplb_kwargs
+) -> tuple[EplbState, EplbModelState]:
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            **{
+                "window_size": 4,
+                "step_interval": 8,
+                "use_async": False,
+                "communicator": "torch_gloo",
+                **eplb_kwargs,
+            }
+        ),
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    state = EplbState(parallel_config, torch.device("cpu"))
+    model_config = _EplbTestModelConfig("two_layer")
+    state.add_model(_TwoLayerEplbTestModel(), model_config)
+    return state, state.model_states[hash_config_cached(model_config)]
+
+
 def test_rank_load_imbalance_is_per_layer():
     """Hot spots on different ranks in different layers must not cancel out."""
     # 2 layers, 4 experts, 2 ranks; rank 0 holds experts 0-1, rank 1 holds 2-3.
@@ -643,7 +693,51 @@ class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
         old_global_expert_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert old_global_expert_indices is not None
-        return old_global_expert_indices[:, [0, 2, 1, 3]]
+        columns = list(range(old_global_expert_indices.shape[1]))
+        columns[1], columns[2] = 2, 1
+        return old_global_expert_indices[:, columns]
+
+
+def test_sync_rearrange_migrates_layers_in_chunks(monkeypatch):
+    state, model_state = _two_layer_eplb_state(monkeypatch, layers_per_chunk=1)
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: False)
+    calls: list[tuple[list, list, int]] = []
+
+    def rearrange_weights(old_map, new_map, weights, *args):
+        calls.append((old_map.tolist(), new_map.tolist(), len(weights)))
+
+    monkeypatch.setattr(
+        eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
+    )
+    state.policy = _SwapMiddleExpertsPolicy()
+    old = [0, 1, 2, 3, 0, 1]
+    new = [0, 2, 1, 3, 0, 1]
+
+    # The rearrangement step migrates and commits only the first layer.
+    state.rearrange()
+    assert calls == [([old], [new], 1)]
+    assert model_state.physical_to_logical_map.tolist() == [new, old]
+    assert model_state.pending_physical_to_logical_map is not None
+
+    # The next step migrates the last layer and restarts the interval.
+    state.expert_rearrangement_step = 5
+    state.step()
+    assert calls[1] == ([old], [new], 1)
+    assert model_state.physical_to_logical_map.tolist() == [new, new]
+    assert model_state.logical_replica_count.tolist() == [[2, 2, 1, 1]] * 2
+    assert model_state.pending_physical_to_logical_map is None
+    assert state.expert_rearrangement_step == 0
+
+    # Nothing is pending, so later steps migrate nothing.
+    state.step()
+    assert len(calls) == 2
+
+
+def test_layers_per_chunk_requires_sync_eplb(monkeypatch):
+    with pytest.raises(ValueError, match="layers_per_chunk"):
+        _two_layer_eplb_state(monkeypatch, layers_per_chunk=1, use_async=True)
 
 
 @pytest.mark.parametrize(
@@ -704,3 +798,61 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+def test_prefill_only_records_and_counts_prefill_steps(monkeypatch):
+    state, model_state = _two_layer_eplb_state(monkeypatch, prefill_only=True)
+    # 4 steps before the rearrangement at 8: inside the 4-step load window.
+    state.expert_rearrangement_step = 4
+
+    def run_step(has_prefill: bool, any_prefill: bool) -> None:
+        model_state.expert_load_pass.fill_(1)
+        state.set_step_kind(has_prefill, any_prefill)
+        state.step()
+
+    # No prefill anywhere: the step neither counts nor records.
+    run_step(has_prefill=False, any_prefill=False)
+    assert state.expert_rearrangement_step == 4
+    assert model_state.expert_load_window.sum() == 0
+    assert model_state.expert_load_pass.sum() == 0
+    # Prefill on another rank only: the step counts, this rank's load is dropped.
+    run_step(has_prefill=False, any_prefill=True)
+    assert state.expert_rearrangement_step == 5
+    assert model_state.expert_load_window.sum() == 0
+    # Prefill here: the step counts and its load enters the window.
+    run_step(has_prefill=True, any_prefill=True)
+    assert state.expert_rearrangement_step == 6
+    assert model_state.expert_load_window.sum() == model_state.expert_load_pass.numel()
+
+
+def test_prefill_only_places_layers_before_eplb_layer_end(monkeypatch):
+    state, model_state = _two_layer_eplb_state(
+        monkeypatch, prefill_only=True, layers_per_chunk=1
+    )
+    assert isinstance(model_state.model, _TwoLayerEplbTestModel)
+    model_state.model.eplb_layer_end = 1
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: False)
+    calls: list[tuple[list, list, int]] = []
+
+    def rearrange_weights(old_map, new_map, weights, *args):
+        calls.append((old_map.tolist(), new_map.tolist(), len(weights)))
+
+    monkeypatch.setattr(
+        eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
+    )
+    state.policy = _SwapMiddleExpertsPolicy()
+    old = [0, 1, 2, 3, 0, 1]
+    new = [0, 2, 1, 3, 0, 1]
+
+    # Only layer 0 is placed, so its chunk completes the migration.
+    state.rearrange()
+    assert calls == [([old], [new], 1)]
+    assert model_state.physical_to_logical_map.tolist() == [new, old]
+    assert model_state.pending_physical_to_logical_map is None
+
+
+def test_prefill_only_requires_sync_eplb(monkeypatch):
+    with pytest.raises(ValueError, match="prefill_only"):
+        _two_layer_eplb_state(monkeypatch, prefill_only=True, use_async=True)
