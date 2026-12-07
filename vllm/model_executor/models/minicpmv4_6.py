@@ -16,7 +16,11 @@ from torch import nn
 from transformers import MiniCPMV4_6Config
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import (
@@ -1640,14 +1644,14 @@ class MiniCPMV4_6ForConditionalGeneration(
                 hidden_states = layer(hidden_states, attention_mask=attention_mask)
         return hidden_states
 
-    def get_vision_hidden_states(
+    def _encode_local_slices(
         self,
-        data: MiniCPMVImagePixelInputs,
-        downsample_mode: str | None = None,
+        pixel_values: list[torch.Tensor],
+        tgt_sizes: torch.Tensor,
+        *,
+        use_vit_merger: bool,
+        insert_layer_id: int,
     ) -> list[torch.Tensor]:
-        pixel_values = data["pixel_values"]
-        tgt_sizes = data["tgt_sizes"]
-
         B = len(pixel_values)
         P = pixel_values[0].shape[-2]
         L = max(item.shape[-1] for item in pixel_values)
@@ -1692,12 +1696,6 @@ class MiniCPMV4_6ForConditionalGeneration(
             attention_mask = (~patch_attn_mask).to(dtype=mask_dtype) * min_val
             attention_mask = attention_mask[:, None, None, :]
 
-        # Encoder layers with mid-encoder merger injection
-        insert_layer_id = getattr(self.config, "insert_layer_id", -1)
-        if downsample_mode is None:
-            downsample_mode = getattr(self.config, "downsample_mode", "16x")
-        use_vit_merger = downsample_mode != "4x" and insert_layer_id >= 0
-
         hidden_states = self._run_vpm_layers(
             self.vpm.encoder.layers[: insert_layer_id + 1],
             hidden_states,
@@ -1733,6 +1731,76 @@ class MiniCPMV4_6ForConditionalGeneration(
 
         # 5. MLP merger → list of per-slice tensors
         return self.merger(hidden_states, tgt_sizes)
+
+    def get_vision_hidden_states(
+        self,
+        data: MiniCPMVImagePixelInputs,
+        downsample_mode: str | None = None,
+    ) -> list[torch.Tensor]:
+        pixel_values = data["pixel_values"]
+        tgt_sizes = data["tgt_sizes"]
+        num_slices = len(pixel_values)
+
+        insert_layer_id = getattr(self.config, "insert_layer_id", -1)
+        if downsample_mode is None:
+            downsample_mode = getattr(self.config, "downsample_mode", "16x")
+        use_vit_merger = downsample_mode != "4x" and insert_layer_id >= 0
+
+        tp_size = get_tensor_model_parallel_world_size()
+        if self.use_data_parallel and tp_size > 1 and num_slices >= tp_size:
+            tp_rank = get_tensor_model_parallel_rank()
+            base, rem = divmod(num_slices, tp_size)
+            starts = [r * base + min(r, rem) for r in range(tp_size + 1)]
+            my_start, my_end = starts[tp_rank], starts[tp_rank + 1]
+
+            local_outs = self._encode_local_slices(
+                pixel_values[my_start:my_end],
+                tgt_sizes[my_start:my_end],
+                use_vit_merger=use_vit_merger,
+                insert_layer_id=insert_layer_id,
+            )
+
+            m1, m2 = self.merger.merge_kernel_size
+            mt = self.merger.times
+            wh, ww = self.vit_merger.window_kernel_size if use_vit_merger else (1, 1)
+            div_h = wh * (m1**mt)
+            div_w = ww * (m2**mt)
+            out_toks = [
+                (int(h) // div_h) * (int(w) // div_w) for h, w in tgt_sizes.tolist()
+            ]
+            rank_toks = [
+                sum(out_toks[starts[r] : starts[r + 1]]) for r in range(tp_size)
+            ]
+            max_rank_tok = max(rank_toks)
+            local_cat = torch.cat(local_outs, dim=0)
+            n_local, llm_d = local_cat.shape
+            if n_local < max_rank_tok:
+                pad_buf = torch.empty(
+                    (max_rank_tok, llm_d),
+                    dtype=local_cat.dtype,
+                    device=local_cat.device,
+                )
+                pad_buf[:n_local] = local_cat
+            else:
+                pad_buf = local_cat.contiguous()
+
+            gathered = tensor_model_parallel_all_gather(pad_buf, dim=0)
+            results: list[torch.Tensor] = []
+            for r in range(tp_size):
+                r_base = r * max_rank_tok
+                off = 0
+                for idx in range(starts[r], starts[r + 1]):
+                    nt = out_toks[idx]
+                    results.append(gathered[r_base + off : r_base + off + nt])
+                    off += nt
+            return results
+
+        return self._encode_local_slices(
+            pixel_values,
+            tgt_sizes,
+            use_vit_merger=use_vit_merger,
+            insert_layer_id=insert_layer_id,
+        )
 
     def _process_vision_input(self, image_input, use_vit_merger=None):
         if image_input["type"] == "image_embeds":

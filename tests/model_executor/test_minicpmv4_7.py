@@ -348,3 +348,128 @@ def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
 
     assert len(outputs) == 1
     assert len(outputs[0].outputs[0].token_ids) > 0
+
+
+@pytest.mark.parametrize("downsample_mode", ["16x", "4x"])
+@pytest.mark.parametrize("tp_size", [2, 3])
+def test_vision_slice_dp_shards_and_matches_unsharded(
+    monkeypatch, downsample_mode: str, tp_size: int
+):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models import minicpmv4_6 as mod
+
+    # Uneven slice sizes (e.g. thumbnail + high-res slices) to cover padding
+    # and uneven shards.
+    tgt_sizes = torch.tensor(
+        [[8, 12], [12, 8], [12, 8], [8, 8], [12, 12]], dtype=torch.long
+    )
+    pixel_values = [
+        torch.full((3, 14, int(h * w * 14)), float(i + 1))
+        for i, (h, w) in enumerate(tgt_sizes.tolist())
+    ]
+    data = {
+        "type": "pixel_values",
+        "pixel_values": pixel_values,
+        "tgt_sizes": tgt_sizes,
+        "num_slices": torch.tensor([len(pixel_values)]),
+    }
+
+    embed_dim = 16
+    model = mod.MiniCPMV4_6ForConditionalGeneration.__new__(
+        mod.MiniCPMV4_6ForConditionalGeneration
+    )
+    model.config = SimpleNamespace(insert_layer_id=6, downsample_mode="16x")
+    model.vit_merger = SimpleNamespace(window_kernel_size=(2, 2))
+    model.merger = SimpleNamespace(merge_kernel_size=(2, 2), times=1)
+
+    calls: list[int] = []
+
+    def fake_encode(pvs, ts, *, use_vit_merger, insert_layer_id):
+        calls.append(len(pvs))
+        div = 4 if use_vit_merger else 2
+        outs = []
+        for pv, (h, w) in zip(pvs, ts.tolist()):
+            n_tok = (int(h) // div) * (int(w) // div)
+            tag = pv[0, 0, 0].item()
+            outs.append(
+                torch.arange(n_tok * embed_dim, dtype=torch.float32).reshape(
+                    n_tok, embed_dim
+                )
+                + tag * 1000.0
+            )
+        return outs
+
+    model._encode_local_slices = fake_encode
+
+    # Unsharded baseline (TP=1)
+    model.use_data_parallel = False
+    monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    ref_outs = model.get_vision_hidden_states(data, downsample_mode=downsample_mode)
+    assert calls == [len(pixel_values)]
+
+    # Simulated TP ranks with data-parallel slice sharding
+    model.use_data_parallel = True
+    monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: tp_size)
+
+    rank_buffers: list[torch.Tensor] = []
+    calls.clear()
+    for rank in range(tp_size):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        captured: dict[str, torch.Tensor] = {}
+
+        def capture_gather(t, dim=0, cap=captured):
+            cap["buf"] = t.clone()
+            return t.repeat(tp_size, 1)
+
+        monkeypatch.setattr(mod, "tensor_model_parallel_all_gather", capture_gather)
+        model.get_vision_hidden_states(data, downsample_mode=downsample_mode)
+        rank_buffers.append(captured["buf"])
+
+    # Every rank only encoded its own shard, and shards partition all B slices.
+    assert sum(calls) == len(pixel_values)
+    assert all(c < len(pixel_values) for c in calls)
+
+    gathered_all = torch.cat(rank_buffers, dim=0)
+    for rank in range(tp_size):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        monkeypatch.setattr(
+            mod,
+            "tensor_model_parallel_all_gather",
+            lambda t, dim=0: gathered_all,
+        )
+        dp_outs = model.get_vision_hidden_states(data, downsample_mode=downsample_mode)
+        assert len(dp_outs) == len(ref_outs)
+        for dp_t, ref_t in zip(dp_outs, ref_outs):
+            assert torch.equal(dp_t, ref_t)
+
+
+def test_vision_slice_dp_falls_back_when_slices_fewer_than_tp(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models import minicpmv4_6 as mod
+
+    model = mod.MiniCPMV4_6ForConditionalGeneration.__new__(
+        mod.MiniCPMV4_6ForConditionalGeneration
+    )
+    model.config = SimpleNamespace(insert_layer_id=6, downsample_mode="16x")
+    model.vit_merger = SimpleNamespace(window_kernel_size=(2, 2))
+    model.merger = SimpleNamespace(merge_kernel_size=(2, 2), times=1)
+    model.use_data_parallel = True
+
+    monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        mod,
+        "tensor_model_parallel_all_gather",
+        lambda *a, **kw: pytest.fail("all_gather must not run when B < tp_size"),
+    )
+    model._encode_local_slices = lambda pvs, ts, **kw: [torch.ones(4, 8)]
+
+    data = {
+        "type": "pixel_values",
+        "pixel_values": [torch.zeros(3, 14, 14 * 64)],
+        "tgt_sizes": torch.tensor([[8, 8]], dtype=torch.long),
+        "num_slices": torch.tensor([1]),
+    }
+    outs = model.get_vision_hidden_states(data)
+    assert len(outs) == 1 and outs[0].shape == (4, 8)
