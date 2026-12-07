@@ -16,9 +16,9 @@ pytestmark = pytest.mark.skipif(
     [
         ("auto", True, 0),
         ("bfloat16", False, 0),
-        ("nvfp4", True, 2),
+        ("nvfp4", False, 2),
     ],
-    ids=["bf16-eager", "bf16-graphs", "nvfp4-eager-mtp"],
+    ids=["bf16-eager", "bf16-graphs", "nvfp4-graphs-mtp-smoke"],
 )
 def test_xpu_dummy_prefill_decode_preserves_request_state(
     tmp_path,
