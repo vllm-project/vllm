@@ -111,7 +111,9 @@ def test_completion_backends_keep_client_side_template(
 
 
 @pytest.mark.benchmark
-@pytest.mark.parametrize("backend", ["openai-chat", "openai-responses"])
+@pytest.mark.parametrize(
+    "backend", ["openai-chat", "openai-responses", "vllm-systemone"]
+)
 def test_server_chat_backends_send_chat_template_kwargs(backend: str) -> None:
     """Chat backends skip the client-side render, so --chat-template-kwargs must
     reach the server in the request body instead of being dropped."""

@@ -70,7 +70,11 @@ _SENSITIVE_ARG_FIELDS = ("header",)
 # `chat_template_kwargs` from the request body. `get_samples` skips the
 # client-side render for every chat backend, so for these the kwargs must
 # travel with each request instead.
-SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS = ("openai-chat", "openai-responses")
+SERVER_CHAT_TEMPLATE_KWARGS_BACKENDS = (
+    "openai-chat",
+    "openai-responses",
+    "vllm-systemone",
+)
 
 
 def _add_chat_template_kwargs(
@@ -2121,8 +2125,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         help="A JSON string of kwargs for the chat template. With a completion "
         "backend they are forwarded to the tokenizer's apply_chat_template when a "
         "dataset renders prompts client-side (e.g. custom / speed_bench). With "
-        "--backend openai-chat or openai-responses, the server renders the "
-        "template, so they are sent as `chat_template_kwargs` in each request. "
+        "--backend openai-chat, openai-responses or vllm-systemone, the server "
+        "renders the template, so they are sent as `chat_template_kwargs` in "
+        "each request. "
         "Example: '{\"thinking\": true}' to enable reasoning models.",
     )
     parser.add_argument(
