@@ -3,11 +3,10 @@
 """The SoloSpec draft pass of a Nemotron-H target.
 
 The method is described in `vllm/v1/worker/gpu/spec_decode/solospec/`. With
-SoloSpec, Nemotron-H builds its Mamba mixers as `SoloSpecMambaMixer2` and gives
-its attention layers the SoloSpec FlashInfer backend (`model.py`). This module
-builds the rest from the adapter folder: the draft model with the adapter's
-LoRA factors (`solospec_draft.py`) and the metadata of the Mamba layers'
-read-only pass (`solospec_mamba.py`).
+SoloSpec, Nemotron-H gives its attention layers the SoloSpec FlashInfer backend
+(`model.py`). This module builds the rest from the adapter folder: the draft
+model with the adapter's LoRA factors (`solospec_draft.py`) and the metadata of
+the Mamba layers' read-only pass.
 """
 
 from collections.abc import Sequence
@@ -18,9 +17,10 @@ import torch.nn as nn
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
+from vllm.v1.worker.gpu.spec_decode.solospec.lora import SoloSpecLoRA
+from vllm.v1.worker.gpu.spec_decode.solospec.mamba import SoloSpecMambaDraftBuffers
 
-from .solospec_draft import NemotronHDraftModel, SoloSpecLoRA, kept_layers
-from .solospec_mamba import SoloSpecMambaDraftBuffers, SoloSpecMambaMixer2
+from .solospec_draft import NemotronHDraftModel, adapter_targets, kept_layers
 
 if TYPE_CHECKING:
     from .model import NemotronHForCausalLM
@@ -37,21 +37,17 @@ class NemotronHSoloSpecDraft:
         skip_layers: Sequence[str],
     ) -> None:
         vllm_config = target.vllm_config
-        mixers = [m for m in target.modules() if isinstance(m, MambaMixer2)]
-        # A stock mixer would store its state in the draft pass.
-        if stock := [
-            m.prefix for m in mixers if not isinstance(m, SoloSpecMambaMixer2)
-        ]:
-            raise ValueError(
-                f"SoloSpec needs Mamba layers built for its draft pass; {stock} "
-                "are not. Build the model with the SoloSpec speculative config."
-            )
         layers = target.model.layers
         kept = kept_layers(len(layers), list(skip_layers))
-        lora = SoloSpecLoRA(adapter_dir, target, vllm_config.model_config.dtype)
+        lora = SoloSpecLoRA(
+            adapter_dir,
+            target,
+            adapter_targets(target.config.hybrid_override_pattern),
+            vllm_config.model_config.dtype,
+        )
         self.model: nn.Module = NemotronHDraftModel(target, lora, kept)
         self.mamba_buffers: SoloSpecMambaDraftBuffers | None = None
-        if mixers:
+        if any(isinstance(m, MambaMixer2) for m in target.modules()):
             self.mamba_buffers = SoloSpecMambaDraftBuffers(
                 vllm_config.scheduler_config.max_num_seqs,
                 vllm_config.num_speculative_tokens,

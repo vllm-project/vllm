@@ -13,11 +13,12 @@ The draft pass leaves the committed state as it was. The rows write their KV
 into the lookahead slots, which the next verification overwrites, and
 recurrent layers run a read-only pass from each request's committed state.
 The target builds the draft model (`interface.py`); it is compiled apart from
-the target's graph and replays one FULL CUDA graph per batch size
-(`cudagraph.py`). See docs/features/speculative_decoding/solospec.md.
+the target's graph and has CUDA graphs of its own (`cudagraph.py`). See
+docs/features/speculative_decoding/solospec.md.
 """
 
 from collections.abc import Callable
+from difflib import get_close_matches
 from functools import partial
 from typing import Any
 
@@ -25,6 +26,7 @@ import torch
 import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
+from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.compilation.decorators import support_torch_compile
 from vllm.compilation.wrapper import remove_bytecode_hooks
 from vllm.config import VllmConfig, replace
@@ -47,6 +49,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inpu
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     TREE_HEAD_KEYS,
+    SoloSpecSettings,
     SoloSpecSpeculatorConfig,
     unmet_requirements,
 )
@@ -97,13 +100,21 @@ class SoloSpecSpeculator(DraftModelSpeculator):
                 f"SoloSpec requires {'; '.join(unmet)}. Adapter: {self.adapter_dir}."
             )
         extra = self.settings.model_extra or {}
-        if ignored := sorted(extra.keys() - TREE_HEAD_KEYS):
-            logger.warning(
-                "SoloSpec ignores %s in the adapter's settings: they configure "
-                "draft paths that SoloSpec does not have. MoE layers route each "
-                "draft row as the target routes a token.",
-                ignored,
-            )
+        for key in sorted(extra.keys() - TREE_HEAD_KEYS):
+            if close := get_close_matches(key, SoloSpecSettings.model_fields, n=1):
+                logger.warning(
+                    "SoloSpec ignores %r in the adapter's settings. It looks like "
+                    "a typo of %r.",
+                    key,
+                    close[0],
+                )
+            else:
+                logger.warning(
+                    "SoloSpec ignores %r in the adapter's settings: it configures "
+                    "a draft path that SoloSpec does not have. MoE layers route "
+                    "each draft row as the target routes a token.",
+                    key,
+                )
         super().__init__(vllm_config, device)
         self.mask_token_id = self.settings.mask_token_id
         self.draft: SoloSpecDraft | None = None
@@ -239,31 +250,32 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             if any(isinstance(group.kv_cache_spec, MambaSpec) for group in groups):
                 self.num_accepted_tokens = state.num_accepted_tokens_gpu
             elif groups:
+                # The automatic choice of backend can differ from FlashInfer.
+                if any(group.backend.get_name() != "FLASHINFER" for group in groups):
+                    raise ValueError(
+                        "SoloSpec needs the FlashInfer attention backend "
+                        "(--attention-backend FLASHINFER)."
+                    )
                 self.kv_group_ids.append(group_id)
         if not self.kv_group_ids:
             raise ValueError("SoloSpec needs a target with attention layers.")
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        """The draft pass runs in a FULL CUDA graph whenever the target uses
-        CUDA graphs. Refuses a decode mode or a backend without FULL graphs."""
-        if cudagraph_mode != CUDAGraphMode.NONE:
-            # A draft pass is a forward of the target model, so it never runs
-            # outside a graph when the target runs in one.
-            if cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
-                raise ValueError(
-                    "SoloSpec needs full CUDA graphs for decode, not "
-                    f"cudagraph_mode={cudagraph_mode.name}."
-                )
-            if (
-                self.attn_cg_support.min_cg_support.value
-                < AttentionCGSupport.UNIFORM_BATCH.value
-            ):
-                raise ValueError(
-                    "SoloSpec needs full CUDA graphs for its draft block, which "
-                    f"the {self.attn_cg_support.min_cg_attn_backend} attention "
-                    "backend does not support."
-                )
+        """The draft pass runs in a FULL CUDA graph when the target decodes in
+        one and the attention backend graphs non-causal blocks, else in
+        piecewise graphs when the target has compiled ones."""
+        supports_full = (
+            self.attn_cg_support.min_cg_support.value
+            >= AttentionCGSupport.UNIFORM_BATCH.value
+        )
+        if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL and supports_full:
             cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        elif cudagraph_mode.has_piecewise_cudagraphs() and not (
+            is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)
+        ):
+            cudagraph_mode = CUDAGraphMode.PIECEWISE
+        else:
+            cudagraph_mode = CUDAGraphMode.NONE
         self.cudagraph_manager = SoloSpecCudaGraphManager(
             self.vllm_config,
             self.device,

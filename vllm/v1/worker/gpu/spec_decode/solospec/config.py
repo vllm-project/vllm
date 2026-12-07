@@ -49,9 +49,9 @@ class SoloSpecSettings(BaseModel):
     """The settings of an adapter, from the settings file of its folder. They
     describe how the adapter was trained, so they belong with it."""
 
-    # Keys of draft paths that SoloSpec does not have (for example shared MoE
-    # routing) are kept, so that the speculator can name them when it ignores
-    # them.
+    # Unknown keys, such as those of draft paths that SoloSpec does not have
+    # (for example shared MoE routing) or typos, are kept, so that the
+    # speculator can name them when it ignores them.
     model_config = ConfigDict(extra="allow", frozen=True)
 
     mask_token_id: int = Field(ge=0)
@@ -72,6 +72,9 @@ class SoloSpecSettings(BaseModel):
     folder then holds the head's weights (`tree_head/model.safetensors`), and
     the other `litetree_*` keys give its config, as in a LiteTree drafter's
     `dflash_config`."""
+    block_size: int | None = Field(default=None, ge=2)
+    """Rows of the draft blocks that the adapter was trained on, if known.
+    `num_speculative_tokens` must then be below it."""
 
 
 @cache
@@ -103,6 +106,9 @@ def unmet_requirements(
 ) -> list[str]:
     """The requirements of SoloSpec that this setup does not meet, by name."""
     # Imported here, as in adapter_dir: every process imports this module.
+    from vllm import envs
+    from vllm.platforms import current_platform
+    from vllm.utils.platform_utils import is_uva_available
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
     cache_config = vllm_config.cache_config
@@ -130,6 +136,11 @@ def unmet_requirements(
         "the FlashInfer attention backend": (
             backend is None or backend.name == "FLASHINFER"
         ),
+        # FlashInfer runs a non-causal block on an NVFP4 KV cache with XQA only.
+        "no NVFP4 KV cache, except on compute capability 12.x": (
+            not cache_config.cache_dtype.startswith("nvfp4")
+            or current_platform.is_device_capability_family(120)
+        ),
         # The draft pass runs the attention layers again, which would save
         # their KV a second time.
         "no KV transfer": vllm_config.kv_transfer_config is None,
@@ -139,9 +150,20 @@ def unmet_requirements(
             offload_config.prefetch.offload_group_size == 0
             or offload_config.offload_backend == "uva"
         ),
+        # Without UVA, CPU offloading moves a layer's weights to the GPU in the
+        # layer's forward, which the draft pass does not call.
+        "CPU weight offloading through UVA only": (
+            offload_config.uva.cpu_offload_gb == 0
+            or (is_uva_available() and not envs.VLLM_WEIGHT_OFFLOADING_DISABLE_UVA)
+        ),
         # The draft logits are read at the mask token.
         f"mask_token_id below the vocabulary size {vocab_size}": (
             settings.mask_token_id < vocab_size
+        ),
+        f"num_speculative_tokens below the adapter's block_size "
+        f"{settings.block_size}": (
+            settings.block_size is None
+            or vllm_config.num_speculative_tokens < settings.block_size
         ),
     }
     return [name for name, met in requirements.items() if not met]

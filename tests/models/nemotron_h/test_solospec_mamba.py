@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The SoloSpec Mamba2 mixer of Nemotron-H against the stock `MambaMixer2`."""
+"""The read-only pass of `MambaMixer2` in the SoloSpec draft pass, on a Mamba2
+layer of Nemotron-H."""
 
 from math import prod
 
@@ -17,15 +18,12 @@ from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
-from vllm.models.nemotron_h.common.solospec_mamba import (
-    SoloSpecMambaDraftBuffers,
-    SoloSpecMambaMixer2,
-)
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.worker.gpu.spec_decode.solospec.mamba import SoloSpecMambaDraftBuffers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -39,11 +37,11 @@ NUM_ACCEPTED = [1, 3, 8, 5, 1]
 def _make_layers(
     tmp_path,
     backend: MambaBackendEnum = MambaBackendEnum.TRITON,
-    draft_cls: type[SoloSpecMambaMixer2] = SoloSpecMambaMixer2,
-) -> tuple[SoloSpecMambaMixer2, MambaMixer2, SoloSpecMambaDraftBuffers]:
-    """A SoloSpec layer of class `draft_cls` and a stock Mamba2 layer of
-    Nemotron-H with equal weights and caches, and the draft buffers of their
-    cache spec."""
+    draft_cls: type[MambaMixer2] = MambaMixer2,
+) -> tuple[MambaMixer2, MambaMixer2, SoloSpecMambaDraftBuffers]:
+    """Two Mamba2 layers of Nemotron-H with equal weights and caches, one of
+    class `draft_cls` for the read-only pass and one for verification, and the
+    draft buffers."""
     config = NemotronHConfig()
     config.save_pretrained(tmp_path)
     vllm_config = get_current_vllm_config()
@@ -54,7 +52,7 @@ def _make_layers(
     vllm_config.mamba_config = MambaConfig(backend=backend)
     layer_classes: tuple[type[MambaMixer2], ...] = (draft_cls, MambaMixer2)
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
-        draft, stock = (
+        draft, verifier = (
             cls(
                 hidden_size=config.hidden_size,
                 ssm_state_size=config.ssm_state_size,
@@ -79,7 +77,7 @@ def _make_layers(
     draft.A.data.uniform_(-1.0, -0.1)
     draft.D.data.normal_()
     draft.dt_bias.data.normal_(std=0.5)
-    stock.load_state_dict(draft.state_dict())
+    verifier.load_state_dict(draft.state_dict())
 
     # Block 0 is the null block; each request has 1 + NUM_SPEC blocks.
     num_blocks = 1 + len(NUM_ACCEPTED) * BLOCK_LEN
@@ -89,7 +87,7 @@ def _make_layers(
     draft.bind_kv_cache(pages)
     for state in draft.kv_cache:
         state.normal_()
-    stock.bind_kv_cache(pages.clone())
+    verifier.bind_kv_cache(pages.clone())
 
     spec = MambaSpec(
         block_size=vllm_config.cache_config.block_size, shapes=shapes, dtypes=dtypes
@@ -109,7 +107,7 @@ def _make_layers(
     buffers = SoloSpecMambaDraftBuffers(
         max_num_reqs=8, num_spec_tokens=NUM_SPEC, device=torch.device("cuda")
     )
-    return draft, stock, buffers
+    return draft, verifier, buffers
 
 
 def _state_indices(padding: int) -> torch.Tensor:
@@ -169,23 +167,6 @@ def _run(layer: MambaMixer2, metadata, projected_states: torch.Tensor):
     return output
 
 
-@torch.inference_mode()
-def test_verification_equals_stock(dist_init, tmp_path):
-    """Outside a read-only pass the layer is `MambaMixer2`: a verification step
-    gives the same outputs and stores the same conv and SSM states."""
-    draft, stock, _ = _make_layers(tmp_path)
-    metadata = _verify_metadata()
-    projected_states = _projected_states(draft)
-    before = [state.clone() for state in draft.kv_cache]
-
-    output = _run(draft, metadata, projected_states)
-
-    assert torch.equal(output, _run(stock, metadata, projected_states))
-    for old, new, expected in zip(before, draft.kv_cache, stock.kv_cache):
-        assert torch.equal(new, expected)
-        assert not torch.equal(new, old)
-
-
 @pytest.fixture
 def conv_layout(request, monkeypatch):
     """The conv state layout of the test, `SD` or `DS`."""
@@ -200,24 +181,24 @@ def conv_layout(request, monkeypatch):
     "backend", [MambaBackendEnum.TRITON, MambaBackendEnum.FLASHINFER]
 )
 @torch.inference_mode()
-def test_read_only_pass_equals_stock_and_keeps_the_cache(
+def test_read_only_pass_equals_verification_and_keeps_the_cache(
     dist_init, tmp_path, backend, conv_layout
 ):
-    """A read-only pass gives the outputs of a stock verification that starts
+    """A read-only pass gives the outputs of a verification of the same rows
     from the same committed states, and stores no conv or SSM state, in both
-    conv state layouts."""
+    conv state layouts. The verification stores its states."""
     if backend == MambaBackendEnum.FLASHINFER:
         pytest.importorskip("flashinfer.mamba")
-    draft, stock, buffers = _make_layers(tmp_path, backend)
+    draft, verifier, buffers = _make_layers(tmp_path, backend)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     before = [state.clone() for state in draft.kv_cache]
 
     output = _run(draft, buffers.read_only(metadata), projected_states)
 
-    expected = _run(stock, metadata, projected_states)
+    expected = _run(verifier, metadata, projected_states)
     assert torch.equal(output, expected)
-    for old, new, verified in zip(before, draft.kv_cache, stock.kv_cache):
+    for old, new, verified in zip(before, draft.kv_cache, verifier.kv_cache):
         assert torch.equal(new, old)
         assert not torch.equal(verified, old)
 
@@ -225,26 +206,27 @@ def test_read_only_pass_equals_stock_and_keeps_the_cache(
 @requires_tree_kernels
 @torch.inference_mode()
 def test_tree_layer_runs_the_read_only_pass(dist_init, tmp_path):
-    """With a tree head, the layer also verifies draft trees. While the last
-    verify step was a tree step (`tree.active`), a read-only pass still starts
-    from the committed states, gives the stock outputs and stores nothing."""
-    from vllm.models.nemotron_h.nvidia.solospec_tree import SoloSpecTreeMambaMixer2
+    """With a tree head, the layer also verifies draft trees. The draft pass
+    clears `tree.active`, so with a bound tree a read-only pass still starts
+    from the committed states, gives the outputs of a verification and stores
+    nothing."""
+    from vllm.models.nemotron_h.nvidia.tree_mamba import TreeMambaMixer2
     from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
 
-    draft, stock, buffers = _make_layers(
-        tmp_path, MambaBackendEnum.FLASHINFER, SoloSpecTreeMambaMixer2
+    draft, verifier, buffers = _make_layers(
+        tmp_path, MambaBackendEnum.FLASHINFER, TreeMambaMixer2
     )
-    assert isinstance(draft, SoloSpecTreeMambaMixer2)
+    assert isinstance(draft, TreeMambaMixer2)
     tree = TreeState(1, torch.device("cuda"), BLOCK_LEN, draft.conv_kernel_size - 1)
     draft.bind_tree(tree)
-    tree.active = True
+    tree.active = False
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     before = [state.clone() for state in draft.kv_cache]
 
     output = _run(draft, buffers.read_only(metadata), projected_states)
 
-    assert torch.equal(output, _run(stock, metadata, projected_states))
+    assert torch.equal(output, _run(verifier, metadata, projected_states))
     for old, new in zip(before, draft.kv_cache):
         assert torch.equal(new, old)
 
@@ -253,8 +235,8 @@ def test_tree_layer_runs_the_read_only_pass(dist_init, tmp_path):
 def test_read_only_pass_in_a_cuda_graph(dist_init, tmp_path):
     """A captured read-only pass reads its persistent buffers: replayed with new
     inputs, committed counts, state blocks, padding and states, it still gives
-    the stock outputs and stores nothing."""
-    draft, stock, buffers = _make_layers(tmp_path)
+    the outputs of a verification and stores nothing."""
+    draft, verifier, buffers = _make_layers(tmp_path)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     output = _new_output(draft)
@@ -280,14 +262,14 @@ def test_read_only_pass_in_a_cuda_graph(dist_init, tmp_path):
     assert num_accepted is not None and state_indices is not None
     num_accepted.copy_(torch.tensor([1, 8, 2, 4, 6], dtype=torch.int32))
     state_indices.copy_(_state_indices(padding=0))
-    for state, stock_state in zip(draft.kv_cache, stock.kv_cache):
+    for state, verifier_state in zip(draft.kv_cache, verifier.kv_cache):
         state.normal_()
-        stock_state.copy_(state)
+        verifier_state.copy_(state)
     before = [state.clone() for state in draft.kv_cache]
     output.zero_()
     graph.replay()
 
-    expected = _run(stock, metadata, new_projected_states)
+    expected = _run(verifier, metadata, new_projected_states)
     assert torch.equal(output, expected)
     for old, new in zip(before, draft.kv_cache):
         assert torch.equal(new, old)
