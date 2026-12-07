@@ -3201,13 +3201,10 @@ class Scheduler(SchedulerInterface):
         Deepest cached prefix first, arrival order breaking ties; a request
         that arrived more than `peek_lpm_max_wait_s` ago goes ahead of the
         rest, oldest first. Only plain, not-yet-computed WAITING requests move;
-        others keep their exact position. Skipped while KV usage is below the
-        cache-aware threshold.
+        others keep their exact position.
         """
         waiting = self.waiting
         if len(waiting) < 2:
-            return
-        if self.kv_cache_manager.usage < self.cache_aware_threshold:
             return
         head = list(waiting)
         slots = [

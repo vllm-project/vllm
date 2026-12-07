@@ -17,8 +17,6 @@ from .utils import create_requests, create_scheduler
 
 
 def _peek_scheduler(**kw):
-    # Reorder at any KV usage: these tests start from an empty cache.
-    kw.setdefault("cache_aware_admission_threshold", 0.0)
     return create_scheduler(
         scheduling_policy="peek-lpm", enable_prefix_caching=True, **kw
     )
@@ -130,18 +128,20 @@ def test_reorder_does_not_query_kv_connector():
     assert calls == []
 
 
-def test_skipped_below_usage_threshold():
-    # Below the cache-aware usage threshold the reorder (and its per-request
-    # cache probe) is skipped and arrival order stands.
+def test_ignores_usage_threshold():
+    # The cache-aware usage threshold gates only the windowed reorder:
+    # peek-lpm reorders even on an empty cache under the default threshold.
     scheduler = _peek_scheduler(cache_aware_admission_threshold=0.5)
+    assert scheduler.kv_cache_manager.usage < 0.5
     reqs = create_requests(num_requests=3, num_tokens=40)
     for r in reqs:
         scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    probed = _record_probes(scheduler)
+    _stub_hits(
+        scheduler,
+        {reqs[0].request_id: 0, reqs[1].request_id: 0, reqs[2].request_id: 16},
+    )
     scheduler._reorder_waiting_peek_lpm()
-    assert probed == []
-    assert _order(scheduler) == ids
+    assert _order(scheduler)[0] == reqs[2].request_id
 
 
 def test_overdue_requests_go_first_oldest_first():

@@ -206,14 +206,14 @@ class SchedulerConfig:
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties).
     - "peek-lpm" means longest-prefix-match: on each step that can admit a
-      request while KV cache usage is at least
-      `cache_aware_admission_threshold`, the waiting queue is reordered so
-      requests with the deepest cached prefix are admitted first (ties by
-      arrival), except that requests older than `peek_lpm_max_wait_s` go
-      first, oldest first. Requests that hold KV blocks, or that may load KV
-      asynchronously while async KV load limits are set, are queued
-      separately and not reordered. Needs prefix caching; without it, runs
-      as fcfs."""
+      request, the waiting queue is reordered so requests with the deepest
+      cached prefix are admitted first (ties by arrival), except that requests
+      older than `peek_lpm_max_wait_s` go first, oldest first. Unlike
+      `cache_aware_admission_window`, it ignores
+      `cache_aware_admission_threshold`. Requests that hold KV blocks, or
+      that may load KV asynchronously while async KV load limits are set, are
+      queued separately and not reordered. Needs prefix caching; without it,
+      runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -298,14 +298,13 @@ class SchedulerConfig:
     the usual queue depth."""
 
     cache_aware_admission_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
-    """KV cache usage below which `cache_aware_admission_window` and the
-    "peek-lpm" reorder are not applied.
+    """KV cache usage below which `cache_aware_admission_window` is not applied.
 
     Defaults to 0.5, so the window engages only once the cache is at least half
     used. Below that there is room for both prompts and reordering would change
     admission order without an eviction to avoid, which is a fairness cost for
     no benefit. It also means the per-request cache probe is skipped entirely
-    while the cache is roomy. Set to 0.0 to always apply them."""
+    while the cache is roomy. Set to 0.0 to reorder on every step."""
 
     peek_lpm_max_wait_s: float = Field(default=10.0, ge=0.0)
     """Age, in seconds since arrival, after which "peek-lpm" stops reordering
