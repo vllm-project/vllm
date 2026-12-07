@@ -77,6 +77,7 @@ impl RenderConfig {
     /// Validate configuration before initializing renderer/tokenizer backends
     /// or binding a listener, resolving names against `registry`.
     pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
+        registry.validate_renderer_selection(&self.renderer)?;
         registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if self.max_logprobs.is_some_and(|value| value < -1) {
             bail!("max_logprobs must be non-negative or -1");
@@ -191,7 +192,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             hf_overrides: config.hf_overrides.clone(),
             generation_config: Default::default(),
             override_generation_config: Default::default(),
-            renderer: config.renderer,
+            renderer: config.renderer.clone(),
             tool_call_parser: config.tool_call_parser.clone(),
             reasoning_parser: config.reasoning_parser.clone(),
             language_model_only: config.language_model_only,

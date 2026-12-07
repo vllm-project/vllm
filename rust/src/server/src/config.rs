@@ -521,6 +521,7 @@ impl ServerConfig {
                  does not log request bodies; only DEBUG is supported with --enable-log-requests"
             );
         }
+        registry.validate_renderer_selection(&self.renderer)?;
         registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if matches!(
             self.tool_strict_level,

@@ -163,7 +163,10 @@ fn render_args_build_config_without_tls() {
     assert!(config.skip_model_name_validation);
     assert_eq!(config.tool_call_parser, ParserSelection::Auto);
     assert_eq!(config.reasoning_parser, ParserSelection::Auto);
-    assert_eq!(config.renderer, RendererSelection::DeepSeekV32);
+    assert_eq!(
+        config.renderer,
+        RendererSelection::Explicit("deepseek_v32".to_string())
+    );
     assert_eq!(config.max_logprobs, Some(-1));
     let limit = |modality| config.limit_mm_per_prompt[&modality].count();
     assert_eq!(limit(MmModality::Image), Some(2));
@@ -197,7 +200,10 @@ fn render_args_select_native_glm5_next() {
     let Command::Render(args) = cli.command else {
         panic!("expected render args");
     };
-    assert_eq!(args.into_config().renderer, RendererSelection::Glm5Next);
+    assert_eq!(
+        args.into_config().renderer,
+        RendererSelection::Explicit("glm5_next".to_string())
+    );
 }
 
 #[test]
@@ -1717,7 +1723,10 @@ fn serve_args_accept_explicit_deepseek_v32_renderer() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.renderer, RendererSelection::DeepSeekV32);
+    assert_eq!(
+        args.runtime.renderer,
+        RendererSelection::Explicit("deepseek_v32".to_string())
+    );
 }
 
 /// `--default-mm-loras` reaches the frontend config on both startup paths,
@@ -2447,21 +2456,23 @@ fn frontend_args_json_accepts_api_key_list() {
 
 #[test]
 fn serve_args_reject_unknown_renderer_value() {
-    let error = Cli::try_parse_from([
+    let cli = Cli::try_parse_from([
         "vllm-rs",
         "serve",
         "Qwen/Qwen3-0.6B",
         "--tokenizer-mode",
         "definitely_missing",
     ])
-    .unwrap_err();
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let error = frontend_config(&args, "tcp://127.0.0.1:0".into(), &topology(&args))
+        .validate()
+        .unwrap_err();
 
-    expect![[r#"
-        error: invalid value 'definitely_missing' for '--tokenizer-mode <RENDERER>': unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, harmony, inkling, kimi_k3, glm5_next, qwen4, ergo)
-
-        For more information, try '--help'.
-    "#]]
-    .assert_eq(&error.to_string());
+    expect!["unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, ergo, glm5_next, harmony, inkling, kimi_k3, qwen4)"]
+        .assert_eq(&format!("{error:#}"));
 }
 
 #[test]
@@ -3078,7 +3089,10 @@ fn frontend_args_json_accepts_supported_non_default_fields() {
         args.runtime.reasoning_parser,
         ParserSelection::Explicit("qwen3_thinking".to_string())
     );
-    assert_eq!(args.runtime.renderer, RendererSelection::DeepSeekV32);
+    assert_eq!(
+        args.runtime.renderer,
+        RendererSelection::Explicit("deepseek_v32".to_string())
+    );
     assert!(args.runtime.language_model_only);
     assert_eq!(args.runtime.max_logprobs, Some(-1));
     assert_eq!(args.runtime.shutdown_timeout, 3);

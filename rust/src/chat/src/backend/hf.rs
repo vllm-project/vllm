@@ -23,11 +23,7 @@ use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::registry::ModelRegistry;
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
-use crate::renderer::{
-    DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
-    ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer,
-    KimiK3ChatRenderer, KimiK3Variant, Qwen4ChatRenderer,
-};
+use crate::renderer::{DynChatRenderer, RendererContext};
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
 
@@ -81,70 +77,31 @@ impl HfChatBackend {
             registry,
         )?;
 
-        let renderer = options.renderer.resolve(model_type);
+        let renderer = registry.renderers.resolve(&options.renderer, model_type, &model_id)?;
+        let renderer_name = renderer.map_or(RendererSelection::HF_LITERAL, |(name, _)| name);
         // Only the HF renderer renders Jinja templates.
-        if renderer != RendererSelection::Hf && options.chat_template.is_some() {
-            return Err(Error::UnsupportedChatTemplateOption { renderer });
+        if renderer.is_some() && options.chat_template.is_some() {
+            return Err(Error::UnsupportedChatTemplateOption {
+                renderer: renderer_name.to_owned(),
+            });
         }
         let chat_renderer: DynChatRenderer = match renderer {
-            RendererSelection::Auto => unreachable!("renderer auto should be resolved above"),
-            RendererSelection::Hf => Arc::new(HfChatRenderer::load(
+            None => Arc::new(HfChatRenderer::load(
                 &files,
                 options,
                 multimodal_render_info,
             )?),
-            RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
-                options.default_chat_template_kwargs,
-            )),
-            RendererSelection::DeepSeekV4 => Arc::new(
-                DeepSeekV4ChatRenderer::new(options.default_chat_template_kwargs)
-                    .with_tokenizer(tokenizer.clone())?,
-            ),
-            RendererSelection::DeepSeekV41 => Arc::new(
-                DeepSeekV41ChatRenderer::new(options.default_chat_template_kwargs)
-                    .with_tokenizer(tokenizer.clone())?,
-            ),
-            RendererSelection::Harmony => Arc::new(HarmonyChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )?),
-            RendererSelection::Inkling
-                if model_type == RendererSelection::INKLING2_MODEL_TYPE
-                    || model_type == RendererSelection::INKLING2_LOOP_MODEL_TYPE =>
-            {
-                Arc::new(InklingChatRenderer::new_inkling2(
-                    tokenizer.clone(),
-                    options.default_chat_template_kwargs,
-                )?)
-            }
-            RendererSelection::Inkling => Arc::new(InklingChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )?),
-            RendererSelection::KimiK3 => Arc::new(KimiK3ChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-                KimiK3Variant::from_model_type(model_type),
-            )),
-            RendererSelection::Ergo => Arc::new(ErgoChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )?),
-            RendererSelection::Glm5Next => Arc::new(
-                Glm5NextChatRenderer::new(options.default_chat_template_kwargs)
-                    .with_multimodal(model_type == "glm5_next")
-                    .with_tokenizer(tokenizer.clone())?,
-            ),
-            RendererSelection::Qwen4 => Arc::new(Qwen4ChatRenderer::new(
-                tokenizer.clone(),
-                options.default_chat_template_kwargs,
-            )),
+            Some((_, creator)) => creator.as_ref()(RendererContext {
+                model_type,
+                tokenizer: tokenizer.clone(),
+                default_chat_template_kwargs: options.default_chat_template_kwargs,
+            })?,
         };
 
         info!(
             model_id,
             model_type,
-            %renderer,
+            renderer = renderer_name,
             "loaded chat backend with Hugging Face model files"
         );
 
@@ -1019,7 +976,7 @@ mod tests {
     #[test]
     fn explicit_deepseek_renderer_overrides_generic_model_type() {
         let prompt = render_prompt(
-            RendererSelection::DeepSeekV32,
+            RendererSelection::Explicit("deepseek_v32".to_string()),
             r#"{"model_type":"qwen2"}"#,
             r#"{"chat_template":"{{ messages[0].content }}"}"#,
         );
