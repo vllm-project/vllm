@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ShardQ split of the ROCm FP8 sparse-indexer prefill (DeepSeek-V4.1).
+"""ShardQ split of the ROCm FP8 sparse-indexer prefill (DeepSeek-V4/V4.1).
 
 One GPU plays every TP rank: each rank scores its zigzag tokens, which must
 select what the replicated run selects for them, including a candidate
@@ -112,8 +112,11 @@ def _chunks(cache, tokens: np.ndarray):
     return chunks
 
 
-def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
-    """One indexer layer over all the rows, or over a rank's ShardQ `tokens`."""
+def _run(
+    monkeypatch, cache, split=None, tokens=None, cand=None, write=False, compact=False
+):
+    """One indexer layer over all the rows, or over a rank's ShardQ `tokens`
+    (with `compact`, q and weights hold just those rows)."""
     from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadata,
@@ -123,6 +126,8 @@ def _run(monkeypatch, cache, split=None, tokens=None, cand=None, write=False):
 
     ratio, q, weights, kv, _, _ = cache
     indices = None if tokens is None else torch.from_numpy(tokens).cuda()
+    if compact and indices is not None:
+        q, weights = q[indices], weights[indices]
     chunks = _chunks(cache, np.arange(ROWS) if tokens is None else tokens)
     metadata = DeepseekV32IndexerMetadata(
         seq_lens=torch.empty(0, device="cuda"),
@@ -209,3 +214,107 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             assert torch.equal(sets(local), sets(want[mine]))
             assert torch.equal(sets(out), sets(want))
         assert torch.equal(sets(cand[: len(mine)]), sets(ref_cand[mine]))
+        # A query built for this rank's rows only selects the same.
+        gathered.clear()
+        compact = _run(monkeypatch, two, split, tokens, compact=True)
+        assert torch.equal(sets(gathered[0]), sets(ref[0][mine]))
+        assert torch.equal(sets(compact), sets(ref[0]))
+
+
+@pytest.mark.parametrize("case", ["on", "off", "cudagraph", "padded", "no_prefill"])
+def test_compact_query_rows(monkeypatch, case):
+    """DeepSeek-V4 builds a compact index query only when the op can use it."""
+    from vllm.config import CUDAGraphMode
+    from vllm.models.deepseek_v4 import attention
+
+    rows = torch.arange(4)
+    prefill = SimpleNamespace(shardq_gather_indices=rows)
+    metadata = SimpleNamespace(
+        prefill=None if case == "no_prefill" else prefill,
+        decode=SimpleNamespace(requires_padding=case == "padded"),
+    )
+    context = SimpleNamespace(
+        attn_metadata={PREFIX: metadata},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+        if case == "cudagraph"
+        else CUDAGraphMode.NONE,
+    )
+    monkeypatch.setattr(attention, "get_forward_context", lambda: context)
+    indexer = SimpleNamespace(
+        shardq_compact_query=case != "off", k_cache=SimpleNamespace(prefix=PREFIX)
+    )
+    got = attention.DeepseekV4Indexer._shardq_query_rows(indexer)
+    assert got is (rows if case == "on" else None)
+
+
+@pytest.mark.parametrize("num_decode", [0, 6])
+def test_compact_query_build(monkeypatch, num_decode):
+    """DeepSeek-V4's index query built for a rank's ShardQ rows only (decode
+    rows first, then its prefill rows) equals those rows of the full build."""
+    from functools import partial
+
+    from vllm.config import CUDAGraphMode
+    from vllm.models.deepseek_v4 import attention
+
+    heads, dim, rope_dim, tokens, max_pos = 8, 128, 64, 40, 4096
+    torch.manual_seed(num_decode)
+    qr = torch.randn(tokens, heads * dim, device="cuda", dtype=torch.bfloat16)
+    qr_scale = torch.rand(tokens, 4, device="cuda") + 0.5
+    positions = torch.randperm(max_pos, device="cuda")[:tokens]
+    weights = torch.randn(tokens, heads, device="cuda", dtype=torch.bfloat16)
+    rotary = SimpleNamespace(
+        cos_sin_cache=torch.randn(max_pos, rope_dim, device="cuda")
+    )
+    rows = torch.cat(
+        [
+            torch.arange(num_decode, device="cuda"),
+            torch.arange(num_decode, tokens, 3, device="cuda"),
+        ]
+    )
+    metadata = SimpleNamespace(
+        max_seq_len=MAX_MODEL_LEN,
+        prefill=SimpleNamespace(shardq_gather_indices=rows),
+        decode=SimpleNamespace(requires_padding=False) if num_decode else None,
+    )
+    context = SimpleNamespace(
+        attn_metadata={PREFIX: metadata}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+    )
+    monkeypatch.setattr(attention, "get_forward_context", lambda: context)
+
+    indexer = SimpleNamespace(
+        compressor=None,
+        compress_ratio=4,
+        topk_tokens=TOPK,
+        n_head=heads,
+        head_dim=dim,
+        softmax_scale=dim**-0.5,
+        use_fp4_kv=False,
+        k_cache=SimpleNamespace(prefix=PREFIX),
+        # A row-wise projection that also reads its row of qr_scale.
+        _wq_b_proj=lambda x, s: (x.float() * s.sum(-1, keepdim=True)).to(x.dtype),
+    )
+    Indexer = attention.DeepseekV4Indexer
+    indexer._q_rope_quant = partial(Indexer._q_rope_quant, indexer)
+    indexer._shardq_query_rows = partial(Indexer._shardq_query_rows, indexer)
+
+    def build(compact: bool):
+        indexer.shardq_compact_query = compact
+        q, q_scale, w = Indexer.forward(
+            indexer,
+            None,
+            qr,
+            None,
+            weights,
+            positions,
+            rotary,
+            qr_scale,
+            skip_compressor=True,
+        )
+        assert q is not None and w is not None and q_scale is None
+        return q.view(torch.uint8), w
+
+    full_q, full_w = build(False)
+    q, w = build(True)
+    assert q.shape[0] == w.shape[0] == rows.numel()
+    assert torch.equal(q, full_q[rows])
+    assert torch.equal(w, full_w[rows])
