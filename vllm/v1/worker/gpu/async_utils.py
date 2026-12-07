@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -126,12 +126,15 @@ class AsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: "PendingAuxOutput | None",
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
+        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
     ):
+        self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
         # the one where the tensors were created.
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
+        self.copy_stream = copy_stream
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
@@ -189,8 +192,19 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes."""
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
+
     def get_output(self) -> ModelRunnerOutput:
-        self.copy_event.synchronize()
+        try:
+            self.copy_event.synchronize()
+        finally:
+            if self.take_kv_transfer_results is not None:
+                # Include transfers that finished while the GPU ran this step.
+                # On failure, they are reported with the step's KV output.
+                self.take_kv_transfer_results(self.model_runner_output)
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -229,6 +243,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if self.pending_aux_output is not None:
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
+            )
+            self.model_runner_output.aux_dropped_objects = (
+                self.pending_aux_output.take_dropped_objects()
             )
 
         if self._has_fault is not None and self._has_fault.item():
