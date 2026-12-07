@@ -416,6 +416,7 @@ def bmm_kernel(
     mask_n = offs_n < N  # [BLOCK_SIZE_N]
 
     if A_LARGE or B_LARGE or C_LARGE:
+        pid_b = pid_b.to(tl.int64)
         offs_m = offs_m.to(tl.int64)
         offs_n = offs_n.to(tl.int64)
 
