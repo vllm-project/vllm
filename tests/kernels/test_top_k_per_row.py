@@ -3362,7 +3362,7 @@ def test_persistent_topk_strided_fp32_fallback(top_k: int) -> None:
     torch.accelerator.synchronize()
     assert set(out3[0].cpu().tolist()) == set(range(vis3 - top_k, vis3))
 
-    # 3b) Exercise rowLen <= topK in multipleBlocksPerRow (15000 / 10 <= 2048).
+    # 3b) Partial active-split blocks on >= 200k cols (15000 cols across splits).
     lengths3_mid = torch.tensor([15000], dtype=torch.int32, device="cuda")
     out3_mid = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
     torch.ops._C.persistent_topk(
@@ -3381,3 +3381,37 @@ def test_persistent_topk_strided_fp32_fallback(top_k: int) -> None:
     torch.ops._C.persistent_topk(logits3, lengths3, out3_zero, workspace, top_k, 0)
     torch.accelerator.synchronize()
     assert torch.all(out3_zero == -1)
+
+    # 4a) Negative-infinity and -FLT_MAX cutoffs on strided radix path.
+    cols4 = 16384
+    storage4 = torch.full(
+        (2, 2 * cols4), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    logits4 = storage4[:, ::2]  # shape (2, 16384), stride (32768, 2)
+    for len4 in dict.fromkeys((1024, top_k + 256, top_k + 512)):
+        for fill_val in (float("-inf"), torch.finfo(torch.float32).min):
+            storage4.fill_(float("inf"))
+            logits4[0, :len4] = fill_val
+            logits4[1, :len4] = fill_val
+            logits4[1, :32] = torch.arange(32, dtype=torch.float32, device="cuda")
+            lengths4 = torch.full((2,), len4, dtype=torch.int32, device="cuda")
+            out4 = torch.full((2, top_k), -2, dtype=torch.int32, device="cuda")
+            torch.ops._C.persistent_topk(
+                logits4, lengths4, out4, workspace, top_k, cols4
+            )
+            torch.accelerator.synchronize()
+            _assert_exact_topk(logits4, out4, lengths4)
+
+    # 4b) Negative-infinity cutoff in >= 200k split/merge strided regime.
+    storage4_long = torch.full(
+        (1, 2 * vis3), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    logits4_long = storage4_long[:, ::2]  # shape (1, 262144), stride (524288, 2)
+    logits4_long[0, :15000] = float("-inf")
+    lengths4_long = torch.tensor([15000], dtype=torch.int32, device="cuda")
+    out4_long = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(
+        logits4_long, lengths4_long, out4_long, workspace, top_k, vis3
+    )
+    torch.accelerator.synchronize()
+    _assert_exact_topk(logits4_long, out4_long, lengths4_long)

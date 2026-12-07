@@ -234,9 +234,8 @@ __device__ bool processHistogramStep(
   // Resolve a -inf cutoff with exact tie emission, keeping sort padding out.
   const bool finalBinFits =
       smemFinalBinSize[0] <= kNumFinalItems &&
-      !(useTopK512Optimization && step < 3 &&
-        isPartialMatch<patternShift>(-INFINITY, logitPattern) &&
-        thresholdBinIdx == extractBinIdx<step>(-INFINITY));
+      !(step < 3 && isPartialMatch<patternShift>(-INFINITY, logitPattern) &&
+        thresholdBinIdx == static_cast<int>(extractBinIdx<step>(-INFINITY)));
 
   auto processBins = [&](float logit, int idx) {
     if (isPartialMatch<patternShift>(logit, logitPattern)) {
@@ -391,7 +390,7 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
          rowIt += kNumThreadsPerBlock) {
       outIndices[rowIt] = -1;
       if constexpr (multipleBlocksPerRow) {
-        outLogits[rowIt] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
+        outLogits[rowIt] = -INFINITY;
       }
     }
 
@@ -485,8 +484,8 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
 
 #pragma unroll
         for (int ii = 0; ii < kNumFinalItemsPerThread; ++ii) {
-          finalLogits[ii] = useTopK512Optimization ? -INFINITY : -FLT_MAX;
-          if constexpr (useTopK512Optimization) finalIndices[ii] = -1;
+          finalLogits[ii] = -INFINITY;
+          finalIndices[ii] = -1;
         }
 
         // Read the elements from SMEM.
@@ -594,21 +593,27 @@ static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
   } else if constexpr (multipleBlocksPerRow) {
     outLogits +=
         static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
-    if (rowEnd <= topK) {
-      // Split blocks would pad to k with -FLT_MAX, which serializes the merge.
-      // Block 0 writes the row's indices to the output instead.
+    const int activeBlocks =
+        min(static_cast<int>(gridDim.y), max(1, rowEnd / topK));
+    if (activeBlocks == 1) {
+      // Fewer than 2 * topK elements: avoid sentinel padding in split buffers
+      // and let block 0 write the row's output directly.
       if (blockIdx.y > 0) return;
       outIndices = rowOutIndices + static_cast<int64_t>(rowIdx) * topK;
     } else {
-      const auto blockSize = rowEnd / gridDim.y;  // 16384 / 2 = 8192
-      rowStart = blockSize * blockIdx.y;          // 8192 * 1 = 8192
-      rowEnd = gridDim.y == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
+      if (static_cast<int>(blockIdx.y) >= activeBlocks) return;
+      const auto blockSize = rowEnd / activeBlocks;
+      rowStart = blockSize * blockIdx.y;
+      rowEnd = activeBlocks == static_cast<int>(blockIdx.y) + 1
+                   ? rowEnd
+                   : rowStart + blockSize;
       outIndices +=
           static_cast<int64_t>(rowIdx) * gridDim.y * topK + blockIdx.y * topK;
     }
   } else if constexpr (mergeBlocks) {
-    if (rowEnd <= topK) return;
-    rowEnd = numBlocksToMerge * topK;
+    const int activeBlocks = min(numBlocksToMerge, max(1, rowEnd / topK));
+    if (activeBlocks == 1) return;
+    rowEnd = activeBlocks * topK;
     indices += static_cast<int64_t>(rowIdx) * numBlocksToMerge * topK;
     outIndices += static_cast<int64_t>(rowIdx) * topK;
   }
@@ -635,7 +640,7 @@ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecodeDeviceLengthAware(
     const float* logits, const int* seqLens, int* outIndices, int64_t stride0,
     int64_t stride1, const int topK, int next_n, int maxRowLen,
     int seqLensIs2D = 0, float* outLogits = nullptr,
-    const int* indices = nullptr) {
+    const int* indices = nullptr, int* rowOutIndices = nullptr) {
   static constexpr int kNumBins = 2048;
   int rowIdx = blockIdx.x;
   int batch_idx = rowIdx / next_n;
@@ -644,23 +649,30 @@ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecodeDeviceLengthAware(
   int rowEnd =
       seqLensIs2D ? max(0, seq_len) : max(0, seq_len - next_n + next_n_idx + 1);
   rowEnd = min(rowEnd, maxRowLen);
-  const int activeBlocks = rowEnd >= kGfx950C4ATwoSplitMinRowLength
+  const int targetBlocks = rowEnd >= kGfx950C4ATwoSplitMinRowLength
                                ? kGfx950C4ALongRowNumBlocks
                                : kGfx950C4AShortRowNumBlocks;
+  const int activeBlocks = min(targetBlocks, max(1, rowEnd / topK));
   int rowStart = 0;
 
   if constexpr (!mergeBlocks) {
-    if (blockIdx.y >= activeBlocks) return;
-    const auto blockSize = rowEnd / activeBlocks;
-    rowStart = blockSize * blockIdx.y;
-    rowEnd = activeBlocks == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
-    outIndices +=
-        static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK +
-        blockIdx.y * topK;
     outLogits +=
         static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK +
         blockIdx.y * topK;
+    if (activeBlocks == 1) {
+      if (blockIdx.y > 0) return;
+      outIndices = rowOutIndices + static_cast<int64_t>(rowIdx) * topK;
+    } else {
+      if (blockIdx.y >= activeBlocks) return;
+      const auto blockSize = rowEnd / activeBlocks;
+      rowStart = blockSize * blockIdx.y;
+      rowEnd = activeBlocks == blockIdx.y + 1 ? rowEnd : rowStart + blockSize;
+      outIndices +=
+          static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK +
+          blockIdx.y * topK;
+    }
   } else {
+    if (activeBlocks == 1) return;
     rowEnd = activeBlocks * topK;
     indices +=
         static_cast<int64_t>(rowIdx) * kGfx950C4AShortRowNumBlocks * topK;
@@ -857,7 +869,8 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
               outIndicesAux.mutable_data_ptr<int>(), stride0, stride1,
               static_cast<int>(topK), static_cast<int>(next_n), maxRowLen,
-              seqLensIs2D, outLogitsAux.mutable_data_ptr<float>());
+              seqLensIs2D, outLogitsAux.mutable_data_ptr<float>(), nullptr,
+              indices.mutable_data_ptr<int>());
       constexpr int kNumThreadsPerBlockMerge = 1024;
       vllm::topKPerRowDecodeDeviceLengthAware<kNumThreadsPerBlockMerge, true>
           <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t),
