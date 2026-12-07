@@ -883,8 +883,9 @@ class OutputProcessor:
                         engine_core_output.new_sampling_mask
                     )
                 if engine_core_output.new_activation_scores is not None:
+                    # A decoded view would keep the whole received message alive.
                     req_state.activation_score_chunks.append(
-                        engine_core_output.new_activation_scores
+                        engine_core_output.new_activation_scores.copy()
                     )
 
                 # 3) Compute sample and prompt logprobs for request,

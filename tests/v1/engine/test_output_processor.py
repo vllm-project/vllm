@@ -57,6 +57,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -2088,6 +2089,39 @@ def test_activation_scores_follow_output_kind(output_kind):
             completions[-1].activation_scores,
             np.concatenate([scores for _, scores in steps]),
         )
+
+
+def test_final_only_activation_scores_do_not_keep_received_messages():
+    """Decoded score rows are views of the whole received message, which a
+    FINAL_ONLY request would otherwise keep alive until it finishes."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.FINAL_ONLY
+        ),
+        prompt=None,
+    )
+    state = output_processor.request_states["request-0-int"]
+    scores = np.array([[0.1, 0.2]], dtype=np.float32)
+    message = MsgpackEncoder().encode(
+        EngineCoreOutputs(
+            outputs=[
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=[10],
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+    )
+
+    output_processor.process_outputs(
+        MsgpackDecoder(EngineCoreOutputs).decode(message).outputs
+    )
+
+    [chunk] = state.activation_score_chunks
+    assert chunk.base is None
+    np.testing.assert_array_equal(chunk, scores)
 
 
 def test_stop_string_trims_activation_scores(dummy_test_vectors):
