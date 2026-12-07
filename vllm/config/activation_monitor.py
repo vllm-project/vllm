@@ -310,7 +310,13 @@ class ActivationMonitorConfig:
             raise NotImplementedError(
                 "Activation monitors do not support adaptive verification"
             )
-        if spec_config.uses_aux_hidden_states:
+        # These drafters read the target's aux hidden states only through
+        # `propose`, so the model runner can hand them their own layers out of
+        # the set they share with the probe. Custom speculators match by the
+        # method they extend.
+        if spec_config.uses_aux_hidden_states and (
+            spec_config.speculator_config.base_method not in ("dflash", "eagle3")
+        ):
             method = spec_config.custom_method or spec_config.method
             raise NotImplementedError(
                 "Activation monitors cannot share aux hidden states with "
