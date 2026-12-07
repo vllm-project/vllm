@@ -141,7 +141,8 @@ class MegaMoEWeightFormat:
     # Quantization of the dispatched hidden states; None dispatches BF16.
     hidden_quant: QuantKey | None
     activations: frozenset[str]
-    # SM90 kernel: FP32 1x128 activation scales and a BLOCK_M all ranks agree on.
+    # SM90 kernel: FP32 1x128 activation scales; it always takes
+    # `num_tokens_for_block_m`.
     sm90: bool = False
 
     @property
@@ -364,6 +365,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.fast_math = fast_math
         self.l2_input_scale = l2_input_scale
         self._kernel_kwargs = activation.kernel_kwargs()
+        self._block_m_from_mean_tokens = self._kernel_takes_block_m_hint()
         self.eplb_state = EplbLayerState()
         # Max of w2_input_scale, set after loading.
         self.l2_activation_scale = 1.0
@@ -465,6 +467,25 @@ class DeepGemmMegaMoEExperts(nn.Module):
             "shared_l1_weights",
             "shared_l2_weights",
         } <= api and (spec.scale_group_k is None or hasattr(deep_gemm, block_m_api))
+
+    def _kernel_takes_block_m_hint(self) -> bool:
+        """Whether the kernel takes `num_tokens_for_block_m`.
+
+        The SM90 kernel always does. DeepGEMM builds from before the SM100
+        kernels took it have no such argument on `fp8_fp4_mega_moe_inference`,
+        although their `fp8_fp4_mega_moe` accepts it for SM90, so check both.
+        """
+        if self.weight_format.sm90:
+            return True
+        from vllm.utils.deep_gemm import _import_deep_gemm
+
+        deep_gemm = _import_deep_gemm()
+        apis = ("fp8_fp4_mega_moe_inference", self.weight_format.kernel)
+        try:
+            params = [signature(getattr(deep_gemm, api)).parameters for api in apis]
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return all("num_tokens_for_block_m" in p for p in params)
 
     def _create_weights(self) -> None:
         """Register the routed and fused shared-expert parameters.
@@ -896,7 +917,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return symm_buffer
 
     def get_block_m(self, num_tokens: int) -> int:
-        """BLOCK_M the MegaMoE scheduler runs `num_tokens` local tokens with."""
+        """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,
+        or the `num_tokens_for_block_m` passed to it."""
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
@@ -1037,8 +1059,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         symm_buffer = self.get_symm_buffer()
         kwargs = dict(self._kernel_kwargs)
         block_m_num_tokens = num_tokens
-        if fmt.sm90:
-            # Pick BLOCK_M from the mean tokens per rank so all ranks agree.
+        if self._block_m_from_mean_tokens:
+            # Each rank's experts receive the tokens of every rank, so pick
+            # BLOCK_M from the mean tokens per rank, the same on all ranks, not
+            # from this rank's count (16-row tiles on a light or empty rank).
             block_m_num_tokens = self._mean_num_tokens(num_tokens)
             kwargs["num_tokens_for_block_m"] = block_m_num_tokens
         shared_x_sf = None
