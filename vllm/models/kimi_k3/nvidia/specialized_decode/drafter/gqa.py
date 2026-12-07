@@ -14,31 +14,20 @@ summation order of a GEMM):
   that follows (`fused_allreduce_rms_norm`, as the compiled stock model fuses
   them), and at small batches the embedding's all-reduce is fused with the first
   RMSNorm (`comm.DrafterComm.ar_norm`).
-- on FlashInfer, the query's QK RMSNorm, RoPE and K/V cache write run as one
-  `fused_qknorm_rope_cache` (`_attention`), and the context K/V's K RMSNorm,
-  RoPE and cache writes of every layer as one `ContextKVWriter` launch.
 
 The draft attention stays the stock sliding-window backend.
 """
 
 import torch
 
-from vllm import _custom_ops as ops
 from vllm.compilation.decorators import ignore_torch_compile
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.attention.attention import get_attention_context
-from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.model_executor.models.qwen3_dspark import (
     Qwen3DSparkForCausalLM,
     Qwen3DSparkModel,
 )
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.models.common.ops.draft_context_kv import (
-    ContextKVWriter,
-    shared_slot_mapping,
-)
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
-from vllm.v1.attention.backends.flashinfer import FlashInferImpl
 
 from .linears import DraftGemm
 from .model import EMBED_ROWS, _gathered_linear, _prepared_embedding
@@ -68,16 +57,6 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
         self._comm = None
         self._tp = None
         self._embed: list = []  # the target embedding, aliased after the load
-        self._fused_qk = all(_fusable(layer.self_attn) for layer in self.layers)
-        rope = self.layers[0].self_attn.rotary_emb
-        cache_dtypes = {layer.self_attn.attn.kv_cache_dtype for layer in self.layers}
-        self._context_kv_writer = (
-            ContextKVWriter()
-            if self._fused_qk
-            and rope.rotary_dim == rope.head_size
-            and len(cache_dtypes) == 1
-            else None
-        )
 
     def _project_context_kv_token_major(
         self,
@@ -100,39 +79,6 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
         out = torch.empty(num_ctx, gemm.n, dtype=normed.dtype, device=normed.device)
         gemm.run(normed, out)
         return out.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
-
-    def precompute_and_store_context_kv(
-        self,
-        context_states: torch.Tensor,
-        context_positions: torch.Tensor,
-        context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
-    ) -> None:
-        writer = self._context_kv_writer
-        if (
-            writer is None
-            or context_states.dtype != torch.bfloat16
-            or shared_slot_mapping(context_slot_mapping) is None
-        ):
-            super().precompute_and_store_context_kv(
-                context_states, context_positions, context_slot_mapping
-            )
-            return
-        kv = self._project_context_kv_token_major(
-            context_states,
-            context_states.shape[0],
-            self._num_attn_layers,
-            self._num_kv_heads,
-            self._head_dim,
-        )
-        writer(
-            self._attn_layers,
-            kv,
-            self._k_norm_weights,
-            context_positions,
-            self._rope_cos_sin_cache.to(kv.dtype),  # as the stock context RoPE
-            context_slot_mapping,
-            self._rms_norm_eps,
-        )
 
     def forward(
         self,
@@ -179,63 +125,13 @@ class SpecializedQwen3DSparkModel(Qwen3DSparkModel):
                 hidden, residual = fused_allreduce_rms_norm(
                     hidden, residual, layer.input_layernorm
                 )
-            hidden = _attention(layer.self_attn, positions, hidden, self._fused_qk)
+            hidden = layer.self_attn(positions=positions, hidden_states=hidden)
             hidden, residual = fused_allreduce_rms_norm(
                 hidden, residual, layer.post_attention_layernorm
             )
             hidden = layer.mlp(hidden)
         hidden, _ = fused_allreduce_rms_norm(hidden, residual, self.norm)
         return hidden
-
-
-def _fusable(attn) -> bool:
-    """Whether `fused_qknorm_rope_cache` matches the layer's own ops and cache."""
-    impl, rope = attn.attn.impl, attn.rotary_emb
-    return (
-        isinstance(impl, FlashInferImpl)
-        and not impl.is_kvcache_nvfp4
-        and impl.kv_sharing_target_layer_name is None
-        and impl.dcp_world_size == 1
-        and attn.attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
-        and attn.v_scale is None
-        and type(rope).forward_cuda is RotaryEmbedding.forward_cuda
-        and rope.is_neox_style
-        and rope.rotary_dim % 8 == 0
-        and attn.head_dim in (64, 128, 192, 256)
-    )
-
-
-def _attention(attn, positions, hidden, fused: bool) -> torch.Tensor:
-    """`DFlashQwen3Attention.forward`, with the QK norm, RoPE and K/V cache write
-    in one kernel when `fused` and the step writes the cache."""
-    layer = attn.attn
-    _, _, kv_cache, slot_mapping = get_attention_context(layer.layer_name)
-    if not fused or slot_mapping is None or kv_cache.numel() == 0:
-        return attn(positions=positions, hidden_states=hidden)
-    qkv, _ = attn.qkv_proj(hidden)
-    # FlashInfer's (blocks, heads, block_size, 2 * head_dim) cache, as in its
-    # `do_kv_cache_update`.
-    key_cache, value_cache = kv_cache.transpose(1, 2).split(attn.head_dim, dim=-1)
-    q, _, _ = ops.fused_qknorm_rope_cache(
-        qkv,
-        attn.q_norm.weight,
-        attn.k_norm.weight,
-        attn.rotary_emb.cos_sin_cache,  # as the stock RoPE: any dtype
-        positions,
-        slot_mapping,
-        key_cache,
-        value_cache,
-        attn.num_heads,
-        attn.num_kv_heads,
-        attn.head_dim,
-        attn.rotary_emb.rotary_dim,
-        attn.q_norm.variance_epsilon,
-        kv_cache_dtype=layer.kv_cache_dtype,
-        k_scale=layer._k_scale,
-        v_scale=layer._v_scale,
-    )
-    output, _ = attn.o_proj(layer(q, None, None))
-    return output
 
 
 class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
