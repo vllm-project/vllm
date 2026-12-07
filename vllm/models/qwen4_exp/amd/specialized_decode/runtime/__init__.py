@@ -13,7 +13,24 @@ states at every KV cache bind (`decode.SpecializedDecode.bind_caches`)."""
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
+from vllm.models.qwen4_exp.amd.specialized_decode.runtime.mono import (
+    MonoDecode,
+    MonoDraft,
+    build_specialized_decode,
+)
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+__all__ = [
+    "NAME",
+    "DecodeConfig",
+    "MonoDecode",
+    "MonoDraft",
+    "build_specialized_decode",
+    "decode_widths",
+    "piecewise_graphs_only",
+    "specialized_decode_config",
+    "unsupported",
+]
 
 logger = init_logger(__name__)
 
@@ -39,6 +56,10 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     Raises when `--monokernel` is set for an unsupported deployment, listing
     every reason."""
     if not vllm_config.kernel_config.monokernel:
+        return None
+    # TP1 is served by the Qwen4-35B monokernel (`runtime.mono`), validated in
+    # `Qwen4ExpModel.__init__` via `build_specialized_decode`.
+    if vllm_config.parallel_config.tensor_parallel_size == 1:
         return None
     reasons = unsupported(vllm_config)
     widths = decode_widths(vllm_config)
