@@ -917,6 +917,38 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 return True
         return False
 
+    def _carries_a_prompt(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether any request in this step is still being prefilled.
+
+        Such a step runs without a captured graph. How many rows the slower
+        clock presents is not a function of the step's width in text: 14208
+        positions are 3552 chunks as fourteen prompts of 768 beside eighteen
+        of 192, and 3520 as another division of the same width. A graph is
+        keyed by the width, so one captured at the first count is replayed at
+        the second, and the replay writes the rows it captured -- which the
+        attention after it refuses, "3520 rows and 3552 slots", on a prefill
+        of sixty-four requests after the engine has served smaller batches.
+
+        Keyed by the width alone the shapes cannot be told apart, and the row
+        count cannot join the key without a graph per division of every width.
+        The step that pays for this is a prompt's, whose cost is its chunk
+        rather than its launches: at 1024 positions and sixty-four requests a
+        prefill runs 17.02 ms a step without graphs against a crash with them,
+        while the decode steps keep theirs -- which is what the measured
+        ratios are made of.
+
+        `_prompt_rows_follow_tokens` below is the narrower test this replaces
+        for correctness; it is kept because what it describes is still true of
+        the widths a capture covers.
+        """
+        for req_id, tokens in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is None:
+                continue
+            if tokens > 1 or self.req_states.num_computed_tokens_np[index] == 0:
+                return True
+        return False
+
     def _prompt_rows_follow_tokens(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether a step of prompts closes as many chunks as its width implies.
 
@@ -2013,6 +2045,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_profile
                 or skip_compiled
                 or self._carries_both_kinds(scheduler_output)
+                or self._carries_a_prompt(scheduler_output)
                 or not self._prompt_rows_follow_tokens(scheduler_output)
                 or self._decode_pads_past_its_graphs(scheduler_output)
             ),

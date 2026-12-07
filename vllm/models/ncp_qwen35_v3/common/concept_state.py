@@ -441,17 +441,35 @@ class ConceptState:
         # feeds no concept -- a prompt's tail, a decoding row, padding --
         # points at the scratch row, which is then dropped; that is what
         # leaves this free of conditionals.
+        # Summed in float32, like the accumulator that holds the same quantity
+        # across steps, and for the same reason. `index_add_` on this device
+        # accumulates with atomics, so the order the rows of one chunk are
+        # added in is not fixed; bfloat16 keeps eight mantissa bits, so two
+        # orders round the same four rows to adjacent representable values.
+        # That is one part in 256 on the predictor's input, and the gate it
+        # feeds exponentiates what it is given, over twenty-four recurrent
+        # layers -- enough to change the token. A narrower sum is visible as
+        # two requests with identical prompts answering differently while the
+        # encoder's rows stay equal to the bit: the width of this sum is what
+        # stands between an atomic order and an answer.
         width = sources.shape[1:]
-        held = sources.new_zeros((plan.presented + 1,) + width)
-        held.index_add_(0, plan.per_text_concept[:rows], sources)
+        held = sources.new_zeros(
+            (plan.presented + 1,) + width, dtype=torch.float32
+        )
+        held.index_add_(0, plan.per_text_concept[:rows], sources.float())
         scale = plan.per_concept_scale_values.view((-1,) + (1,) * len(width))
-        gathered = held[: plan.presented] * scale.to(held.dtype)
+        gathered = (held[: plan.presented] * scale.to(held.dtype)).to(
+            sources.dtype
+        )
         gathered = gathered.index_copy(0, plan.per_concept_decode, averaged)
 
         # Each request's trailing sum, the same way, with its own scratch
-        # request for the rows that belong to no tail.
-        tail = sources.new_zeros((plan.requests + 1,) + width)
-        tail.index_add_(0, plan.per_text_partial[:rows], sources)
+        # request for the rows that belong to no tail, and in float32 for the
+        # reason above: this sum becomes a later step's concept.
+        tail = sources.new_zeros(
+            (plan.requests + 1,) + width, dtype=torch.float32
+        )
+        tail.index_add_(0, plan.per_text_partial[:rows], sources.float())
 
         return StepRows(
             gathered,
@@ -459,7 +477,7 @@ class ConceptState:
             plan.per_text_base[:rows],
             plan.per_text_before[:rows],
             plan.per_text_slot[:rows],
-            tail[: plan.requests],
+            tail[: plan.requests].to(sources.dtype),
             plan.per_concept_seeded,
             plan.per_text_decode,
             plan.slot_decode,

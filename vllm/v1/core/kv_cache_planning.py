@@ -413,6 +413,57 @@ def is_kv_cache_type_attention_free(kv_cache_spec: dict[str, KVCacheSpec]) -> bo
     return not kv_cache_spec
 
 
+# How much of a model's layer count may be padding, so that fewer groups can be
+# bought with a little wasted cache. A step costs host time per group -- the
+# scheduler walks every group of every request, and so does metadata building --
+# so a model whose buckets share a large divisor should use it even where one
+# small bucket has to be padded up to it.
+_PADDING_BUDGET = 0.1
+
+
+def _group_size_within_padding_budget(counts: Sequence[int]) -> int:
+    """How many layers a group holds: the fewest groups the budget allows.
+
+    Every bucket is cut into groups of this size and padded up to a multiple of
+    it, so a larger size means fewer groups and more padding. The size chosen
+    is the one giving the fewest groups whose padding stays within the budget,
+    and where two sizes give the same number of groups, the one that pads
+    least.
+
+    Three patterns, to show what the budget buys and what it refuses:
+
+    * 8 full and 24 mamba: 8 pads nothing, 12 would pad 4 and 24 would pad 16,
+      so 8 -- four groups, which is what taking the smallest bucket also gave.
+    * 12 sliding window and 13 full, a drafter added to one type: 13 pads one
+      layer of twenty-five, within budget, so two groups rather than three.
+    * 20 full and 30 sliding window: 10 pads nothing, so five groups where the
+      smallest bucket would have given fifty.
+
+    And the pattern this is for: buckets of 4, 4, 12, 12 and a single-layer
+    state. The smallest bucket is one, which cuts every other bucket into
+    one-layer groups -- thirty-three of them for a thirty-two layer model. Four
+    pads that state's bucket by three layers, nine percent of the model, and
+    leaves nine groups.
+    """
+    if not counts:
+        raise ValueError("a model with no layer buckets has no group size")
+    budget = max(sum(counts) * _PADDING_BUDGET, 0.0)
+    best: tuple[tuple[int, int, int], int] | None = None
+    for size in range(1, max(counts) + 1):
+        padding = sum((size - count % size) % size for count in counts)
+        if padding > budget:
+            continue
+        groups = sum(cdiv(count, size) for count in counts)
+        # Fewest groups is the point; among sizes that tie on that, the one
+        # that wastes least, since a larger size with the same group count is
+        # padding bought for nothing -- twenty and thirty layers group into
+        # five either way, and eleven pads five layers where ten pads none.
+        rank = (groups, padding, -size)
+        if best is None or rank < best[0]:
+            best = (rank, size)
+    return best[1] if best is not None else 1
+
+
 def _get_kv_cache_groups_uniform_page_size(
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
@@ -511,25 +562,13 @@ def _get_kv_cache_groups_uniform_page_size(
     # E.g., (full.0, full.1), (sw.0, sw.1, sw.2)
     # split to 3 groups with 2 layers each:
     # (full.0, full.1), (sw.0, sw.2), (sw.1, padding).
-    # FIXME(Chen): At the moment of writing this code (2025-06-02), all
-    # open-source hybrid model follows a n:1 pattern between different attention
-    # types (e.g., Gemma3 5:1 between sw and full, LLaMA4 3:1 between local and
-    # full), so we can use the "1" in the n:1 pattern as the group size, which
-    # is the minimum number of layers among all attention types. Need a better
-    # strategy if we want to support more complex patterns (e.g., 20 full + 30
-    # sw, where the group size should be 10).
-    min_num_layers = min([len(layers) for layers in layer_buckets])
-    group_size = min_num_layers
-    max_num_layers = max([len(layers) for layers in layer_buckets])
-    if max_num_layers < min_num_layers * 1.5:
-        # If the number of layers is not much larger than the minimum number of
-        # layers, use the maximum number of layers as the group size to avoid
-        # too many padding layers. A typical example is gpt-oss-20b + eagle,
-        # with 12 sw + 13 full. We pad it to (13 sw, 13 full) instead of
-        # (12 sw, 24 full). 1.5 is a heuristic to avoid too many padding
-        # layers while accommodating speculative decoding drafters that add
-        # extra layers to one attention type.
-        group_size = max_num_layers
+    # The size is chosen for the whole model rather than taken from one
+    # bucket: an n:1 pattern such as Gemma3's 5:1 or LLaMA4's 3:1 has the "1"
+    # as its answer, while 20 full and 30 sliding window want 10, which is
+    # neither bucket's count. See `_group_size_within_padding_budget`.
+    group_size = _group_size_within_padding_budget(
+        [len(layers) for layers in layer_buckets]
+    )
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size

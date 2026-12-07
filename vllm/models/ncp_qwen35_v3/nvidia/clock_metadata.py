@@ -795,7 +795,30 @@ def shared_buffers(
 # The last layout worked out, with the step and the rate it was worked out for.
 # One entry, because a step's groups ask one after another and no two steps are
 # described at once.
-_LAYOUT: tuple[int, int, ClockLayout] | None = None
+def step_shape(common: CommonAttentionMetadata, rate: int) -> tuple[int, ...]:
+    """What makes two descriptions the same step, for the caches that keep one.
+
+    The engine's step counter is not enough on its own: it advances where a
+    step is announced, while the engine's batch queue prepares one step's
+    inputs while another is in flight, so two descriptions of different steps
+    share a counter. Whatever a cache keyed that way holds is then handed to
+    the wrong step, and nothing downstream looks wrong -- a recurrence slices
+    its output by the other step's token count and returns fewer rows than it
+    was given.
+
+    So the counter is taken with the shape: how many requests the step has,
+    how many positions, and where its last request ends.
+    """
+    return (
+        current_step(),
+        rate,
+        common.num_reqs,
+        common.num_actual_tokens,
+        int(common.query_start_loc_cpu[common.num_reqs]),
+    )
+
+
+_LAYOUT: tuple[tuple[int, ...], ClockLayout] | None = None
 
 
 def clock_layout(common: CommonAttentionMetadata, rate: int) -> ClockLayout:
@@ -811,9 +834,22 @@ def clock_layout(common: CommonAttentionMetadata, rate: int) -> ClockLayout:
     clocks, and a build reads a step another build derived.
     """
     global _LAYOUT
+    # Keyed by the step's shape as well as its counter. The counter alone says
+    # "the engine is describing one step", and two descriptions of different
+    # steps can carry the same one: the engine runs a batch queue, so it
+    # prepares one step's inputs while another is in flight, and the counter
+    # advances where a step is announced rather than once per description.
+    #
+    # A stale layout returned there is not an error anywhere: the plan the
+    # model pools with is built from it and the attention metadata from the
+    # next one, so the two differ by whatever the steps differ by. It arrives
+    # as "the step has 3520 rows and 3552 slots" from a prefill of sixty-four
+    # requests, one row per request apart, and only once an engine has served
+    # smaller batches first -- which is what makes two descriptions overlap.
+    shape = step_shape(common, rate)
     cached = _LAYOUT
-    if cached is not None and cached[0] == current_step() and cached[1] == rate:
-        return cached[2]
+    if cached is not None and cached[0] == shape:
+        return cached[1]
     if common.seq_lens_cpu_upper_bound is None:
         raise RuntimeError(
             "this model reads the context lengths on the host and the engine "
@@ -871,7 +907,7 @@ def clock_layout(common: CommonAttentionMetadata, rate: int) -> ClockLayout:
     layout = ClockLayout(
         offsets, closing, contexts, decoding, decode_phase, before
     )
-    _LAYOUT = (current_step(), rate, layout)
+    _LAYOUT = (shape, layout)
     return layout
 
 
@@ -894,7 +930,17 @@ class _StepWide:
     None for another.
     """
 
-    step: int
+    # The step this describes, as its counter and its shape. The counter alone
+    # says "the engine is describing one step", and two descriptions of
+    # different steps carry the same one: the engine runs a batch queue, so it
+    # prepares one step while another is in flight, and the counter advances
+    # where a step is announced rather than once per description. Keyed by the
+    # counter alone, the second description is handed the first's fields --
+    # including `num_actual_tokens`, which the recurrence slices its output by,
+    # so a tower returns fewer rows than it was given and the attention after
+    # it refuses the step: "3520 rows and 3552 slots" from a prefill of
+    # sixty-four requests.
+    step: tuple[int, ...]
     rate: int
     buffers: ClockBuffers
     carrying: list[int]
@@ -964,10 +1010,11 @@ def _step_wide(
 ) -> _StepWide:
     """This step's description in rows, worked out once for all its groups."""
     global _STEP_WIDE
+    shape = step_shape(common, rate)
     held = _STEP_WIDE
     if (
         held is not None
-        and held.step == current_step()
+        and held.step == shape
         and held.rate == rate
         and held.buffers is buffers
     ):
@@ -997,7 +1044,7 @@ def _step_wide(
         }
         _stated_in_full(fields)
         _STEP_WIDE = held = _StepWide(
-            step=current_step(),
+            step=shape,
             rate=rate,
             buffers=buffers,
             carrying=carrying,
@@ -1034,7 +1081,7 @@ def _step_wide(
     }
     _stated_in_full(fields)
     _STEP_WIDE = held = _StepWide(
-        step=current_step(),
+        step=shape,
         rate=rate,
         buffers=buffers,
         carrying=carrying,
@@ -1184,7 +1231,12 @@ def carried_requests() -> list[int]:
     clock built for this step, so the two cannot disagree.
     """
     held = _STEP_WIDE
-    if held is None or held.step != current_step():
+    # The record's key carries the step's shape as well as its counter, because
+    # two descriptions of different steps share a counter; the counter is its
+    # first entry, and that is what this can check. What it cannot check is
+    # that the shape is this builder's, which is why the record is read rather
+    # than any of its callers keeping one.
+    if held is None or held.step[0] != current_step():
         raise RuntimeError(
             "no description of this step on this clock: `carried_requests` "
             "answers for the step `in_rows` last described, and must be asked "

@@ -100,6 +100,27 @@ spans four times the positions. The resulting groups are 768 for everything on
 the text clock and 3072 for the concept MLA. **That ratio is forced, not
 chosen:** a fine block, a full page and quarter density cannot coexist.
 
+### How many groups those layers become
+
+Four kinds of spec with 24, 4, 4 and 1 layers do not become four groups. Every
+group holds the same number of layers, so the engine picks a size and cuts each
+kind into groups of it, padding the remainder. The size is chosen for the model
+-- the fewest groups whose padding stays within a tenth of the layers -- which
+gives four, and so nine groups: six of the recurrent layers, one of each MLA
+kind, and the concept store's, holding one real layer and three of padding.
+
+The size matters because a step's host cost is paid per group: the scheduler
+walks every group of every request and so does metadata building. Taking the
+smallest kind's count instead, which is the store's one layer, gives
+thirty-three groups for thirty-two layers, and a step of 128 positions at a
+batch of sixty-four then costs 12.13 ms against 6.40.
+
+The padding is this model's to remove and it has a price: three layers of
+padding are 6.25% of the cache (775,600 tokens against 727,125). All three are
+the store's bucket holding a single layer -- were its state declared as four
+layers of a quarter each, the size would still be four and nothing would be
+padded.
+
 ### Prefix caching
 
 Prefix caching is **required**, not optional. The engine selects
@@ -185,12 +206,16 @@ Four invariants hold that code together:
   `_per_request` does not carry, so stating it on one path only leaves the other
   holding the engine's own array -- a field as long as the engine's requests
   meeting a field as long as this clock's. `_stated_in_full` raises instead.
-- **The row count is a function of the step's width.** A graph is keyed by
-  shape, and the shape is the text width, so two steps of one width must present
-  one row count. `presented_rows` canonicalises to `width // stride`; the surplus
-  rows belong to no request, and `_step_wide` states them as requests of one row
-  and no context whose state index is the null page, because a recurrent layer
-  takes its batch from the row count and then wants one state index per request.
+- **The row count is not a function of the step's width, so a step carrying a
+  prompt is not captured.** 14208 positions are 3552 chunks as fourteen prompts
+  of 768 beside eighteen of 192, and 3520 as another division of the same
+  width. A graph is keyed by the width, so the first division to arrive
+  captures its row count and the second replays it -- writing the rows the
+  capture had, which the attention after it refuses as "3520 rows and 3552
+  slots". The count cannot join the key without a graph per division of every
+  width, so `_carries_a_prompt` keeps such a step eager, where its cost is its
+  chunk's arithmetic rather than its launches. `presented_rows` therefore
+  reports what the step closes and nothing pads.
 - **A builder's own field follows the same step.** `carried_requests()` and
   `carried_rows()` answer which requests the step carries and how many rows its
   description has, so a field the engine writes on a builder object is gathered
@@ -222,9 +247,10 @@ defaults to 10000 for an absent key and the weights are trained at 10,000,000.
 ## 6. Graphs
 
 Decode steps are captured and everything else runs eager, which the backends
-declare through `UNIFORM_SINGLE_TOKEN_DECODE`. Phases differ in *which layers
-they launch*, not merely in a grid size, so a FULL graph is captured per phase
-and the phase travels on the batch descriptor. A dummy batch's contexts are as
+declare through `UNIFORM_SINGLE_TOKEN_DECODE` and the runner enforces for a
+step carrying a prompt (`_carries_a_prompt`, section 5). Phases differ in
+*which layers they launch*, not merely in a grid size, so a FULL graph is
+captured per phase and the phase travels on the batch descriptor. A dummy batch's contexts are as
 long as its queries, which is phase zero, so `input_batch` takes a
 `context_phase` and lengthens the contexts: a graph for another phase must be
 captured against a step that is in it.
@@ -258,18 +284,32 @@ part of the step to be in the graph at all.
 | `model_executor/models/config.py` | this model's `verify_and_update_config` |
 | `model_executor/models/registry.py` | the architecture's name |
 | `transformers_utils/config.py`, `configs/__init__.py` | the checkpoint's config class |
+| `v1/core/kv_cache_planning.py` | how many layers a cache group holds (section 2) |
 | `v1/core/sched/scheduler.py` | phase alignment and chunk-aligned splits |
 | `v1/worker/gpu/concept_clock_utils.py` | the step counter the description is keyed by |
 | `v1/worker/gpu/attn_utils.py` | where a new step is announced, and spec customization |
 | `v1/worker/gpu/cudagraph_utils.py` | a graph per phase, and a capture's request count |
 | `v1/worker/gpu/dp_utils.py` | the phase across data-parallel ranks |
 | `v1/worker/gpu/input_batch.py` | a dummy batch whose contexts carry a phase |
-| `v1/worker/gpu/model_runner.py` | deriving the step's phase, and the capture cases |
+| `v1/worker/gpu/model_runner.py` | deriving the step's phase, and which steps are captured |
 | `v1/worker/gpu/model_states/mamba_hybrid.py` | aligned state pages for this model's groups |
 
 ## 9. Known gaps
 
-- Eight identical rows of a two-chunk prompt do not all agree. Real requests are
-  longer than two chunks, and every length from 64 positions up agrees.
-- Preemption, concurrency past the measured batches, and tensor parallelism
-  greater than one are untested.
+- Identical rows agree, which rests on the pooling that makes a concept row
+  summing in float32. `index_add_` accumulates with atomics, so a chunk's rows
+  are added in no fixed order, and bfloat16's eight mantissa bits round two
+  orders of the same four rows to adjacent values: one last place, 2^-8, on
+  the predictor's input. The gate there exponentiates what it is given, over
+  twenty-four recurrent layers, which is enough to carry one last place into a
+  different token -- so a float32 sum is what makes two requests with the same
+  prompt answer alike, and it matches the accumulator that holds the same
+  quantity across steps.
+- Preemption holds: two hundred requests growing past a cache of 656,323
+  tokens were preempted 241 times, and all two hundred still answered with
+  their own buried fact (`scripts/h200/preempt_check.py` in the lab).
+- Tensor parallelism greater than one is untested, and not wanted for this
+  model: the only weights here are the small one.
+- The concept store's bucket holds one layer, which pads the cache by 6.25%
+  (section 2). Declaring its state as four layers of a quarter each would
+  remove the padding and touch the store's page layout.

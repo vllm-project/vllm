@@ -54,6 +54,12 @@ over in one copy rather than one per group per layer.
 the three dimensions; returns the padded slot count. Principle: one definition,
 read by the spec and by the page view, so they cannot disagree.
 
+`split_count(rows)` is how many splits a decode step of that many rows is
+launched with. Interface: the row count; returns the split count. Principle:
+the work of one row is divided until the card's multiprocessors are occupied,
+so a narrow step is split widely and a wide step is not split at all -- the
+figure belongs to the card, not to the model.
+
 `attend(step, cache, query_content, query_pos, latent, key_pos, up_weight,
 k_absorb, v_absorb, scale, eps, dims, out=None)` is the whole of a step's
 attention. Interface: the step metadata, this layer's cache, the query split
@@ -102,6 +108,36 @@ def _fa_version(head_size: int, head_size_v: int) -> int | None:
 
 MIN_SPLIT_TOKENS = 512
 MAX_SPLITS = 32
+# How the split count follows the row count, since the grid is rows by splits
+# and a card has a fixed number of multiprocessors to fill. One row of a long
+# context fills 32 of this card's 132, a quarter of it reading the whole
+# latent: the kernel measured 554 GiB/s at one row against 1912 at four, for
+# the same bytes a row. So a step too narrow to fill the card is given more
+# splits, and no other step is.
+#
+# Only the narrow steps, because the combine pays for every split: it loops
+# `max(mine)` times over a rescale in registers, so splits it does not need
+# are work it does anyway. Giving four rows 64 splits instead of 32 -- where
+# 4 by 32 already fills the card -- cost a step at 131072 positions 7.50 ms
+# against 8.07, while giving one row 128 took it from 6.84 to 5.84.
+#
+# A ladder rather than an exact quotient: the count is a `constexpr`, so every
+# distinct one compiles its own kernel, and a captured graph bakes the grid it
+# saw -- correct for every replay at that width, because the width is what the
+# graph is keyed by.
+#
+# The partials buffer is rows by splits, so the widest case here is a single
+# row with 128 splits: 128 rows of `[heads, latent + 1]` floats, six megabytes,
+# where 128 rows of a batch of 128 would have been eight hundred.
+SPLIT_LADDER = ((1, 128), (2, 64))
+
+
+def split_count(rows: int) -> int:
+    """How many splits a step of this many rows is launched with."""
+    for upto, splits in SPLIT_LADDER:
+        if rows <= upto:
+            return splits
+    return MAX_SPLITS
 BLOCK_H = 32
 # How many cache rows one program scores at a time. A tile, not a page: the
 # kernel walks a context in these steps and handles a tile that spans two
@@ -216,6 +252,7 @@ def _decode(
     scale, dims: Dims, output,
 ) -> None:
     rows = query_content.shape[0]
+    splits = split_count(rows)
     # No split count is passed at all. A host value such as
     # `step.max_seq_len` would reach the kernels as both a launch dimension
     # and an argument, and a captured graph freezes both: a decode step
@@ -232,12 +269,12 @@ def _decode(
     # because a grid must be static; the programs past a row's own count return
     # at once.
     partials = torch.zeros(
-        (rows * MAX_SPLITS, dims.heads, dims.latent + 1),
+        (rows * splits, dims.heads, dims.latent + 1),
         dtype=torch.float32,
         device=query_content.device,
     )
     absorbed = torch.bmm(query_content.permute(1, 0, 2), k_absorb)
-    kernel.decode_stage1[(rows, MAX_SPLITS)](
+    kernel.decode_stage1[(rows, splits)](
         absorbed,
         query_pos,
         pages.rows,
@@ -264,7 +301,7 @@ def _decode(
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         MIN_SPLIT_TOKENS=MIN_SPLIT_TOKENS,
-        MAX_SPLITS=MAX_SPLITS,
+        MAX_SPLITS=splits,
         IDENTITY=True,
         num_warps=STAGE1_WARPS,
         num_stages=STAGE1_STAGES,
@@ -287,7 +324,7 @@ def _decode(
         BLOCK_M=BLOCK_M,
         BLOCK_V=BLOCK_V,
         MIN_SPLIT_TOKENS=MIN_SPLIT_TOKENS,
-        MAX_SPLITS=MAX_SPLITS,
+        MAX_SPLITS=splits,
         IDENTITY=True,
         num_warps=COMBINE_WARPS,
     )
@@ -613,7 +650,11 @@ def attend(
             f" (pure decode: {step.pure_decode}; the engine's own token count "
             f"{getattr(step, 'padded_tokens', None)}; layer {name}; "
             f"rows this clock presents "
-            f"{getattr(step, 'concept_rows', None)}; {described}; "
+            f"{getattr(step, 'concept_rows', None)}; "
+            f"the plan the model pooled with presents "
+            f"{getattr(getattr(step, 'rows', None), 'presented', None)} over "
+            f"{getattr(getattr(step, 'rows', None), 'requests', None)} "
+            f"request(s); {described}; "
             f"query offsets {None if getattr(step, 'query_start_loc_cpu', None) is None else step.query_start_loc_cpu[:6].tolist()})"
         )
     _store(
