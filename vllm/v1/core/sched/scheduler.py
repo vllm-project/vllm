@@ -815,7 +815,6 @@ class Scheduler(SchedulerInterface):
         )
 
         # First, schedule the RUNNING requests.
-        encoder_cache = self.encoder_cache_manager
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -885,7 +884,9 @@ class Scheduler(SchedulerInterface):
             cached_before = None
             if request.has_encoder_inputs:
                 if num_new_tokens > 0 and not self.is_encoder_decoder:
-                    cached_before = encoder_cache.get_cached_input_ids(request).copy()
+                    cached_before = self.encoder_cache_manager.get_cached_input_ids(
+                        request
+                    ).copy()
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -911,9 +912,11 @@ class Scheduler(SchedulerInterface):
             if num_new_tokens == 0:
                 if cached_before is not None:
                     # Undo this step's hits while retaining prior chunks' references.
-                    cached_now = encoder_cache.get_cached_input_ids(request)
+                    cached_now = self.encoder_cache_manager.get_cached_input_ids(
+                        request
+                    )
                     for input_id in cached_now - cached_before:
-                        encoder_cache.free_encoder_input(request, input_id)
+                        self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
