@@ -21,6 +21,7 @@ use crate::error::{Error, Result, bail_multimodal};
 use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
 use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
+use crate::registry::ModelRegistry;
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
     DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
@@ -45,6 +46,7 @@ impl HfChatBackend {
         model_id: String,
         options: LoadModelBackendsOptions,
         tokenizer: DynTokenizer,
+        registry: &ModelRegistry,
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
@@ -76,6 +78,7 @@ impl HfChatBackend {
             &response_template,
             &options.tool_call_parser,
             &options.reasoning_parser,
+            registry,
         )?;
 
         let renderer = options.renderer.resolve(model_type);
@@ -211,6 +214,7 @@ impl ChatBackend for HfChatBackend {
 pub(super) async fn load_model_backends(
     model_id: &str,
     options: LoadModelBackendsOptions,
+    registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
     let mut files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: ModelSource {
@@ -238,6 +242,7 @@ pub(super) async fn load_model_backends(
             model_id.to_string(),
             options,
             tokenizer,
+            registry,
         )?)
     } else {
         Arc::new(TokenizerlessChatBackend)
@@ -391,6 +396,7 @@ mod tests {
                 hf_token: None,
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
     }
 
@@ -468,6 +474,7 @@ mod tests {
                     ..Default::default()
                 },
                 test_tokenizer(),
+                &crate::registry::builtin(),
             )
             .unwrap()
         };
@@ -534,6 +541,7 @@ mod tests {
                 ..Default::default()
             },
             tokenizer.clone(),
+            &crate::registry::builtin(),
         )
         .unwrap();
         let mut request = request_with_user_text("hello");
@@ -606,6 +614,7 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .unwrap();
         let mut request = request_with_user_text("hello");
@@ -646,6 +655,7 @@ mod tests {
                     ..Default::default()
                 },
                 test_tokenizer(),
+                &crate::registry::builtin(),
             )
             .unwrap();
             let mut request = request_with_user_text("hello");
@@ -747,6 +757,7 @@ mod tests {
                     ..Default::default()
                 },
                 Arc::new(tokenizer),
+                &crate::registry::builtin(),
             )
             .map(|backend| {
                 (
@@ -838,13 +849,6 @@ mod tests {
                 explicit("musespark"),
                 ParserSelection::Auto,
             ),
-            load(
-                "test-model",
-                r#"{"model_type":"gpt_oss"}"#,
-                TestTokenizer::new(),
-                explicit("json"),
-                ParserSelection::Auto,
-            ),
         ];
 
         expect_test::expect![[r#"
@@ -895,11 +899,32 @@ mod tests {
                         ),
                     ),
                 ),
-                Err(
-                    "tool parser `json` is not registered (choose from: deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, glm45, glm47, granite4, hermes, internlm, kimi_k2, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, qwen3_coder, qwen3_json, qwen3_xml, qwen4, seed_oss, step5)",
-                ),
             ]
         "#]].assert_debug_eq(&results);
+    }
+
+    #[test]
+    fn unregistered_parser_name_fails_at_load() {
+        let error = HfChatBackend::from_resolved_model_files(
+            resolved_files(
+                r#"{"model_type":"qwen2"}"#,
+                r#"{"chat_template":"{{ messages[0].content }}"}"#,
+            ),
+            "test-model".to_string(),
+            LoadModelBackendsOptions {
+                tool_call_parser: ParserSelection::Explicit("json".to_string()),
+                ..Default::default()
+            },
+            test_tokenizer(),
+            &crate::registry::test_registry(),
+        )
+        .err()
+        .unwrap();
+
+        expect_test::expect![
+            "tool parser `json` is not registered (choose from: test_tool, test_tool_alias)"
+        ]
+        .assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -915,6 +940,7 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .unwrap();
 
@@ -964,6 +990,7 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .unwrap();
 
@@ -982,6 +1009,7 @@ mod tests {
                 ..Default::default()
             },
             test_tokenizer(),
+            &crate::registry::builtin(),
         )
         .err()
         .expect("invalid preprocessor config should fail without language_model_only");
@@ -1041,6 +1069,7 @@ mod tests {
                 skip_tokenizer_init: true,
                 ..Default::default()
             },
+            &crate::registry::builtin(),
         )
         .await
         .unwrap();
