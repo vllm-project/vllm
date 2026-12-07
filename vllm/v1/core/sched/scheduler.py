@@ -206,11 +206,13 @@ class Scheduler(SchedulerInterface):
             self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
 
             # With overlapping batches (async scheduling or PP), a step may
-            # still be writing a freed request's KV blocks. A consumer KV
-            # Connector can reallocate and fill those blocks via a load that
+            # still be writing a freed request's KV blocks. A connector that
+            # receives KV can reallocate and fill those blocks via a load that
             # isn't ordered against that write, so defer freeing them.
             multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
-            if multiple_inflight_batches and kv_transfer_config.is_kv_consumer:
+            if multiple_inflight_batches and (
+                kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
+            ):
                 self.defer_block_free = True
             # HiSparse keeps reading a released page until the pool reuses it,
             # so a load into a reused page must also wait for in-flight steps.
@@ -777,6 +779,7 @@ class Scheduler(SchedulerInterface):
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
+        running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -873,6 +876,10 @@ class Scheduler(SchedulerInterface):
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
+            publication_inputs: list[int] | None = (
+                [] if self.is_mm_encoder_only else None
+            )
+            evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
                 (
@@ -881,12 +888,14 @@ class Scheduler(SchedulerInterface):
                     new_encoder_compute_budget,
                     external_load_encoder_input,
                     duplicate_encoder_inputs,
-                ) = self._try_schedule_encoder_inputs(
+                    evictions,
+                ) = self._plan_encoder_inputs(
                     request,
                     request.num_computed_tokens,
                     num_new_tokens,
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
+                    publication_inputs=publication_inputs,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -969,6 +978,13 @@ class Scheduler(SchedulerInterface):
 
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
+                            if (
+                                self.ec_connector is not None
+                                and not self.is_encoder_decoder
+                            ):
+                                self.encoder_cache_manager.rollback_pending_loads(
+                                    preempted_req, self.ec_connector.cancel_pending_load
+                                )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
@@ -1047,6 +1063,13 @@ class Scheduler(SchedulerInterface):
                 request.spec_token_ids = []
 
             # Encoder-related.
+            if publication_inputs and self.ec_connector is not None:
+                self.ec_connector.commit_cache_publication(
+                    request,
+                    publication_inputs,
+                    request.num_computed_tokens,
+                    request.num_computed_tokens + num_new_tokens,
+                )
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
@@ -1055,9 +1078,13 @@ class Scheduler(SchedulerInterface):
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
-                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                    encoder_inputs_to_schedule or [],
+                    external_load_encoder_input,
                     duplicate_encoder_inputs,
+                    evictions,
                 )
+                if self.policy == SchedulingPolicy.PRIORITY and evictions:
+                    running_encoder_evictions[request_id] = evictions
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -1334,6 +1361,8 @@ class Scheduler(SchedulerInterface):
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
+                publication_inputs = [] if self.is_mm_encoder_only else None
+                evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
@@ -1453,12 +1482,14 @@ class Scheduler(SchedulerInterface):
                             new_encoder_compute_budget,
                             external_load_encoder_input,
                             duplicate_encoder_inputs,
-                        ) = self._try_schedule_encoder_inputs(
+                            evictions,
+                        ) = self._plan_encoder_inputs(
                             request,
                             num_computed_tokens,
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            publication_inputs=publication_inputs,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -1475,13 +1506,22 @@ class Scheduler(SchedulerInterface):
                         and num_new_tokens < request.num_tokens - num_computed_tokens
                     ):
                         # Encoder cache pressure must not split a prompt that
-                        # requires full prefill. Release references acquired by hits.
-                        self.encoder_cache_manager.free(request)
+                        # requires full prefill.
                         num_new_tokens = 0
 
                     if num_new_tokens == 0:
-                        # The request cannot be scheduled. Requeue it so it does
-                        # not stall the requests behind it.
+                        # The request cannot be scheduled. Release any encoder
+                        # cache hits pinned before num_new_tokens dropped to 0,
+                        # unless queued for mismatch error cleanup.
+                        # Encoder-decoder models skip check_and_update_cache and
+                        # their free() unconditionally adds slots.
+                        if (
+                            request.has_encoder_inputs
+                            and not self.is_encoder_decoder
+                            and request_id not in self.encoder_cache_mismatch_reqs
+                        ):
+                            self.encoder_cache_manager.free(request)
+                        # Requeue it so it does not stall the requests behind it.
                         skip_request(request_queue)
                         continue
 
@@ -1543,8 +1583,8 @@ class Scheduler(SchedulerInterface):
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # manager. Encoder-decoder models allocate only after scheduling.
+                    if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     break
@@ -1676,6 +1716,13 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                 self._unreserve_parked(request)
                 # Encoder-related.
+                if publication_inputs and self.ec_connector is not None:
+                    self.ec_connector.commit_cache_publication(
+                        request,
+                        publication_inputs,
+                        num_computed_tokens,
+                        num_computed_tokens + num_new_tokens,
+                    )
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                     if iteration_details is not None:
@@ -1684,9 +1731,10 @@ class Scheduler(SchedulerInterface):
                 if encoder_inputs_to_schedule or external_load_encoder_input:
                     self._allocate_encoder_inputs(
                         request,
-                        (encoder_inputs_to_schedule or [])
-                        + external_load_encoder_input,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
                         duplicate_encoder_inputs,
+                        evictions,
                     )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
@@ -1706,6 +1754,16 @@ class Scheduler(SchedulerInterface):
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
+
+        self.encoder_cache_manager.restore_unused_evictions(
+            {
+                mm_hash: size
+                for request in preempted_reqs
+                for mm_hash, size in running_encoder_evictions.get(
+                    request.request_id, ()
+                )
+            }
+        )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1851,6 +1909,12 @@ class Scheduler(SchedulerInterface):
 
         # Build the connector meta for ECConnector
         if self.ec_connector is not None:
+            # Local encodes can be removed by same-step priority preemption.
+            # Reserve their connector saves only after the batch is final.
+            for req_id, input_ids in scheduled_encoder_inputs.items():
+                request = self.requests[req_id]
+                for input_id in input_ids:
+                    self.ec_connector.commit_local_encode(request, input_id)
             ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
                 scheduler_output
             )
@@ -2159,16 +2223,47 @@ class Scheduler(SchedulerInterface):
     def _allocate_encoder_inputs(
         self,
         request: Request,
-        input_ids: list[int],
+        local_input_ids: list[int],
+        external_load_ids: list[int],
         duplicate_input_ids: list[int],
+        pending_evictions: list[tuple[str, int]],
     ) -> None:
-        for input_id in input_ids:
-            self.encoder_cache_manager.allocate(request, input_id)
-            if self.ec_connector is not None:
-                self.ec_connector.update_state_after_alloc(request, input_id)
+        self.encoder_cache_manager.commit_evictions(pending_evictions)
+        for input_ids, external_load in (
+            (external_load_ids, True),
+            (local_input_ids, False),
+        ):
+            for input_id in input_ids:
+                self.encoder_cache_manager.allocate(request, input_id)
+                if self.ec_connector is not None:
+                    self.ec_connector.on_encoder_cache_allocated(
+                        request, input_id, external_load=external_load
+                    )
 
         for input_id in duplicate_input_ids:
             self.encoder_cache_manager.check_and_update_cache(request, input_id)
+
+    def _plan_encoder_inputs(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        shift_computed_tokens: int,
+        *,
+        publication_inputs: list[int] | None = None,
+    ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
+        with self.encoder_cache_manager.plan_evictions() as evictions:
+            inputs = self._try_schedule_encoder_inputs(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                encoder_compute_budget,
+                shift_computed_tokens=shift_computed_tokens,
+                pending_evictions=evictions,
+                publication_inputs=publication_inputs,
+            )
+        return (*inputs, evictions)
 
     def _try_schedule_encoder_inputs(
         self,
@@ -2177,6 +2272,9 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
+        publication_inputs: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2332,6 +2430,23 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_start == curr_embeds_end:
                 continue
 
+            if publication_inputs is not None and self.ec_connector is not None:
+                publication_num_embeds = self.ec_connector.get_cache_publication_rows(
+                    request, i
+                )
+                if publication_num_embeds is not None:
+                    if self._reject_on_encoder_cache_embed_mismatch(
+                        request,
+                        i,
+                        item_identifier,
+                        publication_num_embeds,
+                        num_encoder_embeds,
+                    ):
+                        return [], 0, encoder_compute_budget, [], []
+                    publication_inputs.append(i)
+                    mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
+                    continue
+
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
             needs_readmission = (
@@ -2339,8 +2454,18 @@ class Scheduler(SchedulerInterface):
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
+            load_from_connector = (
+                not needs_readmission
+                and self.ec_connector is not None
+                and self.ec_connector.has_cache_item(item_identifier)
+            )
+            # External loads need cache space but consume no encoder compute.
             if needs_readmission or not self.encoder_cache_manager.can_allocate(
-                request, i, encoder_compute_budget, num_embeds_to_schedule
+                request,
+                i,
+                num_encoder_embeds if load_from_connector else encoder_compute_budget,
+                num_embeds_to_schedule,
+                pending_evictions=pending_evictions,
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
                 # NOTE(woosuk): We assume that the encoder input tokens should
@@ -2361,9 +2486,7 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = 0
                 break
 
-            if self.ec_connector is not None and self.ec_connector.has_cache_item(
-                item_identifier
-            ):
+            if load_from_connector:
                 mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
                 external_load_encoder_input.append(i)
                 num_embeds_to_schedule += num_encoder_embeds

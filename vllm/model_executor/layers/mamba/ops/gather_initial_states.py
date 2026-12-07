@@ -7,7 +7,18 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit(do_not_specialize_on_alignment=["indices_ptr"])
+# Index/mask slices (mixed batches) and strides (spec-decode block tables)
+# vary in serving. state_ptr is unspecialized because the pool's size picks
+# the ROCm buffer-op variant; its row alignment is asserted and hinted instead.
+@triton.jit(
+    do_not_specialize=[
+        "state_ptr",
+        "stride_state_batch",
+        "stride_indices",
+        "stride_has_initial_state",
+    ],
+    do_not_specialize_on_alignment=["indices_ptr", "has_initial_state_ptr"],
+)
 def _gather_initial_states_kernel(
     state_ptr,
     indices_ptr,
@@ -34,8 +45,9 @@ def _gather_initial_states_kernel(
     ).to(tl.int1)
     state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
     state_idx = tl.where(has_initial_state, state_idx, 0)
+    state_row = tl.multiple_of(state_ptr + state_idx * stride_state_batch, 16)
     values = tl.load(
-        state_ptr + state_idx * stride_state_batch + offsets,
+        state_row + offsets,
         mask=mask & has_initial_state,
         other=0.0,
     )
@@ -64,6 +76,9 @@ def gather_initial_states(
     row_size = state[0].numel()
     # Mamba pages may pad stride(0), but each state row remains dense.
     assert state[0].is_contiguous()
+    # The kernel hints 16-byte aligned state rows.
+    assert state.data_ptr() % 16 == 0
+    assert state.stride(0) * state.element_size() % 16 == 0
     output = torch.empty(
         (indices.numel(), *state.shape[1:]),
         dtype=state.dtype if dtype is None else dtype,
