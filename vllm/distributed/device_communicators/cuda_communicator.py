@@ -513,7 +513,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # which adds a per-call output allocation and (for dim != 0) an extra
         # copy on every step. This is on the hot path for TP forward passes, so
         # keep ROCm on the base-class collective to avoid a decode regression.
-        if current_platform.is_rocm():
+        # The prefill lane stays on PyNccl: the base class runs on the process
+        # group's own stream, outside the lane's stream, where it can queue
+        # behind a TP collective of the main thread and deadlock with it.
+        if current_platform.is_rocm() and not self.unique_name.startswith("tp_lane"):
             out = self._maybe_aiter_all_gather(input_, dim)
             if out is not None:
                 return out
