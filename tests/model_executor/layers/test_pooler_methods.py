@@ -14,7 +14,10 @@ from transformers import PreTrainedConfig
 import vllm.envs as envs
 from vllm.config import PoolerConfig, set_current_vllm_config
 from vllm.model_executor.layers.pooler import PoolingParamsUpdate
-from vllm.model_executor.layers.pooler.activations import PoolerNormalize
+from vllm.model_executor.layers.pooler.activations import (
+    PoolerClassify,
+    PoolerNormalize,
+)
 from vllm.model_executor.layers.pooler.seqwise.heads import EmbeddingPoolerHead
 from vllm.model_executor.layers.pooler.seqwise.methods import (
     CLSPool,
@@ -24,7 +27,10 @@ from vllm.model_executor.layers.pooler.seqwise.methods import (
 )
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.model_executor.layers.pooler.special import BOSEOSFilter, DispatchPooler
-from vllm.model_executor.layers.pooler.tokwise.heads import TokenEmbeddingPoolerHead
+from vllm.model_executor.layers.pooler.tokwise.heads import (
+    TokenClassifierPoolerHead,
+    TokenEmbeddingPoolerHead,
+)
 from vllm.model_executor.layers.pooler.tokwise.methods import (
     AllPool,
     StepPool,
@@ -693,6 +699,47 @@ class TestGetTokPoolingMethod:
     def test_unknown_raises(self):
         with pytest.raises(NotImplementedError, match="UNKNOWN"):
             get_tok_pooling_method("UNKNOWN")
+
+
+@pytest.mark.parametrize(
+    ("activate", "widths", "expected_rows"),
+    [
+        ([True, True], None, [5]),
+        ([True, False], None, [2]),
+        ([True, True], [2, 1], [2, 3]),
+    ],
+)
+def test_token_classification_batches_only_compatible_logits(
+    activate, widths, expected_rows, monkeypatch
+):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    lengths = [2, 3]
+    logits = torch.randn(5, 3, generator=torch.Generator().manual_seed(0))
+    params = [
+        PoolingParams(task="token_classify", use_activation=flag) for flag in activate
+    ]
+    pooling = TestAllPool._make_all_pool()
+    if widths is not None:
+        # LoRA heads can have different logical label counts.
+        pooling.output_sizes_fn = lambda: widths
+    activation = PoolerClassify()
+    head = TokenClassifierPoolerHead(activation=activation)
+    pooler = TokenPooler(pooling, head)
+    metadata = _make_metadata(lengths, pooling_params=params)
+    expected = [
+        head.forward_chunk(chunk, param)
+        for chunk, param in zip(pooling(logits, metadata), params, strict=True)
+    ]
+
+    rows = []
+    with activation.register_forward_hook(
+        lambda _module, _inputs, output: rows.append(len(output))
+    ):
+        outputs = pooler(logits, metadata)
+
+    for actual, reference in zip(outputs, expected, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    assert rows == expected_rows
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,10 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.model_executor.layers.pooler import ActivationFn, ClassifierFn, ProjectorFn
+from vllm.model_executor.layers.pooler.activations import (
+    PoolerClassify,
+    PoolerMultiLabelClassify,
+)
 from vllm.pooling_params import PoolingParams
 from vllm.tasks import PoolingTask
 from vllm.v1.pool.metadata import PoolingMetadata
@@ -194,6 +198,30 @@ class TokenClassifierPoolerHead(TokenPoolerHead):
 
     def get_supported_tasks(self) -> Set[PoolingTask]:
         return {"token_classify"}
+
+    def forward_batched(
+        self,
+        hidden_states: torch.Tensor,
+        pooling_params: list[PoolingParams],
+        split: Callable[[torch.Tensor], list[TokenPoolingMethodOutputItem]],
+    ) -> list[TokenPoolerHeadOutputItem] | None:
+        """Apply row-wise activations to already projected token logits."""
+        if (
+            len(pooling_params) < 2
+            or envs.VLLM_BATCH_INVARIANT
+            or self.classifier is not None
+            # Avoid batch-sized intermediates for casts and logit calibration.
+            or (self.head_dtype is not None and self.head_dtype != hidden_states.dtype)
+            or self.logit_mean is not None
+            or self.logit_sigma is not None
+            or type(self.activation) not in (PoolerClassify, PoolerMultiLabelClassify)
+            or not all(p.use_activation for p in pooling_params)
+        ):
+            return None
+
+        logits = self.forward_chunk(hidden_states, pooling_params[0])
+        assert logits is not None
+        return split(logits)
 
     def forward_chunk(
         self,
