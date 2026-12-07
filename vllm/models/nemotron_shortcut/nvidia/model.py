@@ -187,7 +187,7 @@ class NemotronShortcutSparseAttention(nn.Module):
         )
         self.attn = SdsaAttention(
             num_heads=self.num_heads,
-            sdsa_config=get_sdsa_config(config, self.indexer["k_proj"]),
+            sdsa_config=get_sdsa_config(config, cache_config, self.indexer["k_proj"]),
             buffers=sdsa_buffers,
             cache_config=cache_config,
             quant_config=quant_config,

@@ -73,7 +73,7 @@ DCP_GATHER_PAGE_BYTES = PAGE * 2 * SDSA_CORE_HEAD_SIZE * torch.bfloat16.itemsize
 
 
 class SdsaIndexerBackend(AttentionBackend):
-    """The indexer's key cache: packed NVFP4 keys and their scales."""
+    """The indexer's key cache: BF16, FP8, or packed NVFP4 keys and scales."""
 
     @staticmethod
     def get_name() -> str:
