@@ -657,7 +657,7 @@ def causal_conv1d_fn(
             tot = 0
 
             mlist = []
-            offsetlist = []  # type: ignore
+            offsetlist = []
 
             nums = -(-seqlens // META["BLOCK_M"])
 
@@ -1307,5 +1307,5 @@ if current_platform.is_cpu():
         causal_conv1d_update_cpu,
     )
 
-    causal_conv1d_fn = causal_conv1d_fn_cpu  # type: ignore
-    causal_conv1d_update = causal_conv1d_update_cpu  # type: ignore
+    causal_conv1d_fn = causal_conv1d_fn_cpu
+    causal_conv1d_update = causal_conv1d_update_cpu
