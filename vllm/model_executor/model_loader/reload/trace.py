@@ -179,12 +179,17 @@ class TraceTensor(torch.Tensor):
         if self._geom is None or self._rep is not None or set(kwargs) - {"dim"}:
             return False
         params = (*args, *kwargs.values())
-        return len(params) == 2 and all(type(p) is int for p in params)
+        if len(params) != 2 or not all(type(p) is int for p in params):
+            return False
+        repeats, dim = params
+        return repeats >= 0 and -self.dim() <= dim < self.dim()
 
     def _repeat(self, repeats: int, dim: int) -> "TraceTensor":
         """Each element `repeats` times along `dim`, as a view of a virtual
         tensor that `_rep` maps back to this one."""
         assert self._geom is not None
+        if repeats == 1:
+            return self
         dim = dim % self.dim()
         shape = list(self.shape)
         shape[dim] *= repeats

@@ -324,7 +324,7 @@ def _unrepeat(
     virtual[d] *= r
     box, dst_shape, dst_stride = box_and_region(tuple(virtual), offset, dims)
     if len(dst_shape) != len(box):
-        raise Fallback("splits a dim of a repeat_interleave")
+        raise Fallback("repeat_interleave copy with a split dim")
     start, stop = box[d]
     out = []
     for k in range(min(r, stop - start)):
