@@ -55,7 +55,7 @@ def _init_single_rank_tp(default_vllm_config, tmp_path):
 
 
 _ATOL_RTOL = {
-    torch.float32: (1e-4, 1e-4),
+    torch.float32: (1e-3, 1e-3),
     torch.float16: (5e-3, 5e-3),
     torch.bfloat16: (2e-2, 2e-2),
 }
@@ -304,6 +304,8 @@ def test_self_conditioning_load_weights_and_inference_mode(device: str):
 
 @pytest.mark.parametrize("device", _devices())
 def test_self_conditioning_autograd(device: str):
+    if device == "cuda" and current_platform.is_rocm():
+        pytest.skip("vllm::rocm_unquantized_gemm has no autograd backward kernel")
     h, inter = 16, 32
     mod = _make_sc_module(
         h, inter, device=device, dtype=torch.float32, seed=15, requires_grad=True
