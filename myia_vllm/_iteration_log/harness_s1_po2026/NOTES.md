@@ -1,0 +1,292 @@
+# S1 — stagnation triage by the local producer, calibration curve
+
+Record of the seat harness S1 as it was calibrated on 2026-12-07. **Nothing is delivered and nothing is
+scheduled**: the harness stays unbound until a pass clears the bar stated at the end. Every number below
+was read from the run logs under `.tmp/s1/` (scratch, not committed); the corpus, the manifest and the gold
+are reproduced by the commands at the bottom.
+
+## What S1 does
+
+One open GitHub artifact (issue or PR) with no activity for at least 48 h is sorted into one of four
+outcomes — `relancer`, `session_deep`, `pause`, `registre` — according to the fleet's stagnation rule.
+The rule engine alone decides `RAS` (closed, merged, or younger than 48 h); the model reads only the
+artifacts the rule does not settle. Every triage carries a mechanical proof (decision in the admissible
+set, 1–3 citable passage ids, closed-form ask for a relance, a resume condition for a pause, no copied
+message, no secret); a failing proof after one repair ask drops the unit instead of being sent. One refusal is
+not asked back: where the thread names a resume condition, a `relancer` is delivered only if a marked sentence
+carries a date earlier than today.
+
+## Corpus and gold
+
+- 43 units collected on 2026-12-07 from the fleet's open artifacts (20 settled `RAS` by the rule, 23 read).
+- Gold on 23 units by an independent stronger reader (`sol`), each with a verbatim quote; the quote is what
+  the "evidence on the gold passage" column compares against.
+- One gold (`jsboige/vllm#426`, `RAS`) falls outside the schema — the rule owns `RAS`, the model never
+  returns it — so it is excluded from the agreement exactly as the scorer does, never counted as a model
+  error. All agreement figures below are therefore on **22 units**, except where a row says otherwise.
+- The gold replayed **as producer** scores 22/22 with evidence, 22/22 delivered: the instrument can reach
+  100 % on this corpus, so anything below is the producer, not the scorer.
+
+## The instrument defect that confounds v1–v3
+
+Until v4 the prompt sent the metadata head **as the system message**: the system contract never reached
+Mellum. Every v1–v3 reading measured a model answering under a metadata header, and its `quote_verbatim`
+contract (the model had to quote a passage itself) failed 23/43 times — a verbatim quote of a passage the
+model did not reproduce byte-for-byte is a bad instrument, not a bad triage. v4 replaced the free quote by
+**cited passage ids** (`T`, `B1`, `C4.1`, `R1`; 15–600 chars each), rendered by the harness, so evidence is
+verbatim by construction. The system contract is now sent as the system message and a test asserts it.
+
+## The curve
+
+| pass | contract | agreement (in-schema) | delivered | spam relances (gold `RAS`/`pause`) | notes |
+| --- | --- | --- | --- | --- | --- |
+| v3 no-think | free quote, confounded | 13/22 = 59.1 % | 20/43 proofs | 2 (#602, #661) | 23 `quote_verbatim` failures |
+| v3 think 16K | free quote, confounded | 7/22 = 31.8 % | 24/43 | 3 (#431, #661, #81) | 7 unparseable answers |
+| v4 no-think | ids, system sent | 6/22 = 27.3 % | 4/22 | 0 | 17 `field_ball_who` failures |
+| v4 think 16K | ids, system sent | 8/22 = 36.4 % | 22/22 | 0 | drift 10: gold `relancer` read `session_deep`/`pause` |
+| **v5 think 16K** | + explicit definitions | **17/22 = 77.3 %** | 18/22 | **4** (#360, #431, #602, #661) | evidence on gold passage 2/18 |
+| v6 think 16K | + asymmetric tie-break ("names its resume condition ⇒ pause") | 13/22 = 59.1 % | 17/22 | 3 (#360, #602, #81) | over-pause: 2 gold `relancer` → `session_deep`, 1 → `pause`, 1 `session_deep` → `pause` |
+| v7 think 16K | + resume signals shown, + expiry test | **15/22 = 68.2 %** | 16/22 | **0** | delivered agreement 13/16 = 81.2 %; evidence 8/16 = 50 %; 2 units truncated at 16K |
+| v8 think 32K | v7, output budget 32 768 only | 15/22 = 68.2 % | 17/22 | 1 | evidence 4/17; **9 of 22 decisions differ from v7** — see the noise section |
+| v9 greedy | v7, temperature 0 | **18/22 = 81.8 %** | 15/22 | **0** | delivered agreement 13/15 = 86.7 %; evidence 6/15 = 40 %; 0 error |
+| v10 greedy + date | v9 + today's date in the head | 16/22 = 72.7 % | 19/22 | **3** (#431, #602, #661) | delivered agreement 13/19 = 68.4 %; evidence 7/19 = 36.8 %; 0 error |
+
+Cost per pass (43 units, thinking, 2 workers): v4 16K 103 545 prompt + 124 651 completion tokens, 19 min,
+max latency 271 s; v5 166 119 + 134 013, 20 min, 235 s; v6 160 944 + 156 379, 23 min, 382 s; v7 147 171 +
+205 035, 29 min 24 s, 354 s; v8 174 286 + 194 765, 25 min 37 s, 294 s; v9 166 838 + 177 992, 19 min 42 s,
+205 s; v10 148 846 + 154 442, 16 min 6 s, 171 s; 0 transport errors on v5-v10 (two parse failures on v4 and two
+truncations on v7, see below). The gold replay makes 0 calls.
+
+## What the passes established
+
+Read with the noise section below: a difference of four units between two sampled passes is not a finding.
+
+- **Definitions moved the model by far more than the noise** (v4 8/22 → v5 17/22, +9 units): spelling out
+  each of the four outcomes and their order is worth more than thinking on/off.
+- **The costly error is the wrong relance.** v5 fired four relances on items the gold pauses, which is the
+  failure the stagnation rule exists to prevent. That alone forbids delivery, whatever the agreement.
+- **The resume conditions were in the prompt and the model still missed them.** For #360 (« Condition de
+  reprise : la lane claudish écrit sur son dashboard… », passage C2.2) and #81 (« Critère de reprise, au
+  premier des deux… », passage C3.6) the passages were shown in v5 and v6 — verified by replaying `shown()`
+  at the run's budget — and the model cited other passages instead. This is read from the prompts and the
+  cited ids, not from a score, so it does not depend on the noise. With the passages surfaced (v7), both
+  are answered `pause` citing them.
+- **The v6 tie-break is not shown to help or to hurt.** v6 lost four units against v5 (17 → 13) and v7
+  regained two; both steps sit inside the pass-to-pass band.
+- **A dated pause must expire.** `jsboige/vllm#628` carries an explicit dated pause (« suspendu jusqu'au
+  2026-12-02 17:47Z inclus », passage C7.3) whose date had passed by the run's `--now` (2026-12-07): the
+  gold says `relancer`. Any rule that reads "resume condition present ⇒ pause" is wrong by construction here.
+
+## The marker counterfactual (offline, no model call)
+
+A regex over the same passages (`RESUME_MARK`: « condition/critère de reprise », « on reprend quand/dès
+que », « bloqué/repoussé jusqu'à », « suspendu jusqu'à/pour/tant », « au premier des deux ») finds a resume
+condition on **5 of the 23 gold units**: #228, #360, #602, #81 (all gold `pause`) and #628 (gold
+`relancer`, expired). Forcing `pause` whenever the marker fires would have scored **16/23 with 0 spam**,
+against 13/23 and 3 spam for v6 — but it would have paused #628 (wrong) and, with the loose first version
+of the regex, #426 on generic prose ("dès que le modèle exact est nommé"). The marker is therefore a
+**finder, not a decider**: it surfaces the passages, the model and the date decide.
+
+That finding is what v7 implements: the three latest marked passages are shown above the thread as
+« Signal de pause [id] : … », and the contract says a condition that is met — or dated and past — means the
+pause expired, so the gesture is a relance; a mere deadline is not a resume condition.
+
+## v7 (same corpus, same operating point)
+
+Run 07:29:31→07:58:55Z, 147 171 prompt + 205 035 completion tokens, max latency 354 s. **The costly error is
+gone**: 0 delivered relances on a gold `RAS`/`pause` (v5 had 4, v6 had 3), and the evidence now lands on the
+gold passage 8 times in 16 (v5 2/18, v6 4/17). Agreement 15/22 = 68.2 %, delivered agreement 13/16 = 81.2 %.
+
+What moved, unit by unit (read from the results, not inferred):
+
+- **The signals fixed the misses the model made on its own**: #360 answered `pause` citing C2.2, #81 `pause`
+  citing C3.6, #661 `session_deep` (gold) citing C2.2, #681 `relancer` (gold).
+- **The proof caught the surviving spam instead of the model**: #602 still answered `relancer`, and its draft
+  was refused by `carries_something_new` — dropped, never delivered.
+- **The expiry test did not fire on #628**: the model read the resume condition (C7.4, "po-2025 joignable et
+  un chiffre pair posté") as unmet and answered `pause`; the gold says the dated pause expired. One unit, one
+  confusion, and the only wrong decision that survives delivery.
+- **The proof also drops correct answers**: #440 answered `relancer` (gold) with a draft that fails
+  `ask_closed_form` — right decision, dropped for its form. That is the price of the hard gate, and it is
+  visible in the delivered count (16/22).
+- **Two units were truncated, not wrong**: #239 and #65560 came back `finish=length` at 16 384 completion
+  tokens with an empty body — the reasoning consumed the whole budget before writing the JSON. v8 reruns the
+  same contract with a 32 768 budget to isolate this.
+
+## v8 (only the output budget changes) — and the noise it exposed
+
+Run 07:59:56→08:25:33Z, 174 286 prompt + 194 765 completion tokens, max latency 294 s, 0 error. The two
+truncations are gone (#239 and #65560 now return a JSON object), but the agreement stays at 15/22 = 68.2 %
+and **9 of the 22 decisions differ from v7** although only `--max-tokens` changed, with the same seed:
+
+| unit | v7 | v8 | gold |
+| --- | --- | --- | --- |
+| jsboige/vllm#198 | registre | relancer | registre |
+| jsboige/vllm#239 | (truncated) | pause | relancer |
+| jsboige/vllm#440 | relancer | session_deep | relancer |
+| jsboige/vllm#506 | relancer | pause | relancer |
+| jsboige/vllm#602 | relancer | pause | pause |
+| jsboige/vllm#661 | session_deep | relancer | session_deep |
+| vllm-project/vllm#51684 | session_deep | relancer | relancer |
+| vllm-project/vllm#58813 | session_deep | relancer | relancer |
+| vllm-project/vllm#65560 | (truncated) | relancer | relancer |
+
+Four flips gain, four lose, one truncation becomes an error: the two passes land on the same count by
+compensation, not by stability.
+
+## Pass-to-pass noise is larger than the contract effects measured here
+
+The producer answers at temperature 0.6 with a fixed seed, two workers, on an engine that also served a
+vigie probe and an sk-agent call during v7. A seed fixes a request, not a batch: two requests that share a
+forward with different neighbours sample different tokens. **A single pass therefore moves ±4 units of 22
+(±18 points) with no change in the contract**, and v5 (17), v6 (13), v7 (15), v8 (15) sit inside that band.
+Consequences for reading the curve:
+
+- "v6 regressed against v5" and "v7 recovered" are **not established**: the differences are within the noise.
+- What holds across every pair of passes is the costly error: **7 delivered relances on a gold `pause`/
+  `session_deep` in v5+v6 (no signals), 1 in v7+v8 (signals)**. That is the only effect with a sign that
+  does not flip.
+- Evidence on the gold passage (2/18, 4/17, 8/16, 4/17) is too noisy to rank contracts either.
+- Comparing contracts needs **more than one pass**: greedy removes the sampling noise, but v9 and v10, both
+  greedy, differ on 5 of 22 decisions after a one-line change of the prompt.
+
+## v9 (greedy): one pass at 81.8 %, read again after v10
+
+Run 08:27:26→08:47:08Z, 166 838 prompt + 177 992 completion tokens, max latency 205 s, 0 error. **Agreement
+18/22 = 81.8 %**, delivered 15/22 with 13/15 = 86.7 % agreement on what is delivered, **0 delivered relances
+on a gold `pause`/`session_deep`** — a zero that v10 shows was owed to two form refusals, see the v10 section.
+The same contract sampled at 0.6 scored 68.2 % twice and greedy 81.8 % once; v10, greedy again with one line
+added to the prompt, scores 72.7 %. Greedy removes the sampling noise, not the sensitivity to the prompt.
+
+The four disagreements: #198 (`registre` read `pause`), #628 (`relancer` read `pause`), #661
+(`session_deep` read `relancer`), and one `pause` read `relancer` that the proof dropped.
+
+### The evidence gate, audited rather than redefined
+
+Gate 3 says the evidence must land on the gold passage at least half the time; v9 delivers 6/15 = 40 %. The
+nine delivered triages off the gold passage were read one by one:
+
+- **Eight agree with the gold decision and cite an on-topic passage** — a different anchor than the gold
+  reader's. #440 cites B8 (« Le vérificateur demande le diff ; il faut le lui donner »), #550 B7 (« What the
+  nb_coder harness still needs »), #583 the open checklist (B5), #681 the reset measurements (B2, B3, C1.2),
+  #58807 the crash description (B2), #65560 the coverage-gap list (B10), #239 the 21/11 relance heading (C1),
+  #431 the title and the design paragraph (T, B1). The metric compares two readers' choice of anchor, not
+  whether the evidence carries the decision. The gold reader flagged its own label `low` confidence on five
+  of these nine (#431, #440, #550, #628, vllm#65560), and on 9 of the 23 units overall.
+- **One is the real miss**: #628, and its reason shows why — « La pause mentionnée dans C7.3 est encore en
+  vigueur jusqu'au 2026-12-02 ». The prompt carried the thread's dates and the artifact's age, but **never
+  today's date**, so the expiry test had nothing to compare against. That is an instrument gap, not a
+  reasoning one; v10 adds one line (« Aujourd'hui : … (UTC) ») to the head.
+
+Gate 3 is left as written and is reported as **not met**. Changing a bar after reading the result is not this
+record's business; what the audit shows is that the bar measures anchor agreement, and that its misses are
+one real error plus eight anchor differences.
+
+## v10 (greedy, today's date in the head): the date fixed its unit, and v9's zero did not survive
+
+Run 08:59:21→09:15:27Z, 148 846 prompt + 154 442 completion tokens, max latency 171 s, 0 error. Agreement
+16/22 = 72.7 %, delivered 19/22 with 13/19 = 68.4 % agreement on what is delivered, evidence on the gold
+passage 7/19 = 36.8 %, and **3 delivered relances on a gold `pause`/`session_deep`** (#431, #602, #661).
+
+- **The date did what it was added for**: #628 is answered `relancer`. It is the only unit v9 got wrong for
+  want of a date.
+- **Five decisions differ from v9**: #198 (`pause` → `session_deep`; gold `registre`), #239 (`relancer` →
+  `pause`), #431 (`pause` → `relancer`), #628 (`pause` → `relancer`), vllm#51684 (`relancer` → `pause`). One
+  line added to the head, four units lost for one gained. v10 also shortened the `evidence_ids` bullet of the
+  system contract (it dropped « les plus récents ») to keep the budget test under 8 000 characters: two
+  changes in one pass, and the second is a confound of the first.
+- **v9's zero was a form refusal, not a decision.** Read unit by unit, v9 answers `relancer` on #602 and #661
+  as well; both drafts were refused by `ask_closed_form` (they end in a statement, not a question), and the
+  same checks refused five right relances in that pass (#438, #446, #454, vllm#51684, vllm#58813) and three
+  in v10 (#440, #454, vllm#58813). In v10 the drafts on #602 and #661 end with a question and go through.
+  **The form checks refuse units at random with respect to right and wrong**: at the decision level the
+  costly error is 2 of 22 in v9 and 3 of 22 in v10. The v9 row keeps its delivered figure and is read as "two
+  wrong relances, both refused for their form".
+- **Why #602**: its reason in both passes is « La condition de reprise mentionnée dans B3 est déjà remplie ».
+  B3 is a table of PR groups which says of one group « sa condition de reprise (jsboige-mcp-servers#1856) est
+  remplie ». The gold (high confidence) reads the latest comment: the session is conditioned on host memory
+  under 85 % on two spaced measurements, last measured 96,5 %. The model anchored on an older table instead
+  of the last state of the thread.
+- **Why #431 and #661 are a different class**: neither thread names a resume condition (#431 says « le driver
+  suivra quand la file de PRs de cette lane sera stabilisée », a form the marker does not cover), and the gold
+  reader itself hesitated on both (« hésitation : relancer », confidence `low`). A rule cannot settle what
+  two readers read differently; the next section handles the units the thread does settle.
+
+## The gate: a relance needs a past date where the thread names a pause
+
+Every costly error on a **high-confidence** gold pause landed on a unit whose thread names a resume
+condition (#360, #81, #602). The marker already surfaces those passages to the model; the harness now also
+gates the one gesture that leaves the seat: a `relancer` is delivered only when a marked sentence carries a
+date earlier than today (`pause_not_closed`). An undated condition that the model judges met is left to the
+lane, and that refusal is never asked back to the model. The marker still never forces a `pause`.
+
+Replayed on the stored answers of each pass (no model call), delivered relances on a gold `pause`:
+
+| pass | before the gate | after the gate | units the gate refuses | right triages lost |
+| --- | --- | --- | --- | --- |
+| gold replayed as producer | 0 | 0 | none (#628's pause is dated 2026-12-02, so its relance goes) | 0 |
+| v5 | 4 | 2 | #360, #602 | 0 |
+| v6 | 3 | **0** | #360, #602, #81 | 0 |
+| v7 | 0 | 0 | none | 0 |
+| v8 | 1 | 1 | none | 0 |
+| v9 | 0 | 0 | none (the form checks had already refused #602) | 0 |
+| v10 | 3 | 2 | #602 | 0 |
+
+The gate removes the costly error wherever the thread states the pause, and costs no right triage in any
+pass. What it leaves (#431, #661) is the class the thread does not settle.
+
+## What a vote across passes would deliver (offline, no model call)
+
+The decisions of v7, v8, v9 and v10 on the same 22 units, counted whether or not the proof held:
+
+| rule | delivered | agree with gold | relancer where the gold pauses | left to the lane |
+| --- | --- | --- | --- | --- |
+| at least 1 pass agrees (no vote) | 22 | 17 | 3 | 0 |
+| at least 2 of 4 | 21 | 16 | 3 | 1 |
+| at least 3 of 4 | 19 | 15 | 3 | 3 |
+| **all 4 agree** | **11** | **11** | **0** | 11 |
+
+Four passes out of four agree on 11 units and are right on all of them; the units they disagree on are
+exactly the ones that need a reading (#198, #239, #431, #602, #628, #661, vllm#51684). This is an indication,
+not a result: 11 units, and the four passes are not independent samples (v9 and v10 are greedy on nearly the
+same prompt, v7 and v8 differ by the output budget only). A unanimous `relancer` is right on 8 units out of 8
+here, and every costly relance is non-unanimous.
+
+## Calibration bar (stated before delivery)
+
+S1 is deliverable only if, on this corpus and at the production operating point, it reaches:
+
+1. **0 delivered relances on a gold `RAS` or `pause`** — the costly error, a hard gate;
+2. **agreement ≥ 80 %** on in-schema units (22 here);
+3. **evidence on the gold passage ≥ 50 %** of delivered triages (v5 2/18, v6 4/17).
+
+Anything below stays unbound: the harness can run and be measured, but nothing it produces is sent to
+GitHub or a dashboard.
+
+Status after v10: **gate 1 fails at the decision level** (2 wrong relances of 22 in v9, 3 in v10; the gate of
+the previous section brings v10 to 2 and v6 to 0, and leaves #431 and #661, which the thread does not
+settle), **gate 2 fails** (72.7 %; the 81.8 % of v9 is one greedy pass and did not survive a one-line change
+of the prompt), **gate 3 fails** (7/19 = 36.8 %). S1 stays unbound. The bar is kept as stated; it is not
+lowered to fit the result.
+
+What follows is a measure, not another contract edit. Four passes of the v10 prompt are running at the
+production operating point (one greedy repeat, to learn whether a greedy pass is reproducible at all, and
+three sampled ones with distinct seeds) to read the vote of the previous section on more than four passes.
+The form checks cost more coverage than they buy safety (five and three right relances refused in v9 and
+v10 for no costly error caught that the gate does not catch): if S1 is ever bound, it is as a reading list
+for the lane — decision, cited passages, draft ask — not as a sender.
+
+## Reproduction
+
+```bash
+# 1. collect the corpus (gh, read-only)
+python -I myia_vllm/scripts/testing/s1_stagnation.py collect --out .tmp/s1/units.jsonl
+# 2. gold by the independent reader (outside the run; kept as .tmp/s1/gold-sol.jsonl)
+# 3. a pass: producer = Mellum on this seat, thinking, 2 workers, greedy or sampled, one repair ask
+bash .tmp/s1/passes_v10.sh         # run + score, log in .tmp/s1/run-v10-greedy-date.log
+# 4. replay the current proof on a pass's stored answers (no model call), read a vote across passes
+python -I .tmp/s1/replay_gate.py .tmp/s1/units.jsonl .tmp/s1/gold-sol.jsonl .tmp/s1/results-mellum-s42-v10-greedy-date.jsonl
+python -I .tmp/s1/vote_offline.py .tmp/s1/gold-sol.jsonl .tmp/s1/results-mellum-s42-v7-think16k.jsonl .tmp/s1/results-mellum-s42-v8-think32k.jsonl
+# 5. tests (no model, no network)
+python -m pytest myia_vllm/scripts/testing/test_s1_stagnation.py -q
+```
