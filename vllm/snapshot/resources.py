@@ -80,7 +80,9 @@ def build_session_resources(
     sleep: Callable[[], object],
     wake_up_memory: Callable[[list[str] | None], object],
     reload_weights: Callable[[], object],
-    rpc: Callable[..., object],
+    prepare_communicators: Callable[[], object],
+    restore_communicators: Callable[[], object],
+    synchronize: Callable[[], object],
 ) -> SnapshotResourcePlan:
     """Level-2 sleep for a process-image snapshot of a private engine."""
 
@@ -91,9 +93,9 @@ def build_session_resources(
 
     return SnapshotResourcePlan(
         memory=SnapshotMemoryPlan(sleep, restore_memory),
-        prepare_communicators=lambda: rpc("checkpoint_prepare"),
-        restore_communicators=lambda: rpc("checkpoint_restore"),
-        synchronize=lambda: rpc("synchronize_device"),
+        prepare_communicators=prepare_communicators,
+        restore_communicators=restore_communicators,
+        synchronize=synchronize,
     )
 
 
@@ -101,12 +103,14 @@ def build_checkpoint_resources(
     *,
     release_kv_cache: Callable[[], object],
     wake_up_kv_cache: Callable[[], object],
-    rpc: Callable[..., object],
+    prepare_communicators: Callable[[], object],
+    restore_communicators: Callable[[], object],
+    synchronize: Callable[[], object],
 ) -> SnapshotResourcePlan:
     """KV-only release for a checkpoint of a serving engine."""
     return SnapshotResourcePlan(
         memory=SnapshotMemoryPlan(release_kv_cache, wake_up_kv_cache),
-        prepare_communicators=lambda: rpc("checkpoint_prepare"),
-        restore_communicators=lambda: rpc("checkpoint_restore"),
-        synchronize=lambda: rpc("synchronize_device"),
+        prepare_communicators=prepare_communicators,
+        restore_communicators=restore_communicators,
+        synchronize=synchronize,
     )

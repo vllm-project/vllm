@@ -18,11 +18,13 @@ from tests.v1.attention.utils import (
 )
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+    build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
@@ -470,7 +472,10 @@ def test_cudagraph_capture_batch_stays_decode_only():
 
 
 def _create_checkpoint_builder_and_batch(
-    num_spec: int, prefix_match_unit: int | None = 16
+    num_spec: int,
+    prefix_match_unit: int | None = 16,
+    checkpoint_offset: int = 96,
+    checkpoint_block_id: int = 41,
 ) -> tuple[GDNAttentionMetadataBuilder, CommonAttentionMetadata, dict]:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
@@ -504,7 +509,10 @@ def _create_checkpoint_builder_and_batch(
     table = common.block_table_tensor + 1
     if num_spec:
         table = torch.cat([table, torch.zeros(3, num_spec, dtype=table.dtype)], dim=1)
-    common = common.replace(block_table_tensor=table)
+    common = common.replace(
+        block_table_tensor=table,
+        mamba_prefill_checkpoints={1: (checkpoint_offset, checkpoint_block_id)},
+    )
     kwargs = {}
     if num_spec:
         kwargs = dict(
@@ -521,16 +529,16 @@ def _create_checkpoint_builder_and_batch(
 def test_checkpoint_metadata_preserves_non_spec_order(
     num_spec, prefix_match_unit, expected_offset
 ):
-    """Only eligible non-spec rows get a checkpoint in their reserved page."""
+    """Only eligible non-spec rows get a checkpoint in their detached page."""
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
     builder, common, kwargs = _create_checkpoint_builder_and_batch(
-        num_spec, prefix_match_unit
+        num_spec, prefix_match_unit, checkpoint_offset=expected_offset
     )
     actual = builder.build(0, common, **kwargs)
     assert actual.checkpoint is not None
     offsets = [expected_offset, 0] if num_spec else [0, expected_offset, 0]
-    slots = [common.block_table_tensor[1, 0].item(), NULL_BLOCK_ID]
+    slots = [41, NULL_BLOCK_ID]
     if not num_spec:
         slots.insert(0, NULL_BLOCK_ID)
     torch.testing.assert_close(
@@ -640,70 +648,68 @@ def test_replayssm_decode_plan_inputs(enable_prefix_caching: bool):
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_update_block_table_regathers_checkpoint(num_spec):
-    """Checkpoint pages come from the target group's block table, not the
-    source group's (otherwise the target group's checkpoint page is never
-    written while the prefix cache treats it as valid)."""
-    src, common, kwargs = _create_checkpoint_builder_and_batch(num_spec)
-    dst, _, _ = _create_checkpoint_builder_and_batch(num_spec)
-    ref, _, _ = _create_checkpoint_builder_and_batch(num_spec)
-    other_table = common.block_table_tensor + 100
-    other = common.replace(block_table_tensor=other_table)
-    dst.mamba_aligned_state_indices = mamba_get_block_table_tensor(
-        other_table,
-        other.seq_lens,
-        dst.kv_cache_spec,
-        True,
-        dst.num_speculative_blocks,
+def test_distinct_mamba_groups_use_own_checkpoint_block_ids(num_spec):
+    """Each Mamba group consumes its own scheduler-assigned checkpoint block."""
+    src, common_a, kwargs = _create_checkpoint_builder_and_batch(
+        num_spec, checkpoint_block_id=41
+    )
+    dst, common_b, _ = _create_checkpoint_builder_and_batch(
+        num_spec, checkpoint_block_id=141
     )
 
-    source = src.build(0, common, **kwargs)
-    expected = ref.build(0, other, **kwargs)
-    actual = dst.update_block_table(source, other_table, other.slot_mapping)
+    meta_a = src.build(0, common_a, **kwargs)
+    meta_b = dst.build(0, common_b, **kwargs)
 
-    assert source.checkpoint is not None and expected.checkpoint is not None
-    assert actual.checkpoint is not None
+    assert meta_a.checkpoint is not None and meta_b.checkpoint is not None
     torch.testing.assert_close(
-        actual.checkpoint.state_indices, expected.checkpoint.state_indices
-    )
-    torch.testing.assert_close(
-        actual.checkpoint.checkpoint_offsets, expected.checkpoint.checkpoint_offsets
+        meta_a.checkpoint.checkpoint_offsets, meta_b.checkpoint.checkpoint_offsets
     )
     assert not torch.equal(
-        actual.checkpoint.state_indices, source.checkpoint.state_indices
+        meta_a.checkpoint.state_indices, meta_b.checkpoint.state_indices
     )
 
 
+@pytest.mark.parametrize("is_kda", [False, True], ids=["gdn", "kda"])
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_build_packs_flashinfer_checkpoint_plan(num_spec):
+def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     """The builder uploads the plan's cu_starts, rows and slots intact.
 
     Rows: a decode (spec when `num_spec`), two prefills checkpointing at
-    192 and 256 tokens (interval 64: 7 states, 2 used), a short prefill.
+    3x and 4x block_size (7 emitted states, 2 used), and a short prefill.
     """
-    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", block_size=64)
+    block_size = 32 if is_kda else 64
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+    )
+    if is_kda:
+        vllm_config.additional_config = {"kda_prefill_backend": "flashinfer"}
     if num_spec:
         vllm_config.speculative_config = SpeculativeConfig(
             method="ngram", num_speculative_tokens=num_spec
         )
     vllm_config.cache_config.enable_prefix_caching = True
-    vllm_config.cache_config.prefix_match_unit = 64
-    register_mamba_layers(vllm_config, ["layer.0"], 64)
+    vllm_config.cache_config.prefix_match_unit = block_size
+    register_mamba_layers(vllm_config, ["layer.0"], block_size)
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=MambaSpec(
-            block_size=64, shapes=((16, 64),), dtypes=(torch.float16,)
+            block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
         ),
         layer_names=["layer.0"],
         vllm_config=vllm_config,
         device=DEVICE,
     )
-    builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
-    vllm_config.cache_config.hash_block_size = 64
-    vllm_config.cache_config.cache_hit_alignment_tokens = 64
-    batch = BatchSpec(
-        seq_lens=[80, 200, 260, 50], query_lens=[1 + num_spec, 200, 260, 50]
+    if is_kda:
+        assert builder.plan_flashinfer_kda_checkpoints
+        assert not builder.plan_flashinfer_checkpoints
+    else:
+        builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
+    vllm_config.cache_config.hash_block_size = block_size
+    vllm_config.cache_config.cache_hit_alignment_tokens = block_size
+    seq_lens = [40, 100, 130, 25] if is_kda else [80, 200, 260, 50]
+    batch = BatchSpec(seq_lens=seq_lens, query_lens=[1 + num_spec, *seq_lens[1:]])
+    common = create_common_attn_metadata(
+        batch, block_size, DEVICE, arange_block_indices=True
     )
-    common = create_common_attn_metadata(batch, 64, DEVICE, arange_block_indices=True)
     table = common.block_table_tensor + 1
     kwargs = {}
     if num_spec:
@@ -714,17 +720,24 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec):
             ),
             num_accepted_tokens=torch.ones(4, dtype=torch.int32),
         )
-    common = common.replace(block_table_tensor=table)
+    common = common.replace(
+        block_table_tensor=table,
+        mamba_prefill_checkpoints={1: (3 * block_size, 41), 2: (4 * block_size, 42)},
+    )
 
     plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
 
     assert plan is not None
-    assert plan.every_n_tokens == 64
+    assert plan.every_n_tokens == block_size
     assert plan.num_checkpoints == 2
-    assert plan.cu_starts.tolist() == [0, 3, 7, 7]
+    assert plan.cu_starts.dtype == torch.int64
+    expected_cu_starts = [0, 0, 3, 7, 7] if is_kda and not num_spec else [0, 3, 7, 7]
+    assert plan.cu_starts.tolist() == expected_cu_starts
     # The spec decode row is not a checkpoint row; a plain decode row is.
+    assert plan.rows.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.rows.tolist() == ([0, 1, 0] if num_spec else [0, 0, 1, 0])
     assert plan.slots is not None
+    assert plan.slots.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
 
 
@@ -753,3 +766,60 @@ def test_plan_flashinfer_checkpoints_keeps_cp_without_unused_states():
     assert cu_starts == [0, 1, 2]
     assert rows == [0, 1]
     assert slots is None
+
+
+def test_build_flashinfer_kda_checkpoint_plan():
+    """CuTe DSL KDA plans int64 cu_starts over all non-spec rows and always
+    emits int32 slots so every boundary uses completed-boundary indexing."""
+    mixed = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor([0, 96, 128, 0], dtype=torch.int32),
+        state_indices=torch.tensor([-1, 1, 2, -1], dtype=torch.int32),
+        offsets=[0, 96, 128, 0],
+        query_lens=[1, 100, 130, 25],
+    )
+    plan = build_flashinfer_kda_checkpoint_plan(mixed, DEVICE)
+    assert plan.every_n_tokens == 32
+    assert plan.num_checkpoints == 2
+    assert plan.cu_starts.dtype == torch.int64
+    assert plan.rows.dtype == torch.int32
+    assert plan.slots is not None and plan.slots.dtype == torch.int32
+    assert plan.cu_starts.tolist() == [0, 0, 3, 7, 7]
+    assert plan.rows.tolist() == [0, 0, 1, 0]
+    assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
+
+    # Even when every emitted state is used, slots must stay non-None.
+    all_used = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor([64, 64], dtype=torch.int32),
+        state_indices=torch.tensor([1, 2], dtype=torch.int32),
+        offsets=[64, 64],
+        query_lens=[70, 70],
+    )
+    all_used_plan = build_flashinfer_kda_checkpoint_plan(all_used, DEVICE)
+    assert all_used_plan.slots is not None
+    assert all_used_plan.slots.dtype == torch.int32
+    assert all_used_plan.slots.tolist() == [0, 1]
+
+
+def test_flashinfer_kda_prefill_warmup_keys():
+    """Prefix caching adds the checkpoint specialization to JIT warmup."""
+    from vllm.model_executor.layers.mamba.kda_checkpoint import (
+        FLASHINFER_KDA_PREFILL_KERNEL,
+        FlashInferKDAPrefillKernel,
+    )
+
+    Key = FlashInferKDAPrefillKernel.CompileKey
+    assert FLASHINFER_KDA_PREFILL_KERNEL.get_warmup_keys(
+        lower_bound=-5,
+        state_dtype=torch.float32,
+        has_state_indices=True,
+        enable_prefix_caching=False,
+    ) == [Key(-5.0, torch.float32, True, False)]
+    assert FLASHINFER_KDA_PREFILL_KERNEL.get_warmup_keys(
+        lower_bound=-5.0,
+        state_dtype=torch.bfloat16,
+        has_state_indices=False,
+        enable_prefix_caching=True,
+    ) == [
+        Key(-5.0, torch.bfloat16, False, False),
+        Key(-5.0, torch.bfloat16, False, True),
+    ]

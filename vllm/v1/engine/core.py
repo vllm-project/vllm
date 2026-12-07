@@ -30,6 +30,8 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -98,7 +100,10 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
-from vllm.v1.engine.snapshot_resources import EngineSnapshotResources
+from vllm.v1.engine.snapshot_resources import (
+    EngineSnapshotResources,
+    unsupported_kv_connector_reason,
+)
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -134,6 +139,7 @@ class EngineCore:
     """Inner loop of vLLM's Engine."""
 
     _snapshot_resources: EngineSnapshotResources | None = None
+    _startup_kv_engine_id: str | None = None
 
     def __init__(
         self,
@@ -146,6 +152,11 @@ class EngineCore:
         # Process checkpoint lifecycle (prepare/restore).
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
+        # Restores suffix this id, which already has the DP rank.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._startup_kv_engine_id = (
+            kv_transfer_config.engine_id if kv_transfer_config is not None else None
+        )
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
 
@@ -1044,6 +1055,10 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
+            if self.vllm_config.aux_output_config.enabled:
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self._prepare_checkpoint_resources()
                 self._checkpoint_state = CheckpointState.PREPARED
@@ -1363,6 +1378,8 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        if self.vllm_config.aux_output_config.object_key_prefix is not None:
+            prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
@@ -1475,6 +1492,8 @@ class EngineCoreProc(EngineCore):
 
             self.addresses = addresses
             self.process_input_queue_block = True
+            if (kv_events_config := vllm_config.kv_events_config) is not None:
+                kv_events_config._frontend_endpoint = addresses.kv_events
             self._init_data_parallel(vllm_config)
 
             super().__init__(
@@ -1604,6 +1623,7 @@ class EngineCoreProc(EngineCore):
                 #    (client_addresses).
                 addresses.inputs = client_addresses.inputs
                 addresses.outputs = client_addresses.outputs
+                addresses.kv_events = client_addresses.kv_events
                 yield addresses
 
         # Update config which may have changed from the handshake
@@ -2279,6 +2299,10 @@ class EngineCoreProc(EngineCore):
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
             ),
+            is_kv_consumer=(
+                self.vllm_config.kv_transfer_config is not None
+                and self.vllm_config.kv_transfer_config.is_kv_consumer
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
@@ -2619,6 +2643,8 @@ class EngineCoreProc(EngineCore):
         resources = self._snapshot_resources
         if resources is not None and not resources.is_idle:
             return f"Snapshot resources are unavailable in phase {resources.phase}"
+        if (refusal := unsupported_kv_connector_reason(self)) is not None:
+            return refusal
         self._checkpoint_state = CheckpointState.PREPARING
         try:
             self.pause_generation(mode=mode, clear_cache=False)
@@ -2679,6 +2705,8 @@ class EngineCoreProc(EngineCore):
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
@@ -2975,15 +3003,24 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        scheduler_state = self.scheduler.collect_dp_state()
+        if scheduler_state is None and (
+            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
 
-        parallel_config = self.vllm_config.parallel_config
-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
-            self.dp_group,
-            has_unfinished=local_unfinished,
-            pending_pause=self.pending_pause,
+        has_unfinished, pause_consensus, scheduler_states = (
+            self.vllm_config.parallel_config.sync_dp_state(
+                self.dp_group,
+                has_unfinished=local_unfinished,
+                pending_pause=self.pending_pause,
+                scheduler_state=scheduler_state,
+            )
         )
+        if scheduler_states is not None:
+            self.scheduler.update_dp_state(
+                scheduler_states, all_idle=not has_unfinished
+            )
 
         if pause_consensus:
             self.ignore_start_dp_wave = True

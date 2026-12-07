@@ -180,7 +180,9 @@ def test_session_resources_restore_weights_before_kv():
             sleep=lambda: events.append("sleep(2)"),
             wake_up_memory=lambda tags: events.append(("wake", tuple(tags))),
             reload_weights=lambda: events.append("reload"),
-            rpc=lambda method: events.append(method),
+            prepare_communicators=lambda: events.append("prepare_communicators"),
+            restore_communicators=lambda: events.append("restore_communicators"),
+            synchronize=lambda: events.append("synchronize_device"),
         )
     )
 
@@ -189,9 +191,9 @@ def test_session_resources_restore_weights_before_kv():
 
     assert events == [
         "sleep(2)",
-        "checkpoint_prepare",
+        "prepare_communicators",
         "synchronize_device",
-        "checkpoint_restore",
+        "restore_communicators",
         ("wake", ("weights",)),
         "reload",
         ("wake", ("kv_cache",)),
@@ -204,7 +206,9 @@ def test_checkpoint_resources_keep_weights_resident():
         build_checkpoint_resources(
             release_kv_cache=lambda: events.append("release_kv"),
             wake_up_kv_cache=lambda: events.append("wake_kv"),
-            rpc=lambda method: events.append(method),
+            prepare_communicators=lambda: events.append("prepare_communicators"),
+            restore_communicators=lambda: events.append("restore_communicators"),
+            synchronize=lambda: events.append("synchronize_device"),
         )
     )
 
@@ -213,8 +217,8 @@ def test_checkpoint_resources_keep_weights_resident():
 
     assert events == [
         "release_kv",
-        "checkpoint_prepare",
+        "prepare_communicators",
         "synchronize_device",
-        "checkpoint_restore",
+        "restore_communicators",
         "wake_kv",
     ]
