@@ -178,6 +178,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
+    VLLM_ROCM_UVA_HIP_VMM: bool = False
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
@@ -1529,6 +1530,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_ENGRAM_HIP_VMM": lambda: (
         os.getenv("VLLM_ROCM_ENGRAM_HIP_VMM", "False").lower() in ("true", "1")
     ),
+    # Back UVA buffers (e.g. the GPU model runner's token ID table) with HIP
+    # VMM host memory instead of pinned (hipHostMalloc) memory. Pinned memory
+    # is a KFD userptr range, so when the kernel migrates any of its pages
+    # (e.g. memory compaction), KFD evicts all of the process's GPU queues.
+    # Buffers below 1 MiB stay pinned.
+    "VLLM_ROCM_UVA_HIP_VMM": lambda: (
+        os.getenv("VLLM_ROCM_UVA_HIP_VMM", "False").lower() in ("true", "1")
+    ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
     # Recommended for large models to get allreduce
@@ -2681,8 +2690,10 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
-        # Where Engram host tables live; the GPU views and graphs are the same.
+        # Where Engram host tables and UVA buffers live; the GPU views and
+        # graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        "VLLM_ROCM_UVA_HIP_VMM",
     }
 
     from vllm.config.utils import normalize_value

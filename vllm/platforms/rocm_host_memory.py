@@ -14,6 +14,7 @@ import functools
 import mmap
 import os
 import weakref
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import psutil
@@ -31,6 +32,8 @@ logger = init_logger(__name__)
 CHUNK_BYTES = 2 << 30
 # Fraction of host memory left to other allocations.
 NUMA_RESERVE_FRACTION = 0.05
+# Smaller UVA buffers stay pinned: each allocation takes at least one granule.
+UVA_MIN_BYTES = 1 << 20
 
 _PINNED = 1
 _GRANULARITY_RECOMMENDED = 1
@@ -326,3 +329,36 @@ def map_host_memory(
     )
     return torch.frombuffer(host_buffer, dtype=torch.uint8), gpu_view
 
+
+def alloc_uva_tensors(
+    size: int | Sequence[int], dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Zeroed CPU and GPU views of one HIP VMM host allocation, as backing for
+    a UVA buffer (VLLM_ROCM_UVA_HIP_VMM).
+
+    Returns None for buffers below UVA_MIN_BYTES, and with a warning when HIP
+    VMM host memory is unavailable, so the caller can fall back to pinned
+    memory.
+    """
+    shape = torch.Size([size] if isinstance(size, int) else size)
+    num_bytes = shape.numel() * dtype.itemsize
+    if num_bytes < UVA_MIN_BYTES:
+        return None
+    try:
+        if reason := host_memory_unavailable_reason():
+            raise RuntimeError(reason)
+        handles, fds, padded_bytes = create_host_memory(num_bytes)
+        try:
+            cpu, gpu = map_host_memory(padded_bytes, num_bytes, fds, handles)
+        finally:
+            # The mappings keep the allocation alive.
+            close(fds)
+            release(handles)
+    except Exception as exc:
+        logger.warning_once(
+            "UVA buffers cannot use HIP VMM host memory (%s); using pinned memory.",
+            exc,
+        )
+        return None
+    cpu.zero_()
+    return cpu.view(dtype).view(shape), gpu.view(dtype).view(shape)

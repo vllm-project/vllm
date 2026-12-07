@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
+import gc
 
 import numpy as np
 import pytest
@@ -398,3 +399,78 @@ def test_non_contiguous_strided_view(device, pinned):
 
     # Correctness check: values match original transposed CPU tensor
     assert torch.equal(gpu_view.cpu(), cpu_view)
+
+
+def _is_mapped(address: int) -> bool:
+    with open("/proc/self/maps") as f:
+        for line in f:
+            start, end = (int(x, 16) for x in line.split()[0].split("-"))
+            if start <= address < end:
+                return True
+    return False
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only.")
+def test_uva_buffer_hip_vmm(monkeypatch):
+    """With VLLM_ROCM_UVA_HIP_VMM, a UVA buffer spanning several HIP VMM chunks
+    is zeroed, CPU and GPU writes are visible to each other, staged writes land,
+    and freeing the buffer unmaps it."""
+    from vllm.platforms import rocm_host_memory
+
+    if reason := rocm_host_memory.host_memory_unavailable_reason():
+        pytest.skip(f"HIP VMM host memory is unavailable: {reason}")
+    monkeypatch.setenv("VLLM_ROCM_UVA_HIP_VMM", "1")
+    monkeypatch.setattr(rocm_host_memory, "CHUNK_BYTES", 2 << 20)
+    with torch.accelerator.device_index(0):
+        buf = buffer_utils.UvaBuffer((5, 300_000), torch.int32)
+        assert not buf.cpu.is_pinned()  # Pinned memory would be hipHostMalloc.
+        assert buf.cpu.shape == buf.uva().shape == (5, 300_000)
+        assert buf.uva().dtype == torch.int32
+        assert buf.uva().device == torch.device(DEVICE_TYPE, 0)
+        assert buf.uva().count_nonzero().item() == 0
+
+        buf.np[4, -3:] = [1, 2, 3]
+        buf.cpu[0, 0] = 7
+        assert buf.uva()[4, -3:].tolist() == [1, 2, 3]
+        assert buf.uva(1)[0, 0].item() == 7
+        buf.uva()[2].fill_(-5)
+        torch.accelerator.synchronize()
+        assert (buf.cpu[2] == -5).all()
+        assert buf.np[2, 123] == -5
+
+        address = buf.cpu.data_ptr()
+        assert _is_mapped(address)
+        del buf
+        gc.collect()
+        assert not _is_mapped(address)
+
+        staged = StagedWriteTensor(
+            (3, 1 << 20),
+            dtype=torch.int32,
+            device=torch.device(DEVICE_TYPE, 0),
+            uva_instead_of_gpu=True,
+        )
+        assert not staged._uva_buf.cpu.is_pinned()
+        staged.stage_write(2, 1000, range(3000))
+        staged.apply_write()
+        torch.accelerator.synchronize()
+        assert staged._uva_buf.cpu[2, 1000:4000].tolist() == list(range(3000))
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only.")
+@pytest.mark.parametrize("case", ["below_min_bytes", "allocation_fails"])
+def test_uva_buffer_hip_vmm_falls_back_to_pinned(monkeypatch, case):
+    """Small buffers, and buffers HIP VMM cannot allocate, stay pinned."""
+    from vllm.platforms import rocm_host_memory
+
+    monkeypatch.setenv("VLLM_ROCM_UVA_HIP_VMM", "1")
+    if case == "below_min_bytes":
+        monkeypatch.setattr(rocm_host_memory, "UVA_MIN_BYTES", 16 << 20)
+    else:
+        # The allocator refuses to leave less than all host memory free.
+        monkeypatch.setattr(rocm_host_memory, "NUMA_RESERVE_FRACTION", 1.0)
+    with torch.accelerator.device_index(0):
+        buf = buffer_utils.UvaBuffer((2, 1 << 20), torch.int32)
+        assert buf.cpu.is_pinned()
+        buf.np[1, 5] = 9
+        assert buf.uva()[1, 5].item() == 9

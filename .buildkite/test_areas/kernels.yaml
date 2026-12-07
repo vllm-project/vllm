@@ -78,6 +78,8 @@ steps:
       - vllm/model_executor/layers/rotary_embedding/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - vllm/platforms/rocm_host_memory.py
+      - vllm/v1/worker/gpu/buffer_utils.py
       - tests/kernels/test_fused_qk_norm_rope_gate.py
       - vllm/model_executor/layers/fused_qk_norm_rope.py
       - tests/kernels/test_hierarchical_lm_head.py
