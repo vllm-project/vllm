@@ -346,6 +346,29 @@ def test_abort_before_schedule_releases_remote_blocks(kind, notifies):
     assert_scheduler_empty(scheduler)
 
 
+def test_host_buffer_turn2_reads_remote_and_keeps_blocks():
+    """With a host buffer, a P-side turn-2 request still reads D's blocks and,
+    once finished, keeps its own blocks for D to read."""
+    vllm_config = create_vllm_config(kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG)
+    scheduler = create_scheduler(vllm_config)
+    assert isinstance(scheduler.connector, NixlConnector)
+    conn = scheduler.connector.connector_scheduler
+    assert conn is not None
+    conn.use_host_buffer = True
+    BS = vllm_config.cache_config.block_size
+    req = _make_p_node_turn2_request(1, BS, num_tokens=BS * 4)
+    scheduler.add_request(req)
+
+    meta = scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert req.request_id in meta.reqs_to_recv
+
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    block_ids = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+    delay_free, params = conn.request_finished(req, block_ids)
+    assert delay_free and params is not None
+
+
 def test_remote_blocks_exceed_prompt_tokens():
     """D provides more remote tokens than P's prompt needs.
     P caps external tokens to prompt length."""

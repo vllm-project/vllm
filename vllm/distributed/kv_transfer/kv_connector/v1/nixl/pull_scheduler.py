@@ -128,7 +128,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # NOTE: when accelerator is not directly supported by Nixl,
             # prefilled blocks need to be saved to host memory before transfer.
             self._reqs_need_save[request.request_id] = request
-        elif self._reads_remote_blocks(params):
+        if self._reads_remote_blocks(params):
             if params.get("remote_block_ids"):
                 if _has_remote_blocks(params):
                     # If remote_blocks and num_external_tokens = 0, we have
