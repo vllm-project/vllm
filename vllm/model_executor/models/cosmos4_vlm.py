@@ -13,10 +13,10 @@ Prompt layout and positions are those of training: an image is ``<|vision_start|
 ``<|vision_end|>``; a video is, per temporal patch, ``<t seconds><|vision_start|>`` pads
 ``<|vision_end|>`` with no outer markers; an audio clip is ``<audio_start>`` pads ``<audio_end>`` with
 13 pads per second. The audio track of a video (``use_audio_in_video``) is laid out as a separate audio
-clip directly after its video (``audio_in_video.py``). Vision pads get grid positions on the height and width rows; every other token,
+clip directly after its video (``cosmos4_audio_in_video.py``). Vision pads get grid positions on the height and width rows; every other token,
 audio included, advances all three rows by one.
 
-Media sizes follow the training budgets (``media_policy.py``) unless the request or the server sets
+Media sizes follow the training budgets (``cosmos4_media_policy.py``) unless the request or the server sets
 its own image size or video sampling through ``mm_processor_kwargs``. The video rule needs the frames
 of the whole clip, i.e. ``--media-io-kwargs '{"video":{"num_frames":-1,"fps":-1}}'``, and the processor
 cache must stay off (``--mm-processor-cache-gb 0``) because an item's size depends on the other items

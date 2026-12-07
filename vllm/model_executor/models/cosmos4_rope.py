@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Rotary angles of the Cosmos4 text backbone: 1-D RoPE and interleaved 3-axis MRoPE.
 
-Follows ``Cosmos4RotaryEmbedding`` of the framework (``model/reasoner/cosmos4/layers.py``): each
-of the ``head_dim / 2`` frequency slots takes the temporal position, except that slots
+Each of the ``head_dim / 2`` frequency slots takes the temporal position, except that slots
 ``1, 4, 7, ...`` below ``3 * mrope_section[1]`` take the height position and slots ``2, 5, 8, ...``
 below ``3 * mrope_section[2]`` take the width position. With equal axes this is ordinary RoPE.
 """

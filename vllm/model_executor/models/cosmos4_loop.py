@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A feedback gate in the checkpoint layout of the native Cosmos4 retrofit."""
+"""Feedback gate of the Cosmos4 loop model: mixes the state before the repeated layers with their output."""
 
 import torch
 from torch import nn

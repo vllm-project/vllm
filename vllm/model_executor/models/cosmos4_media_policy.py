@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Media rules of Cosmos4 VLM training, restated without framework imports for the vLLM plugin.
+"""Media sizing rules the Cosmos4 VLM was trained with.
 
-Training sized media per conversation (``TokenizeData`` / ``BytesToMedia`` / ``video_decoder_qwen``
-of the framework, run ``pre_exp030_101``): all images of a conversation share 8,192 tokens, all
+Training sized media per conversation: all images of a conversation share 8,192 tokens, all
 videos share 8,192 tokens in proportion to their duration, videos are sampled at 4 frames per
 second with an even frame count, and audio has 13 tokens per second without padding. The saved
-preprocessor configs of the checkpoint do not carry these budgets, so the serving processor applies
-them here. ``media_policy_test.py`` compares each rule with the framework implementation.
+preprocessor configs of a checkpoint do not carry these budgets, so the processor applies them
+here.
 """
 
 import math

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cosmos4 text backbone for vLLM, following ``modeling_cosmos4.py`` of imaginaire4 MR !16745.
+"""Cosmos4 text backbone.
 
 * Attention: GQA, per-head QK RMSNorm, one sink logit per query head. Five sliding-window
   layers (window 512, RoPE) then one full layer without position encoding. Positions are
@@ -13,8 +13,8 @@
 Two checkpoint layouts load (query head ``h`` uses KV head ``h // groups``):
 
 * split: ``{q,k,v}_proj``, ``{gate,up}_proj``, experts ``gate_proj``/``up_proj`` ``[E, I, L]``;
-* fused, as saved by the MR's classes: ``qkv_proj`` in Megatron's per-KV-group row order
-  ``[Hkv, Hq/Hkv + 2, hd]`` and ``gate_up_proj`` = ``[gate; up]``.
+* fused: ``qkv_proj`` with rows grouped per KV head, ``[Hkv, Hq/Hkv + 2, hd]`` (the group's
+  query heads, then its key, then its value), and ``gate_up_proj`` = ``[gate; up]``.
 
 Tensor parallelism splits the attention heads, the dense/shared SwiGLU widths and every
 routed expert's width across ranks; the router, the latent projections, the embedding and
@@ -203,7 +203,7 @@ class Cosmos4Attention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             cache_config=vllm_config.cache_config,
             quant_config=vllm_config.quant_config,
-            # vLLM's window counts the query itself: keys q-511..q, Megatron's --window-size 511,0.
+            # vLLM's window counts the query itself: a window of 512 is keys q-511..q.
             per_layer_sliding_window=config.sliding_window if sliding else None,
             attn_type=AttentionType.DECODER,
             prefix=f"{prefix}.attn",
@@ -411,7 +411,7 @@ class Cosmos4ForCausalLM(nn.Module):
                 if proj != "qkv":
                     load(target, tensor, proj)
                     continue
-                # Megatron ``linear_qkv`` rows [Hkv, Hq/Hkv + 2, hd]: per KV group its query heads, key, value.
+                # Fused rows [Hkv, Hq/Hkv + 2, hd]: per KV group its query heads, key, value.
                 hkv, hd = self.config.num_key_value_heads, self.config.head_dim
                 groups = self.config.num_attention_heads // hkv
                 rows = tensor.view(hkv, groups + 2, hd, *tensor.shape[1:])

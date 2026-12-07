@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MRoPE positions of a Cosmos4 VLM prompt, as the framework's ``get_rope_index`` computes them.
+"""MRoPE positions of a Cosmos4 VLM prompt, as the model was trained with them.
 
 Every token advances the temporal, height and width rows by one, except the pad tokens of an image or
 of one temporal patch of a video: a block of ``h * w`` pads starting at position ``p`` gets

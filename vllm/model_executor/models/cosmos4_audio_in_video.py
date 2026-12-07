@@ -6,7 +6,7 @@ With ``mm_processor_kwargs.use_audio_in_video`` vLLM loads the audio track of ev
 request as an extra audio item, in content order, but the chat template writes an audio block only
 for an audio content part. Such an audio item therefore has no ``<audio_pad>`` to expand.
 
-Training (``audio_layout: separate_no_timestamps``) never extracted a video's own track. The layout
+Training never extracted a video's own track. The layout
 it did use for a video with sound is a separate audio part directly after its video: the video
 blocks, then one contiguous ``<audio_start>`` pads ``<audio_end>`` block, nothing in between.
 ``add_video_audio_blocks`` writes that block after each video placeholder, so the request is

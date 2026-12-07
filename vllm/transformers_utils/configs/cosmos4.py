@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cosmos4 configurations.
 
-``Cosmos4TextConfig`` has the fields of ``Cosmos4TextConfig`` in imaginaire4 MR !16745. ``Cosmos4Config`` is
+``Cosmos4TextConfig`` is the text backbone configuration (``model_type`` ``cosmos4_text``). ``Cosmos4Config`` is
 the multimodal checkpoint configuration (``model_type`` ``cosmos4``): the text backbone, the Qwen3-VL
 vision tower without DeepStack and the optional ``cosmos_audio`` section of an audio export.
 """

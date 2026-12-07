@@ -260,6 +260,16 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "CohereForCausalLM": _HfExamplesInfo("CohereLabs/c4ai-command-r-v01"),
     "Cohere2ForCausalLM": _HfExamplesInfo("CohereLabs/c4ai-command-r7b-12-2024"),
     "Cohere2MoeForCausalLM": _HfExamplesInfo("CohereLabs/North-Mini-Code-1.0"),
+    # Cosmos4 has no public checkpoint yet; the names below are placeholders.
+    "Cosmos4ForCausalLM": _HfExamplesInfo(
+        "nvidia/Cosmos4-Text", is_available_online=False
+    ),
+    "Cosmos4LoopForCausalLM": _HfExamplesInfo(
+        "nvidia/Cosmos4-Text-Loop", is_available_online=False
+    ),
+    "Cosmos4LocalLoopForCausalLM": _HfExamplesInfo(
+        "nvidia/Cosmos4-Text-Local-Loop", is_available_online=False
+    ),
     "CwmForCausalLM": _HfExamplesInfo("facebook/cwm"),
     "DeciLMForCausalLM": _HfExamplesInfo(
         "nvidia/Llama-3_3-Nemotron-Super-49B-v1",
@@ -902,6 +912,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "ClefFlashForJointSchema": _HfExamplesInfo(
         "Cloudflare/clef-flash",
         max_model_len=4096,
+    ),
+    # Cosmos4 has no public checkpoint yet; the name below is a placeholder.
+    "Cosmos4ForConditionalGeneration": _HfExamplesInfo(
+        "nvidia/Cosmos4", is_available_online=False
     ),
     "Cohere2VisionForConditionalGeneration": _HfExamplesInfo(
         "CohereLabs/command-a-vision-07-2025",
