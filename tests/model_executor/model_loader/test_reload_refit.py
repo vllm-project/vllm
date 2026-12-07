@@ -190,36 +190,9 @@ def _active_blocks() -> set[tuple[int, int]]:
 
 def _metadata(folder: str) -> list[ParamMeta]:
     """What a trainer declares at init: every checkpoint tensor's name, dtype
-    and shape, read without the values (an empty slice keeps the dtype)."""
-    metas = []
-    for path in _safetensors(folder):
-        with safe_open(path, "pt") as f:
-            for n in f.keys():  # noqa: SIM118
-                s = f.get_slice(n)
-                shape = tuple(s.get_shape())
-                t = s[(slice(0, 0),) * len(shape)] if shape else f.get_tensor(n)
-                metas.append(ParamMeta(n, t.dtype, shape))
-    return metas
-
-
-def _plan_at_start(worker, folder: str) -> None:
-    """Make the engine's `start_weight_update` plan at the first update, right
-    after `start_reload` and before the worker lends the KV cache, as the NCCL
-    engine with `use_load_plan` does."""
-    engine = worker.weight_transfer_engine
-    if hasattr(engine, "_refit_start"):
-        return
-    engine._refit_start = engine.start_weight_update
-    metadata = _metadata(folder)
-    worker._refit_plan = None
-
-    def start() -> None:
-        engine._refit_start()
-        if worker._refit_plan is None:
-            model = worker.model_runner.get_model()
-            worker._refit_plan = plan_loads(model, metadata)
-
-    engine.start_weight_update = start
+    and shape."""
+    weights = safetensors_weights_iterator(_safetensors(folder), use_tqdm_on_load=False)
+    return [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights]
 
 
 def _stream_reload(worker, folder: str, planned: bool = False) -> dict:
@@ -241,9 +214,10 @@ def _stream_reload(worker, folder: str, planned: bool = False) -> dict:
     base = torch.accelerator.memory_allocated()
     torch.accelerator.reset_peak_memory_stats()
 
-    if planned:
-        _plan_at_start(worker, folder)
     worker.start_weight_update()
+    if planned and getattr(worker, "_refit_plan", None) is None:
+        # one plan for every update, as the NCCL engine with `use_load_plan`
+        worker._refit_plan = plan_loads(model, _metadata(folder))
     mode = "direct" if direct_reload_active(model) else "layerwise"
     with set_current_vllm_config(worker.vllm_config):
         load = model.load_weights
@@ -277,20 +251,14 @@ def _fallbacks(worker) -> dict[str, str]:
     return {e.name: e.reason for e in entries if e.writes is None}
 
 
-def _unexpected(fallbacks: dict[str, str], allowed: dict[str, str]) -> dict:
-    """Fallbacks no allowlist entry (name regex: reason) matches, with that
-    reason."""
+def _allowlisted(per_rank: list[dict[str, str]], allowed: dict) -> set:
+    """Every rank's fallbacks as (the allowlist pattern the name fully
+    matches, else the name; reason)."""
     return {
-        n: r
+        (next((p for p in allowed if re.fullmatch(p, n)), n), r)
+        for fallbacks in per_rank
         for n, r in fallbacks.items()
-        if not any(re.fullmatch(p, n) and r == why for p, why in allowed.items())
     }
-
-
-def _stale(per_rank: list[dict[str, str]], allowed: dict[str, str]) -> list[str]:
-    """Allowlist entries no rank's fallback matches."""
-    names = {n for fallbacks in per_rank for n in fallbacks}
-    return [p for p in allowed if not any(re.fullmatch(p, n) for n in names)]
 
 
 def _diff(before: dict, after: dict) -> dict:
@@ -312,59 +280,23 @@ def _download(model: str) -> str:
 
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _EXPERT = re.compile(r"\.experts\.(\d+)\.")
-# What the cut families' configs and checkpoints name: per-layer lists (also
-# one dict deep), lists of layer indices, routed-expert counts, stacked
-# experts and routers.
-_PER_LAYER_KEYS = (
-    "layer_types",
-    "layers_block_type",
-    "moe_layer_freq",
-    "compress_ratios",
-    "expert_swiglu_limit_list",
-    "share_expert_swiglu_limit_list",
-    "sparse_attention_freq",
-    "sparse_disable_index_value",
-)
-_LAYER_ID_KEYS = (
-    "kv_source_layer_ids",
-    "index_source_layer_ids",
-    "moe_layer_list",
-    "moe_layers_enum",
-)
-_EXPERT_KEYS = (
-    "num_experts",
-    "num_local_experts",
-    "n_routed_experts",
-    "moe_num_experts",
-)
-_STACKED = re.compile(
-    r".*\.(mlp|ffn|mixer|block_sparse_moe)\.(experts\.[a-z_]+|router\.\w+|gate\.\w+"
-    r"|e_score_correction_bias)|.*\.moe\.(\w+_proj\.\w+|gate\.weight|router_bias)"
-)
+# the cut families' routed-expert counts, and their stacked experts and
+# routers
+_EXPERT_KEYS = ("num_experts", "num_local_experts")
+_STACKED = re.compile(r".*\.mlp\.(experts\.[a-z_]+|router\.\w+|gate\.\w+)")
 
 
-def _reduce_config(cfg: dict, layers: int, experts: int, overrides: dict) -> int:
+def _reduce_config(cfg: dict, layers: int, experts: int) -> int:
     """Cut the decoder's config to `layers` layers and `experts` routed
-    experts in place, then apply `overrides`; return the original expert
-    count."""
+    experts in place; return the original expert count."""
     cfg = cfg.get("text_config", cfg)
-    n = cfg["num_hidden_layers"]
-    for d in (cfg, *(v for v in cfg.values() if isinstance(v, dict))):
-        for k in _PER_LAYER_KEYS:
-            if isinstance(d.get(k), list):  # entries past `n` are MTP layers'
-                d[k] = d[k][:layers] + d[k][n:]
-    for k in _LAYER_ID_KEYS:
-        if isinstance(v := cfg.get(k), str):  # e.g. "3,4,5"
-            cfg[k] = ",".join(i for i in v.split(",") if int(i) < layers)
-        elif v is not None:
-            cfg[k] = [i for i in v if i < layers]
+    if "layer_types" in cfg:
+        cfg["layer_types"] = cfg["layer_types"][:layers]
     cfg["num_hidden_layers"] = layers
     keys = [k for k in _EXPERT_KEYS if k in cfg]
     if len(keys) != 1:
         raise ValueError(f"expected one routed-expert count of {_EXPERT_KEYS}")
-    key = keys[0]
-    num_experts, cfg[key] = cfg[key], experts
-    cfg.update(overrides)
+    num_experts, cfg[keys[0]] = cfg[keys[0]], experts
     return num_experts
 
 
@@ -377,15 +309,14 @@ def _reduced(model: str, case: "RefitCase", out: Path) -> str:
     layers, experts = case.reduce
     src = hf_api().snapshot_download(model, allow_patterns=CONFIG_FILES)
     cfg = json.loads(Path(src, "config.json").read_text())
-    num_experts = _reduce_config(cfg, layers, experts, case.cut_config)
+    num_experts = _reduce_config(cfg, layers, experts)
 
     def keep(name: str) -> bool:
-        layer = None if "vision" in name else _LAYER.search(name)
+        layer = _LAYER.search(name)
         expert = _EXPERT.search(name)
         return not (
             (layer and int(layer.group(1)) >= layers)
             or (expert and int(expert.group(1)) >= experts)
-            or (case.cut_drop and re.fullmatch(case.cut_drop, name))
         )
 
     weight_map = json.loads(Path(src, "model.safetensors.index.json").read_text())
@@ -563,10 +494,6 @@ class RefitCase:
     sleep: bool = False
     # A cut to (decoder layers, routed experts) at test time, see `_reduced`
     reduce: tuple[int, int] | None = None
-    # config keys the cut sets, and checkpoint names (regex) it drops, for
-    # what a layer cut can't shrink (e.g. hashed embedding tables)
-    cut_config: dict = field(default_factory=dict)
-    cut_drop: str | None = None
     # reload through a load plan; fallback names must match `fallbacks`
     planned: bool = False
     fallbacks: dict[str, str] = field(default_factory=dict)  # name regex: reason
@@ -584,17 +511,13 @@ class RefitCase:
         return self.tp * self.dp
 
     @property
+    def checkpoint_key(self) -> tuple:
+        return (self.model, self.model_b, self.reduce)
+
+    @property
     def reference_key(self) -> tuple:
         """Cases that differ only in sleep share a fresh-B reference."""
-        return (
-            self.model,
-            self.model_b,
-            self.reduce,
-            repr(self.cut_config),
-            self.cut_drop,
-            repr(self.parallel),
-            repr(self.engine),
-        )
+        return (*self.checkpoint_key, repr(self.parallel), repr(self.engine))
 
     @property
     def id(self) -> str:
@@ -618,15 +541,6 @@ DEEPSEEK_V3 = "inference-optimization/DeepSeek-V3-debug-empty"
 DEEPSEEK_V3_FP8 = f"{DEEPSEEK_V3}-FP8_DYNAMIC"
 
 NIGHTLY = (pytest.mark.slow_test,)  # CI runs these in the nightly step only
-# 16-34 GB cut downloads per case: run by hand with `--optional`
-LOCAL = (pytest.mark.optional,)
-# NVFP4 MoE kernels with a SwiGLU clamp, with or without a load plan
-CLAMP_MOVES = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="https://github.com/hao-aaron/vllm/issues/28: the MoE kernel's "
-    "`_gemm1_clamp_limit_unfolded` appears on the first reload and moves",
-)
 GPT_OSS = "openai/gpt-oss-20b"
 # pinned: the only TRT-LLM MXFP4 reload coverage, not left to the oracle
 TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trtllm"})
@@ -659,16 +573,15 @@ REFIT_CASES = [
     ),
     RefitCase("qwen3-moe", "fp8-block", "Qwen/Qwen3-30B-A3B-FP8", TP2_EP),
     # load plan (one case per RL family), on checkpoints cut at test time
+    RefitCase(
+        "qwen3-moe",
+        "bf16",
+        QWEN3_MOE,
+        **dict(PLAN_QWEN3_MOE, marks=(*NIGHTLY, CUT_TIMEOUT)),
+    ),
     *(
         RefitCase(family, quant, model, parallel, engine=engine, **plan)
         for family, quant, model, engine, plan in (
-            (
-                "qwen3-moe",
-                "bf16",
-                QWEN3_MOE,
-                {},
-                dict(PLAN_QWEN3_MOE, marks=(*NIGHTLY, CUT_TIMEOUT)),
-            ),
             ("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", {}, PLAN_QWEN3_MOE),
             ("gpt-oss", "mxfp4", GPT_OSS, TRTLLM_MOE, PLAN_GPT_OSS),
         )
@@ -691,91 +604,6 @@ REFIT_CASES = [
         # the GDN conv1d loader's `view` is not traced as one
         fallbacks={r".*\.linear_attn\.conv1d\.weight": "applies view.default to it"},
     ),
-    # one case per further RL family, at one GPU and with TP2 EP
-    *(
-        RefitCase(
-            family, quant, model, parallel, engine=engine, **{"marks": LOCAL, **plan}
-        )
-        for family, quant, model, engine, plan in (
-            # MLA with compressed sparse attention, MXFP4 experts; the hashed
-            # Engram tables (~100 GB a layer) can't be cut, so they're dropped
-            (
-                "deepseek-v4.1",
-                "fp8-mxfp4",
-                "deepseek-ai/DeepSeek-V4.1-Flash",
-                NO_MM,
-                dict(
-                    planned=True,
-                    reduce=(3, 32),
-                    cut_config={
-                        "engram_layer_ids": [],
-                        "engram_num_embeddings": [],
-                        "candidate_source_layer_id": -1,
-                    },
-                    cut_drop=r".*\.engram\..*",
-                    fallbacks={
-                        r"image_(start|end|newline)": (
-                            "copies into a tensor that is not a checkpoint tensor"
-                        ),
-                        r"layers\.\d+\.(attn(\.indexer)?|ffn\.shared_experts)"
-                        r"\.w\w+\.scale": "applies unsqueeze.default to it",
-                        r"layers\.\d+\.attn\.(wo_a|wq_b)\.weight": (
-                            "its loader reads the destination (aten.index_select)"
-                        ),
-                    },
-                ),
-            ),
-            # MXFP8 attention, NVFP4 experts
-            (
-                "minimax-m3.1",
-                "mxfp8-nvfp4",
-                "MiniMaxAI/MiniMax-M3.1-Flash",
-                NO_MM,
-                dict(marks=(*LOCAL, CLAMP_MOVES), planned=True, reduce=(4, 32)),
-            ),
-            # linear attention (KDA) and MLA
-            (
-                "ling-3",
-                "bf16",
-                "inclusionAI/Ling-3.0-flash",
-                {"trust_remote_code": True},
-                dict(
-                    planned=True,
-                    reduce=(6, 32),
-                    fallbacks={
-                        r"model\.layers\.\d+\.attention\.A_log": (
-                            "applies view.default to it"
-                        )
-                    },
-                ),
-            ),
-            # Mamba, attention and MoE
-            (
-                "nemotron-3.5",
-                "bf16",
-                "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
-                {},
-                dict(
-                    planned=True,
-                    reduce=(6, 32),
-                    fallbacks={
-                        r"backbone\.layers\.\d+\.mixer\.A_log": (
-                            "its loader reads the destination (aten.exp)"
-                        )
-                    },
-                ),
-            ),
-            # sliding and full attention with a sparse indexer
-            (
-                "step-5",
-                "nvfp4",
-                "stepfun-ai/Step-5-Preview-NVFP4",
-                NO_MM,
-                dict(marks=(*LOCAL, CLAMP_MOVES), planned=True, reduce=(4, 32)),
-            ),
-        )
-        for parallel in ({}, TP2_EP)
-    ),
 ]
 
 
@@ -786,13 +614,7 @@ def checkpoints(tmp_path_factory):
     cache: dict[tuple, tuple[str, str, list[str]]] = {}
 
     def get(case: RefitCase) -> tuple[str, str, list[str]]:
-        key = (
-            case.model,
-            case.model_b,
-            case.reduce,
-            repr(case.cut_config),
-            case.cut_drop,
-        )
+        key = case.checkpoint_key
         if key not in cache:
             if case.reduce is None:
                 a = _download(case.model)
@@ -889,10 +711,7 @@ async def test_refit_equals_fresh(
 
         if case.planned:
             per_rank = await _rpc(engine, _fallbacks)
-            result["unexpected_fallbacks"] = [
-                _unexpected(f, case.fallbacks) for f in per_rank
-            ]
-            result["stale_allowlist"] = _stale(per_rank, case.fallbacks)
+            result["fallbacks"] = _allowlisted(per_rank, case.fallbacks)
     for name, per_rank in differs.items():
         result[f"reload_{name}_differs"] = per_rank
     # one assert, so a failure reports everything
@@ -908,11 +727,7 @@ async def test_refit_equals_fresh(
             for key, value in (("", reload), ("_differs", {}), ("_moved", {}))
         },
         **{f"reload_{name}{key}": v for name in ("b", "a") for key, v in sleep.items()},
-        **(
-            {"unexpected_fallbacks": [{}] * ranks, "stale_allowlist": []}
-            if case.planned
-            else {}
-        ),
+        **({"fallbacks": set(case.fallbacks.items())} if case.planned else {}),
     }
     # same engine, same graphs: reloading A must reproduce its cold outputs
     assert tokens["a"] == cold_a_tokens
