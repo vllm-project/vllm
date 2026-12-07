@@ -150,8 +150,9 @@ def test_flashinfer_bf16_query_with_checkpoint_q_scale(
 
 
 @pytest.mark.skipif(
-    not is_quant_method_supported("fp8"),
-    reason="fp8 is not supported on this GPU type.",
+    not is_quant_method_supported("fp8")
+    or (current_platform.is_cuda() and not current_platform.has_device_capability(89)),
+    reason="No ALiBi backend supports an FP8 KV cache on this GPU type.",
 )
 @pytest.mark.parametrize("max_tokens", [4])
 def test_alibi_with_fp8_kv_cache(vllm_runner, example_prompts, max_tokens: int) -> None:
