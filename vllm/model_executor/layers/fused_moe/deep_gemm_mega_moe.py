@@ -255,21 +255,32 @@ def mega_moe_weight_format(checkpoint_format: str) -> MegaMoEWeightFormat:
 
 
 def check_deep_gemm_mega_moe_supported(
-    device: torch.device, hidden_size: int, intermediate_size: int
+    device: torch.device,
+    hidden_size: int,
+    intermediate_size: int,
+    weight_format: MegaMoEWeightFormat,
 ) -> None:
-    """Raise unless DeepGEMM MegaMoE can run on `device` with these shapes.
+    """Raise unless DeepGEMM MegaMoE can run `weight_format` on `device` with
+    these shapes.
 
     Raises:
-        NotImplementedError: If the device architecture is unsupported.
+        NotImplementedError: If the device architecture is unsupported or
+            `weight_format` is another architecture's row.
         ValueError: If the shapes are unsupported.
 
     """
     device_id = device.index or 0
+    sm90 = current_platform.is_device_capability(90, device_id=device_id)
     if not (
-        current_platform.is_device_capability(90, device_id=device_id)
-        or current_platform.is_device_capability_family(100, device_id=device_id)
+        sm90 or current_platform.is_device_capability_family(100, device_id=device_id)
     ):
         raise NotImplementedError("DeepGEMM MegaMoE requires SM90 or SM100 GPUs.")
+    if weight_format.sm90 != sm90:
+        raise NotImplementedError(
+            f"The {'SM90' if weight_format.sm90 else 'SM100'} DeepGEMM MegaMoE "
+            f"{weight_format.name} row cannot run on this GPU; get the row from "
+            "mega_moe_weight_format."
+        )
     if hidden_size % 128 != 0 or intermediate_size % 128 != 0:
         raise ValueError(
             "DeepGEMM MegaMoE requires hidden and intermediate sizes "
@@ -366,7 +377,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
             device = torch.device(
                 current_platform.device_type, torch.accelerator.current_device_index()
             )
-        check_deep_gemm_mega_moe_supported(device, hidden_size, intermediate_size)
+        check_deep_gemm_mega_moe_supported(
+            device, hidden_size, intermediate_size, weight_format
+        )
         if activation.name not in weight_format.activations:
             raise NotImplementedError(
                 f"DeepGEMM MegaMoE {weight_format.name} experts support "
@@ -646,21 +659,16 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     "takes one L1 scale per expert."
                 )
 
-    # Fused checkpoint tensors, [num_experts, ...] with gate rows before up rows.
-    _FUSED_EXPERT_SHARDS: ClassVar[dict[str, tuple[str, ...]]] = {
-        "gate_up_proj": ("w1", "w3"),
-        "w13": ("w1", "w3"),
-        "down_proj": ("w2",),
+    # Shards of each expert projection; fused ones hold gate rows, then up rows.
+    _PROJECTION_SHARDS: ClassVar[dict[str, tuple[str, ...]]] = {
+        "w1": ("w1",),
+        "gate_proj": ("w1",),
+        "w3": ("w3",),
+        "up_proj": ("w3",),
         "w2": ("w2",),
-    }
-    # Shard id of each per-expert or shared-expert projection.
-    _SHARD_IDS: ClassVar[dict[str, str]] = {
-        "w1": "w1",
-        "gate_proj": "w1",
-        "w3": "w3",
-        "up_proj": "w3",
-        "w2": "w2",
-        "down_proj": "w2",
+        "down_proj": ("w2",),
+        "w13": ("w1", "w3"),
+        "gate_up_proj": ("w1", "w3"),
     }
 
     def load_weights(
@@ -689,17 +697,18 @@ class DeepGemmMegaMoEExperts(nn.Module):
         """`(expert_id, shard_id, param suffix, tensor)` per shard in `weight`."""
         head, _, rest = name.partition(".")
         if head.isdigit():
-            _, _, suffix = rest.partition(".")
-            yield int(head), self._shard_id(name), suffix, weight
-            return
-        if (shard_ids := self._FUSED_EXPERT_SHARDS.get(head)) is None:
+            projection, _, suffix = rest.partition(".")
+            tensors: Iterable[tuple[int, torch.Tensor]] = [(int(head), weight)]
+        else:  # one tensor for all experts, [num_experts, ...]
+            projection, suffix, tensors = head, rest or "weight", enumerate(weight)
+        if (shard_ids := self._PROJECTION_SHARDS.get(projection)) is None:
             raise ValueError(f"Unexpected MegaMoE expert tensor: {name}")
         n = len(shard_ids)
-        for expert_id, tensor in enumerate(weight):
+        for expert_id, tensor in tensors:
             # Gate and up share a scalar global scale.
             shards = (tensor,) * n if tensor.numel() == 1 else tensor.chunk(n)
             for shard_id, shard in zip(shard_ids, shards):
-                yield expert_id, shard_id, rest or "weight", shard
+                yield expert_id, shard_id, suffix, shard
 
     def _checkpoint_tensor(
         self, suffix: str, shard_id: str, tensor: torch.Tensor
@@ -728,10 +737,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
             yield from self._load_shared_expert_weights(shard_name, shard)
 
     def _shard_id(self, name: str) -> str:
-        shard_id = self._SHARD_IDS.get(name.split(".")[-2])
-        if shard_id is None:
+        shard_ids = self._PROJECTION_SHARDS.get(name.split(".")[-2], ())
+        if len(shard_ids) != 1:
             raise ValueError(f"Unexpected MegaMoE expert tensor: {name}")
-        return shard_id
+        return shard_ids[0]
 
     def load_shared_expert_weight(self, name: str, loaded_weight: torch.Tensor) -> str:
         """Load one shared-expert checkpoint tensor; return the parameter name."""
@@ -764,8 +773,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         Only shards the weight loaders wrote count: kernel-format reloads write
         the kernel tensors directly and convert nothing.
 
-        Block-FP8 experts: on SM90 DeepGEMM lays out the staged block scales of
-        each parameter with new ones in place; on SM100 every new shard is
+        Block-FP8 experts: on SM90 the staged block scales of every new shard
+        are copied into the kernel layout; on SM100 every new shard is
         requantized to MXFP8 in place. MXFP4 experts on SM90: new shards of the
         fused MXFP8 shared expert are requantized to SM90 scales.
         Requantization is row-local and leaves requantized rows unchanged, so a
@@ -786,15 +795,13 @@ class DeepGemmMegaMoEExperts(nn.Module):
             )
         fmt = self.weight_format
         if fmt.stages_block_scales and fmt.sm90:
-            from vllm.utils.deep_gemm import transform_fp8_block_sf_for_sm90_mega_moe
-
-            for name in {self._param_prefix(e, s) for e, s in self._new_scales}:
-                sf = transform_fp8_block_sf_for_sm90_mega_moe(
-                    getattr(self, f"{name}_weight").data,
-                    getattr(self, f"{name}_weight_scale_inv").data,
-                    is_l1=name in ("w13", "shared_l1"),
-                )
-                getattr(self, f"{name}_weight_scale").data.copy_(sf)
+            for e, shard_id in self._new_scales:
+                _, scale, block_scale = self._block_fp8_tensors(e, shard_id)
+                if shard_id != "w2":
+                    # The kernel's L1 block rows alternate gate and up.
+                    half = int(shard_id == "w3")
+                    scale = scale.view(-1, 2, scale.shape[-1])[:, half]
+                scale.copy_(self._shard_rows(block_scale, shard_id))
         elif fmt.stages_block_scales:
             for shard_id in ("w1", "w3", "w2"):
                 experts = sorted(
@@ -813,7 +820,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     self._requantize_to_mxfp8(
                         [self._block_fp8_tensors(None, shard_id)], shard_id
                     )
-        elif self._new_weights:
+        elif fmt.sm90:
             # MXFP4 on SM90: the fused MXFP8 shared expert takes SM90 scales.
             from vllm.utils.deep_gemm import requantize_fp8_weights_for_sm90_mega_moe
 

@@ -10,7 +10,9 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    MEGA_MOE_FP8_BLOCK_SM90,
     MegaMoEActivation,
+    check_deep_gemm_mega_moe_supported,
     mega_moe_weight_format,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -348,6 +350,16 @@ def test_sm90_eplb_views_cover_padded_block_scales(monkeypatch):
         view[1].fill_(7)
         assert (param[1].float() == 7).all(), name
         assert (param[0].float() == 0).all(), name
+
+
+def test_sm90_format_rejected_on_sm100(monkeypatch):
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda *args, **kwargs: True
+    )
+    with pytest.raises(NotImplementedError, match="SM90 DeepGEMM MegaMoE fp8_block"):
+        check_deep_gemm_mega_moe_supported(
+            torch.device("cpu"), HIDDEN, INTER, MEGA_MOE_FP8_BLOCK_SM90
+        )
 
 
 def test_bf16_checkpoint_loads_as_is():

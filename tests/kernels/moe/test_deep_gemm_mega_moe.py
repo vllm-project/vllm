@@ -15,11 +15,11 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_FP8_BLOCK_SM90,
     MEGA_MOE_MXFP4,
     MEGA_MOE_MXFP4_SM90,
+    MEGA_MOE_MXFP8,
     MEGA_MOE_NVFP4,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
     MegaMoEWeightSpec,
-    mega_moe_weight_format,
 )
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import (
     prepare_megamoe_inputs,
@@ -63,7 +63,7 @@ requires_sm90_or_sm100 = pytest.mark.skipif(
     reason="MegaMoE input staging only feeds the SM90 and SM100 kernels",
 )
 # The MXFP4 row of this GPU (the SM100 one off SM90).
-MXFP4 = mega_moe_weight_format("mxfp4")
+MXFP4 = MEGA_MOE_MXFP4_SM90 if is_sm90 else MEGA_MOE_MXFP4
 # Hidden-state quantizations of the SM100 and SM90 fp8_fp4_mega_moe kernels.
 FP8_HIDDEN_QUANTS = pytest.mark.parametrize(
     "hidden_quant",
@@ -1417,8 +1417,12 @@ def _calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
 
 
 KERNEL_FORMATS = {
-    name: mega_moe_weight_format(name)
-    for name in (("mxfp4",) if is_sm90 else ("mxfp4", "mxfp8", "nvfp4", "bf16"))
+    fmt.name: fmt
+    for fmt in (
+        (MEGA_MOE_MXFP4_SM90,)
+        if is_sm90
+        else (MEGA_MOE_MXFP4, MEGA_MOE_MXFP8, MEGA_MOE_NVFP4, MEGA_MOE_BF16)
+    )
 }
 
 

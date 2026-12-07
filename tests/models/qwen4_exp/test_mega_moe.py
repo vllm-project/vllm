@@ -11,6 +11,7 @@ from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK,
+    MEGA_MOE_FP8_BLOCK_SM90,
     MEGA_MOE_MXFP4,
     MEGA_MOE_MXFP8,
     DeepGemmMegaMoEExperts,
@@ -215,7 +216,12 @@ def test_expert_formats_follow_checkpoint_and_quantization_config(monkeypatch):
     [
         # Block FP8 as MXFP8 (SM100), and this GPU's block-FP8 row.
         ("fp8_block", MEGA_MOE_FP8_BLOCK),
-        ("fp8_block", mega_moe_weight_format("fp8_block")),
+        (
+            "fp8_block",
+            MEGA_MOE_FP8_BLOCK_SM90
+            if current_platform.is_device_capability(90)
+            else MEGA_MOE_FP8_BLOCK,
+        ),
         ("fp8_block", MEGA_MOE_MXFP8),
         ("mxfp8", MEGA_MOE_MXFP8),
         ("mxfp4", MEGA_MOE_MXFP4),
@@ -292,6 +298,13 @@ def test_kernel_format_reload_keeps_kernel_tensors(any_device_mega_moe):
 
     for name in kernel_tensors:
         assert torch.equal(getattr(experts, name), getattr(new, name)), name
+
+    # A later update of expert 0 leaves expert 1 as the reload wrote it.
+    names = _names("fp8_block", old, generator)
+    experts.load_weights([n for n in names if n[0].startswith("0.")])
+    experts.process_weights_after_loading()
+    for name in kernel_tensors:
+        assert torch.equal(getattr(experts, name)[1], getattr(new, name)[1]), name
 
 
 def test_layerwise_reload_replaces_routed_experts(any_device_mega_moe):
