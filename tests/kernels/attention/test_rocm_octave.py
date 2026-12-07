@@ -20,9 +20,13 @@ def _arch() -> str | None:
         return None
     from vllm.platforms.rocm import get_cdna_version, get_rdna_version
 
+    # get_rdna_version() is a float (3.5 for RDNA3.5): compare ranges and map
+    # to a fixed name, never f"rdna{version}" ("rdna4.0" would skip RDNA4).
     rdna = get_rdna_version()
-    if rdna in (3, 4):
-        return f"rdna{rdna}"
+    if 4 <= rdna < 5:
+        return "rdna4"
+    if 3 <= rdna < 4:  # RDNA3 and RDNA3.5 share the WMMA tier
+        return "rdna3"
     return "cdna3" if get_cdna_version() == 3 else None
 
 
@@ -1056,6 +1060,41 @@ def _prefill(
     )
     torch.ops._C.octave_rotate(out, signs, False, True)
     return out
+
+
+@pytest.mark.skipif(ARCH != "rdna3", reason="WMMA tier is RDNA3 or RDNA3.5 only")
+@pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
+def test_decode_runs_wmma_tier(cache_dtype):
+    """use_wmma=True runs the WMMA decode on the chips that have it, instead of
+    falling back to the portable kernel, which test_decode_matches_reference
+    would also accept. The tiers round the query differently (fp16 against
+    int8), so both match the reference but not each other."""
+    torch.manual_seed(5)
+    dev, fmt = "cuda", _format(cache_dtype)
+    signs = sq.sign_bits(HEAD).to(dev)
+    hkv, group, lens = 1, 6, [700, 1500]
+    max_blocks = max(math.ceil(n / BLOCK) for n in lens)
+    nblk = len(lens) * max_blocks
+    cache = torch.zeros(nblk, hkv, BLOCK, fmt.slot_bytes, dtype=torch.uint8, device=dev)
+    block_table = torch.randperm(nblk, device=dev).view(len(lens), max_blocks).int()
+    for i, n in enumerate(lens):
+        k = torch.randn(n, hkv, HEAD, device=dev).half()
+        v = torch.randn(n, hkv, HEAD, device=dev).half()
+        _fill(cache, block_table[i], k, v, signs, signs, fmt)
+
+    q_to_req = torch.arange(len(lens), dtype=torch.int32, device=dev)
+    q_to_klen = torch.tensor(lens, dtype=torch.int32, device=dev)
+    q = (torch.randn(len(lens), hkv * group, HEAD, device=dev) * 2).half()
+    wmma, portable = (
+        _decode(cache, q, block_table, q_to_req, q_to_klen, signs, fmt, use_wmma)
+        for use_wmma in (True, False)
+    )
+    ref = sq.reference_attention(
+        q.float(), cache, block_table, q_to_req, q_to_klen, fmt, 1 / 16
+    )
+    assert _rel(wmma, ref) < 2e-2
+    assert _rel(portable, ref) < 2e-2
+    assert not torch.equal(wmma, portable)
 
 
 @pytest.mark.skipif(ARCH != "rdna4", reason="concurrent test targets RDNA4 runtime")
