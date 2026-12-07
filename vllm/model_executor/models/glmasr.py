@@ -491,28 +491,18 @@ class GlmAsrEncoder(nn.Module):
         else:
             keep = np.concatenate(
                 [
-                    np.arange(
-                        i * time_extent, i * time_extent + length, dtype=np.int64
-                    )
+                    np.arange(i * time_extent, i * time_extent + length, dtype=np.int64)
                     for i, length in enumerate(lengths)
                     if length > 0
                 ]
             )
-            keep = async_tensor_h2d(
-                keep, dtype=torch.long, device=hidden_states.device
-            )
+            keep = async_tensor_h2d(keep, dtype=torch.long, device=hidden_states.device)
             packed = flat.index_select(0, keep)
 
         positions = np.concatenate(
-            [
-                np.arange(length, dtype=np.int64)
-                for length in lengths
-                if length > 0
-            ]
+            [np.arange(length, dtype=np.int64) for length in lengths if length > 0]
         )
-        positions = async_tensor_h2d(
-            positions, dtype=torch.long, device=packed.device
-        )
+        positions = async_tensor_h2d(positions, dtype=torch.long, device=packed.device)
         max_len = max(lengths)
         rotary = self.rotary_emb(max_len)
         rotary_cos = rotary.cos().to(dtype=packed.dtype)[positions]
@@ -651,9 +641,7 @@ def _glmasr_field_config(
     return dict(
         audio_embeds=MultiModalFieldConfig.batched("audio"),
         input_features=MultiModalFieldConfig.batched("audio"),
-        feature_attention_mask=MultiModalFieldConfig.batched(
-            "audio", keep_on_cpu=True
-        ),
+        feature_attention_mask=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         chunk_counts=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
     )
 
@@ -1031,9 +1019,7 @@ class GlmAsrForConditionalGeneration(
         else:
             input_lengths = [int(n) for n in feature_attention_mask.sum(-1).tolist()]
 
-        packed, token_lengths = self.audio_tower(
-            input_features, input_lengths
-        )
+        packed, token_lengths = self.audio_tower(input_features, input_lengths)
 
         # GLM-ASR merges consecutive frames: 4 frames with hidden_size=1280
         # -> 1 frame with intermediate_size=5120
@@ -1053,9 +1039,7 @@ class GlmAsrForConditionalGeneration(
                 )
                 continue
             chunk_embeddings.append(
-                self.multi_modal_projector(
-                    seg[:even].reshape(-1, intermediate_size)
-                )
+                self.multi_modal_projector(seg[:even].reshape(-1, intermediate_size))
             )
 
         return _group_audio_embeddings(chunk_embeddings, chunk_counts)
