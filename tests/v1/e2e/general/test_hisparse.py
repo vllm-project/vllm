@@ -7,8 +7,8 @@ import prometheus_client
 import pytest
 import torch
 
-from tests.conftest import VllmRunner
-from tests.utils import fork_new_process_for_each_test
+from tests.conftest import VllmRunner, narrow_dummy_fp8_init
+from tests.utils import create_new_process_for_each_test
 from vllm.config import AttentionConfig, HiSparseConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
@@ -38,11 +38,6 @@ HF_OVERRIDES = {
     "num_experts_per_tok": 2,
     "index_topk": 128,
 }
-
-
-# Compares greedy tokens across paths that are not bitwise equivalent (cold vs.
-# restored prefix, batched vs. single, two engines).
-pytestmark = pytest.mark.usefixtures("narrow_dummy_fp8_weights")
 
 
 def _shrink_config(config):
@@ -122,7 +117,7 @@ def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
         pytest.param(False, "FLASH_ATTN_MLA_SPARSE_FA4", id="standalone-fa4"),
     ],
 )
-@fork_new_process_for_each_test
+@create_new_process_for_each_test()
 def test_hisparse_spill_and_prefix_restore(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
@@ -140,7 +135,7 @@ def test_hisparse_spill_and_prefix_restore(
     if attention_backend and not current_platform.is_device_capability_family(100):
         pytest.skip("FA4 sparse MLA requires SM 10.x")
 
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
 
     target = [1000 + i % 64 for i in range(257)]
@@ -295,7 +290,7 @@ def test_hisparse_spill_and_prefix_restore(
     current_platform.get_hisparse_backend_cls() is None,
     reason="HiSparse is not supported on this platform",
 )
-@fork_new_process_for_each_test
+@create_new_process_for_each_test()
 def test_hisparse_extensible_kv_cache(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
@@ -308,7 +303,7 @@ def test_hisparse_extensible_kv_cache(
     host memory, and the caches passed to connectors match the fixed path's.
     """
     _skip_without_sparse_mla()
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
 
     def shrink_config(config):
@@ -375,14 +370,14 @@ def test_hisparse_extensible_kv_cache(
     current_platform.get_hisparse_backend_cls() is None,
     reason="HiSparse is not supported on this platform",
 )
-@fork_new_process_for_each_test
+@create_new_process_for_each_test()
 def test_hisparse_host_exhaustion_defers_requests(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
 ):
     """A full host pool defers requests instead of leaving pages GPU-only."""
     _skip_without_sparse_mla()
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
     prompts = [
         [1000 + request_idx * 64 + i % 64 for i in range(257)]
@@ -452,14 +447,14 @@ def test_hisparse_host_exhaustion_defers_requests(
     current_platform.get_hisparse_backend_cls() is None,
     reason="HiSparse is not supported on this platform",
 )
-@fork_new_process_for_each_test
+@create_new_process_for_each_test()
 def test_hisparse_terminal_prefix_reuse(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
 ):
     """Finished requests publish mirrored host KV after a late acknowledgement."""
     _skip_without_sparse_mla()
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    narrow_dummy_fp8_init(monkeypatch)
     monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
     target = [1000 + i % 64 for i in range(257)]
     sampling = SamplingParams(temperature=0, max_tokens=1, ignore_eos=True)
