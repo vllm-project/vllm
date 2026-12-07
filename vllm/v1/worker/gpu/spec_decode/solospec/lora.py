@@ -9,10 +9,12 @@ modules and graphs stay unchanged.
 """
 
 import copy
+import os
 from collections.abc import Collection
 from itertools import accumulate
 from typing import NamedTuple
 
+import safetensors
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -54,9 +56,26 @@ class SoloSpecLoRA:
             errors.append("SoloSpec does not support an adapter bias.")
         if errors:
             raise ValueError(" ".join(errors))
+        # vLLM's loader skips saved embedding and LM head weights; SoloSpec
+        # refuses every tensor that is not a LoRA factor, so that it never
+        # applies only part of an adapter.
+        path = os.path.join(adapter_dir, "adapter_model.safetensors")
+        if not os.path.isfile(path):
+            raise ValueError(f"SoloSpec reads the adapter's factors from {path}.")
+        with safetensors.safe_open(path, framework="pt") as f:
+            keys = f.keys()
+        if other := sorted(
+            key
+            for key in keys
+            if not key.endswith((".lora_A.weight", ".lora_B.weight"))
+        ):
+            raise ValueError(
+                "SoloSpec takes LoRA factors (lora_A and lora_B weights) only. "
+                f"The adapter in {adapter_dir} also holds {len(other)} other "
+                f"tensors, for example {other[:3]}."
+            )
         mapper = getattr(model, "hf_to_vllm_mapper", None)
         expected = {name.rsplit(".", 1)[-1] for name in targets}
-        # Loaded in the adapter's dtype, so that B is scaled before rounding.
         adapter = LoRAModel.from_local_checkpoint(
             adapter_dir,
             expected_lora_modules=expected,
@@ -101,9 +120,10 @@ class SoloSpecLoRA:
                     f"{shapes[1]}, but its rank is {lora.rank} and the target's "
                     f"{name} maps {inputs} to {rows} features."
                 )
-            lora.optimize()
+            # Scaled in FP32 and rounded once to `dtype`.
+            lora_b = (lora.scaling * lora.lora_b.float()).to(dtype)
             self.factors.setdefault(layer_name, []).append(
-                LoRAFactors(lora.lora_a.to(dtype), lora.lora_b.to(dtype), offset)
+                LoRAFactors(lora.lora_a.to(dtype), lora_b, offset)
             )
         for factors in self.factors.values():
             factors.sort(key=lambda factor: factor.offset)

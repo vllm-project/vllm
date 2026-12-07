@@ -243,6 +243,22 @@ def test_adapter_for_other_modules_is_refused(target, tmp_path, refused, error):
 
 
 @torch.inference_mode()
+def test_adapter_with_saved_embeddings_is_refused(target, tmp_path):
+    """SoloSpec refuses saved embedding weights, which vLLM's LoRA loader
+    skips, rather than apply only the factors."""
+    supported = "model.layers.0.mixer.out_proj"
+    _write_adapter(tmp_path, {supported: _hf_sizes(target.config)[supported]})
+    path = tmp_path / "adapter_model.safetensors"
+    tensors = safetensors.torch.load_file(path)
+    name = "base_model.model.model.embed_tokens.base_layer.weight"
+    tensors[name] = torch.zeros(4, target.config.hidden_size)
+    safetensors.torch.save_file(tensors, path)
+    with pytest.raises(ValueError, match="LoRA factors") as excinfo:
+        _load(tmp_path, target)
+    assert name in str(excinfo.value)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize(
     "layer_name",
     [
