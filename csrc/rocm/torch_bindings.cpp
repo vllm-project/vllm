@@ -112,6 +112,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("moe_w4a8_decode_rdna3", torch::kCUDA, &moe_w4a8_decode_rdna3);
 #endif
 
+#ifdef VLLM_ROCM_GFX12
+  // W4A4 MXFP4 MoE decode for RDNA4 (gfx1200, gfx1201).
+  rocm_ops.def(
+      "moe_mxfp4_decode_rdna4(Tensor! out, Tensor x, Tensor topk_ids, "
+      "Tensor topk_weights, Tensor? expert_map, Tensor! workspace, "
+      "Tensor w13, Tensor w13_scale, Tensor w2, Tensor w2_scale) -> ()");
+  rocm_ops.impl("moe_mxfp4_decode_rdna4", torch::kCUDA,
+                &moe_mxfp4_decode_rdna4);
+#endif
+
 #ifdef VLLM_ROCM_RDNA_ATTN
   // RDNA3.5 decode attention (gfx1151).
   rocm_ops.def("rdna_decode_configs() -> int[]", &rdna_decode_configs);

@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""`RDNA4Mxfp4W4A4Experts` and its `moe_mxfp4_decode_rdna4` kernel against the OCP
+MX emulation experts they replace on RDNA4.
+
+On W4A4 MXFP4 layers the kernel must return the emulation's output bit for bit.
+Both GEMMs multiply E2M1 values under power-of-two scales; with weight scales in
+[2^-7, 2^-4] and these activations their sums fit in fp32's 24-bit significand,
+so the order of summation does not change them, and what remains are the bf16
+and MXFP4 roundings the kernel reproduces.
+"""
+
+import pytest
+import torch
+
+from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
+    OCP_MXQuantizationEmulationTritonExperts,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    backend_to_kernel_cls,
+)
+from vllm.platforms import current_platform
+
+
+def _on_rdna4() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_rdna4
+
+    return on_rdna4()
+
+
+rdna4_only = pytest.mark.skipif(not _on_rdna4(), reason="Requires gfx1200/gfx1201")
+
+
+def test_emulation_backend_lists_rdna4_experts_on_rdna4_only():
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+
+    expected = [OCP_MXQuantizationEmulationTritonExperts]
+    if _on_rdna4():
+        expected.insert(0, RDNA4Mxfp4W4A4Experts)
+    assert backend_to_kernel_cls(Mxfp4MoeBackend.EMULATION) == expected
+    assert RDNA4Mxfp4W4A4Experts._supports_current_device() == _on_rdna4()
+
+
+def _mxfp4_weights(E, rows, cols, gen):
+    w = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8, generator=gen)
+    s = torch.randint(120, 124, (E, rows, cols // 32), dtype=torch.uint8, generator=gen)
+    return w.cuda(), s.cuda()
+
+
+def _run_moe(experts_cls, w4a4, x, topk_w, topk_ids, w13, s13, w2, s2, expert_map):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+        mxfp4_w4a16_moe_quant_config,
+        ocp_mx_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        make_mxfp4_moe_kernel,
+    )
+
+    E_local, inter2, half_h = w13.shape
+    E = E_local if expert_map is None else expert_map.numel()
+    moe_config = FusedMoEConfig(
+        num_experts=E,
+        experts_per_token=topk_ids.size(1),
+        hidden_dim=2 * half_h,
+        intermediate_size=inter2 // 2,
+        num_local_experts=E_local,
+        num_logical_experts=E,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+    # A fresh quant config per kernel: the experts null its weight scales.
+    quant_config = (
+        ocp_mx_moe_quant_config(
+            "mxfp4", w1_scale=s13, w2_scale=s2, weight_dtype="mxfp4"
+        )
+        if w4a4
+        else mxfp4_w4a16_moe_quant_config(w1_scale=s13, w2_scale=s2)
+    )
+    with set_current_vllm_config(VllmConfig()):
+        kernel = make_mxfp4_moe_kernel(
+            moe_quant_config=quant_config,
+            moe_config=moe_config,
+            mxfp4_backend=Mxfp4MoeBackend.EMULATION,
+            experts_cls=experts_cls,
+            routing_tables=None,
+        )
+        return kernel.apply(
+            hidden_states=x,
+            w1=w13,
+            w2=w2,
+            topk_weights=topk_w,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=E,
+            expert_map=expert_map,
+            apply_router_weight_on_input=False,
+        )
+
+
+def _inputs(M, E, H, inter, top_k, routing, seed):
+    gen = torch.Generator().manual_seed(seed)
+    w13, s13 = _mxfp4_weights(E, 2 * inter, H, gen)
+    w2, s2 = _mxfp4_weights(E, H, inter, gen)
+    # Channels of different magnitudes, as in real activations.
+    ch = torch.exp(0.5 * torch.randn(H, generator=gen))
+    x = (torch.randn((M, H), generator=gen) * ch).to(torch.bfloat16).cuda()
+    E_global = 2 * E if routing == "ep" else E
+    logits = torch.randn((M, E_global), generator=gen)
+    topk_w, topk_ids = torch.topk(torch.softmax(logits, -1), top_k)
+    topk_w = (topk_w / topk_w.sum(-1, keepdim=True)).cuda()
+    topk_ids = topk_ids.cuda()
+    expert_map = None
+    if routing == "ep":
+        expert_map = torch.full((E_global,), -1, dtype=torch.int32, device="cuda")
+        expert_map[1::2] = torch.arange(E, dtype=torch.int32, device="cuda")
+    if routing == "dup":
+        # Every row names its first expert twice.
+        topk_ids[:, 1] = topk_ids[:, 0]
+    else:
+        topk_ids = topk_ids.to(torch.int32)
+    return x, topk_w, topk_ids, w13, s13, w2, s2, expert_map
+
+
+def _spy_kernel(monkeypatch):
+    calls = []
+    kernel_op = torch.ops._rocm_C.moe_mxfp4_decode_rdna4
+
+    def spy(*args):
+        calls.append(args[1].size(0))
+        return kernel_op(*args)
+
+    monkeypatch.setattr(torch.ops._rocm_C, "moe_mxfp4_decode_rdna4", spy)
+    return calls
+
+
+@rdna4_only
+@pytest.mark.parametrize(
+    "E,H,inter,top_k,routing",
+    [
+        # Qwen4-35B-A3B experts at TP 2, fewer of them.
+        (64, 2048, 256, 8, "topk"),
+        # Two 64-value slices per lane in both kernels.
+        (32, 4096, 512, 8, "topk"),
+        # Half the experts on another rank.
+        (32, 2048, 256, 8, "ep"),
+        # One slice per top-k slot; int64 ids naming an expert twice per row.
+        (16, 1024, 64, 4, "dup"),
+        # 32 slices per top-k slot.
+        (16, 1024, 2048, 2, "topk"),
+    ],
+)
+@pytest.mark.parametrize("M", [1, 2, 7, 16, 17, 33, 64, 65])
+@torch.inference_mode()
+def test_rdna4_mxfp4_experts_match_emulation(
+    M, E, H, inter, top_k, routing, monkeypatch
+):
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4_MXFP4_DECODE_MAX_TOKENS,
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    args = _inputs(M, E, H, inter, top_k, routing, seed=M)
+    calls = _spy_kernel(monkeypatch)
+    out = _run_moe(RDNA4Mxfp4W4A4Experts, True, *args)
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, True, *args)
+
+    assert calls == ([M] if M <= RDNA4_MXFP4_DECODE_MAX_TOKENS else [])
+    assert out.abs().amax() > 0
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@rdna4_only
+@pytest.mark.parametrize("M", [1, 64])
+@torch.inference_mode()
+def test_rdna4_mxfp4_experts_keep_w4a16_on_emulation(M, monkeypatch):
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    args = _inputs(M, 64, 2048, 256, 8, "topk", seed=M)
+    calls = _spy_kernel(monkeypatch)
+    out = _run_moe(RDNA4Mxfp4W4A4Experts, False, *args)
+    ref = _run_moe(OCP_MXQuantizationEmulationTritonExperts, False, *args)
+
+    assert calls == []
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)

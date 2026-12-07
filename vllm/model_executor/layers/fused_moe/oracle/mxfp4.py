@@ -384,6 +384,19 @@ def backend_to_kernel_cls(
             OCP_MXQuantizationEmulationTritonExperts,
         )
 
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_rdna4
+
+            if on_rdna4():
+                from vllm.model_executor.layers.fused_moe.experts import (
+                    rdna4_mxfp4_w4a4_moe,
+                )
+
+                return [
+                    rdna4_mxfp4_w4a4_moe.RDNA4Mxfp4W4A4Experts,
+                    OCP_MXQuantizationEmulationTritonExperts,
+                ]
+
         return [OCP_MXQuantizationEmulationTritonExperts]
 
     elif backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:

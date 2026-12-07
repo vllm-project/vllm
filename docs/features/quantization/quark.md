@@ -283,6 +283,8 @@ vllm serve fxmarty/qwen1.5_moe_a2.7b_chat_w_fp4_a_fp6_e2m3 --tensor-parallel-siz
 
 A simulation of the matrix multiplication execution in MXFP4/MXFP6 can be run on devices that do not support OCP MX operations natively (e.g. AMD Instinct MI325, MI300 and MI250), dequantizing weights from FP4/FP6 to half precision on the fly, using a fused kernel. This is useful e.g. to evaluate FP4/FP6 models using vLLM, or alternatively to benefit from the ~2.5-4x memory savings (compared to float16 and bfloat16).
 
+On AMD Radeon RDNA4 GPUs (gfx1200, gfx1201), the MoE layers of W4A4 MXFP4 checkpoints (`w_mxfp4_a_mxfp4`) run batches of up to 64 tokens (decode and speculative verification) on a native HIP kernel that reads the FP4 weights directly and applies the simulation's activation quantization and rounding. Larger batches use the simulation.
+
 To generate offline models quantized using MXFP4 data type, the easiest approach is to use AMD Quark's [quantization script](https://quark.docs.amd.com/latest/pytorch/example_quark_torch_llm_ptq.html), as an example:
 
 ```bash
