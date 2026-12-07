@@ -155,12 +155,14 @@ def _merge_embeds(
             transformers.BatchFeature(data_merged),
             {},
         )
-        parsed_fields = {key: parsed_configs[key].field for key in first_keys}
+        parsed_fields = {
+            key: parsed_configs[key].field for key in first_keys & parsed_configs.keys()
+        }
         keys_to_update = [
             key
-            for key in first_keys
+            for key, field in parsed_fields.items()
             if (
-                fields[key] != parsed_fields[key]
+                fields[key] != field
                 and not isinstance(fields[key], _BatchedSingleItemField)
             )
         ]

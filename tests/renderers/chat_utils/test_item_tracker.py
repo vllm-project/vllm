@@ -16,8 +16,17 @@ from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from ...models.utils import build_model_context
 
 
-@pytest.mark.parametrize("rows", [(4, 4), (5, 3), (4, 3)])
-def test_get_embeds_data_checks_rows_per_item(rows):
+@pytest.mark.parametrize(
+    ("rows", "extra"),
+    [
+        ((4, 4), {}),
+        ((5, 3), {}),
+        ((4, 3), {}),
+        # A key the model does not know must not disable the check.
+        ((5, 3), {"unused": torch.zeros(1)}),
+    ],
+)
+def test_get_embeds_data_checks_rows_per_item(rows, extra):
     """Each item's rows must match its metadata, even if the total matches."""
     ctx = build_model_context(
         "Qwen/Qwen2-VL-2B-Instruct", limit_mm_per_prompt={"image": 2}
@@ -29,6 +38,7 @@ def test_get_embeds_data_checks_rows_per_item(rows):
         {
             "image_grid_thw": torch.tensor([1, 4, 4]),
             "image_embeds": torch.zeros(num_rows, hidden_size),
+            **extra,
         }
         for num_rows in rows
     ]
