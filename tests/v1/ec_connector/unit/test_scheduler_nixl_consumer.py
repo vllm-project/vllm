@@ -794,6 +794,83 @@ def test_capacity_wait_is_fifo_and_does_not_spend_transfer_timeout(monkeypatch):
         s.shutdown()
 
 
+def test_scheduler_skipped_waiter_lets_eligible_requests_pass(monkeypatch):
+    # max_loras-style skip: when the scheduler skips the FIFO head (an
+    # earlier eligibility check stops it), an eligible later request passes
+    # it and claims the free capacity instead of starving behind it; the
+    # head keeps its place and is admitted first once it runs again.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+
+    def req(name, blocks):
+        return _Request([_feature(name, blocks)], _params(name, blocks), name)
+
+    holder = req("holder", 12)
+    head = req("head", 12)
+    follower = req("follower", 3)
+    try:
+        assert not s.ensure_cache_available(holder, 0)
+        session._results.completed.add("holder")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(holder, 0)
+
+        # head (12) cannot fit behind holder's pinned 12; follower (3) fits
+        # but the FIFO gate holds it back in the same scheduling pass.
+        assert not s.ensure_cache_available(head, 0)
+        assert not s.ensure_cache_available(follower, 0)
+        assert "follower" not in session.started
+
+        # Next pass: the scheduler skips head and reaches follower, which
+        # passes the skipped head and starts its read.
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(follower, 0)  # pending, but started
+        assert session.started == ["holder", "follower"]
+        assert next(iter(s._capacity_waiters)) == "head"  # place preserved
+
+        # holder finishes; head is eligible again and still first in line.
+        assert s.request_finished(holder) == (False, None)
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(head, 0)  # pending, but started
+        assert session.started == ["holder", "follower", "head"]
+    finally:
+        s.shutdown()
+
+
+def test_eligible_waiter_behind_a_skipped_head_still_blocks_newcomers(monkeypatch):
+    # The bypass only passes waiters the scheduler skipped: an eligible
+    # waiter behind a skipped head still reaches the admission point each
+    # pass, and a newcomer must not overtake it.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+
+    def req(name, blocks):
+        return _Request([_feature(name, blocks)], _params(name, blocks), name)
+
+    holder = req("holder", 12)
+    skipped = req("skipped", 12)
+    active = req("active", 12)
+    newcomer = req("newcomer", 3)
+    try:
+        assert not s.ensure_cache_available(holder, 0)
+        session._results.completed.add("holder")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(holder, 0)
+        assert not s.ensure_cache_available(skipped, 0)  # 12 > 4 free: waits
+        assert not s.ensure_cache_available(active, 0)  # waits behind skipped
+
+        # Next pass: the scheduler skips `skipped` but re-attempts `active`,
+        # which still cannot fit and stays ahead of any newcomer.
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(active, 0)
+        assert not s.ensure_cache_available(newcomer, 0)
+        assert session.started == ["holder"]
+        assert list(s._capacity_waiters) == ["skipped", "active", "newcomer"]
+    finally:
+        s.shutdown()
+
+
 def test_continuous_small_replacement_does_not_starve_large_waiter(monkeypatch):
     # A 16-block region starts with eight 1-block owners, so a 12-block
     # waiter cannot fit and becomes the FIFO head. Every finished small is
@@ -901,27 +978,35 @@ def test_reclaim_does_not_reset_the_remote_wait_budget(monkeypatch):
         assert s.requires_encoder_cache_readmission(running, 1)
         assert not s.ensure_cache_available(running, 0)  # reclaims wr's space
         assert "gpu" in session.started
+
+        # In the reclaim's own scheduling pass, a fitting newcomer queues
+        # behind the just-revoked owner, which requeued at the head.
+        nxt = _Request([_feature("n", 1)], _params("n", 1), "next")
+        assert not s.ensure_cache_available(nxt, 0)
+        assert "n" not in session.started
+
         session._results.completed.add("gpu")
         s.build_connector_meta(scheduler_output=None)
         assert s.ensure_cache_available(running, 0)
         assert s.request_finished(running) == (False, None)
 
-        # A fitting newcomer queues behind the revoked owner.
-        nxt = _Request([_feature("n", 1)], _params("n", 1), "next")
-        assert not s.ensure_cache_available(nxt, 0)
-        assert "n" not in session.started
-
-        # The owner re-acquires capacity; wp's READ is still in flight, is
-        # not posted again, and keeps its original budget start.
+        # Next pass: the scheduler attempts the revoked owner first (it
+        # arrived first). The owner re-acquires capacity; wp's READ is still
+        # in flight, is not posted again, and keeps its original budget
+        # start.
         assert not s.ensure_cache_available(owner, 0)
         assert session.started.count("wp") == 1
+        assert session.started.count("wr") == 2  # refetched after the reclaim
+
+        # With the owner re-admitted ahead of it, the newcomer starts too.
+        assert not s.ensure_cache_available(nxt, 0)
+        assert "n" in session.started
 
         now += 0.7 * sched_mod._ADMIT_DEFER_TIMEOUT_S
         assert not s.ensure_cache_available(owner, 0)
         assert s.take_unavailable_requests() == {"owner"}
-        # The failed head is drained and the gate passes to the next waiter.
+        # The drained head no longer holds the gate; the next waiter runs.
         assert not s.ensure_cache_available(nxt, 0)
-        assert "n" in session.started
     finally:
         s.shutdown()
 
@@ -1005,21 +1090,27 @@ def test_reclaimed_owner_requeues_first_and_waiters_keep_order(monkeypatch):
         assert s.ensure_cache_available(running, 0)
         assert s.request_finished(running) == (False, None)
 
-        # The revoked owner is the head again: fitting newcomers stay out.
-        assert not s.ensure_cache_available(second, 0)
-        assert "s2" not in session.started
-        assert not s.ensure_cache_available(big, 0)
+        # The scheduler attempts the revoked owner first (it arrived first):
+        # it requeues at the head and restarts its read, and the waiters
+        # behind it re-attempt too, so a fitting newcomer still stays out.
         assert not s.ensure_cache_available(owner, 0)
         assert session.started.count("o") == 2  # the reclaim evicted its entry
+        assert not s.ensure_cache_available(big, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert "s2" not in session.started
         session._results.completed.add("o")
         s.build_connector_meta(scheduler_output=None)
         assert s.ensure_cache_available(owner, 0)
         assert s.request_finished(owner) == (False, None)
 
-        # big, then second, then third: the original order holds.
-        assert not s.ensure_cache_available(third, 0)
-        assert not s.ensure_cache_available(second, 0)
+        # big, then second, then third: the original order holds, and no
+        # waiter starts its read ahead of its predecessor.
         assert not s.ensure_cache_available(big, 0)
+        assert session.started[-1] == "h"
+        assert not s.ensure_cache_available(second, 0)
+        assert session.started[-1] == "s2"
+        assert not s.ensure_cache_available(third, 0)
+        assert session.started[-1] == "s3"
         session._results.completed.add("h")
         s.build_connector_meta(scheduler_output=None)
         assert s.ensure_cache_available(big, 0)
@@ -1135,6 +1226,60 @@ def test_request_larger_than_region_fails_without_claiming_capacity(monkeypatch)
         assert s.take_unavailable_requests() == {req.request_id}
         assert session.started == []
         assert not s._cache.has_held_entries()
+        assert not s._cache._reservations
+    finally:
+        s.shutdown()
+
+
+def _pixels() -> MultiModalKwargsItem:
+    return MultiModalKwargsItem(
+        {
+            "pixel_values": MultiModalFieldElem(
+                torch.ones(1, 3), MultiModalSharedField(batch_size=1)
+            )
+        }
+    )
+
+
+def test_oversized_request_partially_falls_back_and_keeps_remote_only(monkeypatch):
+    # A 16-block region, an 8-block remote-only item and a 17-block item with
+    # local input: the oversized item falls back to local input while the
+    # remote-only item is still fetched instead of failing the whole request.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    req = _Request(
+        [_feature("ro", 8), _feature("local", 17, data=_pixels())],
+        _params("ro", 8) | _params("local", 17),
+    )
+    try:
+        assert not s.ensure_cache_available(req, 0)  # the remote-only read is pending
+        assert session.started == ["ro"]
+        assert "local" not in req.ec_transfer_params  # fell back, not retried
+        assert s.take_unavailable_requests() == set()
+        assert s._cache.get("ro") is not None
+        session._results.completed.add("ro")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(req, 0)
+        assert s.request_finished(req) == (False, None)
+        assert not s._cache._reservations
+        assert not s._cache._reserved_missing_blocks
+    finally:
+        s.shutdown()
+
+
+def test_oversized_local_item_alone_falls_back_without_waiting(monkeypatch):
+    # An item with local input that alone exceeds the region falls back
+    # immediately; nothing is fetched and the request never waits.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    req = _Request([_feature("big", 17, data=_pixels())], _params("big", 17))
+    try:
+        assert s.ensure_cache_available(req, 0)
+        assert session.started == []
+        assert req.ec_transfer_params == {}
+        assert s.take_unavailable_requests() == set()
         assert not s._cache._reservations
     finally:
         s.shutdown()

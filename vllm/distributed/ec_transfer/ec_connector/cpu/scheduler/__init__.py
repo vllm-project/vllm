@@ -140,7 +140,13 @@ class ECCPUScheduler:
         self._step_completed: set[str] = set()
         self._enable_admission_reservations = enable_admission_reservations
         self._admission_claims: dict[Request, set[str]] = {}
-        self._capacity_waiters: dict[str, None] = {}
+        # FIFO of requests waiting for CPU capacity, insertion-ordered. The
+        # value is the admission pass in which the waiter last reached the
+        # admission point: a waiter skipped by an earlier scheduler
+        # eligibility check keeps an older stamp and must not block requests
+        # the scheduler does find eligible (see `_reserve_admission`).
+        self._capacity_waiters: dict[str, int] = {}
+        self._admission_pass = 0
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[tuple[str, str], float] = {}
         # Requests needing a remote encoding that will not arrive. Drained by
@@ -422,15 +428,34 @@ class ECCPUScheduler:
                 required[mm_hash] = size // self._region.block_size_bytes
 
         if sum(required.values()) > self._region.num_blocks:
-            self._release_admission(request)
-            for feature in request.mm_features:
-                if required.pop(
-                    feature.identifier, None
-                ) is not None and not self._fail_or_fallback(
+            # An item without local input has no fallback, so keep it in the
+            # reservation and fall back the largest fallback-capable items
+            # until the rest fits: rejecting the whole request would also
+            # reject the remote-only items that do fit (e.g. an 8-block
+            # remote-only item next to a 17-block item with local input).
+            features = {f.identifier: f for f in request.mm_features}
+            for mm_hash in sorted(required, key=required.__getitem__, reverse=True):
+                if sum(required.values()) <= self._region.num_blocks:
+                    break
+                feature = features[mm_hash]
+                if not self._metadata_resolver.has_encoder_input(feature):
+                    continue
+                if not self._fail_or_fallback(
                     request, feature, "its remote encodings exceed the CPU region"
                 ):
                     return False
-            return True
+                required.pop(mm_hash)
+            if sum(required.values()) > self._region.num_blocks:
+                # Only remote-only items remain and even they do not fit.
+                self._release_admission(request)
+                for feature in request.mm_features:
+                    if required.pop(
+                        feature.identifier, None
+                    ) is not None and not self._fail_or_fallback(
+                        request, feature, "its remote encodings exceed the CPU region"
+                    ):
+                        return False
+                return True
         return self._reserve_admission(request, required)
 
     def _reserve_admission(self, request: "Request", required: dict[str, int]) -> bool:
@@ -443,9 +468,21 @@ class ECCPUScheduler:
             self._cache.release_reservation(key)
             claims.remove(key)
         extra = {key: blocks for key, blocks in required.items() if key not in claims}
-        head = next(iter(self._capacity_waiters), request_id)
+        # FIFO with a liveness exception. A waiter ahead that reached the
+        # admission point this pass is still actively competing for the same
+        # space, so FIFO order holds. A waiter ahead with an older stamp was
+        # skipped by an earlier scheduler eligibility check (e.g. max_loras
+        # while another adapter is active) and may never become eligible, so
+        # it must not block this request; it keeps its place for when the
+        # scheduler picks it up again.
+        waiters = list(self._capacity_waiters)
+        position = waiters.index(request_id) if request_id in waiters else len(waiters)
+        active_ahead = any(
+            self._capacity_waiters[waiter] == self._admission_pass
+            for waiter in waiters[:position]
+        )
         running = request.status == RequestStatus.RUNNING
-        can_claim = bool(claims) or head == request_id or running
+        can_claim = bool(claims) or not active_ahead or running
         reserved = not extra or (can_claim and self._cache.reserve(extra))
         if not reserved and running:
             reserved = self._reclaim_waiting_admissions(extra)
@@ -461,9 +498,11 @@ class ECCPUScheduler:
         if running:
             # Keep waiting requests from reacquiring the space before the
             # running request can retry after in-flight copies settle.
-            self._capacity_waiters = {request_id: None} | self._capacity_waiters
+            self._capacity_waiters = {request_id: self._admission_pass} | (
+                self._capacity_waiters
+            )
         else:
-            self._capacity_waiters[request_id] = None
+            self._capacity_waiters[request_id] = self._admission_pass
         return False
 
     def _reclaim_waiting_admissions(self, extra: dict[str, int]) -> bool:
@@ -480,7 +519,11 @@ class ECCPUScheduler:
                 reserved = True
                 break
         if revoked:
-            self._capacity_waiters = dict.fromkeys(revoked) | self._capacity_waiters
+            # Re-stamp for this pass so later applicants do not overtake a
+            # revoked owner before it can re-reserve on its next attempt.
+            self._capacity_waiters = (
+                dict.fromkeys(revoked, self._admission_pass) | self._capacity_waiters
+            )
         return reserved
 
     def _release_admission(
@@ -880,6 +923,9 @@ class ECCPUScheduler:
             self._pending_loads = {}
         if self._nixl_enabled:
             self._first_in_batch = True
+            # Advance the admission pass: a waiter that is not re-stamped
+            # during the next scheduling round is one the scheduler skipped.
+            self._admission_pass += 1
         return meta
 
     def update_connector_output(self, connector_output: "ECConnectorOutput") -> None:
