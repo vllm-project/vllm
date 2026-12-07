@@ -27,7 +27,7 @@ import regex as re
 import torch
 from safetensors.torch import load, load_file, safe_open
 from tqdm.auto import tqdm
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
 from vllm import envs
 from vllm.config import ModelConfig
@@ -42,6 +42,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_world_group,
     in_single_pp_stage,
+    model_parallel_is_initialized,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import (
@@ -594,6 +595,14 @@ def filter_duplicate_safetensors_files(
     if missing_files:
         raise FileNotFoundError(
             f"Weight files referenced in index but missing: {missing_files}"
+        )
+    dropped = set(hf_weights_files) - set(weight_files_in_index)
+    if any(os.path.basename(f) == SAFE_WEIGHTS_NAME for f in dropped):
+        logger.warning_once(
+            "Ignoring %s because it is not listed in %s. Other tools may load "
+            "it instead of the indexed shards.",
+            SAFE_WEIGHTS_NAME,
+            index_file,
         )
     # Take the files from the index, which may list some in a subdirectory.
     return weight_files_in_index
@@ -1231,10 +1240,16 @@ def runai_safetensors_weights_iterator(
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     with SafetensorsStreamer() as streamer:
-        is_cuda_alike = current_platform.is_cuda_alike()
+        # A tensor-parallel rank receives whole tensors and keeps one slice of
+        # each. Without distributed streaming it streams to host memory, so
+        # that only the slice is copied to the GPU, not the whole tensor.
+        one_rank = (
+            model_parallel_is_initialized()
+            and get_tensor_model_parallel_world_size() == 1
+        )
         device = (
             f"cuda:{current_platform.current_device()}"
-            if is_distributed and is_cuda_alike
+            if current_platform.is_cuda_alike() and (is_distributed or one_rank)
             else "cpu"
         )
 
@@ -1349,6 +1364,7 @@ def instanttensor_weights_iterator(
     use_tqdm_on_load: bool,
     local_expert_ids: set[int] | None = None,
     *,
+    ep_filter_enabled: bool = False,
     load_engram_on_cpu: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Load with InstantTensor, optionally mapping Engram tables on CPU."""
@@ -1384,9 +1400,10 @@ def instanttensor_weights_iterator(
                 else:
                     gpu_weight_names.append(name)
 
-    # Every rank must make the same decision about collective loading.
+    # Every rank must make the same decision about collective loading, so it
+    # follows the config: local_expert_ids can be None on only some ranks.
     empty_expert_ids: set[int] = set()
-    filter_experts = local_expert_ids is not None and any(
+    filter_experts = ep_filter_enabled and any(
         should_skip_weight(name, empty_expert_ids) for name in gpu_weight_names
     )
     tensor_filter: list[str] | None = None
