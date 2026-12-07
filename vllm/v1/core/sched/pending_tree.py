@@ -47,9 +47,9 @@ class PendingTree:
         self._held: dict[str, tuple[int, list[int], Request]] = {}
         self._next_id = 0
 
-    def sync(self, requests: Sequence[Request]) -> int:
-        """Make the tree hold exactly `requests`. Returns how many held
-        requests left it."""
+    def sync(self, requests: Sequence[Request]) -> list[str]:
+        """Make the tree hold exactly `requests`. Returns the ids of held
+        requests that left it."""
         held = self._held
         # Keyed by object too, so a request id reused since the last sync does
         # not keep the old prompt.
@@ -66,7 +66,7 @@ class PendingTree:
                 self._next_id += 1
                 self.tree.insert(tree_id, path)
                 held[request.request_id] = (tree_id, path, request)
-        return len(gone)
+        return gone
 
     def cached_blocks(self, block_pool: BlockPool) -> dict[int, int]:
         """Each held request's leading cached blocks, by tree id, from one walk

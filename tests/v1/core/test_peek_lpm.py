@@ -268,6 +268,7 @@ def test_pending_tree_walk_matches_get_num_cached_tokens():
         scheduler.add_request(r)
     expected = [scheduler.kv_cache_manager.get_num_cached_tokens(r) for r in waiting]
     assert any(expected) and not all(expected)
+    scheduler.pending_tree.sync(waiting)
     assert scheduler._peek_cached_tokens(waiting) == expected
     scheduler._reorder_waiting_peek_lpm()
     order = _order(scheduler)
@@ -289,5 +290,5 @@ def test_pending_tree_follows_the_waiting_queue():
     scheduler.finish_requests(["p0", "p1"], RequestStatus.FINISHED_ABORTED)
     scheduler._reorder_waiting_peek_lpm()
     assert len(tree.tree) == 2
-    assert tree.sync([]) == 2
+    assert tree.sync([]) == ["p2", "p3"]
     assert len(tree.tree) == 0 and not tree._block_id

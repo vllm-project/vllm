@@ -3236,6 +3236,9 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
         reqs = [head[i] for i in slots]
+        tree = self.pending_tree
+        assert tree is not None
+        tree.sync(reqs)
         hits = self._peek_cached_tokens(reqs)
         order = sorted(
             range(len(reqs)), key=lambda j: (-hits[j], reqs[j].arrival_time, j)
@@ -3251,10 +3254,10 @@ class Scheduler(SchedulerInterface):
             waiting.prepend_request(request)
 
     def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
-        """Each request's cached prefix, as `get_num_cached_tokens` gives it."""
+        """Each request's cached prefix, as `get_num_cached_tokens` gives it.
+        The pending tree must hold exactly `reqs`."""
         tree = self.pending_tree
         assert tree is not None
-        tree.sync(reqs)
         kv_cache_manager = self.kv_cache_manager
         if not self.pending_tree_hits:
             return [kv_cache_manager.get_num_cached_tokens(r) for r in reqs]
