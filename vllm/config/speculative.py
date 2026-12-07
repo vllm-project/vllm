@@ -12,7 +12,7 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
-from vllm.config.kernel import MoEBackend
+from vllm.config.kernel import MoEBackend, validate_moe_backend
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import (
@@ -83,6 +83,7 @@ MTPModelTypes = Literal[
     "ernie_mtp",
     "nemotron_h_mtp",
     "nemotron3_5_transcribe_mtp",
+    "nemotron_shortcut_mtp",
     "exaone_moe_mtp",
     "exaone4_5_mtp",
     "qwen3_next_mtp",
@@ -124,6 +125,7 @@ DraftSampleMethod = Literal["greedy", "probabilistic"]
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
+    "draft_temperature_scale",
     "dspark_draft_topk",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
@@ -168,28 +170,6 @@ def _yarn_cache_positions(hf_config: PreTrainedConfig) -> int | None:
 
 
 _MINIMAX_M3_MODEL_TYPES = ("minimax_m3_vl", "minimax_m3_text")
-_MINIMAX_M3_DSPARK_SUBFOLDER = "dspark"
-
-
-def _get_minimax_m3_dspark_draft(
-    target_model_config: ModelConfig, cache_dir: str | None
-) -> str:
-    """MiniMax-M3 checkpoints ship the DSpark draft as a standalone checkpoint
-    in their `dspark/` subfolder."""
-    draft = get_subfolder_path(
-        target_model_config.model,
-        _MINIMAX_M3_DSPARK_SUBFOLDER,
-        revision=target_model_config.revision,
-        cache_dir=cache_dir,
-    )
-    if not os.path.isfile(os.path.join(draft, "config.json")):
-        raise ValueError(
-            f"MiniMax-M3 DSpark found no draft checkpoint in the "
-            f"'{_MINIMAX_M3_DSPARK_SUBFOLDER}/' subfolder of "
-            f"{target_model_config.model}. Set speculative_config.model to the "
-            "draft checkpoint."
-        )
-    return draft
 
 
 def _get_attention_head_dim(config: Any) -> int | None:
@@ -471,6 +451,12 @@ class SpeculativeConfig:
     model: str | None = None
     """The name of the draft model, eagle head, or additional weights, if
     provided."""
+    subfolder: str | None = None
+    """The subfolder of the target model that holds the draft checkpoint, e.g.
+    `"eagle3"` for a target that ships its EAGLE-3 draft in `eagle3/`. Only
+    this subfolder is downloaded from the Hugging Face Hub. Cannot be combined
+    with `model`. If neither is given, a draft method that needs a checkpoint
+    looks for one in the target's subfolder named after the method."""
     method: SpeculativeMethod | str | None = None
     """The name of the speculative method to use. If users provide and set the
     `model` param, the speculative method type will be detected automatically
@@ -546,8 +532,9 @@ class SpeculativeConfig:
     # Advanced control
     draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
     """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
-    and DeepSeek-V4/V4.1 DSpark). "fp8" uses per-row weight and per-token
-    activation scales on the platform's FP8 linear kernel; "nvfp4" is
+    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
+    drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
+    and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
     use_local_argmax_reduction: bool = False
@@ -570,9 +557,9 @@ class SpeculativeConfig:
     parallel, and no other method supports it."""
 
     # required configuration params passed from engine
-    target_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    target_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the target model."""
-    target_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    target_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the target model."""
 
     # dynamic speculative decoding control
@@ -584,9 +571,9 @@ class SpeculativeConfig:
     """
 
     # params generated in the post-init stage
-    draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
-    draft_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    draft_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the draft model initialized internal."""
 
     # Suffix decoding configuration
@@ -705,6 +692,18 @@ class SpeculativeConfig:
     during rejection sampling. This comes at the cost of additional GPU memory
     usage."""
 
+    draft_temperature_scale: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
+    """Scale each request's target temperature for draft proposals:
+    `T_draft = draft_temperature_scale * T_target`. Unset preserves existing
+    behavior: greedy drafts use argmax and probabilistic drafts inherit the
+    target temperature. Positive scales require draft_sample_method='probabilistic';
+    zero selects greedy drafting without caching draft logits. Positive resolved
+    draft temperatures have a minimum of 0.01, matching regular temperatures.
+    Only valid for model-based speculators. Target sampling parameters are
+    unchanged."""
+
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
@@ -737,6 +736,7 @@ class SpeculativeConfig:
             "enforce_eager",
             "num_speculative_tokens",
             "model",
+            "subfolder",
             "method",
             "draft_tensor_parallel_size",
             "tensor_parallel_size",
@@ -768,6 +768,7 @@ class SpeculativeConfig:
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
             "draft_sample_method",
+            "draft_temperature_scale",
             "dspark_draft_topk",
             "xpress_topc",
             "fly_window_size",
@@ -1001,6 +1002,36 @@ class SpeculativeConfig:
             n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["ErnieMTPModel"]}
+            )
+
+        if (
+            hf_config.model_type == "nemotron4"
+            and getattr(hf_config.get_text_config(), "num_nextn_predict_layers", 0) > 0
+        ):
+            # The MTP head reads the language model's fields; the quant config
+            # lives only at the top level of the VL checkpoint.
+            quantization_config = getattr(hf_config, "quantization_config", None)
+            hf_config = hf_config.get_text_config()
+            if (
+                quantization_config is not None
+                and getattr(hf_config, "quantization_config", None) is None
+            ):
+                hf_config.quantization_config = copy.deepcopy(quantization_config)
+        if (
+            hf_config.model_type == "nemotron4_text"
+            and getattr(hf_config, "num_nextn_predict_layers", 0) > 0
+        ):
+            hf_config.model_type = "nemotron_shortcut_mtp"
+        if hf_config.model_type == "nemotron_shortcut_mtp":
+            # With mtp_use_repeated_layer one physical block serves every draft
+            # step, so the drafter sees a single module and any draft length.
+            n_predict = (
+                1
+                if getattr(hf_config, "mtp_use_repeated_layer", False)
+                else getattr(hf_config, "num_nextn_predict_layers", 1)
+            )
+            hf_config.update(
+                {"n_predict": n_predict, "architectures": ["NemotronShortcutMTPModel"]}
             )
 
         if hf_config.architectures[0] in (
@@ -1240,7 +1271,7 @@ class SpeculativeConfig:
                 }
             )
 
-        if hf_config.model_type == "inkling2":
+        if hf_config.model_type in ("inkling2", "inkling2_loop"):
             from vllm.models.inkling2.configs import Inkling2DSparkConfig
 
             hf_config = Inkling2DSparkConfig.from_target(hf_config)
@@ -1431,7 +1462,44 @@ class SpeculativeConfig:
             transformers_mtp_overrides=transformers_mtp_overrides,
         )
 
+    def get_subfolder_checkpoint(
+        self, subfolder: str, required: bool = True
+    ) -> str | None:
+        """The local path of the draft checkpoint in `subfolder` of the target
+        model. If there is none, raises if `required`, else returns `None`."""
+        if (target := self.target_model_config) is not None:
+            load_config = self.draft_load_config
+            cache_dir = load_config.download_dir if load_config else None
+            path = get_subfolder_path(
+                target.model, subfolder, target.revision, cache_dir
+            )
+            if os.path.isfile(os.path.join(path, "config.json")):
+                return path
+        if required:
+            raise ValueError(
+                f"Found no draft checkpoint in the '{subfolder}/' subfolder of "
+                f"the target model. Set speculative_config.model to the draft "
+                "checkpoint."
+            )
+        return None
+
     def __post_init__(self):
+        if self.draft_temperature_scale == 0.0:
+            if self.draft_sample_method == "probabilistic":
+                logger.info(
+                    "draft_temperature_scale=0 selects greedy drafting; "
+                    "overriding draft_sample_method='probabilistic'."
+                )
+            self.draft_sample_method = "greedy"
+        elif (
+            self.draft_temperature_scale is not None
+            and self.draft_sample_method != "probabilistic"
+        ):
+            raise ValueError(
+                "A positive draft_temperature_scale requires "
+                "draft_sample_method='probabilistic'."
+            )
+
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight
@@ -1439,6 +1507,14 @@ class SpeculativeConfig:
         # will be detected automatically if possible. If the speculative method
         # can not be detected, it will be considered as the "draft_model" by
         # default.
+
+        if self.subfolder is not None:
+            if self.model is not None:
+                raise ValueError(
+                    "speculative_config.subfolder is a subfolder of the target "
+                    "model, so it cannot be combined with model."
+                )
+            self.model = self.get_subfolder_checkpoint(self.subfolder)
 
         # infer method from user args
         if (custom_cls := get_custom_speculator_config_class(self.method)) is not None:
@@ -1874,6 +1950,13 @@ class SpeculativeConfig:
                 vllm_config = replace(vllm_config, **{config_name: sub_config})
         return self.apply_draft_eplb_overrides(vllm_config)
 
+    @field_validator("moe_backend")
+    @classmethod
+    def _validate_moe_backend(cls, value: str | None) -> str | None:
+        if value is not None:
+            validate_moe_backend(value)
+        return value
+
     @field_validator("method")
     @classmethod
     def _validate_method(cls, value: str | None) -> str | None:
@@ -1990,6 +2073,18 @@ class SpeculativeConfig:
             logger.warning_once(
                 "FLy cost overlay enabled with synthetic acceptance: "
                 "entropy is computed but never used to defer rejections."
+            )
+
+        if (
+            self.rejection_sample_method in ("synthetic", "fly")
+            and self.target_model_config is not None
+            and self.target_model_config.masked_token_ids
+        ):
+            # Only the target logits are masked, and these methods can accept
+            # draft tokens regardless of them.
+            raise ValueError(
+                "masked_token_ids is not supported with "
+                f"rejection_sample_method={self.rejection_sample_method!r}."
             )
 
         self.verify_equal_vocab_size_if_draft_model()

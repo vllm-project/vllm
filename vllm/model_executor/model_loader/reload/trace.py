@@ -41,7 +41,7 @@ VIEW_OPS = frozenset(
         torch.Tensor.chunk,
         torch.Tensor.split,
         torch.Tensor.unbind,
-        torch.Tensor.detach,  # e.g. one tensor loaded into two shards
+        torch.Tensor.detach,  # the method only; `torch.detach` has no caller in vllm
     }
 )
 
@@ -125,7 +125,7 @@ class TraceTensor(torch.Tensor):
         )
 
     @classmethod
-    def __torch_function__(cls, func, types, args=(), kwargs=None):
+    def __torch_function__(cls, func, types, args: tuple = (), kwargs=None):
         kwargs = kwargs or {}
         if func is torch.Tensor.copy_:
             src = args[1] if len(args) > 1 else kwargs.get("src")
