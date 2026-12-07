@@ -51,7 +51,7 @@ serving **only if** FlashInfer provides the optional
 `prims_ts_fp4_block_scale_routed_moe_precompile` API. The log then reports
 `Precompiled ... Prims-TS MoE expert configurations`.
 
-The pinned FlashInfer 0.7.4 release provides the Prims-TS MoE operation but
+The pinned FlashInfer 0.7.6.post1 release provides the Prims-TS MoE operation but
 not this precompile API. The numerical MoE path remains available; vLLM warns
 and skips the optional precompilation, leaving compilation to inference.
 This fallback does not establish CUDA-graph compatibility for every deployment;

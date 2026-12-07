@@ -10,7 +10,7 @@ replaced by a recorder and the workspace manager by a recorder or a CPU
 manager, so these tests need no GPU.
 """
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -124,7 +124,7 @@ def _stub_builder_base_init(self, kv_cache_spec, layer_names, vllm_config, devic
 
 
 @contextmanager
-def _workspace_requests() -> Iterator[list[tuple[int, ...]]]:
+def _workspace_requests() -> Generator[list[tuple[int, ...]]]:
     """Shapes requested from the workspace manager, in order."""
     requests: list[tuple[int, ...]] = []
 
@@ -164,7 +164,7 @@ def _run_longest_draft_decode(impl: TritonMLAImpl) -> torch.Tensor:
 
 
 @pytest.fixture
-def undersized_locked_workspace() -> Iterator[None]:
+def undersized_locked_workspace() -> Generator[None]:
     """Both lanes hold a one-split logits reservation when the manager locks."""
     init_workspace_manager(torch.device("cpu"), num_lanes=2)
     for lane in (0, 1):
