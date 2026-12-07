@@ -200,9 +200,7 @@ pub enum PromptCacheTtl {
 /// One Responses API tool.
 ///
 /// The function tool is the chat-completions [`Function`] flattened next to
-/// `type`. Built-in tool types (web search, code interpreter, MCP, ...) are
-/// rejected during deserialization because this frontend has no built-in
-/// tool executor.
+/// `type`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponsesTool {
@@ -210,7 +208,31 @@ pub enum ResponsesTool {
     /// Function tools grouped under a namespace. The model sees each one as
     /// `<namespace>__<name>`; see `tools.rs`.
     Namespace(NamespaceTool),
+    // Hosted tools. This frontend has no tool server to run them, so like
+    // Python without `--tool-server` they are only echoed and the model never
+    // sees them.
+    ApplyPatch(BuiltInTool),
+    CodeInterpreter(BuiltInTool),
+    Computer(BuiltInTool),
+    ComputerUsePreview(BuiltInTool),
+    FileSearch(BuiltInTool),
+    ImageGeneration(BuiltInTool),
+    LocalShell(BuiltInTool),
+    Mcp(BuiltInTool),
+    ProgrammaticToolCalling(BuiltInTool),
+    Shell(BuiltInTool),
+    WebSearch(BuiltInTool),
+    #[serde(rename = "web_search_2025_08_26")]
+    WebSearch20250826(BuiltInTool),
+    WebSearchPreview(BuiltInTool),
+    #[serde(rename = "web_search_preview_2025_03_11")]
+    WebSearchPreview20250311(BuiltInTool),
 }
+
+/// The configuration of a hosted tool, echoed as sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BuiltInTool(pub serde_json::Map<String, Value>);
 
 /// Responses API `namespace` tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

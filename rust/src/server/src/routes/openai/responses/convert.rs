@@ -833,6 +833,32 @@ mod tests {
     }
 
     #[test]
+    fn hosted_tools_are_echoed_but_not_shown_to_the_model() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "Search for Ada.",
+            "tools": [
+                {"type": "web_search"},
+                {"type": "function", "name": "get_contact"},
+                {"type": "mcp", "server_label": "docs"}
+            ]
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let tool_context = &prepared.chat_request.tool_context;
+        let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["get_contact"]);
+        expect![[r#"[{"type":"web_search"},{"type":"function","name":"get_contact","parameters":null},{"type":"mcp","server_label":"docs"}]"#]]
+            .assert_eq(&serde_json::to_string(&prepared.meta.tools).unwrap());
+    }
+
+    #[test]
     fn namespace_tools_reach_the_model_by_their_flat_names() {
         let request: ResponsesRequest = serde_json::from_value(json!({
             "input": [
