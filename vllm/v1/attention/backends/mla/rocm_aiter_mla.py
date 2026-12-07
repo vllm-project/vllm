@@ -3930,7 +3930,7 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
 
         if type(q) is tuple:
             if is_quantized_kv_cache(self.kv_cache_dtype):
-                q = layer._decode_concat_quant_fp8_op(  # type: ignore[attr-defined]
+                q = layer._decode_concat_quant_fp8_op(  # ty: ignore[missing-attribute]
                     *q, layer._q_scale
                 )
             else:
