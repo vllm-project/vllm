@@ -132,14 +132,13 @@ class ActivationMonitor(nn.Module):
         self.probe = probe
         # The decoder returns aux hidden states in ascending layer order.
         self.aux_layers = tuple(sorted(tap_layers))
-        self.tap_order = [self.aux_layers.index(layer) for layer in tap_layers]
 
     @torch.inference_mode()
     def forward(self, aux_hidden_states: list[torch.Tensor]) -> torch.Tensor:
         """Score `[num_rows, hidden_size]` aux hidden states, ordered as
         `aux_layers`. Returns float32 `[num_rows, num_outputs]`."""
         with torch.autocast(aux_hidden_states[0].device.type, enabled=False):
-            return self.probe([aux_hidden_states[i] for i in self.tap_order])
+            return self.probe(aux_hidden_states)
 
 
 def _check_shape(
@@ -207,7 +206,8 @@ def _build_linear_probe(
         bias = _check_shape(tensors, "bias", (num_outputs,)).double()
     weights: list[torch.Tensor] = []
     gains: list[torch.Tensor] = []
-    for key in tap_layers:
+    # Stack in aux_layers order, the order the decoder returns the taps in.
+    for key in sorted(tap_layers):
         layer = f"layers.{key}"
         weight = _check_shape(tensors, f"{layer}.weight", (num_outputs, hidden_size))
         weight = weight.double()
