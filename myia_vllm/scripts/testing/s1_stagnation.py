@@ -12,13 +12,13 @@ with no activity for 48 h or more, where the rule admits no fourth state. Its an
 strict JSON schema (the server guarantees the keys, the decision vocabulary and the passage ids),
 proved, and asked again with the failed checks while the proof fails, up to --repairs times.
 
-Three facts are read mechanically and shown above the thread; the model judges them: the resume
+Four facts are read mechanically and shown above the thread; the model judges them: the resume
 signals of the thread (found by marker, never decided by it), the deadline of a signal that has
-passed, and the relances the thread already carries. Two are also held: a relance is refused
-without a second ask where a named pause is not closed by a passed deadline, and asked again
-where the thread already ends on two relances without an answer. Asked again about a field, a
-model that returns another decision is not repairing: that answer is dropped, the first triage
-stands.
+passed, the relances the thread already carries, and the choices it already puts before the user.
+Two are also held: a relance is refused without a second ask where a named pause is not closed by
+a passed deadline, and asked again where the thread already ends on two relances without an
+answer. Asked again about a field, a model that returns another decision is not repairing: that
+answer is dropped, the first triage stands.
 
 The thread is cut into passages with an id (T, B2, C4.1, R1). The model cites ids, never copies
 text: it locates the evidence, the harness renders the passage from the source, so a delivered
@@ -101,6 +101,8 @@ NEGATED = re.compile(r"\b(?:pas|jamais|non)\b", re.I)
 HYPOTHETICAL = re.compile(                # a pause one proposes to write later is not a pause in the thread
     r"\bje\s+(?:pos(?:erai|erais|e)|consign(?:erai|erais|e)|class(?:erai|erais|e))\b"
     r"|sera\s+pos[ée]e|\bau\s+prochain\s+(?:cycle|balayage)\b|\bsi\s+la\s+session\s+glisse\b", re.I)
+ASK_USER_FORM = re.compile(                 # a sentence that puts a choice before the user, in the registry's own form
+    r"[àa]\s+trancher|ce\s+qui\s+est\s+demand[ée]|choix\s+a/b/c|\(a\)\s*recommand[ée]", re.I)
 RELANCE_HEAD = re.compile(                # a comment that opens on a relance, markdown decoration aside
     r"^(?:[#*_>\-\s]|\[(?![^\]]*relan)[^\]]{1,60}\])*"    # decoration, and a leading [TAG] that is not the relance
     r"(?:#\d+\s*[-–—:]*\s*)?"                               # the fleet's sweep repeats the artifact number first
@@ -116,7 +118,7 @@ Trois sorties existent, jamais aucune. Choisis par la définition, pas par le to
 - "session_deep" : déjà relancé plusieurs fois sans progrès : il demande une session dédiée, avec son périmètre et son livrable. Rare.
 - "pause" : une pause explicite, datée et motivée, portant sa condition de reprise, déjà écrite dans le fil (« on reprend quand X ») ou à consigner. « Attendre de voir » n'est jamais une pause.
 - "registre" : le fil demande une décision au user (arbitrage, GO, oui/non) : la question vit au registre global (dashboard global), jamais dans le corps d'une issue.
-Règle de départage, dans cet ordre : (1) si un passage nomme une condition de reprise, juge si elle est remplie : remplie, ou datée et la date passée, la pause a expiré ⇒ "relancer" ; non remplie ⇒ "pause" et recopie-la dans resume_when ; (2) plusieurs relances déjà faites sans progrès : "session_deep" ; (3) sinon "relancer". Une échéance ou un rendez-vous à venir n'est pas une condition de reprise. Attendre un tiers n'est pas une pause : chez un mainteneur, la relance est le commentaire qu'on lui doit. Une relance qui recopie un message précédent n'est pas une relance.
+Règle de départage, dans cet ordre : (1) si "registre" est permise et que le fil met déjà un choix devant le user (a/b/c, GO, oui/non) sans qu'aucun passage n'y réponde ⇒ "registre" ; (2) si un passage nomme une condition de reprise, juge si elle est remplie : remplie, ou datée et la date passée, la pause a expiré ⇒ "relancer" ; non remplie ⇒ "pause" et recopie-la dans resume_when ; (3) plusieurs relances déjà faites sans progrès : "session_deep" ; (4) sinon "relancer". Une échéance ou un rendez-vous à venir n'est pas une condition de reprise. Attendre un tiers n'est pas une pause : chez un mainteneur, la relance est le commentaire qu'on lui doit. Une relance qui recopie un message précédent n'est pas une relance.
 Tous les agents de la flotte publient sous le même compte GitHub : qui parle se lit dans le texte (signature de lane), pas dans le login.
 Réponds avec un seul objet JSON, sans texte autour :
 {"decision": "", "ball": "", "ball_who": "", "evidence_ids": [""], "reason": "", "something_new": "", "resume_when": ""}
@@ -214,25 +216,24 @@ def passages(unit):
     return out
 
 
-def marked(unit):
-    """The sentences of the thread that name a resume condition, each with the id of its passage."""
+def marked(unit, marker=RESUME_MARK):
+    """The sentences of the thread that carry a marker, each with the id of its passage."""
     return [(pid, sentence) for pid, text in passages(unit)
-            for sentence in re.split(r"(?<=[.!?])\s+", norm(text)) if RESUME_MARK.search(sentence)]
+            for sentence in re.split(r"(?<=[.!?])\s+", norm(text)) if marker.search(sentence)]
 
 
-def signals(unit, limit=3):
-    """The passages that name a resume condition, each with its marked sentences, found by marker alone.
-    Shown above the thread so the model judges whether the condition still holds; the harness never
-    decides a pause by the marker."""
+def signals(unit, limit=3, marker=RESUME_MARK):
+    """The passages that carry a marker, each with its marked sentences, found by marker alone.
+    Shown above the thread so the model judges them; the harness never decides by a marker."""
     found = {}
-    for pid, sentence in marked(unit):
+    for pid, sentence in marked(unit, marker):
         found.setdefault(pid, []).append(sentence)
     return list(found.items())[-limit:]      # the most recent first-hand declarations win over the older ones
 
 
-def around(sentence, width=220, lead=100):
+def around(sentence, marker=RESUME_MARK, width=220, lead=100):
     """The sentence around its marker: the condition stays visible wherever it sits in a long sentence."""
-    begin = max(0, min(RESUME_MARK.search(sentence).start() - lead, len(sentence) - width))
+    begin = max(0, min(marker.search(sentence).start() - lead, len(sentence) - width))
     return ("… " if begin else "") + sentence[begin:begin + width] + (" …" if begin + width < len(sentence) else "")
 
 
@@ -359,6 +360,9 @@ def prompt_parts(unit, now, max_chars=24000, lane=""):
     head.append("Relances déjà dans le fil : %s." % (
         "%d (%s)%s" % (len(numbers), stamps, ", sans réponse depuis la dernière" if unanswered else "")
         if numbers else "aucune"))
+    for pid, sentences in signals(unit, limit=2, marker=ASK_USER_FORM):
+        head.append("Choix mis au user [%s] : %s -- juge si un passage du fil y répond déjà." % (
+            pid, " … ".join(around(sentence, ASK_USER_FORM) for sentence in sentences)))
     kept = shown(unit, max(0, max_chars - len(SYSTEM) - sum(len(line) + 1 for line in head) - len(REMINDER) - 200))
     if not kept:
         raise ValueError("nothing to read: no passage of this artifact fits the budget")

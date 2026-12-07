@@ -334,6 +334,29 @@ def test_the_fleet_sweep_writes_its_relances_with_a_tag_and_the_number():
         assert s1.relances(thread(body)) == ([], 0), body
 
 
+def test_a_choice_already_put_before_the_user_is_shown_and_the_rule_reaches_the_registry():
+    def thread(*bodies):
+        return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body) for body in bodies])
+
+    # measured on jsboige/roo-extensions: "registre" was allowed on 4 threads in 12 and chosen on none,
+    # and the rule of order held no branch that led to it
+    order = s1.SYSTEM.index
+    assert order('"registre" ; (2)') < order('"session_deep" ; (4)') < order('(4) sinon "relancer"')
+    asked = unit(body="## Ce qui est demandé (choix)\n\n- **(a) recommandé** : rendre le parseur tolérant.\n\n"
+                       "- **(b)** : laisser tel quel.")
+    assert [pid for pid, _ in s1.signals(asked, limit=2, marker=s1.ASK_USER_FORM)] == ["B1", "B2"]
+    later = thread("**Je ne coche donc pas ce critère comme entièrement satisfait.** La décision à trancher est : "
+                   "exclusivité stricte, ou amendement explicite du critère.")
+    assert [pid for pid, _ in s1.signals(later, marker=s1.ASK_USER_FORM)] == ["C1"]
+    line = next(part for part in s1.build_prompt(later, NOW, 8000)[1].splitlines() if "Choix mis au user" in part)
+    assert line.startswith("Choix mis au user [C1] : ") and "La décision à trancher est" in line and "juge" in line
+    for body in ("Recommandation : **(a)**. Elle ne touche pas l'infra. Sans réponse, je ne lance rien.",
+                 "## [DECISION USER] Option (a): the ring shows only the summary.",
+                 "Porter les leviers P1-P6 au registre user avec ces deux mesures."):
+        assert s1.signals(thread(body), marker=s1.ASK_USER_FORM) == [], body
+        assert "Choix mis au user" not in s1.build_prompt(thread(body), NOW, 8000)[1]
+
+
 def test_a_third_relance_is_refused_and_asked_again():
     twice = unit(comments=[relance("12-01"), relance("12-03")])
     assert failed(s1.prove(twice, answer(something_new=RELANCE), NOW)) == ["already_relanched"]
