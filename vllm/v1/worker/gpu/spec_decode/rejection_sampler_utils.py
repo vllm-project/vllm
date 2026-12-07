@@ -419,7 +419,10 @@ def _compute_cumulative_log_p_kernel(
                     HAS_DRAFT_LOGITS,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            next_log_p = log_p + (target_logprob - draft_logprob)
+            log_p = tl.where(
+                next_log_p == next_log_p, tl.minimum(next_log_p, 0.0), float("-inf")
+            )
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -686,7 +689,11 @@ def _rejection_kernel(
                         HAS_DRAFT_LOGITS,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
-                    h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
+                    h = tl.where(
+                        denom > 0.0,
+                        residual_mass / denom,
+                        tl.where(denom == denom, 1.0, 0.0),
+                    )
                 else:
                     h = prefix_joint_ratio
                 accepted_length = tl.where(u <= h, i + 1, accepted_length)
@@ -848,6 +855,12 @@ def _resample_kernel(
     # [num_reqs, num_blocks]
     resampled_local_max_ptr,
     resampled_local_max_stride,
+    # [num_reqs, num_blocks]
+    target_fallback_local_argmax_ptr,
+    target_fallback_local_argmax_stride,
+    # [num_reqs, num_blocks]
+    target_fallback_local_max_ptr,
+    target_fallback_local_max_stride,
     # [num_logits, V]
     target_logits_ptr,
     target_logits_stride,
@@ -939,6 +952,18 @@ def _resample_kernel(
         )
         tl.store(
             resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
+            float("-inf"),
+        )
+        tl.store(
+            target_fallback_local_argmax_ptr
+            + req_idx * target_fallback_local_argmax_stride
+            + block_idx,
+            block_idx * BLOCK_SIZE,
+        )
+        tl.store(
+            target_fallback_local_max_ptr
+            + req_idx * target_fallback_local_max_stride
+            + block_idx,
             float("-inf"),
         )
         return
@@ -1077,6 +1102,24 @@ def _resample_kernel(
         resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
         value,
     )
+    finite_target = tl.where(
+        target_logits == target_logits,
+        target_logits,
+        float("-inf"),
+    )
+    fb_val, fb_idx = tl.max(finite_target, axis=0, return_indices=True)
+    tl.store(
+        target_fallback_local_argmax_ptr
+        + req_idx * target_fallback_local_argmax_stride
+        + block_idx,
+        block_idx * BLOCK_SIZE + fb_idx,
+    )
+    tl.store(
+        target_fallback_local_max_ptr
+        + req_idx * target_fallback_local_max_stride
+        + block_idx,
+        fb_val,
+    )
 
 
 @triton.jit
@@ -1092,6 +1135,12 @@ def _insert_resampled_kernel(
     # [num_reqs, num_blocks]
     resampled_local_max_ptr,
     resampled_local_max_stride,
+    # [num_reqs, num_blocks]
+    target_fallback_local_argmax_ptr,
+    target_fallback_local_argmax_stride,
+    # [num_reqs, num_blocks]
+    target_fallback_local_max_ptr,
+    target_fallback_local_max_stride,
     resample_num_blocks,
     # [num_reqs + 1]
     cu_num_logits_ptr,
@@ -1134,12 +1183,31 @@ def _insert_resampled_kernel(
         float("-inf"),
         resampled_local_max,
     )
-    resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
-    resampled = tl.load(
-        resampled_local_argmax_ptr
-        + req_idx * resampled_local_argmax_stride
-        + resampled_max_block_idx,
-    )
+    if not (tl.max(resampled_local_max, axis=0) > float("-inf")):
+        # Fall back to finite target argmax when residual_logits is -inf
+        # everywhere (e.g., fp32 saturation or NaN target_lse) instead of
+        # emitting token 0.
+        fb_max = tl.load(
+            target_fallback_local_max_ptr
+            + req_idx * target_fallback_local_max_stride
+            + block,
+            mask=mask,
+            other=float("-inf"),
+        )
+        fb_max = tl.where(fb_max != fb_max, float("-inf"), fb_max)
+        fb_block_idx = tl.argmax(fb_max, axis=0)
+        resampled = tl.load(
+            target_fallback_local_argmax_ptr
+            + req_idx * target_fallback_local_argmax_stride
+            + fb_block_idx,
+        )
+    else:
+        resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
+        resampled = tl.load(
+            resampled_local_argmax_ptr
+            + req_idx * resampled_local_argmax_stride
+            + resampled_max_block_idx,
+        )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
         resampled,
@@ -1442,11 +1510,21 @@ def rejection_sample(
         resample_num_blocks,
         dtype=torch.float64 if use_fp64 else torch.float32,
     )
+    target_fallback_local_argmax = target_logits.new_empty(
+        num_reqs, resample_num_blocks, dtype=torch.int64
+    )
+    target_fallback_local_max = target_logits.new_empty(
+        num_reqs, resample_num_blocks, dtype=torch.float32
+    )
     _resample_kernel[(num_reqs, resample_num_blocks)](
         resampled_local_argmax,
         resampled_local_argmax.stride(0),
         resampled_local_max,
         resampled_local_max.stride(0),
+        target_fallback_local_argmax,
+        target_fallback_local_argmax.stride(0),
+        target_fallback_local_max,
+        target_fallback_local_max.stride(0),
         target_logits,
         target_logits.stride(0),
         target_rejected_logsumexp,
@@ -1491,6 +1569,10 @@ def rejection_sample(
         resampled_local_argmax.stride(0),
         resampled_local_max,
         resampled_local_max.stride(0),
+        target_fallback_local_argmax,
+        target_fallback_local_argmax.stride(0),
+        target_fallback_local_max,
+        target_fallback_local_max.stride(0),
         resample_num_blocks,
         cu_num_logits,
         expanded_idx_mapping,

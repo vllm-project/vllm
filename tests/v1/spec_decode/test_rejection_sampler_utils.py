@@ -1107,6 +1107,97 @@ def test_all_nan_target_logits_in_range(temperature: float):
     assert (sampled[valid] < vocab_size).all()
 
 
+@pytest.mark.parametrize("nan_pos", [0, 1])
+@pytest.mark.parametrize("has_draft_logits", [True, False])
+def test_block_verification_nan_target_logits_fail_closed(
+    nan_pos: int, has_draft_logits: bool
+):
+    """NaN target logits must reject in block verification rather than failing open."""
+    device = DEVICE
+    num_trials = 16
+    K = 2
+    vocab_size = 64
+
+    target_logits = torch.full((K + 1, vocab_size), -10.0, device=device)
+    target_logits[:, 42] = 10.0
+    if nan_pos == 1:
+        target_logits[0, 10] = -20.0
+    target_logits[nan_pos, 5] = float("nan")
+
+    draft_logits = torch.full((K, vocab_size), -10.0, device=device)
+    draft_logits[:, 42] = 10.0
+    if nan_pos == 1:
+        draft_logits[0, 42] = -10.0
+        draft_logits[0, 10] = 10.0
+
+    inputs = _build_rejection_sample_inputs(
+        torch.zeros(vocab_size, device=device),
+        torch.zeros(vocab_size, device=device),
+        K,
+        temperature=1.0,
+        num_trials=num_trials,
+    )
+    inputs["target_logits"] = target_logits.repeat(num_trials, 1)
+    inputs["draft_logits"] = (
+        draft_logits.unsqueeze(0).expand(num_trials, -1, -1).contiguous()
+        if has_draft_logits
+        else None
+    )
+    draft_tokens = inputs["draft_sampled"].view(num_trials, K + 1)
+    draft_tokens[:, 1] = 10 if nan_pos == 1 else 42
+    draft_tokens[:, 2] = 42
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs, num_speculative_steps=K, use_block_verification=True
+    )
+
+    assert (num_sampled == 1).all()
+    assert (sampled[:, 0] != 5).all()
+    if nan_pos == 0 and has_draft_logits:
+        assert (sampled[:, 0] == 42).all()
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+def test_residual_underflow_falls_back_to_finite_target_argmax(
+    use_block_verification: bool, skip_masked_vocab_blocks: bool
+):
+    """When fp32 residual_logits saturates to -inf across all tokens, resampling
+    must fall back to the finite target argmax rather than emitting token 0.
+    """
+    device = DEVICE
+    num_trials = 16
+    K = 1
+    vocab_size = 2500
+    target_token = 1500
+
+    target_logits_1d = torch.full((vocab_size,), -100.0, device=device)
+    target_logits_1d[:1024] = float("-inf")
+    target_logits_1d[target_token] = 50.0
+
+    draft_logits_1d = torch.zeros(vocab_size, device=device)
+    draft_logits_1d[target_token] = 40.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        K,
+        temperature=1.0,
+        num_trials=num_trials,
+    )
+    inputs["draft_sampled"].view(num_trials, K + 1)[:, 1] = 10
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=K,
+        use_block_verification=use_block_verification,
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
+
+    assert (num_sampled == 1).all()
+    assert (sampled[:, 0] == target_token).all()
+
+
 @pytest.mark.parametrize("has_draft_logits", [False, True])
 @pytest.mark.parametrize("use_fp64", [False, True])
 def test_skip_masked_vocab_blocks_is_bitwise_identical(
