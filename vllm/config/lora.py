@@ -215,12 +215,11 @@ class LoRAConfig:
                 "their LoRA. Set INKLING_MULTIMEM_AR=0."
             )
 
+        if not self.enable_tower_connector_lora:
+            return
+
         mm_config = model_config.multimodal_config
-        if (
-            self.enable_tower_connector_lora
-            and mm_config is not None
-            and mm_config.mm_encoder_tp_mode == "data"
-        ):
+        if mm_config is not None and mm_config.mm_encoder_tp_mode == "data":
             # Each rank encodes a different subset of items, while the tower
             # and connector LoRA mapping covers the whole batch.
             raise ValueError(
