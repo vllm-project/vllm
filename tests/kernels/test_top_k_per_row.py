@@ -66,8 +66,8 @@ requires_bf16_topk_smem = pytest.mark.skipif(
 COOPERATIVE_TOPK_BACKEND = pytest.param(
     "cooperative_topk",
     marks=pytest.mark.skipif(
-        not _has_device_capability(90),
-        reason="cooperative_topk requires SM90+",
+        not _has_cooperative_topk(),
+        reason="cooperative_topk requires SM90+ (non-SM12x)",
     ),
 )
 PERSISTENT_TOPK_BACKEND = pytest.param(
@@ -1375,7 +1375,10 @@ def run_large_context_topk_test(
             Torch: {torch_vals.sort(descending=True)[0][:10]}"""
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.skipif(
+    not _has_cooperative_topk(),
+    reason="cooperative_topk requires SM90+ (non-SM12x)",
+)
 @pytest.mark.parametrize("top_k", [512, 1024, 2048])
 def test_cooperative_topk_cs2(top_k: int) -> None:
     """The 64-row dispatch uses the two-CTA cooperative kernel."""
@@ -1649,7 +1652,10 @@ def test_cooperative_topk_rows_shorter_than_stride(
         )
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _has_cooperative_topk(),
+    reason="cooperative_topk requires SM90+ (non-SM12x)",
+)
 @torch.inference_mode()
 def test_cooperative_topk_512_tie_workspace_is_per_row() -> None:
     """Regression test for TopK=512 tie workspace row overlap."""
@@ -3342,3 +3348,36 @@ def test_persistent_topk_strided_fp32_fallback(top_k: int) -> None:
     expected2 = set(range(cols - top_k, cols))
     for r in range(rows):
         assert set(out2[r].cpu().tolist()) == expected2
+
+    # 3) Long (>= 200k cols) strided FP32 view in top_k_per_row_decode split/merge.
+    vis3 = 262144
+    storage3 = torch.full(
+        (1, 2 * vis3), float("inf"), dtype=torch.float32, device="cuda"
+    )
+    storage3[0, 0::2] = torch.arange(vis3, dtype=torch.float32, device="cuda")
+    logits3 = storage3[:, ::2]  # shape (1, 262144), stride (524288, 2)
+    lengths3 = torch.tensor([vis3], dtype=torch.int32, device="cuda")
+    out3 = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits3, lengths3, out3, workspace, top_k, vis3)
+    torch.accelerator.synchronize()
+    assert set(out3[0].cpu().tolist()) == set(range(vis3 - top_k, vis3))
+
+    # 3b) Exercise rowLen <= topK in multipleBlocksPerRow (15000 / 10 <= 2048).
+    lengths3_mid = torch.tensor([15000], dtype=torch.int32, device="cuda")
+    out3_mid = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(
+        logits3, lengths3_mid, out3_mid, workspace, top_k, vis3
+    )
+    torch.accelerator.synchronize()
+    assert set(out3_mid[0].cpu().tolist()) == set(range(15000 - top_k, 15000))
+
+    # 3c) Clamp oversized row lengths to max_seq_len and fill -1 when max_seq_len == 0.
+    out3_clamp = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits3, lengths3, out3_clamp, workspace, top_k, 8192)
+    torch.accelerator.synchronize()
+    assert set(out3_clamp[0].cpu().tolist()) == set(range(8192 - top_k, 8192))
+
+    out3_zero = torch.full((1, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.persistent_topk(logits3, lengths3, out3_zero, workspace, top_k, 0)
+    torch.accelerator.synchronize()
+    assert torch.all(out3_zero == -1)

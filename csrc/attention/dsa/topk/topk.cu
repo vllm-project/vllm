@@ -15,6 +15,32 @@
 
 namespace {
 
+template <int TopK>
+void fallback_to_top_k_per_row_decode(const torch::stable::Tensor& logits,
+                                      const torch::stable::Tensor& lengths,
+                                      torch::stable::Tensor& output,
+                                      int64_t num_rows, int64_t max_seq_len,
+                                      cudaStream_t stream) {
+  const int64_t clamped_max_cols =
+      std::min<int64_t>(std::max<int64_t>(max_seq_len, 0), logits.size(1));
+  if (clamped_max_cols == 0) {
+    cudaError_t err = cudaMemsetAsync(
+        output.mutable_data_ptr<int32_t>(), 0xFF,
+        static_cast<size_t>(num_rows) * TopK * sizeof(int32_t), stream);
+    STD_TORCH_CHECK(err == cudaSuccess,
+                    "top_k_per_row_decode zero-length memset failed: ",
+                    cudaGetErrorString(err));
+    return;
+  }
+  torch::stable::Tensor view = logits;
+  if (clamped_max_cols < view.size(1)) {
+    view = torch::stable::narrow(view, 1, 0, clamped_max_cols);
+  }
+  const int64_t next_n = lengths.dim() == 2 ? lengths.size(1) : 1;
+  top_k_per_row_decode(view, next_n, lengths, output, num_rows, view.stride(0),
+                       view.stride(1), TopK);
+}
+
 template <int TopK, typename InT>
 void launch_persistent_topk(const torch::stable::Tensor& logits,
                             const torch::stable::Tensor& lengths,
@@ -55,9 +81,8 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
   // (including >=128 KiB SMEM devices like H100/B200); route directly to the
   // stride-aware generic decoder.
   if (logits.stride(1) != 1) {
-    const int64_t next_n = lengths.dim() == 2 ? lengths.size(1) : 1;
-    top_k_per_row_decode(logits, next_n, lengths, output, num_rows,
-                         logits.stride(0), logits.stride(1), TopK);
+    fallback_to_top_k_per_row_decode<TopK>(logits, lengths, output, num_rows,
+                                           max_seq_len, stream);
     return;
   }
 
@@ -229,9 +254,8 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
           return;
         }
 #endif
-        const int64_t next_n = lengths.dim() == 2 ? lengths.size(1) : 1;
-        top_k_per_row_decode(logits, next_n, lengths, output, num_rows,
-                             logits.stride(0), logits.stride(1), TopK);
+        fallback_to_top_k_per_row_decode<TopK>(logits, lengths, output,
+                                               num_rows, max_seq_len, stream);
         return;
       }
       cudaError_t status =
