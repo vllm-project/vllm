@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -14,7 +14,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.tasks import GenerationTask
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -23,10 +23,6 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-    from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
 
 class ModelSpecificAttnMetadata:
@@ -263,41 +259,6 @@ class ModelState(ABC):
         ubatch_idx: int = 0,
     ) -> dict[str, Any]:
         raise NotImplementedError
-
-    def prepare_step_inputs(
-        self,
-        runner: "GPUModelRunner",
-        scheduler_output: SchedulerOutput,
-        batch_req_state: "BatchReqState",
-        batch_desc: "BatchExecutionDescriptor",
-    ) -> tuple[InputBatch, tuple[torch.Tensor, ...], torch.Tensor] | None:
-        """Build a real (non-dummy) step's input batch, block tables and slot
-        mappings in place of `GPUModelRunner.prepare_inputs` and
-        `prepare_attn`.
-
-        Return None (the default) to let the runner build them. A state that
-        returns them must write the runner's persistent buffers (`input_buffers`,
-        `block_tables.input_block_tables`, `block_tables.slot_mappings`) and
-        return views of them, as CUDA graphs read those addresses, with the
-        values the runner would build. It must return None for any batch on
-        which the runner would do more than that: prefill-context or
-        decode-context parallelism, LoRA, fast prefill, adaptive verification
-        or mamba prefill checkpoints.
-        """
-        return None
-
-    def num_drafted_and_verified(
-        self, input_batch: InputBatch, draft_tokens: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Per request, the draft tokens held and the ones this step verifies,
-        as `GPUModelRunner._get_num_drafted_and_verified` computes them: two
-        int64 tensors of shape [num_reqs]. Called only when a speculator runs
-        and the batch carries per-request draft counts, on the current stream,
-        before the drafter overwrites `draft_tokens`.
-
-        Return None (the default) to let the runner compute them.
-        """
-        return None
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.

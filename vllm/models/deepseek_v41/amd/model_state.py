@@ -9,10 +9,11 @@ mappings and engram lookback in one launch (`prepare_step_inputs`,
 (`_build_attn_metadata`, `mono/swa_group_meta.py`), the fused LM head / sampler
 (`custom_sampler`, `compute_sample_logits`, `mono/lm_head`) and the per-step
 draft counts in one launch (`num_drafted_and_verified`,
-`mono/lm_head/bookkeeping.py`). `prepare_step_inputs` and
-`num_drafted_and_verified` are the two `ModelState` hooks that default to None
-(the runner then runs its own code). Off gfx950, or without --monokernel, every
-override defers to the parent, so the model behaves as before.
+`mono/lm_head/bookkeeping.py`). The model runner calls `prepare_step_inputs`
+and `num_drafted_and_verified` when a model state defines them, and runs its
+own code when they are missing or return None. Off gfx950, or without
+--monokernel, every override defers to the parent, so the model behaves as
+before.
 """
 
 import os

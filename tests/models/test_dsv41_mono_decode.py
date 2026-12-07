@@ -10,7 +10,6 @@ unreduced output."""
 import sys
 from collections import defaultdict
 from types import ModuleType, SimpleNamespace
-from typing import Any
 
 import numpy as np
 import pytest
@@ -2052,10 +2051,7 @@ def test_fused_draft_bookkeeping_matches_the_runner(monkeypatch, seed, bonus):
     runner = SimpleNamespace(
         speculator=object(),
         req_states=SimpleNamespace(draft_tokens=draft_tokens),
-        model_state=SimpleNamespace(
-            num_new_sampled_tokens_per_step=bonus,
-            num_drafted_and_verified=lambda *args: None,
-        ),
+        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=bonus),
     )
     want = GPUModelRunner._get_num_drafted_and_verified(runner, input_batch)
 
@@ -2079,14 +2075,13 @@ def test_step_glue_hooks_leave_the_runner_its_code_when_off(monkeypatch, off):
     """Both hooks return None (the runner's own code runs) off gfx950 or
     without --monokernel, with VLLM_DSV41_MONO_STEP_GLUE=0, and for the item
     VLLM_DSV41_MONO_GLUE_OFF names; the step inputs also without UVA (their
-    staging is read over it). The base model state never takes over."""
+    staging is read over it). The base model state does not define them."""
     from vllm.models.deepseek_v41.amd import model_state as ms
     from vllm.models.deepseek_v41.amd.mono import glue
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
-    x: Any = None  # nothing is read
-    assert ModelState.prepare_step_inputs(x, x, x, x, x) is None
-    assert ModelState.num_drafted_and_verified(x, x, x) is None
+    assert not hasattr(ModelState, "prepare_step_inputs")
+    assert not hasattr(ModelState, "num_drafted_and_verified")
 
     monkeypatch.setattr(ms, "step_glue_on", lambda: off != "platform")
     monkeypatch.setattr(ms, "is_uva_available", lambda: off != "uva")
