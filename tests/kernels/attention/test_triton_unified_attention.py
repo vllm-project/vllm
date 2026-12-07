@@ -211,18 +211,30 @@ def test_window_aware_segments_gate(
     )
     assert kernel["IS_3D"] is expect_3d
     assert kernel["WINDOW_SEGMENTS"] is expect_window_segments
-    expected_span = 1024 + query_len - 1 if query_len > 1 else 0
-    expected_reduce_sw = (
-        (expected_span if expected_span > 0 else 1024) if expect_window_segments else 0
-    )
-    assert kernel["WINDOW_SEGM_SPAN"] == (
-        expected_span if expect_window_segments else 0
-    )
+    expected_span = 1024 + query_len - 1 if expect_window_segments else 0
+    assert kernel["window_segm_span"] == expected_span
     if expect_3d:
         assert reduce["WINDOW_SEGMENTS"] is expect_window_segments
-        assert reduce["SLIDING_WINDOW"] == expected_reduce_sw
+        assert reduce["window_segm_span"] == expected_span
     else:
         assert reduce is None
+
+
+def test_window_segm_span_not_specialized() -> None:
+    """window_segm_span varies with max_seqlen_q in 1..MAX_3D_QUERY_LEN and
+    must stay an unspecialized runtime int so both kernels compile once."""
+    for fn in (attention.kernel_unified_attention, reduce_segments):
+        if not hasattr(fn, "arg_names"):
+            pytest.skip("Triton JITFunction metadata unavailable")
+        assert "window_segm_span" in fn.arg_names
+        constexpr_names = {
+            fn.arg_names[i] if isinstance(i, int) else i for i in fn.constexprs
+        }
+        unspecialized_names = {
+            fn.arg_names[i] if isinstance(i, int) else i for i in fn.do_not_specialize
+        }
+        assert "window_segm_span" not in constexpr_names
+        assert "window_segm_span" in unspecialized_names
 
 
 @triton.jit

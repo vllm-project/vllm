@@ -292,7 +292,7 @@ def _store_output_td(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["window_segm_span"])
 def kernel_unified_attention(
     # Output destination for the 2D path.  In 3D mode per-segment partials
     # go to the ``segm_*`` tensors (see bottom of signature) and
@@ -409,12 +409,12 @@ def kernel_unified_attention(
     # 3D only: split the sliding window's tiles, not the whole sequence, into
     # segments so every segment does useful work once seq_len exceeds the
     # window. Enabled by the launcher for plain causal sliding windows only;
-    # ``reduce_segments`` must be launched with the same value. When
-    # ``WINDOW_SEGM_SPAN > 0`` (multi-query split-K such as spec-decode
-    # verify), segments span the union ``SLIDING_WINDOW + max_seqlen_q - 1``
-    # while per-query masking still uses ``SLIDING_WINDOW``.
+    # ``reduce_segments`` must be launched with the same ``WINDOW_SEGMENTS``
+    # and ``window_segm_span``. Passed as a runtime int (unspecialized) so
+    # varying ``max_seqlen_q`` in 1..MAX_3D_QUERY_LEN shares one compiled
+    # kernel; per-query masking still uses ``SLIDING_WINDOW``.
     WINDOW_SEGMENTS: tl.constexpr = False,
-    WINDOW_SEGM_SPAN: tl.constexpr = 0,
+    window_segm_span: tl.int32 = 0,
     # Per-token-head K/V alignment and offset of V from K (kv_tile_alignment).
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
@@ -465,7 +465,7 @@ def kernel_unified_attention(
         segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
             seq_len,
             NUM_SEGMENTS_PER_SEQ,
-            WINDOW_SEGM_SPAN if WINDOW_SEGM_SPAN > 0 else SLIDING_WINDOW,
+            window_segm_span,
             TILE_SIZE,
             WINDOW_SEGMENTS,
         )
@@ -844,7 +844,7 @@ def kernel_unified_attention(
             )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["window_segm_span"])
 def reduce_segments(
     output_ptr,  # [num_tokens, num_query_heads, head_size]
     segm_output_ptr,
@@ -867,10 +867,10 @@ def reduce_segments(
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
-    # Must match the WINDOW_SEGMENTS / SLIDING_WINDOW the segments were
+    # Must match the WINDOW_SEGMENTS / window_segm_span the segments were
     # produced with (see kernel_unified_attention).
     WINDOW_SEGMENTS: tl.constexpr = False,
-    SLIDING_WINDOW: tl.constexpr = 0,
+    window_segm_span: tl.int32 = 0,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -890,7 +890,7 @@ def reduce_segments(
 
     # number of segments for this particular sequence
     _, _, act_num_segments = split_k_segment_layout(
-        seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+        seq_len, NUM_SEGMENTS_PER_SEQ, window_segm_span, TILE_SIZE, WINDOW_SEGMENTS
     )
 
     # create masks for subsequent loads
@@ -1440,11 +1440,7 @@ def unified_attention(
         and not use_mm_prefix
         and not use_rswa
     )
-    window_segm_span = (
-        sliding_window_val + max_seqlen_q - 1
-        if (window_segments and max_seqlen_q > 1)
-        else 0
-    )
+    window_segm_span = sliding_window_val + max_seqlen_q - 1 if window_segments else 0
 
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
@@ -1565,7 +1561,7 @@ def unified_attention(
         USE_TD_QO=use_td_qo,
         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
         WINDOW_SEGMENTS=window_segments,
-        WINDOW_SEGM_SPAN=window_segm_span,
+        window_segm_span=window_segm_span,
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
@@ -1592,10 +1588,6 @@ def unified_attention(
             BLOCK_Q=BLOCK_Q,
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             WINDOW_SEGMENTS=window_segments,
-            SLIDING_WINDOW=(
-                (window_segm_span if window_segm_span > 0 else sliding_window_val)
-                if window_segments
-                else 0
-            ),
+            window_segm_span=window_segm_span,
             USE_FP8=output_scale is not None,
         )
