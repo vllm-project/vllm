@@ -19,6 +19,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -325,20 +326,20 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate=not self.async_init,
                 registrar=runtime,
             )
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=self.blocks_per_chunk,
+            num_cpu_chunks=self.num_chunks,
+            mmap_region=mmap_region,
+            defer_host_setup=self.async_init,
+            prefault_shard=prefault_shard,
+            pin_pace=self.async_init_pin_pace,
+            runtime=runtime,
+        )
         try:
-            return CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=mmap_region,
-                defer_host_setup=self.async_init,
-                prefault_shard=prefault_shard,
-                pin_pace=self.async_init_pin_pace,
-                runtime=runtime,
-            )
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            if mmap_region is not None:
-                mmap_region.cleanup()
+            endpoint.cleanup()
             raise
 
     @override

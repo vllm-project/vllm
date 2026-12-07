@@ -3122,7 +3122,10 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
         lambda _: lambda mmap_obj, offset, length: populated.append(offset),
     )
     monkeypatch.setattr(
-        tiering_spec_module, "CPUOffloadingWorker", lambda **kw: kw["mmap_region"]
+        tiering_spec_module, "LocalCPUEndpoint", lambda **kw: kw["mmap_region"]
+    )
+    monkeypatch.setattr(
+        tiering_spec_module, "CPUOffloadingWorker", lambda **kw: kw["endpoint"]
     )
     config = make_offloading_config(
         spec_name="TieringOffloadingSpec",

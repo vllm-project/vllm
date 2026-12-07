@@ -2,28 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Platform-independent CPU offloading worker.
 
-Copy planning, transfer queues and local host-memory allocation live here.
-Copies, streams/events and host registration go through the `CopyEngine` and
-`DeviceRuntime` contracts; device selection, synchronization and pinned host
-allocation use `torch` directly.
+Copy planning and transfer queues live here. The rows a transfer addresses and
+the copy mechanisms come from a `CPUEndpoint`; device selection stays behind
+the endpoint's runtime, the endpoint owns pinned host allocation, and
+`shutdown()` synchronizes the device once before releasing the endpoint.
 """
 
-import threading
-import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
 
 from vllm.logger import init_logger
-from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
-    CanonicalKVCaches,
     CanonicalPageMapping,
     DevicePointers,
     LoadStoreSpec,
@@ -31,28 +27,13 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
-from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
-from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
+if TYPE_CHECKING:
+    from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
+
 logger = init_logger(__name__)
-
-
-class TensorRows(NamedTuple):
-    """Where the rows of a 2D int8 KV tensor are: row i starts at
-    `base + i * stride` and holds `size` bytes. Copy plans need nothing
-    more, so they can address memory that this process has not allocated."""
-
-    base: int
-    stride: int
-    size: int
-    num_rows: int
-
-    @classmethod
-    def of(cls, tensor: torch.Tensor) -> "TensorRows":
-        num_rows, size = tensor.shape
-        return cls(tensor.data_ptr(), tensor.stride(0), size, num_rows)
 
 
 def compute_sub_block_ptrs(
@@ -153,114 +134,6 @@ def _canonical_page_ids(
         block_ids[:, np.newaxis] * blocks_per_chunk + np.arange(blocks_per_chunk)
     ).ravel()
     return flat[skip_count : skip_count + count]
-
-
-def _canonical_block_sizes(
-    layer_refs_per_group: list[list[CanonicalKVCacheRef]], num_tensors: int
-) -> list[int]:
-    """Canonical CPU bytes per device block for each tensor, taken from the refs'
-    mappings. Requires every ref to carry a mapping."""
-    canonical_bytes_per_block = [0] * num_tensors
-    for layer_refs in layer_refs_per_group:
-        for ref in layer_refs:
-            assert ref.mapping is not None
-            canonical_bytes_per_block[ref.tensor_idx] = max(
-                canonical_bytes_per_block[ref.tensor_idx],
-                ref.mapping.canonical_page_size_bytes,
-            )
-    assert all(size > 0 for size in canonical_bytes_per_block)
-    return canonical_bytes_per_block
-
-
-# Bound registration size to avoid driver limits on large host allocations.
-MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
-# Amortize per-call overhead with the bytes not registered in each row.
-MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
-
-
-def pin_mmap_region(
-    region: SharedOffloadRegion,
-    worker_slot_only: bool = False,
-    should_stop: Callable[[], bool] | None = None,
-    max_chunk_bytes: int | None = None,
-    pace: float = 0.0,
-) -> None:
-    """Register row-aligned chunks or this worker's slots, rolling back on failure
-    or when should_stop() turns true.
-
-    pace > 0 sleeps that multiple of each registration's duration after it:
-    back-to-back registrations hold a CUDA driver lock that starves other
-    threads' CUDA calls, which stalls serving while this runs in the background.
-    """
-    registrar = region.registrar
-    rank = region.rank
-    base_ptr = region._base.data_ptr()
-    total_size = region.total_size_bytes
-    # Chunks end on block-row boundaries, which are page aligned, so neither the
-    # driver's page rounding nor any single block transfer straddles two
-    # registrations.
-    max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
-    rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
-    chunk_size = rows_per_chunk * region._row_stride
-    ranges: Iterator[tuple[int, int]] = (
-        (offset, min(chunk_size, total_size - offset))
-        for offset in range(0, total_size, chunk_size)
-    )
-    stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
-    min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
-    if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
-        # Round each slot out to pages; the worker's next slot is a page away.
-        ranges = region.iter_worker_slot_ranges()
-    else:
-        reason = (
-            "whole-region layout requested"
-            if not worker_slot_only
-            else "no worker rank"
-            if region.rank is None
-            else f"less than {min_savings} bytes saved per row"
-        )
-        logger.info(
-            "Registering full CPU offload region rank=%s (row=%d, slot=%d bytes): %s",
-            rank,
-            stride,
-            slot,
-            reason,
-        )
-
-    # Register, drain and roll back through the same helper, so a failed
-    # chunk leaves neither a pending error nor a partly pinned region.
-    addresses: list[int] = []
-    registered_bytes = 0
-    for offset, size in ranges:
-        address = base_ptr + offset
-        t0 = time.monotonic()
-        stopped = should_stop is not None and should_stop()
-        if not stopped and registrar.register_host(address, size):
-            addresses.append(address)
-            registered_bytes += size
-            if pace > 0:
-                time.sleep((time.monotonic() - t0) * pace)
-            continue
-        if not stopped:
-            logger.warning(
-                "host_register failed for rank=%d at %.2f of %.2f GB; "
-                "the offload region stays pageable",
-                rank,
-                offset / 1e9,
-                total_size / 1e9,
-            )
-        for registered in reversed(addresses):
-            registrar.unregister_host(registered)
-        return
-
-    region.pinned_addresses.extend(addresses)
-    region.is_pinned = True
-    logger.debug(
-        "Host-registered mmap region rank=%d %.2f GB in %d chunk(s)",
-        rank,
-        registered_bytes / 1e9,
-        len(addresses),
-    )
 
 
 @dataclass(slots=True)
@@ -539,7 +412,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
 
     def __init__(
         self,
-        cpu_tensors: list[torch.Tensor],
+        cpu_rows: list[TensorRows],
         blocks_per_chunk: int,
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
@@ -550,8 +423,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         """Initialize a SingleDirectionOffloadingHandler.
 
         Args:
-            cpu_tensors: list of CPU KV cache tensors.
-                Each of shape (num_cpu_blocks, cpu_page_size_bytes) with dtype int8.
+            cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
+                The caller keeps the memory they address alive.
             blocks_per_chunk: number of device blocks per CPU chunk.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
@@ -561,19 +434,13 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             engine: copy engine for this direction.
 
         """
-        for cpu_tensor in cpu_tensors:
-            assert cpu_tensor.dtype == torch.int8
-            assert cpu_tensor.ndim == 2
-            assert cpu_tensor.device.type == "cpu"
         super().__init__(
-            [TensorRows.of(t) for t in cpu_tensors],
+            cpu_rows,
             blocks_per_chunk,
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
         )
-        # Kept alive while their rows are addressed.
-        self.cpu_tensors = cpu_tensors
         self._engine = engine
 
         # job_id -> transfer
@@ -725,16 +592,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         self._job_transfers.clear()
         self._stream_pool.clear()
         self._buffer_pool.clear()
-        self.cpu_tensors.clear()
         if sync_error is not None:
             raise sync_error
-
-
-# Pre-fault step, so shutdown can stop a deferred setup between steps.
-_PREFAULT_STEP_BYTES = 1 << 30
-# Deferred pinning registers small chunks (never less than one block row or
-# worker slot) to shorten each hold of the CUDA driver lock while serving.
-_DEFERRED_PIN_CHUNK_BYTES = 8 << 20
+        self._engine.close()
 
 
 class CPUOffloadingWorker(OffloadingWorker):
@@ -745,101 +605,21 @@ class CPUOffloadingWorker(OffloadingWorker):
     submit_load API.
     """
 
-    _setup_thread: threading.Thread | None = None
-
-    def __init__(
-        self,
-        kv_caches: CanonicalKVCaches,
-        blocks_per_chunk: int,
-        num_cpu_chunks: int,
-        mmap_region: SharedOffloadRegion | None = None,
-        canonical_layout: bool = False,
-        defer_host_setup: bool = False,
-        prefault_shard: tuple[int, int] | None = None,
-        pin_pace: float = 2.0,
-        runtime: DeviceRuntime | None = None,
-    ):
-        """defer_host_setup leaves pre-faulting and pinning mmap_region to
-        start_deferred_setup(); prefault_shard is then the share this worker
-        pre-faults first, and pin_pace paces its pinning (see pin_mmap_region)."""
-        assert not canonical_layout or mmap_region is not None
-        self._runtime = runtime if runtime is not None else get_device_runtime()
-        # The caller owns mmap_region until this constructor returns. After a
-        # successful construction, the worker is the sole owner and releases
-        # it after both transfer directions have stopped.
-        self._mmap_region = mmap_region
-        pin_memory = PIN_MEMORY
-        self._pin_memory = pin_memory
-        self._worker_slot_only = not canonical_layout
-        self._defer_host_setup = defer_host_setup and mmap_region is not None
-        self._prefault_shard = prefault_shard
-        self._pin_pace = pin_pace
-        self._setup_stop = threading.Event()
-        self._ready = threading.Event()
-        if self._defer_host_setup:
-            self._device = torch.accelerator.current_device_index()
-        else:
-            self._ready.set()
-        logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
-        if mmap_region is not None and pin_memory and not self._defer_host_setup:
-            pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
-        # A deferred region is pinned before is_ready(), or never used.
-        host_memory_is_pinned = pin_memory and (
-            mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
-        )
-
-        canonical_bytes_per_block = (
-            _canonical_block_sizes(kv_caches.group_data_refs, len(kv_caches.tensors))
-            if canonical_layout
-            else None
-        )
-
-        cpu_tensors: list[torch.Tensor] = []
-        for t_idx, kv_cache_tensor in enumerate(kv_caches.tensors):
-            device_page_size_bytes = kv_cache_tensor.page_size_bytes
-            cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
-
-            if canonical_bytes_per_block is not None:
-                assert mmap_region is not None
-                cpu_tensor = mmap_region.create_next_canonical_view(
-                    canonical_bytes_per_block[t_idx] * blocks_per_chunk
-                )
-            elif mmap_region is not None:
-                cpu_tensor = mmap_region.create_next_worker_view(cpu_page_size_bytes)
-            else:
-                t0 = time.monotonic()
-                cpu_tensor = torch.zeros(
-                    (num_cpu_chunks, cpu_page_size_bytes),
-                    dtype=torch.int8,
-                    device="cpu",
-                    pin_memory=pin_memory,
-                )
-                logger.debug(
-                    "torch.zeros pinned tensor %d×%d (%.2f GB): %.3f s",
-                    num_cpu_chunks,
-                    cpu_page_size_bytes,
-                    num_cpu_chunks * cpu_page_size_bytes / 1e9,
-                    time.monotonic() - t0,
-                )
-
-            cpu_tensors.append(cpu_tensor)
-
-        page_sizes = [
-            r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
-        ]
+    def __init__(self, endpoint: "CPUEndpoint"):
+        self._endpoint = endpoint
+        canonical_layout = endpoint.canonical_layout
+        cpu_rows = endpoint.cpu_rows
+        blocks_per_chunk = endpoint.blocks_per_chunk
+        layer_refs = endpoint.layer_refs_per_group
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
             return SingleDirectionOffloadingHandler(
-                cpu_tensors=cpu_tensors,
+                cpu_rows=cpu_rows,
                 blocks_per_chunk=blocks_per_chunk,
-                layer_refs_per_group=kv_caches.group_data_refs,
+                layer_refs_per_group=layer_refs,
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
-                engine=self._runtime.create_copy_engine(
-                    device_to_cpu=device_to_cpu,
-                    host_memory_is_pinned=host_memory_is_pinned,
-                    page_sizes=page_sizes,
-                ),
+                engine=endpoint.create_engine(device_to_cpu),
             )
 
         self._store_handler = make_handler(device_to_cpu=True)
@@ -848,53 +628,10 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._expedited_load_handler = make_handler(device_to_cpu=False)
 
     def start_deferred_setup(self) -> None:
-        if self._defer_host_setup and self._setup_thread is None:
-            self._setup_thread = threading.Thread(
-                target=self._host_setup, name="vllm_offload_host_setup", daemon=True
-            )
-            self._setup_thread.start()
+        self._endpoint.start()
 
     def is_ready(self) -> bool:
-        return self._ready.is_set()
-
-    def _host_setup(self) -> None:
-        region = self._mmap_region
-        assert region is not None
-        t0 = time.monotonic()
-        try:
-            torch.accelerator.set_device_index(self._device)
-            self._runtime.relax_stream_capture()
-            for offset, length in region.prefault_ranges(self._prefault_shard):
-                for start in range(offset, offset + length, _PREFAULT_STEP_BYTES):
-                    if self._setup_stop.is_set():
-                        return
-                    end = min(start + _PREFAULT_STEP_BYTES, offset + length)
-                    region.prefault(start, end - start)
-            t1 = time.monotonic()
-            if self._pin_memory:
-                pin_mmap_region(
-                    region,
-                    worker_slot_only=self._worker_slot_only,
-                    should_stop=self._setup_stop.is_set,
-                    max_chunk_bytes=_DEFERRED_PIN_CHUNK_BYTES,
-                    pace=self._pin_pace,
-                )
-                if not region.is_pinned:
-                    if not self._setup_stop.is_set():
-                        logger.error(
-                            "Pinning the CPU offload region failed; "
-                            "offloading stays off"
-                        )
-                    return
-        except Exception:
-            logger.exception("CPU offload setup failed; offloading stays off")
-            return
-        logger.info(
-            "CPU offload region set up in the background: pre-fault %.1f s, pin %.1f s",
-            t1 - t0,
-            time.monotonic() - t1,
-        )
-        self._ready.set()
+        return self._endpoint.is_ready()
 
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
@@ -928,10 +665,8 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._expedited_load_handler.wait(job_ids)
 
     def shutdown(self) -> None:
-        # The region must outlive the setup thread that touches it.
-        if self._setup_thread is not None:
-            self._setup_stop.set()
-            self._setup_thread.join()
+        # Host setup must finish before the rows it touches are released.
+        self._endpoint.stop()
         handler_failed = False
         fatal: Exception | None = None
         try:
@@ -951,23 +686,21 @@ class CPUOffloadingWorker(OffloadingWorker):
                 if not isinstance(e, RuntimeError):
                     fatal = fatal or e
 
-        if self._mmap_region is not None:
-            if handler_failed:
-                try:
-                    torch.accelerator.synchronize()
-                except Exception:
-                    logger.warning(
-                        "Device sync before mmap cleanup failed; "
-                        "proceeding with cleanup anyway",
-                        exc_info=True,
-                    )
-            if fatal is None:
-                self._mmap_region.cleanup()
-                self._mmap_region = None
+        if handler_failed:
+            try:
+                torch.accelerator.synchronize()
+            except Exception:
+                logger.warning(
+                    "Device sync before CPU offload cleanup failed; "
+                    "proceeding with cleanup anyway",
+                    exc_info=True,
+                )
+        if fatal is None:
+            self._endpoint.cleanup()
 
         if fatal is not None:
             # A mechanism that gave up on a transfer may still touch host
-            # memory, so the region stays mapped and the error is not
+            # memory, so the endpoint stays alive and the error is not
             # swallowed (see `CopyStream`'s error contract).
             logger.error("CPU offload shutdown could not quiesce a transfer")
             raise fatal
