@@ -152,7 +152,7 @@ def _flydsl_prefill_unavailable() -> bool:
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"]
 )
-@pytest.mark.parametrize("in_place", [False, True], ids=["alloc_out", "in_place_out"])
+@pytest.mark.parametrize("in_place", [False, True], ids=["alloc", "in_place"])
 def test_aiter_flydsl_prefill_matches_triton_reference(
     state_dtype: torch.dtype, in_place: bool
 ):
@@ -238,6 +238,17 @@ def test_aiter_flydsl_prefill_matches_triton_reference(
         # Padding past the slice. A store there overwrites the NaN with a
         # bf16 value; the written prefix is checked against the reference.
         assert out_buffer[total_tokens:].isnan().all()
+        alloc_out, alloc_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
+            None,
+            initial_state=initial_state.clone(),
+            aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+                seq_lens, cu_seqlens=cu_seqlens
+            ),
+            **shared,
+        )
+        # Writing in place changes where the output goes, not a single bit.
+        torch.testing.assert_close(flydsl_out, alloc_out, rtol=0, atol=0)
+        torch.testing.assert_close(flydsl_state, alloc_state, rtol=0, atol=0)
     assert flydsl_state.dtype == state_dtype
     torch.testing.assert_close(
         flydsl_out.float(), reference_out.float(), rtol=2e-2, atol=2e-2
