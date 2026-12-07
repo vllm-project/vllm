@@ -428,7 +428,7 @@ class LoRAModelManager:
         raise NotImplementedError(
             "Pinning is not supported in LoRAModelManager. "
             "Use LRUCacheLoRAModelManager for pinning"
-        )  # type: ignore
+        )
 
     def _set_adapter_mapping(self, mapping: LoRAMapping) -> None:
         # Default to the main language model wrapper
@@ -1532,8 +1532,10 @@ class LRUCacheLoRAModelManager(LoRAModelManager):
 
     def pin_adapter(self, lora_id: int) -> bool:
         """Pin a LoRAModel in the manager cache."""
-        self._pin_lora_in_cpu_cache(lora_id)
+        if lora_id not in self._registered_adapters:
+            raise ValueError(f"Pinning failed. LoRA {lora_id} is not registered.")
         self._pin_lora_in_gpu_cache(lora_id)
+        self._pin_lora_in_cpu_cache(lora_id)
         return True
 
     def _pin_lora_in_cpu_cache(self, lora_id: int):

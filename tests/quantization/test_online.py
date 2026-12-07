@@ -5,7 +5,6 @@
 import importlib
 import inspect
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -67,7 +66,6 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16WeightFormat,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-    _ALWAYS_BF16_BOUND,
     Mxfp4MoeBackend,
     _backend_activation_key,
 )
@@ -225,11 +223,6 @@ else:
 
     def on_gfx942() -> bool:
         return False
-
-
-@pytest.fixture(autouse=True)
-def _isolate_aiter_bf16_fp8_moe_bound(monkeypatch):
-    monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "256")
 
 
 # The interleaved AITER kernels have no BF16 activation config for this tiny MoE.
@@ -1006,9 +999,6 @@ def test_online_quantization_configures_prequantized_moe(
     if isinstance(moe, dict):
         assert isinstance(layer._quant_method.requantization_source, Fp8MoEMethod)
         assert layer._quant_method.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
-        assert os.environ["AITER_BF16_FP8_MOE_BOUND"] == (
-            "0" if expected_activation == kMxfp8Dynamic else _ALWAYS_BF16_BOUND
-        )
 
 
 def _pack_e2m1(values: torch.Tensor) -> torch.Tensor:
@@ -1520,6 +1510,7 @@ def test_online_requantized_moe_reload(
         w13_num_shards=2,
         has_bias=False,
         is_act_and_mul=True,
+        activation=MoEActivation.SILU,
         tp_size=1,
         use_mxfp4_w4a4_dsv4=False,
     )

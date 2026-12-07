@@ -170,9 +170,16 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             else:
                 frame_parts = data.split(",")
 
-            frames = np.stack(
-                [_frame_to_hwc(load_frame(frame_data)) for frame_data in frame_parts]
-            )
+            hwc_frames = [
+                _frame_to_hwc(load_frame(frame_data)) for frame_data in frame_parts
+            ]
+            budget = getattr(self.image_io, "decoded_budget", None)
+            if budget is not None and hwc_frames:
+                # np.stack allocates a second copy of every frame while the
+                # per-frame arrays are still live. Charge it before that
+                # allocation so an oversized sequence is refused first.
+                budget.charge(sum(f.nbytes for f in hwc_frames))
+            frames = np.stack(hwc_frames)
             total = int(frames.shape[0])
             fps = float(self.kwargs.get("fps", 1))
 

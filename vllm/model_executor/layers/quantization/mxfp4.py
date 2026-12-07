@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     backend_to_kernel_cls,
@@ -51,10 +52,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
+    move_parameter,
     replace_parameter,
     set_weight_attrs,
 )
-from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -362,6 +363,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
                 _cache_permute_indices=self._cache_permute_indices,
+                activation=self.moe.activation,
             )
         )
 
@@ -437,6 +439,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             gemm1_beta=1.0,
             swiglu_limit=7.0,
             layer=layer,
+            moe_config=self.moe,
         )
 
     def apply(
@@ -519,8 +522,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
-        # Checkpoint-declared activation quantization. Only backends that pick
-        # their activation format from the layer (Humming) consume it.
+        # Activation quantization the checkpoint declares or defaults to, with
+        # any user override applied. Only backends that pick their activation
+        # format from the layer (Humming, AITER w4a16) consume it.
         self.activation_key = activation_key
         # A requantization source only dequantizes its weights.
         self.is_k3_situ_aiter = (
@@ -538,9 +542,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 rocm_aiter_ops.get_fused_moe_situv2_activation(),
             )
         else:
-            self.mxfp4_backend, self.experts_cls = select_deepseek_v4_mxfp4_moe_backend(
-                moe
-            )
+            self.mxfp4_backend, self.experts_cls = self._select_backend()
 
         self.max_capture_size = moe.max_capture_size
 
@@ -550,6 +552,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # Used for triton kernel precision configs
         self.w13_precision_config = None
         self.w2_precision_config = None
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        return select_deepseek_v4_mxfp4_moe_backend(self.moe)
 
     @property
     def supports_eplb(self) -> bool:
@@ -799,16 +806,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         # For TRITON backends, weights are wrapped tensors from triton_kernels
         # that don't support .detach(). Manually assign parameters.
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        uses_triton_weight_format = self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        )
-        if not uses_triton_weight_format:
+        if self.mxfp4_backend not in TRITON_BACKENDS:
             replace_parameter(layer, "w13_weight", w13)
             replace_parameter(layer, "w2_weight", w2)
             replace_parameter(layer, "w13_weight_scale", w13_scale)
@@ -883,15 +881,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w2_bias = getattr(layer, "w2_bias", None)
         swiglu_limit = getattr(layer, "swiglu_limit", None)
 
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        if self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        ):
+        if self.mxfp4_backend in TRITON_BACKENDS:
             # TRITON backends free w13/w2_weight_scale after swizzling; the
             # swizzled scales live inside the precision configs instead.
             assert self.w13_precision_config is not None
@@ -922,6 +912,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w2_bias=w2_bias,
             swiglu_limit=swiglu_limit,
             layer=layer,
+            moe_config=self.moe,
+            activation_key=self.activation_key,
         )
 
     def apply(
@@ -975,3 +967,42 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             input_ids=input_ids,
             hash_indices_table=layer.hash_indices_table,
         )
+
+
+class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
+    """MXFP4 MoE checkpoints using `weight_packed` parameter names."""
+
+    # Processed weights no longer match the registered checkpoint names.
+    supports_pre_processed_weights = False
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        return select_mxfp4_moe_backend(self.moe, activation_key=self.activation_key)
+
+    @property
+    def supports_eplb(self) -> bool:
+        return self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
+
+    def create_weights(self, layer: RoutedExperts, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        for name in ("w13_weight", "w2_weight"):
+            param = getattr(layer, name)
+            delattr(layer, name)
+            layer.register_parameter(f"{name}_packed", param)
+
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        return dequantize_mxfp4_moe_weights(
+            layer.w13_weight_packed,
+            layer.w13_weight_scale,
+            layer.w2_weight_packed,
+            layer.w2_weight_scale,
+            out_dtype=layer.orig_dtype,
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        for name in ("w13_weight", "w2_weight"):
+            move_parameter(layer, f"{name}_packed", name)
+        super().process_weights_after_loading(layer)
