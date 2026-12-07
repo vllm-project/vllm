@@ -396,9 +396,13 @@ def test_checkpoint_support_names_the_refusing_option(monkeypatch, caplog, optio
 
     connector_cls = mooncake_store_connector.MooncakeStoreConnector
     assert connector_cls.supports_checkpoint(vllm_config) is (option is None)
-    assert (option is not None) == any(
-        option in record.getMessage() for record in caplog.records
-    )
+    refusals = [
+        record.getMessage()
+        for record in caplog.records
+        if "process checkpoints do not support" in record.getMessage()
+    ]
+    expected = f"MooncakeStoreConnector process checkpoints do not support {option}"
+    assert refusals == ([] if option is None else [expected])
 
 
 def test_get_transfer_results_delegates_to_store_worker():
