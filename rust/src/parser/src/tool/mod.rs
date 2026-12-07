@@ -302,7 +302,7 @@ pub trait ToolParser: Send {
 
 /// The tool choice with an optional call made obligatory, or `None` when the
 /// choice forbids or already obliges a call.
-fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
+pub(crate) fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
     let mut required = tool_choice.clone();
     match &mut required {
         ToolChoice::Value(value @ ToolChoiceValue::Auto) => *value = ToolChoiceValue::Required,
