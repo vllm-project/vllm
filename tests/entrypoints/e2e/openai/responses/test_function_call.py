@@ -171,14 +171,35 @@ async def test_max_tokens_with_tool_choice_required(
 
 @pytest.mark.skip_rust_frontend("does not support custom tools")
 @pytest.mark.asyncio
-async def test_truncated_custom_tool_input_streaming(client: openai.AsyncOpenAI):
-    payload = "abc"
+@pytest.mark.parametrize(
+    ("tool_call_parser", "call_prefix", "call_suffix"),
+    [
+        pytest.param(
+            "hermes",
+            '<tool_call>\n{"name":"echo","arguments":',
+            "}</tool_call>",
+            id="hermes",
+        ),
+        pytest.param(
+            "kimi_k2",
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.echo:0\n"
+            "<|tool_call_argument_begin|>",
+            "<|tool_call_end|><|tool_calls_section_end|>",
+            id="kimi_k2",
+        ),
+    ],
+    scope="module",
+)
+async def test_truncated_custom_tool_input_streaming(
+    client: openai.AsyncOpenAI, call_prefix: str, call_suffix: str
+):
+    payload = "pwd"
     tokenizer = get_tokenizer(MODEL_NAME)
     prefix_ids = tokenizer.encode(
-        '<tool_call>\n{"name":"echo","arguments":{"input":"' + payload,
+        call_prefix + '{"input": "' + payload,
         add_special_tokens=False,
     )
-    suffix_ids = tokenizer.encode('def"}}</tool_call>', add_special_tokens=False)
+    suffix_ids = tokenizer.encode('def"}' + call_suffix, add_special_tokens=False)
     # force the exact token sequence so the budget always cuts inside the string
     tag = json.dumps(
         {
