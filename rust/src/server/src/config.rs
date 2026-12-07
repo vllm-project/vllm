@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
-    ToolStrictLevel,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
+    RendererSelection, ToolStrictLevel,
 };
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -505,8 +505,8 @@ pub struct EngineCoreConfig {
 
 impl ServerConfig {
     /// Validate frontend configuration that can be checked before engine
-    /// startup.
-    pub fn validate(&self) -> Result<()> {
+    /// startup, resolving names against `registry`.
+    pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
         if self.api_server_options.log_outputs.logs_complete()
             && !self.api_server_options.enable_log_requests
         {
@@ -521,7 +521,8 @@ impl ServerConfig {
                  does not log request bodies; only DEBUG is supported with --enable-log-requests"
             );
         }
-        vllm_chat::validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
+        registry.validate_renderer_selection(&self.renderer)?;
+        registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if matches!(
             self.tool_strict_level,
             Some(ToolStrictLevel::Function | ToolStrictLevel::Parameter)
