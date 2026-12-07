@@ -24,6 +24,7 @@ def _quantize_checkpoint(
 ):
     batch, row = tl.program_id(0).to(tl.int64), tl.program_id(1)
     dst = tl.load(destinations + batch).to(tl.int64)
+    # Skip padded (-1) and null-block (0) destinations.
     if dst <= 0:
         return
     src = tl.load(sources + batch).to(tl.int64) if HAS_SOURCES else batch
