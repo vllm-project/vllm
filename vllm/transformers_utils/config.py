@@ -16,6 +16,7 @@ import transformers
 import transformers.configuration_utils as hf_configuration_utils
 from huggingface_hub import constants
 from huggingface_hub.utils import HFValidationError, validate_repo_id
+from packaging.version import Version
 from safetensors.torch import _TYPES as _SAFETENSORS_TO_TORCH_DTYPE
 from transformers import GenerationConfig, PreTrainedConfig
 from transformers.configuration_utils import ALLOWED_LAYER_TYPES
@@ -250,6 +251,13 @@ _SPECULATIVE_DECODING_CONFIGS: set[str] = {"eagle", "speculators"}
 _ARCHITECTURE_TO_MODEL_TYPE: dict[str, str] = {
     "LongcatFlashForCausalLM": "longcat_flash",
     "LongcatFlashNgramForCausalLM": "longcat_flash",
+}
+
+# Model types whose config class was added to Transformers after its minimum version
+_MIN_TRANSFORMERS_VERSION: dict[str, str] = {
+    "param2moe": "5.25.0",
+    "sarvam_mla": "5.24.0",
+    "sarvam_moe": "5.24.0",
 }
 
 # Checkpoints whose served model is nested in `thinker_config`
@@ -553,6 +561,13 @@ class HFConfigParser(ConfigParserBase):
                     **kwargs,
                 )
             except ValueError as e:
+                min_version = _MIN_TRANSFORMERS_VERSION.get(model_type, "0")
+                if Version(transformers.__version__) < Version(min_version):
+                    raise RuntimeError(
+                        f"Model type `{model_type}` requires "
+                        f"`transformers>={min_version}`, but "
+                        f"{transformers.__version__} is installed."
+                    ) from e
                 if (
                     not trust_remote_code
                     and "requires you to execute the configuration file" in str(e)
