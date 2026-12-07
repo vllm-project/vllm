@@ -19,7 +19,7 @@ dims 2560 (`configs/docker/profiles/embeddings-qwen3-4b-awq-po2026.yml`, en-têt
 
 | # | Source | Cible dans `myia_vllm` | État mesuré | Action |
 |---|---|---|---|---|
-| 1 | `C:\Production\Embeddings\docker-compose.qwen3-4b-awq.yml` (7 342 o) | `configs/docker/profiles/embeddings-qwen3-4b-awq-po2026.yml` (11 039 o) | la cible existe et porte le commentaire de contrat ; **parité service à vérifier champ par champ** (image, command, healthcheck, réseau sidecar) | P2 : diff sémantique, porter tout champ manquant |
+| 1 | `C:\Production\Embeddings\docker-compose.qwen3-4b-awq.yml` (7 342 o) | `configs/docker/profiles/embeddings-qwen3-4b-awq-po2026.yml` (12 081 o) | **P2 mesuré le 07/12** (feuilles YAML comparées : 42 dans la source, 30 dans la cible) : toutes les autres feuilles du serveur sont identiques (image, healthcheck, ports, volumes, montures). La cible est en avance : `--api-key` n'est plus sur la ligne de commande (la clé vient de l'environnement, donc plus lisible dans `Cmd`), `+ --disable-log-stats`, `+ CUDA_DEVICE_ORDER=PCI_BUS_ID`, GPU épinglée par `device_ids` au lieu de `count: all`, `+ mem_limit` / `memswap_limit` 8g et `pids_limit` 512. Deux feuilles de la source ne sont pas portées : `PATH` (celui de l'image s'applique) et le **service `qdrant-local`** avec son volume — voir ci-dessous | **clos côté fork (07/12)** : rien à porter ; le Qdrant local est un point de décision, pas un champ |
 | 2 | `scripts\embedding-proxy-logger.py` (5 417 o) | `scripts/embedding-proxy-logger.py` (7 669 o) | **la cible est EN AVANCE** : ajoute `TCPConnector` et la reprise sur `ServerDisconnectedError` ; le fix wedge du 06/10 est des deux côtés | P2 : adopter la version du fork sur le dépôt prod au prochain recreate du sidecar |
 | 3 | `scripts\gpu-thermal-governor.ps1` (4 454 o) | `scripts/gpu-thermal-governor.ps1` (4 802 o) | écart = **3 lignes de commentaire** (hôte-dépendance po-2026/po-2023) | clos : le fork est la référence |
 | 4 | `.claude\skills\surveillance-embeddings\SKILL.md` (11 450 o) | `.claude/skills/surveillance-embeddings/SKILL.md` (10 130 o) | **divergence 109/107 lignes** : la copie prod est la vigie historique 12 h, la copie fork est la spec du siège | P1 : garder la spec du fork, vérifier que la copie prod n'a rien d'unique, puis la remplacer par un pointeur |
@@ -49,6 +49,16 @@ après passage du balayage de secrets.
 service (empreinte `2f8fb08673e9`) rend 200 — et elle n'est dans aucun fichier suivi des
 dépôts `Embeddings`, `vllm`, `roo-extensions`. La copie dans le fork ne la porte pas ; toute
 archive copiée doit être nettoyée avant.
+
+**Le Qdrant local de po-2026 (mesuré le 07/12, pendant le diff de la ligne 1).** La source porte un
+second service, `qdrant-local` (`qdrant/qdrant:latest`, port 6333, volume `qdrant_storage`) ; le
+profil du fork ne le porte pas. Ce n'est pas un vestige jamais servi : le conteneur `qdrant_local`
+existe sur po-2026, créé il y a trois mois, **arrêté (code 143) depuis douze jours**, et son volume
+`embeddings_qdrant_storage` pèse **1,394 Go** (`docker system df -v`, 07/12 16:1xZ). Ni son contenu
+ni ses consommateurs ne sont identifiés. Décisions prises : **rien n'est porté** (le profil du fork
+démarrera le serveur seul) et **rien n'est supprimé**. Point ouvert, à trancher avec le secours à
+froid : si le secours repart depuis le profil du fork, il n'a pas de Qdrant local ; s'il repart
+depuis le compose du dépôt d'exécution, il l'a.
 
 ## Méthode (règle de consolidation)
 
