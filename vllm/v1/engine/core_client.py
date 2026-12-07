@@ -433,7 +433,7 @@ class InprocClient(EngineCoreClient):
         self.engine_core.post_step(model_executed=model_executed)
         # Read by LLMEngine.step() to keep the DP ranks' collectives aligned.
         self.last_step_model_executed = model_executed
-        output = outputs and outputs.get(0) or EngineCoreOutputs()
+        output = (outputs.get(0) if outputs else None) or EngineCoreOutputs()
         output.lora_load_event = self.engine_core.take_pending_lora_load_event()
         return output
 
