@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import functools
 import itertools
 import json
 import logging
 import math
 import queue
+import socket
 import sys
 import threading
+import time
 import types
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
@@ -63,6 +67,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
+    MooncakeStorePromMetrics,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
@@ -6275,6 +6280,183 @@ def test_failed_store_call_raises_and_retry_converges(op: str):
     worker.store.fail = None
     step()
     assert worker.store.registered == (device if op == "register" else {})
+
+
+class _FakeConnectingStore(_FakeRegistrationStore):
+    """Also connects and closes; setup fails while `reachable` is False."""
+
+    def __init__(self):
+        super().__init__()
+        self.hostname: str | None = None
+        self.reachable = True
+
+    def setup(self, local_hostname: str, *args, **kwargs) -> int:
+        if not self.reachable:
+            return -1
+        self.hostname = local_hostname
+        return 0
+
+    def close(self) -> int:
+        self.hostname = None
+        self.registered.clear()
+        return 0
+
+
+def _checkpointed_worker(monkeypatch, other_ranks_connect: bool = True):
+    """A worker that registered its KV cache with a connected fake store, then
+    released it and closed the store for a process checkpoint."""
+    monkeypatch.setattr(worker, "get_ip", lambda: "10.0.0.8")
+    monkeypatch.setattr(
+        worker,
+        "_all_ranks_connected",
+        lambda connected: connected and other_ranks_connect,
+    )
+    monkeypatch.setattr(worker, "_probe_master", lambda address: None)
+    store_worker = _make_bare_worker(num_gpu_blocks=2)
+    store_worker.token_dbs[0].store_layout = MagicMock()
+    store_worker.store = _FakeConnectingStore()
+    store_worker._store_config = _make_config()
+    caches = {n: torch.zeros(2, 4) for n in ("layer0", "__cross_layer__")}
+    _register_with_mocked_threads(store_worker, caches)
+    device = {c.data_ptr(): c.nbytes for c in caches.values()}
+    assert store_worker.store.registered == device
+    store_worker.unregister_kv_caches()  # the engine releases the KV cache
+    store_worker.checkpoint_prepare()
+    return store_worker, device
+
+
+@pytest.mark.cpu_test
+def test_restore_reconnects_from_the_current_address(monkeypatch):
+    store_worker, device = _checkpointed_worker(monkeypatch)
+    for ip in ("10.0.0.8", "10.0.0.9"):
+        assert store_worker.store.hostname is None
+        assert _lookup(store_worker, 32, _hashes(b"a", b"b")).hit_length == 0
+        monkeypatch.setattr(worker, "get_ip", lambda ip=ip: ip)
+        store_worker.checkpoint_restore()
+        store_worker.restore_kv_caches()  # the engine wakes the KV cache
+        assert store_worker.store.hostname == ip
+        assert store_worker.store.registered == device
+        store_worker.unregister_kv_caches()
+        store_worker.checkpoint_prepare()
+
+
+@pytest.mark.cpu_test
+def test_restore_without_store_serves_without_it(monkeypatch):
+    store_worker, device = _checkpointed_worker(monkeypatch)
+    store_worker.store.reachable = False
+    store_worker.checkpoint_restore()
+    store_worker.restore_kv_caches()
+    assert store_worker.store.registered == {}
+    assert _lookup(store_worker, 32, _hashes(b"a", b"b")).hit_length == 0
+
+    # The next checkpoint cycle connects again.
+    store_worker.unregister_kv_caches()
+    store_worker.checkpoint_prepare()
+    store_worker.store.reachable = True
+    store_worker.checkpoint_restore()
+    store_worker.restore_kv_caches()
+    assert store_worker.store.registered == device
+
+
+def _agree_on_connection(rank: int, init_file: str, results) -> None:
+    """Run _all_ranks_connected on one of two gloo ranks; rank 1 fails."""
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2
+    )
+    group = SimpleNamespace(cpu_group=torch.distributed.group.WORLD)
+    for name in ("get_tp_group", "get_pcp_group", "get_pp_group"):
+        setattr(worker, name, lambda: group)
+    results.put((rank, worker._all_ranks_connected(rank == 0)))
+    torch.distributed.destroy_process_group()
+
+
+@pytest.mark.cpu_test
+def test_ranks_agree_on_the_connection(tmp_path):
+    results = torch.multiprocessing.get_context("spawn").SimpleQueue()
+    torch.multiprocessing.spawn(
+        _agree_on_connection, args=(str(tmp_path / "init"), results), nprocs=2
+    )
+    assert sorted(results.get() for _ in range(2)) == [(0, False), (1, False)]
+
+
+@pytest.mark.cpu_test
+def test_probe_master_bounds_an_unreachable_master():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        worker._probe_master(f"127.0.0.1:{port}")
+    with pytest.raises(ConnectionRefusedError):
+        worker._probe_master(f"127.0.0.1:{port}")
+    start = time.monotonic()
+    with pytest.raises(OSError):
+        # TEST-NET-1 is never routed: a silent master.
+        worker._probe_master("192.0.2.1:50051", timeout_s=0.5)
+    assert time.monotonic() - start < 2
+    worker._probe_master("etcd://10.0.0.7:2379")
+
+
+@pytest.mark.cpu_test
+def test_restore_skips_setup_when_the_master_refuses(monkeypatch):
+    store_worker, _ = _checkpointed_worker(monkeypatch)
+
+    def refuse(address: str) -> None:
+        raise ConnectionRefusedError(address)
+
+    monkeypatch.setattr(worker, "_probe_master", refuse)
+    store_worker.checkpoint_restore()
+    assert store_worker.store.hostname is None
+    assert _lookup(store_worker, 32, _hashes(b"a", b"b")).hit_length == 0
+
+
+@pytest.mark.cpu_test
+def test_a_rank_without_store_disconnects_the_engine(monkeypatch):
+    store_worker, _ = _checkpointed_worker(monkeypatch, other_ranks_connect=False)
+    store_worker.checkpoint_restore()
+    store_worker.restore_kv_caches()
+    assert store_worker.store.hostname is None
+    assert store_worker.store.registered == {}
+    assert _lookup(store_worker, 32, _hashes(b"a", b"b")).hit_length == 0
+
+    # Saves report back without reaching the store.
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    request = SimpleNamespace(can_save=True)
+    meta.add_request(request)
+    store_worker.wait_for_save(meta)
+    send_thread = store_worker.kv_send_thread
+    send_thread.finish_store_job.assert_called_once_with(request)
+    send_thread.add_request.assert_not_called()
+
+
+@pytest.mark.cpu_test
+def test_connected_gauge_follows_each_restore(monkeypatch):
+    store_worker, _ = _checkpointed_worker(monkeypatch)
+    registry = CollectorRegistry()
+    prom = MooncakeStorePromMetrics(
+        SimpleNamespace(kv_transfer_config=SimpleNamespace()),
+        {
+            cls: functools.partial(cls, registry=registry)
+            for cls in (Gauge, Counter, Histogram)
+        },
+        ["engine"],
+        {0: ["0"]},
+    )
+
+    def connected() -> float | None:
+        return registry.get_sample_value(
+            "vllm:mooncake_store_connected", {"engine": "0"}
+        )
+
+    assert connected() == 1
+    for reachable in (False, True):
+        store_worker.store.reachable = reachable
+        store_worker.checkpoint_restore()
+        stats = store_worker.get_kv_connector_stats()
+        assert stats is not None
+        prom.observe(stats.data)
+        assert connected() == int(reachable)
+        store_worker.unregister_kv_caches()
+        store_worker.checkpoint_prepare()
 
 
 # ---------------------------------------------------------------------------

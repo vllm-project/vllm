@@ -367,6 +367,8 @@ def test_worker_methods_delegate_to_store_worker():
     connector.wait_for_save()
     result = connector.get_finished(finished_req_ids)
     invalid_block_ids = connector.get_block_ids_with_load_errors()
+    connector.checkpoint_prepare()
+    connector.checkpoint_restore()
 
     worker.register_kv_caches.assert_called_once_with(kv_caches)
     worker.start_load_kv.assert_called_once_with(metadata)
@@ -375,6 +377,28 @@ def test_worker_methods_delegate_to_store_worker():
     assert result == ({"req-1"}, {"req-2"})
     worker.get_block_ids_with_load_errors.assert_called_once_with()
     assert invalid_block_ids == {3, 4}
+    worker.checkpoint_prepare.assert_called_once_with()
+    worker.checkpoint_restore.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "option",
+    [None, "reuse_pd_transfer_engine", "hisparse", "MOONCAKE_REQUESTER_LOCAL_HOSTNAME"],
+)
+def test_checkpoint_support_names_the_refusing_option(monkeypatch, caplog, option):
+    vllm_config = _make_vllm_config()
+    if option == "reuse_pd_transfer_engine":
+        vllm_config.kv_transfer_config.kv_connector_extra_config[option] = True
+    elif option == "hisparse":
+        vllm_config.attention_config.hisparse_config = SimpleNamespace()
+    elif option is not None:
+        monkeypatch.setenv(option, "10.0.0.7")
+
+    connector_cls = mooncake_store_connector.MooncakeStoreConnector
+    assert connector_cls.supports_checkpoint(vllm_config) is (option is None)
+    assert (option is not None) == any(
+        option in record.getMessage() for record in caplog.records
+    )
 
 
 def test_get_transfer_results_delegates_to_store_worker():

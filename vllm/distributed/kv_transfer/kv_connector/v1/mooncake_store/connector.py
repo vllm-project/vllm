@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_events import (
@@ -42,6 +43,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig
 from vllm.forward_context import ForwardContext
+from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -50,10 +52,13 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from . import rdma_utils
 from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .worker import MooncakeStoreWorker
+
+logger = init_logger(__name__)
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -158,6 +163,36 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return True
 
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: VllmConfig) -> bool:
+        assert vllm_config.kv_transfer_config is not None
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        hostname = envs.MOONCAKE_REQUESTER_LOCAL_HOSTNAME
+        unsupported = [
+            name
+            for name, is_set in (
+                # The transfer engine belongs to MooncakeConnector.
+                (
+                    "reuse_pd_transfer_engine",
+                    extra_config.get("reuse_pd_transfer_engine") is True,
+                ),
+                # Host KV regions are not registered again at restore.
+                ("hisparse", vllm_config.attention_config.hisparse_config is not None),
+                # A restored process advertises its current address.
+                (
+                    "MOONCAKE_REQUESTER_LOCAL_HOSTNAME",
+                    rdma_utils.normalize_string_override(hostname) is not None,
+                ),
+            )
+            if is_set
+        ]
+        if unsupported:
+            logger.warning(
+                "MooncakeStoreConnector process checkpoints do not support %s",
+                ", ".join(unsupported),
+            )
+        return not unsupported
+
     @staticmethod
     def _validate_kv_cache_config(
         vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
@@ -244,6 +279,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def __del__(self):
         self.shutdown()
+
+    def checkpoint_prepare(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_restore()
 
     # ============================================================
     # Scheduler-side methods

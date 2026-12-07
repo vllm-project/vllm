@@ -381,6 +381,24 @@ Set `tenant_id` in the Mooncake JSON config when different vLLM deployments shou
 
 Strict isolation requires a Mooncake master started with `--enable_multi_tenants=true` and a tenant quota policy that registers each tenant. Non-default `tenant_id` also requires a Mooncake version whose `MooncakeDistributedStore.setup()` accepts the `tenant_id` parameter. In `standalone-store` mode, start the external `mooncake_client` with the matching tenant id because that process owns the real store client.
 
+### Process Checkpoints
+
+The connector supports the [Process Checkpoint APIs](../serving/online_serving/README.md#process-checkpoint-apis).
+`/checkpoint/prepare` closes the store client: its transfer engine, RDMA
+registrations and master session, and any segment it mounted. Keys in other
+segments stay readable. `/checkpoint/restore` connects again from the restored
+process's address and registers the KV cache when it wakes. Because Mooncake
+retries an unreachable master for minutes, restore first opens a TCP
+connection to a `host:port` master and gives up after 2 seconds.
+
+If any rank cannot reach the store at restore, every rank serves without it:
+lookups find nothing, saves skip the store, and `vllm:mooncake_store_connected`
+drops to 0. The engine connects again only at its next restore, so a serving
+process needs a restart to use the store again.
+
+Checkpoints are refused with `reuse_pd_transfer_engine`, hisparse, or
+`MOONCAKE_REQUESTER_LOCAL_HOSTNAME` set; the refusal names the option.
+
 ## Environment Variables
 
 | Variable | Description | Default |

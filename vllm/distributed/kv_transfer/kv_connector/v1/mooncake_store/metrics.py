@@ -154,6 +154,15 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
             documentation="Number of Mooncake store keys that failed in operations.",
             labelnames=metric_labelnames,
         )
+        self._gauge_connected = self._gauge_cls(
+            name="vllm:mooncake_store_connected",
+            documentation="1 while every worker's Mooncake store client is "
+            "connected, 0 after a failed reconnect at checkpoint restore.",
+            labelnames=labelnames,
+        )
+        # A worker connects at startup or fails to start.
+        for label_values in per_engine_labelvalues.values():
+            self._gauge_connected.labels(*label_values).set(1)
 
     def _get_metrics(
         self,
@@ -176,6 +185,11 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
     def observe(self, transfer_stats_data: dict[str, Any] | None, engine_idx: int = 0):
         if not transfer_stats_data:
             return
+        if connects := transfer_stats_data.get("connect"):
+            connected = all(record["status"] == "ok" for record in connects)
+            self._gauge_connected.labels(*self.per_engine_labelvalues[engine_idx]).set(
+                int(connected)
+            )
         for operation, records in transfer_stats_data.items():
             assert isinstance(records, list)
             for record in records:
