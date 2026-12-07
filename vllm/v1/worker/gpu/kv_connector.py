@@ -58,6 +58,10 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
 class KVConnector:
     """KVConnector interface used by GPUModelRunner."""
 
+    # Whether the connector may access a step's blocks without further GPU sync
+    # once the scheduler has that step's output.
+    requires_step_completion: bool = False
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -116,6 +120,11 @@ class ActiveKVConnector(KVConnector):
 
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._disabled = False
+        # Either to send them (delivery), or to load into them once freed.
+        self.requires_step_completion = (
+            self.kv_connector.requires_kv_delivery
+            or self.kv_connector.has_unordered_loads
+        )
 
         # A KV producer reports each new request's M-RoPE position delta so the
         # scheduler can pass it on to the decode instance.
