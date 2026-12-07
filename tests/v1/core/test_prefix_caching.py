@@ -7447,11 +7447,14 @@ def test_mamba_deprioritize_superseded_state():
     pool.get_new_blocks(num_uncached)
     assert pool.get_cached_block(turn1.block_hashes[1], [1, 2]) is not None
 
-    # The first 2 cached evictions take turn1's superseded states across both
-    # Mamba groups while keeping turn2's fallback and older's prefix intact.
-    pool.get_new_blocks(2)
+    # The first 4 cached evictions take turn1's state and turn2's superseded
+    # intermediate state (64) across both Mamba groups while keeping turn2's
+    # fallback (80) and older's prefix intact.
+    pool.get_new_blocks(4)
     assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
     assert pool.get_cached_block(turn1.block_hashes[1], [2]) is None
+    assert pool.get_cached_block(turn2.block_hashes[3], [1]) is None
+    assert pool.get_cached_block(turn2.block_hashes[3], [2]) is None
     assert pool.get_cached_block(turn2.block_hashes[4], [1, 2]) is not None
     assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2]) is not None
 
@@ -7600,7 +7603,8 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     assert a_block is not None and older_block is not None
     assert free_blocks.index(a_block[0]) > free_blocks.index(older_block[0])
 
-    # Advancing branch_d -> f (linear chain b -> d -> f) deprioritizes b.
+    # Advancing branch_d -> f (linear chain b -> d -> f) deprioritizes b
+    # (alongside earlier superseded intermediate states from b and c).
     branch_f = make_request(
         "f", [1] * 40 + [2] * 40 + [4] * 40 + [6] * 40, block_size, sha256
     )
@@ -7608,9 +7612,10 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     num_uncached = sum(
         b.block_hash is None for b in pool.free_block_queue.get_all_free_blocks()
     )
-    pool.get_new_blocks(num_uncached + 1)
+    pool.get_new_blocks(num_uncached + 3)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+    assert pool.get_cached_block(older.block_hashes[1], [1]) is not None
 
 
 def _run_mamba_finished_request_with_decode(
@@ -7888,11 +7893,60 @@ def test_mamba_deprioritize_checkpoint_metadata_is_linear():
             )
             == 0
         )
-        groups = {id(g): g for _, g in mamba_manager._tips.values() if g is not None}
-        assert sum(len(g) for g in groups.values()) <= len(mamba_manager._tips)
-        assert {h for g in groups.values() for h in g} == {
-            h for h, (_, g) in mamba_manager._tips.items() if g is not None
-        }
-    assert len(mamba_manager._tips) <= manager.block_pool.num_gpu_blocks
+        for node in mamba_manager._state_nodes.values():
+            if node.parent is not None:
+                assert node.parent.block_hash in mamba_manager._state_nodes
+                assert node in node.parent.children
+            for child in node.children:
+                assert child.block_hash in mamba_manager._state_nodes
+                assert child.parent is node
+    assert len(mamba_manager._state_nodes) <= manager.block_pool.num_gpu_blocks
     assert manager.reset_prefix_cache()
-    assert not mamba_manager._tips
+    assert not mamba_manager._state_nodes
+
+
+def test_mamba_deprioritize_respects_num_retained_states():
+    """`MambaManager.num_retained_states` (k) controls how many recent states
+    in `[P1, D1, P2, D2, ...]` stay in normal LRU before deprioritization."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 80, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    mamba_manager = manager.coordinator.single_type_managers[1]
+    assert isinstance(mamba_manager, MambaManager)
+    mamba_manager.num_retained_states = 3
+
+    older = make_request("o", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
+
+    # Turn 1 caches [P1@32, D1@48] (2 states <= k=3).
+    t1_prompt = [1] * 40
+    t1_out = [101] * 12
+    t1 = make_request("t1", t1_prompt, block_size, sha256)
+    assert _run_mamba_finished_request_with_decode(manager, t1, [32, 40], t1_out) == 0
+
+    # Turn 2 hits D1@48 and caches [P2@80, D2@96] -> chain [P1, D1, P2, D2].
+    # With k=3, [D1, P2, D2] stay in normal LRU and only P1@32 is deprioritized.
+    t2_prompt = t1_prompt + t1_out + [2] * 36
+    t2_out = [202] * 12
+    t2 = make_request("t2", t2_prompt, block_size, sha256)
+    assert _run_mamba_finished_request_with_decode(manager, t2, [80, 88], t2_out) == 48
+
+    pool = manager.block_pool
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    older_block = pool.get_cached_block(older.block_hashes[1], [1])
+    assert older_block is not None
+    older_idx = free_blocks.index(older_block[0])
+
+    stale_p1 = pool.get_cached_block(t2.block_hashes[1], [1])
+    assert stale_p1 is not None
+    assert free_blocks.index(stale_p1[0]) < older_idx
+
+    for live_idx in (2, 4, 5):  # D1@48, P2@80, D2@96
+        live = pool.get_cached_block(t2.block_hashes[live_idx], [1])
+        assert live is not None
+        assert free_blocks.index(live[0]) > older_idx

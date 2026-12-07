@@ -101,11 +101,11 @@ def test_mamba_sibling_branch_keeps_decode_fallback(vllm_runner, monkeypatch):
             )[0]
 
         assert generate([999] * (B + B // 2)).num_cached_tokens == 0
-        older_hash = next(iter(mamba._tips))
-        previous = set(mamba._tips)
+        older_hash = next(iter(mamba._state_nodes))
+        previous = set(mamba._state_nodes)
         prompt = [1000] * (B + B // 2)
         root = generate(prompt, B // 2 + 16)
-        root_tips = set(mamba._tips) - previous
+        root_tips = set(mamba._state_nodes) - previous
         decode_hashes = [
             h
             for h in root_tips
