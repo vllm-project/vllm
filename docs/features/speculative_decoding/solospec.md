@@ -46,10 +46,13 @@ token that the sampler produced; it has no KV yet. Each decode step:
   Verification routes each token as the target does.
 
 The module docstring of `vllm/v1/worker/gpu/spec_decode/solospec/speculator.py`
-maps these steps to the code. The Nemotron-H draft pass is in
-`vllm/models/nemotron_h/`: with SoloSpec, the model builds Mamba mixers and an
-attention backend for the draft pass, and its draft model adds the adapter's
-low-rank product `(x Aᵀ) Bᵀ` to each adapted layer. Nothing in the target
+maps these steps to the code. `lora.py` in the same folder loads the adapter
+and adds its low-rank product `(x Aᵀ) Bᵀ` to each adapted linear layer. The
+draft model runs copies of the target's decoder layers that share the
+target's weights and forward, with the adapted linear layers wrapped. The
+Nemotron-H draft pass is in `vllm/models/nemotron_h/`: its draft model names
+the layers that an adapter can adapt. `MambaMixer2` runs the read-only pass when
+the layer's metadata sets `read_only_state_indices_d`. Nothing in the target
 changes at run time, and verification runs the target's own layers.
 
 ## Usage
@@ -67,7 +70,7 @@ vllm serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
 - `adapter_path` is the only option: a local folder or a Hugging Face Hub id
   (see [Adapter folder](#adapter-folder)).
 - Set `num_speculative_tokens` to at most the adapter's trained block size
-  minus one.
+  minus one. With `block_size` in `solospec_config.json`, SoloSpec checks it.
 - SoloSpec applies the adapter in the draft pass only, so `--enable-lora` is
   not needed. The adapter's factors, in the model dtype, are the only weights
   that SoloSpec adds (`2 × rank × (inputs + outputs)` bytes for each adapted
@@ -91,35 +94,36 @@ every unmet one in one error:
   state from its checkpoint and ring, and only with a BF16 model.
 - No request LoRA adapters (`--enable-lora`): the draft adapter is trained for
   the unchanged target.
-- The FlashInfer attention backend (the default).
+- The FlashInfer attention backend (`--attention-backend FLASHINFER` where it
+  is not the default).
+- No NVFP4 KV cache, except on SM12x: FlashInfer runs a non-causal draft
+  block on it with XQA only.
 - No KV transfer connector: the draft pass runs the attention layers again.
 - No prefetch weight offloading (`offload_backend` `prefetch`, or
   `offload_group_size` > 0 with `auto`): the adapter factors would stay on the
   CPU.
-- In `solospec_config.json`: `mask_token_id` below the vocabulary size.
+- CPU weight offloading (`cpu_offload_gb` > 0) only through UVA: UVA must be
+  available and `VLLM_WEIGHT_OFFLOADING_DISABLE_UVA` unset. Without UVA, the
+  offloaded weights move to the GPU in the forward of the target's layers,
+  which the draft pass does not call.
+- In `solospec_config.json`: `mask_token_id` below the vocabulary size, and
+  `num_speculative_tokens` below `block_size` when it is set.
 
 SoloSpec does not support adaptive verification.
 
-With CUDA graphs, the decode mode must be `FULL`, and the attention backend
-must capture the draft block in a FULL graph.
+The draft pass runs in a FULL CUDA graph when the decode mode is `FULL` and
+the attention backend captures non-causal blocks in FULL graphs. Otherwise it
+runs in piecewise graphs when the target has compiled ones
+(`FULL_AND_PIECEWISE` or `PIECEWISE`), and eagerly when it does not (for
+example `FULL_DECODE_ONLY`).
 
 ## Limitations
 
-- Attention: the draft block is non-causal. SoloSpec is tested on SM100 GPUs.
-  There, with the trtllm-gen decode kernel, each row of a draft block runs as
-  a one-token decode request that sees the committed context and its whole
-  block, in a FULL CUDA graph. Other GPUs use FlashInfer's own non-causal
-  path, where SoloSpec is not tested. On SM90 and SM12x, the XQA decode
-  kernel runs the block for the head sizes and KV cache types that it
-  supports, and can use FULL CUDA graphs. Otherwise FlashInfer runs the block
-  as a non-causal prefill, which has no FULL CUDA graph: only this case needs
-  `--enforce-eager`.
-- Memory: on SM100, the draft pass's attention makes a page table for the
-  rows of the draft blocks at its first draft step, after the KV cache is
-  sized. It takes `min(max_num_seqs × (1 + K), max_num_batched_tokens) ×
-  ceil(max_model_len / page_size) × 4` bytes. For example, 1024 sequences,
-  `K` = 11, 2048 batched tokens, a 131072-token context and 16-token pages
-  take 2048 × 8192 × 4 bytes, about 67 MB.
+- Attention: the draft block is non-causal. On SM90 and SM12x, FlashInfer's
+  XQA decode kernel runs it in a FULL CUDA graph for the head sizes and KV
+  cache types that it supports. Elsewhere, including SM100, FlashInfer runs it
+  as a non-causal prefill, and the draft pass uses piecewise CUDA graphs.
+  SoloSpec is tested on SM100 and SM12x GPUs.
 - Draft weight updates (`start_draft_weight_update`) are refused: SoloSpec
   has no draft weights apart from the adapter.
 - ReplaySSM: a Mamba2 layer keeps a request's committed SSM state as a
@@ -173,9 +177,11 @@ other than its path live there:
 | `moe_shared_row_weights` | first draft rows weigh most | `shared`: the weight of each block row in the block's expert score, the pending token's row first. |
 | `moe_shared_reserved` | `[]` | `shared`: `[row, count]` pairs. The block's set holds the `count` best experts of each `row`; an earlier pair has priority. |
 | `moe_shared_weight_power` | `1.0` | `shared`: each row weights the experts of the set by its router probability to this power. |
+| `block_size` | unset | Rows of the draft blocks that the adapter was trained on. When it is set, `num_speculative_tokens` must be below it. |
 
-Other keys are ignored with a warning. The settings of the
-Nemotron-3.5-Lightning adapter:
+Other keys are ignored with a warning. A key that is close to one of the keys
+above gets a warning that it looks like a typo of that key. The settings of
+the Nemotron-3.5-Lightning adapter:
 
 ```json
 {

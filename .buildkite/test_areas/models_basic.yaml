@@ -67,6 +67,7 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/models/hy_v4/
       - vllm/models/hy_v4_flash/
+      - vllm/models/nemotron_h/
 
 - label: ":nvidia: (H200 MIG 35GB) Basic Models (Other)"
   device: h200_35gb

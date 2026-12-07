@@ -17,7 +17,7 @@ from vllm.config import (
 )
 from vllm.forward_context import set_forward_context
 from vllm.models.nemotron_h.common.model import NemotronHMoEDecoderLayer
-from vllm.models.nemotron_h.common.solospec_draft import _MoEDraftLayer
+from vllm.models.nemotron_h.common.solospec_draft import _MoEDraftMixer, _with_mixer
 from vllm.models.nemotron_h.common.solospec_moe import (
     SoloSpecGroupedTopKRouter,
     shared_routing_moe,
@@ -103,17 +103,16 @@ def test_draft_moe_layer_equals_the_stock_layer_on_uniform_blocks(
         layer.mixer, SharedRouting(BLOCK_LEN, torch.device("cuda")), vllm_config
     )
     assert moe is not None and moe.top_k == 6
-    draft_layer = _MoEDraftLayer(layer, moe)
+    draft_layer = _with_mixer(layer, _MoEDraftMixer(layer.mixer, moe))
     num_blocks = 3
     hidden_states = torch.randn(num_blocks, 1, LIGHTNING_MOE["hidden_size"])
     hidden_states = hidden_states.expand(-1, BLOCK_LEN, -1).reshape(
         num_blocks * BLOCK_LEN, -1
     )
     hidden_states = hidden_states.to("cuda", torch.bfloat16)
-    positions = torch.zeros(hidden_states.shape[0], dtype=torch.int64, device="cuda")
 
     with set_forward_context(None, vllm_config):
-        draft, _ = draft_layer(positions, hidden_states.clone(), None)
+        draft, _ = draft_layer(hidden_states.clone(), None)
         stock, _ = layer(hidden_states.clone(), None)
 
     torch.testing.assert_close(draft, stock, atol=2e-2, rtol=2e-2)

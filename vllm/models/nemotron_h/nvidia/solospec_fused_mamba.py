@@ -25,8 +25,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import direct_register_custom_op
-
-from ..common.solospec_mamba import SoloSpecDraftMamba2Metadata
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 
 logger = init_logger(__name__)
 
@@ -134,7 +133,11 @@ class FusedMambaCore:
             gate = projected_states[..., : mixer.tped_intermediate_size]
             output.copy_(mixer.norm(output, gate))
             return
-        assert isinstance(metadata, SoloSpecDraftMamba2Metadata)
+        assert isinstance(metadata, Mamba2AttentionMetadata)
+        assert metadata.read_only_state_indices_d is not None
+        ssm_state_indices = metadata.read_only_ssm_state_indices_d
+        if ssm_state_indices is None:
+            ssm_state_indices = metadata.state_indices_tensor_d
         conv_state = mixer.kv_cache[0]
         if is_conv_state_dim_first():
             conv_state = conv_state.transpose(1, 2)
@@ -151,7 +154,7 @@ class FusedMambaCore:
             dt_bias=mixer.dt_bias,
             ssm_state=mixer.kv_cache[1],
             state_indices=metadata.state_indices_tensor_d,
-            ssm_state_indices=metadata.ssm_state_indices_d,
+            ssm_state_indices=ssm_state_indices,
             num_accepted_tokens=metadata.num_accepted_tokens,
             norm_weight=mixer.norm.weight,
             norm_eps=mixer.norm.variance_epsilon,

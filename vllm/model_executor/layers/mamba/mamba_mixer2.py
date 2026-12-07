@@ -999,6 +999,14 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # Process decode requests
         if has_decode:
             assert state_indices_tensor_d is not None
+            # A read-only pass stores no state (see Mamba2AttentionMetadata).
+            read_only_indices_d = attn_metadata.read_only_state_indices_d
+            ssm_indices_d = attn_metadata.read_only_ssm_state_indices_d
+            if self.use_replayssm and read_only_indices_d is not None:
+                # ReplaySSM's state block holds a checkpoint, not the state.
+                assert ssm_indices_d is not None
+            elif ssm_indices_d is None:
+                ssm_indices_d = state_indices_tensor_d
 
             # 2. Convolution sequence transformation
             hidden_states_B_C_d = causal_conv1d_update(
@@ -1017,6 +1025,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     if self.use_replayssm and use_spec_decode
                     else state_indices_tensor_d.size(-1)
                 ),
+                update_state=read_only_indices_d is None,
             )
 
             hidden_states_d, B_d, C_d = self.split_hidden_states_B_C_fn(
@@ -1047,7 +1056,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             preallocated_ssm_out_d = preallocated_ssm_out_d.view(
                 num_decode_tokens, -1, self.head_dim
             )
-            if self.use_replayssm:
+            if self.use_replayssm and read_only_indices_d is None:
                 assert self.replayssm_buffer_len is not None
                 if self.use_replayssm_trackers:
                     # Both kernels replay a window of ring_len - (1 + num_spec).
@@ -1195,8 +1204,12 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     D_d,
                     dt_bias,
                     dt_softplus=True,
-                    state_batch_indices=state_indices_tensor_d,
-                    dst_state_batch_indices=state_indices_tensor_d,
+                    state_batch_indices=ssm_indices_d,
+                    dst_state_batch_indices=(
+                        state_indices_tensor_d
+                        if read_only_indices_d is None
+                        else read_only_indices_d
+                    ),
                     out=preallocated_ssm_out_d,
                     num_accepted_tokens=num_accepted_tokens,
                     cu_seqlens=query_start_loc_d,

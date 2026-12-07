@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The SoloSpec Mamba2 mixer of Nemotron-H against the stock `MambaMixer2`."""
+"""The read-only pass of `MambaMixer2` in the SoloSpec draft pass, on a Mamba2
+layer of Nemotron-H."""
 
 from math import prod
 
@@ -16,15 +17,12 @@ from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
-from vllm.models.nemotron_h.common.solospec_mamba import (
-    SoloSpecMambaDraftBuffers,
-    SoloSpecMambaMixer2,
-)
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.worker.gpu.spec_decode.solospec.mamba import SoloSpecMambaDraftBuffers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -41,11 +39,11 @@ def make_layers(
     num_spec: int = NUM_SPEC,
     num_reqs: int = len(NUM_ACCEPTED),
     **hf_config,
-) -> tuple[SoloSpecMambaMixer2, MambaMixer2, SoloSpecMambaDraftBuffers]:
-    """A SoloSpec and a stock Mamba2 layer of Nemotron-H (with `hf_config`)
-    with equal weights and caches for `num_reqs` requests of `num_spec`
-    drafts, and the draft buffers of their cache spec. `backend` None keeps
-    the Mamba backend of the current config."""
+) -> tuple[MambaMixer2, MambaMixer2, SoloSpecMambaDraftBuffers]:
+    """Two Mamba2 layers of Nemotron-H (with `hf_config`) with equal weights
+    and caches for `num_reqs` requests of `num_spec` drafts, one for the
+    read-only pass and one for verification, and the draft buffers. `backend`
+    None keeps the Mamba backend of the current config."""
     config = NemotronHConfig(**hf_config)
     config.save_pretrained(tmp_path)
     vllm_config = get_current_vllm_config()
@@ -56,8 +54,8 @@ def make_layers(
     if backend is not None:
         vllm_config.mamba_config = MambaConfig(backend=backend)
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
-        draft, stock = (
-            cls(
+        draft, verifier = (
+            MambaMixer2(
                 hidden_size=config.hidden_size,
                 ssm_state_size=config.ssm_state_size,
                 conv_kernel_size=config.conv_kernel,
@@ -73,7 +71,7 @@ def make_layers(
                 cache_config=vllm_config.cache_config,
                 prefix=f"model.layers.{i}.mixer",
             )
-            for i, cls in enumerate((SoloSpecMambaMixer2, MambaMixer2))
+            for i in range(2)
         )
     torch.manual_seed(0)
     draft.conv1d.weight.data.normal_(std=0.5)
@@ -81,7 +79,7 @@ def make_layers(
     draft.A.data.uniform_(-1.0, -0.1)
     draft.D.data.normal_()
     draft.dt_bias.data.normal_(std=0.5)
-    stock.load_state_dict(draft.state_dict())
+    verifier.load_state_dict(draft.state_dict())
 
     # Block 0 is the null block; each request has 1 + num_spec blocks.
     num_blocks = 1 + num_reqs * (1 + num_spec)
@@ -91,7 +89,7 @@ def make_layers(
     draft.bind_kv_cache(pages)
     for state in draft.kv_cache:
         state.normal_()
-    stock.bind_kv_cache(pages.clone())
+    verifier.bind_kv_cache(pages.clone())
 
     spec = MambaSpec(
         block_size=vllm_config.cache_config.block_size, shapes=shapes, dtypes=dtypes
@@ -113,7 +111,7 @@ def make_layers(
         num_spec_tokens=num_spec,
         device=torch.device("cuda"),
     )
-    return draft, stock, buffers
+    return draft, verifier, buffers
 
 
 def _state_indices(padding: int) -> torch.Tensor:
@@ -173,23 +171,6 @@ def _run(layer: MambaMixer2, metadata, projected_states: torch.Tensor):
     return output
 
 
-@torch.inference_mode()
-def test_verification_equals_stock(dist_init, tmp_path):
-    """Outside a read-only pass the layer is `MambaMixer2`: a verification step
-    gives the same outputs and stores the same conv and SSM states."""
-    draft, stock, _ = make_layers(tmp_path)
-    metadata = _verify_metadata()
-    projected_states = _projected_states(draft)
-    before = [state.clone() for state in draft.kv_cache]
-
-    output = _run(draft, metadata, projected_states)
-
-    assert torch.equal(output, _run(stock, metadata, projected_states))
-    for old, new, expected in zip(before, draft.kv_cache, stock.kv_cache):
-        assert torch.equal(new, expected)
-        assert not torch.equal(new, old)
-
-
 @pytest.fixture
 def conv_layout(request, monkeypatch):
     """The conv state layout of the test, `SD` or `DS`."""
@@ -204,24 +185,24 @@ def conv_layout(request, monkeypatch):
     "backend", [MambaBackendEnum.TRITON, MambaBackendEnum.FLASHINFER]
 )
 @torch.inference_mode()
-def test_read_only_pass_equals_stock_and_keeps_the_cache(
+def test_read_only_pass_equals_verification_and_keeps_the_cache(
     dist_init, tmp_path, backend, conv_layout
 ):
-    """A read-only pass gives the outputs of a stock verification that starts
+    """A read-only pass gives the outputs of a verification of the same rows
     from the same committed states, and stores no conv or SSM state, in both
-    conv state layouts."""
+    conv state layouts. The verification stores its states."""
     if backend == MambaBackendEnum.FLASHINFER:
         pytest.importorskip("flashinfer.mamba")
-    draft, stock, buffers = make_layers(tmp_path, backend)
+    draft, verifier, buffers = make_layers(tmp_path, backend)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     before = [state.clone() for state in draft.kv_cache]
 
     output = _run(draft, buffers.read_only(metadata), projected_states)
 
-    expected = _run(stock, metadata, projected_states)
+    expected = _run(verifier, metadata, projected_states)
     assert torch.equal(output, expected)
-    for old, new, verified in zip(before, draft.kv_cache, stock.kv_cache):
+    for old, new, verified in zip(before, draft.kv_cache, verifier.kv_cache):
         assert torch.equal(new, old)
         assert not torch.equal(verified, old)
 
@@ -230,8 +211,8 @@ def test_read_only_pass_equals_stock_and_keeps_the_cache(
 def test_read_only_pass_in_a_cuda_graph(dist_init, tmp_path):
     """A captured read-only pass reads its persistent buffers: replayed with new
     inputs, committed counts, state blocks, padding and states, it still gives
-    the stock outputs and stores nothing."""
-    draft, stock, buffers = make_layers(tmp_path)
+    the outputs of a verification and stores nothing."""
+    draft, verifier, buffers = make_layers(tmp_path)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     output = _new_output(draft)
@@ -257,14 +238,14 @@ def test_read_only_pass_in_a_cuda_graph(dist_init, tmp_path):
     assert num_accepted is not None and state_indices is not None
     num_accepted.copy_(torch.tensor([1, 8, 2, 4, 6], dtype=torch.int32))
     state_indices.copy_(_state_indices(padding=0))
-    for state, stock_state in zip(draft.kv_cache, stock.kv_cache):
+    for state, verifier_state in zip(draft.kv_cache, verifier.kv_cache):
         state.normal_()
-        stock_state.copy_(state)
+        verifier_state.copy_(state)
     before = [state.clone() for state in draft.kv_cache]
     output.zero_()
     graph.replay()
 
-    expected = _run(stock, metadata, new_projected_states)
+    expected = _run(verifier, metadata, new_projected_states)
     assert torch.equal(output, expected)
     for old, new in zip(before, draft.kv_cache):
         assert torch.equal(new, old)
@@ -332,7 +313,7 @@ def test_replay_draft_state_writes_the_committed_state_to_the_second_block(
     vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
         mixers = [
-            SoloSpecMambaMixer2(
+            MambaMixer2(
                 hidden_size=config.hidden_size,
                 ssm_state_size=config.ssm_state_size,
                 conv_kernel_size=config.conv_kernel,

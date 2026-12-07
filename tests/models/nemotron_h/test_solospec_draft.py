@@ -17,16 +17,19 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
 from vllm.models.nemotron_h.common.model import NemotronHForCausalLM
 from vllm.models.nemotron_h.common.solospec_draft import (
-    LoRAFactors,
-    LoRALinear,
     NemotronHDraftModel,
-    SoloSpecLoRA,
+    adapter_targets,
     kept_layers,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu.spec_decode.solospec.config import SETTINGS_FILE
+from vllm.v1.worker.gpu.spec_decode.solospec.lora import (
+    LoRAFactors,
+    LoRALinear,
+    SoloSpecLoRA,
+)
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 
@@ -120,18 +123,25 @@ def _write_adapter(
     return factors
 
 
+def _load(path, target) -> SoloSpecLoRA:
+    """The adapter in `path` for `target`, in BF16."""
+    targets = adapter_targets(target.config.hybrid_override_pattern)
+    return SoloSpecLoRA(str(path), target, targets, torch.bfloat16)
+
+
 @torch.inference_mode()
 def test_adapter_maps_onto_the_target_layers(target, tmp_path):
     """q, k and v update their slices of qkv_proj, the other modules their own
     layer, with B scaled by alpha / r, also with an alpha of its own (the
     pattern names the module as the adapter does). The draft model keeps the
-    factors of its layers as buffers outside its state dict; a MoE layer runs
-    as it is."""
+    factors of its layers as buffers outside its state dict. An adapted layer
+    is a copy of the target's layer with the target's other modules; the
+    target stays unchanged, and a MoE layer runs as it is."""
     in_proj = "backbone.layers.0.mixer.in_proj"
     factors = _write_adapter(
         tmp_path, _hf_sizes(target.config, "backbone"), alpha_pattern={in_proj: 64}
     )
-    lora = SoloSpecLoRA(str(tmp_path), target, torch.bfloat16)
+    lora = _load(tmp_path, target)
 
     q = target.config.num_attention_heads * target.config.head_dim
     kv = target.config.num_key_value_heads * target.config.head_dim
@@ -162,35 +172,54 @@ def test_adapter_maps_onto_the_target_layers(target, tmp_path):
     draft = NemotronHDraftModel(target, lora, kept_layers(3, []))
     layers = target.model.layers
     assert draft.layers[2] is layers[2]
-    assert draft.layers[0].in_proj.linear is layers[0].mixer.in_proj
-    assert draft.layers[1].attn is layers[1].mixer.attn
+    assert draft.layers[0] is not layers[0]
+    assert draft.layers[0].norm is layers[0].norm
+    assert draft.layers[0].mixer.out_proj.linear is layers[0].mixer.out_proj
+    assert draft.layers[0].mixer.in_proj.linear is layers[0].mixer.in_proj
+    assert draft.layers[1].mixer.attn is layers[1].mixer.attn
+    assert not any(isinstance(m, LoRALinear) for m in target.modules())
     lora_buffers = {
         name: buffer for name, buffer in draft.named_buffers() if "lora" in name
     }
     assert lora_buffers.keys() == {
-        "layers.0.in_proj.lora_a",
-        "layers.0.in_proj.lora_b_0",
-        "layers.0.out_proj.lora_a",
-        "layers.0.out_proj.lora_b_0",
-        "layers.1.qkv_proj.lora_a",
-        "layers.1.qkv_proj.lora_b_0",
-        "layers.1.qkv_proj.lora_b_1",
-        "layers.1.qkv_proj.lora_b_2",
-        "layers.1.o_proj.lora_a",
-        "layers.1.o_proj.lora_b_0",
+        "layers.0.mixer.in_proj.lora_a",
+        "layers.0.mixer.in_proj.lora_b_0",
+        "layers.0.mixer.out_proj.lora_a",
+        "layers.0.mixer.out_proj.lora_b_0",
+        "layers.1.mixer.qkv_proj.lora_a",
+        "layers.1.mixer.qkv_proj.lora_b_0",
+        "layers.1.mixer.qkv_proj.lora_b_1",
+        "layers.1.mixer.qkv_proj.lora_b_2",
+        "layers.1.mixer.o_proj.lora_a",
+        "layers.1.mixer.o_proj.lora_b_0",
     }
     assert all(buffer.is_cuda for buffer in lora_buffers.values())
     assert not any("lora" in name for name in draft.state_dict())
 
 
 @torch.inference_mode()
-def test_adapter_for_other_modules_is_refused(target, tmp_path):
-    """One error names every module that SoloSpec cannot update: those of MoE
-    layers, and a module of another layer type."""
+@pytest.mark.parametrize(
+    "refused, error",
+    [
+        # A module of another layer type.
+        (["model.layers.0.mixer.q_proj"], "cannot apply the adapter"),
+        # Modules of MoE layers, which vLLM's LoRA loader refuses by name.
+        (
+            [
+                "model.layers.2.mixer.gate",
+                "model.layers.2.mixer.shared_experts.up_proj",
+                "model.layers.2.mixer.experts.0.up_proj",
+            ],
+            "expected target modules",
+        ),
+    ],
+)
+def test_adapter_for_other_modules_is_refused(target, tmp_path, refused, error):
+    """One error names every module that SoloSpec cannot update."""
     config = target.config
     hidden = config.hidden_size
     sizes = _hf_sizes(config)
-    refused = {
+    other_sizes = {
         "model.layers.0.mixer.q_proj": sizes["model.layers.1.mixer.q_proj"],
         "model.layers.2.mixer.gate": (hidden, config.n_routed_experts),
         "model.layers.2.mixer.shared_experts.up_proj": (
@@ -203,11 +232,30 @@ def test_adapter_for_other_modules_is_refused(target, tmp_path):
         ),
     }
     supported = "model.layers.0.mixer.out_proj"
-    _write_adapter(tmp_path, {supported: sizes[supported], **refused})
-    with pytest.raises(ValueError, match="also targets") as error:
-        SoloSpecLoRA(str(tmp_path), target, torch.bfloat16)
-    assert all(name in str(error.value) for name in refused)
-    assert supported not in str(error.value)
+    _write_adapter(
+        tmp_path,
+        {supported: sizes[supported], **{name: other_sizes[name] for name in refused}},
+    )
+    with pytest.raises(ValueError, match=error) as excinfo:
+        _load(tmp_path, target)
+    assert all(name in str(excinfo.value) for name in refused)
+    assert supported not in str(excinfo.value)
+
+
+@torch.inference_mode()
+def test_adapter_with_saved_embeddings_is_refused(target, tmp_path):
+    """SoloSpec refuses saved embedding weights, which vLLM's LoRA loader
+    skips, rather than apply only the factors."""
+    supported = "model.layers.0.mixer.out_proj"
+    _write_adapter(tmp_path, {supported: _hf_sizes(target.config)[supported]})
+    path = tmp_path / "adapter_model.safetensors"
+    tensors = safetensors.torch.load_file(path)
+    name = "base_model.model.model.embed_tokens.base_layer.weight"
+    tensors[name] = torch.zeros(4, target.config.hidden_size)
+    safetensors.torch.save_file(tensors, path)
+    with pytest.raises(ValueError, match="LoRA factors") as excinfo:
+        _load(tmp_path, target)
+    assert name in str(excinfo.value)
 
 
 @torch.inference_mode()
@@ -228,7 +276,7 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
     torch.manual_seed(0)
     sizes = _hf_sizes(target.config)
     factors = _write_adapter(tmp_path, sizes)
-    lora = SoloSpecLoRA(str(tmp_path), target, torch.bfloat16)
+    lora = _load(tmp_path, target)
     layer = target.get_submodule(layer_name)
     parent, leaf = layer_name.rsplit(".", 1)
     # The checkpoint's q, k and v load into the shards "q", "k" and "v".
@@ -255,7 +303,7 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
 
     x = torch.randn(48, layer.input_size_per_partition, device="cuda").bfloat16()
     load(merged=False)
-    adapted = LoRALinear(layer, lora.factors[layer_name])(x)
+    adapted, _ = LoRALinear(layer, lora.factors[layer_name])(x)
     load(merged=True)
     merged = x.float() @ layer.weight.float().T
     # BF16 rounds the layer's product, the adapter's two products and their
@@ -296,7 +344,7 @@ def test_adapted_fp8_layer_keeps_its_own_product(vllm_config):
 
     x = torch.randn(48, inner, device="cuda").bfloat16()
     own = layer(x)[0]
-    adapted = LoRALinear(layer, [factors])(x)
+    adapted, _ = LoRALinear(layer, [factors])(x)
     assert layer.weight.dtype == torch.float8_e4m3fn
     update = x.float() @ factors.lora_a.float().T @ factors.lora_b.float().T
     torch.testing.assert_close(
@@ -309,8 +357,7 @@ def test_adapted_fp8_layer_keeps_its_own_product(vllm_config):
         current_platform.is_device_capability_family(100)
         or current_platform.is_device_capability_family(120)
     ),
-    reason="SoloSpec's draft block needs a FULL CUDA graph of non-causal "
-    "attention, which FlashInfer has on compute capability 10.x and 12.x.",
+    reason="SoloSpec is tested on compute capability 10.x and 12.x.",
 )
 def test_greedy_output_is_the_same_with_and_without_solospec(vllm_runner, tmp_path):
     """End to end, on a target with LIGHTNING's sizes and dummy weights: the

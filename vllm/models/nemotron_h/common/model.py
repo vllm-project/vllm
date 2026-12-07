@@ -99,8 +99,8 @@ if TYPE_CHECKING:
 
 
 def _uses_solospec(vllm_config: VllmConfig) -> bool:
-    """Whether the SoloSpec speculator drafts with this model. Its Mamba
-    mixers and attention layers are then built for the draft pass too."""
+    """Whether the SoloSpec speculator drafts with this model. Its attention
+    layers are then built for the draft pass too."""
     speculative_config = vllm_config.speculative_config
     return speculative_config is not None and speculative_config.method == "solospec"
 
@@ -434,12 +434,7 @@ class NemotronHMambaDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        mixer_cls = MambaMixer2
-        if _uses_solospec(get_current_vllm_config()):
-            from .solospec_mamba import SoloSpecMambaMixer2
-
-            mixer_cls = SoloSpecMambaMixer2
-        self.mixer = mixer_cls(
+        self.mixer = MambaMixer2(
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
             conv_kernel_size=config.conv_kernel,
@@ -529,11 +524,6 @@ class NemotronHAttention(nn.Module):
         # Get per-layer sliding window from config (for heterogeneous models)
         sliding_window = getattr(config, "sliding_window", None)
 
-        attn_backend = None
-        if _uses_solospec(get_current_vllm_config()):
-            from ..nvidia.solospec_attention import SoloSpecFlashInferBackend
-
-            attn_backend = SoloSpecFlashInferBackend
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -543,7 +533,6 @@ class NemotronHAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             per_layer_sliding_window=sliding_window,
-            attn_backend=attn_backend,
         )
 
     def forward(

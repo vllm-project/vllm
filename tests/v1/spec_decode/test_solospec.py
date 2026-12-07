@@ -341,7 +341,7 @@ def test_hash_factors_follow_the_adapter_factors_and_scale(tmp_path):
 def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused):
     """A backend selected for the full-attention kind is the backend of the
     layers that the draft pass runs: SoloSpec refuses one that is not
-    FlashInfer, which the model would otherwise replace without a word."""
+    FlashInfer."""
     config = create_vllm_config()
     config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=3
@@ -349,3 +349,26 @@ def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused)
     config.attention_config.backend_per_kind = {KVCacheSpecKind.FULL_ATTENTION: backend}
     unmet = unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
     assert ("the FlashInfer attention backend" in unmet) == refused
+
+
+def test_block_size_and_cpu_offloading_requirements(monkeypatch):
+    """With the adapter's block_size, num_speculative_tokens must be below it.
+    CPU weight offloading must use UVA."""
+    config = create_vllm_config()
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=3
+    )
+    block = "num_speculative_tokens below the adapter's block_size"
+    for block_size, refused in ((None, False), (4, False), (3, True)):
+        settings = SoloSpecSettings(mask_token_id=MASK, block_size=block_size)
+        unmet = unmet_requirements(config, settings)
+        assert any(name.startswith(block) for name in unmet) == refused
+
+    offload = "CPU weight offloading through UVA only"
+    config.offload_config.uva.cpu_offload_gb = 1
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+    assert offload in unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
+    config.offload_config.uva.cpu_offload_gb = 0
+    assert offload not in unmet_requirements(
+        config, SoloSpecSettings(mask_token_id=MASK)
+    )

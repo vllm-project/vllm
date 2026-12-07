@@ -5,11 +5,12 @@
 With `"moe_routing": "shared"` in the adapter's settings, all rows of a draft
 block use one set of experts, which the draft pass selects from the layer's
 router logits (`routing.py` in the SoloSpec method folder). The draft model
-runs such a layer itself (`_MoEDraftLayer` in `solospec_draft.py`): the
-layer's norm and gate, then `SharedRoutingMoE`, which selects the set and runs
-the layer's routed experts on it (`RoutedExperts.forward_modular`) and the
-layer's shared expert, or both in the fused kernels of
-`nvidia/solospec_fused_moe.py`. The target's layers are unchanged.
+runs such a layer with a mixer of its own (`_MoEDraftMixer` in
+`solospec_draft.py`): the layer's gate, then `SharedRoutingMoE`, which
+selects the set and runs the layer's routed experts on it
+(`RoutedExperts.forward_modular`) and the layer's shared expert, or both in
+the fused kernels of `nvidia/solospec_fused_moe.py`. The target's layers are
+unchanged.
 
 `forward_modular` needs an expert kernel that takes the selected experts, so
 with shared routing Nemotron-H builds its MoE layers with

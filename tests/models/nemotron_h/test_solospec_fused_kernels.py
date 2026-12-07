@@ -49,7 +49,7 @@ RESERVED = ((1, 2), (0, 2), (2, 1), (3, 1))
 
 
 def _mamba_mixer(tmp_path, num_heads: int, num_spec: int, num_reqs: int):
-    """A SoloSpec Mamba2 mixer of Nemotron-H with `num_heads` heads and random
+    """A Mamba2 mixer of Nemotron-H with `num_heads` heads and random
     weights and states, the metadata of a draft step of `num_reqs` requests
     and its read-only form."""
     vllm_config = get_current_vllm_config()
