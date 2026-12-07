@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Platform-agnostic eligibility tests for GateLinear's ROCm router GEMMs.
+"""Device-free eligibility tests for GateLinear's router GEMM tiers.
 
 These assert the dispatch flags directly, so they run device-free by mocking
 the platform predicates. `allow_cublas_router_gemm` selects the
@@ -18,6 +18,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.router.gate_linear as gate_linear_mod
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 
 def _make_gate(
@@ -26,8 +27,9 @@ def _make_gate(
     is_rocm: bool,
     is_cuda: bool = False,
     bias: bool = False,
-    params_dtype: torch.dtype = torch.bfloat16,
+    params_dtype: torch.dtype | None = torch.bfloat16,
     out_dtype: torch.dtype | None = torch.float32,
+    force_fp32_compute: bool = False,
     input_size: int = 2048,
     output_size: int = 64,
     on_gfx950: bool = False,
@@ -72,6 +74,7 @@ def _make_gate(
         bias=bias,
         out_dtype=out_dtype,
         params_dtype=params_dtype,
+        force_fp32_compute=force_fp32_compute,
     )
 
 
@@ -101,6 +104,41 @@ def test_non_rocm_non_cuda_disables_fused_gemm(monkeypatch):
     # Neither the CUDA specialized path nor the ROCm branch applies.
     gate = _make_gate(monkeypatch, is_rocm=False, is_cuda=False)
     assert not gate.allow_cublas_router_gemm
+
+
+@pytest.mark.parametrize("params_dtype", [torch.bfloat16, None])
+def test_cuda_fp32_compute_keeps_bf16_weight_for_fused_gemm(monkeypatch, params_dtype):
+    # Off SM90/SM10x (e.g. SM8x, SM12x) the cuBLAS bf16xbf16->fp32 epilogue
+    # already computes in fp32, so fp32 weight storage is not forced. Model
+    # callers pass no params_dtype and get the bf16 model dtype.
+    with set_default_torch_dtype(torch.bfloat16):
+        gate = _make_gate(
+            monkeypatch,
+            is_rocm=False,
+            is_cuda=True,
+            params_dtype=params_dtype,
+            force_fp32_compute=True,
+        )
+    assert gate.weight.dtype == torch.bfloat16
+    assert gate.allow_cublas_router_gemm
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"is_cuda": True, "bias": True},
+        {"is_cuda": True, "out_dtype": None},
+        {"is_cuda": True, "params_dtype": torch.float16},
+        {"is_cuda": True, "batch_invariant": True},
+        {"is_rocm": True, "on_gfx950": True},
+    ],
+)
+def test_fp32_compute_without_cuda_fused_gemm_forces_fp32_weight(monkeypatch, kwargs):
+    if kwargs.pop("batch_invariant", False):
+        monkeypatch.setattr(gate_linear_mod.envs, "VLLM_BATCH_INVARIANT", True)
+    kwargs.setdefault("is_rocm", False)
+    gate = _make_gate(monkeypatch, force_fp32_compute=True, **kwargs)
+    assert gate.weight.dtype == torch.float32
 
 
 def test_rocm_set_out_dtype_enables_fused_gemm(monkeypatch):

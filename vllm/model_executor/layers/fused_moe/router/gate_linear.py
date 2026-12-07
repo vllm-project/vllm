@@ -35,8 +35,8 @@ class GateLinear(ReplicatedLinear):
     4. bf16x3 CuteDSL kernel (SM90 or SM100, bf16 in, fp32 weight)
     5. ROCm bf16x3 router GEMM (gfx950, bf16 in, fp32 weight, fp32 out,
        M>=2048)
-    6. cuBLAS bf16×bf16→fp32 (SM90+ + bf16 weight + fp32 out_dtype); gfx950
-       routes low M through the tier 2 kernel
+    6. cuBLAS bf16×bf16→fp32 (CUDA/ROCm, bf16 weight, fp32 out_dtype, no
+       bias); gfx950 routes low M through the tier 2 kernel
     7. F.linear via ReplicatedLinear (ultimate fallback)
 
     The `out_dtype` attribute is mutable and can be set after init
@@ -91,9 +91,17 @@ class GateLinear(ReplicatedLinear):
             and not batch_invariant
         )
 
-        # If fp32 compute is required and no specialized kernel is available,
-        # store weights in fp32 so the fallback linear path computes in fp32.
-        if force_fp32_compute and not can_use_specialized_kernels:
+        # If fp32 compute is required and neither a specialized kernel nor the
+        # cuBLAS bf16 x bf16 -> fp32 tier is available, store weights in fp32 so
+        # the fallback linear path computes in fp32.
+        cublas_fp32_out = (
+            current_platform.is_cuda()
+            and not bias
+            and not batch_invariant
+            and out_dtype == torch.float32
+            and (params_dtype or torch.get_default_dtype()) == torch.bfloat16
+        )
+        if force_fp32_compute and not (can_use_specialized_kernels or cublas_fp32_out):
             params_dtype = torch.float32
 
         super().__init__(
