@@ -9,7 +9,7 @@ Module names mirror the checkpoint, so `model.visual.<name>` loads into
 
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from typing import Any, NamedTuple, TypedDict
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -63,15 +63,6 @@ class VisionMetadata(NamedTuple):
     max_seqlen: int
 
 
-class _VisionAttentionKwargs(TypedDict):
-    cu_seqlens_q: torch.Tensor
-    cu_seqlens_k: torch.Tensor
-    max_seqlen_q: int
-    max_seqlen_k: int
-    softmax_scale: float
-    causal: bool
-
-
 class Inkling2VisionAttention(nn.Module):
     def __init__(self, width: int, num_heads: int) -> None:
         super().__init__()
@@ -84,14 +75,14 @@ class Inkling2VisionAttention(nn.Module):
         qkv = self.qkv_proj(hidden)
         apply_rotary_qk_(qkv, metadata.meta, self.num_heads)
         q, k, v = qkv.view(-1, 3, self.num_heads, self.head_dim).unbind(1)
-        kwargs: _VisionAttentionKwargs = {
-            "cu_seqlens_q": metadata.cu_seqlens,
-            "cu_seqlens_k": metadata.cu_seqlens,
-            "max_seqlen_q": metadata.max_seqlen,
-            "max_seqlen_k": metadata.max_seqlen,
-            "softmax_scale": self.head_dim**-0.5,
-            "causal": False,
-        }
+        kwargs: dict[str, Any] = dict(
+            cu_seqlens_q=metadata.cu_seqlens,
+            cu_seqlens_k=metadata.cu_seqlens,
+            max_seqlen_q=metadata.max_seqlen,
+            max_seqlen_k=metadata.max_seqlen,
+            softmax_scale=self.head_dim**-0.5,
+            causal=False,
+        )
         if use_sm100_kernels():
             # Built only for SM100 CUDA targets, so imported where it runs.
             from vllm.third_party.tml_fa4 import flash_attn_varlen_func as fa4

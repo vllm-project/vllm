@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -197,19 +197,6 @@ def _num_warps_bucket(num_reqs: int) -> int:
     return 1 << (num_warps - 1).bit_length()
 
 
-class _FA4RelAttentionKwargs(TypedDict):
-    cu_seqlens_q: torch.Tensor
-    seqused_k: torch.Tensor
-    max_seqlen_q: int
-    page_table: torch.Tensor
-    softmax_scale: float
-    causal: bool
-    window_size: tuple[int | None, int | None]
-    num_splits: int
-    return_lse: bool
-    out: torch.Tensor | None
-
-
 class InklingFA4RelAttentionKernel(
     VllmJitKernel["InklingFA4RelAttentionKernel.CompileKey"]
 ):
@@ -262,6 +249,8 @@ class InklingFA4RelAttentionKernel(
         cute_window = (None, None) if window_size == (-1, -1) else window_size
 
         rel_logits = rel_logits.contiguous()
+        flash_attn_varlen_func: Callable[..., Any]
+        bias_kwargs: dict[str, Any]
         if current_platform.is_device_capability_family(80):
             return _sm80_rel_attention(
                 q,
@@ -278,39 +267,40 @@ class InklingFA4RelAttentionKernel(
                 rel_logits=rel_logits,
                 out=out,
             )
-        kwargs: _FA4RelAttentionKwargs = {
-            "cu_seqlens_q": cu_seqlens_q,
-            "seqused_k": cache_seqlens,
-            "max_seqlen_q": max_seqlen_q,
-            "page_table": block_table,
-            "softmax_scale": softmax_scale,
-            "causal": causal,
-            "window_size": cute_window,
-            "num_splits": num_splits,
-            "return_lse": False,
-            "out": out,
-        }
         if _use_sheared_bias():
             from vllm.third_party.tml_fa4 import (
                 flash_attn_varlen_func as tml_flash_attn_varlen_func,
             )
 
-            ret = tml_flash_attn_varlen_func(
-                q, key_cache, value_cache, rel_bias=rel_logits, **kwargs
-            )
+            flash_attn_varlen_func = tml_flash_attn_varlen_func
+            bias_kwargs = {"rel_bias": rel_logits}
         else:
             from vllm.vllm_flash_attn.cute import (
                 flash_attn_varlen_func as cute_flash_attn_varlen_func,
             )
 
-            ret = cute_flash_attn_varlen_func(
-                q,
-                key_cache,
-                value_cache,
-                score_mod=_get_score_mod(rel_extent),
-                aux_tensors=[rel_logits],
-                **kwargs,
-            )
+            flash_attn_varlen_func = cute_flash_attn_varlen_func
+            bias_kwargs = {
+                "score_mod": _get_score_mod(rel_extent),
+                "aux_tensors": [rel_logits],
+            }
+
+        ret = flash_attn_varlen_func(
+            q=q,
+            k=key_cache,
+            v=value_cache,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=cache_seqlens,
+            max_seqlen_q=max_seqlen_q,
+            page_table=block_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=cute_window,
+            num_splits=num_splits,
+            return_lse=False,
+            out=out,
+            **bias_kwargs,
+        )
         if isinstance(ret, tuple):
             return ret[0]
         return ret
