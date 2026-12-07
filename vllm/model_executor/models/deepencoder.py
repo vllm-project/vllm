@@ -23,13 +23,14 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import LOG2E, tl, triton
 
 from .clip import CLIPEncoder, CLIPVisionEmbeddings
 from .utils import AutoWeightsLoader
-from .vision import InterpolatedPosEmbedCache, interpolate_cls_abs_pos
+from .vision import interpolate_cls_abs_pos
 
 LOG2E = tl.constexpr(LOG2E)
 
@@ -415,7 +416,7 @@ class ImageEncoderViT(nn.Module):
         )
 
         self.pos_embed: nn.Parameter | None = None
-        self._abs_pos_cache: InterpolatedPosEmbedCache | None = None
+        self._abs_pos_embed: InterpolatedPosEmbed | None = None
         if use_abs_pos:
             # Initialize absolute positional embedding with pretrain image size.
             self.pos_embed = nn.Parameter(
@@ -423,7 +424,7 @@ class ImageEncoderViT(nn.Module):
                     1, img_size // patch_size, img_size // patch_size, embed_dim
                 )
             )
-            self._abs_pos_cache = InterpolatedPosEmbedCache(enforce_enable=True)
+            self._abs_pos_embed = InterpolatedPosEmbed()
 
         self.blocks = nn.ModuleList()
         for i in range(depth):
@@ -480,15 +481,15 @@ class ImageEncoderViT(nn.Module):
         return new_pos_embed.permute(0, 2, 3, 1)
 
     def get_abs_pos(self, abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
+        if abs_pos is self.pos_embed and self._abs_pos_embed is not None:
+            return self._abs_pos_embed(abs_pos, tgt_size)
         if abs_pos.size(1) == tgt_size:
             return abs_pos
-        if abs_pos is self.pos_embed and self._abs_pos_cache is not None:
-            return self._abs_pos_cache(abs_pos, tgt_size, self._interpolate_abs_pos)
         return self._interpolate_abs_pos(abs_pos, tgt_size)
 
     def process_weights_after_loading(self) -> None:
-        if self.pos_embed is not None and self._abs_pos_cache is not None:
-            self._abs_pos_cache.refresh(self.pos_embed, self._interpolate_abs_pos)
+        if self.pos_embed is not None and self._abs_pos_embed is not None:
+            self._abs_pos_embed.refresh(self.pos_embed)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.patch_embed(x)
@@ -886,7 +887,7 @@ def _build_sam(
 class DeepCLIPVisionEmbeddings(CLIPVisionEmbeddings):
     def __init__(self, config: CLIPVisionConfig) -> None:
         super().__init__(config)
-        self._abs_pos_cache = InterpolatedPosEmbedCache(enforce_enable=True)
+        self._abs_pos_embed = InterpolatedPosEmbed(num_prefix_tokens=1)
 
     def get_abs_pos(self, abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
         # abs_pos: L, C
@@ -899,17 +900,12 @@ class DeepCLIPVisionEmbeddings(CLIPVisionEmbeddings):
         return abs_pos
 
     def _get_pos_embed(self, tgt_size: int) -> torch.Tensor:
-        weight = self.position_embedding.weight
-        src_size = int(math.sqrt(weight.shape[0] - 1))
-        tgt_grid = int(math.sqrt(tgt_size))
-        if src_size == tgt_grid:
-            return self.position_embedding(self.position_ids)
-        return self._abs_pos_cache(weight, tgt_grid, interpolate_cls_abs_pos)
+        return self._abs_pos_embed(
+            self.position_embedding.weight, int(math.sqrt(tgt_size))
+        )
 
     def process_weights_after_loading(self) -> None:
-        self._abs_pos_cache.refresh(
-            self.position_embedding.weight, interpolate_cls_abs_pos
-        )
+        self._abs_pos_embed.refresh(self.position_embedding.weight)
 
     def forward(
         self, pixel_values: torch.Tensor, patch_embeds: torch.Tensor | None = None

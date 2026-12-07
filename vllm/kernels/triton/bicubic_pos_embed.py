@@ -199,7 +199,6 @@ def triton_interpolate_abs_pos(
         or abs_pos.dtype not in _SUPPORTED_DTYPES
         or tgt_grid <= 0
         or abs_pos.size(-1) <= 0
-        or (torch.is_grad_enabled() and abs_pos.requires_grad)
     ):
         return None
 

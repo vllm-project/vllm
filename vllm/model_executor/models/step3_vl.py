@@ -16,6 +16,7 @@ from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -59,7 +60,6 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import (
-    InterpolatedPosEmbedCache,
     interpolate_cls_abs_pos,
     is_vit_use_data_parallel,
     run_dp_sharded_vision_model,
@@ -247,20 +247,15 @@ class Step3VisionEmbeddings(nn.Module):
             torch.arange(self.num_patches + 1).expand((1, -1)),
             persistent=False,
         )
-        self._abs_pos_cache = InterpolatedPosEmbedCache(enforce_enable=True)
+        self._abs_pos_embed = InterpolatedPosEmbed(num_prefix_tokens=1)
 
     def _get_pos_embed(self, tgt_size: int) -> torch.Tensor:
-        weight = self.position_embedding.weight
-        src_size = int(math.sqrt(weight.shape[0] - 1))
-        tgt_grid = int(math.sqrt(tgt_size))
-        if src_size == tgt_grid:
-            return self.position_embedding(self.position_ids)
-        return self._abs_pos_cache(weight, tgt_grid, interpolate_cls_abs_pos)
+        return self._abs_pos_embed(
+            self.position_embedding.weight, int(math.sqrt(tgt_size))
+        )
 
     def process_weights_after_loading(self) -> None:
-        self._abs_pos_cache.refresh(
-            self.position_embedding.weight, interpolate_cls_abs_pos
-        )
+        self._abs_pos_embed.refresh(self.position_embedding.weight)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         batch_size = pixel_values.shape[0]

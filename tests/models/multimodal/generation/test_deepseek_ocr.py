@@ -15,9 +15,17 @@ The correct guard is `patches.numel() == 0`.
 
 import pytest
 import torch
+import torch.nn.functional as F
 from transformers import CLIPVisionConfig
 
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.custom_op import op_registry
+from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
@@ -30,12 +38,10 @@ from vllm.model_executor.models.deepseek_ocr import DeepseekOCRForCausalLM
 from vllm.model_executor.models.deepseek_ocr2 import DeepseekOCR2ForCausalLM
 from vllm.model_executor.models.step3_vl import Step3VisionEmbeddings
 from vllm.model_executor.models.step3_vl import get_abs_pos as step3_get_abs_pos
-from vllm.model_executor.models.vision import (
-    InterpolatedPosEmbedCache,
-    interpolate_cls_abs_pos,
-)
+from vllm.model_executor.models.vision import interpolate_cls_abs_pos
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.step3_vl import Step3VisionEncoderConfig
+from vllm.triton_utils import HAS_TRITON
 
 
 class TestDeepseekOCREncodeLocalFeaturesGuard:
@@ -168,13 +174,13 @@ class TestAbsPosEmbedCache:
         # Size 4 has 4*4*16*4 = 1024 bytes; cap buffer at 3000 bytes so size 4
         # and size 5 (1600 bytes) fit in the pre-allocated buffer while larger
         # entries are skipped without evicting live slots.
-        sam._abs_pos_cache = InterpolatedPosEmbedCache(max_bytes=3000)
-        buf = sam._abs_pos_cache._buffer
+        sam._abs_pos_embed = InterpolatedPosEmbed(max_bytes=3000)
+        buf = sam._abs_pos_embed._buffer
         buf_start = buf.data_ptr()
         buf_end = buf_start + buf.numel()
 
         # Pre-allocated buffer must be non-persistent (absent from state_dict).
-        assert "_abs_pos_cache._buffer" not in sam.state_dict()
+        assert "_abs_pos_embed._buffer" not in sam.state_dict()
 
         with torch.inference_mode():
             pinned = sam.get_abs_pos(sam.pos_embed, 4)
@@ -188,7 +194,7 @@ class TestAbsPosEmbedCache:
             again = sam.get_abs_pos(sam.pos_embed, 4)
 
         assert buf_start <= pinned.data_ptr() < buf_end
-        assert sam._abs_pos_cache._offset <= buf.numel()
+        assert sam._abs_pos_embed._offset <= buf.numel()
         assert again is pinned
 
     def test_deepclip_and_step3_embeddings_cache_and_reload(self):
@@ -275,7 +281,7 @@ class TestAbsPosEmbedCache:
     def test_cold_cache_capture_does_not_populate_cache(self, monkeypatch):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
-        assert sam._abs_pos_cache is not None
+        assert sam._abs_pos_embed is not None
         expected = ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6)
 
         monkeypatch.setattr(
@@ -285,19 +291,19 @@ class TestAbsPosEmbedCache:
             out = sam.get_abs_pos(sam.pos_embed, 6)
 
         assert torch.equal(out, expected)
-        assert len(sam._abs_pos_cache._entries) == 0
-        assert sam._abs_pos_cache._offset == 0
+        assert len(sam._abs_pos_embed._entries) == 0
+        assert sam._abs_pos_embed._offset == 0
 
     def test_torch_compile_bypasses_cache(self):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
-        assert sam._abs_pos_cache is not None
+        assert sam._abs_pos_embed is not None
 
         compiled = torch.compile(sam.get_abs_pos, backend="eager")
         with torch.inference_mode():
             out = compiled(sam.pos_embed, 6)
 
-        assert len(sam._abs_pos_cache._entries) == 0
+        assert len(sam._abs_pos_embed._entries) == 0
         assert torch.equal(out, ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6))
 
     def test_sam_use_abs_pos_false_skips_cache_allocation(self):
@@ -311,7 +317,7 @@ class TestAbsPosEmbedCache:
             use_abs_pos=False,
         ).eval()
         assert sam.pos_embed is None
-        assert sam._abs_pos_cache is None
+        assert sam._abs_pos_embed is None
 
     def test_cache_refresh_inside_inference_mode(self):
         sam = _make_small_sam()
@@ -332,46 +338,154 @@ class TestAbsPosEmbedCache:
         )
 
     def test_cache_reclaims_offset_on_dtype_and_shape_invalidation(self):
-        cache = InterpolatedPosEmbedCache(max_bytes=4096)
+        layer = InterpolatedPosEmbed(num_prefix_tokens=1, max_bytes=4096)
         weight = torch.randn(1, 17, 16, dtype=torch.float32)
 
         with torch.inference_mode():
-            _ = cache(weight, 3, interpolate_cls_abs_pos)
-        assert cache._offset > 0
-        assert len(cache._entries) == 1
+            _ = layer(weight, 3)
+        assert layer._offset > 0
+        assert len(layer._entries) == 1
 
         # Casting weight dtype leaves the uint8 buffer untouched; refresh must
         # drop stale dtype entries and reclaim the buffer offset.
         weight_bf16 = weight.to(torch.bfloat16)
-        cache.refresh(weight_bf16, interpolate_cls_abs_pos)
-        assert len(cache._entries) == 0
-        assert cache._offset == 0
+        layer.refresh(weight_bf16)
+        assert len(layer._entries) == 0
+        assert layer._offset == 0
 
         # Shape mismatch on the sole entry should also reclaim the offset before
         # allocating the replacement slot.
         with torch.inference_mode():
-            first = cache(weight_bf16, 3, interpolate_cls_abs_pos)
-        first_offset = cache._offset
+            first = layer(weight_bf16, 3)
+        first_offset = layer._offset
         wider_weight = torch.randn(1, 17, 32, dtype=torch.bfloat16)
         with torch.inference_mode():
-            second = cache(wider_weight, 3, interpolate_cls_abs_pos)
+            second = layer(wider_weight, 3)
         assert second.shape == (1, 10, 32)
         assert second.data_ptr() == first.data_ptr()
-        assert cache._offset == second.nbytes
-        assert cache._offset > first_offset
+        assert layer._offset == second.nbytes
+        assert layer._offset > first_offset
 
-    def test_custom_op_registration_and_dispatch(self):
-        assert op_registry["interpolated_pos_embed_cache"] is InterpolatedPosEmbedCache
-        cache = InterpolatedPosEmbedCache(max_bytes=4096, enforce_enable=True)
-        if current_platform.is_cuda():
-            assert cache._forward_method == cache.forward_cuda
-        elif current_platform.is_rocm():
-            assert cache._forward_method == cache.forward_hip
-        else:
-            assert cache._forward_method == cache.forward_native
+    def test_generalized_modes_rectangular_and_prefix_tokens(self):
+        torch.manual_seed(0)
 
+        # Bilinear, antialias=False, align_corners=True, rectangular src & tgt,
+        # and 2 prefix tokens (e.g., CLS + register token).
+        layer_rect = InterpolatedPosEmbed(
+            mode="bilinear",
+            antialias=False,
+            align_corners=True,
+            num_prefix_tokens=2,
+            max_bytes=16384,
+        )
+        weight = torch.randn(2 + 4 * 6, 16, dtype=torch.float32)
+        with torch.inference_mode():
+            out1 = layer_rect(weight, (3, 5), src_size=(4, 6))
+            out2 = layer_rect(weight, (3, 5), src_size=(4, 6))
+            # src == tgt fast path skips cache and returns unsqueezed view.
+            same = layer_rect(weight, (4, 6), src_size=(4, 6))
+
+        assert out1 is out2
+        assert len(layer_rect._entries) == 1
+        assert torch.equal(same, weight.unsqueeze(0))
+        ref_patches = (
+            F.interpolate(
+                weight[2:].view(1, 4, 6, 16).permute(0, 3, 1, 2),
+                size=(3, 5),
+                mode="bilinear",
+                align_corners=True,
+                antialias=False,
+            )
+            .permute(0, 2, 3, 1)
+            .reshape(15, 16)
+        )
+        ref = torch.cat([weight[:2], ref_patches], dim=0).unsqueeze(0)
+        assert torch.equal(out1, ref)
+
+        # 2D patches without CLS (num_prefix_tokens=0) + rectangular target.
+        layer_no_cls = InterpolatedPosEmbed(
+            mode="bicubic",
+            antialias=False,
+            align_corners=False,
+            num_prefix_tokens=0,
+            max_bytes=16384,
+        )
+        weight_no_cls = torch.randn(1, 16, 12, dtype=torch.float32)
+        with torch.inference_mode():
+            out_no_cls = layer_no_cls(weight_no_cls, (2, 5))
+            same_no_cls = layer_no_cls(weight_no_cls, (4, 4))
+        assert same_no_cls is weight_no_cls
+        assert len(layer_no_cls._entries) == 1
+        ref_no_cls = (
+            F.interpolate(
+                weight_no_cls.view(1, 4, 4, 12).permute(0, 3, 1, 2),
+                size=(2, 5),
+                mode="bicubic",
+                align_corners=False,
+                antialias=False,
+            )
+            .permute(0, 2, 3, 1)
+            .reshape(1, 10, 12)
+        )
+        assert torch.equal(out_no_cls, ref_no_cls)
+
+    def test_pluggable_layer_standalone_compile_and_multi_slot_refresh(
+        self, monkeypatch
+    ):
+        assert op_registry["interpolated_pos_embed"] is InterpolatedPosEmbed
+
+        # Standalone construction works without an active VllmConfig.
+        with set_current_vllm_config(None):
+            standalone = InterpolatedPosEmbed(num_prefix_tokens=1, max_bytes=16384)
         weight = torch.randn(1, 17, 16, dtype=torch.float32)
         with torch.inference_mode():
-            out_native = cache.forward_native(weight, 3, interpolate_cls_abs_pos)
-            out_cuda = cache.forward_cuda(weight, 3, interpolate_cls_abs_pos)
-        assert torch.equal(out_native, out_cuda)
+            slot3 = standalone(weight, 3)
+            slot5 = standalone(weight, 5)
+        ptr3, ptr5 = slot3.data_ptr(), slot5.data_ptr()
+
+        # Mutating weight via copy_ refreshes ALL cached slots in place,
+        # preserving data_ptr() for every captured resolution.
+        with torch.no_grad():
+            weight.copy_(torch.randn_like(weight) + 3.0)
+        with torch.inference_mode():
+            refreshed3 = standalone(weight, 3)
+            refreshed5 = standalone(weight, 5)
+        assert refreshed3.data_ptr() == ptr3
+        assert refreshed5.data_ptr() == ptr5
+        assert torch.equal(refreshed3, interpolate_cls_abs_pos(weight, 3))
+        assert torch.equal(refreshed5, interpolate_cls_abs_pos(weight, 5))
+
+        # Under VLLM_COMPILE (custom_ops=["none"]) and torch.compile(fullgraph=True)
+        # on CUDA, PluggableLayer still hits Triton with zero cache mutation.
+        if HAS_TRITON and torch.cuda.is_available():
+            import vllm.model_executor.layers.interp_pos_embed as pos_embed_mod
+
+            triton_calls = 0
+            orig_triton = pos_embed_mod.triton_interpolate_abs_pos
+
+            def counting_triton(abs_pos: torch.Tensor, tgt_grid: int):
+                nonlocal triton_calls
+                triton_calls += 1
+                return orig_triton(abs_pos, tgt_grid)
+
+            monkeypatch.setattr(
+                pos_embed_mod, "triton_interpolate_abs_pos", counting_triton
+            )
+            cfg_compile = VllmConfig(
+                compilation_config=CompilationConfig(
+                    mode=CompilationMode.VLLM_COMPILE, custom_ops=["none"]
+                )
+            )
+            with set_current_vllm_config(cfg_compile):
+                layer_gpu = InterpolatedPosEmbed(num_prefix_tokens=1).cuda()
+                weight_gpu = torch.randn(
+                    1, 16 * 16 + 1, 256, device="cuda", dtype=torch.bfloat16
+                )
+                compiled = torch.compile(layer_gpu, fullgraph=True)
+                with torch.inference_mode():
+                    out = compiled(weight_gpu, 10)
+                    ref = interpolate_cls_abs_pos(weight_gpu, 10)
+                assert triton_calls > 0
+                assert len(layer_gpu._entries) == 0
+                assert torch.equal(out[:, :1], ref[:, :1])
+                torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)

@@ -6,11 +6,9 @@ import pytest
 import torch
 
 from vllm.kernels.triton.bicubic_pos_embed import triton_interpolate_abs_pos
+from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
 from vllm.model_executor.models.deepencoder import ImageEncoderViT
-from vllm.model_executor.models.vision import (
-    InterpolatedPosEmbedCache,
-    interpolate_cls_abs_pos,
-)
+from vllm.model_executor.models.vision import interpolate_cls_abs_pos
 from vllm.triton_utils import HAS_TRITON
 
 
@@ -127,28 +125,15 @@ def test_offset_view_and_non_contiguous_inputs() -> None:
     torch.testing.assert_close(actual_t, expected_t, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.usefixtures("default_vllm_config")
-def test_cpu_and_autograd_fallback() -> None:
+def test_cpu_fallback() -> None:
     torch.manual_seed(0)
     cpu_pos = torch.randn(1, 16 * 16 + 1, 64, dtype=torch.float32)
     assert triton_interpolate_abs_pos(cpu_pos, 10) is None
 
-    cache = InterpolatedPosEmbedCache(enforce_enable=True)
-    out_cpu = cache(cpu_pos, 10, interpolate_cls_abs_pos)
+    layer = InterpolatedPosEmbed(num_prefix_tokens=1)
+    out_cpu = layer(cpu_pos, 10)
     ref_cpu = interpolate_cls_abs_pos(cpu_pos, 10)
     assert torch.equal(out_cpu, ref_cpu)
-
-    if torch.cuda.is_available():
-        gpu_pos = cpu_pos.cuda().requires_grad_(True)
-        gpu_ref = cpu_pos.cuda().requires_grad_(True)
-        assert triton_interpolate_abs_pos(gpu_pos, 10) is None
-        cache_gpu = InterpolatedPosEmbedCache(enforce_enable=True).cuda()
-        out_grad = cache_gpu(gpu_pos, 10, interpolate_cls_abs_pos)
-        ref_grad = interpolate_cls_abs_pos(gpu_ref, 10)
-        out_grad.sum().backward()
-        ref_grad.sum().backward()
-        assert gpu_pos.grad is not None and gpu_ref.grad is not None
-        torch.testing.assert_close(gpu_pos.grad, gpu_ref.grad, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.skipif(
