@@ -570,6 +570,9 @@ def test_qsa_nvfp4_store_matches_reference(num_kv_heads: int) -> None:
         pytest.param(32, 6, 1, 800, True, 5, id="bp32_tp4_r32"),
         pytest.param(128, 24, 2, 1568, True, 7, id="bp256_tp1_r128"),
         pytest.param(257, 6, 1, 800, True, 13, id="bp257_tp4_r257"),
+        # BLOCK_M 4 (Qwen4-35B-A3B at TP4) decodes even and odd dims separately.
+        pytest.param(1, 4, 1, 800, True, 2, id="bp1_tp4_m4_r1"),
+        pytest.param(64, 4, 1, 784, True, 5, id="bp64_tp4_m4_r64"),
     ],
 )
 def test_qsa_nvfp4_sparse_paged_attention_correctness(

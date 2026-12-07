@@ -29,24 +29,65 @@ def _maybe_dequant(tile):
 
 
 @triton.jit
-def _nvfp4_dequant(packed, shift, scale_bytes):
-    """Decode E2M1 nibbles (bit 3 = sign) times their E4M3 block scale, in fp32.
+def _e2m1_to_f32(code):
+    """E2M1 code (bit 3 = sign) to fp32, built from the IEEE bits.
+
+    Magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6}.
+    """
+    exponent = (code >> 1) & 3
+    mantissa = code & 1
+    bits = tl.where(
+        exponent == 0,
+        mantissa * (126 << 23),
+        ((exponent + 126) << 23) | (mantissa << 22),
+    )
+    return (bits | ((code & 8) << 28)).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _e4m3fn_to_f32(scale_bytes):
+    """E4M3FN byte to fp32, built from the IEEE bits.
+
+    Same values as a `float8e4nv` bitcast, including NaN for 0x7F/0xFF (the
+    store kernel writes 0x7F for a group with a non-finite input).
+    """
+    byte = scale_bytes.to(tl.int32)
+    exponent = (byte >> 3) & 0xF
+    mantissa = byte & 7
+    normal = (((exponent + 120) << 23) | (mantissa << 20)).to(tl.float32, bitcast=True)
+    value = tl.where(exponent == 0, mantissa.to(tl.float32) * 0.001953125, normal)
+    value = tl.where((byte & 0x7F) == 0x7F, float("nan"), value)
+    return tl.where((byte & 0x80) != 0, -value, value)
+
+
+@triton.jit
+def _nvfp4_rows(rows, valid, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Dequantize BLOCK_N NVFP4 cache rows to a [BLOCK_N, HEAD_DIM] fp32 tile.
 
     Matches `ops/qsa_nvfp4._store_qat_row`: element 2j is the low nibble of
-    data byte j, 2j+1 the high nibble; magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6}.
-    Every product is exact in bf16 (<= 5 significant bits).
+    data byte j, 2j+1 the high nibble, times the E4M3 scale of its group of
+    16. Each data byte and scale byte is loaded once. Every product is exact
+    in bf16 (<= 6 significant bits).
     """
-    code = (packed.to(tl.int32) >> shift) & 0xF
-    mag = code & 7
-    exponent = mag >> 1
-    mantissa = (mag & 1).to(tl.float32)
-    value = tl.where(
-        exponent == 0,
-        0.5 * mantissa,
-        (1.0 + 0.5 * mantissa) * tl.math.exp2((exponent - 1).to(tl.float32)),
+    packed = tl.load(
+        rows[:, None] + tl.arange(0, HEAD_DIM // 2)[None, :],
+        mask=valid[:, None],
+        other=0,
+    ).to(tl.int32)
+    scales = _e4m3fn_to_f32(
+        tl.load(
+            rows[:, None] + HEAD_DIM // 2 + tl.arange(0, HEAD_DIM // 16)[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
     )
-    value = tl.where((code & 8) != 0, -value, value)
-    return value * scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    scales = tl.reshape(
+        tl.broadcast_to(scales[:, :, None], (BLOCK_N, HEAD_DIM // 16, 8)),
+        (BLOCK_N, HEAD_DIM // 2),
+    )
+    low = _e2m1_to_f32(packed & 0xF) * scales
+    high = _e2m1_to_f32(packed >> 4) * scales
+    return tl.reshape(tl.join(low, high), (BLOCK_N, HEAD_DIM))
 
 
 @triton.jit(
@@ -99,6 +140,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
     IS_NVFP4: tl.constexpr = False,
+    NVFP4_SPLIT_DIMS: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
@@ -130,7 +172,33 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     )
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    if NVFP4_SPLIT_DIMS:
+        # NVFP4 byte j holds dims 2j (low nibble) and 2j+1 (high nibble). The
+        # loop works on the even and odd dims separately, so packed rows are
+        # decoded in their stored order and interleaved once after the loop
+        # (faster than the joined [BLOCK_N, HEAD_DIM] tile at BLOCK_M <= 4).
+        half_offsets = tl.arange(0, HEAD_DIM // 2)
+        query_even = tl.load(
+            q_ptr
+            + row * stride_q_row
+            + (first_head + head_offsets[:, None]) * stride_q_head
+            + 2 * half_offsets[None, :],
+            mask=head_offsets[:, None] < GROUP_SIZE,
+            other=0.0,
+        )
+        query_odd = tl.load(
+            q_ptr
+            + row * stride_q_row
+            + (first_head + head_offsets[:, None]) * stride_q_head
+            + 2 * half_offsets[None, :]
+            + 1,
+            mask=head_offsets[:, None] < GROUP_SIZE,
+            other=0.0,
+        )
+        accumulator_even = tl.zeros((BLOCK_M, HEAD_DIM // 2), dtype=tl.float32)
+        accumulator_odd = tl.zeros((BLOCK_M, HEAD_DIM // 2), dtype=tl.float32)
+    else:
+        accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     # softmax_scale is the host-side attention scale (1/sqrt(head_dim), with the
     # fp8 K dequant scale already pre-multiplied in); convert to log2 units once
     # here for the exp2-based online softmax.
@@ -190,32 +258,44 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 + page_offset * stride_v_token
                 + kv_head * stride_v_head
             )
-            keys = _nvfp4_dequant(
+        if NVFP4_SPLIT_DIMS:
+            # Each data byte is loaded once; a scale byte is read by the 8
+            # bytes of its group (same address, cache hits).
+            k_packed = tl.load(
+                k_rows[None, :] + half_offsets[:, None],
+                mask=valid[None, :],
+                other=0,
+            ).to(tl.int32)
+            k_scales = _e4m3fn_to_f32(
                 tl.load(
-                    k_rows[None, :] + (dim_offsets // 2)[:, None],
+                    k_rows[None, :] + HEAD_DIM // 2 + (half_offsets // 8)[:, None],
                     mask=valid[None, :],
                     other=0,
-                ),
-                ((dim_offsets % 2) * 4)[:, None],
+                )
+            )
+            v_packed = tl.load(
+                v_rows[:, None] + half_offsets[None, :],
+                mask=valid[:, None],
+                other=0,
+            ).to(tl.int32)
+            v_scales = _e4m3fn_to_f32(
                 tl.load(
-                    k_rows[None, :] + HEAD_DIM // 2 + (dim_offsets // 16)[:, None],
-                    mask=valid[None, :],
-                    other=0,
-                ),
-            ).to(query.dtype)
-            values = _nvfp4_dequant(
-                tl.load(
-                    v_rows[:, None] + (dim_offsets // 2)[None, :],
+                    v_rows[:, None] + HEAD_DIM // 2 + (half_offsets // 8)[None, :],
                     mask=valid[:, None],
                     other=0,
-                ),
-                ((dim_offsets % 2) * 4)[None, :],
-                tl.load(
-                    v_rows[:, None] + HEAD_DIM // 2 + (dim_offsets // 16)[None, :],
-                    mask=valid[:, None],
-                    other=0,
-                ),
-            ).to(query.dtype)
+                )
+            )
+            keys_even = (_e2m1_to_f32(k_packed & 0xF) * k_scales).to(query.dtype)
+            keys_odd = (_e2m1_to_f32(k_packed >> 4) * k_scales).to(query.dtype)
+            values_even = (_e2m1_to_f32(v_packed & 0xF) * v_scales).to(query.dtype)
+            values_odd = (_e2m1_to_f32(v_packed >> 4) * v_scales).to(query.dtype)
+            scores = tl.dot(query_odd, keys_odd, acc=tl.dot(query_even, keys_even))
+        elif IS_NVFP4:
+            keys = tl.trans(_nvfp4_rows(k_rows, valid, HEAD_DIM, BLOCK_N)).to(
+                query.dtype
+            )
+            values = _nvfp4_rows(v_rows, valid, HEAD_DIM, BLOCK_N).to(query.dtype)
+            scores = tl.dot(query, keys)
         else:
             keys = tl.load(
                 k_cache_ptr
@@ -236,7 +316,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 other=0.0,
             )
             values = _maybe_dequant(values)
-        scores = tl.dot(query, keys)
+            scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
         # caches the K dequant scale is already folded into softmax_scale on the
         # host.
@@ -247,14 +327,30 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
-        accumulator = tl.dot(
-            probabilities.to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
+        if NVFP4_SPLIT_DIMS:
+            accumulator_even = tl.dot(
+                probabilities.to(query.dtype),
+                values_even,
+                acc=accumulator_even * alpha[:, None],
+            )
+            accumulator_odd = tl.dot(
+                probabilities.to(query.dtype),
+                values_odd,
+                acc=accumulator_odd * alpha[:, None],
+            )
+        else:
+            accumulator = tl.dot(
+                probabilities.to(values.dtype),
+                values,
+                acc=accumulator * alpha[:, None],
+            )
         normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
         max_value = next_max
 
+    if NVFP4_SPLIT_DIMS:
+        accumulator = tl.reshape(
+            tl.join(accumulator_even, accumulator_odd), (BLOCK_M, HEAD_DIM)
+        )
     has_values = normalizer > 0
     # Fold the fp8 V dequant scale (output_scale, 1.0 for bf16) into a per-row
     # reciprocal normalizer, so the output is a per-row multiply rather than a
@@ -568,7 +664,7 @@ _XPU_BLOCK_N = 8
 _XPU_LAUNCH = {
     "bf16": (2, 2, 4096, 64),
     "fp8": (2, 4, 4096, 64),
-    "nvfp4": (8, 8, 2048, 128),
+    "nvfp4": (2, 4, 2048, 64),
 }
 
 
@@ -825,6 +921,7 @@ def _qsa_sparse_paged_splitk(
         if physical_indices
         else 0,
         IS_NVFP4=is_nvfp4,
+        NVFP4_SPLIT_DIMS=is_nvfp4 and block_m <= 4,
         num_warps=partial_warps,
         num_stages=2,
         launch_pdl=use_pdl,
