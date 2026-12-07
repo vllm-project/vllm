@@ -274,9 +274,6 @@ class DFlashQwen3Attention(nn.Module):
     This layer handles only query tokens via standard attention.
     Adapted from Qwen3Attention."""
 
-    # Set after loading (`DFlashQwen3Model._build_fused_kv_buffers`).
-    fuse_qknorm_rope_kv_insert = False
-
     def __init__(
         self,
         hidden_size: int,
@@ -380,6 +377,8 @@ class DFlashQwen3Attention(nn.Module):
                     )
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        # Set after loading (`DFlashQwen3Model._build_fused_kv_buffers`).
+        self.fuse_qknorm_rope_kv_insert = False
 
     def can_fuse_qknorm_rope_kv_insert(self) -> bool:
         """Whether `dflash_qknorm_rope_kv_insert` implements this layer's QK norm,

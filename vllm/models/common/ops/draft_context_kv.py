@@ -196,6 +196,13 @@ class ContextKVWriter:
         if addresses != self._addresses:
             # A captured graph would replay the H2D copy from a transient buffer.
             assert not torch.cuda.is_current_stream_capturing()
+            assert all(
+                a.attn_backend.get_name() in ("FLASH_ATTN", "FLASHINFER")
+                and a.impl.dcp_world_size == 1
+                and a.kv_sharing_target_layer_name is None
+                and a.kv_cache_dtype == attns[0].kv_cache_dtype
+                for a in attns
+            )
             ptrs = async_tensor_h2d(list(addresses), kv.device, torch.int64)
             self._ptrs = ptrs[: len(caches)], ptrs[len(caches) :] if fp8 else None
             self._addresses = addresses
