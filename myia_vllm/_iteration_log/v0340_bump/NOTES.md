@@ -85,6 +85,17 @@ sont conservés. Tout restart s'annonce sur `global` avant le geste.
 
 ## Retirer l'overlay
 
-Dès qu'une release amont porte un correctif équivalent (suivi : notre PR amont #63551, design
-demandé par `orozery`), on rejoue `regression.sh` sur la nouvelle release stock. Si les 3 tests
+Dès qu'une release amont porte un correctif équivalent, on rejoue `regression.sh` sur la nouvelle
+release stock.
+
+**Suivi au 2026-12-07 : la PR amont #63551 a été FERMÉE le 2026-12-06 à 19:27Z** (mergify y avait
+signalé un conflit le 05/12 ; `main` a depuis migré vers `commit_hits`/`claim_hits`, #70759/#70760,
+ce qui périme la variante step-scoped). Le successeur est **#71363**, « Reserve a committed load with
+pins until it is read » (part 4 de la série read-only-lookup, RFC #66782) : il épingle le plan
+committed à `commit_hits` et tient les épingles jusqu'à la lecture, donc il couvre aussi le chargement
+asynchrone différé que #63551 listait comme trou. **#71363 a été FUSIONNÉE le 2026-12-07 à
+16:56:24Z** (12 fichiers, +467/−51) : le correctif est désormais dans `main`, pas dans v0.34.0. ⇒
+l'overlay reste en production jusqu'à ce qu'une **release** porte ce commit ; son retrait se fera
+alors par `regression.sh` sur l'image stock. Le test de reproduction est conservé hors dépôt :
+`D:/vllm/.tmp/rev/evidence-63551/test_lookup_hit_pinning.py` (sha256 `ea3b793f7ddc5be6`). Si les 3 tests
 passent sans overlay, on revient à l'image stock.
