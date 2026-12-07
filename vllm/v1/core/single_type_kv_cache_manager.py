@@ -1895,11 +1895,11 @@ class MambaManager(SingleTypeKVCacheManager):
             # common block grid (LCM of all groups' block sizes) so a follow-up
             # turn can resume from it. When that grid is coarser than the Mamba
             # block, the held state lags behind the running state and needs a
-            # third block next to the usual two (previous state copied from, and
-            # current state). Mamba and attention blocks normally have the same
-            # token size, so in practice this happens only with DCP > 1, where
-            # attention blocks are DCP times larger, or when the Mamba block was
-            # lowered below the attention block.
+            # block next to the usual three (previous state copied from, current
+            # state, and the held prompt state). Mamba and attention blocks
+            # normally have the same token size, so in practice this happens
+            # only with DCP > 1, where attention blocks are DCP times larger, or
+            # when the Mamba block was lowered below the attention block.
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
@@ -1907,7 +1907,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 and attn_block_size * dcp_size > block_size
             )
             return (
-                2
+                3
                 + decode_hold
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
@@ -1965,6 +1965,9 @@ class MambaManager(SingleTypeKVCacheManager):
             self.last_state_block_idx: dict[str, int] = {}
             self._num_retired_blocks: dict[str, int] = {}
             self._decode_resume_blocks: dict[str, int] = {}
+            # Request ID -> its prompt replay-boundary state, held until the
+            # request is freed.
+            self._held_prompt_states: dict[str, KVCacheBlock] = {}
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
             # Block indices left holding a mid-block input state when a prefill
@@ -2168,6 +2171,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 # Hold one common-boundary state; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
+        if self.prefix_caching and num_prompt_tokens is not None:
+            self._hold_retiring_prompt_state(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
         )
@@ -2190,6 +2197,49 @@ class MambaManager(SingleTypeKVCacheManager):
                 if blocks[last_state_block_idx] != self._null_block:
                     self.block_pool.free_blocks([blocks[last_state_block_idx]])
                     blocks[last_state_block_idx] = self._null_block
+
+    def _in_replay_window(self, num_tokens: int | None, num_prompt_tokens: int) -> bool:
+        """Whether a cached state at `num_tokens` is the prompt state that a
+        follow-up turn extending the prompt resumes from."""
+        return num_tokens is not None and (
+            get_reusable_prefix_length(
+                num_prompt_tokens,
+                self.block_pool.num_hash_lookahead_tokens,
+                self.cache_hit_alignment_tokens,
+            )
+            <= num_tokens
+            <= num_prompt_tokens
+        )
+
+    def _hold_prompt_state(self, request_id: str, block: KVCacheBlock) -> None:
+        """Keep a reference to the request's prompt state until it is freed,
+        so it stays hittable however long the request decodes."""
+        if (prev := self._held_prompt_states.get(request_id)) is not None:
+            self.block_pool.free_blocks([prev])
+        self._held_prompt_states[request_id] = block
+
+    def _hold_retiring_prompt_state(
+        self, request_id: str, processed_tokens: int, num_prompt_tokens: int
+    ) -> None:
+        """Move the newest prompt state that `remove_skipped_blocks` is about
+        to retire from the block table to the hold."""
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return
+        # The blocks the retirement below frees, newest first.
+        start = self._num_retired_blocks.get(request_id, 0)
+        end = min(cdiv(processed_tokens, self.block_size) - 1, len(blocks))
+        candidates = list(range(end - 1, start - 1, -1))
+        last_idx = self.last_state_block_idx.get(request_id)
+        if last_idx is not None and last_idx < min(start, end):
+            candidates.append(last_idx)
+        for idx in candidates:
+            if self._in_replay_window(
+                blocks[idx].block_hash_num_tokens, num_prompt_tokens
+            ):
+                self._hold_prompt_state(request_id, blocks[idx])
+                blocks[idx] = self._null_block
+                return
 
     @staticmethod
     def _is_prefill_chunk(
@@ -2511,6 +2561,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 is not None
             ):
                 self._record_cached_boundary(request.request_id, block)
+                if self._in_replay_window(ckpt_pos, request.num_prompt_tokens):
+                    self.block_pool.touch([block])
+                    self._hold_prompt_state(request.request_id, block)
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
         return (offset, block)
 
@@ -2561,7 +2614,9 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        held = None
         if self.prefix_caching:
+            held = self._held_prompt_states.pop(request_id, None)
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
@@ -2587,7 +2642,9 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        blocks = super().pop_blocks_for_free(request_id)
+        # Freed in reverse, so the held prompt state is evicted last.
+        return blocks if held is None else [held, *blocks]
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only

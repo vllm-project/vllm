@@ -6877,17 +6877,18 @@ def test_mamba_decode_retains_only_latest_common_boundary(
 @pytest.mark.parametrize(
     "attn_block_size,dcp,retention_interval,expected_blocks",
     [
-        (16, 1, 0, 2),
-        (16, 8, 0, 3),
-        (128, 1, 0, 3),
-        (16, 8, None, 2),
-        (128, 1, None, 2),
+        (16, 1, 0, 3),
+        (16, 8, 0, 4),
+        (128, 1, 0, 4),
+        (16, 8, None, 3),
+        (128, 1, None, 3),
     ],
 )
 def test_mamba_decode_common_boundary_capacity_reservation(
     attn_block_size, dcp, retention_interval, expected_blocks
 ):
-    """Only mismatched-grid sparse retention reserves the third Mamba state."""
+    """Every request reserves its previous, current and held prompt states;
+    only mismatched-grid sparse retention reserves a fourth."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -6903,6 +6904,95 @@ def test_mamba_decode_common_boundary_capacity_reservation(
         )
         == expected_blocks
     )
+
+
+def _decode_with_eviction_pressure(manager, req, num_steps):
+    """Decode `req` while other requests take every free block each step."""
+    pool = manager.block_pool
+    for token in range(1000, 1000 + num_steps):
+        req.append_output_token_ids(token)
+        assert manager.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+        pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+
+
+@pytest.mark.parametrize("detached_checkpoint", [False, True])
+@pytest.mark.parametrize("retention_interval", [0, None])
+def test_mamba_prompt_state_survives_eviction_while_decoding(
+    retention_interval, detached_checkpoint
+):
+    """A request holds its prompt's Mamba checkpoint while it decodes, so the
+    session's next turn resumes from it even if every LRU block was evicted
+    in the meantime. The checkpoint is either the end state of a prefill chunk
+    or exported from a one-pass prefill into a detached block."""
+    config = _make_hybrid_kv_cache_config(16, 40, ["full", "mamba"])
+    if detached_checkpoint:
+        _replace_group(
+            config, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16
+        )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=retention_interval,
+    )
+    prompt = list(range(85))  # Replay boundary 84 -> checkpoint at 80.
+    req = make_request("0", prompt, 16, sha256)
+    for chunk_end in (85,) if detached_checkpoint else (80, 85):
+        assert manager.allocate_slots(req, chunk_end - req.num_computed_tokens)
+        req.num_computed_tokens = chunk_end
+    # The scheduler releases detached checkpoints after their step.
+    manager.block_pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    _decode_with_eviction_pressure(manager, req, 40)
+    manager.free(req)
+
+    next_turn = make_request("1", prompt + [7] * 40, 16, sha256)
+    assert manager.get_computed_blocks(next_turn)[1] == 80
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+
+
+def test_mamba_held_prompt_state_freed_last_and_reheld_on_resume():
+    """The held prompt state is released when the request is freed (finished
+    or preempted), after the request's other blocks, so it is the freshest LRU
+    entry; a preempted request that resumes from it holds it again."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"]),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    pool = manager.block_pool
+    req = make_request("0", list(range(85)), 16, sha256)
+    for chunk_end in (80, 85):
+        assert manager.allocate_slots(req, chunk_end - req.num_computed_tokens)
+        req.num_computed_tokens = chunk_end
+    cached = pool.get_cached_block(req.block_hashes[4], kv_cache_group_ids=[1])
+    assert cached is not None
+    [checkpoint] = cached
+    req.append_output_token_ids(1000)
+    assert manager.allocate_slots(req, 1)
+    req.num_computed_tokens += 1
+    assert manager.get_blocks("0").blocks[1][4].is_null
+    assert checkpoint.ref_cnt == 1
+
+    # Preempt, then resume from the prefix cache in a later step.
+    manager.free(req)
+    assert pool.free_block_queue.get_all_free_blocks()[-1] is checkpoint
+    manager.new_step_starts()
+    req.num_computed_tokens = 0
+    computed, num_computed, _ = manager.get_computed_blocks(req)
+    assert num_computed == 80
+    assert manager.allocate_slots(
+        req, req.num_tokens - num_computed, num_computed, computed
+    )
+    req.num_computed_tokens = req.num_tokens
+    req.append_output_token_ids(1001)
+    assert manager.allocate_slots(req, 1)
+    assert checkpoint.ref_cnt == 1
+    manager.free(req)
+    assert all(block.ref_cnt == 0 for block in pool.blocks)
 
 
 def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
