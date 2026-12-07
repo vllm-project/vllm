@@ -43,6 +43,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(
+    ("counts", "capacity", "graph_mode", "expected"),
+    [
+        ([1] * 8, 1024, "FULL", 1),
+        ([17] + [0] * 7, 1024, "FULL", 3),
+        ([1024] * 8, 1024, "FULL", 1024),
+        ([0] * 8, 1024, "FULL", None),
+        ([8] * 8, 1024, "NONE", None),
+        ([8] * 8, 1024, "PIECEWISE", None),
+        ([513] + [1] * 7, 512, "FULL", None),
+        ([1025] + [1] * 7, 2048, "FULL", None),
+    ],
+)
+def test_ergo_fused_ep_policy_uses_dp_wide_rows(counts, capacity, graph_mode, expected):
+    from vllm.config import CUDAGraphMode
+    from vllm.models.ergo.amd.fused_ep import fused_ep_rows_hint
+
+    assert fused_ep_rows_hint(counts, capacity, CUDAGraphMode[graph_mode]) == expected
+
+
 # Helpers -----------------------------------------------------------------
 
 
@@ -1252,6 +1272,43 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
             rejections.append(str(e))
     # A backend may also list EP-only experts (MoRI); one class must accept.
     assert len(rejections) < len(experts_classes), rejections
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+        AiterMxfp4Mxfp8Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    config = make_dummy_moe_config(
+        num_experts=256,
+        experts_per_token=8,
+        hidden_dim=8192,
+        intermediate_size=2048,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    # The oracle supplies no activation key for either of these two candidates.
+    # The fixed MXFP8 variant still cannot execute gate-only ReLU².
+    supported, reason = AiterMxfp4Experts.is_supported_config(
+        AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert supported, reason
+    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
+        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert not supported
+    assert reason == "AITER ReLU² MXFP4 requires BF16 activations"
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
