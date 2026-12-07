@@ -123,10 +123,11 @@ class SymmMemAGMMKernel(AGMMKernel):
 class AGMMFactory:
     """The factory selecting an AGMM kernel for one ColumnParallelLinear.
 
-    Models opt a layer into fused all-gather + GEMM by passing this factory
-    to `ColumnParallelLinear(..., agmm_factory=...)`. The kernel is selected
-    through `LinearKernelRegistry`: built-in backends are generic, and a
-    model needing its own kernel registers it there for its model type.
+    Models opt a layer into fused all-gather + GEMM by passing
+    `fused_gemm_comms=True` to the layer; the layer binds the kernel this
+    factory selects through `LinearKernelRegistry`: built-in backends are
+    generic, and a model needing its own kernel registers it there for its
+    model type.
     """
 
     def create(

@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Factory-injected fused collective-linear (AGMM/MMRS) integration.
+"""Opt-in fused collective-linear (AGMM/MMRS) integration.
 
 ColumnParallelLinear / RowParallelLinear keep their common execution entry:
 `forward` dispatches through `try_fused_gemm_comm`, which returns the fused
 result when the kernel bound at init accepts the forward, and falls back to
 explicit communication + the ordinary QuantMethod GEMM otherwise.
 
-The kernel is chosen by a factory the model injects:
-- No factory (the default): the layer keeps its original behavior and adds
-  no communication.
-- AGMMFactory / MMRSFactory: kernels are selected through
-  LinearKernelRegistry from the layer's quant method, dtype, weight layout
-  and hardware; a model needing its own kernel registers it for its model
-  type.
+The opt-in is the `fused_gemm_comms` flag the model sets:
+- `fused_gemm_comms=False` (the default): the layer keeps its original
+  behavior and adds no communication.
+- `fused_gemm_comms=True`: kernels are selected through AGMMFactory /
+  MMRSFactory backed by LinearKernelRegistry from the layer's quant method,
+  dtype, weight layout and hardware; a model needing its own kernel
+  registers it for its model type.
 """
 
 import sys
@@ -51,7 +51,7 @@ from vllm.model_executor.layers.linear import (
 def _column_layer(*, factory: bool = True) -> ColumnParallelLinear:
     layer = object.__new__(ColumnParallelLinear)
     nn.Module.__init__(layer)
-    layer._agmm_factory = Mock() if factory else None
+    layer._fused_gemm_comms = factory
     layer._agmm_kernel = None
     layer.bias = None
     layer.gather_output = False
@@ -65,7 +65,7 @@ def _column_layer(*, factory: bool = True) -> ColumnParallelLinear:
 def _row_layer(*, factory: bool = True) -> RowParallelLinear:
     layer = object.__new__(RowParallelLinear)
     nn.Module.__init__(layer)
-    layer._mmrs_factory = Mock() if factory else None
+    layer._fused_gemm_comms = factory
     layer._mmrs_kernel = None
     layer.bias = None
     layer.input_is_parallel = True
@@ -116,9 +116,9 @@ def test_row_without_factory_adds_no_communication(monkeypatch):
     torch.testing.assert_close(output, x)
 
 
-def test_column_factory_without_kernel_falls_back(monkeypatch):
-    """A factory was injected (the layer owns the boundary) but no kernel
-    could be created: the fallback still gathers explicitly."""
+def test_column_optin_without_kernel_falls_back(monkeypatch):
+    """The layer opted in (it owns the boundary) but no kernel could be
+    created: the fallback still gathers explicitly."""
     local_input = torch.arange(4, dtype=torch.float32).view(2, 2)
     gathered_input = torch.cat([local_input, local_input + 4])
     output_parallel = gathered_input[:, :1]
@@ -134,21 +134,18 @@ def test_column_factory_without_kernel_falls_back(monkeypatch):
     torch.testing.assert_close(output, output_parallel)
 
 
-def test_column_model_factory_is_used(monkeypatch):
-    """A model-specific factory's kernel is used directly; the registry is
-    not consulted."""
+def test_column_bound_kernel_is_used(monkeypatch):
+    """A bound kernel is used directly; the registry is not consulted at
+    forward time."""
     local_input = torch.arange(8, dtype=torch.float32).view(4, 2)
     fused_output = torch.arange(8, dtype=torch.float32).view(8, 1)
     kernel = Mock()
     kernel.should_run.return_value = True
     kernel.return_value = fused_output
-    factory = Mock()
-    factory.create.return_value = kernel
     registry_create = Mock(side_effect=AssertionError("registry must not be consulted"))
     monkeypatch.setattr(LinearKernelRegistry, "create", registry_create)
     layer = _column_layer(factory=False)
-    layer._agmm_factory = factory
-    layer._agmm_kernel = factory.create(layer, None)
+    layer._agmm_kernel = kernel
 
     output = layer(local_input)
 
@@ -156,19 +153,16 @@ def test_column_model_factory_is_used(monkeypatch):
     torch.testing.assert_close(output, fused_output)
 
 
-def test_row_model_factory_is_used(monkeypatch):
+def test_row_bound_kernel_is_used(monkeypatch):
     input_parallel = torch.arange(4, dtype=torch.float32).view(4, 1)
     fused_shard = torch.arange(4, dtype=torch.float32).view(2, 2)
     kernel = Mock()
     kernel.should_run.return_value = True
     kernel.return_value = fused_shard
-    factory = Mock()
-    factory.create.return_value = kernel
     registry_create = Mock(side_effect=AssertionError("registry must not be consulted"))
     monkeypatch.setattr(LinearKernelRegistry, "create", registry_create)
     layer = _row_layer(factory=False)
-    layer._mmrs_factory = factory
-    layer._mmrs_kernel = factory.create(layer, None)
+    layer._mmrs_kernel = kernel
 
     output = layer(input_parallel)
 
@@ -381,7 +375,7 @@ def test_row_common_entry_returns_none_without_kernel():
 
 
 def test_row_reduce_results_keeps_all_reduce(monkeypatch):
-    """reduce_results=True always all-reduces, even with a factory."""
+    """reduce_results=True always all-reduces, even when opted in."""
     output_parallel = torch.arange(4, dtype=torch.float32).view(2, 2)
     reduced = output_parallel + 1
     all_reduce = Mock(return_value=reduced)

@@ -60,7 +60,6 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
@@ -1072,7 +1071,7 @@ class MuseSparkAttention(nn.Module):
         prefix: str = "",
         is_sequence_parallel_output: bool = False,
         sp_min_tokens: int = 0,
-        mmrs_factory: "MMRSFactory | None" = None,
+        fused_gemm_comms: bool = False,
     ) -> None:
         super().__init__()
         self.layer_idx = extract_layer_index(prefix)
@@ -1203,7 +1202,7 @@ class MuseSparkAttention(nn.Module):
             # fused through the bound MMRS kernel when it accepts the
             # forward; the replicated small-batch path all-reduces instead.
             reduce_results=not is_sequence_parallel_output,
-            mmrs_factory=mmrs_factory,
+            fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.o_proj",
         )
         self.is_sequence_parallel_output = is_sequence_parallel_output
@@ -1434,10 +1433,10 @@ class MuseSparkAttention(nn.Module):
             if fused is not None:
                 return fused
             output, _ = self.o_proj(attn_output)
-            # Layers without an MMRS factory (draft layers) reduce-scatter
-            # explicitly; the factory-backed fallback already did inside the
+            # Layers that did not opt in (draft layers) reduce-scatter
+            # explicitly; the opted-in fallback already did inside the
             # layer.
-            if self.o_proj._mmrs_factory is None:
+            if not self.o_proj._fused_gemm_comms:
                 output = sp_reduce_scatter(output)
             return output
         # Below the SP token threshold the batch stays replicated, so the
@@ -1504,11 +1503,7 @@ class MuseSparkDecoderLayer(nn.Module):
             sp_min_tokens=self.sp_min_tokens,
             # Draft layers keep the unfused reduce-scatter; only the target
             # model's attention o_proj opts into the shared GEMM-RS workspace.
-            mmrs_factory=(
-                MMRSFactory()
-                if self.is_sequence_parallel and not is_draft
-                else None
-            ),
+            fused_gemm_comms=self.is_sequence_parallel and not is_draft,
         )
         self.is_moe_layer = (
             (
@@ -1793,9 +1788,10 @@ class MuseSparkModel(LlamaModel):
         first.is_sequence_parallel = False
         first.self_attn.is_sequence_parallel_output = False
         first.self_attn.o_proj.reduce_results = True
-        # The o_proj no longer owns a collective; drop the bound MMRS kernel
-        # so a later fused-RS lookup cannot fire on the replicated path.
-        first.self_attn.o_proj._mmrs_factory = None
+        # The o_proj no longer owns a collective; drop the fused-comms opt-in
+        # and the bound MMRS kernel so a later fused-RS lookup cannot fire on
+        # the replicated path.
+        first.self_attn.o_proj._fused_gemm_comms = False
         first.self_attn.o_proj._mmrs_kernel = None
         first.feed_forward.is_sequence_parallel = False
         second.is_sequence_parallel_input = False

@@ -131,11 +131,11 @@ class GemmRsArMMRSKernel(MMRSKernel):
 class MMRSFactory:
     """The factory selecting an MMRS kernel for one RowParallelLinear.
 
-    Models opt a layer into fused GEMM + reduce-scatter by passing this
-    factory to `RowParallelLinear(..., mmrs_factory=...)`. The kernel is
-    selected through `LinearKernelRegistry`: built-in backends are generic,
-    and a model needing its own kernel registers it there for its model
-    type.
+    Models opt a layer into fused GEMM + reduce-scatter by passing
+    `fused_gemm_comms=True` to the layer; the layer binds the kernel this
+    factory selects through `LinearKernelRegistry`: built-in backends are
+    generic, and a model needing its own kernel registers it there for its
+    model type.
     """
 
     def create(

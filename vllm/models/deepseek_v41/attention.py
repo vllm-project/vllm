@@ -38,7 +38,6 @@ from vllm.models.deepseek_v41.common.ops import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
     from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
         RocmSparseMQAIndexer,
     )
@@ -386,7 +385,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
-        mmrs_factory: "MMRSFactory | None" = None,
+        fused_gemm_comms: bool = False,
         wo_b_reduce_results: bool = True,
     ) -> None:
         super().__init__()
@@ -513,7 +512,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             # fused through the bound MMRS kernel when it accepts the
             # forward, explicit otherwise.
             reduce_results=wo_b_reduce_results,
-            mmrs_factory=mmrs_factory,
+            fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.wo_b",
         )
         # Set by the NVIDIA decoder layer from _shard_fused_wqa_wkv.

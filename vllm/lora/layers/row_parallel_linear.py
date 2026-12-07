@@ -108,7 +108,7 @@ class RowParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
         # a LoRA wrapper would silently bypass both.
         return (
             type(source_layer) is maybe_get_oot_by_class(RowParallelLinear)
-            and getattr(source_layer, "_mmrs_factory", None) is None
+            and not getattr(source_layer, "_fused_gemm_comms", False)
         )
 
 

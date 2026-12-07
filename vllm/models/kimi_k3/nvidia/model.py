@@ -18,7 +18,6 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -287,9 +286,7 @@ class KimiMLP(nn.Module):
             # The reduce-scatter fuses through the MMRS kernel bound
             # layer-side under sharded sequence parallel; the non-SP GEMM-AR
             # stays model-side below.
-            mmrs_factory=(
-                MMRSFactory() if self.shard_sequence_parallel else None
-            ),
+            fused_gemm_comms=self.shard_sequence_parallel,
             disable_tp=replicate,
             prefix=f"{prefix}.down_proj",
         )
@@ -796,7 +793,7 @@ class KimiDecoderLayer(nn.Module):
         # Under sequence parallel the attention o_proj owns its output
         # reduce-scatter layer-side (fused through the bound MMRS kernel
         # when it accepts the forward). The non-SP GEMM-AR stays model-side.
-        mmrs_factory = MMRSFactory() if self.use_sequence_parallel else None
+        fused_gemm_comms = self.use_sequence_parallel
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
@@ -809,14 +806,14 @@ class KimiDecoderLayer(nn.Module):
                     prefix=f"{prefix}.self_attn",
                     aux_stream=aux_stream,
                     run_gemm_rs_ar=run_gemm_rs_ar,
-                    mmrs_factory=mmrs_factory,
+                    fused_gemm_comms=fused_gemm_comms,
                 )
             else:
                 self.self_attn = KimiLinearGatedDeltaNetAttention(
                     config,
                     vllm_config,
                     prefix=f"{prefix}.self_attn",
-                    mmrs_factory=mmrs_factory,
+                    fused_gemm_comms=fused_gemm_comms,
                 )
         else:
             qk_nope_head_dim = config.qk_nope_head_dim
@@ -843,7 +840,7 @@ class KimiDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                     reduce_results=not self.use_sequence_parallel,
-                    mmrs_factory=mmrs_factory,
+                    fused_gemm_comms=fused_gemm_comms,
                     topk_indices_buffer=topk_indices_buffer,
                     aux_stream=aux_stream,
                 )
@@ -865,7 +862,7 @@ class KimiDecoderLayer(nn.Module):
                     prefix=f"{prefix}.self_attn",
                     aux_stream=aux_stream,
                     run_gemm_rs_ar=run_gemm_rs_ar,
-                    mmrs_factory=mmrs_factory,
+                    fused_gemm_comms=fused_gemm_comms,
                 )
 
         if self.is_moe_layer:

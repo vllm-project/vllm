@@ -32,10 +32,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mmrs import (
-    GemmRsArMMRSKernel,
-    MMRSFactory,
-)
+from vllm.model_executor.kernels.linear.mmrs import GemmRsArMMRSKernel
 from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import Attention
@@ -414,7 +411,7 @@ class MiniMaxM3MLP(nn.Module):
             # through the bound MMRS kernel when it accepts the forward,
             # explicit inside the layer otherwise.
             reduce_results=reduce_results and not use_sequence_parallel,
-            mmrs_factory=MMRSFactory() if use_sequence_parallel else None,
+            fused_gemm_comms=use_sequence_parallel,
             disable_tp=disable_tp,
             prefix=f"{prefix}.down_proj",
         )
@@ -756,7 +753,7 @@ class MiniMaxM3Attention(nn.Module):
             self.hidden_size,
             bias=False,
             reduce_results=False,
-            mmrs_factory=MMRSFactory() if use_sequence_parallel else None,
+            fused_gemm_comms=use_sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
@@ -885,7 +882,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.hidden_size,
             bias=False,
             reduce_results=False,
-            mmrs_factory=MMRSFactory() if use_sequence_parallel else None,
+            fused_gemm_comms=use_sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )

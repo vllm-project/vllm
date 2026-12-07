@@ -48,9 +48,6 @@ from ..ops.causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 from ..ops.gather_initial_states import gather_initial_states
 from ..ops.scatter_states import scatter_states
 
-if TYPE_CHECKING:
-    from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
-
 # Empirical lower bound for the KDA gate to avoid numerical underflow.
 _KDA_GATE_LOGBOUND_MIN = -5.0
 
@@ -190,7 +187,7 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         config: KimiLinearConfig,
         vllm_config: VllmConfig,
         prefix: str = "",
-        mmrs_factory: "MMRSFactory | None" = None,
+        fused_gemm_comms: bool = False,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
 
@@ -330,8 +327,8 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Under sequence parallel the layer owns the reduce-scatter at
             # its output: fused through the bound MMRS kernel when it
             # accepts the forward, explicit otherwise.
-            reduce_results=mmrs_factory is None,
-            mmrs_factory=mmrs_factory,
+            reduce_results=not fused_gemm_comms,
+            fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.o_proj",
         )
 

@@ -25,7 +25,6 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mmrs import MMRSFactory
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_post_tilelang,
     mhc_pre_delayed_tilelang,
@@ -390,9 +389,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
             candidate_block_buffer=candidate_block_buffer,
-            mmrs_factory=(
-                MMRSFactory() if self.use_sequence_parallel else None
-            ),
+            fused_gemm_comms=self.use_sequence_parallel,
             wo_b_reduce_results=not (
                 self.use_sequence_parallel or fuse_mhc_all_reduce
             ),
