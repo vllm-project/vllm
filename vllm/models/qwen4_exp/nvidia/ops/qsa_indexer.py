@@ -8,7 +8,6 @@ import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
-from vllm.models.qwen4_exp.nvidia.ops.qsa import _is_h20
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
@@ -429,6 +428,9 @@ def _prefill_logits(
     query_offset: int,
     num_queries: int,
 ) -> torch.Tensor:
+    # qsa.py imports this module at module level.
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import _is_h20
+
     assert query_start_loc.shape == (page_table.shape[0] + 1,)
     assert visible_blocks.shape == (q.shape[0],)
     assert 0 <= query_offset <= query_offset + num_queries <= q.shape[0]
