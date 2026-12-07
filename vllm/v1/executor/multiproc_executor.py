@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import multiprocessing
+import multiprocessing.connection
 import os
 import pickle
 import queue
@@ -1414,7 +1414,9 @@ class WorkerProc:
         if (mq := self.worker_response_mq) is not None:
             # os._exit drops zmq messages that are not sent yet, such as the
             # wake-up of a reader waiting for the reply.
-            (mq.local_socket or mq.remote_socket).context.destroy(linger=1000)
+            socket = mq.local_socket or mq.remote_socket
+            assert socket is not None
+            socket.context.destroy(linger=1000)
 
     @staticmethod
     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:

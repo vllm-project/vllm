@@ -22,8 +22,8 @@ import torch
 import torch.distributed as dist
 import zmq
 from torch.distributed import ProcessGroup
-from zmq import (  # type: ignore
-    IPV6,  # type: ignore
+from zmq import (
+    IPV6,
     PUB,
     SUB,
     SUBSCRIBE,
@@ -184,7 +184,7 @@ class SpinCondition:
             self.poller.register(self.local_notify_socket, zmq.POLLIN)
         else:
             # Writer side publishes write notifications
-            self.local_notify_socket: zmq.Socket = context.socket(PUB)  # type: ignore
+            self.local_notify_socket: zmq.Socket = context.socket(PUB)
             # Set high water mark to 1 - we don't need to send a massive amount of
             # pings during busy operation. PUB sockets will silently drop subsequent
             # messages after the high water mark is reached.
@@ -209,7 +209,7 @@ class SpinCondition:
     def cancel(self):
         # Sends cancellation ping that will cause the reader to wake up.
         # This is done from a monitor thread in the same process as the reader.
-        if self.is_reader:
+        if self.write_cancel_socket is not None:
             logger.debug("Canceling waiting reads on SHM Buffer")
             self.write_cancel_socket.send(b"\x00")
 
@@ -571,12 +571,12 @@ class MessageQueue:
                 is_reader=False, context=context, notify_address=local_notify_addr
             )
         else:
-            self.buffer = None  # type: ignore
+            self.buffer = None
             local_subscribe_addr = None
             self.local_socket = None
             self.current_idx = -1
             local_notify_addr = None
-            self._spin_condition = None  # type: ignore
+            self._spin_condition = None
 
         remote_addr_ipv6 = False
         if n_remote_reader > 0:
@@ -689,7 +689,7 @@ class MessageQueue:
             )
             self._read_cancel_socket = self._spin_condition.read_cancel_socket
         else:
-            self.buffer = None  # type: ignore
+            self.buffer = None
             self.current_idx = -1
             self.local_reader_rank = -1
             self._is_local_reader = False
@@ -704,7 +704,7 @@ class MessageQueue:
             socket_addr = handle.remote_subscribe_addr
             logger.debug("Connecting to %s", socket_addr)
             self.remote_socket.connect(socket_addr)
-            self._spin_condition = None  # type: ignore
+            self._spin_condition = None
             self._write_cancel_socket, self._read_cancel_socket = _make_cancel_sockets(
                 context
             )
@@ -928,11 +928,14 @@ class MessageQueue:
         Raises RuntimeError if the queue is shut down and no message is ready."""
         if self._is_local_reader:
             if self._pending_overflow:
+                assert self.local_socket is not None
                 ready = bool(self.local_socket.poll(timeout=0))
             else:
+                assert self.buffer is not None
                 with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
                     ready = self._is_readable(metadata_buffer)
         elif self._is_remote_reader:
+            assert self.remote_socket is not None
             ready = bool(self.remote_socket.poll(timeout=0))
         else:
             raise RuntimeError("Only readers can check readability")
@@ -1243,7 +1246,7 @@ class MessageQueue:
                 dist.broadcast_object_list(
                     recv, src=global_ranks[writer_rank], group=pg
                 )
-                handle = recv[0]  # type: ignore
+                handle = recv[0]
             else:
                 handle = pg.broadcast_obj(None, writer_rank)
             buffer_io = MessageQueue.create_from_handle(handle, group_rank)
