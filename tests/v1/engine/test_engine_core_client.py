@@ -41,6 +41,7 @@ from vllm.v1.engine.core_client import (
     MPClient,
     SyncMPClient,
 )
+from vllm.v1.engine.dplb_prefill_tokens import PrefillTokenDPLB
 from vllm.v1.engine.utils import CoreEngineProcManager
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.pool.late_interaction import (
@@ -209,18 +210,26 @@ def _make_pooling_request(
     )
 
 
-def _make_dplb_client(num_engines: int = 3, client_count: int = 1) -> DPLBAsyncMPClient:
+def _make_dplb_client(
+    num_engines: int = 3, client_count: int = 1, lb_mode: str = "req_count"
+) -> DPLBAsyncMPClient:
     client = object.__new__(DPLBAsyncMPClient)
     client.client_count = client_count
     client.reqs_in_flight = {}
     client.streaming_reqs = set()
     client.engine_inflight = Counter()
+    client._prefill_token_lb = (
+        PrefillTokenDPLB(client_count) if lb_mode == "prefill_tokens" else None
+    )
     client.core_engines = [bytes([i, 0]) for i in range(num_engines)]
-    client.lb_engines = [[0, 0, 0.0] for _ in range(num_engines)]
+    client.lb_engines = [[0, 0, 0.0, 0] for _ in range(num_engines)]
     client.eng_start_index = 0
     client._kv_event_sources = {}
     client.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(all2all_backend="allgather_reducescatter"),
+        parallel_config=SimpleNamespace(
+            all2all_backend="allgather_reducescatter",
+            data_parallel_lb_mode=lb_mode,
+        ),
     )
     return client
 
@@ -410,6 +419,106 @@ def test_dplb_finished_requests_release_inflight():
 
     assert client.engine_inflight[engine] == 0
     assert req.request_id not in client.reqs_in_flight
+
+
+def test_dplb_prefill_tokens_routes_by_uncomputed_tokens():
+    """In prefill_tokens mode, the engine with fewer uncomputed prompt tokens
+    wins even when it has more requests; req_count still picks fewer requests."""
+    req = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 2_000)
+
+    tok_client = _make_dplb_client(num_engines=2, lb_mode="prefill_tokens")
+    tok_client.lb_engines = [[0, 1, 0.1, 64_000], [0, 3, 0.1, 4_000]]
+    assert tok_client.get_core_engine_for_request(req) == tok_client.core_engines[1]
+    assert tok_client.lb_engines[1][3] == 6_000
+
+    req_client = _make_dplb_client(num_engines=2, lb_mode="req_count")
+    req_client.lb_engines = [[0, 1, 0.1, 64_000], [0, 3, 0.1, 4_000]]
+    assert req_client.get_core_engine_for_request(req) == req_client.core_engines[0]
+
+
+def test_dplb_prefill_tokens_burst_rebind_and_release():
+    """Optimistic token bumps spread heterogeneous bursts; a stale snapshot
+    rebind restores unreflected in-transit tokens until completion releases them."""
+    client = _make_dplb_client(num_engines=2, lb_mode="prefill_tokens")
+    long_req = make_request(
+        SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 64_000
+    )
+    short_a = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[2] * 4_000)
+    short_b = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[3] * 4_000)
+
+    e_long = client.get_core_engine_for_request(long_req)
+    assert e_long == client.core_engines[0]
+    assert client.get_core_engine_for_request(short_a) == client.core_engines[1]
+    # Rebind stale empty snapshot before either request is reflected.
+    client.lb_engines = [[0, 0, 0.0, 0], [0, 0, 0.0, 0]]
+    # Engine 0 still owes 64K in transit vs engine 1's 4K.
+    assert client.get_core_engine_for_request(short_b) == client.core_engines[1]
+
+    # Finishing the long request releases its in-transit token tracking.
+    outputs = EngineCoreOutputs(finished_requests={long_req.request_id})
+    asyncio.run(DPLBAsyncMPClient.process_engine_outputs(client, outputs))
+    client.lb_engines = [[0, 0, 0.0, 0], [0, 0, 0.0, 0]]
+    short_c = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[4] * 4_000)
+    assert client.get_core_engine_for_request(short_c) == client.core_engines[0]
+
+
+def test_dplb_prefill_tokens_multi_client_in_transit():
+    """With multiple API servers, another server's single running request must
+    not cancel this client's unreflected long prompt after a snapshot rebind,
+    while already-reflected global load must not double-count local tokens."""
+    lb = PrefillTokenDPLB(client_count=8)
+    engines = [bytes([0, 0]), bytes([1, 0])]
+    inflight: Counter[bytes] = Counter()
+
+    # Dispatch a 64K prompt from this server to engine 1.
+    req1 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 64_000)
+    counts = [[0, 1, 0.1, 16_000], [0, 0, 0.0, 0]]
+    idx = lb.select_engine_index(counts, engines, inflight, 0, req1)
+    assert idx == 1
+    inflight[engines[1]] += 1
+    lb.on_request_dispatched(engines[1], req1)
+
+    # Snapshot rebinds: engine 1 shows another server's 1 running decode req
+    # ([0, 1, 0.1, 0]) and does not yet reflect our 64K prompt.
+    rebound = [[0, 1, 0.1, 16_000], [0, 1, 0.1, 0]]
+    req2 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[2] * 32_000)
+    assert lb.select_engine_index(rebound, engines, inflight, 0, req2) == 0
+
+    # Once all 8 servers' requests are reflected (waiting+running == 8),
+    # our inflight=1 is accounted for and must not be double-counted even
+    # after an additional optimistic pick on the same snapshot entry.
+    full_snap = [[0, 8, 0.2, 260_000], [0, 8, 0.2, 256_000]]
+    req3 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[3] * 10_000)
+    assert lb.select_engine_index(full_snap, engines, inflight, 0, req3) == 1
+    inflight[engines[1]] += 1
+    lb.on_request_dispatched(engines[1], req3)
+    # Engine 1 now sits at 266K optimistically; raise engine 0 to 270K so any
+    # accidental double-count of req1 (64K) would push engine 1 to 330K.
+    full_snap[0][3] = 270_000
+    req4 = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[4] * 1_000)
+    assert lb.select_engine_index(full_snap, engines, inflight, 0, req4) == 1
+
+    # Removing engine 1 drops its tracked in-transit tokens.
+    lb.on_engines_removed([engines[1]])
+    after_remove = [[0, 1, 0.1, 16_000], [0, 1, 0.1, 0]]
+    assert lb.select_engine_index(after_remove, engines, inflight, 0, req4) == 1
+
+
+def test_dplb_prefill_tokens_kv_pressure_and_decode_tiebreak():
+    """High KV usage amplifies token backlog when requests wait; zero-prefill
+    ties fall back to req_count scoring."""
+    lb = PrefillTokenDPLB(client_count=1)
+    engines = [bytes([0, 0]), bytes([1, 0])]
+    inflight: Counter[bytes] = Counter()
+    req = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 1_000)
+
+    # Engine 0 has fewer raw tokens (10K) but waits at 100% KV -> 40K score > 20K.
+    counts_kv = [[2, 1, 1.0, 10_000], [0, 1, 0.2, 20_000]]
+    assert lb.select_engine_index(counts_kv, engines, inflight, 0, req) == 1
+
+    # Both engines have 0 uncomputed tokens -> tie-breaks on req_score.
+    counts_dec = [[0, 10, 0.2, 0], [0, 2, 0.2, 0]]
+    assert lb.select_engine_index(counts_dec, engines, inflight, 0, req) == 1
 
 
 @pytest.mark.parametrize("final_sent", [False, True])
