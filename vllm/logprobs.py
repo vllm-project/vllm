@@ -7,6 +7,8 @@ from typing import Any, overload
 
 import numpy as np
 
+from vllm.utils.gc_utils import gc_untrack
+
 
 # We use dataclass for now because it is used for
 # openai server output, and msgspec is not serializable.
@@ -46,6 +48,8 @@ class _Column:
     """An append-only 1-D array in a buffer that doubles when full, widened
     from `dtype` to `wide` when a value would not round-trip. Growing
     allocates a new buffer, so earlier views stay valid."""
+
+    __slots__ = ("dtype", "wide", "_buf", "_len")
 
     def __init__(self, dtype: str, wide: str | None = None) -> None:
         self.dtype = np.dtype(dtype)
@@ -92,6 +96,8 @@ class _Column:
 class _ColumnView(Sequence[Any]):
     """A read-only view of one `FlatLogprobs` column that follows later
     appends and converts only the elements read."""
+
+    __slots__ = ("_length", "_read", "_item")
 
     def __init__(
         self,
@@ -145,6 +151,21 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
     `logprobs`, `ranks`, `decoded_tokens`) are read-only views.
     """
 
+    __slots__ = (
+        "_num_positions",
+        "_width",
+        "_ends",
+        "_token_ids",
+        "_logprobs",
+        "_first_ranks",
+        "_ranks",
+        "_decoded",
+        "_py_rows",
+    )
+    _token_ids: _Column
+    _logprobs: _Column
+    _first_ranks: _Column
+
     def __init__(
         self,
         start_indices: Sequence[int] | None = None,
@@ -159,12 +180,12 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
         self._width = 0
         # End offset of each position, once positions have different widths.
         self._ends: _Column | None = None
-        self._token_ids = _Column("<i4", "<i8")
-        self._logprobs = _Column("<f4", "<f8")
-        self._first_ranks = _Column("<i8")
         # Rank of every entry (_NO_RANK for None), once a rank is irregular.
         self._ranks: _Column | None = None
         self._decoded: list[str | None] | None = None
+        # Holds the first batch as Python lists so 1-step DELTA chunks skip
+        # allocating numpy _Columns until __getattr__ needs them.
+        self._py_rows: Any = None
         if start_indices is not None:
             assert end_indices is not None
             assert token_ids is not None and logprobs is not None
@@ -176,6 +197,25 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
                     ranks[start:end],
                     decoded_tokens[start:end],
                 )
+
+    def __getattr__(self, name: str) -> _Column:
+        if name not in ("_token_ids", "_logprobs", "_first_ranks"):
+            raise AttributeError(name)
+
+        self._token_ids = _Column("<i4", "<i8")
+        self._logprobs = _Column("<f4", "<f8")
+        self._first_ranks = _Column("<i8")
+        if self._py_rows:
+            token_id_rows, logprob_rows, first_ranks = self._py_rows
+            self._token_ids.append(
+                np.asarray(token_id_rows, dtype=np.int64).reshape(-1)
+            )
+            self._logprobs.append(np.asarray(logprob_rows).reshape(-1))
+            self._first_ranks.append(first_ranks)
+
+        # Falsy, not None: later append_rows writes to these columns and live views.
+        self._py_rows = ()
+        return getattr(self, name)
 
     def append(self, logprobs_one_position: LogprobsOnePosition | None) -> None:
         """Appends the container with logprobs for the next position."""
@@ -210,10 +250,19 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
         logprobs: np.ndarray,
         first_ranks: np.ndarray,
         decoded_tokens: Sequence[str | None] | None = None,
+        py_rows: tuple[list[list[int]], list[list[float]]] | None = None,
     ) -> None:
         """Appends `n` positions given as engine rows: `[n, S]` token ids
         and logprobs, the `[n]` ranks of slot 0 and optionally the `n * S`
         decoded tokens."""
+        if py_rows is not None and self._py_rows is None and len(first_ranks):
+            self._num_positions = len(first_ranks)
+            self._width = int(token_ids.shape[1])
+            self._py_rows = (py_rows[0], py_rows[1], first_ranks.tolist())
+            if decoded_tokens and any(tok is not None for tok in decoded_tokens):
+                self._decoded = gc_untrack(list(decoded_tokens))
+            return
+
         self._append(
             token_ids.shape[1],
             token_ids.reshape(-1),
@@ -288,7 +337,7 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
             and decoded_tokens is not None
             and any(token is not None for token in decoded_tokens)
         ):
-            self._decoded = [None] * base
+            self._decoded = gc_untrack([None] * base)
         if self._decoded is not None:
             self._decoded.extend(
                 itertools.repeat(None, count)
@@ -469,13 +518,14 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
         sliced = FlatLogprobs()
         sliced._num_positions = stop - start
         sliced._width = self._width
+        sliced._py_rows = ()
         sliced._token_ids = self._token_ids.copy(begin, end)
         sliced._logprobs = self._logprobs.copy(begin, end)
         sliced._first_ranks = self._first_ranks.copy(start, stop)
         if self._ranks is not None:
             sliced._ranks = self._ranks.copy(begin, end)
         if self._decoded is not None:
-            sliced._decoded = self._decoded[begin:end]
+            sliced._decoded = gc_untrack(self._decoded[begin:end])
         return sliced
 
     def _position(self, position: int, begin: int, end: int) -> LogprobsOnePosition:
@@ -557,6 +607,71 @@ def create_prompt_logprobs(flat_logprobs: bool) -> PromptLogprobs:
 def create_sample_logprobs(flat_logprobs: bool) -> SampleLogprobs:
     """Creates a container to store decode logprobs for a request."""
     return FlatLogprobs() if flat_logprobs else []
+
+
+_OpenAICandidate = tuple[int, float, str | None]
+
+
+def iter_openai_logprob_positions(
+    token_ids: Sequence[int],
+    top_logprobs: Sequence[LogprobsOnePosition | None],
+    limit: int | None,
+) -> Iterator[tuple[int, tuple[float, str | None] | None, list[_OpenAICandidate]]]:
+    num_positions = len(token_ids)
+    if (
+        isinstance(top_logprobs, FlatLogprobs)
+        and len(top_logprobs) == num_positions > 0
+        and top_logprobs._ends is None
+        and top_logprobs._width >= 1
+    ):
+        width = top_logprobs._width
+        decoded = top_logprobs._decoded
+        if top_logprobs._py_rows:
+            token_id_rows, logprob_rows, _ = top_logprobs._py_rows
+        else:
+            token_id_rows = (
+                top_logprobs._token_ids.view().reshape(num_positions, width).tolist()
+            )
+            logprob_rows = (
+                top_logprobs._logprobs.view().reshape(num_positions, width).tolist()
+            )
+
+        for pos, token_id in enumerate(token_ids):
+            # Rows repeat ids: match dict logprobs' first-seen order and last slot.
+            slot_by_token = {
+                cand_id: slot for slot, cand_id in enumerate(token_id_rows[pos])
+            }
+            chosen_slot = slot_by_token.get(token_id)
+            if chosen_slot is None:
+                yield token_id, None, []
+                continue
+
+            row_logprobs = logprob_rows[pos]
+            row_offset = pos * width
+            top_slots = itertools.islice(slot_by_token.items(), limit)
+            candidates = [
+                (
+                    cand_id,
+                    row_logprobs[slot],
+                    decoded[row_offset + slot] if decoded else None,
+                )
+                for cand_id, slot in top_slots
+            ]
+            chosen_decoded = decoded[row_offset + chosen_slot] if decoded else None
+            yield token_id, (row_logprobs[chosen_slot], chosen_decoded), candidates
+        return
+
+    for pos, token_id in enumerate(token_ids):
+        step_logprobs = top_logprobs[pos]
+        if step_logprobs is None or (chosen := step_logprobs.get(token_id)) is None:
+            yield token_id, None, []
+            continue
+
+        top_entries = itertools.islice(step_logprobs.items(), limit)
+        candidates = [
+            (cand_id, lp.logprob, lp.decoded_token) for cand_id, lp in top_entries
+        ]
+        yield token_id, (chosen.logprob, chosen.decoded_token), candidates
 
 
 def append_logprobs_for_next_position(

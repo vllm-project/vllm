@@ -23,7 +23,7 @@ from vllm.logprobs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreOutput
-from vllm.v1.engine.logprobs import LogprobsProcessor
+from vllm.v1.engine.logprobs import LogprobsProcessor, SingleTokenDecodeCache
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
 
@@ -283,4 +283,75 @@ def test_byte_fallback_context_spans_rows_and_batches(prompt, flat_logprobs, spl
         ["", "u", ""],
         ["é", "u"],
         ["n", "u", ""],
+    ]
+
+
+class _ThreePieceUtf8Tokenizer:
+    _TOKEN_BYTES = {10: b"x", 11: b"\xf0", 12: b"\x9f\x9a", 13: b"\x80", 15: b"\x81"}
+
+    def decode(self, token_ids: list[int]) -> str:
+        raw = b"".join(self._TOKEN_BYTES[token_id] for token_id in token_ids)
+        return raw.decode("utf-8", errors="replace")
+
+
+@pytest.mark.parametrize("flat_logprobs", [False, True])
+def test_delta_pop_utf8_context_and_decode_cache(flat_logprobs: bool) -> None:
+    tokenizer = _ThreePieceUtf8Tokenizer()
+    decode_cache = SingleTokenDecodeCache(tokenizer, max_size=2)
+    assert decode_cache.decode_rows([[10, 11]]) == (["x", "\ufffd"], True)
+    assert decode_cache.decode_rows([[10, 13]]) == (["x", "\ufffd"], True)
+
+    foreign_cache = SingleTokenDecodeCache(_ByteFallbackTokenizer())
+    processor = LogprobsProcessor(
+        tokenizer=tokenizer,
+        logprobs=create_sample_logprobs(flat_logprobs),
+        prompt_logprobs=None,
+        cumulative_logprob=0.0,
+        num_logprobs=1,
+        num_prompt_logprobs=None,
+    )
+    empty_delta = processor.pop_sample_logprobs(0)
+    assert empty_delta == create_sample_logprobs(flat_logprobs)
+    assert empty_delta is not processor.logprobs
+
+    decoded_by_position = []
+    for step_rows, step_cache in [
+        ([[10, 10], [11, 10]], foreign_cache),
+        ([[12, 10]], decode_cache),
+        ([[13, 15]], decode_cache),
+        ([[10, 10]], decode_cache),
+    ]:
+        processor.token_cache = step_cache
+        token_ids = np.array(step_rows, dtype=np.int64)
+        num_rows = len(step_rows)
+        logprobs_lists = LogprobsLists(
+            token_ids,
+            np.zeros((num_rows, 2), dtype=np.float32),
+            np.ones(num_rows, dtype=np.int64),
+            [0],
+        )
+        engine_output = EngineCoreOutput("r0", token_ids[:, 0].tolist())
+        processor.update_from_output(engine_output, logprobs_lists)
+
+        delta_logprobs = processor.pop_sample_logprobs(num_rows)
+        assert delta_logprobs is not None
+        assert len(processor.logprobs) == 0
+        if flat_logprobs:
+            assert isinstance(delta_logprobs, FlatLogprobs)
+            assert not hasattr(delta_logprobs, "__dict__")
+            token_ids[:] = -1
+            packed_rows = delta_logprobs.rows()
+            assert packed_rows is not None
+            assert packed_rows[0].dtype == np.dtype("<i4")
+
+        decoded_by_position.extend(
+            [lp.decoded_token for lp in pos.values()] for pos in delta_logprobs
+        )
+
+    assert decoded_by_position == [
+        ["x"],
+        ["", "x"],
+        ["", "x"],
+        ["\U0001f680", "\U0001f681"],
+        ["x"],
     ]

@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -24,6 +25,58 @@ from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 NONES = itertools.repeat(None)
 
 
+class SingleTokenDecodeCache:
+    """Caches strings by token ID.
+
+    When a UTF-8 character takes more than one token, decoding a piece by
+    itself gives `U+FFFD`. `replacement_token_ids` remembers those IDs so the
+    caller knows when to re-decode a row with the tokens before it.
+    """
+
+    __slots__ = ("tokenizer", "max_size", "cache", "replacement_token_ids")
+
+    def __init__(self, tokenizer: TokenizerLike, max_size: int = 524_288) -> None:
+        self.tokenizer = tokenizer
+        self.max_size = max_size
+        self.cache: dict[int, str] = {}
+        self.replacement_token_ids: set[int] = set()
+
+    def decode_rows(self, rows: list[list[int]]) -> tuple[list[str], bool]:
+        """Return flattened strings and whether any row contains a `U+FFFD` token."""
+        cache = self.cache
+        replacement_ids = self.replacement_token_ids
+        try:
+            decoded = [cache[token_id] for row in rows for token_id in row]
+        except KeyError:
+            missing_ids = list(
+                dict.fromkeys(
+                    token_id
+                    for row in rows
+                    for token_id in row
+                    if token_id not in cache
+                )
+            )
+            if len(cache) + len(missing_ids) > self.max_size:
+                cache.clear()
+                replacement_ids.clear()
+                missing_ids = list(
+                    dict.fromkeys(token_id for row in rows for token_id in row)
+                )
+
+            decoded_missing = convert_ids_list_to_tokens(self.tokenizer, missing_ids)
+            for token_id, token_str in zip(missing_ids, decoded_missing):
+                cache[token_id] = token_str
+                if token_str.endswith("\ufffd"):
+                    replacement_ids.add(token_id)
+
+            decoded = [cache[token_id] for row in rows for token_id in row]
+
+        has_replacement = bool(replacement_ids) and any(
+            not replacement_ids.isdisjoint(row) for row in rows
+        )
+        return decoded, has_replacement
+
+
 @dataclass(slots=True)
 class LogprobsProcessor:
     # Tokenizer for this request,
@@ -40,6 +93,9 @@ class LogprobsProcessor:
     prompt_token_id_logprobs: np.ndarray | None = None
     # False keeps sample logprobs without decoded token strings.
     detokenize_sample_logprobs: bool = True
+    token_cache: SingleTokenDecodeCache | None = None
+    # Outlives pop_sample_logprobs, which clears self.logprobs.
+    _sampled_context_ids: deque[int] = field(default_factory=lambda: deque(maxlen=4))
 
     @classmethod
     def from_new_request(
@@ -136,16 +192,34 @@ class LogprobsProcessor:
         `[n]` ranks of their sampled tokens."""
         width = token_ids.shape[1] if num_logprobs == -1 else num_logprobs + 1
         token_ids, logprobs = token_ids[:, :width], logprobs[:, :width]
+        is_flat = isinstance(container, FlatLogprobs)
+        should_detokenize = detokenize and self.tokenizer is not None
+        token_id_rows = (
+            token_ids.tolist() if (should_detokenize or not is_flat) else None
+        )
         decoded = (
-            self._decode_rows(token_ids, container)
-            if detokenize and self.tokenizer is not None
+            self._decode_rows(token_id_rows, container)
+            if token_id_rows and should_detokenize
             else None
         )
-        if isinstance(container, FlatLogprobs):
-            container.append_rows(token_ids, logprobs, ranks, decoded)
+
+        if container is self.logprobs and width > 0:
+            self._sampled_context_ids.extend(
+                row[0] for row in (token_id_rows or token_ids[:, :1].tolist())
+            )
+
+        if is_flat:
+            py_rows = (
+                (token_id_rows, logprobs.tolist())
+                if token_id_rows is not None
+                else None
+            )
+            container.append_rows(token_ids, logprobs, ranks, decoded, py_rows)
             return
+
+        assert token_id_rows is not None
         for i, (row_ids, row_logprobs, rank) in enumerate(
-            zip(token_ids.tolist(), logprobs.tolist(), ranks.tolist())
+            zip(token_id_rows, logprobs.tolist(), ranks.tolist())
         ):
             append_logprobs_for_next_position(
                 container,
@@ -158,7 +232,7 @@ class LogprobsProcessor:
 
     def _decode_rows(
         self,
-        token_ids: np.ndarray,
+        token_id_rows: list[list[int]],
         logprobs_source: SampleLogprobs | PromptLogprobs,
     ) -> list[str]:
         """The decoded tokens of `[n, S]` rows about to be appended to
@@ -166,12 +240,22 @@ class LogprobsProcessor:
         corrected using the tokens of the positions before them: the
         source's last positions and this batch's earlier rows."""
         assert self.tokenizer is not None
-        width = token_ids.shape[1]
-        decoded = convert_ids_list_to_tokens(self.tokenizer, token_ids.ravel().tolist())
+        if not (token_id_rows and (width := len(token_id_rows[0]))):
+            return []
+
+        cache = self.token_cache
+        if cache is not None and cache.tokenizer is self.tokenizer:
+            decoded, has_replacement = cache.decode_rows(token_id_rows)
+            if not has_replacement:
+                return decoded
+        else:
+            flat_ids = [token_id for row in token_id_rows for token_id in row]
+            decoded = convert_ids_list_to_tokens(self.tokenizer, flat_ids)
+
         for row in sorted(
             {i // width for i, t in enumerate(decoded) if t.endswith("�")}
         ):
-            in_batch = token_ids[max(0, row - 4) : row, 0].tolist()
+            in_batch = [row[0] for row in token_id_rows[max(0, row - 4) : row]]
             context = (
                 self._get_sampled_context_ids(logprobs_source, 4 - len(in_batch))
                 + in_batch
@@ -179,10 +263,25 @@ class LogprobsProcessor:
             begin, end = row * width, (row + 1) * width
             decoded[begin:end] = self._verify_tokens(
                 decoded_tokens_list=decoded[begin:end],
-                tokens=token_ids[row].tolist(),
+                tokens=token_id_rows[row],
                 context_token_ids=context,
             )
         return decoded
+
+    def pop_sample_logprobs(self, num_new_tokens: int) -> SampleLogprobs | None:
+        """Pop and return the last `num_new_tokens` sample logprobs."""
+        current = self.logprobs
+        if current is None:
+            return None
+
+        empty: SampleLogprobs = (
+            FlatLogprobs() if isinstance(current, FlatLogprobs) else []
+        )
+        if num_new_tokens <= 0:
+            return empty
+
+        self.logprobs = empty
+        return current if len(current) <= num_new_tokens else current[-num_new_tokens:]
 
     def pop_prompt_logprobs(self) -> PromptLogprobs | None:
         """Pop and return all request prompt logprobs.
@@ -210,8 +309,8 @@ class LogprobsProcessor:
         self.prompt_token_id_logprobs = None
         return scores
 
-    @staticmethod
     def _get_sampled_context_ids(
+        self,
         logprobs_source: SampleLogprobs | PromptLogprobs | None,
         max_context: int = 4,
     ) -> list[int]:
@@ -230,6 +329,13 @@ class LogprobsProcessor:
             List of sampled token IDs, oldest first, most recent last.
 
         """
+        if max_context <= 0:
+            return []
+        if logprobs_source is self.logprobs and len(self._sampled_context_ids) > len(
+            logprobs_source or ()
+        ):
+            return list(self._sampled_context_ids)[-max_context:]
+
         if not logprobs_source:
             return []
 

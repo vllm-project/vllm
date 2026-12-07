@@ -34,7 +34,7 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
-from vllm.v1.engine.logprobs import LogprobsProcessor
+from vllm.v1.engine.logprobs import LogprobsProcessor, SingleTokenDecodeCache
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import (
     IterationStats,
@@ -529,10 +529,12 @@ class RequestState:
         logprobs = self.logprobs_processor.logprobs
         if delta and logprobs:
             num_new_tokens = len(token_ids)
-            # Avoid [-0:], which returns the full accumulated history when a
-            # delta contains no new token IDs. [:0] preserves the concrete
-            # list or FlatLogprobs representation while returning no entries.
-            logprobs = logprobs[-num_new_tokens:] if num_new_tokens else logprobs[:0]
+            # [:0] returns an empty delta of the same list or FlatLogprobs type.
+            logprobs = (
+                self.logprobs_processor.pop_sample_logprobs(num_new_tokens)
+                if num_new_tokens
+                else logprobs[:0]
+            )
 
         sampling_mask = None
         if (delta or finished) and self.sampling_mask_chunks:
@@ -600,6 +602,9 @@ class OutputProcessor:
     ):
         self.collect_stats = collect_stats
         self.tokenizer = tokenizer
+        self._token_decode_cache = (
+            SingleTokenDecodeCache(tokenizer) if tokenizer is not None else None
+        )
         self.stream_interval = stream_interval
         self.request_states: dict[str, RequestState] = {}
         self.parent_requests: dict[str, ParentRequest] = {}
@@ -722,6 +727,8 @@ class OutputProcessor:
             collect_stats=self.collect_stats,
             stream_interval=self.stream_interval,
         )
+        if req_state.logprobs_processor is not None:
+            req_state.logprobs_processor.token_cache = self._token_decode_cache
         self.request_states[request_id] = req_state
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
