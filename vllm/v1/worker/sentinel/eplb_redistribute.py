@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.logger import init_logger
 from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
 
@@ -279,9 +278,6 @@ def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
     # discards it.
     eplb_state.ft_reset_epoch += 1
     eplb_state.async_worker_recoverable_error = None
-    # Drop a rearrangement that is still queued behind an interrupted cycle,
-    # or the async worker runs it after the recovery as a current one.
-    eplb_state.rearrange_event = CpuGpuEvent()
     for ms in eplb_state.model_states.values():
         result = ms.pending_result
         ms.pending_result = None
