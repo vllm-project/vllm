@@ -292,12 +292,18 @@ MLP = {"architecture": "mlp", "tap_ids": ["layer.1.input"]}
             r"unexpected \['layers.1.weight'\]",
             id="mlp-given-linear-tensors",
         ),
-        # Wrong rank or dtype.
+        # Wrong rank, size or dtype.
         pytest.param(
             {**MLP_TENSORS, "feature.weight": torch.tensor(1.0)},
             MLP,
             "2-D",
             id="mlp-scalar-feature-weight",
+        ),
+        pytest.param(
+            MLP_TENSORS,
+            {**MLP, "feature_size": 32},
+            "declares feature_size 32",
+            id="mlp-declared-feature-size",
         ),
         pytest.param(
             {"layers.1.weight": torch.ones(1, HIDDEN, dtype=torch.int32)},
@@ -368,16 +374,21 @@ def test_linear_probe_accepts_no_normalization(tmp_path, normalization):
     load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
-def test_mlp_probe_rejects_per_tap_standardization(tmp_path):
-    config = _write_probe(
-        tmp_path,
-        MLP_TENSORS,
-        architecture="mlp",
-        tap_ids=["layer.2.input"],
-        normalization={"type": "per_tap_standardization"},
-    )
-    with pytest.raises(ValueError, match="Unsupported MLP probe normalization"):
-        load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
+@pytest.mark.parametrize(
+    ("config", "match"),
+    [
+        (
+            {"normalization": {"type": "per_tap_standardization"}},
+            "Unsupported MLP probe normalization",
+        ),
+        ({"tap_ids": ["layer.1.input", "layer.2.input"]}, "exactly one tap"),
+    ],
+    ids=["per-tap-standardization", "two-taps"],
+)
+def test_mlp_probe_rejects_unsupported_config(tmp_path, config, match):
+    """These need only config.json, so they fail before any weights load."""
+    with pytest.raises(ValueError, match=match):
+        _write_probe(tmp_path, MLP_TENSORS, **{**MLP, **config})
 
 
 MODEL_ID = "org/base"
@@ -547,6 +558,20 @@ def test_probe_rejects_other_base_model(tmp_path, hub_cache, served):
     )
     model_config = ModelConfig(str(served), skip_tokenizer_init=True)
     with pytest.raises(ValueError, match="Set base_model.id to null"):
+        config.verify_with_model_config(model_config)
+
+
+def test_probe_declared_hidden_size_must_match_model(tmp_path):
+    served = tmp_path / "base"
+    _save_checkpoint(served)
+    config = _write_probe(
+        tmp_path,
+        {"layers.1.weight": torch.randn(1, HIDDEN)},
+        **LINEAR,
+        hidden_size=HIDDEN * 2,
+    )
+    model_config = ModelConfig(str(served), skip_tokenizer_init=True)
+    with pytest.raises(ValueError, match="declares hidden_size 16"):
         config.verify_with_model_config(model_config)
 
 

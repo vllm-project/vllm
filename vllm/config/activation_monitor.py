@@ -86,6 +86,11 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call
         if kind not in ("none", "rms_norm", "per_tap_standardization"):
             raise ValueError(f"Unsupported activation monitor normalization: {kind!r}")
         self.rms_norm()  # Checks the rms_norm parameters.
+        if self.architecture == "mlp":
+            if len(self.tap_ids) != 1:
+                raise ValueError("MLP probes read exactly one tap")
+            if kind == "per_tap_standardization":
+                raise ValueError(f"Unsupported MLP probe normalization: {kind!r}")
 
     @property
     def normalization_type(self) -> str:
@@ -184,6 +189,12 @@ class ActivationMonitorConfig:
                 )
         hf_config = model_config.hf_text_config
         self._spec.tap_layers(hf_config.num_hidden_layers)
+        declared = self._spec.hidden_size
+        if declared is not None and declared != hf_config.hidden_size:
+            raise ValueError(
+                f"Activation monitor declares hidden_size {declared}, but the model "
+                f"has {hf_config.hidden_size}"
+            )
 
     def compile_factors(self) -> CompileFactors:
         # The taps decide which aux hidden states the compiled model returns.

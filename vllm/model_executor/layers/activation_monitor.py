@@ -250,21 +250,10 @@ def load_activation_monitor(
         if not torch.isfinite(tensor).all():
             raise ValueError(f"Activation monitor tensor {name!r} is not finite")
 
-    if spec.hidden_size is not None and spec.hidden_size != hidden_size:
-        raise ValueError(
-            f"Activation monitor declares hidden_size {spec.hidden_size}, but "
-            f"the model has {hidden_size}"
-        )
     num_outputs = len(spec.outputs)
     if spec.architecture == "linear":
         probe: nn.Module = _build_linear_probe(spec, tensors, tap_layers, hidden_size)
     else:
-        if len(tap_layers) != 1:
-            raise ValueError("MLP probes read exactly one tap")
-        if spec.normalization_type not in ("none", "rms_norm"):
-            raise ValueError(
-                f"Unsupported MLP probe normalization: {spec.normalization_type!r}"
-            )
         rms_norm = spec.rms_norm()
         required = {"feature.weight", "feature.bias", "readout.weight", "readout.bias"}
         if rms_norm is not None:
