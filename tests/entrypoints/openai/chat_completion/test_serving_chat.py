@@ -2436,7 +2436,6 @@ class TestServingChatWithHarmony:
             tokenizer=tokenizer,
             request_metadata=RequestResponseMetadata(
                 request_id=req.request_id,
-                model_name=req.model,
             ),
             **extra_kwargs,
         )
@@ -3154,7 +3153,6 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         tokenizer=tokenizer,
         request_metadata=RequestResponseMetadata(
             request_id="test-req",
-            model_name=MODEL_NAME,
         ),
     ):
         if not chunk_str.strip() or "data: [DONE]" in chunk_str:
@@ -3536,9 +3534,7 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
         model_name=MODEL_NAME,
         conversation=[],
         tokenizer=tokenizer,
-        request_metadata=RequestResponseMetadata(
-            request_id="test-req", model_name=MODEL_NAME
-        ),
+        request_metadata=RequestResponseMetadata(request_id="test-req"),
         parser=parser,
     )
 
