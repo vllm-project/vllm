@@ -179,6 +179,21 @@ class DataTransport(ABC):
         """
         return self._config_fingerprint
 
+    @property
+    def ucx_error_handling_mode(self) -> str:
+        """Effective UCX error handling mode of the data plane.
+
+        UCX wireup rejects endpoints whose error handling modes differ
+        (UCS_ERR_UNSUPPORTED, "asymmetric endpoint configuration") on every
+        transport, including cross-host tcp, so peers must agree on the
+        mode before any transfer. The value is advertised in ConnectMsg and
+        verified against the peer's during the handshake, like the hash
+        seed. "peer" is UCX's default; a transport that does not route
+        through UCX reports the default so it stays compatible with peers
+        that never configure the mode.
+        """
+        return "peer"
+
     @staticmethod
     def _compute_fingerprint(config_fields: dict | None) -> str:
         if not config_fields:

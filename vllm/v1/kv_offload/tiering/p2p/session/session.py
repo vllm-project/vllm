@@ -683,6 +683,21 @@ class P2PSession:
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
                 )
+            # UCX wireup itself rejects mismatched error handling modes
+            # (UCS_ERR_UNSUPPORTED, "asymmetric endpoint configuration") on
+            # every transport, so reject here with a message naming the
+            # knob instead of letting the first transfer fail opaquely.
+            # Absent field = "peer", UCX's default, so peers predating it
+            # interoperate with peers that leave the mode unset.
+            remote_mode = msg.get(ConnectMsg.UCX_ERR_MODE, "peer")
+            local_mode = self._transport.ucx_error_handling_mode
+            if remote_mode != local_mode:
+                raise ValueError(
+                    f"UCX error handling mode mismatch from {self.peer_id}: "
+                    f"remote={remote_mode!r}, local={local_mode!r}. Set the "
+                    "same ucx_backend_params.ucx_error_handling_mode in the "
+                    "p2p tier config on all peers, or remove it everywhere."
+                )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
                 agent_metadata=msg[ConnectMsg.AGENT_METADATA],
@@ -764,6 +779,7 @@ class P2PSession:
                 ConnectMsg.BLOCK_LEN: self._transport.block_len,
                 ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
                 ConnectMsg.HASH_SEED: self._local_hash_seed,
+                ConnectMsg.UCX_ERR_MODE: self._transport.ucx_error_handling_mode,
             }
         )
 

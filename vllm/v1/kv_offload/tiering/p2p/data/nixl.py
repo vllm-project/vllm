@@ -71,6 +71,35 @@ _PEER_FAULT_ERRORS = {
     "nixlNotFoundError": "NIXL_ERR_NOT_FOUND",
 }
 
+# UCX backend init params the transport owns, so user-provided
+# `ucx_backend_params` may not override them:
+#   - engine_config carries the load-bearing "TLS=^rc_gda" (see _init);
+#   - num_threads is the tier's first-class `num_threads` option;
+#   - num_workers would break the one-shared-UCX-worker invariant the
+#     threading model above relies on.
+_RESERVED_UCX_BACKEND_PARAMS = frozenset(
+    {"engine_config", "num_threads", "num_workers"}
+)
+
+# Values NIXL's UCX plugin accepts for ucx_error_handling_mode. UCX wireup
+# rejects endpoints whose modes differ (UCS_ERR_UNSUPPORTED, "asymmetric
+# endpoint configuration") on every transport, including cross-host tcp, so
+# the effective mode is advertised and checked in the control-plane
+# handshake rather than left to fail at first transfer.
+_VALID_UCX_ERROR_HANDLING_MODES = frozenset({"peer", "none"})
+
+
+def _to_nixl_param(value: Any) -> str:
+    """Render a config value as a NIXL backend param string.
+
+    Booleans (and their string spellings) map to UCX's lowercase form.
+    """
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        return value.lower()
+    return str(value)
+
 
 def _peer_fault_status(exc: Exception) -> str | None:
     """The NIXL status of *exc* if it is a peer-scope failure, else None.
@@ -134,11 +163,15 @@ class NixlTransport(DataTransport):
         config_fields: dict | None = None,
         backends: list[str] | None = None,
         num_threads: int = 4,
+        ucx_backend_params: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(view, config_fields=config_fields)
         self._agent_name = agent_name
         self._backends = list(backends) if backends else ["UCX"]
         self._num_threads = num_threads
+        self._ucx_backend_params = self._validate_ucx_backend_params(
+            ucx_backend_params, self._backends
+        )
         self._agent: Any = None
         self._reg: Any = None
         self._local_dlist: Any = None
@@ -182,6 +215,62 @@ class NixlTransport(DataTransport):
     def available(self) -> bool:
         return self._agent is not None
 
+    @property
+    def ucx_error_handling_mode(self) -> str:
+        """Effective UCX error handling mode (see DataTransport)."""
+        return self._ucx_backend_params.get("ucx_error_handling_mode", "peer")
+
+    def _validate_ucx_backend_params(
+        self, params: dict[str, Any] | None, backends: list[str]
+    ) -> dict[str, str]:
+        """Check user UCX params and render them as NIXL param strings.
+
+        Raises:
+            ValueError: If `params` is not a dict, overrides a key the
+                transport owns, names an unknown ucx_error_handling_mode, or
+                is set while a non-UCX backend is also requested (the UCX
+                backend is then created inside NIXL, where these params
+                never reach).
+
+        """
+        if params is None:
+            return {}
+        if not isinstance(params, dict):
+            raise ValueError(
+                f"ucx_backend_params must be a dict, got {type(params).__name__}"
+            )
+        if any(b != "UCX" for b in backends):
+            raise ValueError(
+                "ucx_backend_params is only supported with UCX-only "
+                "backends; with a non-UCX backend the UCX backend is "
+                "created inside NIXL and these params never reach it."
+            )
+        reserved = _RESERVED_UCX_BACKEND_PARAMS.intersection(params)
+        if reserved:
+            raise ValueError(
+                "ucx_backend_params cannot override the transport-owned "
+                f"keys: {sorted(reserved)}. Use the tier's num_threads "
+                "option instead of the UCX num_threads/num_workers params."
+            )
+        mode = params.get("ucx_error_handling_mode")
+        if mode is not None and str(mode) not in _VALID_UCX_ERROR_HANDLING_MODES:
+            raise ValueError(
+                f"ucx_error_handling_mode must be one of "
+                f"{sorted(_VALID_UCX_ERROR_HANDLING_MODES)}, got {mode!r}"
+            )
+        rendered = {key: _to_nixl_param(value) for key, value in params.items()}
+        if rendered.get("ucx_error_handling_mode") == "none":
+            logger.warning(
+                "NixlTransport %s: ucx_error_handling_mode=none disables "
+                "the UCX endpoint error handler, so a peer dying mid-"
+                "transfer no longer surfaces as NIXL_ERR_REMOTE_DISCONNECT. "
+                "Peer failures are then detected only by the control-plane "
+                "heartbeat, and a stalled transfer holds its blocks until "
+                "the retained-transfer deadline.",
+                self._agent_name,
+            )
+        return rendered
+
     def _init(self, view: memoryview) -> None:
         if _NixlAgent is None:
             return
@@ -210,6 +299,7 @@ class NixlTransport(DataTransport):
             params = {"engine_config": "TLS=^rc_gda"}
             if self._num_threads > 0:
                 params["num_threads"] = str(self._num_threads)
+            params.update(self._ucx_backend_params)
             self._agent.create_backend("UCX", params)
 
         total_size = self._num_blocks * self._block_len

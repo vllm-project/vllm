@@ -1792,6 +1792,7 @@ class _FakeData:
         self.base_addr = 0x1000
         self.num_blocks = 16
         self.config_fingerprint = ""
+        self.ucx_error_handling_mode = "peer"
         self._remote_peers: dict[str, dict] = {}
         self._inflight_done: list[int] = []
         self._next_id = 0
@@ -2316,6 +2317,7 @@ class TestAcceptNewPeers:
             base_addr = 0x1000
             num_blocks = 16
             config_fingerprint = ""
+            ucx_error_handling_mode = "peer"
 
             def get_agent_metadata(self):
                 return b"meta"
@@ -2879,6 +2881,7 @@ class TestSessionCapLimit:
             base_addr = 0x1000
             num_blocks = 16
             config_fingerprint = ""
+            ucx_error_handling_mode = "peer"
 
             def get_agent_metadata(self):
                 return b"meta"
@@ -2998,6 +3001,7 @@ class TestGetOrCreateSessionErrorBoundary:
             base_addr = 0x1000
             num_blocks = 16
             config_fingerprint = ""
+            ucx_error_handling_mode = "peer"
 
             def get_agent_metadata(self):
                 return b"meta"

@@ -128,6 +128,12 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
+        UCX_ERR_MODE: The peer's effective UCX error handling mode ("peer"
+            or "none"). UCX wireup rejects endpoints whose modes differ
+            (UCS_ERR_UNSUPPORTED, "asymmetric endpoint configuration") on
+            every transport, including cross-host tcp, so a mismatch must
+            be caught here rather than at first transfer. Optional for
+            peers predating the field: absent means "peer", UCX's default.
     """
 
     TYPE = "connect"
@@ -138,6 +144,7 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    UCX_ERR_MODE = "ucx_error_handling_mode"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -148,6 +155,8 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
+        if ConnectMsg.UCX_ERR_MODE in msg:
+            _require(msg, ConnectMsg.UCX_ERR_MODE, str)
 
 
 class ConnectAckMsg:
