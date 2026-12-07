@@ -113,11 +113,7 @@ class RocmMxfp4NativeDecode:
 
 @dataclass(slots=True)
 class RocmMxfp4VarlenDecode:
-    """A decode step whose requests carry 1 to next_n query rows (adaptive
-    verification), as the kernel's varlen sequences: a workgroup walks a KV
-    tile once for a request's rows. next_n plans the launch, so a request with
-    every row is one row block. Request slots past the step's requests have
-    no rows: query_start_loc repeats the step's token count there."""
+    """A decode step's requests of 1 to next_n rows, as varlen sequences."""
 
     next_n: int
     query_start_loc: torch.Tensor
@@ -215,8 +211,7 @@ class RocmMxfp4IndexerMetadata(DeepseekV32IndexerMetadata):
     decode_native: RocmMxfp4NativeDecode | None = None
     """The same rows as next_n-row sequences, for the dense launches."""
     decode_varlen: RocmMxfp4VarlenDecode | None = None
-    """The same rows as varlen sequences, for the dense launches, on decode
-    steps under adaptive verification that are not row-sharded across TP."""
+    """The same rows as varlen sequences, under adaptive verification."""
     decode_schedule: torch.Tensor | None = None
     """The dense decode launches' work schedule, built once for the step."""
     decode_shard: DecodeRowShard | None = None
@@ -429,10 +424,8 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             num_heads, head_dim, self.page_entries
         )
         # Ragged steps take a row per query token, as do the candidate
-        # consumers' gathers. Without adaptive verification, uniform steps also
-        # launch the dense layers on next_n-row sequences (native_decode); with
-        # it, decode steps that are not row-sharded launch them as varlen
-        # sequences.
+        # consumers' gathers. Uniform steps also launch the dense layers on
+        # next_n-row sequences, see native_decode.
         self.use_flattening = True
         # A two-level (candidate block) indexer's builder sets these.
         self.candidate_block_size = 0
@@ -447,10 +440,7 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         )
         spec_config = vllm_config.speculative_config
         # Adaptive verification replays a FULL graph on drafts reallocated
-        # across requests, so a step's shape does not fix its query lengths:
-        # the dense decode launches take its requests as varlen sequences of 1
-        # to next_n rows instead of next_n-row ones, so a workgroup still walks
-        # a KV tile once for a request's rows.
+        # across requests, so a step's shape does not fix its query lengths.
         adaptive = spec_config is not None and spec_config.enable_adaptive_verification
         self.native_next_n = 1 if adaptive else self.num_speculative_tokens + 1
         self.varlen_next_n = self.num_speculative_tokens + 1 if adaptive else 1
@@ -590,9 +580,7 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                     torch.add(lengths, block - 1, out=ends)
                     ends.floor_divide_(block)
                 metadata.decode_block_ends = ends
-            # A shard is a contiguous range of rows, which would cut apart a
-            # varlen step's requests of 1 to next_n rows, so sharded steps keep
-            # the per-row launch on their rows.
+            # A row shard would cut varlen requests apart.
             if self.varlen_next_n > 1 and decode_shard is None:
                 metadata.decode_varlen = RocmMxfp4VarlenDecode(
                     self.varlen_next_n,

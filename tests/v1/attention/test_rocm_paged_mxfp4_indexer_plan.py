@@ -261,9 +261,7 @@ def test_decode_row_shard_skips_steps_with_prefill(
 
 
 def test_decode_row_shard_keeps_per_row_launch_on_varlen_steps(monkeypatch):
-    # Adaptive verification at TP4: a step the row shard cuts keeps the per-row
-    # launch on its rank's rows, since the shard would cut varlen sequences
-    # apart; a step it leaves whole launches its requests as varlen sequences.
+    # At TP4, sharded steps stay per-row; unsharded ones launch as varlen.
     rows = 128
     metadata = _build_decode_step(monkeypatch, rows, 7, [False] * rows, varlen_next_n=7)
     assert metadata.decode_shard is not None

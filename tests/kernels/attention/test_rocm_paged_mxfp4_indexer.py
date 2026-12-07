@@ -533,8 +533,7 @@ def test_decode_layers_match_reference(monkeypatch, block, query_lens):
 @BLOCKS
 @pytest.mark.parametrize(
     "query_lens",
-    # Adaptive verification: requests of 1 to next_n rows, launched as varlen
-    # sequences. A request slot past the step's requests has no rows.
+    # Adaptive verification: requests of 1 to next_n rows; trailing slots are empty.
     [[2, 1, 2], [6, 1, 3, 6], [6, 3, 1, 0]],
     ids=["ragged2", "ragged6", "empty_slot"],
 )
@@ -559,9 +558,7 @@ def test_varlen_decode_layers_match_reference(monkeypatch, block, query_lens):
         ),
     )
 
-    # The varlen launches select the same entries as the per-row ones they
-    # replace, on a dense layer and on the candidate source; a row's top-k
-    # order is not fixed.
+    # Varlen launches select the same entries as per-row ones, in any order.
     q, q_scale, weights, _ = _queries(len(rows))
     hidden = torch.empty(len(rows), 1, device=DEVICE)
     outs = []
