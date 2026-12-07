@@ -1008,6 +1008,47 @@ def test_shared_prefill_one_variant_for_every_index_offset():
         counts = now
 
 
+def test_replayssm_warmup_compiles_8bit_prefill_variants():
+    """Startup compiles every 8-bit prefill variant that serving launches."""
+    _require_cuda()
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+    from vllm.model_executor.layers.mamba.ops import ssm_state_quantization as q
+    from vllm.model_executor.warmup import replayssm_warmup as warmup
+
+    kernels = (q._quantize_checkpoint, q._dequantize_checkpoint)
+    for kernel in kernels:
+        kernel.device_caches.clear()
+    mixer = MambaMixer2.__new__(MambaMixer2)
+    torch.nn.Module.__init__(mixer)
+    mixer.use_replayssm = True
+    mixer.replayssm_buffer_len = 16
+    mixer.ssm_state_quantized = True
+    mixer.kv_cache = (
+        torch.zeros(4, 8, device="cuda"),
+        torch.zeros(4, 2, 64, 128, dtype=torch.int8, device="cuda"),
+        torch.ones(4, 2, 64, device="cuda"),
+    )
+    runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: [mixer]))
+    with warmup._temporary_replayssm_autotune_state(
+        runner, 2, prepare_dummy_block_tables=False
+    ):
+        pass
+
+    dev = torch.accelerator.current_device_index()
+    warmed = [len(k.device_caches[dev][0]) for k in kernels]
+    state, scales = mixer.kv_cache[1], mixer.kv_cache[2]
+    ids = torch.arange(1, 4, dtype=torch.int32, device="cuda")
+    rows = torch.zeros(2, dtype=torch.int64, device="cuda")
+    source = torch.randn(2, 2, 64, 128, device="cuda")
+    # A mixed-batch slice, a detached checkpoint, and a prefix-cache hit.
+    q.quantize_ssm_state(source, state, scales, ids[1:3])
+    q.quantize_ssm_state(source, state, scales, ids[:2], rows)
+    q.dequantize_ssm_state(
+        state, scales, ids[1:3], torch.ones(2, dtype=torch.bool, device="cuda")
+    )
+    assert [len(k.device_caches[dev][0]) for k in kernels] == warmed
+
+
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_shared_prefill_selected_slots_and_reuse(dtype):
     """Pack, gather, and replace prefill states without touching padding."""

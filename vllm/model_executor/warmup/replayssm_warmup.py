@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+    dequantize_ssm_state,
+)
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     flashinfer_replayssm_autotune_supported,
 )
@@ -68,6 +71,7 @@ def _temporary_replayssm_autotune_state(
 
     reset_tensors: list[torch.Tensor] = []
     scale_tensors: list[torch.Tensor] = []
+    quantized_modules: list[MambaMixer2] = []
     for module in runner.get_model().modules():
         if not isinstance(module, MambaMixer2) or not module.use_replayssm:
             continue
@@ -80,11 +84,26 @@ def _temporary_replayssm_autotune_state(
                 reset_tensors.append(tensor)
         if module.ssm_state_quantized and module.ssm_state_scale.numel():
             scale_tensors.append(module.ssm_state_scale)
+            quantized_modules.append(module)
     # Warm kernels from zero state; 8-bit zero checkpoints decode with scale 1.
     for tensor in reset_tensors:
         tensor[1 : max_num_reqs + 1].zero_()
     for tensor in scale_tensors:
         tensor[1 : max_num_reqs + 1].fill_(1.0)
+    # Compile the 8-bit load, store and detached-store variants here, on one
+    # zeroed slot, so that no prefill compiles one while serving.
+    for module in quantized_modules:
+        slot = torch.ones(1, dtype=torch.int32, device=module.ssm_state_scale.device)
+        states = dequantize_ssm_state(
+            module.kv_cache[1],
+            module.ssm_state_scale,
+            slot,
+            torch.ones_like(slot, dtype=torch.bool),
+        )
+        module.store_quantized_ssm_state(states, slot)
+        module.store_quantized_ssm_state(
+            states, slot, source_indices=torch.zeros_like(slot, dtype=torch.int64)
+        )
 
     try:
         yield
