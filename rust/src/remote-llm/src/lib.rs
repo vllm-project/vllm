@@ -235,6 +235,11 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "routed_experts_prompt_start",
         });
     }
+    if sampling_params.return_activation_scores {
+        return Err(Error::Unsupported {
+            field: "return_activation_scores",
+        });
+    }
 
     Ok(())
 }
@@ -323,6 +328,7 @@ async fn generate_outputs_from_proto(
             spec_decode_metrics: None,
             routed_experts: Default::default(),
             aux_objects: None,
+            activation_scores: Default::default(),
             timestamps: Default::default(),
         })
         .await;
