@@ -151,7 +151,10 @@ def test_distinct_router_bias_is_not_reported_as_loaded(dist_init):
         DefaultModelLoader(LoadConfig()).track_weights_loading(root, loaded)
 
 
-def test_simulated_bias_buffer_is_not_overwritten(monkeypatch, dist_init):
+@pytest.mark.parametrize("convert_dtype", [False, True])
+def test_simulated_bias_buffer_is_not_overwritten(
+    monkeypatch, dist_init, convert_dtype
+):
     import vllm.envs as envs
 
     monkeypatch.setitem(
@@ -160,13 +163,20 @@ def test_simulated_bias_buffer_is_not_overwritten(monkeypatch, dist_init):
         lambda: "uniform_random",
     )
     root, bias = _make_model()
+    if convert_dtype:
+        root.to(torch.float64)
     value = torch.tensor([0.25, -0.5, 1.5, -2.0])
 
     loaded = AutoWeightsLoader(root).load_weights(_checkpoint(value))
 
-    simulated_bias = root.experts.routed_experts.e_score_correction_bias
-    assert isinstance(simulated_bias, torch.nn.Buffer)
-    torch.testing.assert_close(simulated_bias.cpu(), torch.zeros(4), rtol=0, atol=0)
+    experts = root.experts.routed_experts
+    simulated_bias = experts.e_score_correction_bias
+    assert "e_score_correction_bias" in experts._non_persistent_buffers_set
+    if not convert_dtype:
+        assert isinstance(simulated_bias, torch.nn.Buffer)
+    torch.testing.assert_close(
+        simulated_bias.cpu(), torch.zeros_like(simulated_bias), rtol=0, atol=0
+    )
     torch.testing.assert_close(bias.cpu(), torch.zeros(4), rtol=0, atol=0)
     assert "experts.routed_experts.e_score_correction_bias" in loaded
     DefaultModelLoader(LoadConfig()).track_weights_loading(root, loaded)
