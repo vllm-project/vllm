@@ -163,9 +163,10 @@ def _kernel_scratch(elf: bytes, target: str, keep: str) -> dict[str, int]:
 
 
 def test_kernels_have_no_scratch():
-    """Scratch spills slow the Octave kernels down and depend on the target and
-    the compiler, so check the Octave kernels of every built target that
-    ROCM_OCTAVE runs on. Other targets of a multi-arch build carry them unused."""
+    """A spill to scratch has produced NaN output on gfx11, and it only shows
+    up per target and compiler, so check the Octave kernels of every built
+    target that ROCM_OCTAVE runs on. Other targets of a multi-arch build carry
+    them unused."""
     import vllm._C
 
     data = Path(vllm._C.__file__).read_bytes()
