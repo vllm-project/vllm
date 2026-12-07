@@ -107,6 +107,7 @@ from vllm.config.multimodal import (
     MMTensorIPC,
 )
 from vllm.config.observability import DetailedTraceModules
+from vllm.config.offload import OffloadBackend
 from vllm.config.parallel import (
     All2AllBackend,
     DataParallelBackend,
@@ -116,7 +117,7 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
-from vllm.config.utils import get_field, replace
+from vllm.config.utils import get_field, is_runtime_default, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.logger import configure_logging_if_needed, init_logger, suppress_logging
@@ -352,6 +353,8 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
                         default = default.default_factory()  # type: ignore[call-arg]
         elif field.default_factory is not MISSING:
             default = field.default_factory()
+        if is_runtime_default(default):
+            default = None
 
         # Get the help text for the field
         name = field.name
@@ -585,7 +588,7 @@ class EngineArgs:
         CacheConfig, "prefix_cache_retention_interval"
     )
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
-    offload_backend: str = OffloadConfig.offload_backend
+    offload_backend: OffloadBackend = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
@@ -2886,7 +2889,7 @@ class EngineArgs:
         # Kernel config overrides
         kernel_config = copy.deepcopy(self.kernel_config)
         if self.enable_flashinfer_autotune is not None:
-            if kernel_config.enable_flashinfer_autotune is not None:
+            if not is_runtime_default(kernel_config.enable_flashinfer_autotune):
                 raise ValueError(
                     "enable_flashinfer_autotune and "
                     "kernel_config.enable_flashinfer_autotune "

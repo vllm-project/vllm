@@ -1,27 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 from dataclasses import dataclass
 from enum import Enum
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
 from vllm.config import (
     CacheConfig,
+    CompilationConfig,
     FaultToleranceConfig,
+    KernelConfig,
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
+    config,
 )
 from vllm.config.utils import (
+    RuntimeDefault,
+    assert_runtime_defaults_resolved,
     get_attr_docs,
     get_compile_factors,
+    get_field,
     hash_config,
     hash_factors,
+    is_runtime_default,
     normalize_value,
 )
+from vllm.engine.arg_utils import get_kwargs
 
 # Helpers
 
@@ -552,3 +562,36 @@ def test_get_attr_docs_rejects_non_class():
     untyped callers, so keep asserting the documented TypeError."""
     with pytest.raises(TypeError, match="Given object was not a class."):
         get_attr_docs(object())  # type: ignore[arg-type]
+
+
+@config
+class RuntimeDefaultConfig:
+    size: int = RuntimeDefault(gt=0)
+    """A size decided at runtime."""
+
+
+def test_runtime_default_unset_until_set():
+    """Omitted and `None` both mean unset; set values are still validated."""
+    assert is_runtime_default(RuntimeDefaultConfig().size)
+    assert is_runtime_default(RuntimeDefaultConfig(size=None).size)
+    assert RuntimeDefaultConfig(size=4).size == 4
+    with pytest.raises(ValidationError):
+        RuntimeDefaultConfig(size=0)
+
+
+def test_runtime_default_survives_copy_and_serializes_as_none():
+    """`EngineArgs` copies and logs configs before they are resolved."""
+    unset = copy.deepcopy(RuntimeDefaultConfig())
+    assert is_runtime_default(unset.size)
+    assert TypeAdapter(RuntimeDefaultConfig).dump_python(unset) == {"size": None}
+
+
+def test_runtime_default_is_none_for_engine_args_and_cli():
+    """`EngineArgs` and argparse keep `None` as unset, never the sentinel."""
+    assert get_field(KernelConfig, "enable_flashinfer_autotune").default is None
+    assert get_kwargs(KernelConfig)["enable_flashinfer_autotune"]["default"] is None
+
+
+def test_assert_runtime_defaults_resolved_names_nested_fields():
+    with pytest.raises(ValueError, match=r"pass_config\.fuse_norm_quant"):
+        assert_runtime_defaults_resolved(CompilationConfig())
