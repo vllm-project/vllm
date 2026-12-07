@@ -49,9 +49,6 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
 )
-from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-    MXFP8_BLOCK_SIZE,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
@@ -508,7 +505,8 @@ class NemotronShortcutModelOptMxfp8MoEMethod(FusedMoEMethodBase):
         )
         self.moe_quant_config = FusedMoEQuantConfig.make(
             quant_dtype="mxfp8",
-            block_shape=[1, MXFP8_BLOCK_SIZE],
+            activation_quant_key=kMxfp8Dynamic,
+            weight_quant_key=kMxfp8Static,
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             is_scale_swizzled=False,

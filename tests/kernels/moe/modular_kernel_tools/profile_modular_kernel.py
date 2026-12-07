@@ -23,6 +23,7 @@ from .common import (
     WeightTensors,
     _make_gscale,
     make_modular_kernel,
+    quant_keys,
 )
 from .parallel_utils import ProcessGroupInfo, parallel_launch_with_config
 
@@ -96,9 +97,12 @@ def profile_modular_kernel(
         g2_alphas=(1 / rank_weights.w2_gs) if rank_weights.w2_gs is not None else None,
         a1_gscale=gscale,
         a2_gscale=gscale,
-        block_shape=config.quant_block_shape,
-        per_act_token_quant=config.is_per_act_token_quant,
-        per_out_ch_quant=config.is_per_out_ch_quant,
+        **quant_keys(
+            config.quant_dtype,
+            config.is_per_act_token_quant,
+            config.is_per_out_ch_quant,
+            config.quant_block_shape,
+        ),
     )
 
     # make modular kernel

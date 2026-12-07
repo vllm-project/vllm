@@ -16,6 +16,7 @@ Produces a table showing kernel time (us) and speedup of new vs old defaults.
 
 import torch
 
+from tests.kernels.moe.utils import fp8_block_quant_keys
 from vllm.model_executor.layers.fused_moe import fused_topk, override_config
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.fused_moe import (
@@ -113,7 +114,7 @@ def benchmark_config(
         w2_scale=w2_scale,
         a1_scale=a1_scale,
         a2_scale=a2_scale,
-        block_shape=block_shape,
+        **fp8_block_quant_keys(block_shape),
     )
 
     gating = torch.randn(M, E, device="cuda", dtype=torch.float32)

@@ -12,7 +12,7 @@ import torch
 
 # vLLM fused-expert reference (Triton fallback + DeepGEMM option)
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.kernels.moe.utils import fp8_block_quant_keys, make_dummy_moe_config
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
 )
@@ -209,7 +209,9 @@ def test_block_fp8_padding_on_graph_replay(num_tokens, with_metadata, monkeypatc
     x = torch.randn(num_tokens, k, device="cuda", dtype=torch.bfloat16) / 10
     aq, scales = per_token_group_quant_fp8(x, 128, use_ue8m0=True)
     w1, w2, s1, s2 = make_block_quant_fp8_weights(e, n, k, BLOCK_SIZE)
-    quant = fp8_w8a8_moe_quant_config(w1_scale=s1, w2_scale=s2, block_shape=BLOCK_SIZE)
+    quant = fp8_w8a8_moe_quant_config(
+        w1_scale=s1, w2_scale=s2, **fp8_block_quant_keys(BLOCK_SIZE)
+    )
     experts = impl.DeepGemmExperts(make_dummy_moe_config(), quant)
     ids = torch.zeros(num_tokens, topk, device="cuda", dtype=torch.int64)
     weights = torch.full((num_tokens, topk), 0.5, device="cuda")
@@ -354,7 +356,7 @@ def run_single_case(m, n, k, topk, num_experts, block_size):
         w1_scale=w1_s,
         w2_scale=w2_s,
         a1_scale=a1_scale,
-        block_shape=block_size,
+        **fp8_block_quant_keys(block_size),
     )
     moe_config = make_dummy_moe_config()
 

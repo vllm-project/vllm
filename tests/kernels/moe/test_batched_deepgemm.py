@@ -19,7 +19,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.batched import (
 from vllm.utils.deep_gemm import calc_diff, is_deep_gemm_supported
 
 from .test_deepgemm import make_block_quant_fp8_weights
-from .utils import make_dummy_moe_config
+from .utils import fp8_block_quant_keys, make_dummy_moe_config
 
 BLOCK_SIZE = [128, 128]
 
@@ -69,8 +69,7 @@ def test_batched_deepgemm_vs_triton(
     quant_config = fp8_w8a8_moe_quant_config(
         w1_scale=w1_s,
         w2_scale=w2_s,
-        per_act_token_quant=False,
-        block_shape=BLOCK_SIZE,
+        **fp8_block_quant_keys(BLOCK_SIZE),
         gemm1_clamp_limit=10.0 if clamp_source == "quant" else None,
     )
     moe_config = make_dummy_moe_config()

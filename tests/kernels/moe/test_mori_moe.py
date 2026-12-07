@@ -10,7 +10,7 @@ import torch
 from tests.kernels.moe.modular_kernel_tools.parallel_utils import (
     parallel_launch_with_config,
 )
-from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights
+from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights, quant_keys
 from tests.kernels.utils import torch_experts
 from tests.utils import multi_gpu_test
 from vllm.config import ParallelConfig, SchedulerConfig, VllmConfig
@@ -122,8 +122,7 @@ def _mori_worker(pgi, vllm_config, cpu_group, m, n, k, scheme, graph):
     else:
         quant = FusedMoEQuantConfig.make(
             dtype,
-            per_act_token_quant=fp8,
-            per_out_ch_quant=fp8,
+            **quant_keys(dtype, fp8, fp8),
             w1_scale=None if s1 is None else s1[start:end].contiguous(),
             w2_scale=None if s2 is None else s2[start:end].contiguous(),
         )

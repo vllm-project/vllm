@@ -34,7 +34,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.distributed.eplb_utils import distributed_run, set_env_vars_and_device
-from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.kernels.moe.utils import fp8_block_quant_keys, make_dummy_moe_config
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import FLASHINFER_MOE_EP_CUTEDSL, FLASHINFER_MOE_EP_DEEP_GEMM
 from vllm.distributed.parallel_state import ensure_model_parallel_initialized
@@ -551,7 +551,7 @@ def _check_sm90_modular_kernel(
         quant_config = fp8_w8a8_moe_quant_config(
             w1_scale=weights.w13_scale,
             w2_scale=weights.w2_scale,
-            block_shape=[128, 128],
+            **fp8_block_quant_keys([128, 128]),
         )
         kernel_dtype = torch.float8_e4m3fn
     else:
@@ -1319,7 +1319,7 @@ def test_sm90_megakernels_reject_input_side_router_weights(
         quant_config = fp8_w8a8_moe_quant_config(
             w1_scale=torch.ones(8, 2, 2),
             w2_scale=torch.ones(8, 2, 1),
-            block_shape=[128, 128],
+            **fp8_block_quant_keys([128, 128]),
         )
     else:
         quant_config = make_mxfp4_moe_quant_config(

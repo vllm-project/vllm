@@ -7,6 +7,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kMxfp8Static,
+)
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
@@ -95,7 +99,8 @@ def test_cute_dsl_mxfp8_experts_apply_the_clamp(
         "mxfp8",
         w1_scale=weights.w13_weight_scale,
         w2_scale=weights.w2_weight_scale,
-        block_shape=[1, 32],
+        activation_quant_key=kMxfp8Dynamic,
+        weight_quant_key=kMxfp8Static,
         is_scale_swizzled=False,
     )
     selected = select_mxfp8_experts(config)(config, quant_config)

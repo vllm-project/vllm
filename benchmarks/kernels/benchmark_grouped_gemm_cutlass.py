@@ -18,6 +18,9 @@ from vllm.model_executor.layers.fused_moe.fused_moe import (
     fused_experts,
     fused_topk,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -127,7 +130,7 @@ def bench_run(
         quant_config = fp8_w8a8_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
-            per_act_token_quant=per_act_token,
+            activation_quant_key=(kFp8DynamicTokenSym if per_act_token else None),
         )
         moe_config = make_dummy_moe_config(
             num_experts=w2.shape[0],
@@ -165,7 +168,7 @@ def bench_run(
         quant_config = fp8_w8a8_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
-            per_act_token_quant=per_act_token,
+            activation_quant_key=(kFp8DynamicTokenSym if per_act_token else None),
         )
         moe_config = make_dummy_moe_config(
             num_experts=w2.shape[0],

@@ -998,6 +998,32 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
         self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            GroupShape,
+            create_fp8_quant_key,
+            kFp8Dynamic128Sym,
+            kFp8DynamicTokenSym,
+            kFp8StaticChannelSym,
+            kFp8StaticTensorSym,
+        )
+
+        if self.weight_block_size is not None:
+            activation_quant_key = kFp8Dynamic128Sym
+            weight_quant_key = create_fp8_quant_key(
+                static=True, group_shape=GroupShape(*self.weight_block_size)
+            )
+        else:
+            activation_quant_key = (
+                kFp8DynamicTokenSym
+                if self.input_qscheme == "per_channel"
+                else kFp8StaticTensorSym
+            )
+            weight_quant_key = (
+                kFp8StaticChannelSym
+                if self.weight_qscheme == "per_channel"
+                else kFp8StaticTensorSym
+            )
+
         return make_fp8_moe_quant_config(
             fp8_backend=self.fp8_backend,
             w1_scale=layer.w13_weight_scale,
@@ -1006,9 +1032,8 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
             a2_scale=layer.w2_input_scale,
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
-            block_shape=self.weight_block_size,
-            per_act_token_quant=self.input_qscheme == "per_channel",
-            per_out_ch_quant=self.weight_qscheme == "per_channel",
+            activation_quant_key=activation_quant_key,
+            weight_quant_key=weight_quant_key,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             layer=layer,
         )
@@ -1352,8 +1377,6 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
         # the quant key that describes it.
         activation_quant_key = self.activation_quant_key
         assert activation_quant_key is not None
-        per_act_token_quant = activation_quant_key.scale.group_shape.is_per_token()
-        per_out_ch_quant = self.weight_quant_key.scale.group_shape.is_per_channel()
 
         return make_int8_moe_quant_config(
             int8_backend=self.int8_backend,
@@ -1363,8 +1386,8 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
             a2_scale=layer.w2_input_scale,
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
-            per_act_token_quant=per_act_token_quant,
-            per_out_ch_quant=per_out_ch_quant,
+            activation_quant_key=activation_quant_key,
+            weight_quant_key=self.weight_quant_key,
             layer=layer,
         )
 
@@ -1521,7 +1544,7 @@ class QuarkW4A8Fp8MoEMethod(QuarkMoEMethod):
         return fp8_w8a8_moe_quant_config(
             w1_scale=layer.w13_weight_scale_2,
             w2_scale=layer.w2_weight_scale_2,
-            per_out_ch_quant=True,
+            weight_quant_key=kFp8StaticChannelSym,
             gemm1_clamp_limit=getattr(layer, "swiglu_limit", None),
         )
 
@@ -1948,7 +1971,6 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_bias=layer.w2_bias,
                 a1_scale=None,
                 a2_scale=None,
-                block_shape=None,
                 gemm1_alpha=getattr(layer, "swiglu_alpha", None),
                 gemm1_beta=getattr(layer, "swiglu_beta", None),
                 gemm1_clamp_limit=getattr(layer, "swiglu_limit", None),
@@ -2138,7 +2160,8 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
             w2_scale=layer.w2_weight_scale,
             a1_scale=None,
             a2_scale=None,
-            block_shape=self.weight_block_size,
+            activation_quant_key=kMxfp8Dynamic,
+            weight_quant_key=kMxfp8Static,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),

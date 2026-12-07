@@ -16,6 +16,10 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.model_executor.layers.fused_moe.silu_mul_token_quant import (
     silu_mul_token_quant,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -181,8 +185,8 @@ def test_triton_experts_takes_fused_path(monkeypatch, use_ep):
         quant_config=fp8_w8a8_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
-            per_act_token_quant=True,
-            per_out_ch_quant=True,
+            activation_quant_key=kFp8DynamicTokenSym,
+            weight_quant_key=kFp8StaticChannelSym,
         ),
     )
 

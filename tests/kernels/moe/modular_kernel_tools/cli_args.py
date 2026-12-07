@@ -6,6 +6,7 @@ import argparse
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from tests.kernels.moe.utils import quant_keys
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 
 from .common import Config
@@ -138,9 +139,12 @@ def make_config(args: argparse.Namespace) -> Config:
     if args.quant_dtype is not None:
         quant_config = FusedMoEQuantConfig.make(
             quant_dtype=args.quant_dtype,
-            per_act_token_quant=args.per_token_quantized_activations,
-            per_out_ch_quant=args.per_channel_quantized_weights,
-            block_shape=args.block_shape,
+            **quant_keys(
+                args.quant_dtype,
+                args.per_token_quantized_activations,
+                args.per_channel_quantized_weights,
+                args.block_shape,
+            ),
         )
 
     return Config(
