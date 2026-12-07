@@ -573,6 +573,13 @@ def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
     reference = torch.matmul(inputs, weight_ref)
     if bias is not None:
         reference += bias
+    # A row stride other than K fails the profile gate, so this runs stock Marlin
+    # on the same values. Only the FP32 summation order can differ.
+    stock = (
+        run(strided_input)
+        if current_platform.is_device_capability_family(120)
+        else None
+    )
     guarded_output = torch.full(
         (size_m + 128, size_n), 2048, dtype=dtype, device="cuda"
     )
@@ -581,6 +588,10 @@ def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
         output_view.fill_(float("nan"))
         output = run(inputs, output_view)
         assert compute_max_diff(output, reference) < 0.04
+        if stock is not None:
+            torch.testing.assert_close(
+                output, stock, rtol=1e-2, atol=1e-2 * stock.abs().mean().item()
+            )
         assert torch.isfinite(output).all()
         assert (guarded_output[:64] == 2048).all()
         assert (guarded_output[64 + size_m :] == 2048).all()
