@@ -1168,6 +1168,7 @@ def test_mamba2_8bit_state_copies_scale_page(ssm_dtype, use_replayssm_trackers):
 
     funcs = _get_mamba_gpu_state_copy_funcs(spec, layer, copy_funcs)
     assert len(funcs) == len(spec.shapes) == (7 if use_replayssm_trackers else 3)
+    assert spec.dtypes[1].itemsize == 1
     assert spec.shapes[2] == (16, 64) and spec.dtypes[2] == torch.float32
     assert funcs[2] is get_temporal_copy_spec
 

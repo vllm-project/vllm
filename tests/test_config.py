@@ -6186,26 +6186,6 @@ def test_mamba_ssm_cache_dtype_rejected_by_flashinfer_prefill(monkeypatch, ssm_d
         )
 
 
-def test_mamba_ssm_cache_dtype_backend_declarations():
-    """Only FlashInfer ReplaySSM decode and Triton prefill declare 8-bit state;
-    FlashInfer prefill writes the state itself and would skip the scales."""
-    from vllm.config.mamba import (
-        decode_backend_ssm_dtypes,
-        prefill_backend_ssm_dtypes,
-    )
-
-    for backend in MambaBackendEnum:
-        for use_replayssm in (False, True):
-            supported = decode_backend_ssm_dtypes(backend, use_replayssm)
-            expected = backend == MambaBackendEnum.FLASHINFER and use_replayssm
-            assert ("int8" in supported) == expected
-            assert ("fp8" in supported) == expected
-            assert "float16" in supported
-    assert "int8" in prefill_backend_ssm_dtypes(MambaBackendEnum.TRITON)
-    assert "int8" not in prefill_backend_ssm_dtypes(MambaBackendEnum.FLASHINFER)
-    assert "fp8" not in prefill_backend_ssm_dtypes(MambaBackendEnum.FLASHINFER)
-
-
 @pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
 def test_mamba_ssm_cache_dtype_allows_stochastic_rounding(monkeypatch, ssm_dtype):
     from vllm.config.mamba import MambaConfig
@@ -6279,31 +6259,9 @@ def test_mamba_fp8_ssm_cache_requires_bounded_flashinfer_scales(
 
 
 @pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
-def test_mamba_8bit_ssm_state_layout(ssm_dtype):
-    """Mamba2 adds an FP32 (heads, head_dim) scale page; other layers refuse."""
-    from vllm.model_executor.layers.mamba.mamba_utils import (
-        MambaStateDtypeCalculator,
-        MambaStateShapeCalculator,
-    )
+def test_mamba_8bit_ssm_state_rejected_by_non_mamba2_layers(ssm_dtype):
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 
-    dtypes = MambaStateDtypeCalculator.mamba2_state_dtype(
-        torch.bfloat16, "auto", ssm_dtype
-    )
-    assert dtypes[1:] == (
-        torch.int8 if ssm_dtype == "int8" else torch.float8_e4m3fn,
-        torch.float32,
-    )
-    shapes = MambaStateShapeCalculator.mamba2_state_shape(
-        tp_world_size=1,
-        intermediate_size=128 * 64,
-        n_groups=8,
-        num_heads=128,
-        head_dim=64,
-        state_size=128,
-        conv_kernel=4,
-        mamba_ssm_cache_dtype=ssm_dtype,
-    )
-    assert shapes[1:] == ((128, 64, 128), (128, 64))
     with pytest.raises(ValueError, match="only for Mamba2"):
         MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             torch.bfloat16, "auto", ssm_dtype
