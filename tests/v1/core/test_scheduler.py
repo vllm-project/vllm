@@ -10005,3 +10005,45 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     assert [call.args[0].events for call in publisher.publish.call_args_list] == [
         [ECRemoved(mm_hashes=["cached"], medium="GPU")]
     ]
+
+
+def test_corrupted_kv_fails_requests_holding_it_and_evicts_it():
+    """A request whose KV changed after it was written is failed with every
+    request holding its KV from that point on, without returning this step's
+    tokens. That KV is evicted from the prefix cache; KV before it stays cached.
+    """
+    scheduler = create_scheduler(enable_prefix_caching=True, block_size=16)
+    first, second = create_requests(num_requests=2, num_tokens=48, same_prompt=True)
+    scheduler.add_request(first)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=[first.request_id], sampled_token_ids=[[0]])
+    )
+    # `second` hits the first two of `first`'s cached blocks.
+    scheduler.add_request(second)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[second.request_id] == 16
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(first.request_id)
+
+    req_ids = list(output.num_scheduled_tokens)
+    engine_outputs = scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[[0]] * len(req_ids),
+            # Changed KV in `first`'s second block, which `second` holds.
+            corrupted_kv={first.request_id: 20},
+        ),
+    )
+
+    assert first.status == second.status == RequestStatus.FINISHED_ERROR
+    assert {
+        o.request_id: (o.new_token_ids, o.finish_reason)
+        for o in engine_outputs[0].outputs
+    } == {
+        first.request_id: ([], FinishReason.ERROR),
+        second.request_id: ([], FinishReason.ERROR),
+    }
+    blocks = scheduler.kv_cache_manager.block_pool.blocks
+    assert blocks[block_ids[0]].block_hash is not None
+    assert all(blocks[i].block_hash is None for i in block_ids[1:])

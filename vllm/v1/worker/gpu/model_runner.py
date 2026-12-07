@@ -2375,6 +2375,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
             self._get_num_drafted_and_verified(input_batch)
         )
+        take_results = self.kv_connector.transfer_results_taker()
+        if self.kv_integrity is not None:
+            take_results = self.kv_integrity.add_results_taker(take_results)
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2386,7 +2389,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
-            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            take_results=take_results,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

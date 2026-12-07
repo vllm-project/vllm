@@ -47,6 +47,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_integrity import discard_corrupted_kv
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -2451,6 +2452,13 @@ class Scheduler(SchedulerInterface):
                     num_scheduled_tokens,
                 )
             )
+        corrupted_kv_req_ids: set[str] = set()
+        if model_runner_output.corrupted_kv:
+            corrupted_kv_req_ids = discard_corrupted_kv(
+                self.kv_cache_manager, self.requests, model_runner_output.corrupted_kv
+            )
+            # Their outputs are dropped like failed loads', and they are failed.
+            failed_kv_load_req_ids |= corrupted_kv_req_ids
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
             for req_id, delta in kv_connector_output.mrope_position_deltas.items():
@@ -2738,6 +2746,7 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_mismatch_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
+        error_req_ids.update(corrupted_kv_req_ids)
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.

@@ -307,6 +307,10 @@ class ModelRunnerOutput:
     # req_id -> num_nans_in_logits
     num_nans_in_logits: dict[str, int] | None = None
 
+    # req_id -> first token position whose KV changed after it was written
+    # (VLLM_KV_INTEGRITY_CHECK_SAMPLES).
+    corrupted_kv: dict[str, int] | None = None
+
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
 
