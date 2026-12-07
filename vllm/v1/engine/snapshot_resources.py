@@ -115,6 +115,8 @@ class EngineSnapshotResources:
         if (
             kv_transfer_config := self.engine.vllm_config.kv_transfer_config
         ) is not None:
+            if self.engine._startup_kv_engine_id is None:
+                self.engine._startup_kv_engine_id = kv_transfer_config.engine_id
             # New KV engine to avoid caching on peers
             engine_id = f"{self.engine._startup_kv_engine_id}_{random_uuid()}"
             kv_transfer_config.engine_id = engine_id

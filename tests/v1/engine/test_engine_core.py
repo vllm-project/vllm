@@ -1146,7 +1146,6 @@ def test_snapshot_resources_run_kv_connector_hooks_in_order():
     core.vllm_config = MagicMock()
     core.vllm_config.model_config.enable_sleep_mode = True
     core.vllm_config.kv_transfer_config.engine_id = "source"
-    core._startup_kv_engine_id = "source"
     kv_connector = MagicMock()
     kv_connector.supports_checkpoint.return_value = True
     scheduler.get_kv_connector.return_value = kv_connector
@@ -1178,6 +1177,13 @@ def test_snapshot_resources_run_kv_connector_hooks_in_order():
     core.model_executor.collective_rpc.assert_any_call(
         "checkpoint_restore", None, (engine_id,), None
     )
+
+    # Another cycle replaces the suffix from the captured startup id.
+    core.prepare_snapshot_resources()
+    core.restore_snapshot_resources()
+    next_engine_id = core.vllm_config.kv_transfer_config.engine_id
+    assert next_engine_id.startswith("source_") and next_engine_id != engine_id
+    assert len(next_engine_id) == len(engine_id)
 
 
 def test_snapshot_resources_release_memory_before_communicators():

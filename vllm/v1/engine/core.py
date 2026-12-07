@@ -152,11 +152,6 @@ class EngineCore:
         # Process checkpoint lifecycle (prepare/restore).
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
-        # Restores suffix this id, which already has the DP rank.
-        kv_transfer_config = vllm_config.kv_transfer_config
-        self._startup_kv_engine_id = (
-            kv_transfer_config.engine_id if kv_transfer_config is not None else None
-        )
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
 
@@ -1457,6 +1452,11 @@ class EngineCoreProc(EngineCore):
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
         self.reject_new_requests = False
+        # Restores suffix this id, which already has the DP rank.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._startup_kv_engine_id = (
+            kv_transfer_config.engine_id if kv_transfer_config is not None else None
+        )
 
         # Receiver for tensor IPC
         self.tensor_ipc_receiver: TensorIpcReceiver | None = None
