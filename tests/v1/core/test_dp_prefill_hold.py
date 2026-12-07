@@ -552,12 +552,28 @@ def test_scans_waiting_queues_in_admission_order(policy):
     for i, (req, priority) in enumerate(zip(reqs, (2, 0, 1, 0, 2, 1))):
         req.arrival_time, req.priority = float(i), priority
         scheduler.add_request(req)
+    added = [r.request_id for r in hold._startable_waiting()]
     scheduler._enqueue_added_requests()
     assert len(scheduler.async_kv_waiting) == len(scheduler.waiting) == 3
 
     scanned = [r.request_id for r in hold._startable_waiting()]
     admitted = [r.req_id for r in scheduler.schedule().scheduled_new_reqs]
-    assert scanned == admitted
+    assert added == scanned == admitted
+
+
+def test_scans_added_requests_behind_waiting_ones():
+    """FCFS queues an added request behind the waiting ones, whatever its
+    arrival time."""
+    scheduler, hold = _hold_scheduler(max_num_seqs=1)
+    running, waiting, added = create_requests(num_requests=3, num_tokens=8)
+    scheduler.add_request(running)
+    scheduler.add_request(waiting)
+    _finish_step(scheduler, scheduler.schedule())
+    added.arrival_time = waiting.arrival_time - 1
+    scheduler.add_request(added)
+
+    scanned = [r.request_id for r in hold._startable_waiting()]
+    assert scanned == [waiting.request_id, added.request_id]
 
 
 def test_sync_that_finds_every_rank_idle_releases():
