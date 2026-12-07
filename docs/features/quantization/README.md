@@ -62,7 +62,15 @@ Set `VLLM_STRICT_QUANT_SCHEME=1` (default `0`) to forbid these fallbacks. Kernel
 
 Strict mode only covers dropping or changing a requested activation quantization at kernel selection. It does not cover backends that add activation quantization to a weight-only request, or per-shape and per-batch-size fallbacks inside a selected kernel.
 
-On ROCm gfx950, `quantization_config.moe.activation: mxfp8` selects the fixed-MXFP8 `AITER_MXFP4_MXFP8` backend, which takes BF16 inputs and quantizes the activations to MXFP8 explicitly (per 1x32 e8m0) instead of letting AITER choose by token count. `AITER_MXFP4_BF16` keeps AITER's own activation policy for a weight-only request.
+On ROCm gfx950, the interleaved AITER MXFP4 MoE kernels take their activation dtype per call, so the requested one runs at any token count instead of AITER choosing by token count:
+
+| `quantization_config.moe.activation` | Activations |
+| --- | --- |
+| `mxfp8` | MXFP8 (the fixed-MXFP8 `AITER_MXFP4_MXFP8` backend) |
+| `null` | BF16 |
+| not set (for example a checkpoint's own scheme) | the model's default: MXFP8, except gpt-oss, which keeps AITER's policy |
+
+An explicit `null` is only served by a backend that actually runs BF16 for the layer's layout (SiTUv2 and the DeepSeek-V4 A4W4 experts run their own dtype), and `VLLM_STRICT_QUANT_SCHEME=1` forbids falling back to BF16 otherwise.
 
 ### Migrating from the ROCm MoE quantization environment variables
 

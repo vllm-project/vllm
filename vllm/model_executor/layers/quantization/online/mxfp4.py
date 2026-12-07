@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 
 from vllm.model_executor.kernels.linear import init_mxfp4_linear_kernel
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    aiter_mxfp4_activation_keys,
+    aiter_mxfp4_q_dtype_a,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
@@ -179,21 +183,30 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # Validate against the oracle's selection tier; EMULATION computes MXFP4.
+        # Validate against what the selected backend runs for this layer's
+        # layout; AITER_MXFP4_BF16 runs the key its layout selects.
         backend_key = (
             kMxfp4Dynamic
             if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
             else _backend_activation_key(self.mxfp4_backend)
         )
+        runs = (
+            aiter_mxfp4_activation_keys(self.moe)
+            if self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
+            else (backend_key,)
+        )
         if (
             self.activation_quant_key != kMxfp4Dynamic
-            and self.activation_quant_key != backend_key
+            and self.activation_quant_key not in runs
         ):
             raise NotImplementedError(
                 f"online MXFP4 MoE backend '{self.mxfp4_backend}' cannot honour "
                 f"activation={self.activation_quant_key}; it computes "
                 f"activation={backend_key}."
             )
+        # AITER's activation dtype, resolved here where the layer's `targets`
+        # spec is in scope (`layer_target_spec_scope`).
+        self.aiter_activation_dtype = aiter_mxfp4_q_dtype_a(self.moe)
 
     def maybe_roundup_sizes(
         self,
@@ -328,6 +341,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             layer=layer,
             moe_config=self.moe,
             activation_key=self.activation_quant_key,
+            aiter_activation_dtype=self.aiter_activation_dtype,
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:

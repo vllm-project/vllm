@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
+from vllm.config.quantization import user_activation_override, user_quant_spec
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -339,6 +341,68 @@ def derive_aiter_quant_type(quant_config: FusedMoEQuantConfig) -> AiterQuantType
     return AiterQuantType.NO
 
 
+def aiter_mxfp4_activation_keys(
+    moe_config: FusedMoEConfig,
+) -> tuple[QuantKey | None, ...]:
+    """Activations the interleaved AITER MXFP4 MoE kernels run for this layer's
+    layout, where AITER selects the dtype itself (`AITER_MXFP4_BF16`)."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if moe_config.use_mxfp4_w4a4_dsv4:
+        # The separated DeepSeek-V4 path explicitly overrides AITER's dtype to MXFP4.
+        return (kMxfp4Dynamic,) if on_gfx950() else ()
+    if moe_config.activation == MoEActivation.SITU:
+        # SiTUv2 selects its dtype before the interleaved activation switch:
+        # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1109-L1121
+        mode = rocm_aiter_ops.get_fused_moe_situv2_activation()
+        if mode == "a16w4":
+            return (None,)
+        key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(mode)
+        return (key,) if key is not None and on_gfx950() else ()
+    # AITER switches the interleaved activations between BF16 and MXFP8 on gfx950
+    # only:
+    # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1128-L1132
+    return (None, kMxfp8Dynamic) if on_gfx950() else (None,)
+
+
+def aiter_mxfp4_q_dtype_a(moe_config: FusedMoEConfig) -> torch.dtype | None:
+    """`quant_dtype_a` honouring the layer's activation request on interleaved
+    AITER MXFP4 MoE, or None for AITER's choice from the token count.
+
+    Call while the layer's request is visible, i.e. from the quant method's
+    `__init__`, where `layer_target_spec_scope` exposes its `targets` spec.
+    """
+    from vllm.platforms.rocm import on_gfx950
+
+    if (
+        # DeepSeek-V4 a4w4 passes its own dtype, SiTUv2 picks it from AITER_SITUV2_*.
+        moe_config.use_mxfp4_w4a4_dsv4
+        or moe_config.activation == MoEActivation.SITU
+        # AITER only switches interleaved activations on gfx950.
+        or not on_gfx950()
+    ):
+        return None
+    key, requested = user_activation_override("moe", get_current_vllm_config_or_none())
+    if requested or envs.VLLM_STRICT_QUANT_SCHEME:
+        # BF16 for an explicit `activation: null`, MXFP8 for `mxfp8`. In strict
+        # mode without a request, the checkpoint's scheme (BF16, weight-only).
+        if key not in aiter_mxfp4_activation_keys(moe_config):
+            # The oracle fell back to another backend; strict mode rejects this.
+            key = None
+        return torch.bfloat16 if key is None else key.dtype
+    # Without a request, keep the model's default activation: MXFP8 for
+    # everything but gpt-oss *checkpoint* weights, which keep AITER's policy.
+    vllm_config = get_current_vllm_config_or_none()
+    model_config = vllm_config.model_config if vllm_config is not None else None
+    hf_config = getattr(model_config, "hf_config", None)
+    spec = user_quant_spec("moe", vllm_config)
+    if getattr(hf_config, "model_type", None) == "gpt_oss" and (
+        spec is None or "weight" not in spec.fields_set
+    ):
+        return None
+    return kMxfp8Dynamic.dtype
+
+
 def mxfp4_w4a16_extra_kwargs(
     quant_config: FusedMoEQuantConfig,
     moe_config: FusedMoEConfig,
@@ -365,10 +429,18 @@ def mxfp4_w4a16_extra_kwargs(
         "bias1": quant_config.w1_bias,
         "bias2": quant_config.w2_bias,
     }
-    if moe_config.activation != MoEActivation.SITU and (
-        use_mxfp8 or quant_config.deferred_activation_key == kMxfp8Dynamic
-    ):
-        kwargs["q_dtype_a"] = kMxfp8Dynamic.dtype
+    if moe_config.activation != MoEActivation.SITU:
+        # The layer's request pins AITER's activation dtype for any token count
+        # (`aiter_activation_dtype`). Without one, AITER keeps its token-count
+        # policy, unless the activations are quantized before dispatch (MoRI
+        # EPv1, or the fixed-MXFP8 backend).
+        q_dtype_a = (
+            kMxfp8Dynamic.dtype if use_mxfp8 else quant_config.aiter_activation_dtype
+        )
+        if q_dtype_a is None and quant_config.deferred_activation_key == kMxfp8Dynamic:
+            q_dtype_a = kMxfp8Dynamic.dtype
+        if q_dtype_a is not None:
+            kwargs["q_dtype_a"] = q_dtype_a
     return kwargs
 
 

@@ -294,6 +294,12 @@ class FusedMoEQuantConfig:
     # before dispatch instead, which the experts then consume as is.
     deferred_activation_key: QuantKey | None = None
 
+    # The AITER interleaved MXFP4 MoE kernels take their activation dtype per
+    # call (`quant_dtype_a`). Set when the layer's request pins it (BF16 for an
+    # explicit `activation: null`, MXFP8 for `mxfp8`); None keeps AITER's own
+    # token-count policy.
+    aiter_activation_dtype: torch.dtype | None = None
+
     def __post_init__(self):
         assert not self.per_act_token_quant or self.block_shape is None, (
             "illegal quantization"
