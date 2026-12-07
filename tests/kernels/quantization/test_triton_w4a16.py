@@ -16,8 +16,9 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
-# The kernel is selected on ROCm and XPU only. Avoid import-time failures
-# elsewhere or in environments without Triton by skipping early.
+# These cases (8-bit weights, group size 16) are reachable on ROCm and XPU
+# only; CUDA selects this kernel just for int4. Skip early elsewhere and in
+# environments without Triton.
 if not (current_platform.is_rocm() or current_platform.is_xpu()):
     pytest.skip("ROCm/XPU only", allow_module_level=True)
 
@@ -158,6 +159,11 @@ def test_triton_w4a16_gemm_fake_impl():
         (1, 256, 256, 16, False, 8),
         (33, 512, 512, 32, False, 8),
         (256, 1024, 512, 128, False, 8),
+        # Per-channel (group size = K), and K not a multiple of 32.
+        (1, 1024, 512, 1024, False, 8),
+        (17, 272, 256, 272, False, 4),
+        (17, 272, 256, 272, False, 8),
+        (17, 272, 256, 16, False, 4),
     ],
 )
 def test_triton_w4a16_gemm_matches_reference(dtype, M, K, N, G, has_zp, bits):

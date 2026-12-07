@@ -72,22 +72,25 @@ def test_choose_mp_linear_kernel_uint4_asymmetric():
 
 @pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 @pytest.mark.parametrize(
-    "weight_type,expected",
+    "weight_type,K,group_size,expected",
     [
-        # XPUwNa16 keeps priority for the int4 types it implements.
-        (scalar_types.uint4b8, "XPUwNa16LinearKernel"),
+        # XPUwNa16 keeps priority for the int4 layers it implements.
+        (scalar_types.uint4b8, 2048, 32, "XPUwNa16LinearKernel"),
         # e.g. an 8-bit lm_head in an otherwise W4A16 checkpoint.
-        (scalar_types.uint8b128, "TritonW4A16LinearKernel"),
+        (scalar_types.uint8b128, 2048, 32, "TritonW4A16LinearKernel"),
+        # int4 layers XPUwNa16 rejects: group size 16, K not a multiple of 32.
+        (scalar_types.uint4b8, 2048, 16, "TritonW4A16LinearKernel"),
+        (scalar_types.uint4b8, 272, -1, "TritonW4A16LinearKernel"),
     ],
 )
-def test_choose_mp_linear_kernel_xpu(weight_type, expected):
-    K, N = 2048, 4096
+def test_choose_mp_linear_kernel_xpu(weight_type, K, group_size, expected):
+    N = 4096
     config = MPLinearLayerConfig(
         full_weight_shape=(K, N),
         partition_weight_shape=(K, N),
         weight_type=weight_type,
         act_type=torch.bfloat16,
-        group_size=32,
+        group_size=group_size,
         zero_points=False,
     )
 
