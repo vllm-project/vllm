@@ -1519,18 +1519,20 @@ def _sparse_disk_model(weights):
     return model
 
 
-def _sparse_disk_draft(target, weights):
+def _sparse_disk_draft(target, weights, **adopted):
     """A draft model cold-started on the target's checkpoint, as an MTP head is:
-    it reads only the second shard, loads "unused" into its own parameter, and
-    then shares the target's "norm"."""
+    it loads "unused" into its own parameter and "norm" into one it then gives
+    up for the target's, as it does every name of `adopted` for the target
+    parameter given."""
     from vllm.model_executor.model_loader.reload.direct import track_loaded_params
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
+    adopted = {"norm": "norm"} | adopted
     draft = torch.nn.Module()
-    for name in ("unused", "norm"):
+    for name in ("unused", *adopted):
         p = torch.nn.Parameter(torch.zeros_like(weights[name]), requires_grad=False)
         draft.register_parameter(name, p)
-    draft.is_unused_checkpoint_weight = lambda name: name not in ("unused", "norm")
+    draft.is_unused_checkpoint_weight = lambda name: name not in draft._parameters
 
     def load_weights(weights):
         loaded = set()
@@ -1545,7 +1547,8 @@ def _sparse_disk_draft(target, weights):
     track_loaded_params(draft)
     draft.load_weights(weights.items())
     process_weights_after_loading(draft, _SPARSE_DISK_MODEL_CONFIG, torch.device("cpu"))
-    draft.norm = target.norm  # as a drafter adopts the target's embedding
+    for name, theirs in adopted.items():  # as a drafter adopts the embedding
+        setattr(draft, name, target.get_parameter(theirs))
     return draft
 
 
@@ -1595,17 +1598,19 @@ class _SparseDiskServer:
     """An inference server with one sparse disk worker on a toy model, driven
     as a `VLLMWeightSyncClient`."""
 
-    def __init__(self, checkpoint):
+    def __init__(self, checkpoint, draft_tp=None, **draft):
         self.model = _sparse_disk_model(_read_sparse_disk_checkpoint(checkpoint))
         vllm_config = create_mock_vllm_config()
         vllm_config.load_config = LoadConfig()
         vllm_config.model_config = SimpleNamespace(
             model=str(checkpoint), revision=None, **vars(_SPARSE_DISK_MODEL_CONFIG)
         )
-        # a draft model at the target's tensor-parallel size
-        vllm_config.speculative_config.draft_tensor_parallel_size = (
-            vllm_config.parallel_config.tensor_parallel_size
+        # a draft model on the target's files, at its tensor-parallel size
+        spec, parallel = vllm_config.speculative_config, vllm_config.parallel_config
+        self.draft_config = spec.draft_model_config = SimpleNamespace(
+            **vars(vllm_config.model_config) | draft
         )
+        spec.draft_tensor_parallel_size = draft_tp or parallel.tensor_parallel_size
         self.engine = WeightTransferEngineFactory.create_engine(
             WeightTransferConfig(backend="sparse_disk"),
             vllm_config,
@@ -1614,13 +1619,10 @@ class _SparseDiskServer:
         )
         assert isinstance(self.engine, SparseDiskWeightTransferEngine)
 
-    def catch_up(self, version, draft=None, checkpoint=None):
+    def catch_up(self, version, draft=None):
         if draft is not None:  # as the worker retargets a draft model's update
             assert self.engine.supports_draft_weight_update
-            config = vars(self.engine.model_config) | {
-                "model": checkpoint or self.engine.model_config.model
-            }
-            self.engine.set_weight_update_target(draft, SimpleNamespace(**config))
+            self.engine.set_weight_update_target(draft, self.draft_config)
         try:
             self.start_weight_update()
             self.update_weights({"version": version})
@@ -1711,8 +1713,9 @@ def test_sparse_disk_draft_update_follows_the_target_cpu(tmp_path, _sparse_disk)
     """A draft model on the target's checkpoint updates from the same files, to
     the version the target's last update finished at and to no other. Its own
     tensors end as a cold start on the patched checkpoint; the target's, the one
-    it shares included, are not written. A draft model that cannot follow the
-    target is refused."""
+    it shares included, are not written. A draft model on other files or at
+    another tensor-parallel size is reported as unsupported, and one that would
+    write a target tensor is refused."""
     checkpoint, patch_dir, server = _sparse_disk
     base = _read_sparse_disk_checkpoint(checkpoint)
     draft = _sparse_disk_draft(server.model, base)
@@ -1741,17 +1744,19 @@ def test_sparse_disk_draft_update_follows_the_target_cpu(tmp_path, _sparse_disk)
         server.catch_up(3, draft)
     server.catch_up(3)
 
-    def refused(error, checkpoint=None):
-        with pytest.raises(ValueError, match=error):
-            server.catch_up(3, odd, checkpoint)
-
+    for other in ({"model": "other"}, {"revision": "v1"}, {"draft_tp": 2}):
+        engine = _SparseDiskServer(checkpoint, **other).engine
+        assert not engine.supports_draft_weight_update
+    target = _bits(server.model)
+    # a target tensor under a name the target does not load it from
+    odd = _sparse_disk_draft(server.model, base, b="split_lo")
+    with pytest.raises(ValueError, match="draft model loads b through"):
+        server.catch_up(3, odd)
     odd = _sparse_disk_draft(server.model, base)
-    refused("only in the target's checkpoint", str(tmp_path))
-    # the shared tensor through a loader that a load plan leaves to load_weights
-    odd.norm.weight_loader = lambda p, w: p.copy_(w.mul_(1))
-    refused("norm loads through load_weights into the draft model")
-    server.engine.vllm_config.speculative_config.draft_tensor_parallel_size = 2
-    refused("at the target's tensor-parallel size")
+    odd.unused.weight_loader = lambda p, w: p.copy_(w.mul_(1))  # not in the plan
+    with pytest.raises(ValueError, match="draft model loads unused through"):
+        server.catch_up(3, odd)
+    assert _bits(server.model) == target
 
 
 def _rewrite_patch_file(path, edit):

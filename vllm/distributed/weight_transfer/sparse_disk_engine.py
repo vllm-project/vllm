@@ -64,6 +64,10 @@ def _numel(box: "Box") -> int:
     return math.prod(b - a for a, b in box)
 
 
+def _storage(t: torch.Tensor) -> int:
+    return t.untyped_storage().data_ptr()
+
+
 def patch_file(patch_dir: str | Path, version: int) -> Path:
     """The file that holds `version`'s patches."""
     return Path(patch_dir) / f"patch-{version:012d}.safetensors"
@@ -171,7 +175,6 @@ class SparseDiskWeightTransferEngine(
 
     init_info_cls = SparseDiskWeightTransferInitInfo
     update_info_cls = SparseDiskWeightTransferUpdateInfo
-    supports_draft_weight_update = True
 
     def __init__(
         self,
@@ -181,6 +184,16 @@ class SparseDiskWeightTransferEngine(
         model: torch.nn.Module,
     ) -> None:
         super().__init__(config, vllm_config, device, model)
+        spec = vllm_config.speculative_config
+        # a draft model that reads the target's files, at its tensor-parallel size
+        self.supports_draft_weight_update = (
+            spec is not None
+            and (draft := spec.draft_model_config) is not None
+            and (draft.model, draft.revision)
+            == (self.model_config.model, self.model_config.revision)
+            and spec.draft_tensor_parallel_size
+            == self.parallel_config.tensor_parallel_size
+        )
         self._init_info: SparseDiskWeightTransferInitInfo | None = None
         # per model: the target's and the draft's
         self._copies: dict[torch.nn.Module, _HostCopy] = {}
@@ -316,18 +329,6 @@ class _HostCopy:
         self.version = version
         self.device = device = engine.device
         model, model_config = engine.model, engine.model_config
-        target = engine._copies.get(engine._default_model)
-        spec = engine.vllm_config.speculative_config
-        if model is not engine._default_model and (
-            target is None
-            or model_config.model != engine._default_model_config.model
-            or spec.draft_tensor_parallel_size  # type: ignore[union-attr]
-            != engine.parallel_config.tensor_parallel_size
-        ):
-            raise ValueError(
-                "sparse_disk updates a draft model only in the target's checkpoint, "
-                "at the target's tensor-parallel size, after the target model"
-            )
         loader = get_model_loader(engine.vllm_config.load_config)
         # what the default loader feeds the model, as at the cold start
         meta = [
@@ -340,29 +341,22 @@ class _HostCopy:
         # names a draft loads into the target's tensors, which the target's
         # session at the same version wrote
         self.shared: list[str] = []
-        # of those, the ones the target loads under another name: a patch to
-        # one would go nowhere
-        self.unwritten: set[str] = set()
-        if target is not None:
-            owned = {
-                t.untyped_storage().data_ptr()
-                for _, t in loadable_tensors(engine._default_model)
-            }
+        if model is not engine._default_model:
+            # there since the target's last update finished
+            target = engine._copies[engine._default_model]
+            owned = {_storage(t) for _, t in loadable_tensors(engine._default_model)}
             for m in meta:
                 dest = self.plan.get_dest(m.name)
-                if dest is None and (
-                    m.name in target.parts or m.name in target.fallbacks
-                ):
+                mine = {_storage(t) for _, t in dest or ()}
+                theirs = {_storage(t) for _, t in target.plan.dests.get(m.name, ())}
+                if dest is None or (mine & owned and not mine <= theirs):
                     raise ValueError(
-                        f"{m.name} loads through load_weights into the draft model "
-                        "and is in the target model's copy"
+                        f"the draft model loads {m.name} through load_weights, or "
+                        "into target model tensors that the target does not load "
+                        "from it"
                     )
-                if dest and all(
-                    t.untyped_storage().data_ptr() in owned for _, t in dest
-                ):
+                if mine & owned:
                     self.shared.append(m.name)
-                    if m.name not in target.parts and m.name not in target.fallbacks:
-                        self.unwritten.add(m.name)
         # name -> [(box, offset into its dtype's buffer)]
         self.parts: dict[str, list[tuple[Box, int]]] = {}
         sizes: dict[torch.dtype, int] = {}
@@ -373,9 +367,7 @@ class _HostCopy:
                 offset = sizes.get(m.dtype, 0)
                 self.parts.setdefault(m.name, []).append((box, offset))
                 sizes[m.dtype] = offset + _numel(box)
-        self.fallbacks: list[str] = [
-            m.name for m in meta if self.plan.get_dest(m.name) is None
-        ]
+        self.fallbacks = [m.name for m in meta if self.plan.get_dest(m.name) is None]
         self.buffers = {d: torch.empty(n, dtype=d) for d, n in sizes.items()}
         with set_default_torch_num_threads():
             for name, t in loader.get_all_weights(model_config, model):
@@ -446,11 +438,6 @@ class _HostCopy:
         entries = json.loads(metadata["patches"])
         if len({e["name"] for e in entries}) != len(entries):
             raise ValueError("a tensor is patched twice")
-        if unwritten := [e["name"] for e in entries if e["name"] in self.unwritten]:
-            raise ValueError(
-                f"{unwritten[0]} is loaded into a target model tensor that the "
-                "target model loads under another name"
-            )
         writes = []
         for i in sorted({e["group"] for e in entries}):
             group = [e for e in entries if e["group"] == i]

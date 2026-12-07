@@ -98,9 +98,17 @@ and then the draft model, to the same version:
 - Tensors the draft model shares with the target, such as the embedding and the
   LM head, are written by the target's update only. The draft model's first
   update builds a host copy of its own tensors.
-- A draft model with a checkpoint of its own, or at another tensor-parallel
-  size than the target's, is refused at its first update. So is a patch of a
-  tensor that only the draft model loads, into a tensor of the target's.
+- Only a draft model that loads the target's checkpoint files, at the same
+  model and revision and the target's tensor-parallel size, can be updated. For
+  any other, `/start_draft_weight_update` is refused and the server keeps
+  serving.
+- A draft model that loads a checkpoint tensor through `load_weights`, or into
+  a target tensor that the target does not load from that tensor, cannot be
+  updated either. This shows only in its load plan, so its first
+  `/update_weights` is refused and it stays mid-update until the server
+  restarts.
+- Any other refused draft update, like a failed one, leaves the draft model
+  mid-update: update it again, to the target's version, before resuming.
 
 ## Versions and Recovery
 
