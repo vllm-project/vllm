@@ -796,7 +796,7 @@ def test_down_y_units_and_lds_budget(monkeypatch, tp, rows):
     hidden rows, its regions exist only with the flag, and its LDS fits."""
     pytest.importorskip("flydsl")
     from vllm.models.deepseek_v41.amd.mono.common.plan import WAVES
-    from vllm.models.deepseek_v41.amd.mono.stages import moe
+    from vllm.models.deepseek_v41.amd.mono.stages import moe, moe_plan
     from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
     from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import (
         MoeBuild,
@@ -808,9 +808,9 @@ def test_down_y_units_and_lds_budget(monkeypatch, tp, rows):
     assert tasks % 2 == 0 and tasks // 2 <= moe.DOWN_R_MAX
     assert blocks * WAVES * tasks == moe.DOWN_TASKS
     key = MoeBuild(tokens=rows, tp=tp)
-    monkeypatch.setenv("VLLM_DSV41_MONO_DOWN_Y", "0")
+    monkeypatch.setattr(moe_plan, "down_y", lambda *args: False)
     assert not any(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
-    monkeypatch.setenv("VLLM_DSV41_MONO_DOWN_Y", "1")
+    monkeypatch.setattr(moe_plan, "down_y", lambda *args: True)
     assert all(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
     rs = route_shape(key)
     assert moe.shared_down_units(rs) * moe.shared_down_tasks(rs) == moe.DOWN_TASKS
@@ -1554,8 +1554,6 @@ def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
     from vllm.models.deepseek_v41.amd import model_state as ms
 
     monkeypatch.setattr(ms, "step_glue_on", lambda: True)
-    monkeypatch.setattr(ms, "item_enabled", lambda item: True)
-    monkeypatch.delenv("VLLM_DSV41_MONO_STEP_GLUE", raising=False)
     monkeypatch.setattr(
         platforms,
         "current_platform",

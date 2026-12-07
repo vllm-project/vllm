@@ -38,8 +38,6 @@ target's fused lookup (`glue.fused_embedding`: one lookup kernel, this rank's
 vocab shard with zeros for the others, and the TP all-reduce).
 """
 
-import os
-
 import torch
 import torch.nn as nn
 
@@ -55,9 +53,6 @@ from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 
-# Off with VLLM_DSV41_MONO_DRAFT_GLUE=0 (an A/B switch, not a tuning knob).
-ENABLED = os.environ.get("VLLM_DSV41_MONO_DRAFT_GLUE", "1") != "0"
-
 
 def shared_mxfp8_input(
     linears: list[nn.Module],
@@ -68,8 +63,7 @@ def shared_mxfp8_input(
     each of them reads a quantized input as is; else `x` itself. `quantized`:
     that quantization of `x` where the caller has it (`norm_quant`)."""
     if (
-        not ENABLED
-        or not x.is_contiguous()
+        not x.is_contiguous()
         or x.dim() != 2
         or not all(map(takes_rocm_mxfp8_input, linears))
     ):
@@ -268,8 +262,7 @@ def norm_quant(
     context KV."""
     k = x.shape[-1]
     if (
-        not ENABLED
-        or x.dim() != 2
+        x.dim() != 2
         or x.dtype != torch.bfloat16
         or out.dtype != torch.bfloat16
         or x.stride() != (k, 1)
@@ -370,8 +363,6 @@ def stacked_kv(linears: list[nn.Module], x: QuantizedActivation) -> torch.Tensor
         rocm_mxfp8_block32_gemm,
     )
 
-    if not ENABLED:
-        return None
     stack = _kv_stack(linears)
     if stack is None:
         return None

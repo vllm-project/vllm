@@ -6,7 +6,6 @@
 Off gfx950, or without --monokernel, every override defers to the parent.
 """
 
-import os
 from typing import Any
 
 import torch
@@ -14,7 +13,7 @@ import torch
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono import swa_group_meta
-from vllm.models.deepseek_v41.amd.mono.glue import item_enabled, step_glue_on
+from vllm.models.deepseek_v41.amd.mono.glue import step_glue_on
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 
 logger = init_logger(__name__)
@@ -28,13 +27,6 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         self._zero_replay_start: torch.Tensor | None = None
         # the batch of the step whose attention metadata was built last
         self._step_batch: Any | None = None
-
-    @property
-    def mono_step_glue(self) -> bool:
-        """True when the step glue of the mono decode path is on (gfx950)."""
-        return (
-            step_glue_on() and os.environ.get("VLLM_DSV41_MONO_STEP_GLUE", "1") != "0"
-        )
 
     def _build_attn_metadata(
         self,
@@ -51,7 +43,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         written: set[int] = set()
         if not for_capture:
             self._step_batch = input_batch
-            if self.mono_step_glue and item_enabled("swa_meta"):
+            if step_glue_on():
                 written = swa_group_meta.prelaunch_swa(
                     input_batch,
                     cudagraph_mode,
@@ -91,7 +83,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         # No request replays (every decode step): skip the host-to-device copy.
         # The replay layers read the returned tensor only on a replay batch,
         # which a step without replaying request does not make.
-        if self.mono_step_glue and item_enabled("swa_meta") and not values.any():
+        if step_glue_on() and not values.any():
             if self._zero_replay_start is None:
                 self._zero_replay_start = torch.zeros_like(self._replay_start)
             return self._zero_replay_start[:num_reqs]
@@ -131,7 +123,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
 
     def _mono_head_supported(self) -> bool:
         reason = self._mono_head_unsupported()
-        if reason is not None and self.mono_step_glue:
+        if reason is not None and step_glue_on():
             logger.info_once("DSv4.1 mono decode: fused LM head off: %s.", reason)
         return reason is None
 
@@ -140,11 +132,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
 
         cfg = self.vllm_config
         spec = cfg.speculative_config
-        if (
-            not self.mono_step_glue
-            or not item_enabled("head")
-            or not current_platform.is_rocm()
-        ):
+        if not step_glue_on() or not current_platform.is_rocm():
             return "mono step glue is off"
         par = cfg.parallel_config
         if par.tensor_parallel_size < 2:

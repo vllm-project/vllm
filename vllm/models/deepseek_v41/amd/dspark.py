@@ -187,8 +187,7 @@ class DSparkDeepseekV4Model(nn.Module):
         from .ops import monokernel_cdna3_or_4
 
         fused = (
-            draft_ctx.ENABLED
-            and monokernel_cdna3_or_4()
+            monokernel_cdna3_or_4()
             and get_cdna_version() == 4
             and not self.use_sequence_parallel
             and not self.adaptive_verification

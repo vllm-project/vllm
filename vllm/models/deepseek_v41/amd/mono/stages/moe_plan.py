@@ -15,8 +15,6 @@ slots' flags (`polled_tile` its tiles) before it reads their MID rows. Called
 by the kernel on traced Int32 and by the CPU property test on Python ints.
 """
 
-import os
-
 from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942
 from vllm.models.deepseek_v41.amd.mono.common.plan import cdiv, imin
 
@@ -63,8 +61,7 @@ def down_y(tp, tokens, experts):
     """Whether a build's down stage runs by queue units (`moe.run_down_y`): the
     MID rows and each pick's bf16 contribution as tagged pairs, units of (slot,
     hidden block) from a queue, no UGF flags. gfx950 only (the gfx942 stages
-    keep their contributions in LDS). VLLM_DSV41_MONO_DOWN_Y=0 / 1 forces it
-    off / on for A/B runs. Otherwise by the layer bench's (graph of 16 layers, merged
+    keep their contributions in LDS). By the layer bench's (graph of 16 layers, merged
     K2 + K1 launches and tuned paths of the integrated tree) result, us a
     layer, down_y on against off:
       target  TP2: every width -1..-7% (measured before the tuned TP4 / TP8 paths)
@@ -78,9 +75,6 @@ def down_y(tp, tokens, experts):
       draft on the tuned paths  TP8: 5 / 10 / 20 rows +2.4 / -2.2 / +0.6 us"""
     if GFX942:
         return False
-    force = os.environ.get("VLLM_DSV41_MONO_DOWN_Y", "auto")
-    if force in ("0", "1"):
-        return force == "1"
     if experts > 128:
         return tp < 4 or tokens <= (24 if tp == 4 else 12)
     return (tp < 8 and tokens <= 20) or (tp == 8 and tokens == 10)

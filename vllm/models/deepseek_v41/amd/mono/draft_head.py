@@ -45,17 +45,10 @@ The design follows ATOM's DSpark draft head (ROCm/ATOM
 independent Triton implementation, and no ATOM code is used.
 """
 
-import os
-
 import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-
-try:
-    from triton.language.extra.hip import memrealtime
-except ImportError:  # no HIP Triton: the stamps are a debugging aid only
-    memrealtime = None
 
 logger = init_logger(__name__)
 
@@ -150,7 +143,6 @@ def _markov_head_kernel(
     epoch_ptr,  # [1] int32, moved on by the last CTA
     done_ptr,  # [1] int32, CTAs finished
     err_ptr,  # [1] int32, set by a CTA whose poll timed out
-    stamp_ptr,  # [CTAS, STEPS, 4] int64 clock stamps (STAMPS only)
     rank,
     vstart,  # the shard's first token id
     nvalid,  # the shard's token ids that are in the vocabulary
@@ -164,7 +156,6 @@ def _markov_head_kernel(
     RS: tl.constexpr,
     KC: tl.constexpr,
     MAX_POLLS: tl.constexpr,
-    STAMPS: tl.constexpr,
 ):
     t = tl.program_id(0)
     epoch = tl.load(epoch_ptr)
@@ -198,8 +189,6 @@ def _markov_head_kernel(
         )
     for j in tl.static_range(STEPS):
         tag = ((epoch * STEPS + j) & 0x1FFFFFFF) + 1
-        if STAMPS:
-            tl.store(stamp_ptr + (t * STEPS + j) * 4, memrealtime())
         if RESIDENT:
             # the tile's bias of every request: W2 rows . W1[prev] rows
             e_row = w1_ptr + prev[None, :] * RANK + kc[:, None]
@@ -231,11 +220,6 @@ def _markov_head_kernel(
                     other=0.0,
                 )
                 best = tl.maximum(best, _tile_best(acc, base_j, gid, vmask))
-        if STAMPS:
-            tl.store(
-                stamp_ptr + (t * STEPS + j) * 4 + 1,
-                memrealtime() + tl.sum(best & 0),
-            )
         packed = (tag.to(tl.int64) << 33) | best
         # push it to every rank, one tagged word a request
         slot = ((j * TP + rank) * T + t) * RS + lane
@@ -243,8 +227,6 @@ def _markov_head_kernel(
             p0, p1, p2, p3, p4, p5, p6, p7, TP, slot, packed, lane < RS
         )  # fmt: skip
         at = mail + (j * TP * T + word[:, None]) * RS + lane_p[None, :]
-        if STAMPS:
-            tl.store(stamp_ptr + (t * STEPS + j) * 4 + 2, memrealtime())
         if RESIDENT and j + 1 < STEPS:
             base = tl.load(
                 base_ptr + (lane[None, :] * STEPS + j + 1) * base_stride + v[:, None],
@@ -259,8 +241,6 @@ def _markov_head_kernel(
             got = tl.load(at, cache_modifier=".cv", volatile=True)
             pending = tl.sum(((got >> 33) != tag).to(tl.int32))
             polls += 1
-        if STAMPS:
-            tl.store(stamp_ptr + (t * STEPS + j) * 4 + 3, memrealtime() + polls * 0)
         if pending > 0:
             tl.store(err_ptr, 1)
         payload = got & ((1 << 33) - 1)
@@ -321,14 +301,6 @@ class ShardedMarkovHead:
         self.epoch = torch.zeros(1, dtype=torch.int32, device=device)
         self.done = torch.zeros(1, dtype=torch.int32, device=device)
         self.error = torch.zeros(1, dtype=torch.int32, device=device)
-        # VLLM_DSV41_MONO_HEAD_STAMPS=1: the clock at the phases of every CTA's
-        # positions (100 MHz s_memrealtime; a rank's own clock), for tuning
-        self.stamps_on = os.environ.get("VLLM_DSV41_MONO_HEAD_STAMPS", "0") == "1"
-        self.stamps = torch.zeros(
-            self.ctas * steps * 4 if self.stamps_on else 1,
-            dtype=torch.int64,
-            device=device,
-        )
         # nobody may launch before every rank zeroed its mailbox
         torch.accelerator.synchronize()
         tp_agree(True, group)
@@ -360,7 +332,6 @@ class ShardedMarkovHead:
             self.epoch,
             self.done,
             self.error,
-            self.stamps,
             self.rank,
             self.vocab_start,
             self.nvalid,
@@ -374,7 +345,6 @@ class ShardedMarkovHead:
             RS=triton.next_power_of_2(rows),
             KC=64,
             MAX_POLLS=_MAX_POLLS,
-            STAMPS=self.stamps_on,
             num_warps=NUM_WARPS,
             num_stages=1,
         )
@@ -384,16 +354,10 @@ class ShardedMarkovHead:
 
 
 # ---------------------------------------------------------------- the hook
-# Off with VLLM_DSV41_MONO_SHARDED_MARKOV=0 (an A/B switch, not a tuning knob).
-_ENV_SWITCH = "VLLM_DSV41_MONO_SHARDED_MARKOV"
-
-
 def _why_not(spec, num_reqs: int) -> str | None:
     """Why this speculator's step takes vLLM's own sampling, or None when the
     sharded chain computes the same. Reads only what every TP rank holds alike
     (the launches wait for each other's words)."""
-    import os
-
     from vllm.distributed import get_tensor_model_parallel_world_size
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
@@ -401,8 +365,6 @@ def _why_not(spec, num_reqs: int) -> str | None:
     from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
     from vllm.platforms.rocm import get_cdna_version
 
-    if os.environ.get(_ENV_SWITCH, "1") == "0":
-        return f"{_ENV_SWITCH}=0"
     if not monokernel_cdna3_or_4() or get_cdna_version() != 4:
         return "not --monokernel on gfx950"
     model = spec.model
@@ -523,37 +485,4 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         spec.draft_tokens,
         num_reqs,
     )
-    if _CHECK and not torch.cuda.is_current_stream_capturing():
-        _check(spec, num_reqs, head_hidden, sample_hidden)
     return True
-
-
-# Eager debugging: VLLM_DSV41_MONO_SHARDED_MARKOV_CHECK=1 compares every step with
-# vLLM's greedy chain on the all-gathered logits (a collective: every rank runs it).
-_CHECK = os.environ.get("VLLM_DSV41_MONO_SHARDED_MARKOV_CHECK", "0") == "1"
-_checked = [0, 0, 0]  # steps, positions, positions that differ
-
-
-def _check(
-    spec, num_reqs: int, head_hidden: torch.Tensor, sample_hidden: torch.Tensor
-) -> None:
-    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
-
-    n_spec = spec.num_speculative_steps
-    gathered = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
-    assert torch.equal(gathered, sample_hidden), "the sampled rows are not consecutive"
-    base = spec.model.compute_draft_logits(sample_hidden).view(num_reqs, n_spec, -1)
-    got = spec.draft_tokens[:num_reqs].clone()
-    prev = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]].long()
-    for j in range(n_spec):
-        bias = spec.model.markov_bias(spec.model.markov_embed(prev))
-        want = greedy_argmax(base[:, j] + bias)
-        _checked[1] += num_reqs
-        _checked[2] += int((want != got[:, j]).sum())
-        prev = got[:, j]  # teacher forcing: one flipped near-tie stays one
-    _checked[0] += 1
-    if _checked[0] % 50 == 1:
-        logger.info(
-            "DSpark sharded Markov head check: %d of %d positions differ (%d steps)",
-            _checked[2], _checked[1], _checked[0],
-        )  # fmt: skip

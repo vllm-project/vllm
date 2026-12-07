@@ -19,9 +19,6 @@ All of them run only with --monokernel on gfx950 (`step_glue_on()`); the
 caller falls back to the torch ops otherwise.
 """
 
-import functools
-import os
-
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -37,14 +34,6 @@ def step_glue_on() -> bool:
     from vllm.platforms.rocm import get_cdna_version
 
     return monokernel_cdna3_or_4() and get_cdna_version() == 4
-
-
-@functools.cache
-def item_enabled(item: str) -> bool:
-    """False when VLLM_DSV41_MONO_GLUE_OFF (comma list of step_inputs, swa_meta,
-    glue, head, head_gather, bookkeeping) names `item`; for per-item A/B runs."""
-    off = os.environ.get("VLLM_DSV41_MONO_GLUE_OFF", "")
-    return item not in {x.strip() for x in off.split(",")}
 
 
 @triton.jit(do_not_specialize=["num_ids", "num_lookback"])

@@ -76,8 +76,7 @@ straight from the peers. The target layers take the tuned paths
 (`layer.TUNED_RATIOS`) at TP2 (ratio 2), TP4 and TP8, which are bit-exact
 against the generic ones. The FP4 groups an ug task takes are per TP size and
 step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
-(`moe.run_down_y`, `moe_plan.down_y` by TP size and width;
-`VLLM_DSV41_MONO_DOWN_Y=0` or `1` forces it off or on).
+(`moe.run_down_y`, `moe_plan.down_y` by TP size and width).
 
 ## Execution model and hand-offs
 
@@ -116,8 +115,6 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   for the three layers), the three layers' kv columns as one GEMM on stacked
   weights, kv_norm + RoPE + insert of the three layers in one launch on fp8_e4m3 caches, and mHC
   post + collapse + final norm as one kernel.
-  `VLLM_DSV41_MONO_DRAFT_GLUE=0`, `VLLM_DSV41_MONO_DRAFT_EMBED=0` and
-  `VLLM_DSV41_MONO_SHARDED_MARKOV=0` turn them off.
 
 ## Numerics (the vLLM path each stage reproduces)
 
@@ -175,7 +172,3 @@ every override defers to the parent.
 - `glue.py`: the Engram masks, the aux-layer hidden-state means and the
   embedding gather as fewer launches (`amd/model.py`). An aux state that an
   amd_kernels mHC seam already emitted as a mean (`akr_mhc`) is kept as it is.
-
-`VLLM_DSV41_MONO_STEP_GLUE=0` turns the step glue off; `VLLM_DSV41_MONO_GLUE_OFF`
-takes a comma list of items (`step_inputs`, `swa_meta`, `glue`, `head`,
-`head_gather`, `bookkeeping`).

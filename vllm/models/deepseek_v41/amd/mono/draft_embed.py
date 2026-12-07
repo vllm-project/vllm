@@ -21,8 +21,6 @@ model that aliases it shares it; a weight that changed afterwards makes the
 step take vLLM's lookup.
 """
 
-import os
-
 import torch
 
 from vllm.logger import init_logger
@@ -34,7 +32,6 @@ MAX_PEERS = 8  # the launch's peer pointers
 
 # Words (2 bf16 each) a program moves, a power of two.
 WORDS = 2048
-_ENV_SWITCH = "VLLM_DSV41_MONO_DRAFT_EMBED"
 
 
 @triton.jit
@@ -152,8 +149,6 @@ def _why_not(embed_tokens, input_ids: torch.Tensor) -> str | None:
         UnquantizedEmbeddingMethod,
     )
 
-    if os.environ.get(_ENV_SWITCH, "1") == "0":
-        return f"{_ENV_SWITCH}=0"
     idx = embed_tokens.shard_indices
     weight = embed_tokens.weight
     if embed_tokens.tp_size == 1 or not embed_tokens.reduce_results:

@@ -27,7 +27,6 @@ import torch
 
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
-from vllm.models.deepseek_v41.amd.mono.glue import item_enabled
 from vllm.models.deepseek_v41.amd.mono.lm_head import kernels as K
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
@@ -272,7 +271,7 @@ class MonoLmHead:
     def _gather(self, x: torch.Tensor) -> torch.Tensor:
         if self.tp == 1:
             return x
-        if x.dtype == torch.int32 and item_enabled("head_gather"):
+        if x.dtype == torch.int32:
             # The words travel as float32 bits: AITER's all-gather (about
             # 5 us) takes float dtypes only, NCCL's takes about 12 us.
             rows = x.shape[0]

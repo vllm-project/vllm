@@ -937,7 +937,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self._mtp_hidden_buffer = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if glue.step_glue_on() and glue.item_enabled("glue"):
+        if glue.step_glue_on():
             fused = glue.fused_embedding(self.embed_tokens, input_ids)
             if fused is not None:
                 return fused
@@ -1023,7 +1023,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     )
                 if (
                     glue.step_glue_on()
-                    and glue.item_enabled("glue")
                     and input_ids.ndim == 1
                     and input_ids.is_contiguous()
                 ):
@@ -1086,7 +1085,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # The aux layers' hc means run as one launch after the layers.
         defer_aux_mean = (
             glue.step_glue_on()
-            and glue.item_enabled("glue")
             and self.decoder_replay_layers is None
             and not self.use_sequence_parallel
         )
@@ -1308,7 +1306,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Post of the layer before the cut. These rows are already trimmed,
         # and sequence parallel is unsupported while replay is on.
         # The aux layers' hc means run as one launch (glue.mean_hc).
-        defer_aux_mean = glue.step_glue_on() and glue.item_enabled("glue")
+        defer_aux_mean = glue.step_glue_on()
         cut_aux: list[torch.Tensor] = []
         if self.decoder_replay_start in self.aux_hidden_state_layers:
             mono_flush()
