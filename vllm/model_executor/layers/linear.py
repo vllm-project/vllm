@@ -627,7 +627,7 @@ class ColumnParallelLinear(LinearBase):
             self.register_parameter("bias", None)
         self.update_param_tp_status()
 
-        self._fused_gemm_comms = fused_gemm_comms
+        self.fused_gemm_comms = fused_gemm_comms
         self._agmm_kernel: AGMMKernel | None = None
         if fused_gemm_comms and self.tp_size > 1:
             vllm_config = get_current_vllm_config_or_none()
@@ -748,7 +748,7 @@ class ColumnParallelLinear(LinearBase):
         `num_tokens` or `num_tokens` padded up to a TP multiple; anything
         else is a shard that needs gathering.
         """
-        if not self._fused_gemm_comms or self.tp_size == 1:
+        if not self.fused_gemm_comms or self.tp_size == 1:
             return input_
         if (
             forward_context := _current_forward_context()
@@ -765,7 +765,7 @@ class ColumnParallelLinear(LinearBase):
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
-        if self._fused_gemm_comms:
+        if self.fused_gemm_comms:
             s += ", fused_gemm_comms=True"
         return s
 
@@ -1881,7 +1881,10 @@ class RowParallelLinear(LinearBase):
             reduce-scatter at its output: the GEMM fuses the reduce-scatter
             through the kernel selected from the factory when one supports
             this layer and accepts the input, otherwise the layer
-            reduce-scatters explicitly after its ordinary GEMM.
+            reduce-scatters explicitly after its ordinary GEMM. The
+            constructor value also controls kernel binding; afterwards the
+            attribute can be toggled per forward, and False keeps the layer
+            on its plain partial-output path.
 
     """
 
@@ -1970,7 +1973,7 @@ class RowParallelLinear(LinearBase):
             self.register_parameter("bias", None)
         self.update_param_tp_status()
 
-        self._fused_gemm_comms = fused_gemm_comms
+        self.fused_gemm_comms = fused_gemm_comms
         self._mmrs_kernel: MMRSKernel | None = None
         if fused_gemm_comms and not self.reduce_results and self.tp_size > 1:
             vllm_config = get_current_vllm_config_or_none()
@@ -2046,9 +2049,10 @@ class RowParallelLinear(LinearBase):
         must be None on success: with reduce_results=False a fused bias add
         is rejected in __init__.
 
-        A layer flipped back to `reduce_results=True` (all-reduce mode)
-        never fuses, so models can toggle the fused path at runtime through
-        `reduce_results` alone.
+        A layer with `reduce_results=True` (all-reduce mode) or
+        `fused_gemm_comms=False` never fuses; both are plain attributes
+        re-read on every forward, so a model can toggle the fused path at
+        runtime (e.g. per batch size).
 
         Subclasses overriding `forward` should call this method (or
         `super().forward()`) so the fused path is not bypassed.
@@ -2056,6 +2060,7 @@ class RowParallelLinear(LinearBase):
         kernel = self._mmrs_kernel
         if (
             kernel is None
+            or not self.fused_gemm_comms
             or self.reduce_results
             or not kernel.should_run(input_parallel, forward_context)
         ):
@@ -2065,7 +2070,7 @@ class RowParallelLinear(LinearBase):
     def reduce_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.tp_size == 1:
             return output_parallel
-        if self._fused_gemm_comms and not self.reduce_results:
+        if self.fused_gemm_comms and not self.reduce_results:
             # The layer owns the sequence-parallel reduce-scatter; it pads
             # the batch up to a TP multiple itself.
             return _sequence_parallel_reduce_scatter(output_parallel)
@@ -2079,6 +2084,6 @@ class RowParallelLinear(LinearBase):
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", reduce_results={self.reduce_results}"
-        if self._fused_gemm_comms:
+        if self.fused_gemm_comms:
             s += ", fused_gemm_comms=True"
         return s

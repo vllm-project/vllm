@@ -50,7 +50,7 @@ from vllm.model_executor.layers.linear import (
 def _column_layer(*, factory: bool = True) -> ColumnParallelLinear:
     layer = object.__new__(ColumnParallelLinear)
     nn.Module.__init__(layer)
-    layer._fused_gemm_comms = factory
+    layer.fused_gemm_comms = factory
     layer._agmm_kernel = None
     layer.bias = None
     layer.gather_output = False
@@ -64,7 +64,7 @@ def _column_layer(*, factory: bool = True) -> ColumnParallelLinear:
 def _row_layer(*, factory: bool = True) -> RowParallelLinear:
     layer = object.__new__(RowParallelLinear)
     nn.Module.__init__(layer)
-    layer._fused_gemm_comms = factory
+    layer.fused_gemm_comms = factory
     layer._mmrs_kernel = None
     layer.bias = None
     layer.input_is_parallel = True
@@ -380,6 +380,18 @@ def test_row_bound_kernel_never_fuses_in_all_reduce_mode():
     layer = _row_layer()
     layer._mmrs_kernel = kernel
     layer.reduce_results = True
+
+    assert layer.try_fused_gemm_comm(torch.zeros(4, 1), None) is None
+    kernel.should_run.assert_not_called()
+
+
+def test_row_bound_kernel_never_fuses_when_toggled_off():
+    """fused_gemm_comms=False at forward time disables the bound kernel."""
+    kernel = Mock()
+    kernel.should_run.return_value = True
+    layer = _row_layer()
+    layer._mmrs_kernel = kernel
+    layer.fused_gemm_comms = False
 
     assert layer.try_fused_gemm_comm(torch.zeros(4, 1), None) is None
     kernel.should_run.assert_not_called()
