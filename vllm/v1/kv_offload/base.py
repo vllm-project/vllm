@@ -501,6 +501,10 @@ class OffloadingManager(ABC):
         Args:
             req_context: per-request context.
 
+        Raises:
+            VLLMValidationError: If the request cannot be admitted. Implementations
+                must leave no per-request state behind when raising.
+
         """
         pass
 

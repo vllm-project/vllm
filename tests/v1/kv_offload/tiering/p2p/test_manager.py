@@ -410,7 +410,7 @@ def test_on_new_request_policy(monkeypatch, kv_params, expected):
     assert mgr.on_new_request(_req_context(kv_params=kv_params)).policy is expected
 
 
-class TestRemoteKvSourceOwnership:
+class TestSourceOwnership:
     @staticmethod
     def _manager_with_session() -> tuple[P2PSecondaryTierManager, _FakeSession]:
         mgr = _make_manager()
@@ -418,9 +418,26 @@ class TestRemoteKvSourceOwnership:
         mgr._sessions[session.peer_id] = session
         return mgr, session
 
-    def test_rejects_conflicting_live_request_and_preserves_owner(self):
+    @pytest.mark.parametrize(
+        ("params_factory", "parameter"),
+        [
+            pytest.param(
+                _remote_prefiller_kv_params,
+                "kv_transfer_params.remote_prefiller",
+                id="pd",
+            ),
+            pytest.param(
+                _remote_kv_source_kv_params,
+                "kv_transfer_params.remote_kv_source",
+                id="symmetric",
+            ),
+        ],
+    )
+    def test_rejects_conflicting_live_request_and_preserves_owner(
+        self, params_factory, parameter
+    ):
         mgr, session = self._manager_with_session()
-        params = _remote_kv_source_kv_params(kv_request_id="shared")
+        params = params_factory(kv_request_id="shared")
         owner = _req_context(params, req_id="owner")
         conflict = _req_context(params, req_id="conflict")
 
@@ -431,7 +448,7 @@ class TestRemoteKvSourceOwnership:
         ) as exc_info:
             mgr.on_new_request(conflict)
 
-        assert exc_info.value.parameter == "kv_transfer_params.remote_kv_source"
+        assert exc_info.value.parameter == parameter
         assert mgr._source_owners == {("10.0.0.1:8000", "shared"): "owner"}
 
         mgr.on_request_finished(conflict)
@@ -472,15 +489,6 @@ class TestRemoteKvSourceOwnership:
             ("peer-a:1", "shared"): "first",
             ("peer-b:2", "shared"): "second",
         }
-
-    def test_remote_prefiller_does_not_claim_symmetric_source_id(self):
-        mgr, _ = self._manager_with_session()
-        params = _remote_prefiller_kv_params(kv_request_id="shared")
-
-        mgr.on_new_request(_req_context(params, req_id="first"))
-        mgr.on_new_request(_req_context(params, req_id="second"))
-
-        assert mgr._source_owners == {}
 
     def test_session_admission_failure_releases_owner(self, monkeypatch):
         monkeypatch.setenv("VLLM_P2P_MAX_PEERS", "1")
@@ -808,10 +816,9 @@ class TestSubmitLoad:
         )
         assert mgr.lookup(OffloadKey(b"prompt"), ctx) is expected
         assert mgr.lookup(OffloadKey(b"generated"), ctx) is expected
+        mgr.on_request_finished(ctx)
         fresh_params = (
-            _remote_kv_source_kv_params(kv_request_id="fresh")
-            if symmetric
-            else params
+            _remote_kv_source_kv_params(kv_request_id="fresh") if symmetric else params
         )
         fresh = _req_context(kv_params=fresh_params, req_id="fresh")
         mgr.on_new_request(fresh)
@@ -1116,6 +1123,8 @@ class TestOnRequestFinished:
     def test_prunes_failed_req_ids(self):
         mgr = self._make_with_failed()
         ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"))
+        mgr._sessions["10.0.0.1:8000"] = _FakeSession(peer_id="10.0.0.1:8000")
+        mgr.on_new_request(ctx)
         mgr.on_request_finished(ctx)
         assert "req-1" not in mgr._failed_req_ids
 
@@ -1140,6 +1149,7 @@ class TestOnRequestFinished:
         session = _FakeSession(peer_id=peer_id)
         mgr._sessions[peer_id] = session
         ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"))
+        mgr.on_new_request(ctx)
         mgr.on_request_finished(ctx)
         assert session.finishes == ["req-1"]
         assert session.notify_finishes == ["req-1"]

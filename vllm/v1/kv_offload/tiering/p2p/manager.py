@@ -398,7 +398,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._init_region(init_data)
 
         self._sessions: dict[str, P2PSession] = {}
-        # (peer_id, kv_request_id) -> owning engine request. A symmetric-P2P
+        # (peer_id, kv_request_id) -> owning engine request. A consumer-side
         # transfer ID may belong to only one live request per peer.
         self._source_owners: dict[tuple[str, str], str] = {}
         # peer_id → (backoff, retry_at); see _schedule_reconnect_backoff.
@@ -511,21 +511,22 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         source = _parse_source(req_context.kv_transfer_params)
         if source is not None and not req_context.abort_immediately:
             owner_key = (source.peer_id, source.kv_request_id)
-            if source.do_probe:
-                owner = self._source_owners.get(owner_key)
-                if owner is not None and owner != req_context.req_id:
-                    raise VLLMValidationError(
-                        "`kv_transfer_params['remote_kv_source']` is already "
-                        "in use by another live request for this peer.",
-                        parameter="kv_transfer_params.remote_kv_source",
-                    )
-                self._source_owners[owner_key] = req_context.req_id
+            owner = self._source_owners.get(owner_key)
+            if owner is not None and owner != req_context.req_id:
+                source_param = (
+                    "remote_kv_source" if source.do_probe else "remote_prefiller"
+                )
+                raise VLLMValidationError(
+                    f"`kv_transfer_params['{source_param}']` is already in use "
+                    "by another live request for this peer.",
+                    parameter=f"kv_transfer_params.{source_param}",
+                )
+            self._source_owners[owner_key] = req_context.req_id
             self._fetching[req_context.req_id] = _FetchingRequest(source)
             session = self._get_or_create_session(source.peer_id)
             if session is None:
                 self._failed_req_ids.add(source.kv_request_id)
-                if source.do_probe:
-                    self._source_owners.pop(owner_key, None)
+                self._source_owners.pop(owner_key, None)
         dest = _parse_dest(req_context.kv_transfer_params)
         if dest is not None and dest.kv_request_id:
             return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
@@ -559,10 +560,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if not self._finish_request(req_context):
             return
         request = self._fetching.pop(req_context.req_id, None)
-        source = None if req_context.abort_immediately else _parse_source(
-            req_context.kv_transfer_params
+        source = (
+            None
+            if req_context.abort_immediately
+            else _parse_source(req_context.kv_transfer_params)
         )
-        if source is not None and source.do_probe:
+        if source is not None:
             source = request.source if request is not None else None
         dest = _parse_dest(req_context.kv_transfer_params)
         source_id = source.kv_request_id if source is not None else None
@@ -575,11 +578,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._failed_req_ids.discard(dest_id)
 
         source_session = None
-        source_owned = source is not None
         if source is not None:
-            if source.do_probe:
-                owner_key = (source.peer_id, source.kv_request_id)
-                source_owned = self._source_owners.get(owner_key) == req_context.req_id
+            owner_key = (source.peer_id, source.kv_request_id)
+            source_owned = self._source_owners.get(owner_key) == req_context.req_id
             if source_owned:
                 source_session = self._sessions.get(source.peer_id)
                 if source_session is not None:
@@ -589,13 +590,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                         source.kv_request_id,
                         notify_peer=(
                             not source.do_probe
-                            and not (
-                                request is not None and request.pd_fetch_submitted
-                            )
+                            and not (request is not None and request.pd_fetch_submitted)
                         ),
                     )
-                if source.do_probe:
-                    self._source_owners.pop(owner_key, None)
+                self._source_owners.pop(owner_key, None)
 
         if dest_id is not None:
             # Prefiller-side finish: identify the session via kv_request_id.

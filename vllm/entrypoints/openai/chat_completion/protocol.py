@@ -1185,10 +1185,6 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     include_reasoning: bool = True
 
     # vLLM extensions
-    kv_transfer_params: dict[str, Any] | None = Field(
-        default=None,
-        description="KVTransfer parameters used for disaggregated serving.",
-    )
     best_of: int | None = None
     use_beam_search: bool = False
     top_k: int | None = Field(None, le=_INT64_MAX)
