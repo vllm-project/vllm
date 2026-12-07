@@ -219,7 +219,7 @@ def test_a_relance_is_refused_where_no_past_date_closes_a_named_pause():
     undated = thread("Condition de reprise : la lane hub écrit sur son dashboard.")
     expired = thread("Pause datée : ce volet est suspendu jusqu'au 02/12/2026 17:47Z inclus.",
                      "Condition de reprise : un chiffre pair posté par une lane.")     # a second, undated one
-    running = thread("Ce volet est suspendu jusqu'au 2026-12-07 00:00Z inclus.")      # today is not past
+    running = thread("Ce volet est suspendu jusqu'au 2026-12-07 23:59Z inclus.")      # today, not yet past
     other_date = thread("Le 2026-11-30 la mesure a eu lieu. Condition de reprise : la lane hub écrit sur son dashboard.")
     assert [s1.open_pause(u, NOW) for u in (undated, expired, running, other_date, unit())] == [True, False, True, True, False]
     assert failed(s1.prove(undated, answer(something_new=RELANCE), NOW)) == ["pause_not_closed"]
@@ -257,13 +257,34 @@ def test_a_deferred_followup_and_a_declared_pause_are_resume_signals():
         assert s1.signals(thread(body)) == []
 
 
-def test_the_date_of_a_declaration_does_not_close_a_pause():
+def test_the_phrasings_this_other_repo_writes_close_their_pause_and_a_proposal_does_not_gate():
     def thread(*bodies):
         return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body) for body in bodies])
 
-    assert s1.expiry("suspendu jusqu'au 02/12/2026 17:47Z inclus.", "2026-12-07") == "2026-12-02"
-    assert s1.expiry("Réévaluation au 24/01/2027 : fermeture.", "2026-12-07") is None       # a deadline to come
-    assert s1.expiry("Décision datée : mise en pause explicite (24/11/2026, lane seat).", "2026-12-07") is None
+    # measured out of sample on jsboige/roo-extensions: a condition the thread says is met closes its pause
+    met_long = thread("La pause du 21/11 a atteint sa condition de reprise il y a 8 jours, et rien n'a suivi.")
+    met_short = thread("La condition de reprise est donc atteinte depuis le 22/11, sans reprise.")
+    not_met = thread("La condition de reprise n'est pas encore atteinte.")
+    # a bare French day/month is read against the clock, so a deadline of today at 02:10Z is past at 04:00Z
+    same_day = thread("**Pause datée jusqu'au 07/12 02:10Z** ; une preuve de déploiement est attendue d'ici là.")
+    tonight = thread("Pause datée jusqu'au 07/12 23:00Z ; une preuve est attendue d'ici là.")
+    # a pause one only proposes to write later is not a pause in the thread
+    proposed = thread("Si la session glisse encore : je poserai une pause datée, avec l'obstacle nommé.")
+    proposed_next = thread("Sans réponse, je consigne au prochain cycle une pause explicite datée.")
+    assert [s1.open_pause(u, NOW) for u in (met_long, met_short, same_day, not_met, tonight, proposed, proposed_next)] \
+        == [False, False, False, True, True, False, False]
+    assert s1.expiry("Pause datée jusqu'au 07/12 02:10Z.", NOW) == "2026-12-07"      # the year this keeps it past
+    assert "le fil dit la condition remplie" in s1.build_prompt(
+        thread("La condition de reprise est donc atteinte, sans reprise."), NOW, 8000)[1]
+
+
+
+    def thread(*bodies):
+        return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body) for body in bodies])
+
+    assert s1.expiry("suspendu jusqu'au 02/12/2026 17:47Z inclus.", NOW) == "2026-12-02"
+    assert s1.expiry("Réévaluation au 24/01/2027 : fermeture.", NOW) is None       # a deadline to come
+    assert s1.expiry("Décision datée : mise en pause explicite (24/11/2026, lane seat).", NOW) is None
     held = thread("**Décision datée : mise en pause explicite (24/11/2026, lane seat).** Réponse à la relance.",
                   "**Reprise si** : ratio servi sous 85 % sur deux cycles.", "**Réévaluation au 24/01/2027** : fermeture.")
     lapsed = thread("**Pause explicite, datée** : volet suspendu jusqu'au 02/12/2026.", "Condition de reprise : un chiffre pair.")

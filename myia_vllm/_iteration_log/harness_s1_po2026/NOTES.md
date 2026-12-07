@@ -586,3 +586,17 @@ python -I myia_vllm/scripts/testing/s1_stagnation.py score .tmp/s1/results-mellu
 # 5. tests (no model, no network)
 python -m pytest myia_vllm/scripts/testing/test_s1_stagnation.py -q
 ```
+
+## v12: the gate learns this repo's phrasings; the two missing classes are the model's, not the vocabulary (2026-12-07)
+
+Reading the four threads the gate over-fired on gave the marker three phrasings it did not know, and one it should never have read as a pause:
+
+- **A condition the thread says is met closes its pause.** `#1997` writes « la pause du 21/11 a atteint sa condition de reprise il y a 8 jours » and `#2245` « a sa condition de reprise atteinte »; the gate only accepted a *passed deadline*, so both were withheld while the gold said `relancer`. The sentence now closes the pause on its own (negation guarded: « n'est pas encore atteinte » does not close).
+- **A bare French day/month is read against the clock.** `#4565` writes « pause datée jusqu'au 07/12 02:10Z »; the date regex required a year, so the deadline of the day was invisible. A bare `dd/mm` now takes the year that keeps it in the past, and a deadline of today at 02:10Z is past at 13:45Z while 23:00Z is not.
+- **A pause one only proposes to write later is not a pause.** `#2404` writes « Si la session glisse encore : je poserai une pause datée… » and the marker read it as a declared pause; a sentence whose pause is proposed (`je poserai`, `je consignerai`, `au prochain cycle`) is no longer a resume signal for the gate.
+
+Read back on the same 12 units (this corpus is now **in sample** — it has been read, so it can no longer validate anything): the gate stops withholding **three right relances** (`#1997`, `#2245`, `#4565`), still holds `#4830` (a declared, undated pause that the gold calls `pause`), and still lets `#5041` through — that unit names **no** resume marker at all, so the gate never had a hold on it: the wrong relance there was the model's choice, not the gate's miss.
+
+**What the gate cannot fix, and the reason the next iteration is prompt-side**: `registre` is in the allowed vocabulary on four of these units and `session_deep` on all twelve, and the model picks neither in 24 answers. The vocabulary is not the blocker; the contract's two definitions are not read. The next candidate shows the sentence that names a user wait (as v11 shows the resume signals) and makes the relance count decisive in the head, not only in a tie-break paragraph. Then a **new** blind corpus, from a repository this record has not touched.
+
+Tests: `46 passed`, each of the three phrasings played both ways.

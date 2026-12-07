@@ -86,11 +86,21 @@ RESUME_MARK = re.compile(                 # French alone: an English marker cost
     r"|(?:suivra|suivront|reviendra|reviendront)\s+(?:quand|d[eè]s\s+que|une\s+fois|si)"
     r"|mise\s+en\s+pause|pause\s+(?:explicite|dat[ée]e)"
     r"|au\s+premier\s+des\s+deux", re.I)
-DATE = re.compile(r"\b(20\d\d)-(\d\d)-(\d\d)\b|\b(\d\d)/(\d\d)/(20\d\d)\b")   # ISO, or French day/month/year
+DATE = re.compile(                        # ISO, French day/month/year, or a bare French day/month
+    r"\b(20\d\d)-(\d\d)-(\d\d)\b|\b(\d\d)/(\d\d)/(20\d\d)\b|\b(\d\d)/(\d\d)\b")
+TIME = re.compile(r"\b(\d\d):(\d\d)\s*(?:Z|UTC)?\b")
 EXPIRY = re.compile(                      # a deadline phrase: the date it introduces closes a pause
     r"jusqu\s*'?\s*(?:au|a|en)\s+(?:au\s+|le\s+|la\s+|l')?"
     r"|d[èe]s\s+(?:le|la|l')\s*|pour\s+le\s+|au\s+plus\s+tard\s+(?:le\s+)?|avant\s+le\s+"
     r"|(?:r[ée][ée]valuation|[eé]ch[ée]ance|cl[ôo]ture)\s*(?:pr[ée]vue\s*)?(?:au|le|la|pour|:)?\s*", re.I)
+MET = re.compile(                         # a sentence saying the resume condition is met closes its pause
+    r"condition[s]?\s+de\s+reprise\s+(?:est|sont)\s+(?:(?:d[ée]j[àa]|donc|bien)\s+)*(?:atteinte|remplie)"
+    r"|a\s+(?:sa\s+condition\s+de\s+reprise\s+atteinte|atteint\s+sa\s+condition\s+de\s+reprise)"
+    r"|condition[s]?\s+de\s+reprise\s*:?\s*(?:atteinte|remplie)", re.I)
+NEGATED = re.compile(r"\b(?:pas|jamais|non)\b", re.I)
+HYPOTHETICAL = re.compile(                # a pause one proposes to write later is not a pause in the thread
+    r"\bje\s+(?:pos(?:erai|erais|e)|consign(?:erai|erais|e)|class(?:erai|erais|e))\b"
+    r"|sera\s+pos[ée]e|\bau\s+prochain\s+(?:cycle|balayage)\b|\bsi\s+la\s+session\s+glisse\b", re.I)
 RELANCE_HEAD = re.compile(                # a comment that opens on a relance, markdown decoration aside
     r"^(?:[#*_>\-\s]|\[[^\]]{1,40}\])*(?:(?:on|je|nous)\s+)?(?:relance(?:nt|r|z|s)?|relan[cç]ons|relancement)\b",
     re.I)
@@ -224,25 +234,53 @@ def around(sentence, width=220, lead=100):
     return ("… " if begin else "") + sentence[begin:begin + width] + (" …" if begin + width < len(sentence) else "")
 
 
-def expiry(text, today):
-    """The latest date earlier than today (ISO) that a deadline phrase introduces, or None: a passed
-    deadline closes a pause, the date of its declaration does not."""
-    dates = []
+def met(text):
+    """The sentence states that the resume condition is met (and does not negate it)."""
+    for match in MET.finditer(text):
+        if not NEGATED.search(text[max(0, match.start() - 30):match.end() + 15]):
+            return True
+    return False
+
+
+def as_date(match, today):
+    """The date a match names, in ISO: a bare French day/month takes the year that keeps it in the past."""
+    y, m, d, d2, m2, y2, d3, m3 = match.groups()
+    if y:
+        return "%s-%s-%s" % (y, m, d)
+    if y2:
+        return "%s-%s-%s" % (y2, m2, d2)
+    year = today.year if (int(m3), int(d3)) <= (today.month, today.day) else today.year - 1
+    return "%04d-%02d-%02d" % (year, int(m3), int(d3))
+
+
+def expiry(text, now):
+    """The latest date earlier than now that a deadline phrase (or a met resume condition) introduces,
+    or None: a passed deadline closes a pause, the date of its declaration does not. A time given with
+    today's date is read against the clock, so a deadline of today at 02:10Z is past at 13:45Z."""
+    dates, closed = [], met(text)
     for match in DATE.finditer(text):
-        y, m, d, d2, m2, y2 = match.groups()
-        value = "%s-%s-%s" % (y, m, d) if y else "%s-%s-%s" % (y2, m2, d2)
-        if value < today and EXPIRY.search(text[max(0, match.start() - 28):match.start()]):
+        if not (closed or EXPIRY.search(text[max(0, match.start() - 28):match.start()])):
+            continue
+        value = as_date(match, now.date())
+        day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        clock = TIME.search(text)
+        passed = day.date() < now.date() or (day.date() == now.date() and clock
+                                             and (int(clock.group(1)), int(clock.group(2)))
+                                             <= (now.hour, now.minute))
+        if passed:
             dates.append(value)
     return max(dates) if dates else None
 
 
 def open_pause(unit, now):
-    """The thread names a resume condition and no marked sentence closes it with a passed deadline. The
-    deadline is read in the marked sentence itself: the review of a pause is not the pause. A relance
-    there is the one gesture the proof refuses without asking the model again: whether an undated
-    condition is met is the lane's reading, not the marker's."""
-    sentences = marked(unit)
-    return bool(sentences) and not any(expiry(sentence, now.strftime("%Y-%m-%d")) for _, sentence in sentences)
+    """The thread names a resume condition and no marked sentence meets it or closes it with a passed
+    deadline. The deadline is read in the marked sentence itself: the review of a pause is not the pause,
+    and a pause one only proposes to write later is not a pause. A relance there is the one gesture the
+    proof refuses without asking the model again: whether an undated condition is met is the lane's
+    reading, not the marker's."""
+    sentences = [(pid, sentence) for pid, sentence in marked(unit) if not HYPOTHETICAL.search(sentence)]
+    return bool(sentences) and not any(expiry(sentence, now) or met(sentence)
+                                       for _, sentence in sentences)
 
 
 def relances(unit):
@@ -306,12 +344,13 @@ def prompt_parts(unit, now, max_chars=24000, lane=""):
             "Décisions permises : %s." % ", ".join(allow)]
     if lane:
         head.append("Lane qui balaie : %s. « us » = cette lane." % lane)
-    today = now.strftime("%Y-%m-%d")
     for pid, sentences in signals(unit):
-        passed = [value for value in (expiry(sentence, today) for sentence in sentences) if value]
+        passed = [value for value in (expiry(sentence, now) for sentence in sentences) if value]
+        filled = any(met(sentence) for sentence in sentences)
         head.append("Signal de pause [%s] : %s -- juge si cette condition est remplie%s." % (
             pid, " … ".join(around(sentence) for sentence in sentences),
-            " ; échéance passée le %s" % max(passed) if passed else ""))
+            " ; échéance passée le %s" % max(passed) if passed
+            else " ; le fil dit la condition remplie" if filled else ""))
     numbers, unanswered = relances(unit)
     stamps = ", ".join("C%d du %s" % (k, (unit["comments"][k - 1].get("created_at") or "?")[:10]) for k in numbers)
     head.append("Relances déjà dans le fil : %s." % (
