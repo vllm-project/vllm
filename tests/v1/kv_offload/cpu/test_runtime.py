@@ -2,12 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the CPU offload runtime factory."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
+import vllm.v1.kv_offload.cpu.engines.torch as torch_engine_module
 import vllm.v1.kv_offload.cpu.platforms.factory as platform_module
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
-from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine
+from vllm.v1.kv_offload.cpu.engines.torch import (
+    TorchCopyEngine,
+    TorchCopyStream,
+    TorchEngineConfig,
+)
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import UnsupportedRuntime
@@ -83,3 +90,43 @@ def test_descriptor_buffers_use_platform_pointer_dtype() -> None:
     assert src.dtype == engine.ptr_dtype
     assert dst.dtype == engine.ptr_dtype
     assert sizes.dtype == engine.ptr_dtype
+
+
+def test_xpu_copy_engine_shares_single_non_default_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """XPU shares one non-default stream per engine and skips wait_event."""
+    xpu_engine = XPURuntime().create_copy_engine(
+        device_to_cpu=True, host_memory_is_pinned=True, page_sizes=[PAGE]
+    )
+    assert isinstance(xpu_engine, TorchCopyEngine)
+    assert xpu_engine.config.share_stream is True
+
+    monkeypatch.setattr(
+        torch_engine_module.torch, "Event", lambda enable_timing=False: MagicMock()
+    )
+
+    compute_stream = MagicMock(name="compute_stream")
+    dedicated_stream = MagicMock(name="dedicated_stream")
+    device_module = MagicMock()
+    device_module.current_stream.return_value = compute_stream
+    # First draw aliases current_stream() (PyTorch XPU NORMAL[31]); must advance.
+    device_module.Stream.side_effect = [compute_stream, dedicated_stream]
+
+    shared = TorchCopyEngine(
+        TorchEngineConfig(
+            device_module=device_module, copy_fn=MagicMock(), share_stream=True
+        ),
+        device_to_cpu=True,
+    )
+    s1 = shared.new_stream()
+    s2 = shared.new_stream()
+    assert isinstance(s1, TorchCopyStream)
+    assert isinstance(s2, TorchCopyStream)
+    assert s1._stream is dedicated_stream
+    assert s2._stream is dedicated_stream
+    assert s1._start is not s2._start
+    assert s1._end is not s2._end
+    assert device_module.Stream.call_count == 2
+    s2.wait_for(s1)
+    dedicated_stream.wait_event.assert_not_called()

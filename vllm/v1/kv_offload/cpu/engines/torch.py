@@ -30,14 +30,21 @@ class TorchEngineConfig:
     copy_fn: Callable[..., None]
     ptr_dtype: torch.dtype = torch.int64
     clear_error: Callable[[], None] | None = None
+    share_stream: bool = False
 
 
 class TorchCopyStream(CopyStream):
     """A torch stream plus the start/end events of one transfer."""
 
-    def __init__(self, engine: "TorchCopyEngine"):
+    def __init__(
+        self,
+        engine: "TorchCopyEngine",
+        stream: torch.Stream | None = None,
+    ):
         self._engine = engine
-        self._stream = engine.config.device_module.Stream()
+        self._stream = (
+            stream if stream is not None else engine.config.device_module.Stream()
+        )
         self._start = torch.Event(enable_timing=True)
         self._end = torch.Event(enable_timing=True)
 
@@ -46,7 +53,8 @@ class TorchCopyStream(CopyStream):
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, TorchCopyStream)
-        self._stream.wait_event(previous._end)
+        if self._stream != previous._stream:
+            self._stream.wait_event(previous._end)
 
     def submit(self, batch: CopyBatch, num_ops: int) -> None:
         config = self._engine.config
@@ -89,8 +97,19 @@ class TorchCopyEngine(CopyEngine):
         self.config = config
         self.device_to_cpu = device_to_cpu
         self.ptr_dtype = config.ptr_dtype
+        self._shared_stream: torch.Stream | None = None
 
     def new_stream(self) -> CopyStream:
+        if self.config.share_stream:
+            if self._shared_stream is None:
+                device_module = self.config.device_module
+                # PyTorch XPU's Stream() pool includes current_stream() at slot 31.
+                compute_stream = device_module.current_stream()
+                stream = device_module.Stream()
+                if stream == compute_stream:
+                    stream = device_module.Stream()
+                self._shared_stream = stream
+            return TorchCopyStream(self, stream=self._shared_stream)
         return TorchCopyStream(self)
 
     def new_batch(self, num_ops: int) -> CopyBatch:

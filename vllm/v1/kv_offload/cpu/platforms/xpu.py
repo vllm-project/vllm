@@ -45,6 +45,7 @@ class XPURuntime(DeviceRuntime):
                 device_module=torch.xpu,
                 copy_fn=ops.swap_blocks_batch,
                 ptr_dtype=torch.uint64,
+                share_stream=True,
             ),
             device_to_cpu=device_to_cpu,
         )
