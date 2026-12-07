@@ -282,7 +282,12 @@ pub(crate) async fn render_messages<S: RenderContext>(
     let model = request.model().to_string();
     let lora_resolution = state.resolve_model(Some(&model)).await;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
-    let chat_request = prepare_messages_request(request, &lora_resolution, request_context)?;
+    let chat_request = prepare_messages_request(
+        request,
+        &lora_resolution,
+        request_context,
+        state.anthropic_disabled_thinking_effort(),
+    )?;
     validate_max_output_tokens(
         "max_tokens",
         chat_request.sampling_params.max_tokens,

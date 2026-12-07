@@ -413,6 +413,7 @@ mod tests {
             text: TextRequestProcessor::new(Arc::new(TestTextBackend), 64),
             chat: ChatRequestProcessor::new(Arc::new(TestTextBackend), None, None),
             lora_modules: Vec::new(),
+            anthropic_disabled_thinking_effort: vllm_chat::EffortValue::from("none"),
         }
     }
 

@@ -34,10 +34,11 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 pub use config::{
-    AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
+    AccessLogConfig, AnthropicDisabledThinkingEffort, ApiServerOptions, CoordinatorMode,
+    CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL,
+    DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
+    DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig, HttpListenerMode, LoraModulePath,
+    OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -68,6 +69,7 @@ use vllm_metrics::METRICS;
 use vllm_text::TextLlm;
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
+use crate::routes::anthropic::resolve_disabled_thinking_effort;
 use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
@@ -208,6 +210,12 @@ async fn build_state(
         None => None,
     };
 
+    let anthropic_disabled_thinking_effort = resolve_disabled_thinking_effort(
+        chat.request_processor(),
+        config.api_server_options.anthropic_disabled_thinking_effort,
+    )
+    .await;
+
     let mut state = AppState::new(served_model_names, chat)
         .with_model_path(config.model.clone())
         .with_api_server_options(config.api_server_options)
@@ -215,7 +223,8 @@ async fn build_state(
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
-        .with_decisions(decisions);
+        .with_decisions(decisions)
+        .with_anthropic_disabled_thinking_effort(anthropic_disabled_thinking_effort);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())

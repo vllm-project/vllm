@@ -883,6 +883,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic_disabled_thinking_effort: vllm_chat::EffortValue::from("none"),
     }
 }
 
@@ -2432,7 +2433,7 @@ where
 {
     test_app_with_ready_and_engine_request_check(
         default_ready_response(),
-        build_chat,
+        |llm| AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], build_chat(llm)),
         check_request,
     )
     .await
@@ -2442,7 +2443,7 @@ where
 /// ready response.
 async fn test_app_with_ready_and_engine_request_check<F>(
     ready_response: vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse,
-    build_chat: impl FnOnce(EngineCoreLlm) -> ChatLlm,
+    build_state: impl FnOnce(EngineCoreLlm) -> AppState,
     check_request: F,
 ) -> (axum::Router, MockEngineTask)
 where
@@ -2481,12 +2482,8 @@ where
     .await
     .expect("connect client");
 
-    let chat = build_chat(test_llm(client));
     (
-        build_router(Arc::new(AppState::new(
-            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-            chat,
-        ))),
+        build_router(Arc::new(build_state(test_llm(client)))),
         engine_task,
     )
 }
@@ -2767,6 +2764,7 @@ async fn render_list_models_reports_configured_max_model_len() {
 async fn render_accepts_lora_adapter_model() {
     let mut app = build_render_router(Arc::new(RenderState {
         lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
+        anthropic_disabled_thinking_effort: vllm_chat::EffortValue::from("none"),
         ..test_render_state(Some(128))
     }));
 
@@ -2926,6 +2924,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic_disabled_thinking_effort: vllm_chat::EffortValue::from("none"),
     }))
 }
 
@@ -3228,6 +3227,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            anthropic_disabled_thinking_effort: vllm_chat::EffortValue::from("none"),
         }));
         let (status, json) = post_json(
             &mut app,
@@ -7640,7 +7640,12 @@ async fn prompt_logprobs_rejected_when_engine_lacks_them() {
             supports_prompt_logprobs: false,
             ..default_ready_response()
         },
-        |llm| ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new())),
+        |llm| {
+            AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new())),
+            )
+        },
         |request| {
             let params = request.sampling_params.as_ref().expect("sampling params");
             assert_eq!(params.prompt_logprobs, None);

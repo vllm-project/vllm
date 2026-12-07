@@ -43,12 +43,13 @@ use vllm_managed_engine::cli::{
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
-    AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
+    AccessLogConfig, AdmissionLimits, AnthropicDisabledThinkingEffort, ApiServerOptions,
+    ChatTemplateContentFormatOption, CoordinatorMode, CorsConfig, CustomHistogramBuckets,
+    DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS,
+    DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
+    DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath,
+    OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort, RenderConfig,
+    RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -226,6 +227,8 @@ pub struct RenderArgs {
     /// Exclude tool definitions from the prompt when `tool_choice` is `none`.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     exclude_tools_when_tool_choice_none: bool,
+    #[arg(long, default_value_t)]
+    anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
     /// How message content is exposed to the chat template.
     #[arg(long, default_value_t)]
     chat_template_content_format: ChatTemplateContentFormatOption,
@@ -308,6 +311,7 @@ impl RenderArgs {
             reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             chat_template_content_format: self.chat_template_content_format,
             max_model_len: self.max_model_len,
             max_logprobs: self.max_logprobs,
@@ -707,6 +711,10 @@ pub struct SharedRuntimeArgs {
     )]
     #[serde(default)]
     pub enable_request_id_headers: bool,
+
+    #[arg(long, default_value_t)]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
 
     /// If set to True, log the stack trace of error responses. Defaults to
     /// `VLLM_SERVER_DEV_MODE`.
@@ -1320,6 +1328,7 @@ impl SharedRuntimeArgs {
             max_completion_prompts: self
                 .max_completion_prompts
                 .unwrap_or(DEFAULT_MAX_COMPLETION_PROMPTS),
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             request_body_log_level: match self.request_body_log_level.as_deref() {
                 None => Some(LogLevel::Debug),
                 // Like Python, a name that is no logging level logs no bodies.
