@@ -714,22 +714,26 @@ def _check_cumem_host_table(failure, packed_fp4):
     # Three 2 MiB chunks, the last one partial.
     row_bytes = DIM // 2 if packed_fp4 else DIM
     rows = 5 * (1 << 20) // row_bytes
+    if is_rocm:
+        from vllm.platforms import rocm_host_memory as allocator
+    else:
+        allocator = engram_host_table
     with pytest.MonkeyPatch.context() as patch:
         if is_rocm:
             patch.setenv("VLLM_ROCM_ENGRAM_HIP_VMM", "1")
-        patch.setattr(engram_host_table, "CHUNK_BYTES", 2 << 20)
+        patch.setattr(allocator, "CHUNK_BYTES", 2 << 20)
         if failure == "create" and group.rank_in_group == 0:
-            patch.setattr(engram_host_table, "NUMA_RESERVE_FRACTION", 1.0)
+            patch.setattr(allocator, "NUMA_RESERVE_FRACTION", 1.0)
         if failure == "import" and group.rank_in_group == 1:
             if is_rocm:
-                call = engram_host_table._call
+                call = allocator._call
 
                 def fail_import(name, *args):
                     if name == "hipMemImportFromShareableHandle":
                         raise RuntimeError(f"{name} failed: hipErrorInvalidValue")
                     call(name, *args)
 
-                patch.setattr(engram_host_table, "_call", fail_import)
+                patch.setattr(allocator, "_call", fail_import)
             else:
                 patch.setattr(
                     engram_host_table.cu,
@@ -1161,10 +1165,10 @@ def test_engram_table_shared_across_dp_replicas(tp_size, monkeypatch, tmp_path):
 def test_engram_hip_host_table_failure_clears_hip_error():
     """A failed HIP VMM call must not fail the next torch launch, which the
     /dev/shm fallback runs right after it."""
-    from vllm.models.deepseek_v41.amd.ops import engram_host_table
+    from vllm.platforms import rocm_host_memory
 
     with pytest.raises(RuntimeError, match="hipMemCreate failed"):
-        engram_host_table._create_chunk(2 << 20, numa_node=1 << 20)
+        rocm_host_memory._create_chunk(2 << 20, numa_node=1 << 20)
     assert torch.ones(4, device="cuda").sum().item() == 4
 
 

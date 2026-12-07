@@ -397,6 +397,7 @@ steps:
       - vllm/config/engram.py
       - vllm/models/deepseek_v41/
       - vllm/platforms/rocm.py
+      - vllm/platforms/rocm_host_memory.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       - TP_SIZE=2 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
