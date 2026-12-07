@@ -159,9 +159,8 @@ class _WarmupBlockIds:
             kv_cache_config.pool_num_blocks(pool_id) for pool_id in range(1, num_pools)
         ]
         self._num_allocated = [0] * num_pools
-        block_tables = getattr(model_runner, "block_tables", None)
-        self.writes_to_null_block = block_tables is not None and (
-            block_tables.redirect_writes_to_null_block
+        self.writes_to_null_block = (
+            model_runner.block_tables.redirect_writes_to_null_block
         )
 
     def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
