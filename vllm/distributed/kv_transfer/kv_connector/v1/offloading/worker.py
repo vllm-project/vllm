@@ -264,14 +264,14 @@ class OffloadingConnectorWorker:
         if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def submit_deferred_stores(self) -> None:
         assert self.worker is not None
-        if not metadata.offloading_enabled:
-            assert not metadata.store_jobs and not metadata.load_jobs
         for job in self._unsubmitted_store_jobs:
             self._submit_store(job)
         self._unsubmitted_store_jobs.clear()
 
+    def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
+        assert self.worker is not None
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
