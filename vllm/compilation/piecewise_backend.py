@@ -76,11 +76,11 @@ def create_concrete_args(graph: fx.GraphModule, size: int) -> list[Any]:
     return args
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class RangeEntry:
     compile_range: Range
     compiled: bool = False
-    runnable: Callable[..., Any] = None  # type: ignore
+    runnable: Callable[..., Any] = None
 
 
 class PiecewiseBackend:

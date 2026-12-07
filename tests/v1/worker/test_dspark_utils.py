@@ -21,22 +21,22 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeHFConfig:
     model_type: str
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeModelConfig:
     hf_config: _FakeHFConfig
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeEPLBConfig:
     num_redundant_experts: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class _FakeParallelConfig:
     pipeline_parallel_size: int = 2
     tensor_parallel_size: int = 8
@@ -119,11 +119,13 @@ def test_draft_context_parallelism_without_changing_target(
         cp_kv_cache_interleave_size=16,
         distributed_executor_backend="mp",
     )
+    speculative_config = SimpleNamespace(
+        draft_decode_context_parallel_size=dcp_size if use_mla else 1,
+        enable_adaptive_verification=False,
+    )
+    speculative_config.speculator_config = DFlashSpeculatorConfig(speculative_config)
     target_config = SimpleNamespace(
-        parallel_config=target_parallel,
-        speculative_config=SimpleNamespace(
-            draft_decode_context_parallel_size=dcp_size if use_mla else 1
-        ),
+        parallel_config=target_parallel, speculative_config=speculative_config
     )
 
     class CapturedConfig(Exception):

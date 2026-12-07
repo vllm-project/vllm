@@ -5,12 +5,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import Any, final
+from typing import TYPE_CHECKING, Any, final
 
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -48,7 +47,8 @@ from vllm.v1.worker.ubatching import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-logger = init_logger(__name__)
+if TYPE_CHECKING:
+    pass
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -141,7 +141,17 @@ class FusedMoEActivationFormat(Enum):
         return self == FusedMoEActivationFormat.BatchedExperts
 
 
-@dataclass
+class RouterWeightApplication(Enum):
+    """Stage applying per-token topk weights for input-side router weighting.
+
+    RoutedScaleMode separately controls the layer's routed_scaling_factor.
+    """
+
+    PREPARE = "prepare"
+    GEMM1 = "gemm1"
+
+
+@dataclass(slots=True)
 class ExpertTokensMetadata:
     """Metadata regarding expert-token routing."""
 
@@ -304,7 +314,8 @@ class FusedMoEPrepareAndFinalize(ABC):
         return False
 
     def supports_dbo(self) -> bool:
-        """Indicates whether or not this class can run under DBO.
+        """Indicates whether or not this class can run under the
+        `dispatch-combine-overlap` DBO schedule.
 
         Defaults to supports_async(). A class whose synchronous prepare and
         finalize do their own DBO compute/comm handoff can return True here
@@ -596,6 +607,11 @@ class FusedMoEExperts(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
+    # Experts whose kernels need a load-time FP8 weight layout may define
+    # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
+    # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
+    # It is optional: without it, the loaded weights are used as is.
+
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
 
@@ -641,6 +657,9 @@ class FusedMoEExperts(ABC):
         Sample subclasses that override are AITER and FlashInfer CUTLASS.
         """
         return False
+
+    def router_weight_application(self) -> RouterWeightApplication:
+        return RouterWeightApplication.PREPARE
 
     @staticmethod
     @abstractmethod
@@ -1217,6 +1236,8 @@ class FusedMoEKernelModularImpl:
     ):
         self.prepare_finalize = prepare_finalize
         self.fused_experts = fused_experts
+        self.router_weight_application = fused_experts.router_weight_application()
+
         # Experts that globalize recv_topk_idx themselves let a capable prepare
         # stage skip its standalone launch.
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
@@ -1229,6 +1250,7 @@ class FusedMoEKernelModularImpl:
             and hasattr(prepare_finalize, "defer_globalize")
         ):
             prepare_finalize.defer_globalize = True
+
         self.shared_experts: SharedExperts | None = None
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config
         self.moe_parallel_config = moe_parallel_config
@@ -1373,7 +1395,10 @@ class FusedMoEKernelModularImpl:
             # We shouldn't be running an a2a kernel that doesn't
             # support async prepare/finalize
             # TODO(lucas): enable in follow-up
-            assert not dbo_enabled() or self.prepare_finalize.supports_dbo()
+            assert (
+                not dbo_enabled("dispatch-combine-overlap")
+                or self.prepare_finalize.supports_dbo()
+            )
 
             (
                 a1q,
@@ -1558,7 +1583,10 @@ class FusedMoEKernelModularImpl:
 
         """
         if not self.prepare_finalize.supports_async():
-            assert not dbo_enabled() or self.prepare_finalize.supports_dbo()
+            assert (
+                not dbo_enabled("dispatch-combine-overlap")
+                or self.prepare_finalize.supports_dbo()
+            )
 
             self.prepare_finalize.finalize(
                 output,
@@ -1633,9 +1661,9 @@ class FusedMoEKernelModularImpl:
             expert_map (Optional[torch.Tensor]): A tensor mapping expert indices
                 from the global expert space to the local expert space of the
                 expert parallel shard.
-            apply_router_weight_on_input (bool): When true, the topk weights are
-                applied directly on the inputs. This is only applicable when
-                topk is 1.
+            apply_router_weight_on_input (bool): Apply router weights before
+                activation. The expert selects whether prepare or GEMM1 applies
+                them; GEMM2 and finalize must not apply them again.
             shared_experts: SharedExperts | None. The shared experts if any.
             shared_experts_input (Optional[torch.Tensor]): Optional separate
                 input for shared experts. For latent MoE, this is the original
@@ -1658,13 +1686,17 @@ class FusedMoEKernelModularImpl:
         if global_num_experts == -1:
             global_num_experts = local_num_experts
 
+        apply_router_weight_in_prepare = (
+            apply_router_weight_on_input
+            and self.router_weight_application == RouterWeightApplication.PREPARE
+        )
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,
             topk_weights,
             topk_ids,
             global_num_experts,
             expert_map,
-            apply_router_weight_on_input,
+            apply_router_weight_in_prepare,
         )
 
         # Stash the original unquantized hidden states on the LoRA context
