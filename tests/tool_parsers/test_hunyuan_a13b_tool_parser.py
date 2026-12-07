@@ -222,6 +222,26 @@ def hunyuan_tokenizer():
             [("get_weather", {"city": "Tokyo"})],
         ),
         ("Use the <b> tag, not <i>.", "Use the <b> tag, not <i>.", []),
+        # A call inside <think> is ignored; one after </think> counts.
+        (
+            f"<think>Maybe {WEATHER_CALL}</think>\nNo tool needed.",
+            f"<think>Maybe {WEATHER_CALL}</think>\nNo tool needed.",
+            [],
+        ),
+        (
+            f"<think>Plan.</think>\n<answer>\n{WEATHER_CALL}\n</answer>",
+            "<think>Plan.</think>\n<answer>\n",
+            [("get_weather", {"city": "Tokyo"})],
+        ),
+        # Think tags inside arguments don't move the tool block.
+        (
+            (
+                '<tool_calls>[{"name": "write_file", "arguments": '
+                '{"text": "</think> or <think>"}}]</tool_calls>'
+            ),
+            None,
+            [("write_file", {"text": "</think> or <think>"})],
+        ),
     ],
 )
 def test_hunyuan_a13b_tool_calls_tag_split_into_tokens(
