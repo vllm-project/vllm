@@ -100,8 +100,9 @@ MambaStateShapes: TypeAlias = (
         tuple[int, int],
         tuple[int, int, int],
         tuple[int, int, int],
-        tuple[int, int],
         tuple[int, int, int],
+        tuple[int, int],
+        tuple[int],
     ]
 )
 
@@ -980,7 +981,7 @@ class HasInnerState(Protocol):
     """
         A flag that indicates this model has inner state.
         Models that has inner state usually need access to the scheduler_config
-        for max_num_seqs, etc. True for e.g. both Mamba and Jamba.
+        for max_num_seqs, etc. True for e.g. both Mamba2 and Zamba2.
     """
 
 
@@ -1007,7 +1008,7 @@ class IsAttentionFree(Protocol):
     """
         A flag that indicates this model has no attention.
         Used for block manager and attention backend selection.
-        True for Mamba but not Jamba.
+        True for Mamba2 but not Zamba2.
     """
 
 
@@ -1027,7 +1028,7 @@ def is_attention_free(
 
 @runtime_checkable
 class IsHybrid(Protocol):
-    """The interface required for all models like Jamba that have both
+    """The interface required for all models like Zamba2 that have both
     attention and mamba blocks, indicates that
     hf_config has 'layers_block_type'"""
 
@@ -1405,6 +1406,13 @@ class SupportsTranscription(Protocol):
     `get_language_token_ids`.
     """
 
+    supports_temperature_fallback: ClassVar[bool] = False
+    """
+    Enables the HF/OpenAI Whisper temperature fallback for greedy transcription:
+    retry at increasing temperatures when the output looks degenerate (high
+    gzip compression ratio or low average logprob).
+    """
+
     no_space_languages: ClassVar[set[str]] = {"ja", "zh"}
     """
     Languages that don't need a space between words.
@@ -1594,7 +1602,7 @@ def supports_transcription(
 
 
 @runtime_checkable
-class SpeculativeDraftModel(Protocol):
+class SpeculativeDraftModel(Protocol):  # unref: ignore[unused-class]
     """The interface of a speculative decoding draft model which declares the
     speculator it's for. This is read through the model registry, so that it's
     available without importing the model.

@@ -258,7 +258,7 @@ class QuarkMoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def get_moe_method(
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         module: RoutedExperts,
         method_cls: type["QuarkMoEMethod"],
         weight_quant_key: QuantKey | None,
@@ -334,7 +334,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
         weight_config: dict[str, Any],
         pack_method: str,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig | None" = None,  # type: ignore # noqa F821
+        quant_config: "QuarkConfig | None" = None,  # noqa F821
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
 
@@ -507,6 +507,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
             backend=self.wna16_backend,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -969,7 +970,7 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
 
     def _setup_kernel(self, layer: RoutedExperts) -> None:
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=layer.w13_weight,
             w2=layer.w2_weight,
@@ -1830,6 +1831,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_bias=w2_bias,
                 w13_input_scale=layer.w13_input_scale,
                 w2_input_scale=layer.w2_input_scale,
+                activation=self.moe.activation,
             )
         else:
             converted_weights = convert_weight_to_mxfp4_moe_kernel_format(
@@ -1908,6 +1910,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 gemm1_beta=getattr(layer, "swiglu_beta", None),
                 swiglu_limit=getattr(layer, "swiglu_limit", None),
                 layer=layer,
+                moe_config=self.moe,
+                activation_key=self.activation_quant_key,
             )
 
         # Emulation and other schemes
@@ -2098,7 +2102,7 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         layer.weight_block_size = self.weight_block_size
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.mxfp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=layer.w13_weight,
             w2=layer.w2_weight,
@@ -2122,6 +2126,7 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
             experts_cls=self.experts_cls,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
         self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(
@@ -2202,7 +2207,7 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
     def __init__(
         self,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         activation_quant_key: QuantKey | None,
     ):
         super().__init__(moe, kNvfp4Static, activation_quant_key)

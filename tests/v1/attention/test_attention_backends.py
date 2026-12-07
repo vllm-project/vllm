@@ -31,7 +31,6 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
-    is_torch_equal_or_newer,
     nvfp4_kv_cache_full_dim,
     set_random_seed,
 )
@@ -322,9 +321,7 @@ def run_attention_backend(
     layer_q_scale: float = 1.0,
 ) -> torch.Tensor:
     """Run attention computation using the specified backend's AttentionImpl."""
-    use_direct_block_mask = is_torch_equal_or_newer("2.9.0.dev0")
-    if backend == "FLEX_ATTENTION_SLOW":
-        use_direct_block_mask = False
+    use_direct_block_mask = backend != "FLEX_ATTENTION_SLOW"
     backend = _actual_backend(backend)
 
     builder_cls, impl_cls = try_get_attention_backend(backend)
@@ -420,7 +417,7 @@ def run_attention_backend(
     if not try_backend_includes_kv_cache_update(backend):
         # only impls whose backend sets forward_includes_kv_cache_update=False define it
         impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            mock_layer, key, value, kv_cache, attn_metadata.slot_mapping
+            mock_layer, key, value, kv_cache, common_attn_metadata.slot_mapping
         )
     if use_cuda_graph:
         impl.forward(
@@ -872,11 +869,7 @@ def test_causal_backend_correctness(
         return (q_idx + context_len) >= kv_idx
 
     batch_spec = BATCH_SPECS[batch_spec_name]
-    LARGE_BLOCK_BACKENDS = (
-        [AttentionBackendEnum.FLEX_ATTENTION]
-        if is_torch_equal_or_newer("2.9.0.dev0")
-        else []
-    )
+    LARGE_BLOCK_BACKENDS = [AttentionBackendEnum.FLEX_ATTENTION]
 
     if current_platform.is_rocm():
         SMALL_BLOCK_BACKENDS = [
@@ -1098,7 +1091,6 @@ def test_flashinfer_sink_prefill_and_dcp_decode_q_scale(
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=q_dtype,
         q_data_type_decode=q_dtype,
         num_decodes=num_decodes,
@@ -1246,7 +1238,6 @@ def test_flashinfer_xqa_single_token_decode_preserves_cudagraph_padding(monkeypa
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=torch.bfloat16,
         q_data_type_decode=torch.bfloat16,
         num_decodes=4,
@@ -2580,11 +2571,7 @@ def test_sliding_window_backend_correctness(
         sliding_window_mask_mod, sliding_window=sliding_window
     )
 
-    LARGE_BLOCK_BACKENDS = (
-        [AttentionBackendEnum.FLEX_ATTENTION]
-        if is_torch_equal_or_newer("2.9.0.dev0")
-        else []
-    )
+    LARGE_BLOCK_BACKENDS = [AttentionBackendEnum.FLEX_ATTENTION]
     SMALL_BLOCK_BACKENDS = [
         x for x in SLIDING_WINDOW_BACKENDS_TO_TEST if x not in LARGE_BLOCK_BACKENDS
     ]
@@ -2782,11 +2769,7 @@ def test_non_causal_backend_correctness(
         return q_idx >= 0  # Always True
 
     batch_spec = BATCH_SPECS[batch_spec_name]
-    LARGE_BLOCK_BACKENDS = (
-        [AttentionBackendEnum.FLEX_ATTENTION]
-        if is_torch_equal_or_newer("2.9.0.dev0")
-        else []
-    )
+    LARGE_BLOCK_BACKENDS = [AttentionBackendEnum.FLEX_ATTENTION]
 
     SMALL_BLOCK_BACKENDS = [
         x for x in NON_CAUSAL_BACKENDS_TO_TEST if x not in LARGE_BLOCK_BACKENDS
