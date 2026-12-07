@@ -132,18 +132,18 @@ def test_4d_input() -> None:
     [
         # contiguous: s * stride_ys (2560) crosses 2**31 at S = 838,862
         (838_862, False),
-        # interleaved QKV view: s * stride_xs (6912) crosses 2**31 at S = 310,690
+        # interleaved QKV view: s * stride_xs (6912) crosses 2**31 at S = 310,691
         (310_691, True),
     ],
 )
 def test_quantize_int32_offset_overflow(seq_len: int, interleaved: bool) -> None:
     """Rows whose token offset exceeds 2**31 elements must not wrap."""
     num_heads, head_dim = 32, 72
-    needed = seq_len * 3 * num_heads * head_dim * 2 + seq_len * num_heads * 80
+    heads = 3 * num_heads if interleaved else num_heads
+    needed = seq_len * (heads * head_dim * 2 + num_heads * 80)
     if torch.accelerator.get_memory_info()[0] < 1.2 * needed:
         pytest.skip("Not enough GPU memory")
 
-    heads = 3 * num_heads if interleaved else num_heads
     qkv = torch.zeros(seq_len, heads, head_dim, device="cuda", dtype=torch.bfloat16)
     x = qkv[:, :num_heads] if interleaved else qkv
     x[0] = 2.0
