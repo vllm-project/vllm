@@ -471,16 +471,17 @@ class DeepGemmMegaMoEExperts(nn.Module):
     def _kernel_takes_block_m_hint(self) -> bool:
         """Whether the kernel takes `num_tokens_for_block_m`.
 
-        The SM90 kernel always does. DeepGEMM builds from before the SM100
-        kernels took it have no such argument on `fp8_fp4_mega_moe_inference`,
-        although their `fp8_fp4_mega_moe` accepts it for SM90, so check both.
+        The SM90 kernel always does. In DeepGEMM builds from before the SM100
+        kernels took it, `fp8_fp4_mega_moe` accepts it but asserts SM90, and
+        `bf16_mega_moe` (which gained it with the SM100 kernels) lacks it, so
+        check `bf16_mega_moe` as well as the format's kernel.
         """
         if self.weight_format.sm90:
             return True
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
-        apis = ("fp8_fp4_mega_moe_inference", self.weight_format.kernel)
+        apis = ("bf16_mega_moe", self.weight_format.kernel)
         try:
             params = [signature(getattr(deep_gemm, api)).parameters for api in apis]
         except (AttributeError, TypeError, ValueError):
