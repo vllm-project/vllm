@@ -1124,7 +1124,7 @@ def test_token_sharded_finalize_pads_and_slices_per_rank(monkeypatch) -> None:
 
 
 def test_online_mxfp4_is_opt_in_and_skips_the_first_and_last_layer(
-    monkeypatch,
+    monkeypatch, default_vllm_config
 ) -> None:
     config = SimpleNamespace(
         model_config=SimpleNamespace(
