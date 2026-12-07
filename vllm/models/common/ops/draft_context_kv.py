@@ -139,6 +139,8 @@ def shared_slot_mapping(
     if slot_mapping is None or isinstance(slot_mapping, torch.Tensor):
         return slot_mapping
     first = slot_mapping[0]
+    if first is None:
+        return None
     shared = all(
         s is not None and s.data_ptr() == first.data_ptr() and s.shape == first.shape
         for s in slot_mapping
