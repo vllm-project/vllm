@@ -39,7 +39,7 @@ pub(crate) fn to_grpc_request(
         decoding: Some(pb::DecodingParameters {
             presence_penalty: Some(sampling_params.presence_penalty),
             frequency_penalty: Some(sampling_params.frequency_penalty),
-            repetition_penalty: sampling_params.repetition_penalty,
+            repetition_penalty: Some(sampling_params.repetition_penalty),
             repetition_detection: sampling_params.repetition_detection.map(|r| {
                 pb::RepetitionDetectionParams {
                     max_pattern_size: r.max_pattern_size,
