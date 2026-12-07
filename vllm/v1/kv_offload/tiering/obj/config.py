@@ -4,7 +4,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 _RESERVED_BACKEND_PARAM_KEYS = frozenset(
     {
@@ -38,6 +38,14 @@ class ObjStoreConfig:
     (IAM roles, environment variables, credential files, etc.), which
     enables workload-identity based auth on Kubernetes.
     """
+
+    nixl_backend: ClassVar[str] = "OBJ"
+    connectivity_hint: ClassVar[str] = (
+        "check bucket, endpoint_override, and scheme. If using explicit credentials "
+        "verify access_key and secret_key; otherwise ensure the AWS "
+        "SDK default credential chain is configured (IAM role, env "
+        "vars, credential file)."
+    )
 
     bucket: str
     endpoint_override: str
@@ -82,13 +90,21 @@ class ObjStoreConfig:
         return params
 
 
-@dataclass
+@dataclass(slots=True)
 class AzureBlobStoreConfig:
     """Connection parameters for the NIXL Azure Blob backend.
 
     When ``connection_string`` is empty, the NIXL AZURE_BLOB plugin uses
     ``account_url`` with the Azure default credential chain.
     """
+
+    nixl_backend: ClassVar[str] = "AZURE_BLOB"
+    connectivity_hint: ClassVar[str] = (
+        "check container_name, and account_url or connection_string. If "
+        "using connection_string verify that it is valid; otherwise "
+        "ensure the Azure default credential chain is configured "
+        "(managed identity, env vars, Azure CLI)."
+    )
 
     container_name: str
     account_url: str = ""

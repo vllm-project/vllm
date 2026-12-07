@@ -1153,7 +1153,7 @@ def test_obj_tier_rejects_unknown_client(client):
         _make_tier(client=client)
 
 
-def test_obj_tier_defaults_to_obj_backend():
+def test_obj_tier_defaults_to_obj_client():
     tier, agent = _make_tier()
     try:
         assert set(agent.backends) == {"OBJ"}
@@ -1161,21 +1161,29 @@ def test_obj_tier_defaults_to_obj_backend():
         tier.shutdown()
 
 
+# Explicit pairings keep the expected hint independent of the manager's client
+# mapping and provide valid connection settings for each provider.
 @pytest.mark.parametrize(
-    ("client", "store_config", "message"),
+    ("client", "config_cls", "store_config"),
     [
-        ("nixl-obj", _STORE_CONFIG, "check bucket, endpoint_override, and scheme"),
-        ("nixl-azure-blob", _AZURE_STORE_CONFIG, "check container_name"),
+        ("nixl-obj", ObjStoreConfig, _STORE_CONFIG),
+        ("nixl-azure-blob", AzureBlobStoreConfig, _AZURE_STORE_CONFIG),
     ],
 )
-def test_connectivity_probe_failure_reports_backend_config(
-    client, store_config, message
+def test_connectivity_probe_failure_reports_selected_config_hint(
+    client, config_cls, store_config
 ):
+    failure = RuntimeError("storage unavailable")
     with (
-        patch.object(MockNixlAgent, "_query_memory", side_effect=RuntimeError("error")),
-        pytest.raises(RuntimeError, match=message),
+        patch.object(MockNixlAgent, "_query_memory", side_effect=failure),
+        pytest.raises(RuntimeError) as exc_info,
     ):
         _make_tier(client=client, store_config=store_config)
+    assert str(exc_info.value) == (
+        "Object store tier connectivity probe failed — "
+        f"{config_cls.connectivity_hint} Error: {failure}"
+    )
+    assert exc_info.value.__cause__ is failure
 
 
 @pytest.mark.parametrize(

@@ -457,8 +457,7 @@ For example, add this entry to `secondary_tiers`:
   "store_config": {
     "account_url": "https://<account>.blob.core.windows.net",
     "container_name": "kv-cache"
-  },
-  "prefix": "vllm"
+  }
 }
 ```
 

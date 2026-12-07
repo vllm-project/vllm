@@ -61,10 +61,10 @@ _PROBE_LEN: int = 1
 _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 
-# Object store client -> NIXL backend and store_config schema.
-_CLIENTS: dict[str, tuple[str, type[ObjStoreConfig] | type[AzureBlobStoreConfig]]] = {
-    "nixl-obj": ("OBJ", ObjStoreConfig),
-    "nixl-azure-blob": ("AZURE_BLOB", AzureBlobStoreConfig),
+# Object store client -> store_config schema.
+_CLIENTS: dict[str, type[ObjStoreConfig] | type[AzureBlobStoreConfig]] = {
+    "nixl-obj": ObjStoreConfig,
+    "nixl-azure-blob": AzureBlobStoreConfig,
 }
 
 
@@ -188,7 +188,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 f"Unsupported object store client {client!r}; "
                 f"expected one of {sorted(_CLIENTS)}"
             )
-        self._backend, config_cls = _CLIENTS[client]
+        config_cls = _CLIENTS[client]
+        self._backend = config_cls.nixl_backend
+        self._connectivity_hint = config_cls.connectivity_hint
 
         self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
@@ -273,20 +275,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._exists(probe_key)
             logger.info("Object store tier connectivity probe succeeded")
         except Exception as e:
-            if self._backend == "AZURE_BLOB":
-                raise RuntimeError(
-                    f"Object store tier connectivity probe failed — check "
-                    f"container_name, and account_url or connection_string. If "
-                    f"using connection_string verify that it is valid; otherwise "
-                    f"ensure the Azure default credential chain is configured "
-                    f"(managed identity, env vars, Azure CLI). Error: {e}"
-                ) from e
             raise RuntimeError(
-                f"Object store tier connectivity probe failed — check bucket, "
-                f"endpoint_override, and scheme. If using explicit credentials "
-                f"verify access_key and secret_key; otherwise ensure the AWS "
-                f"SDK default credential chain is configured (IAM role, env "
-                f"vars, credential file). Error: {e}"
+                f"Object store tier connectivity probe failed — "
+                f"{self._connectivity_hint} Error: {e}"
             ) from e
 
     def _exists(self, obj_key: str) -> bool:
