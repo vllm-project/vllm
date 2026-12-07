@@ -703,7 +703,6 @@ def qsa_sparse_paged_attention(
     indices: torch.Tensor,
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
-    use_prefill_config: bool,
     out: torch.Tensor | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,

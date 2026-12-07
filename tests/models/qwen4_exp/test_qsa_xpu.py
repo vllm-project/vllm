@@ -299,7 +299,6 @@ def test_qsa_sparse_paged_attention_correctness(
         block_indices,
         block_table,
         token_to_req,
-        use_prefill_config=True,
         out=actual,
         k_scale=k_scale if scaled else None,
         v_scale=v_scale if scaled else None,
