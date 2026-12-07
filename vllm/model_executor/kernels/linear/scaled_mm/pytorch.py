@@ -297,11 +297,14 @@ class TorchW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
         return False, "requires ROCm or CPU."
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
-        if c.weight_quant_key not in (kFp8StaticChannelSym, kFp8StaticTensorSym):
+    def can_implement(
+        cls, config: FP8ScaledMMLinearLayerConfig
+    ) -> tuple[bool, str | None]:
+        key = config.weight_quant_key
+        if key not in (kFp8StaticChannelSym, kFp8StaticTensorSym):
             return False, "supports only per-channel and per-tensor weight scales."
-        if c.weight_quant_key.dtype not in _FP8_WEIGHT_DTYPES:
-            return False, f"does not support {c.weight_quant_key.dtype} weights."
+        if key.dtype not in _FP8_WEIGHT_DTYPES:
+            return False, f"does not support {key.dtype} weights."
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
