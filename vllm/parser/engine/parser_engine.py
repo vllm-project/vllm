@@ -823,8 +823,7 @@ class ParserEngine(Parser):
 
     # ── Single-pass parse helper ────────────────────────────────────────
 
-    def _take_trailing_content(self) -> str:
-        trailing_content, self._deferred_content = self._deferred_content, ""
+    def _filter_trailing_content(self, trailing_content: str) -> str:
         return trailing_content
 
     def _single_pass_parse(
@@ -867,9 +866,11 @@ class ParserEngine(Parser):
             reasoning = reasoning.rstrip() or None
 
         content = delta.content if delta else None
-        trailing_content = self._take_trailing_content()
-        if trailing_content:
-            content = (content or "") + trailing_content
+        if self._deferred_content:
+            flushed = self._events_to_delta([], finished=True)
+            if flushed and flushed.content:
+                trailing_content = self._filter_trailing_content(flushed.content)
+                content = ((content or "") + trailing_content) or None
         if content:
             content = self._strip_content_whitespace(
                 content, tool_call_info.tools_called
