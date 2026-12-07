@@ -6726,6 +6726,54 @@ def test_stale_sliding_window_block_after_cache_reset(
         assert runner.offloaded[(key, 0)] == GPUBlock(0, i)
 
 
+@pytest.mark.parametrize("sliding_window", [False, True])
+def test_reset_cache_before_binding_the_kv_cache_manager(
+    request_runner, sliding_window: bool
+):
+    """A scheduler connector that was never bound to a KV cache manager can
+    still reset a full-attention cache, but a sliding-window reset needs the
+    scheduler's block ids and fails before it resets the manager.
+    """
+    block_size = 4
+    spec_kwargs = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    spec = (
+        sliding_window_layer(
+            block_size=block_size, sliding_window=2 * block_size, **spec_kwargs
+        )
+        if sliding_window
+        else AttentionSpec(block_size=block_size, **spec_kwargs)
+    )
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    )
+    connector = OffloadingConnector(
+        runner.scheduler.vllm_config,
+        KVConnectorRole.SCHEDULER,
+        runner.scheduler.kv_cache_config,
+    )
+    assert connector.connector_scheduler is not None
+    # A real CPU manager holding one stored chunk shows whether the reset
+    # evicted it.
+    manager = CPUOffloadingManager(num_chunks=4)
+    connector.connector_scheduler.manager = manager
+    key = make_offload_key(b"\x00", 0)
+    req_context = ReqContext("r")
+    manager.prepare_store([key], req_context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key], req_context, trigger=StoreTrigger.ON_COMPUTE)
+    assert manager.lookup(key, req_context) is LookupResult.HIT
+
+    if sliding_window:
+        with pytest.raises(AssertionError, match="bind_core_block_ids"):
+            connector.reset_cache()
+        assert manager.lookup(key, req_context) is LookupResult.HIT
+    else:
+        assert connector.reset_cache()
+        assert manager.lookup(key, req_context) is LookupResult.MISS
+
+
 @pytest.mark.parametrize("reset_running_requests", [False, True])
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_sliding_window_cache_reset_next_to_full_attention(

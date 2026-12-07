@@ -330,6 +330,8 @@ class OffloadingConnectorScheduler:
         # used by _lookup
         self._full_attention_groups: tuple[int, ...] = tuple(full_attention_groups)
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
+        # Bound by the connector once the scheduler's KV cache manager exists.
+        self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
@@ -1894,22 +1896,30 @@ class OffloadingConnectorScheduler:
         # seeing a non-empty object the way they do today.
         yield from self._events_tracker.take_events(manager_events)
 
-    def reset_cache(
+    def bind_core_block_ids(
         self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]]
     ) -> None:
-        """Reset the offloading manager cache, evicting all stored chunks.
+        """Bind the scheduler's lookup of a request's current block ids.
 
         Args:
-            core_block_ids: the scheduler's current block ids of a request,
-                one list per KV cache group.
+            core_block_ids: returns one list of block ids per KV cache group.
 
         """
+        self._core_block_ids = core_block_ids
+
+    def reset_cache(self) -> None:
+        """Reset the offloading manager cache, evicting all stored chunks."""
         # reset_cache cannot be called in the middle of a schedule step.
         # _current_batch_jobs_to_flush may still hold a previous reset's flush
         # set if no step ran since; the new ids are merged into it.
         assert not self._current_batch_load_jobs
         assert not self._current_batch_sync_loads
         assert not self._current_batch_write_candidate_block_ids
+        # Checked before anything is reset, so an unbound scheduler fails
+        # without leaving the manager and request state half reset.
+        core_block_ids = self._core_block_ids
+        if self._sliding_window_groups:
+            assert core_block_ids is not None, "bind_core_block_ids was not called"
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses
@@ -1918,7 +1928,7 @@ class OffloadingConnectorScheduler:
             self._reset_cache(core_block_ids)
 
     def _reset_cache(
-        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]]
+        self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None
     ) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
@@ -1939,6 +1949,8 @@ class OffloadingConnectorScheduler:
             # Sliding-window blocks before its progress may have been freed and
             # reused without being zeroed, so take the scheduler's ids.
             if self._sliding_window_groups:
+                # reset_cache checked the binding before anything was reset.
+                assert core_block_ids is not None
                 core_ids = core_block_ids(req_id)
                 for config_group_idx in self._sliding_window_groups:
                     group_config = self.config.kv_group_configs[config_group_idx]
