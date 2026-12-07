@@ -162,10 +162,6 @@ pub struct RenderArgs {
     /// HTTP bind port.
     #[arg(long, default_value_t = 8000)]
     port: u16,
-    /// TCP port for the gRPC Render service, bound on the HTTP host. When not
-    /// set, no gRPC server is started.
-    #[arg(long)]
-    grpc_port: Option<u16>,
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
@@ -303,7 +299,6 @@ impl RenderArgs {
             skip_model_name_validation: self.skip_model_name_validation,
             host: self.host,
             port: self.port,
-            grpc_port: self.grpc_port,
             tool_call_parser: self.tool_call_parser,
             reasoning_parser: self.reasoning_parser,
             tool_strict_level: self.tool_strict_level,
@@ -1746,9 +1741,8 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference and Render services, and Control and
-    /// KvEvents when the server drives engine-core. When not set, no gRPC
-    /// server is started.
+    /// TCP port for the gRPC Inference service, and Control and KvEvents when
+    /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
     /// Send token generation to a vllm.Inference gRPC endpoint. Set
