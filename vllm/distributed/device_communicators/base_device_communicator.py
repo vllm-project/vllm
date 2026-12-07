@@ -530,6 +530,19 @@ class FTOnlyCommunicator(DeviceCommunicatorBase):
         }
     )
 
+    # Preserve checkpoint and sleep hooks after fault scale-down. The lifecycle
+    # walker still visits these groups, which no longer own NCCL resources.
+    _ALLOWED_METHODS = frozenset(
+        {
+            "checkpoint_prepare",
+            "checkpoint_restore",
+            "suspend",
+            "resume",
+            "retire_device_collectives",
+            "destroy",
+        }
+    )
+
     def __init__(self, original: DeviceCommunicatorBase):
         self.unique_name = original.unique_name
         self.all2all_manager = original.all2all_manager
@@ -546,7 +559,7 @@ class FTOnlyCommunicator(DeviceCommunicatorBase):
         value = super().__getattribute__(name)
         if (
             callable(value)
-            and name not in {"retire_device_collectives", "destroy"}
+            and name not in FTOnlyCommunicator._ALLOWED_METHODS
             and not (name.startswith("__") and name.endswith("__"))
         ):
             raise RuntimeError(

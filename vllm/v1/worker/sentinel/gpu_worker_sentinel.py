@@ -113,7 +113,9 @@ class WorkerSentinel:
         )
 
     def shutdown(self) -> None:
-        self._device_cleanup_executor.shutdown(wait=False, cancel_futures=True)
+        # Finish communicator retirement before distributed shutdown so global
+        # teardown cannot reach old NCCL groups before the cleanup aborts them.
+        self._device_cleanup_executor.shutdown(wait=True)
 
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""

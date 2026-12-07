@@ -83,7 +83,7 @@ def test_pynccl():
     distributed_run(worker_fn, 2)
 
 
-def test_ft_only_communicator_rejects_inherited_cuda_operations():
+def test_retired_communicator_preserves_checkpoint_and_sleep_hooks():
     group = torch.distributed.ProcessGroup(0, 1)
     original = CudaCommunicator(
         group,
@@ -95,9 +95,13 @@ def test_ft_only_communicator_rejects_inherited_cuda_operations():
     )
     communicator = original.retire_device_collectives()
     try:
-        for name in ("suspend", "resume", "checkpoint_prepare", "checkpoint_restore"):
-            with pytest.raises(RuntimeError, match="Device collectives.*retired"):
-                getattr(communicator, name)
+        communicator.checkpoint_prepare()
+        communicator.checkpoint_restore()
+        communicator.suspend()
+        communicator.resume()
+
+        with pytest.raises(RuntimeError, match="Device collectives.*retired"):
+            communicator.all_reduce(torch.ones(1))
     finally:
         communicator.destroy()
         original.destroy()
