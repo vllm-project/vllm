@@ -15,9 +15,7 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputConstraint, StructuredOutputsParams,
-};
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
@@ -194,9 +192,7 @@ fn build_sampling_params(
     if let Some(d) = decoding {
         params.presence_penalty = d.presence_penalty;
         params.frequency_penalty = d.frequency_penalty;
-        if d.repetition_penalty != 0.0 {
-            params.repetition_penalty = Some(d.repetition_penalty);
-        }
+        params.repetition_penalty = d.repetition_penalty;
         params.repetition_detection = d.repetition_detection.map(|r| RepetitionDetectionParams {
             max_pattern_size: r.max_pattern_size,
             min_pattern_size: r.min_pattern_size,
@@ -328,27 +324,6 @@ fn legacy_structured_output(
         Legacy::Grammar(grammar) => Kind::Grammar(grammar.clone()),
         Legacy::JsonObject(json_object) => Kind::JsonObject(*json_object),
         Legacy::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
-    };
-    pb::StructuredOutput { kind: Some(kind) }
-}
-
-/// The inverse of [`structured_output_from_proto`]. Constraint options are
-/// not carried: the engine reads them from its own config.
-pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb::StructuredOutput {
-    use pb::structured_output::{Kind, StringChoices};
-
-    let kind = match &params.constraint {
-        StructuredOutputConstraint::Json(serde_json::Value::String(schema)) => {
-            Kind::Json(schema.clone())
-        }
-        StructuredOutputConstraint::Json(schema) => Kind::Json(schema.to_string()),
-        StructuredOutputConstraint::Regex(regex) => Kind::Regex(regex.clone()),
-        StructuredOutputConstraint::Choice(choices) => Kind::Choice(StringChoices {
-            choices: choices.clone(),
-        }),
-        StructuredOutputConstraint::Grammar(grammar) => Kind::Grammar(grammar.clone()),
-        StructuredOutputConstraint::JsonObject => Kind::JsonObject(true),
-        StructuredOutputConstraint::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
     };
     pb::StructuredOutput { kind: Some(kind) }
 }
@@ -822,6 +797,42 @@ mod tests {
         assert_eq!(
             (params.presence_penalty, params.frequency_penalty),
             (0.0, 0.5)
+        );
+    }
+
+    /// An explicit zero is not "no penalty": the HTTP path lowers it as an
+    /// explicit value and rejects it as out of range, so gRPC must too instead
+    /// of inheriting the model default.
+    #[test]
+    fn grpc_zero_repetition_penalty_is_rejected_like_http() {
+        let request = pb::GenerateRequest {
+            decoding: Some(pb::DecodingParameters {
+                repetition_penalty: Some(0.0),
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        let text = to_text_request(decoded, false, &served()).unwrap();
+        let result = vllm_text::lower_text_request(
+            text,
+            vec![1],
+            SamplingHints {
+                default_repetition_penalty: Some(1.5),
+                ..Default::default()
+            },
+            SamplingLimits {
+                max_model_len: 256,
+                max_logprobs: 20,
+                model_vocab_size: 512,
+                tokenizer_vocab_size: 512,
+            },
+            StructuredOutputBackend::Xgrammar,
+            &TestTokenizer::new(),
+        );
+        assert!(
+            result.is_err(),
+            "an explicit zero repetition_penalty must be rejected, not replaced by the default"
         );
     }
 
