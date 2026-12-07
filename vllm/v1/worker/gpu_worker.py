@@ -239,6 +239,9 @@ class Worker(WorkerBase):
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
+        # (is_draft, weight_version) of the active session's start while it
+        # has received no chunk, so repeating that start does nothing.
+        self._repeatable_weight_update_start: tuple[bool, str] | None = None
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
@@ -1712,24 +1715,31 @@ class Worker(WorkerBase):
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
 
-    def start_weight_update(self) -> None:
+    def start_weight_update(self, weight_version: str | None = None) -> None:
         """Start a new weight update session.
 
         Delegates engine-specific preparation (e.g. layerwise reload setup) to
         the configured weight transfer engine. The worker only tracks that a
         session is active.
+
+        With a weight_version, a caller can retry a start whose reply it lost:
+        repeating the start of the active session does nothing until it
+        receives a chunk. Any other versioned start while a session is active
+        ends that session, as a failed chunk would, and starts again.
         """
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update()
+            self._start_weight_update(weight_version=weight_version)
 
-    def start_draft_weight_update(self) -> None:
+    def start_draft_weight_update(self, weight_version: str | None = None) -> None:
         """Like start_weight_update, but retargets the engine at the speculative
         draft model for this session.
         """
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update(is_draft=True)
+            self._start_weight_update(is_draft=True, weight_version=weight_version)
 
-    def _start_weight_update(self, is_draft: bool = False) -> None:
+    def _start_weight_update(
+        self, is_draft: bool = False, weight_version: str | None = None
+    ) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
 
@@ -1750,10 +1760,15 @@ class Worker(WorkerBase):
             )
 
         if self._weight_update_active:
-            raise RuntimeError(
-                "start_weight_update called while a weight update is already "
-                "active. Call finish_weight_update first."
-            )
+            if weight_version is None:
+                raise RuntimeError(
+                    "start_weight_update called while a weight update is already "
+                    "active. Call finish_weight_update first."
+                )
+            if self._repeatable_weight_update_start == (is_draft, weight_version):
+                return
+            # The weights stay incomplete until a full update finishes.
+            self._end_weight_update(refresh=False)
 
         draft_model = self.get_draft_model() if is_draft else None
         try:
@@ -1784,6 +1799,8 @@ class Worker(WorkerBase):
         )
         self._weight_update_active = True
         self._weight_update_is_draft = is_draft
+        if weight_version is not None:
+            self._repeatable_weight_update_start = (is_draft, weight_version)
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
@@ -1805,6 +1822,7 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 "start_weight_update must be called before update_weights."
             )
+        self._repeatable_weight_update_start = None
 
         with set_current_vllm_config(self.vllm_config):
             try:
@@ -1824,6 +1842,7 @@ class Worker(WorkerBase):
     def _end_weight_update(self, refresh: bool) -> None:
         assert self.weight_transfer_engine is not None
         self._weight_update_active = False
+        self._repeatable_weight_update_start = None
         self._weight_update_kv_cache_loan.close()
         self.weight_transfer_engine.reset_weight_update_target()
         if self._weight_update_is_draft and (

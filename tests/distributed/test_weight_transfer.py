@@ -2323,6 +2323,11 @@ class TestTrainerClients:
         assert isinstance(init_req, WeightTransferInitRequest)
         assert init_req.init_info == {"master_addr": "x"}
 
+        client.start_weight_update()
+        handle.start_weight_update.remote.assert_called_once_with()
+        client.start_weight_update("step-42")
+        handle.start_weight_update.remote.assert_called_with("step-42")
+
         client.update_weights({"names": ["w"]})
         (update_req,), _ = handle.update_weights.remote.call_args
         assert isinstance(update_req, WeightTransferUpdateRequest)
@@ -2370,6 +2375,11 @@ class TestTrainerClients:
 
         monkeypatch.setattr(HTTPVLLMWeightSyncClient, "_post", fake_post)
         client = HTTPVLLMWeightSyncClient("http://localhost:8000")
+        client.start_weight_update()
+        assert captured == {"path": "start_weight_update", "json": None}
+        client.start_weight_update("step-42")
+        assert captured["json"] == {"weight_version": "step-42"}
+
         update_info = {"names": ["w"], "dtype_names": ["float32"], "shapes": [[4]]}
         client.update_weights(update_info)
         assert captured["json"]["update_info"] == update_info
@@ -3534,6 +3544,7 @@ def mx_worker(mx_client, monkeypatch):
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
+    worker._repeatable_weight_update_start = None
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = MagicMock(extensible_kv_cache=None)

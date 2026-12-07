@@ -3299,7 +3299,7 @@ async fn readiness_follows_engine_answers_around_weight_update() {
         connect_readiness_engine(b"engine-readiness-weights", false).await;
     let mut readiness = client.subscribe_readiness();
 
-    client.start_weight_update().await.unwrap();
+    client.start_weight_update(None).await.unwrap();
     assert!(!*readiness.borrow());
     client.finish_weight_update(None).await.unwrap();
     wait_until_ready(&mut readiness).await;

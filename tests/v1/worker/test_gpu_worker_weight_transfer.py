@@ -27,6 +27,7 @@ class _RecordingEngine:
         self.raise_on_update = raise_on_update
         self.raise_on_finish = raise_on_finish
         self.started = False
+        self.start_count = 0
         self.finished = False
         self.closed = False
         self.reset_count = 0
@@ -40,6 +41,7 @@ class _RecordingEngine:
     def start_weight_update(self) -> None:
         self._record_config()
         self.started = True
+        self.start_count += 1
 
     def update_weights(self, update_info: dict) -> None:
         self._record_config()
@@ -85,6 +87,7 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
+    worker._repeatable_weight_update_start = None
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -272,11 +275,54 @@ def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
     assert Worker.has_incomplete_weight_update(worker)
 
 
-def test_double_start_raises():
+@pytest.mark.parametrize("first_version", [None, "step-1"])
+def test_double_start_raises(first_version):
     worker = _make_worker(_RecordingEngine())
-    Worker.start_weight_update(worker)
+    Worker.start_weight_update(worker, weight_version=first_version)
     with pytest.raises(RuntimeError, match="already"):
         Worker.start_weight_update(worker)
+
+
+@pytest.mark.parametrize(
+    ("received_chunk", "version"), [(True, "step-1"), (False, "step-2")]
+)
+def test_another_versioned_start_restarts_the_update(received_chunk, version):
+    """A versioned start that does not repeat the active session's start ends
+    that session, as a failed chunk would, and starts again."""
+    engine = _RecordingEngine()
+    worker = _make_worker(engine)
+    Worker.start_weight_update(worker, weight_version="step-1")
+    if received_chunk:
+        Worker.update_weights(worker, {"names": ["w"]})
+
+    Worker.start_weight_update(worker, weight_version=version)
+    assert engine.start_count == 2
+    assert engine.reset_count == 1
+    assert worker._weight_update_active is True
+    assert Worker.has_incomplete_weight_update(worker)
+
+    # the new session's start can be repeated in turn
+    Worker.start_weight_update(worker, weight_version=version)
+    assert engine.start_count == 2
+    Worker.update_weights(worker, {"names": ["w"]})
+    Worker.finish_weight_update(worker)
+    assert not Worker.has_incomplete_weight_update(worker)
+
+
+def test_draft_start_restarts_a_target_update_of_its_version(monkeypatch):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+
+    Worker.start_weight_update(worker, weight_version="step-1")
+    Worker.start_draft_weight_update(worker, weight_version="step-1")
+    assert engine.start_count == 2
+    assert worker._weight_update_is_draft is True
+    Worker.finish_weight_update(worker)
+
+    # the target update ended unfinished
+    assert Worker.has_incomplete_weight_update(worker)
 
 
 def test_update_without_start_raises():

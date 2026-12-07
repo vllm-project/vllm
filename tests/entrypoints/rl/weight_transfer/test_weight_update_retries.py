@@ -1,11 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Finishing a weight update across data parallel engines."""
+"""Retrying the start and finish of a weight update."""
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from vllm.entrypoints.rl.online.api_router import router
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.core_client import DPLBAsyncMPClient
+
+
+def test_start_routes_pass_the_version_to_the_engine():
+    calls: list[tuple[str, str | None]] = []
+
+    class Engine:
+        async def start_weight_update(self, weight_version=None):
+            calls.append(("start", weight_version))
+
+        async def start_draft_weight_update(self, weight_version=None):
+            calls.append(("start_draft", weight_version))
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = Engine()
+    http = TestClient(app)
+
+    for path, body in [
+        ("/start_weight_update", None),
+        ("/start_weight_update", {"weight_version": "step-1"}),
+        ("/start_draft_weight_update", {"weight_version": "step-1"}),
+    ]:
+        assert http.post(path, json=body).status_code == 200
+    assert calls == [
+        ("start", None),
+        ("start", "step-1"),
+        ("start_draft", "step-1"),
+    ]
 
 
 def test_engine_core_commits_the_version_only_when_asked(monkeypatch):

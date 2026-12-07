@@ -162,10 +162,10 @@ message IsSleepingResponse { bool sleeping = 1; }
 message InitWeightTransferEngineRequest { bytes init_info_json = 1; }
 message InitWeightTransferEngineResponse {}
 
-message StartWeightUpdateRequest {}
+message StartWeightUpdateRequest { optional string weight_version = 1; }
 message StartWeightUpdateResponse {}
 
-message StartDraftWeightUpdateRequest {}
+message StartDraftWeightUpdateRequest { optional string weight_version = 1; }
 message StartDraftWeightUpdateResponse {}
 
 message UpdateWeightsRequest { bytes update_info_json = 1; }
