@@ -12,7 +12,6 @@ from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
-from itertools import islice
 from multiprocessing.queues import Queue
 from threading import Thread
 from typing import Any, TypeAlias, TypeVar
@@ -35,7 +34,6 @@ from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
-from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.async_utils import in_loop
 from vllm.utils.network_utils import (
     close_sockets,
@@ -59,6 +57,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
+from vllm.v1.engine.dplb_prefill_tokens import PrefillTokenDPLB
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
@@ -1818,14 +1817,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
         # Exact per-engine count of this client's unfinished requests.
         self.engine_inflight: Counter[EngineIdentity] = Counter()
-        # Per-engine {req_id: prompt_tokens} and optimistic-update tracking for
-        # `data_parallel_lb_mode="prefill_tokens"`.
-        self.engine_inflight_tokens: dict[EngineIdentity, dict[str, int]] = defaultdict(
-            dict
+        self._prefill_token_lb: PrefillTokenDPLB | None = (
+            PrefillTokenDPLB(client_count)
+            if vllm_config.parallel_config.data_parallel_lb_mode == "prefill_tokens"
+            else None
         )
-        self._optimistic_lb_entries: dict[
-            EngineIdentity, tuple[list[int | float], set[str]]
-        ] = {}
 
         super().__init__(
             vllm_config,
@@ -1855,26 +1851,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             # This is for streaming-input session affinity.
             return engine
 
-        use_prefill_tokens = (
-            getattr(
-                getattr(getattr(self, "vllm_config", None), "parallel_config", None),
-                "data_parallel_lb_mode",
-                "req_count",
-            )
-            == "prefill_tokens"
-        )
-        prompt_tokens = (
-            length_from_prompt_token_ids_or_embeds(
-                request.prompt_token_ids, request.prompt_embeds
-            )
-            if use_prefill_tokens
-            and (
-                request.prompt_token_ids is not None
-                or request.prompt_embeds is not None
-            )
-            else 0
-        )
-
         # Engines are in rank order.
         if (eng_index := request.data_parallel_rank) is None and (
             eng_index := get_late_interaction_engine_index(
@@ -1884,91 +1860,44 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             current_counts = self.lb_engines
             # TODO use P2C alg for larger DP sizes
             num_engines = len(current_counts)
-            min_score: tuple[float, float] = (float(sys.maxsize), float(sys.maxsize))
-            eng_index = 0
-            inflight_tokens = (
-                getattr(self, "engine_inflight_tokens", None)
-                if use_prefill_tokens
-                else None
-            )
-            opt_entries = (
-                getattr(self, "_optimistic_lb_entries", None)
-                if use_prefill_tokens
-                else None
-            )
-            for i in range(num_engines):
-                # Start from client_index to help with balancing when engines
-                # are empty.
-                idx = (self.eng_start_index + i) % num_engines
-                entry = current_counts[idx]
-                waiting, running, kv_cache_usage = entry[0], entry[1], entry[2]
-                # Estimate engine load as the greater of the coordinator's
-                # latest (waiting + running) snapshot and this client's own
-                # in-flight count (scaled by the number of clients). The
-                # in-flight floor is exact and can't be erased by a snapshot
-                # rebind, so a burst spreads round-robin even when snapshots
-                # race with routing decisions; the snapshot raises the score
-                # when other clients or stale requests load the engine.
-                eng = self.core_engines[idx]
-                inflight = self.engine_inflight[eng]
-                score: float = max(self.client_count * inflight, waiting + running)
-                if waiting:
-                    # Waiting requests are penalized in proportion to KV cache
-                    # pressure: a queue on a KV-bound engine drains slowly, so
-                    # new requests should strongly prefer other engines. With
-                    # low KV usage the queue is transient (e.g. mid-burst) and
-                    # the penalty stays off, preserving exact round-robin.
-                    # Ramps from 0 at <=50% usage to 3x waiting at 100%.
-                    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
-                tok_score = 0.0
-                if use_prefill_tokens:
-                    uncomputed = entry[3] if len(entry) >= 4 else 0
-                    missing = max(0, inflight - int(waiting + running))
-                    if (
-                        missing > 0
-                        and inflight_tokens is not None
-                        and (eng_toks := inflight_tokens.get(eng))
-                    ):
-                        opt_rec = opt_entries.get(eng) if opt_entries else None
-                        opt_ids = (
-                            opt_rec[1]
-                            if opt_rec is not None and opt_rec[0] is entry
-                            else ()
-                        )
-                        uncomputed += sum(
-                            islice(
-                                (
-                                    toks
-                                    for rid, toks in reversed(eng_toks.items())
-                                    if rid not in opt_ids
-                                ),
-                                missing,
-                            )
-                        )
-                    tok_score = float(uncomputed)
-                    if waiting and tok_score > 0:
-                        tok_score += tok_score * 6.0 * max(0.0, kv_cache_usage - 0.5)
-                if (tok_score, score) < min_score:
-                    min_score = (tok_score, score)
-                    eng_index = idx
-            # Increment local waiting count for better balancing between stats
-            # updates from the coordinator (which happen every 100ms).
-            if use_prefill_tokens:
-                chosen_entry = current_counts[eng_index]
-                chosen_entry[0] += 1
-                if len(chosen_entry) >= 4:
-                    chosen_entry[3] += prompt_tokens
-                else:
-                    chosen_entry.append(prompt_tokens)
-                if opt_entries is None:
-                    opt_entries = self._optimistic_lb_entries = {}
-                chosen_eng = self.core_engines[eng_index]
-                opt_rec = opt_entries.get(chosen_eng)
-                if opt_rec is not None and opt_rec[0] is chosen_entry:
-                    opt_rec[1].add(request.request_id)
-                else:
-                    opt_entries[chosen_eng] = (chosen_entry, {request.request_id})
+            if self._prefill_token_lb is not None:
+                eng_index = self._prefill_token_lb.select_engine_index(
+                    current_counts,
+                    self.core_engines,
+                    self.engine_inflight,
+                    self.eng_start_index,
+                    request,
+                )
             else:
+                min_score: float = sys.maxsize
+                eng_index = 0
+                for i in range(num_engines):
+                    # Start from client_index to help with balancing when engines
+                    # are empty.
+                    idx = (self.eng_start_index + i) % num_engines
+                    waiting, running, kv_cache_usage = current_counts[idx][:3]
+                    # Estimate engine load as the greater of the coordinator's
+                    # latest (waiting + running) snapshot and this client's own
+                    # in-flight count (scaled by the number of clients). The
+                    # in-flight floor is exact and can't be erased by a snapshot
+                    # rebind, so a burst spreads round-robin even when snapshots
+                    # race with routing decisions; the snapshot raises the score
+                    # when other clients or stale requests load the engine.
+                    inflight = self.engine_inflight[self.core_engines[idx]]
+                    score: float = max(self.client_count * inflight, waiting + running)
+                    if waiting:
+                        # Waiting requests are penalized in proportion to KV cache
+                        # pressure: a queue on a KV-bound engine drains slowly, so
+                        # new requests should strongly prefer other engines. With
+                        # low KV usage the queue is transient (e.g. mid-burst) and
+                        # the penalty stays off, preserving exact round-robin.
+                        # Ramps from 0 at <=50% usage to 3x waiting at 100%.
+                        score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
+                    if score < min_score:
+                        min_score = score
+                        eng_index = idx
+                # Increment local waiting count for better balancing between stats
+                # updates from the coordinator (which happen every 100ms).
                 current_counts[eng_index][0] += self.client_count
             # Rotate the scan start so that ties (equal scores, e.g. right
             # after a coordinator stats reset when engines look equally loaded)
@@ -1981,12 +1910,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine
         self.engine_inflight[chosen_engine] += 1
-        if use_prefill_tokens:
-            if not hasattr(self, "engine_inflight_tokens"):
-                self.engine_inflight_tokens = defaultdict(dict)
-            self.engine_inflight_tokens[chosen_engine][request.request_id] = (
-                prompt_tokens
-            )
+        if self._prefill_token_lb is not None:
+            self._prefill_token_lb.on_request_dispatched(chosen_engine, request)
         return chosen_engine
 
     async def call_utility_async(self, method: str, *args) -> Any:
@@ -2013,12 +1938,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self: "DPLBAsyncMPClient", outputs: EngineCoreOutputs
     ):
         if outputs.finished_requests and self.reqs_in_flight:
-            inflight_tokens = getattr(self, "engine_inflight_tokens", None)
             for req_id in outputs.finished_requests:
                 if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
                     self.engine_inflight[engine] -= 1
-                    if inflight_tokens is not None:
-                        inflight_tokens[engine].pop(req_id, None)
+                    if self._prefill_token_lb is not None:
+                        self._prefill_token_lb.on_request_finished(engine, req_id)
 
     @staticmethod
     async def eep_process_engine_core_notification(
@@ -2314,6 +2238,10 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         # NOTE(yongji): Immediately stop sending requests to the removing engines.
         self.core_engines = old_core_engines[:new_data_parallel_size]
         self.lb_engines = self.lb_engines[:new_data_parallel_size]
+        if self._prefill_token_lb is not None:
+            self._prefill_token_lb.on_engines_removed(
+                old_core_engines[new_data_parallel_size:]
+            )
         # Pending coordinator snapshots must use the surviving ranks too.
         self.engine_ranks_managed = self.engine_ranks_managed[:new_data_parallel_size]
         for rank in range(new_data_parallel_size, cur_data_parallel_size):
