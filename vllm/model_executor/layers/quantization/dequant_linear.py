@@ -68,12 +68,23 @@ class DequantLinearMethod(LinearMethodBase):
         if layer.weight.dtype == torch.float8_e4m3fn and not is_weights_pre_processed():
             # into the loaded storage (allocated BF16-sized): one allocation
             layer.weight.data = _in_own_storage(
-                layer.weight, _dequantize(layer), whole_storage=True
+                layer.weight, self._dequantize(layer), whole_storage=True
             )
         for name, _ in layer.named_parameters(recurse=False):
             if name not in ("weight", "bias"):
                 retire_parameter(layer, name)
         self.bf16_method.process_weights_after_loading(layer)
+
+    def _dequantize(self, layer: torch.nn.Module) -> torch.Tensor:
+        """The checkpoint's method dequantizes its own scale layout when it
+        can (e.g. ModelOpt's FP8_PB_WO blocks); otherwise the scale is read as
+        per-tensor, per-channel, block or MX."""
+        try:
+            weight = self.base.dequantize_weight(layer)
+        except NotImplementedError:
+            return _dequantize(layer)
+        assert isinstance(weight, torch.Tensor)  # a linear layer's weight
+        return weight.to(layer.params_dtype)
 
     def apply(
         self,
