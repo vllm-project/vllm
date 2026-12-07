@@ -17,16 +17,21 @@ from ...models.utils import build_model_context
 
 
 @pytest.mark.parametrize(
-    ("rows", "extra"),
+    ("rows", "extra", "valid"),
     [
-        ((4, 4), {}),
-        ((5, 3), {}),
-        ((4, 3), {}),
+        pytest.param((4, 4), {}, True, id="valid"),
+        pytest.param((4, 4), {"unused": torch.zeros(1)}, True, id="valid-unknown-key"),
+        pytest.param((5, 3), {}, False, id="shifted"),
+        pytest.param((4, 3), {}, False, id="short-total"),
+        pytest.param((4, 5), {}, False, id="long-total"),
+        pytest.param((3,), {}, False, id="single-short"),
         # A key the model does not know must not disable the check.
-        ((5, 3), {"unused": torch.zeros(1)}),
+        pytest.param(
+            (5, 3), {"unused": torch.zeros(1)}, False, id="shifted-unknown-key"
+        ),
     ],
 )
-def test_get_embeds_data_checks_rows_per_item(rows, extra):
+def test_get_embeds_data_checks_rows_per_item(rows, extra, valid):
     """Each item's rows must match its metadata, even if the total matches."""
     ctx = build_model_context(
         "Qwen/Qwen2-VL-2B-Instruct", limit_mm_per_prompt={"image": 2}
@@ -42,9 +47,9 @@ def test_get_embeds_data_checks_rows_per_item(rows, extra):
         }
         for num_rows in rows
     ]
-    if rows == (4, 4):
+    if valid:
         merged = _get_embeds_data("image", items, processor)
-        assert merged["image_embeds"].shape == (8, hidden_size)
+        assert merged["image_embeds"].shape == (sum(rows), hidden_size)
     else:
         with pytest.raises(VLLMValidationError, match="image_embeds"):
             _get_embeds_data("image", items, processor)
