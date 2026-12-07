@@ -872,10 +872,10 @@ class SdsaPrefillPlan:
         that holds queries is, in order, a batch b of FA4: its queries start at
         batch_starts[b], its union of the rows' keys is unions[b] (core cache
         slots, carved from `out`; size in valid_counts[b]), and each query's
-        row of the plan's mask marks which keys of that union it selected
-        (group_union_masks). The plan keeps the mask buffer of the layer that
-        planned the step. Every layer writes its rows to that buffer, also an
-        MTP head with buffers of its own, because every core reads them there.
+        mask row marks which keys of that union the query selected
+        (group_union_masks). Every core reads the mask rows from the plan's
+        buffer, so every layer writes them there, also an MTP head, which has
+        buffers of its own.
         Group g is batch group_batches[g], -1 if it holds no queries. The
         per-token cores take no masks: a token's union is its Top-K keys'
         slots (key positions if keep_positions), in Top-K order, -1 last.
