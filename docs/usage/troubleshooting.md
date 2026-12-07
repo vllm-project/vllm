@@ -56,6 +56,7 @@ For the full module tree instead, set `VLLM_LOG_MODEL_INSPECTION=1` or call `LLM
 If other strategies don't solve the problem, it's likely that the vLLM instance is stuck somewhere. You can use the following environment variables to help debug the issue:
 
 - `export VLLM_LOGGING_LEVEL=DEBUG` to turn on more logging.
+- `export VLLM_DEBUG_LOG_API_SERVER_RESPONSE=true` to log HTTP response bodies for debugging. SSE chunks are sent as they become available. Chat and completion streams log a text preview when they reach `[DONE]`. An SSE line longer than 64 KiB disables logging for that stream while the response continues. Response logs may contain sensitive data.
 - `export VLLM_LOG_STATS_INTERVAL=1.` to get log statistics more frequently for tracking running queue, waiting queue and cache hit states.
 - `export CUDA_LAUNCH_BLOCKING=1` to identify which CUDA kernel is causing the problem.
 - `export NCCL_DEBUG=TRACE` to turn on more logging for NCCL.
