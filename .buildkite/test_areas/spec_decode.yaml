@@ -19,6 +19,7 @@ steps:
     - vllm/models/hy_v4/common/
     - vllm/models/hy_v4_flash/
     - vllm/models/qwen4_exp/
+    - vllm/models/nemotron_h/
     - vllm/platforms/
     - vllm/sampling_params.py
     - vllm/transformers_utils/
@@ -301,7 +302,7 @@ steps:
   optional: true
   source_file_dependencies:
     - vllm/model_executor/layers/hierarchical_lm_head.py
-    - vllm/model_executor/models/nemotron_h_mtp.py
+    - vllm/models/nemotron_h/
     - vllm/model_executor/models/gemma4_mtp.py
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
@@ -611,6 +612,31 @@ steps:
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/kernels/linear/
       - vllm/platforms/rocm.py
+
+- label: ":nvidia: (B200) SoloSpec Nemotron-H"
+  key: spec-decode-solospec-nemotron-h-b200
+  timeout_in_minutes: 30
+  device: b200-k8s
+  source_file_dependencies:
+    - vllm/models/nemotron_h/
+    - vllm/v1/worker/gpu/spec_decode/solospec/
+    - vllm/v1/worker/gpu/spec_decode/speculator.py
+    - vllm/model_executor/models/nano_nemotron_vl.py
+    - vllm/v1/attention/backends/flashinfer.py
+    - vllm/model_executor/layers/mamba/
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/v1/attention/backends/mamba_attn.py
+    - vllm/v1/worker/gpu/spec_decode/speculator_config.py
+    - tests/models/nemotron_h/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/nemotron_h/test_solospec_attention.py
+      tests/models/nemotron_h/test_solospec_draft.py
+      tests/models/nemotron_h/test_solospec_fused_kernels.py
+      tests/models/nemotron_h/test_solospec_mamba.py
+      tests/models/nemotron_h/test_solospec_moe.py
 
 - label: ":nvidia: (H100) [Nightly] Spec Decode AL XPress"
   key: spec-decode-xpress-nightly

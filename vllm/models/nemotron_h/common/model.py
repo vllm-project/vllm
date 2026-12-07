@@ -20,6 +20,7 @@
 
 from collections.abc import Iterable, Mapping
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -30,6 +31,7 @@ from vllm.config import (
     CacheConfig,
     ModelConfig,
     VllmConfig,
+    get_current_vllm_config,
 )
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
@@ -90,6 +92,32 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.sequence import IntermediateTensors
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.solospec.config import SoloSpecSettings
+    from vllm.v1.worker.gpu.spec_decode.solospec.interface import SoloSpecDraft
+
+
+def _uses_solospec(vllm_config: VllmConfig) -> bool:
+    """Whether the SoloSpec speculator drafts with this model. Its Mamba
+    mixers and attention layers are then built for the draft pass too."""
+    speculative_config = vllm_config.speculative_config
+    return speculative_config is not None and speculative_config.method == "solospec"
+
+
+def _uses_shared_draft_routing(vllm_config: VllmConfig) -> bool:
+    """Whether the SoloSpec draft pass gives each draft block of a MoE layer
+    one set of experts. Its MoE layers then use a kernel that takes the
+    selected experts."""
+    if not _uses_solospec(vllm_config):
+        return False
+    from vllm.v1.worker.gpu.spec_decode.solospec.config import (
+        SoloSpecSpeculatorConfig,
+    )
+
+    config = vllm_config.speculative_config.speculator_config  # type: ignore[union-attr]
+    assert isinstance(config, SoloSpecSpeculatorConfig)
+    return config.settings.moe_routing == "shared"
 
 
 class NemotronHMLP(nn.Module):
@@ -229,6 +257,21 @@ class NemotronHMoE(nn.Module):
             self.fc1_latent_proj = None
             self.fc2_latent_proj = None
 
+        router = None
+        if _uses_shared_draft_routing(get_current_vllm_config()):
+            from .solospec_moe import SoloSpecGroupedTopKRouter
+
+            # The router that FusedMoEFactory builds here, for an expert
+            # kernel that takes the selected experts.
+            router = SoloSpecGroupedTopKRouter(
+                top_k=config.num_experts_per_tok,
+                global_num_experts=config.n_routed_experts,
+                num_expert_group=config.n_group,
+                topk_group=config.topk_group,
+                renormalize=config.norm_topk_prob,
+                scoring_func="sigmoid",
+                e_score_correction_bias=self.gate.e_score_correction_bias,
+            )
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             num_experts=config.n_routed_experts,
@@ -253,6 +296,7 @@ class NemotronHMoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             routed_scale_mode=RoutedScaleMode.OUTPUT,
             router_logits_dtype=self.gate.out_dtype,
+            router=router,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -390,7 +434,12 @@ class NemotronHMambaDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.mixer = MambaMixer2(
+        mixer_cls = MambaMixer2
+        if _uses_solospec(get_current_vllm_config()):
+            from .solospec_mamba import SoloSpecMambaMixer2
+
+            mixer_cls = SoloSpecMambaMixer2
+        self.mixer = mixer_cls(
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
             conv_kernel_size=config.conv_kernel,
@@ -480,6 +529,11 @@ class NemotronHAttention(nn.Module):
         # Get per-layer sliding window from config (for heterogeneous models)
         sliding_window = getattr(config, "sliding_window", None)
 
+        attn_backend = None
+        if _uses_solospec(get_current_vllm_config()):
+            from ..nvidia.solospec_attention import SoloSpecFlashInferBackend
+
+            attn_backend = SoloSpecFlashInferBackend
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -489,6 +543,7 @@ class NemotronHAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             per_layer_sliding_window=sliding_window,
+            attn_backend=attn_backend,
         )
 
     def forward(
@@ -829,6 +884,31 @@ class NemotronHForCausalLM(
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
 
+    @staticmethod
+    def _solospec_model_state_cls() -> type:
+        """The model state that hosts the SoloSpec carry. It is this model's
+        `get_model_state_cls` only with SoloSpec (see `__init__`)."""
+        from .model_state import NemotronHModelState
+
+        return NemotronHModelState
+
+    def refresh_derived_weights(self) -> None:
+        """Re-derives in place the SoloSpec draft pass's copies of this
+        model's weights after they are replaced. The model runner calls this
+        on its draft model, which for SoloSpec is the target itself."""
+        if _uses_solospec(self.vllm_config):
+            from .solospec_moe import refresh_draft_moe
+
+            refresh_draft_moe(self.vllm_config)
+
+    def build_solospec_draft(
+        self, adapter_dir: str, settings: "SoloSpecSettings"
+    ) -> "SoloSpecDraft":
+        """The SoloSpec draft pass of this model (`SupportsSoloSpec`)."""
+        from .solospec import NemotronHSoloSpecDraft
+
+        return NemotronHSoloSpecDraft(self, adapter_dir, settings)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         config = vllm_config.model_config.hf_config
         self.vllm_config = vllm_config
@@ -841,6 +921,10 @@ class NemotronHForCausalLM(
         super().__init__()
         self.config = config
         self.scheduler_config = scheduler_config
+        if _uses_solospec(vllm_config):
+            # Only with SoloSpec: without the hook, every model runner (the
+            # CPU one too) picks its own Mamba-hybrid model state.
+            self.get_model_state_cls = self._solospec_model_state_cls
         self.model = NemotronHModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )

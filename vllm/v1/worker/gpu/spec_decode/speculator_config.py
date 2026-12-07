@@ -138,6 +138,12 @@ class SpeculatorConfig:
         return False
 
     @property
+    def replayssm_draft_state_blocks(self) -> int:
+        """Mamba state blocks that each request reserves for the draft pass
+        when the target runs ReplaySSM, which itself reserves none."""
+        return 0
+
+    @property
     def num_lookahead_tokens(self) -> int:
         """See `VllmConfig.num_lookahead_tokens`."""
         return 0
@@ -377,6 +383,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+    "solospec": _builtin("solospec.config", "SoloSpecSpeculatorConfig"),
 }
 
 # Combined checkpoints need a model-specific transform before the draft's

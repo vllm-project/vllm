@@ -119,9 +119,13 @@ class MambaBase(AttentionLayerBase):
 def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     """State blocks each request reserves for draft tokens."""
     # ReplaySSM verifies the whole window off one checkpoint, so it never
-    # writes the baseline's per-draft-token state slots.
+    # writes the baseline's per-draft-token state slots. A speculator can
+    # reserve slots for its draft pass.
     if vllm_config.cache_config.use_replayssm:
-        return 0
+        speculative_config = vllm_config.speculative_config
+        if speculative_config is None:
+            return 0
+        return speculative_config.speculator_config.replayssm_draft_state_blocks
     return vllm_config.num_speculative_tokens
 
 

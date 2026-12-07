@@ -12,7 +12,7 @@ import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from io import BytesIO
-from typing import Annotated, Literal, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -42,7 +42,6 @@ from vllm.model_executor.models.interfaces import (
     SupportsReplaySSM,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
-from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
 from vllm.model_executor.models.parakeet import ParakeetExtractor, ProjectedParakeet
 from vllm.model_executor.models.radio import (
     RadioModel,
@@ -54,6 +53,7 @@ from vllm.model_executor.models.utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
+from vllm.models.nemotron_h import NemotronHForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     AudioItem,
@@ -107,6 +107,10 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .utils import _merge_multimodal_embeddings
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.solospec.config import SoloSpecSettings
+    from vllm.v1.worker.gpu.spec_decode.solospec.interface import SoloSpecDraft
 
 logger = init_logger(__name__)
 
@@ -999,6 +1003,9 @@ class NemotronH_Nano_VL_V2(
                 hf_config=config.text_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+        # The language model's own model state, which hosts speculator add-ons
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
         llm_dtype = self.language_model.config.dtype
         assert isinstance(llm_dtype, torch.dtype)
         self.llm_dtype = llm_dtype
@@ -1678,6 +1685,19 @@ class NemotronH_Nano_VL_V2(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
+
+    def refresh_derived_weights(self) -> None:
+        """The language model's: the SoloSpec draft pass's copies of its
+        weights follow a weight reload."""
+        if refresh := getattr(self.language_model, "refresh_derived_weights", None):
+            refresh()
+
+    def build_solospec_draft(
+        self, adapter_dir: str, settings: "SoloSpecSettings"
+    ) -> "SoloSpecDraft":
+        """The SoloSpec draft pass of the language model (`SupportsSoloSpec`).
+        Its draft blocks are text tokens only."""
+        return self.language_model.build_solospec_draft(adapter_dir, settings)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         mm_config = self.model_config.multimodal_config
