@@ -86,6 +86,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     _filter_by_activation,
     _runs_activation,
     make_mxfp4_moe_kernel,
+    select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
     _BACKEND_NAME_MAP,
@@ -1176,6 +1177,45 @@ def test_aiter_activation_matching_uses_the_layer_layout(
             assert (backend in selected) is (matches or fallback)
     finally:
         rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.skipif(
+    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
+)
+@pytest.mark.parametrize(
+    "model_type, expected",
+    [
+        pytest.param(
+            "qwen3_moe", Mxfp4MoeBackend.AITER_MXFP4_MXFP8, id="model-defaults-mxfp8"
+        ),
+        pytest.param("gpt_oss", Mxfp4MoeBackend.AITER_MXFP4_BF16, id="gpt-oss-policy"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_unrequested_activation_keeps_the_model_default_backend(
+    model_type, expected, default_vllm_config, monkeypatch
+) -> None:
+    """Without an activation request, a model that defaults to MXFP8 keeps the
+    fixed-MXFP8 backend, while gpt-oss keeps AITER's token-count policy (no
+    `quant_dtype_a`) on `AITER_MXFP4_BF16`."""
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config.quantization_config = quant_config_args()
+    monkeypatch.setattr(
+        default_vllm_config.model_config.hf_config, "model_type", model_type
+    )
+    gpt_oss = model_type == "gpt_oss"
+    config = make_dummy_moe_config(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=_SWIGLUOAI if gpt_oss else _SILU,
+    )
+    assert select_mxfp4_moe_backend(config)[0] is expected
+    assert aiter_mxfp4_q_dtype_a(config) is (None if gpt_oss else _FP8)
 
 
 def test_hpc_clamp_rejected_during_backend_selection():

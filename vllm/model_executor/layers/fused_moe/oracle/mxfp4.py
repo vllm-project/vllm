@@ -784,12 +784,18 @@ def _filter_by_activation(
         return matching + [b for b in bf16 if b not in matching]
     if explicit_null:
         return bf16
-    # No request: keep the list as-is, so the priority order can prefer the
-    # model's default (e.g. the fixed-MXFP8 backend) over AITER's own policy.
-    # BF16 variants still win over the explicit non-BF16 picks (the `_afp8`
-    # aliases) so they land first, and the list is kept whole otherwise.
-    key_bf16 = [b for b in backends if _backend_activation_key(b) is None]
-    return key_bf16 if key_bf16 else backends
+    # No request: the model picks its default activation, so keep the BF16
+    # variants and the fixed-MXFP8 one (`AiterMxfp4Experts._uses_fixed_mxfp8`
+    # decides which of the two the model defaults to; gpt-oss keeps AITER's own
+    # policy). Variants that always quantize activations to something else
+    # (A4W4, W4A8) are dropped, unless the list has nothing else.
+    default_variants = [
+        b
+        for b in backends
+        if _backend_activation_key(b) is None
+        or b == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
+    ]
+    return default_variants if default_variants else backends
 
 
 def _get_requested_backends(
