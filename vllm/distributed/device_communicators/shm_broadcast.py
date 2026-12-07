@@ -856,6 +856,7 @@ class MessageQueue:
     def acquire_write(self, timeout: float | None = None):
         assert self._is_writer, "Only writers can acquire write"
         if self._event_queue is not None:
+            assert self.buffer is not None
             index = self._event_acquire(timeout, True)
             commit = False
             try:
@@ -1074,6 +1075,7 @@ class MessageQueue:
     ):
         assert self._is_local_reader, "Only readers can acquire read"
         if self._event_queue is not None:
+            assert self.buffer is not None
             index = self._event_acquire(timeout, not indefinite)
             try:
                 with self.buffer.get_data(index) as buf:
@@ -1149,6 +1151,7 @@ class MessageQueue:
             pickler.dump(obj)
             all_buffers[0] = bio.getvalue()
         if self.n_local_reader > 0:
+            assert self.buffer is not None
             overflow = total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes
             if self._event_queue is not None:
                 # acquire_write()'s steps, without its generator
@@ -1185,6 +1188,7 @@ class MessageQueue:
             if not self._pending_overflow:
                 if self._event_queue is not None:
                     # acquire_read()'s steps, without its generator
+                    assert self.buffer is not None
                     index = self._event_acquire(timeout, not indefinite)
                     try:
                         with self.buffer.get_data(index) as buf:
