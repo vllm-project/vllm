@@ -1402,6 +1402,66 @@ async def test_streaming_reasoning_usage_lifecycle_edges(
 
 
 @pytest.mark.asyncio
+async def test_ernie45_streamed_response_end_not_leaked():
+    """A multi-token delta (spec decode, stream_interval > 1) that carries
+    </think> through </response> must not stream </response> as content."""
+    model_config = MockModelConfig()
+    model_config.model = model_config.tokenizer = "baidu/ERNIE-4.5-21B-A3B-Thinking"
+    engine = _build_mock_engine()
+    engine.model_config = model_config
+    engine.renderer = _build_renderer(model_config)
+    serving = _build_serving_chat(engine, reasoning_parser="ernie45")
+    tokenizer = engine.renderer.tokenizer
+
+    texts = ("abc\n", "</think>\n\n<response>\ndef\n</response>\n")
+    outputs = [
+        RequestOutput(
+            request_id="test-id",
+            prompt="Test",
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text=text,
+                    token_ids=tokenizer.encode(text, add_special_tokens=False),
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop" if finished else None,
+                )
+            ],
+            finished=finished,
+        )
+        for text, finished in zip(texts, (False, True))
+    ]
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test"}],
+        stream=True,
+    )
+    reasoning = content = ""
+    async for line in serving.chat_completion_stream_generator(
+        request,
+        _stream_request_outputs(*outputs),
+        "chatcmpl-test-id",
+        MODEL_NAME,
+        conversation=[{"role": "user", "content": "Test"}],
+        tokenizer=tokenizer,
+        request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+    ):
+        payload = line.removeprefix("data: ").strip()
+        if payload == "[DONE]":
+            continue
+        for choice in json.loads(payload)["choices"]:
+            reasoning += choice["delta"].get("reasoning") or ""
+            content += choice["delta"].get("content") or ""
+
+    assert reasoning == "abc\n"
+    assert content == "\ndef\n"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("include_reasoning", "expected_tokens"),
     [(True, ["<tool_call>", "answer"]), (False, [])],
