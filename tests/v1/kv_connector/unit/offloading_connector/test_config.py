@@ -23,7 +23,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+from vllm.v1.core.kv_cache_planning import (
+    get_worker_kv_cache_configs,
+    kv_cache_groups_tp_replicas,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     HiSparseResidentManager,
@@ -440,7 +443,7 @@ def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
     )
 
     largest = max(stage_layers) * spec.page_size_bytes
-    worker_configs = scheduler_config.for_workers(layers, [[], []])
+    worker_configs = get_worker_kv_cache_configs(scheduler_config, layers, [[], []])
     for kv_cache_config in (scheduler_config, *worker_configs):
         offloading_config = build_offloading_config(config, kv_cache_config)
         assert offloading_config.worker_kv_bytes_per_block == largest

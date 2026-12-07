@@ -99,6 +99,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     maybe_convert_block_hash,
+    resolve_dcp_kv_block_size,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.kv_cache_interface import (
@@ -1898,15 +1899,13 @@ class MooncakeStoreWorker:
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         model_config = vllm_config.model_config
         stage_groups = self._kv_cache_config.stage_groups(
-            self._kv_cache_config.pipeline_stages[pp_rank]
+            self._kv_cache_config.pipeline_stages[pp_rank].layers
         )
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         groups = [
-            replace(stage_groups[group_id], block_size=group.block_size)
-            for group_id, group in zip(
-                self._kv_cache_config.prefix_cacheable_group_ids,
-                self._kv_cache_groups,
-                strict=True,
-            )
+            replace(group, block_size=resolve_dcp_kv_block_size(group, dcp_size))
+            for group_id, group in enumerate(stage_groups)
+            if group_id in self._kv_cache_config.prefix_cacheable_group_ids
         ]
         store_tp_size, rank_local_format, plans = self._select_store_layout(
             extra_config, groups, pp_rank

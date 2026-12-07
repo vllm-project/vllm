@@ -2616,6 +2616,7 @@ def _real_model_side(model, layout):
     from vllm.v1.core.kv_cache_planning import (
         get_global_kv_cache_groups,
         get_scheduler_kv_cache_config,
+        get_worker_kv_cache_configs,
     )
     from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -2649,8 +2650,8 @@ def _real_model_side(model, layout):
     scheduler_kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
         vllm_config, [layer_configs], [1 << 40], groups
     )
-    [kv_cache_config] = scheduler_kv_cache_config.for_workers(
-        [layer_configs], worker_kv_cache_tensors
+    [kv_cache_config] = get_worker_kv_cache_configs(
+        scheduler_kv_cache_config, [layer_configs], worker_kv_cache_tensors
     )
     kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     caches = allocate_kv_cache(

@@ -250,8 +250,9 @@ class SchedulerOffloadConfig(NamedTuple):
                     groups[g.group_id].page_size_bytes // g.tokens_per_block
                     for g in spec.config.groups
                 )
-                for groups in map(
-                    kv_cache_config.stage_groups, kv_cache_config.pipeline_stages
+                for groups in (
+                    kv_cache_config.stage_groups(stage.layers)
+                    for stage in kv_cache_config.pipeline_stages
                 )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,

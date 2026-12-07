@@ -298,7 +298,7 @@ class SimpleCPUOffloadScheduler:
                 f"num_cpu_blocks={num_cpu_blocks!r} must be between 1 and "
                 f"local offload capacity {local_capacity}"
             )
-        return replace(gpu_config, num_blocks=num_cpu_blocks, kv_cache_tensors=[])
+        return replace(gpu_config, num_blocks=num_cpu_blocks)
 
     @staticmethod
     def _estimate_lazy_target_blocks(

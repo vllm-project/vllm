@@ -529,7 +529,7 @@ def get_kv_cache_configs(
             global_kv_cache_groups=(),
             pipeline_stages=(),
         )
-        for config in kv_cache_config.for_workers(
-            layer_configs, worker_kv_cache_tensors
+        for config in kv_cache_planning.get_worker_kv_cache_configs(
+            kv_cache_config, layer_configs, worker_kv_cache_tensors
         )
     ]

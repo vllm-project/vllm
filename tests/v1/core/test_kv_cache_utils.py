@@ -59,6 +59,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
     get_kv_cache_groups,
+    get_worker_kv_cache_configs,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -2056,8 +2057,8 @@ def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_z
         config, layer_configs, [2**20, 2**20]
     )
     assert kv_cache_config.needs_kv_cache_zeroing is needs_zeroing
-    for worker_config in kv_cache_config.for_workers(
-        layer_configs, worker_kv_cache_tensors
+    for worker_config in get_worker_kv_cache_configs(
+        kv_cache_config, layer_configs, worker_kv_cache_tensors
     ):
         assert worker_config.needs_kv_cache_zeroing is needs_zeroing
 

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Container, Iterable, Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
@@ -999,33 +999,15 @@ class KVCacheConfig:
     """Whether newly allocated attention blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""
 
-    def stage_groups(self, stage: KVCacheStage) -> list[KVCacheGroup]:
-        """The whole model's kv cache groups holding only the layers of `stage`."""
-        return [group.for_layers(stage.layers) for group in self.global_kv_cache_groups]
+    def stage_groups(self, layers: Container[str]) -> list[KVCacheGroup]:
+        """The whole model's kv cache groups, each holding only those of its
+        layers in `layers` (a pipeline stage's)."""
+        return [group.for_layers(layers) for group in self.global_kv_cache_groups]
 
     @property
     def max_stage_bytes_per_block(self) -> int:
         """Bytes per block of the pipeline stage with the largest blocks."""
         return max(stage.bytes_per_block for stage in self.pipeline_stages)
-
-    def for_workers(
-        self,
-        worker_layers: Iterable[Container[str]],
-        worker_kv_cache_tensors: Iterable[list[KVCacheTensor]],
-    ) -> list[KVCacheConfig]:
-        """The configuration of each worker, given the layers it holds and its
-        KV cache tensors."""
-        groups = self.global_kv_cache_groups
-        return [
-            replace(
-                self,
-                kv_cache_tensors=kv_cache_tensors,
-                kv_cache_groups=[group.for_layers(layers) for group in groups],
-            )
-            for layers, kv_cache_tensors in zip(
-                worker_layers, worker_kv_cache_tensors, strict=True
-            )
-        ]
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:

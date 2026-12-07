@@ -4,7 +4,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Container, Iterable, Sequence
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -1311,7 +1311,7 @@ def _combine_kv_cache_configs(
     stages: dict[frozenset[str], KVCacheConfig] = {}
     for worker_layers, config in zip(layer_configs, kv_cache_configs, strict=True):
         layers = frozenset(worker_layers)
-        # Workers receive these groups projected onto their stage (`for_workers`).
+        # Workers receive these groups (`get_worker_kv_cache_configs`).
         assert config.kv_cache_groups == [
             group.for_layers(layers) for group in global_kv_cache_groups
         ]
@@ -1378,7 +1378,7 @@ def get_scheduler_kv_cache_config(
        and shrink tensor sizes proportionally to avoid allocating unused memory.
     6. Combine them into the scheduler's configuration of the whole model,
        from which each worker's is made with the worker's own tensors
-       (`KVCacheConfig.for_workers`).
+       (`get_worker_kv_cache_configs`).
 
     Args:
         vllm_config: The global VllmConfig
@@ -1488,6 +1488,25 @@ def get_scheduler_kv_cache_config(
         builder, vllm_config, global_kv_cache_groups, layer_configs, kv_cache_configs
     )
     return scheduler_kv_cache_config, [c.kv_cache_tensors for c in kv_cache_configs]
+
+
+def get_worker_kv_cache_configs(
+    scheduler_kv_cache_config: KVCacheConfig,
+    worker_layers: Iterable[Container[str]],
+    worker_kv_cache_tensors: Iterable[list[KVCacheTensor]],
+) -> list[KVCacheConfig]:
+    """The configuration of each worker, given the layers it holds and its
+    KV cache tensors."""
+    return [
+        replace(
+            scheduler_kv_cache_config,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=scheduler_kv_cache_config.stage_groups(layers),
+        )
+        for layers, kv_cache_tensors in zip(
+            worker_layers, worker_kv_cache_tensors, strict=True
+        )
+    ]
 
 
 def resolve_mamba_block_size(
@@ -1630,7 +1649,7 @@ def finalize_extensible_kv_cache(
     num_blocks = min(num_blocks, kv_cache_config.num_blocks)
     builder = get_kv_cache_config_builder(vllm_config)
     stages = kv_cache_config.pipeline_stages
-    groups_per_stage = [kv_cache_config.stage_groups(stage) for stage in stages]
+    groups_per_stage = [kv_cache_config.stage_groups(stage.layers) for stage in stages]
     # The null block is held back by the BlockPool, as in the capacity check of
     # `get_scheduler_kv_cache_config`.
     available_memory = [(num_blocks - 1) * stage.bytes_per_block for stage in stages]

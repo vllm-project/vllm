@@ -63,6 +63,7 @@ from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
     get_scheduler_kv_cache_config,
+    get_worker_kv_cache_configs,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
@@ -401,8 +402,8 @@ class EngineCore:
         )
 
         self.model_executor.initialize_from_config(
-            scheduler_kv_cache_config.for_workers(
-                layer_configs, worker_kv_cache_tensors
+            get_worker_kv_cache_configs(
+                scheduler_kv_cache_config, layer_configs, worker_kv_cache_tensors
             )
         )
         compilation_times = []

@@ -42,6 +42,7 @@ from vllm.v1.core.kv_cache_planning import (
     _estimate_max_model_len_from_groups,
     can_share_block_table,
     get_kv_cache_groups,
+    get_worker_kv_cache_configs,
     kv_cache_groups_tp_replicas,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -824,7 +825,9 @@ def test_workers_share_the_whole_model_stages():
         name for group in kv_cache_config.kv_cache_groups for name in group.layer_names
     ) == ["attn0", "attn1", "attn2", "mamba"]
     assert kv_cache_config.kv_cache_tensors == []
-    worker_configs = kv_cache_config.for_workers(layer_configs, worker_kv_cache_tensors)
+    worker_configs = get_worker_kv_cache_configs(
+        kv_cache_config, layer_configs, worker_kv_cache_tensors
+    )
     for config, layers, tensors in zip(
         worker_configs, layer_configs, worker_kv_cache_tensors, strict=True
     ):
@@ -2466,7 +2469,9 @@ def test_kv_tp_replicas(monkeypatch, specs, expected):
         vllm_config, [specs], [mem]
     )
     assert kv_cache_config.kv_tp_replicas == expected
-    [worker_config] = kv_cache_config.for_workers([specs], worker_kv_cache_tensors)
+    [worker_config] = get_worker_kv_cache_configs(
+        kv_cache_config, [specs], worker_kv_cache_tensors
+    )
     assert worker_config.kv_tp_replicas == expected
 
 
