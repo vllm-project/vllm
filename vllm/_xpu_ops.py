@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import inspect
+import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm_xpu_kernels.flash_attn_interface import flash_attn_varlen_func
@@ -709,6 +711,29 @@ class xpu_ops:
             return False
 
     @staticmethod
+    @functools.cache
+    def supports_bidir_mask() -> bool:
+        """Whether the installed vllm-xpu-kernels and current XPU architecture
+        support bidirectional masks (``bidir_range`` / ``bidir_clamp``) in
+        ``flash_attn_varlen_func`` (XE2/XE3 chunk prefill kernels only)."""
+        if "bidir_range" not in inspect.signature(flash_attn_varlen_func).parameters:
+            return False
+        if os.environ.get("FORCE_XE3P_KERNEL", "").upper() in (
+            "1",
+            "ON",
+            "TRUE",
+            "YES",
+            "Y",
+        ):
+            return False
+        try:
+            return bool(
+                torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+            )
+        except (AttributeError, RuntimeError):
+            return False
+
+    @staticmethod
     @torch.compile
     def dynamic_per_token_int8_quant_ref(
         input: torch.Tensor, use_sym_quant: bool, bits: int
@@ -775,6 +800,8 @@ class xpu_ops:
         dynamic_causal: torch.Tensor | None = None,
         mask_mod: Callable | None = None,
         aux_tensors: list | None = None,
+        bidir_range: torch.Tensor | None = None,
+        bidir_clamp: bool = False,
         **kwargs,
     ):
         assert cu_seqlens_k is not None or seqused_k is not None, (
@@ -802,6 +829,11 @@ class xpu_ops:
             assert len(window_size) == 2
             real_window_size = (window_size[0], window_size[1])  # noqa: F841
 
+        extra_kwargs: dict[str, Any] = {}
+        if bidir_range is not None:
+            extra_kwargs["bidir_range"] = bidir_range
+            extra_kwargs["bidir_clamp"] = bidir_clamp
+
         return flash_attn_varlen_func(
             out=out,
             q=q,
@@ -824,6 +856,7 @@ class xpu_ops:
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            **extra_kwargs,
         )
 
     @staticmethod

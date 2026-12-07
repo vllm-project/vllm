@@ -246,15 +246,32 @@ class XPUPlatform(Platform):
             )
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif attn_selector_config.use_mm_prefix:
-            # Flash Attention on XPU has no FA4 kernel, so it cannot apply the
-            # multimodal prefix-LM bidirectional mask. Honor an explicit Flash
-            # Attention request (for text-only workloads); otherwise use the
+            from vllm._xpu_ops import xpu_ops
+
+            supports_bidir = xpu_ops.supports_bidir_mask()
+            if supports_bidir and selected_backend in (
+                None,
+                AttentionBackendEnum.FLASH_ATTN,
+            ):
+                if dtype == torch.float32:
+                    logger.warning_once(
+                        "Flash Attention on XPU does not support float32 dtype. "
+                        "Falling back to Triton Attention backend."
+                    )
+                    return AttentionBackendEnum.TRITON_ATTN.get_path()
+                return cls._get_flash_attn_path(attn_selector_config.block_size)
+
+            # On architectures or vllm-xpu-kernels builds without native
+            # bidir_range support, Flash Attention cannot apply the multimodal
+            # prefix-LM bidirectional mask. Honor an explicit Flash Attention
+            # request (for text-only workloads); otherwise use the
             # Triton/FlashAttention composite, falling back to Triton Attention.
             if selected_backend == AttentionBackendEnum.FLASH_ATTN:
                 logger.warning_once(
                     "Using Flash Attention on XPU for a multimodal prefix-LM "
                     "model because it was explicitly requested. The prefix-LM "
-                    "bidirectional mask cannot be applied, so image/video "
+                    "bidirectional mask is not supported on this XPU "
+                    "architecture or vllm-xpu-kernels version, so image/video "
                     "inputs will produce incorrect results; only use this for "
                     "text-only workloads."
                 )
@@ -282,9 +299,15 @@ class XPUPlatform(Platform):
                         f"{TritonFlashAttentionBackend.get_supported_head_sizes()}"
                         f", got {attn_selector_config.head_size}."
                     )
+            if selected_backend not in (None, AttentionBackendEnum.TRITON_FLASH_ATTN):
+                raise ValueError(
+                    f"Invalid attention backend for {cls.device_name}, "
+                    f"with use_mla: {attn_selector_config.use_mla}"
+                )
             logger.warning_once(
                 "Flash Attention on XPU does not support multimodal prefix-LM "
-                "attention. Falling back to Triton Attention backend."
+                "attention on this XPU architecture or vllm-xpu-kernels "
+                "version. Falling back to Triton Attention backend."
             )
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif dtype == torch.float32:
