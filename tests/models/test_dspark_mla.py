@@ -466,6 +466,8 @@ def test_dsv4_context_kv_uses_one_stacked_wkv_projection(
         context_wkv_proj=projection,
         layers=layers,
         num_dspark_layers=3,
+        _main_x_q=None,
+        fused_glue=False,
     )
     slot_mappings = [torch.tensor([0, 1]), None, torch.tensor([4, 5])]
     monkeypatch.setattr(
