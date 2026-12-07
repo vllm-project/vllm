@@ -130,30 +130,22 @@ def unmet_requirements(
     vllm_config: "VllmConfig", settings: SoloSpecSettings
 ) -> list[str]:
     """The requirements of SoloSpec that this setup does not meet, by name."""
-    model_config = vllm_config.model_config
-    parallel_config = vllm_config.parallel_config
-    cache_config = vllm_config.cache_config
-    speculative_config = vllm_config.speculative_config
-    assert speculative_config is not None
-    offload_config = vllm_config.offload_config
     # Imported here, as in adapter_dir: every process imports this module.
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
+    cache_config = vllm_config.cache_config
+    offload_config = vllm_config.offload_config
+    vocab_size = vllm_config.model_config.get_vocab_size()
     attention_config = vllm_config.attention_config
     # The backend of the full-attention layers, which the draft pass runs.
     backend = attention_config.backend_per_kind.get(
         KVCacheSpecKind.FULL_ATTENTION, attention_config.backend
     )
-    vocab_size = model_config.get_vocab_size()
     requirements = {
         # The adapter is applied to whole layers on one device.
-        "tensor, pipeline, data and decode context parallel size 1": (
-            parallel_config.tensor_parallel_size == 1
-            and parallel_config.pipeline_parallel_size == 1
-            and parallel_config.data_parallel_size == 1
-            and parallel_config.decode_context_parallel_size == 1
+        "one GPU (all parallel sizes 1)": (
+            vllm_config.parallel_config.world_size_across_dp == 1
         ),
-        "no expert load balancing": not parallel_config.enable_eplb,
         # Request adapters change the target that the draft adapter is for.
         "no request LoRA adapters": vllm_config.lora_config is None,
         # The draft pass reads the committed Mamba state from its slot.
@@ -163,20 +155,19 @@ def unmet_requirements(
         "no prefix caching (--no-enable-prefix-caching)": (
             not cache_config.enable_prefix_caching
         ),
-        # The draft block writes temporary KV into the target's cache.
+        "the FlashInfer attention backend": (
+            backend is None or backend.name == "FLASHINFER"
+        ),
+        # The draft pass runs the attention layers again, which would save
+        # their KV a second time.
         "no KV transfer": vllm_config.kv_transfer_config is None,
-        # Prefetch offloading moves weights in each decoder layer's forward;
-        # the draft pass runs Mamba and attention layers without it.
+        # Prefetch offloading gives the target weights GPU buffers, but not the
+        # adapter factors, which stay on the CPU.
         "no prefetch weight offloading": (
             offload_config.prefetch.offload_group_size == 0
             or offload_config.offload_backend == "uva"
         ),
-        "the FlashInfer attention backend": (
-            backend is None or backend.name == "FLASHINFER"
-        ),
-        "no adaptive verification": not speculative_config.enable_adaptive_verification,
-        # Local argmax reduction cannot leave out the mask token.
-        "no local argmax reduction": not speculative_config.use_local_argmax_reduction,
+        # The draft logits are read at the mask token.
         f"mask_token_id below the vocabulary size {vocab_size}": (
             settings.mask_token_id < vocab_size
         ),
@@ -211,7 +202,10 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
-        """Validates `speculator_options`: `adapter_path` only."""
+        """Validates `speculator_options` (`adapter_path` only) and refuses
+        adaptive verification."""
+        if spec.enable_adaptive_verification:
+            raise ValueError("SoloSpec does not support adaptive verification.")
         options = SoloSpecOptions.model_validate(spec.speculator_options or {})
         spec.speculator_options = options.model_dump()
 

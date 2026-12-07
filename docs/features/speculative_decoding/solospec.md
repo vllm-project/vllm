@@ -78,23 +78,21 @@ Nemotron-H, or Nemotron-H Omni, whose language model drafts (tested with text
 prompts only). SoloSpec checks the other requirements at startup and names
 every unmet one in one error:
 
-- Tensor, pipeline, data and decode-context parallel size 1, and no expert
-  load balancing: the adapter is applied to whole layers on one device.
+- One GPU: all parallel sizes 1. The adapter is applied to whole layers on one
+  device.
 - No prefix caching (`--no-enable-prefix-caching`): it places recurrent state
   by sequence length, which the draft block changes.
 - No ReplaySSM (`--use-replayssm`).
 - No request LoRA adapters (`--enable-lora`): the draft adapter is trained for
   the unchanged target.
-- No KV transfer connector: the draft block writes temporary KV into the
-  target's cache.
-- No prefetch weight offloading (`offload_backend` `prefetch`, or
-  `offload_group_size` > 0 with `auto`): it moves weights in each decoder
-  layer's forward, and the draft pass runs the Mamba and attention layers
-  without it.
 - The FlashInfer attention backend (the default).
-- No adaptive verification and no local argmax reduction: both read the draft
-  logits in ways that cannot leave out the mask token.
+- No KV transfer connector: the draft pass runs the attention layers again.
+- No prefetch weight offloading (`offload_backend` `prefetch`, or
+  `offload_group_size` > 0 with `auto`): the adapter factors would stay on the
+  CPU.
 - In `solospec_config.json`: `mask_token_id` below the vocabulary size.
+
+SoloSpec does not support adaptive verification.
 
 With CUDA graphs, the decode mode must be `FULL`, and the attention backend
 must capture the draft block in a FULL graph.
