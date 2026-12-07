@@ -274,8 +274,8 @@ def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
     for ms in eplb_state.model_states.values():
         ms.rebalanced = False
     # Increment the epoch before the sweep, so an async worker that publishes
-    # a result after this point sees the change and discards it. The change
-    # also makes the error of a cycle that started before it stale.
+    # a result or stores an error after this point sees the change and
+    # discards it.
     eplb_state.ft_reset_epoch += 1
     eplb_state.async_worker_recoverable_error = None
     for ms in eplb_state.model_states.values():

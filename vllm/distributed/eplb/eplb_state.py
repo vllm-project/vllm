@@ -431,13 +431,16 @@ class EplbState:
         self.async_worker_stop = threading.Event()
         self.async_worker_fatal_error: Exception | None = None
         """
-        Exception that stopped the async worker thread, if any.
+        Exception that ended the async worker thread. Nothing restarts the
+        thread, so the error is never cleared: step() raises on every rank at
+        each rearrangement, also after an FT retry.
         """
         self.async_worker_recoverable_error: tuple[Exception, int] | None = None
         """
-        Under fault tolerance, the last exception that the async worker thread
-        survived, with the `ft_reset_epoch` of its cycle. FT recovery clears
-        it; the epoch marks one stored during the recovery as stale.
+        Fault tolerance only: the last exception that the async worker thread
+        survived, with the `ft_reset_epoch` of its cycle. step() raises on
+        every rank until FT recovery clears it. An error with an older epoch
+        is stale: its cycle was interrupted by a recovery.
         """
         self.device_index: int | None = None
         """
@@ -1242,9 +1245,9 @@ class EplbState:
                 )
 
     def _all_ranks_result_ready(self, model_state: EplbModelState) -> bool:
-        # The fatal error goes first: a retry clears a recoverable error, but
-        # not the fatal one. Both are set if the worker thread ends before the
-        # FT reset that follows a recoverable error.
+        # Both errors are set if the worker thread ends before the FT reset
+        # that follows a recoverable error. The fatal one outlasts the reset,
+        # so it goes first.
         error = self.async_worker_fatal_error
         if error is None and (recoverable := self.async_worker_recoverable_error):
             recoverable_error, reset_epoch = recoverable

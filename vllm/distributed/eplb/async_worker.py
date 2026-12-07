@@ -108,9 +108,8 @@ def transfer_run_periodically(
                 state.parallel_config.enable_fault_tolerance
             ):
                 raise
-            # step() raises this on every rank. FT recovery does not wait for
-            # a running cycle, so the error of a cycle it interrupted is stale
-            # and is dropped.
+            # Check the epoch after the store: an FT recovery at any point
+            # since the cycle started then leaves no stale error in place.
             if reset_epoch is None:
                 reset_epoch = state.ft_reset_epoch
             state.async_worker_recoverable_error = (exc, reset_epoch)
