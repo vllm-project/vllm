@@ -17,6 +17,8 @@ from transformers import Qwen2Config
 from tests.utils import create_new_process_for_each_test
 from vllm.config import (
     ActivationMonitorConfig,
+    CacheConfig,
+    KVTransferConfig,
     ModelConfig,
     ParallelConfig,
     SpeculativeConfig,
@@ -28,7 +30,10 @@ from vllm.model_executor.layers.activation_monitor import load_activation_monito
 from vllm.sampling_params import SamplingParams
 from vllm.transformers_utils import repo_utils
 from vllm.v1.outputs import ActivationScores
-from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
+from vllm.v1.worker.gpu.activation_monitor import (
+    ActivationMonitorRunner,
+    init_activation_monitor,
+)
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 HIDDEN = 8
@@ -1072,12 +1077,45 @@ def _monitor_vllm_config(tmp_path, **kwargs):
             },
             "pipeline parallelism",
         ),
+        (
+            {
+                "kv_transfer_config": KVTransferConfig(
+                    kv_connector="ExampleConnector", kv_role="kv_both"
+                )
+            },
+            "KV transfer",
+        ),
+        ({"cache_config": CacheConfig(kv_sharing_fast_prefill=True)}, "fast-prefill"),
     ],
+    ids=["pipeline_parallel", "kv_transfer", "fast_prefill"],
 )
 def test_vllm_config_rejects_unsupported_setups(tmp_path, gpu_platform, kwargs, match):
     """Fail before any worker starts or loads weights."""
     with pytest.raises(NotImplementedError, match=match):
         _monitor_vllm_config(tmp_path, **kwargs)
+
+
+def test_vllm_config_allows_local_kv_offloading(tmp_path, gpu_platform):
+    """--kv-offloading-size synthesizes a KV connector, but every token is
+    still sampled locally."""
+    config = _monitor_vllm_config(
+        tmp_path, cache_config=CacheConfig(kv_offloading_size=1)
+    )
+    assert config.kv_transfer_config is not None
+
+
+def test_vllm_config_rejects_other_platforms(tmp_path, gpu_platform, monkeypatch):
+    from vllm.config.vllm import current_platform
+
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
+    with pytest.raises(NotImplementedError, match="only supported on CUDA and ROCm"):
+        _monitor_vllm_config(tmp_path)
+
+
+def test_monitor_needs_the_aux_hidden_state_interface(tmp_path, gpu_platform):
+    vllm_config = _monitor_vllm_config(tmp_path)
+    with pytest.raises(ValueError, match="does not expose aux hidden states"):
+        init_activation_monitor(torch.nn.Linear(1, 1), vllm_config, CPU)
 
 
 def test_vllm_config_checks_monitor_with_speculative_config(tmp_path, gpu_platform):
