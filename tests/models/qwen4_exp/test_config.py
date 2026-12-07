@@ -527,7 +527,7 @@ def test_qwen4_exp_dspark_config_and_aux_hidden_states(
 
     model = object.__new__(mod.Qwen4ExpModel)
     torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(hc_count=2, hidden_size=4)
+    model.config = SimpleNamespace(hc_count=2, hidden_size=4, num_hidden_layers=2)
     model.use_hc_sequence_parallel = False
     model.use_sequence_parallel = False
     model.start_layer = 0
@@ -540,10 +540,10 @@ def test_qwen4_exp_dspark_config_and_aux_hidden_states(
 
         def combine_and_mix(self, h, bo, inj):
             combined = self.combine(h, bo, inj)
-            return combined, combined[:, :4], None
+            return combined, combined[:, :4] + 0.5, None
 
         def mix(self, h):
-            return h, h[:, :4], None
+            return h, h[:, :4] + 0.5, None
 
     class _StubLayer(torch.nn.Module):
         def __init__(self, delta: float) -> None:
@@ -551,13 +551,24 @@ def test_qwen4_exp_dspark_config_and_aux_hidden_states(
             self.delta = delta
             self.mlp_hyper_connection = _StubHC()
 
-        def forward(self, hidden_states, prev_block_output, prev_injection, **_kwargs):
+        def forward(
+            self,
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            *,
+            return_aux_hidden_state: bool = False,
+            **_kwargs,
+        ):
             if prev_block_output is not None and prev_injection is not None:
                 hidden_states = self.mlp_hyper_connection.combine(
                     hidden_states, prev_block_output, prev_injection
                 )
+            block_input = hidden_states[:, :4] + 0.25
             bo = torch.full((hidden_states.shape[0], 4), self.delta)
             inj = torch.ones_like(hidden_states)
+            if return_aux_hidden_state:
+                return hidden_states, bo, inj, block_input
             return hidden_states, bo, inj
 
     model.layers = torch.nn.ModuleList([_StubLayer(1.0), _StubLayer(2.0)])
@@ -575,4 +586,46 @@ def test_qwen4_exp_dspark_config_and_aux_hidden_states(
     torch.testing.assert_close(aux[0], torch.full((3, 4), 1.0))
     torch.testing.assert_close(aux[1], torch.full((3, 4), 2.0))
     torch.testing.assert_close(aux[2], torch.full((3, 4), 4.0))
-    torch.testing.assert_close(sample, torch.full((3, 4), 4.0))
+    torch.testing.assert_close(sample, torch.full((3, 4), 4.5))
+
+    # Verify block_input aux capture semantics and PP=2 boundary ownership.
+    model._aux_hidden_state_source = "block_input"
+    with patch(
+        f"vllm.models.qwen4_exp.{backend}.model.get_pp_group", return_value=fake_pp
+    ):
+        sample_bi, aux_bi = model.forward(None, positions, inputs_embeds=embeds)
+    assert len(aux_bi) == 3
+    torch.testing.assert_close(aux_bi[0], torch.full((3, 4), 1.0))
+    torch.testing.assert_close(aux_bi[1], torch.full((3, 4), 2.25))
+    torch.testing.assert_close(aux_bi[2], torch.full((3, 4), 4.5))
+    torch.testing.assert_close(sample_bi, torch.full((3, 4), 4.5))
+
+    # Under block_input, boundary layer L=start_layer (1) belongs to stage 1.
+    stage0 = SimpleNamespace(is_first_rank=True, is_last_rank=False, world_size=2)
+    stage1 = SimpleNamespace(is_first_rank=False, is_last_rank=True, world_size=2)
+    with (
+        patch(
+            "vllm.distributed.parallel_state.model_parallel_is_initialized",
+            return_value=True,
+        ),
+        patch(
+            f"vllm.models.qwen4_exp.{backend}.model.get_pp_group",
+            return_value=stage0,
+        ),
+    ):
+        model.start_layer, model.end_layer = 0, 1
+        model._set_aux_hidden_state_layers((0, 1, 2))
+        assert model.aux_hidden_state_slot_keys() == ((), ("aux_hidden_states_0",))
+    with (
+        patch(
+            "vllm.distributed.parallel_state.model_parallel_is_initialized",
+            return_value=True,
+        ),
+        patch(
+            f"vllm.models.qwen4_exp.{backend}.model.get_pp_group",
+            return_value=stage1,
+        ),
+    ):
+        model.start_layer, model.end_layer = 1, 2
+        model._set_aux_hidden_state_layers((0, 1, 2))
+        assert model.aux_hidden_state_slot_keys() == (("aux_hidden_states_0",), ())
