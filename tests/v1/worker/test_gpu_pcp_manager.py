@@ -91,6 +91,7 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
     config.model_config.hf_text_config.index_topk = 1
     config.speculative_config = fake_speculative_config(
         DSparkSpeculatorConfig,
+        enable_adaptive_verification=False,
         draft_decode_context_parallel_size=dcp_size if draft_uses_mla else 1,
     )
     if draft_uses_mla and dcp_size == 2:
@@ -718,6 +719,105 @@ def _make_global_decode_batch(
         is_padding=buffers.is_padding[:num_tokens],
         prompt_lens=None,
     )
+
+
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+@pytest.mark.parametrize("decode_lengths", [(1, 1), (5, 1), (5, 4)])
+@pytest.mark.parametrize("prefill_length", [0, 10, 12])
+def test_partition_adaptive_verification(pcp_rank, decode_lengths, prefill_length):
+    """Replicate compacted verification rows and retain exact prefill slices."""
+    device = torch.device("cpu")
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=device,
+        shard_decode_requests=False,
+        max_num_reqs=4,
+        max_num_tokens=24,
+        moe_gathers_tokens=True,
+    )
+    prefill = prefill_length > 0
+    prefill_lengths = [prefill_length] if prefill else []
+    scheduled = np.array([5, 4, *prefill_lengths], dtype=np.int32)
+    lengths = np.array([*decode_lengths, *prefill_lengths])
+    num_tokens = int(lengths.sum())
+    num_reqs = len(lengths)
+    batch = InputBatch.make_dummy(num_reqs, num_tokens, InputBuffers(4, 24, device))
+    computed = np.array([100, 200, 0] if prefill else [100, 200], dtype=np.int32)
+    positions = torch.cat(
+        [
+            torch.arange(start, start + length)
+            for start, length in zip(computed, lengths)
+        ]
+    )
+    batch.input_ids.copy_(torch.arange(num_tokens))
+    batch.positions.copy_(positions)
+    batch.query_start_loc.copy_(torch.tensor([0, *np.cumsum(lengths)]))
+    # The host layout has the right decode total, with a possibly different split.
+    placeholders = lengths.copy()
+    if decode_lengths == (5, 1):
+        placeholders[:2] = [3, 3]
+    is_prefilling = np.array([False, False, True] if prefill else [False, False])
+    batch = replace(
+        batch,
+        num_scheduled_tokens=scheduled,
+        num_draft_tokens=sum(decode_lengths) - 2,
+        num_draft_tokens_per_req=scheduled - np.array([1, 1, *prefill_lengths]),
+        query_start_loc_np=np.array([0, *np.cumsum(placeholders)], dtype=np.int32),
+        seq_lens_cpu_upper_bound=torch.from_numpy(computed + scheduled),
+        num_computed_tokens_np=computed,
+        prefill_len_np=np.where(is_prefilling, 30, 0),
+        is_prefilling_np=is_prefilling,
+        has_prefill=prefill,
+    )
+    decode_end = sum(decode_lengths)
+    max_local_tokens = decode_end + (6 if prefill else 0)
+    padded_tokens = max_local_tokens + 2
+    local = manager.partition_batch(
+        batch,
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE if prefill else CUDAGraphMode.FULL,
+            num_tokens=padded_tokens,
+            num_reqs=None if prefill else 4,
+        ),
+    )
+    assert (
+        manager.get_num_tokens_for_adaptive_dispatch(
+            scheduled, is_prefilling, num_tokens
+        )
+        == max_local_tokens
+    )
+    expected_bounds = [0, decode_lengths[0], decode_end]
+    expected_ids = list(range(decode_end))
+    expected_seq_lens = [100 + decode_lengths[0], 200 + decode_lengths[1]]
+    rank_tokens = [decode_end, decode_end]
+    if prefill:
+        rank_tokens = [decode_end + prefill_length - 6, decode_end + 6]
+        chunks = [(0, 3), (9, prefill_length)] if pcp_rank == 0 else [(3, 6), (6, 9)]
+        for start, end in chunks:
+            expected_bounds.append(expected_bounds[-1] + end - start)
+            expected_ids.extend(range(decode_end + start, decode_end + end))
+            expected_seq_lens.append(end)
+    else:
+        expected_bounds += [decode_end, decode_end]
+        expected_seq_lens += [0, 0]
+    assert local.query_start_loc.tolist() == expected_bounds
+    assert local.seq_lens.tolist() == expected_seq_lens
+    assert (local.seq_lens <= local.seq_lens_cpu_upper_bound).all()
+    pad = [0] * (padded_tokens - rank_tokens[pcp_rank])
+    assert local.input_ids.tolist() == [*expected_ids, *pad]
+    assert local.positions.tolist() == [*positions[expected_ids].tolist(), *pad]
+    assert local.is_padding.reshape(2, -1).tolist() == [
+        [False] * tokens + [True] * (padded_tokens - tokens) for tokens in rank_tokens
+    ]
+    slots = manager._convert_to_gathered_slot_mappings(
+        torch.arange(num_tokens).unsqueeze(0)
+    ).view(2, padded_tokens)
+    assert slots[0, :decode_end].tolist() == list(range(decode_end))
+    assert (slots[1, :decode_end] == PAD_SLOT_ID).all()
+    assert slots[slots != PAD_SLOT_ID].sort().values.tolist() == list(range(num_tokens))
+    if sum(decode_lengths) < 9:
+        assert local.max_query_len >= max(decode_lengths)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")

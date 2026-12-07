@@ -397,7 +397,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.layer_id = layer_id
 
         self.prefix = prefix  # Alias for compatibility with compressor
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.hidden_size = config.hidden_size
         self.n_heads = config.num_attention_heads
         assert self.n_heads % tp_size == 0
@@ -440,6 +439,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.candidate_block_size = getattr(config, "candidate_block_size", 0)
 
         is_backbone = layer_id < config.num_hidden_layers
+        # DSpark projects context KV after the PCP runner restores the full
+        # batch. Its draft queries and cache writes are local to each replica.
+        self.use_pcp = (
+            is_backbone
+            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
         self.is_kv_source = is_backbone and layer_id in self.kv_source_layers
         self.always_gathers_compressed_kv = self.is_kv_source
         self.is_index_source = is_backbone and layer_id in self.index_source_layers

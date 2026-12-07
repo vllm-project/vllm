@@ -72,20 +72,21 @@ class CompressorMetadata:
     prev_row_indices: torch.Tensor | None = None
 
 
-@triton.jit(do_not_specialize=["block_table_stride", "num_actual_tokens", "num_tokens"])
+@triton.jit(do_not_specialize=["block_table_stride", "num_reqs", "num_tokens"])
 def _ring_slot_mapping_kernel(
     slot_mapping_ptr,
     block_table_ptr,
     block_table_stride,
     token_to_req_ptr,
     positions_ptr,
-    num_actual_tokens,
+    query_start_loc_ptr,
+    num_reqs,
     num_tokens,
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = offsets < num_actual_tokens
+    valid = offsets < tl.load(query_start_loc_ptr + num_reqs)
     req = tl.load(token_to_req_ptr + offsets, mask=valid, other=0).to(tl.int64)
     block = tl.load(block_table_ptr + req * block_table_stride, mask=valid, other=0)
     pos = tl.load(positions_ptr + offsets, mask=valid, other=0)
@@ -130,6 +131,15 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         # every PCP rank needs the full ring tail. Ordinary decode only needs
         # the latest open row to complete the next ratio-2 pair.
         self.tail_size = self.capacity if self.vllm_config.speculative_config else 1
+        if self.pcp_size > 1:
+            max_rows = 2 * self.vllm_config.scheduler_config.max_num_seqs
+            self.gather_tokens = torch.empty(
+                max_rows * self.tail_size, dtype=torch.int64, device=self.device
+            )
+            self.ring_write_slots = self.gather_tokens.new_empty(
+                self.gather_tokens.numel() * self.pcp_size
+            )
+            self.prev_row_indices = self.gather_tokens.new_empty(max_rows)
 
     def build(
         self,
@@ -151,7 +161,8 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             block_table.stride(0),
             token_to_req_indices,
             positions,
-            common_attn_metadata.num_actual_tokens,
+            common_attn_metadata.query_start_loc,
+            common_attn_metadata.num_reqs,
             num_tokens,
             CAPACITY=self.capacity,
             BLOCK=256,
@@ -229,9 +240,15 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             & (sorted_keys[found] == wanted)
         )
 
-        metadata.gather_tokens = gather_tokens.flatten()
-        metadata.ring_write_slots = ring_write_slots
-        metadata.prev_row_indices = torch.where(has_prev, order[found], -1)
+        metadata.gather_tokens = self.gather_tokens[: gather_tokens.numel()].copy_(
+            gather_tokens.flatten()
+        )
+        metadata.ring_write_slots = self.ring_write_slots[
+            : ring_write_slots.numel()
+        ].copy_(ring_write_slots)
+        metadata.prev_row_indices = self.prev_row_indices[:num_reqs].copy_(
+            torch.where(has_prev, order[found], -1)
+        )
 
 
 class CompressorStateCache(torch.nn.Module, AttentionLayerBase):

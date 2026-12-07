@@ -867,7 +867,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 and (
                     self.parallel_config.pipeline_parallel_size > 1
                     or not vllm_config.speculative_config.use_dspark()
-                    or vllm_config.speculative_config.enable_adaptive_verification
                 )
             )
             or vllm_config.kv_transfer_config is not None
@@ -880,7 +879,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             raise NotImplementedError(
                 "DeepSeek-V4.1 PCP currently requires DCP=1, with no "
                 "microbatching, KV transfer, or MegaMoE. "
-                "Speculative decoding requires fixed-length DSpark with PP=1. "
+                "Speculative decoding requires DSpark with PP=1. "
                 "Prefix caching requires SWA bounded replay."
             )
         self.use_native_mega_moe = (
