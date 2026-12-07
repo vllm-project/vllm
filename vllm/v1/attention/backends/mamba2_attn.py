@@ -210,7 +210,6 @@ class Mamba2AttentionBackend(MambaCommonBackend):
         self.checkpoint_chunk_idx = checkpoint_chunk_idx
         self.checkpoint_meta = checkpoint_meta
 
-
     def _prefill_cpu_metadata(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> tuple[torch.Tensor, torch.Tensor]:

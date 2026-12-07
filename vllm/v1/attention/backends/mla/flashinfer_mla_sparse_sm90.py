@@ -438,10 +438,13 @@ class FlashInferMLASparseSM90Backend(_FlashInferMLASparseBackendBase):
         else:
             state.plan(kv_lens.shape[0], kv_lens, cam, self.req_id_per_token, row_ids)
 
-    def _shardq_state(self, shardq: ShardQMetadata) -> Self:
-        state = super()._shardq_state(shardq)
-        state.state = self._sm90_shardq_state
-        state.prefill_state = None
+    def _shardq_state(
+        self,
+        shardq: ShardQMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> Self:
+        state = super()._shardq_state(shardq, common_attn_metadata)
+        state.state = state.prefill_state = self._sm90_shardq_state
         return state
 
     def forward_mqa(

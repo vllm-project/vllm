@@ -1056,9 +1056,13 @@ class ROCMAiterMLASparseBackend(SparseMLACommonBackend):
             self._mla_reduce_partial_map if use_persistent else None
         )
 
-    def _shardq_state(self, shardq: ShardQMetadata) -> Self:
+    def _shardq_state(
+        self,
+        shardq: ShardQMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> Self:
         """Narrows the paged KV state to this rank's ShardQ tokens."""
-        state = super()._shardq_state(shardq)
+        state = super()._shardq_state(shardq, common_attn_metadata)
         state.req_id_per_token = self._shardq_req_id_per_token
         assert self._shardq_kv_indptr_buf is not None
         num_decode_tokens = shardq.num_decode_tokens

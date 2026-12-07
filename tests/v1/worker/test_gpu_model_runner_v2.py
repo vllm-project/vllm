@@ -515,6 +515,7 @@ def _make_capture_runner(
     runner.input_buffers = object()
     runner.pcp_manager = None
     runner.intermediate_tensors = None
+    runner.pp_handler = None
     runner.block_tables = object()
     runner.attn_groups = object()
     runner.kv_cache_config = object()

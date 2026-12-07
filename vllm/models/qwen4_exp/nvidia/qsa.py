@@ -86,6 +86,7 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
+from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparsePrefillMetadata,
     build_qsa_hisparse_index_group,
@@ -237,9 +238,13 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
             vllm_config.parallel_config
         )
         self.is_nvfp4: Final = kv_cache_spec.kv_quant_mode.is_nvfp4
-        # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel.
+        # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel
+        # and SM11x-12x the Triton split-K kernel.
         self.use_primts: Final = (
             self.is_nvfp4 and current_platform.is_device_capability_family(100)
+        )
+        self.use_nvfp4_triton: Final = (
+            self.is_nvfp4 and current_platform.has_device_capability(110)
         )
         self.use_flashinfer: Final = (
             self.supports_flashinfer_prefill
@@ -404,6 +409,20 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 impl.cache_head_size, dim=-1
             )
+            if self.use_nvfp4_triton:
+                qsa_nvfp4_triton(
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_indices,
+                    self.block_table,
+                    token_to_req,
+                    positions,
+                    layer.indexer.compress_ratio,
+                    out,
+                    output_gate,
+                )
+                return
             if self.nvfp4_primts is not None:
                 # Clear K/V together using the written extent, not an MTP
                 # reused position.
@@ -570,6 +589,7 @@ class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
                     hisparse_staging_block_capacity(
                         seq_lens_cpu[num_decodes:], self.block_size
                     ),
+                    first_request=num_decodes,
                 )
             )
 
@@ -605,7 +625,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+            if cap is None or cap < (8, 9) or cap.major > 12:
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size

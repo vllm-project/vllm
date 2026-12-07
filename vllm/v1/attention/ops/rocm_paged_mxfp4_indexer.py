@@ -618,12 +618,12 @@ def _layer(
     )
 
 
-def _fill_topk_rows(layer: _Layer, num_tokens: int) -> None:
+def _fill_topk_rows(layer: _Layer, num_tokens: int, skip_decode: bool = False) -> None:
     lengths = layer.backend.decode_row_lens
     start = 0
     if layer.backend.decode is not None and lengths is not None:
         rows = _decode_step_rows(layer.backend, lengths.shape[0])
-        if _vllm_topk(rows, layer.topk_tokens):
+        if skip_decode or _vllm_topk(rows, layer.topk_tokens):
             start = rows
     if start < num_tokens:
         layer.topk_buffer[start:num_tokens] = -1
@@ -864,6 +864,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    skip_decode: bool = False,
 ) -> torch.Tensor:
     """Dense indexer: every layer that scores the whole context, the
     candidate source included. With `candidate_blocks` and not
@@ -899,14 +900,14 @@ def rocm_mxfp4_sparse_attn_indexer(
         candidate_block_size,
     )
     backend = layer.backend
-    _fill_topk_rows(layer, hidden_states.shape[0])
+    _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
     if backend.prefill is not None:
         for chunk, plan in zip(backend.prefill.chunks, backend.prefill_plans):
             _dense_prefill(layer, chunk, plan, candidate_write)
         exchange_shardq_topk(
             k_cache_prefix, backend.prefill, topk_indices_buffer, topk_tokens
         )
-    if backend.decode is not None:
+    if backend.decode is not None and not skip_decode:
         _dense_decode(_decode_rank_rows(layer), max_model_len, candidate_write)
         _exchange_decode_rows(layer)
     return topk_indices_buffer
@@ -928,6 +929,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
     candidate_blocks: torch.Tensor,
     candidate_block_size: int,
     num_candidate_cols: int,
+    skip_decode: bool = False,
 ) -> torch.Tensor:
     """Candidate consumer: score only the source's pool where the builder's
     length gate says it pays, else the dense walk masked to the pool."""
@@ -956,7 +958,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
         candidate_block_size,
     )
     backend = layer.backend
-    _fill_topk_rows(layer, hidden_states.shape[0])
+    _fill_topk_rows(layer, hidden_states.shape[0], skip_decode)
     if backend.prefill is not None:
         for chunk, plan in zip(backend.prefill.chunks, backend.prefill_plans):
             if not plan.use_gather:
@@ -966,7 +968,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
         exchange_shardq_topk(
             k_cache_prefix, backend.prefill, topk_indices_buffer, topk_tokens
         )
-    if backend.decode is not None:
+    if backend.decode is not None and not skip_decode:
         decode = _decode_rank_rows(layer)
         # A FULL graph cannot follow the per-step gate; the gather is the side
         # that stays flat in the context length.

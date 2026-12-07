@@ -1196,7 +1196,6 @@ class Gemma4ForConditionalGeneration(
     SupportsEagle3,
     SupportsEncoderCudaGraph,
 ):
-    supports_encoder_cudagraph: ClassVar[Literal[True]] = True
     supports_encoder_tp_data = True
     is_3d_moe_weight: ClassVar[bool] = True
     # Gemma4 clamps mm_prefix bidirectional ranges to the sliding window

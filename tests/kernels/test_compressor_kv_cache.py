@@ -344,6 +344,7 @@ def test_v41_pcp_swa_cache_matches_non_pcp_writer(kv_mxfp8, monkeypatch):
         block_size=block_size,
     )
     attention = SimpleNamespace(
+        akr=None,
         use_pcp=True,
         swa_cache_layer=SimpleNamespace(
             prefix="swa", kv_cache=cache, block_size=block_size
@@ -1380,6 +1381,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
 
     def make_compressor(state_cache, kv_cache):
         return SimpleNamespace(
+            akr=None,
             compress_ratio=compress_ratio,
             head_dim=512,
             rms_norm_eps=1e-6,
@@ -1439,6 +1441,7 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     main_cache = torch.zeros(1, 128, 512, dtype=cache_dtype, device=device)
     calls = []
     compressor = SimpleNamespace(
+        akr=None,
         compress_ratio=compress_ratio,
         head_dim=512,
         rms_norm_eps=1e-6,
@@ -1947,6 +1950,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
         )
         for rank, local in enumerate(ranks):
             compressor = SimpleNamespace(
+                akr=None,
                 pcp_size=pcp_size,
                 head_dim=512,
                 compress_ratio=2,
@@ -3410,12 +3414,13 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         streams["wq_b"] = torch.cuda.current_stream()
         return q
 
-    def qnorm_insert(q_, kv_, positions_, attn_metadata):
+    def qnorm_insert(q_, kv_, positions_, attn_backends):
         order.append("qnorm_insert")
         streams["qnorm_insert"] = torch.cuda.current_stream()
         return q_
 
     attention = SimpleNamespace(
+        akr=None,
         compressor=compressor,
         indexer=indexer,
         aux_stream_list=aux_streams,
@@ -3499,7 +3504,7 @@ def test_v41_rocm_csa2_reindex_pipeline():
         streams["wq_b"] = torch.cuda.current_stream()
         return q
 
-    def qnorm_insert(q_, kv_, positions_, attn_metadata):
+    def qnorm_insert(q_, kv_, positions_, attn_backends):
         order.append("qnorm_insert")
         streams["qnorm_insert"] = torch.cuda.current_stream()
         return q_

@@ -64,6 +64,9 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     TierFilter,
     TierMatcher,
+    get_offload_block_hash,
+    get_offload_group_idx,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -136,6 +139,57 @@ class _VllmReqContext(ReqContext):
     _scheduler: "OffloadingConnectorScheduler" = field(
         kw_only=True, repr=False, compare=False
     )
+    _hashes: Sequence[bytes] = field(kw_only=True, repr=False, compare=False)
+    _hash_indices: dict[bytes, int] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _indexed_hash_count: int = field(default=0, init=False, repr=False)
+    _enumerated_hash_count: int = field(default=0, init=False, repr=False)
+
+    def _update_hash_index(self) -> None:
+        hashes = self._hashes
+        stop = len(hashes)
+        last = self._indexed_hash_count - 1
+        # A change to the last indexed chained hash invalidates the prefix.
+        if last >= 0 and (last >= stop or self._hash_indices.get(hashes[last]) != last):
+            self._hash_indices.clear()
+            self._enumerated_hash_count = 0
+            self._indexed_hash_count = 0
+        if self._indexed_hash_count < stop:
+            self._hash_indices.update(
+                (hashes[i], i) for i in range(self._indexed_hash_count, stop)
+            )
+            self._indexed_hash_count = stop
+
+    def get_offload_key_position(self, key: OffloadKey) -> int | None:
+        position = self._offload_key_positions.get(key)
+        if position is not None:
+            return position
+        group = self._scheduler._group_configs_by_id.get(get_offload_group_idx(key))
+        if group is not None:
+            self._update_hash_index()
+            idx = self._hash_indices.get(get_offload_block_hash(key))
+            if idx is not None and (idx + 1) % group.hashes_per_chunk == 0:
+                return (idx + 1) * self._scheduler.config.tokens_per_hash
+        return None
+
+    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
+        # KVCR needs earlier resident keys even when only the tail transferred.
+        self._update_hash_index()
+        start = self._enumerated_hash_count
+        stop = len(self._hashes)
+        config = self._scheduler.config
+        if end_token is not None:
+            stop = min(stop, end_token // config.tokens_per_hash)
+        if start < stop:
+            for group in config.kv_group_configs:
+                stride = group.hashes_per_chunk
+                first = (start // stride + 1) * stride - 1
+                for i in range(first, stop, stride):
+                    key = make_offload_key(self._hashes[i], group.group_idx)
+                    self.set_offload_key_position(key, (i + 1) * config.tokens_per_hash)
+            self._enumerated_hash_count = stop
+        return ReqContext.get_prefix_keys(self, end_token)
 
     @property
     def _request_tokens(self) -> Request | _RequestTokens:
@@ -162,7 +216,10 @@ class _VllmReqContext(ReqContext):
 
 
 def _create_req_context(
-    req: Request, scheduler: "OffloadingConnectorScheduler"
+    req: Request,
+    scheduler: "OffloadingConnectorScheduler",
+    *,
+    block_hashes: Sequence[bytes] = (),
 ) -> ReqContext:
     params = req.kv_transfer_params
     load_filter = TierFilter.ALL
@@ -174,8 +231,10 @@ def _create_req_context(
         req_id=req.request_id,
         kv_transfer_params=params,
         kv_hints=req.kv_hints,
+        session_id=req.session_id,
         load_tier_filter=load_filter,
         _scheduler=scheduler,
+        _hashes=block_hashes,
     )
 
 
@@ -950,7 +1009,9 @@ class OffloadingConnectorScheduler:
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
-        req_context = _create_req_context(request, self)
+        req_context = _create_req_context(
+            request, self, block_hashes=request.block_hashes
+        )
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
@@ -1012,11 +1073,6 @@ class OffloadingConnectorScheduler:
             )
             return None, False
 
-        if request.resumable and self.num_hash_lookahead_tokens:
-            # Core may have recomputed block hashes after preemption.
-            for group_state in req_status.group_states:
-                group_state.offload_keys.clear()
-        req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
@@ -1391,7 +1447,6 @@ class OffloadingConnectorScheduler:
 
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
             req_status = self._req_status[req_id]
-            req_status.update_offload_keys()
 
             if is_full_table:
                 for group_state in req_status.group_states:
@@ -1439,7 +1494,9 @@ class OffloadingConnectorScheduler:
         # [first pending chunk * bsf, end) need checking, where the first
         # pending chunk is the lowest over the handlers and end is the
         # pre-extend length: earlier positions were already offloaded, later
-        # ones are fresh allocations from this step.
+        # ones are fresh allocations from this step. Positions past the
+        # request's offload token limit are never stored, unless a streaming
+        # update raises the limit of a resumable request.
         if (
             self._sliding_window_groups
             and self._current_batch_write_candidate_block_ids
@@ -1447,6 +1504,9 @@ class OffloadingConnectorScheduler:
             blocks_per_chunk = self.config.blocks_per_chunk
             for req_id, req_status in self._req_status.items():
                 ends = new_block_ids_end.get(req_id)
+                limit = (
+                    None if req_status.req.resumable else req_status.offload_token_limit
+                )
                 for i, config_group_idx in enumerate(self._sliding_window_groups):
                     group_state = req_status.group_states[config_group_idx]
                     first_live_idxs = (
@@ -1461,6 +1521,10 @@ class OffloadingConnectorScheduler:
                         * blocks_per_chunk
                     )
                     end = ends[i] if ends is not None else len(group_state.block_ids)
+                    if limit is not None:
+                        group_config = self.config.kv_group_configs[config_group_idx]
+                        limit_chunks = limit // group_config.tokens_per_chunk
+                        end = min(end, limit_chunks * blocks_per_chunk)
                     for j in range(start, end):
                         if (
                             group_state.block_ids[j]
@@ -1665,6 +1729,7 @@ class OffloadingConnectorScheduler:
             self._ready_ranks |= meta.ready_ranks
             if len(self._ready_ranks) >= self.config.num_workers:
                 self._offloading_enabled = True
+                self.manager.on_workers_ready()
                 logger.info(
                     "KV offloading enabled: all %d workers ready",
                     self.config.num_workers,
@@ -1859,10 +1924,6 @@ class OffloadingConnectorScheduler:
             return False, None
 
         self._maybe_observe_lookup_async_delay(req_status)
-
-        # Update offload keys with final block hash so the store handlers can
-        # create store jobs for the last block(s) on the next schedule step.
-        req_status.update_offload_keys()
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.

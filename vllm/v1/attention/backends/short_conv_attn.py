@@ -75,7 +75,6 @@ class ShortConvAttentionBackend(MambaCommonBackend):
         )
 
 
-
 class PleShortConvAttentionBackend(ShortConvAttentionBackend):
     """Short conv with speculative-decode (MTP) rows split from the regular
     decode/prefill rows, as the GDN backend does."""
