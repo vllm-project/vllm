@@ -4,12 +4,11 @@
 use std::time::Duration;
 
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
-use tool_parser::parsers::DeepSeek31Parser as ExternalDeepSeek31Parser;
 use vllm_parser::tool::test_utils::{split_by_chars, test_tools};
 use vllm_parser::tool::{DeepSeekV31ToolParser, Tool, ToolParser, ToolParserContext};
 
 mod utils;
-use utils::{feed_external_parser, feed_parser, openai_tools, test_tokenizer};
+use utils::{feed_parser, test_tokenizer};
 
 const CHUNK_CHARS: usize = 7;
 const LONG_NORMAL_TEXT_REPEATS: usize = 2048;
@@ -52,7 +51,6 @@ fn run_stream_group(
     expected_native_calls_len: usize,
 ) {
     let chunks = split_by_chars(text, chunk_chars);
-    let openai_tools = openai_tools(tools);
 
     let mut group = c.benchmark_group(name);
     group.sample_size(50);
@@ -77,25 +75,6 @@ fn run_stream_group(
                 let result = feed_parser(&mut *parser, black_box(&chunks));
                 debug_assert_eq!(result.0, expected_normal_text);
                 debug_assert_eq!(result.1, expected_native_calls_len);
-                black_box(result);
-            },
-            BatchSize::SmallInput,
-        )
-    });
-
-    group.bench_function("external_reuse_parser", |b| {
-        let mut parser = ExternalDeepSeek31Parser::new();
-        b.iter(|| {
-            let result = feed_external_parser(&mut parser, &openai_tools, black_box(&chunks));
-            black_box(result);
-        })
-    });
-
-    group.bench_function("external_create_parser", |b| {
-        b.iter_batched(
-            ExternalDeepSeek31Parser::new,
-            |mut parser| {
-                let result = feed_external_parser(&mut parser, &openai_tools, black_box(&chunks));
                 black_box(result);
             },
             BatchSize::SmallInput,
