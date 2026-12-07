@@ -3397,7 +3397,7 @@ async fn render_preserves_decode_options_and_stops_on_generate() {
             "request_id": "decode-opts-chat",
             "model": "render-model",
             "messages": [{"role": "user", "content": "hello"}],
-            "max_completion_tokens": 8,
+            "max_completion_tokens": 12,
             "stop": ["END"],
             "include_stop_str_in_output": true,
             "skip_special_tokens": false
