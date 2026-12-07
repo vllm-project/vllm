@@ -215,7 +215,7 @@ class RelPosMultiHeadAttention(EncoderMultiHeadAttention):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Relative attention over a padded batch or a packed sequence.
 
-        With ``lengths`` set, ``q``/``k``/``v`` are the same packed tensor and
+        With `lengths` set, `q`/`k`/`v` are the same packed tensor and
         each item's score matrix is built from its own slice; otherwise the
         padded/masked path runs unchanged.
         """
