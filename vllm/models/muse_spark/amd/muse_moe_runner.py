@@ -1094,9 +1094,12 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
         )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
-        if column_sharded_down_supported(layer.moe_config):
+        if self.experts_cls is MuseSparkAiterMxfp4Experts and (
+            column_sharded_down_supported(layer.moe_config)
+        ):
             # From the checkpoint layout, before the AITER shuffle below; the
-            # experts take it over when the kernel is built.
+            # experts take it over when the kernel is built. The gfx1250
+            # experts override that step and would leave it unused.
             weights = ColumnShardedDownWeights.from_checkpoint(
                 layer.w2_weight.data, layer.w2_weight_scale.data
             )
