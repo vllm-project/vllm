@@ -232,6 +232,19 @@ class ParserManager:
 
             return _KimiK3Parser
 
+        if reasoning_parser_name == "ernie45":
+            from vllm.parser.ernie45 import Ernie45Parser
+
+            r_cls = reasoning_parser_cls
+            t_cls = tool_parser_cls
+
+            class _Ernie45Parser(Ernie45Parser):
+                reasoning_parser_cls = r_cls
+                tool_parser_cls = t_cls
+                tool_strict_level = strict_level
+
+            return _Ernie45Parser
+
         if {reasoning_parser_name, tool_parser_name} & {
             "cohere_command3",
             "cohere_command4",
