@@ -86,6 +86,7 @@ def test_models(
         max_model_len=8192,
         enforce_eager=True,
         limit_mm_per_prompt={"image": 2, "video": 1},
+        skip_mm_profiling=True,
     ) as vllm_model:
         tokenizer = vllm_model.llm.get_tokenizer()
         prompts = [_build_prompt(tokenizer, item) for item in items]
