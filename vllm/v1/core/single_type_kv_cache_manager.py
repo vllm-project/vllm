@@ -221,7 +221,6 @@ class SingleTypeKVCacheManager(ABC):
         self.group_block_size = kv_cache_group.block_size
         self.block_size = kv_cache_group.block_size * self.dcp_world_size
         self.block_pool = block_pool
-        self.kv_cache_group = kv_cache_group
         self.enable_caching = enable_caching
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
@@ -3172,16 +3171,6 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         prefill_end: int = 0,
     ) -> int:
         assert not new_computed_blocks
-        if self.needs_hot(request_id, total_computed_tokens, num_local_computed_tokens):
-            return self.get_num_required_blocks(request_id)
-        return 0
-
-    def needs_hot(
-        self,
-        request_id: str,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-    ) -> bool:
         # A hot region is needed to read host-backed history: an external
         # import, a new request resuming a host prefix, or one already asked
         # to transition. Running requests keep their earlier answer.
@@ -3189,7 +3178,9 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         resumes_host_prefix = (
             num_local_computed_tokens > 0 and request_id not in self.num_cached_block
         )
-        return host_import or resumes_host_prefix or request_id in self.hot_required
+        if host_import or resumes_host_prefix or request_id in self.hot_required:
+            return self.get_num_required_blocks(request_id)
+        return 0
 
     def get_num_required_blocks(self, request_id: str) -> int:
         return max(

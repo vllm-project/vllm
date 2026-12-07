@@ -176,7 +176,7 @@ def is_known_kv_cache_dtype(name: str) -> bool:
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
-SlabSharing = Literal["exclusive", "shared", "prefer-exclusive"]
+SlabSharing = Literal["exclusive", "shared"]
 
 
 @config
@@ -314,9 +314,7 @@ class CacheConfig:
     - "exclusive": those of the slab of the requester's last block, then new
     slabs.
     - "shared": those of the slab of the requester's last block, then of any
-    held slab, fullest first, then new slabs.
-    - "prefer-exclusive": as "exclusive", then other open slabs, fullest first,
-    once the request's budget for fresh slabs runs out."""
+    held slab, fullest first, then new slabs."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the

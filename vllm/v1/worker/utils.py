@@ -336,12 +336,9 @@ def groups_with_metadata_builders(
 def customize_attention_spec(
     backend: type[AttentionBackend], spec: AttentionSpec, layer_name: str
 ) -> AttentionSpec:
-    """The backend's spec, with the largest block size the backend supports
-    that divides the spec's."""
-    spec = backend.customize_spec(spec)
-    return spec.copy_with_new_block_size(
-        select_common_block_size(spec.block_size, [backend], [spec], [[layer_name]])
-    )
+    """The backend's spec. Every layer keeps the global block size, which
+    `AttentionGroup.create_metadata_builders` checks the backend supports."""
+    return backend.customize_spec(spec)
 
 
 def customize_layer_config(

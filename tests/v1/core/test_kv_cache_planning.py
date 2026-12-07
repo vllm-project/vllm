@@ -1201,30 +1201,34 @@ def test_get_kv_cache_config_one_worker():
         ],
     )
 
-    # 3 full + 7 sliding, and 6 full + 5 sliding (typical for gpt-oss eagle):
-    # only groups of one layer leave no region unused
-    for num_full, num_sliding in [(3, 7), (6, 5)]:
+    # 3 full + 7 sliding pads the sliding layers to groups of three, and 6 full
+    # + 5 sliding (typical for gpt-oss eagle) pads them to one group of six.
+    for num_full, num_sliding, sliding_groups in [
+        (3, 7, [[0, 3, 6], [1, 4], [2, 5]]),
+        (6, 5, [[0, 1, 2, 3, 4]]),
+    ]:
         full, sliding, kv_cache_specs_hybrid = _hybrid_layers(num_full, num_sliding)
+        groups = [full] + [[sliding[i] for i in group] for group in sliding_groups]
         kv_cache_config_hybrid = get_kv_cache_configs(
-            vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 32]
+            vllm_config,
+            [kv_cache_specs_hybrid],
+            [mem_per_block_per_layer * num_full * 32],
         )[0]
         assert kv_cache_config_hybrid == KVCacheConfig(
             num_blocks=32,
             kv_cache_tensors=[
                 KVCacheTensor(
-                    size=mem_per_block_per_layer * 32,
-                    layers=[name],
+                    size=mem_per_block_per_layer * num_full * 32,
+                    layers=layers,
                     layer_stride=mem_per_block_per_layer * 32,
                     block_stride=mem_per_block_per_layer,
                 )
-                for name in full + sliding
+                for layers in groups
             ],
-            kv_cache_groups=[
-                new_kv_cache_group([name], new_kv_cache_layer()) for name in full
-            ]
+            kv_cache_groups=[new_kv_cache_group(full, new_kv_cache_layer())]
             + [
-                new_kv_cache_group([name], new_sliding_window_layer())
-                for name in sliding
+                new_kv_cache_group(layers, new_sliding_window_layer())
+                for layers in groups[1:]
             ],
         )
 
@@ -1361,27 +1365,69 @@ def _hybrid_layers(num_full: int, num_sliding: int):
     return full, sliding, layers
 
 
-def test_layer_outer_groups_take_largest_common_divisor_of_layer_counts():
-    # Groups of ten leave no region unused, and are the fewest that do.
+def test_layer_outer_groups_take_the_smallest_bucket():
+    # Groups of twenty: the sliding-window layers pad to two groups.
     full, sliding, layers = _hybrid_layers(20, 30)
     groups = get_kv_cache_groups(_grouping_config(), layers)
     assert [group.layer_names for group in groups] == [
-        full[0::2],
-        full[1::2],
-        sliding[0::3],
-        sliding[1::3],
-        sliding[2::3],
+        full,
+        sliding[0::2],
+        sliding[1::2],
     ]
 
 
-def test_layer_outer_split_caps_groups_per_block_table():
-    # One-layer groups would waste no region but need 30 sliding-window groups;
-    # groups of five are the cheapest within the cap of eight.
-    full, sliding, layers = _hybrid_layers(1, 30)
-    groups = get_kv_cache_groups(_grouping_config(), layers)
-    assert [group.layer_names for group in groups] == [full] + [
-        sliding[i::6] for i in range(6)
-    ]
+def test_draft_only_bucket_does_not_set_the_group_size():
+    """Muse Spark shape: 46 sliding-window + 16 full-attention target layers and a
+    5-layer DSpark drafter whose tail-only manager gets its own bucket. Groups are
+    sized from the target's buckets (16), so the full-attention layers fill one
+    unpadded group; sizing from the draft bucket (5) would pad them to 20."""
+    spec = new_kv_cache_spec()
+    specs = {}
+    for i in range(62):
+        specs[f"target.{i}.attn"] = (
+            full_layer(spec) if i % 4 == 1 else sliding_window_layer(spec, 128)
+        )
+    for i in range(5):
+        specs[f"draft.{i}.attn"] = replace(
+            DFlashSlidingWindowManager.layer_config(
+                spec,
+                sliding_window=128,
+                num_speculative_tokens=3,
+                num_lookahead_tokens=3,
+            ),
+            is_draft=True,
+        )
+    assert sum(lc.manager_cls is FullAttentionManager for lc in specs.values()) == 16
+
+    groups = get_kv_cache_groups(_grouping_config(), specs)
+
+    full_groups = [g for g in groups if g.manager_cls is FullAttentionManager]
+    assert [len(g.layer_names) for g in full_groups] == [16]
+    sw_groups = [g for g in groups if g.manager_cls is SlidingWindowManager]
+    assert sorted(len(g.layer_names) for g in sw_groups) == [15, 15, 16]
+    draft_groups = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
+    assert [len(g.layer_names) for g in draft_groups] == [5]
+    assert len(groups) == 5
+
+
+def test_full_attention_draft_only_bucket_still_sets_the_group_size():
+    """A draft-only full-attention bucket (here split off by its DCP layout) is
+    unbounded, so it still sizes the groups instead of being padded per token."""
+    spec = new_kv_cache_spec()
+    specs = {
+        f"target.{i}.attn": (
+            full_layer(spec) if i % 4 == 1 else sliding_window_layer(spec, 128)
+        )
+        for i in range(62)
+    }
+    specs["draft.0.attn"] = replace(
+        full_layer(replace(spec, dcp_sharded=False)), is_draft=True
+    )
+
+    groups = get_kv_cache_groups(_grouping_config(), specs)
+
+    assert {len(g.layer_names) for g in groups} == {1}
+    assert len(groups) == 63
 
 
 def test_block_outer_layers_are_never_split():

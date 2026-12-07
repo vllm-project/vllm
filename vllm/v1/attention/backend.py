@@ -140,15 +140,12 @@ class AttentionBackend(ABC):
         if not supported_kernel_block_sizes:
             return True
 
-        for supported_size in supported_kernel_block_sizes:
-            if isinstance(supported_size, MultipleOf):
-                supported_size = supported_size.base
-            # With hybrid_blocks feature, the framework-level block size
-            # only needs to be a multiple of the kernel's requirement,
-            # even if the kernel requires a fixed block_size.
-            if block_size % supported_size == 0:
-                return True
-        return False
+        return any(
+            block_size % size.base == 0
+            if isinstance(size, MultipleOf)
+            else block_size == size
+            for size in supported_kernel_block_sizes
+        )
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":

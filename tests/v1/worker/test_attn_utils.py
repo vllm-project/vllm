@@ -79,7 +79,7 @@ from vllm.v1.worker.utils import (
         (True, 64, [32, 64], [16, 32], 32, 32),
         (True, 64, [MultipleOf(16)], [32], 32, 32),
         (True, 64, [64], [32], None, None),
-        (False, 256, [64], [64], 64, 64),
+        (False, 256, [64], [64], 256, 256),
         (True, 384, [MultipleOf(32)], [128, 256], 128, 128),
     ],
 )
@@ -1149,17 +1149,6 @@ def _attention_group(supported_sizes):
         customize_spec=lambda spec: spec,
     )
     return AttentionGroup(backend, ["layer.0"], spec, 0)
-
-
-@pytest.mark.parametrize(
-    ("supported_sizes", "block_size"), [([128, 256], 256), ([MultipleOf(16)], 1024)]
-)
-def test_attention_spec_takes_largest_supported_block_size(supported_sizes, block_size):
-    """A layer's blocks are the largest its backend supports that divide the
-    configured block."""
-    group = _attention_group(supported_sizes)
-    spec = customize_attention_spec(group.backend, group.kv_cache_spec, "layer.0")
-    assert spec.block_size == block_size
 
 
 def test_metadata_builders_reject_unsupported_block_size():

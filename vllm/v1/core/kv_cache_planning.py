@@ -19,7 +19,6 @@ from vllm.v1.core.kv_cache_config_builder import (
 )
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
-    is_mamba_group,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -260,15 +259,12 @@ def _get_region_widths(
 
 # A slab holds at most this many blocks of the group with the largest block.
 _MAX_SLAB_BLOCKS = 4
-# Layers that could share a block table are split into at most this many groups.
-_MAX_GROUPS_PER_BLOCK_TABLE = 8
 
 
 def _assign_slabs(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
-) -> tuple[Fraction, list[KVCacheGroup]]:
-    """Choose how many blocks of every group one slab holds, and return the
-    bytes the blocks of a `max_model_len` request then take with the groups.
+) -> list[KVCacheGroup]:
+    """Choose how many blocks of every group one slab holds.
 
     A slab is regions of `width` bytes: one region holding whole blocks when
     block-outermost, a region per layer otherwise. Every width that is a whole
@@ -317,8 +313,7 @@ def _assign_slabs(
         if several
         for m in range(cdiv(largest, unit), _MAX_SLAB_BLOCKS * largest // unit + 1)
     }
-    width = min(sorted(widths), key=cost)
-    return cost(width)[0], assign(width)
+    return assign(min(sorted(widths), key=cost))
 
 
 def _get_kv_cache_bytes_per_block(
@@ -597,35 +592,36 @@ def get_kv_cache_groups(
                 break
         else:
             buckets.append({name: layer_config})
-    # Layer-outermost groups all start at a slab's first region, so a group
-    # with fewer layers than another leaves regions of its slabs unused. Try
-    # splitting every bucket into groups of at most `size` layers, for each size
-    # that splits some bucket evenly, and keep the cheapest. Stride the layers:
-    # a contiguous split gives the groups of a pipeline stage uneven layers.
-    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    sizes = {max(map(len, buckets))}
-    if not layout.is_block_outermost:
-        sizes |= {
-            cdiv(len(bucket), num_groups)
+    # Layer-outermost groups all start at a slab's first region, so a group with
+    # fewer layers than another leaves regions of its slabs unused. Split every
+    # bucket into groups of as many layers as the smallest bucket, or as the
+    # largest when it is under 1.5 times that. Hidden-state and draft-only
+    # sliding-window buckets cost little to pad, so they do not size the groups.
+    # Stride the layers: a contiguous split gives the groups of a pipeline stage
+    # uneven layers.
+    group_size = max(map(len, buckets))
+    if not vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost:
+        lengths = [len(b) for b in buckets if _sizes_groups(b)] or [group_size]
+        group_size = max(lengths)
+        if group_size >= 1.5 * min(lengths):
+            group_size = min(lengths)
+    return _assign_slabs(
+        vllm_config,
+        [
+            KVCacheGroup.from_layers(dict(list(bucket.items())[i::n]))
             for bucket in buckets
-            for num_groups in range(1, _MAX_GROUPS_PER_BLOCK_TABLE + 1)
-        }
-    candidates = []
-    for size in sorted(sizes, reverse=True):
-        num_groups = [cdiv(len(bucket), size) for bucket in buckets]
-        if max(num_groups) > _MAX_GROUPS_PER_BLOCK_TABLE:
-            continue
-        candidates.append(
-            _assign_slabs(
-                vllm_config,
-                [
-                    KVCacheGroup.from_layers(dict(list(bucket.items())[i::n]))
-                    for bucket, n in zip(buckets, num_groups)
-                    for i in range(n)
-                ],
-            )
-        )
-    return min(candidates, key=lambda candidate: candidate[0])[1]
+            for n in [cdiv(len(bucket), group_size)]
+            for i in range(n)
+        ],
+    )
+
+
+def _sizes_groups(bucket: dict[str, KVCacheLayerConfig]) -> bool:
+    first = next(iter(bucket.values()))
+    return not isinstance(first.spec, HiddenStateCacheSpec) and not (
+        issubclass(first.manager_cls, SlidingWindowManager)
+        and all(layer_config.is_draft for layer_config in bucket.values())
+    )
 
 
 def get_kv_cache_groups_from_builder(
@@ -1101,29 +1097,17 @@ def resolve_mamba_block_size(
     """Mamba block size for every worker's prefix-caching Mamba specs, or None if
     the workers already agree.
 
-    Without `prefix_match_unit`, a hybrid model's Mamba block holds the tokens
-    of a slab of each other group's blocks. Otherwise, as each worker sizes its
-    Mamba blocks from the attention layers it holds, which a pipeline stage may
-    lack, the result is the largest size that every attention block size of the
+    Each worker sizes its Mamba blocks from the attention layers it holds, which
+    a pipeline stage may lack, but the scheduler aligns every Mamba group to one
+    size. The result is the largest size that every attention block size of the
     model is a multiple of.
     """
-    cache_config = vllm_config.cache_config
-    if not cache_config.enable_prefix_caching:
+    if not vllm_config.cache_config.enable_prefix_caching:
         return None
     configs = [lc for worker in layer_configs for lc in worker.values()]
     mamba_sizes = {
         lc.spec.block_size for lc in configs if isinstance(lc.spec, MambaSpec)
     }
-    if vllm_config.model_config.is_hybrid and cache_config.prefix_match_unit is None:
-        # Mirrors main's default hit granularity for hybrids; TODO: revisit.
-        size = math.lcm(
-            *(
-                group.block_size * group.blocks_per_slab
-                for group in get_global_kv_cache_groups(vllm_config, layer_configs)
-                if group.prefix_cacheable and not is_mamba_group(group)
-            )
-        )
-        return None if mamba_sizes == {size} else size
     if len(mamba_sizes) <= 1:
         return None
     return math.gcd(

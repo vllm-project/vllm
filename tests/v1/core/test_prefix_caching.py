@@ -962,10 +962,7 @@ def test_hisparse_keeps_resident_pages_until_hot_buffer_is_allocated(enable_cach
     assert "first" in coordinator.take_residency_updates(["first"])
 
 
-@pytest.mark.parametrize("packed_indexer", [False, True])
-def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
-    packed_indexer,
-):
+def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk():
     """A hot region fits even when hot plus the next chunk do not fit together.
 
     Every page is written back, the two newest stay pinned as the active tail,
@@ -973,22 +970,13 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
     """
     num_resident_groups = 3
     shared_pages = (0,)
-    config = make_hisparse_kv_cache_config(
-        (2 if packed_indexer else 8) + 10 * num_resident_groups,
+    manager = make_hisparse_kv_cache_manager(
+        8 + 10 * num_resident_groups,
         32,
-        num_resident_groups=num_resident_groups,
-    )
-    if packed_indexer:
-        config.slab_sharing = "prefer-exclusive"
-        config.kv_cache_groups[1] = replace(
-            config.kv_cache_groups[1], blocks_per_slab=4
-        )
-    manager = make_kv_cache_manager(
-        config,
         max_model_len=256,
         max_in_flight_tokens=8 * HISPARSE_BLOCK_SIZE,
+        num_resident_groups=num_resident_groups,
         enable_caching=True,
-        hash_block_size=HISPARSE_BLOCK_SIZE,
     )
     request = make_request(
         "transition", list(range(8 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
@@ -1010,23 +998,17 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
         hot.require_hot(request.request_id)
     free = manager.block_pool.get_num_free_blocks()
     # Two new indexer blocks, plus two resident and two hot blocks per group.
-    indexer_slabs = 0 if packed_indexer else 2
-    gross_budget = indexer_slabs + 4 * num_resident_groups
+    gross_budget = 2 + 4 * num_resident_groups
     assert 2 * num_resident_groups <= free < gross_budget
     reclaimable = (4 - len(shared_pages)) * num_resident_groups
     assert coordinator.get_num_reclaimable_blocks(request.request_id) == reclaimable
 
-    # Leave headroom in the packed case so admission must credit preallocated Hot.
-    reserved = 3 if packed_indexer else 0
-    blocks = manager.allocate_slots(
-        request, 2 * HISPARSE_BLOCK_SIZE, reserved_blocks=reserved
-    )
+    blocks = manager.allocate_slots(request, 2 * HISPARSE_BLOCK_SIZE)
 
     assert blocks is not None
     assert manager.block_pool.get_num_free_blocks() == (
         free + reclaimable - gross_budget
     )
-    assert manager.block_pool.get_num_free_blocks() >= reserved
     assert not coordinator.request_states[request.request_id].pinned_clean & set(
         range(4)
     )
@@ -3155,7 +3137,7 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
     # Create minimal mock with just the needed attributes
     mock = SimpleNamespace(
         block_size=block_size,
-        kv_cache_manager=manager,
+        cache_config=SimpleNamespace(block_size=block_size),
         max_num_scheduled_tokens=3 * block_size,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -7705,47 +7687,3 @@ def test_slab_admission_admits_blocks_the_request_already_holds():
     blocks = manager.allocate_slots(req, 3 * 16)
 
     assert blocks is not None and blocks.get_block_ids() == ([9, 10, 11],)
-
-
-def test_slab_prefer_exclusive_preserves_reserved_headroom():
-    config = make_kv_cache_config(16, 3)
-    config.slab_sharing = "prefer-exclusive"
-    config.kv_cache_groups = [
-        replace(group, blocks_per_slab=4) for group in config.kv_cache_groups
-    ]
-    manager = make_kv_cache_manager(
-        config, max_model_len=8192, enable_caching=True, hash_block_size=16
-    )
-    first = make_request("first", [1] * 16, 16, sha256)
-    second = make_request("second", [2] * 16, 16, sha256)
-    assert manager.allocate_slots(first, 16) is not None
-
-    blocks = manager.allocate_slots(second, 16, reserved_blocks=1)
-
-    assert blocks is not None
-    assert blocks.get_block_ids() == ([5],)
-    assert manager.block_pool.get_num_free_blocks() == 1
-
-
-def test_slab_prefer_exclusive_leaves_each_pool_its_minimum():
-    config = make_kv_cache_config(16, 4)
-    config.slab_sharing = "prefer-exclusive"
-    (group,) = config.kv_cache_groups
-    config.kv_cache_groups = [
-        replace(group, blocks_per_slab=4),
-        new_kv_cache_group(["other"], group.distinct_specs[0]),
-    ]
-    manager = make_kv_cache_manager(
-        config, max_model_len=8192, enable_caching=True, hash_block_size=16
-    )
-    first = make_request("first", [1] * 16, 16, sha256)
-    second = make_request("second", [2] * 16, 16, sha256)
-    assert manager.allocate_slots(first, 16) is not None
-    assert manager.block_pool.get_num_free_blocks() == 1
-
-    # The first group borrows a spare so the second can take the last slab.
-    blocks = manager.allocate_slots(second, 16)
-
-    assert blocks is not None
-    assert blocks.get_block_ids() == ([5], [3])
-    assert manager.block_pool.get_num_free_blocks() == 0

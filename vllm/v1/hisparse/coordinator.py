@@ -500,34 +500,27 @@ class HiSparseCoordinator:
         )
 
     def try_preallocate_hot(
-        self,
-        request_id: str,
-        shortfall: int,
-        available: int,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-    ) -> int | None:
-        """Return how many planned slabs Hot fulfilled, or None if it can't fit."""
+        self, request_id: str, shortfall: int, available: int
+    ) -> bool:
+        """Fund this allocation only if Hot fits and reclaim covers the shortfall."""
         if not self.resident_managers:
-            return None
+            return False
         upfront = 0
-        fulfilled = 0
         for manager in self.hot_managers:
             missing = manager.get_num_required_blocks(request_id)
             upfront += missing
-            if manager.needs_hot(
-                request_id, total_computed_tokens, num_local_computed_tokens
-            ):
-                fulfilled += missing
+            # A running request's ordinary estimate counts Hot only after it
+            # has been requested. Charge any additional Hot groups here.
+            if request_id not in manager.hot_required:
+                shortfall += missing
         if not upfront or upfront > available:
-            return None
-        shortfall += upfront - fulfilled
+            return False
         if self.get_num_reclaimable_blocks(request_id) < shortfall:
-            return None
+            return False
         for manager in self.hot_managers:
             manager.preallocate(request_id)
         self.update_residency(request_id)
-        return fulfilled
+        return True
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
