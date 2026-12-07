@@ -333,7 +333,7 @@ def test_modelopt_linear_algos_table_matches_resolve():
         "FP8",
         "FP8_PER_CHANNEL_PER_TOKEN",
         "FP8_PB_WO",
-        "FP8_WO",
+        "W8A16_FP8",
     )
     assert algos_owned_by("modelopt_fp4") == ("NVFP4", "W4A16_NVFP4")
     assert algos_owned_by("modelopt_mxfp8") == ("MXFP8",)
@@ -2088,30 +2088,32 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
 @pytest.mark.parametrize(
     ("config_cls", "quantization"),
     [
-        (ModelOptFp8Config, {"quant_algo": "FP8_WO"}),
+        (ModelOptFp8Config, {"quant_algo": "W8A16_FP8"}),
         (
             ModelOptMixedPrecisionConfig,
             {
                 "quant_algo": "MIXED_PRECISION",
                 "quantized_layers": {
-                    "model.layers.0.mlp.experts.0.down_proj": {"quant_algo": "FP8_WO"}
+                    "model.layers.0.mlp.experts.0.down_proj": {
+                        "quant_algo": "W8A16_FP8"
+                    }
                 },
             },
         ),
     ],
 )
-def test_modelopt_fp8_wo_rejects_moe(config_cls, quantization):
-    """FP8_WO is linear-only: routed experts must fail rather than load as an
+def test_modelopt_w8a16_fp8_rejects_moe(config_cls, quantization):
+    """W8A16_FP8 is linear-only: routed experts must fail rather than load as an
     unquantized or W8A8 FP8 MoE."""
     config = config_cls.from_config({"quantization": quantization})
-    with pytest.raises(NotImplementedError, match="FP8_WO"):
+    with pytest.raises(NotImplementedError, match="W8A16_FP8"):
         config.get_quant_method(
             MagicMock(spec=RoutedExperts), "model.layers.0.mlp.experts"
         )
 
 
-def test_modelopt_fp8_wo_checkpoint_config_resolves_to_modelopt():
-    """A ModelOpt checkpoint with a top-level FP8_WO quant_algo maps to the
+def test_modelopt_w8a16_fp8_checkpoint_config_resolves_to_modelopt():
+    """A ModelOpt checkpoint with a top-level W8A16_FP8 quant_algo maps to the
     modelopt FP8 config, not 'Unknown ModelOpt quant algo'."""
     from vllm.transformers_utils.model_arch_config_convertor import (
         ModelArchConfigConvertorBase,
@@ -2119,23 +2121,23 @@ def test_modelopt_fp8_wo_checkpoint_config_resolves_to_modelopt():
 
     quant_cfg = {
         "producer": {"name": "modelopt"},
-        "quantization": {"quant_algo": "FP8_WO"},
+        "quantization": {"quant_algo": "W8A16_FP8"},
     }
     hf_config = SimpleNamespace(quantization_config=quant_cfg)
     resolved = ModelArchConfigConvertorBase(
         hf_config, hf_config
     ).get_quantization_config()
     assert resolved["quant_method"] == "modelopt"
-    assert ModelOptFp8Config.from_config(resolved).quant_method == "FP8_WO"
+    assert ModelOptFp8Config.from_config(resolved).quant_method == "W8A16_FP8"
 
 
-def test_modelopt_fp8_wo_is_per_tensor_weight_only():
-    """FP8_WO: per-tensor FP8 weights with unquantized activations (W8A16), so
+def test_modelopt_w8a16_fp8_is_per_tensor_weight_only():
+    """W8A16_FP8: per-tensor FP8 weights with unquantized activations (W8A16), so
     it runs on a weight-only kernel also on GPUs with FP8 tensor cores."""
     from vllm.model_executor.layers.linear import LinearBase
     from vllm.model_executor.layers.quantization import modelopt as m
 
-    spec, _, fmt = m.resolve("FP8_WO", None, "model.layers.0.mlp.down_proj")
+    spec, _, fmt = m.resolve("W8A16_FP8", None, "model.layers.0.mlp.down_proj")
     assert spec.weight == m.kFp8StaticTensorSym and spec.activation is None
     assert fmt is m._DROP_INPUT_SCALE
     config = m.ModelOptMixedPrecisionConfig.from_config(
@@ -2143,7 +2145,7 @@ def test_modelopt_fp8_wo_is_per_tensor_weight_only():
             "quantization": {
                 "quant_algo": "MIXED_PRECISION",
                 "quantized_layers": {
-                    "model.layers.0.mlp.down_proj": {"quant_algo": "FP8_WO"}
+                    "model.layers.0.mlp.down_proj": {"quant_algo": "W8A16_FP8"}
                 },
             }
         }
@@ -2155,8 +2157,8 @@ def test_modelopt_fp8_wo_is_per_tensor_weight_only():
     assert method.spec.activation is None
 
 
-def test_modelopt_fp8_wo_selects_from_the_w8a16_kernels(monkeypatch):
-    """FP8_WO takes the W8A16 kernel list (Humming, then FP8 Marlin) without a
+def test_modelopt_w8a16_fp8_selects_from_the_w8a16_kernels(monkeypatch):
+    """W8A16_FP8 takes the W8A16 kernel list (Humming, then FP8 Marlin) without a
     forced kernel. FP8 W8A8 keeps the activation-quantized FP8 kernel path."""
     from vllm.config.quantization import QuantSpec
     from vllm.model_executor.layers.quantization import modelopt as m
@@ -2167,7 +2169,7 @@ def test_modelopt_fp8_wo_selects_from_the_w8a16_kernels(monkeypatch):
     monkeypatch.setattr(m, "init_fp8_linear_kernel", lambda **kw: w8a8.append(kw))
     rt = m.RuntimeDtypes(torch.bfloat16, torch.bfloat16)
 
-    spec, _, _ = m.resolve("FP8_WO", None, "model.layers.0.mlp.down_proj")
+    spec, _, _ = m.resolve("W8A16_FP8", None, "model.layers.0.mlp.down_proj")
     m.select_linear_kernel(spec, MagicMock(), rt, weight_shape=(256, 512))
     # The kernel gets the per-channel key: the scales are expanded after loading.
     assert w8a16[0]["weight_quant_key"] == m.kFp8StaticChannelSym
@@ -2179,8 +2181,10 @@ def test_modelopt_fp8_wo_selects_from_the_w8a16_kernels(monkeypatch):
     assert len(w8a16) == 1
 
 
-@pytest.mark.parametrize("quant_algo", ["FP8_WO", "FP8"])
-def test_modelopt_fp8_wo_keeps_fused_shard_scales(monkeypatch, dist_init, quant_algo):
+@pytest.mark.parametrize("quant_algo", ["W8A16_FP8", "FP8"])
+def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
+    monkeypatch, dist_init, quant_algo
+):
     """A weight-only layer keeps its FP8 codes and each fused shard's scale, as
     one scale per channel. A W8A8 FP8 layer is requantized to the largest scale."""
     from vllm.model_executor.layers.quantization import modelopt as m
@@ -2208,7 +2212,7 @@ def test_modelopt_fp8_wo_keeps_fused_shard_scales(monkeypatch, dist_init, quant_
     layer.weight_scale.data.copy_(torch.tensor([0.5, 2.0]))
     m.KFp8StaticTensor().process(layer, m.WEIGHT)
     assert torch.equal(layer.weight.view(torch.uint8), weight.t().view(torch.uint8))
-    if quant_algo == "FP8_WO":
+    if quant_algo == "W8A16_FP8":
         assert requantized == []
         expected = torch.tensor([0.5, 0.5, 2.0, 2.0, 2.0, 2.0])
         assert torch.equal(layer.weight_scale.flatten(), expected)

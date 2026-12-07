@@ -182,7 +182,7 @@ LINEAR_ALGOS: dict[str, tuple[str, str]] = {
     # FP8 128x128 per-block weight (ModelOpt may emit this lowercase).
     "FP8_PB_WO": ("modelopt", "fp8_config"),
     # FP8 per-tensor weight, fp16/bf16 activations (W8A16, weight-only).
-    "FP8_WO": ("modelopt", "fp8_config"),
+    "W8A16_FP8": ("modelopt", "fp8_config"),
     # NVFP4 W4A4: 4-bit float weights AND 4-bit float activations.
     "NVFP4": ("modelopt_fp4", "nvfp4_config"),
     # W4A16 NVFP4: 4-bit float weights, fp16/bf16 activations.
@@ -212,11 +212,11 @@ def _pack_int8_pb_wo(weight: torch.Tensor) -> torch.Tensor:
     return (weight.contiguous().view(torch.uint8) ^ 0x80).view(torch.int32)
 
 
-# FP8_WO is weight-only and has no MoE method.
-def _reject_fp8_wo_moe(quant_algo: str | None, prefix: str) -> None:
-    if quant_algo is not None and quant_algo.upper() == "FP8_WO":
+# W8A16_FP8 is weight-only and has no MoE method.
+def _reject_w8a16_fp8_moe(quant_algo: str | None, prefix: str) -> None:
+    if quant_algo is not None and quant_algo.upper() == "W8A16_FP8":
         raise NotImplementedError(
-            f"ModelOpt FP8_WO supports linear layers only; {prefix} is a "
+            f"ModelOpt W8A16_FP8 supports linear layers only; {prefix} is a "
             "FusedMoE layer."
         )
 
@@ -499,7 +499,7 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
-            _reject_fp8_wo_moe(self.quant_method, prefix)
+            _reject_w8a16_fp8_moe(self.quant_method, prefix)
         return super().get_quant_method(layer, prefix)
 
     def get_supported_act_dtypes(self) -> list[torch.dtype]:
@@ -2449,7 +2449,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         quant_algo = self._resolve_quant_algo(prefix)
         if isinstance(layer, RoutedExperts):
-            _reject_fp8_wo_moe(quant_algo, prefix)
+            _reject_w8a16_fp8_moe(quant_algo, prefix)
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (
@@ -3145,7 +3145,7 @@ def select_linear_kernel(
         )
     act = spec.activation
     if act is None and w == kFp8StaticTensorSym:
-        # FP8_WO (W8A16): a weight-only FP8 kernel (Humming, FP8 Marlin), which
+        # W8A16_FP8: a weight-only FP8 kernel (Humming, FP8 Marlin), which
         # expands the FP8 weights in the GEMM and takes 16-bit activations.
         return init_wfp8_a16_linear_kernel(
             # KFp8StaticTensor.process expands the scales to one per channel.
@@ -3477,8 +3477,8 @@ def resolve(algo: str, subcfg, prefix: str):
             ctx,
             None,
         )
-    if algo == "FP8_WO":
-        # Per-tensor static weight, no activation quant (W8A16 -> FP8 Marlin).
+    if algo == "W8A16_FP8":
+        # Per-tensor static weight, no activation quant (the W8A16 kernels).
         # A legacy input_scale is dropped, as for W4A16_NVFP4.
         return (
             QuantSpec(weight=kFp8StaticTensorSym, activation=None),
