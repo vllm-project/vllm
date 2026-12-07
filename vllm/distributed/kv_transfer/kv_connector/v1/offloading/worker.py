@@ -259,14 +259,23 @@ class OffloadingConnectorWorker:
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
 
-        for job in flushed + self._unsubmitted_store_jobs:
-            self._submit_store(job)
-        self._unsubmitted_store_jobs = []
-
+        deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
+            flushed_deferred = [j for j in deferred if j.job_id in jobs_to_flush]
+            unflushed_deferred = [j for j in deferred if j.job_id not in jobs_to_flush]
+
+            # Submit the flush copies before the unflushed ones, so they do not
+            # queue behind transfers that may overlap this step's forward.
+            for job in flushed + flushed_deferred:
+                self._submit_store(job)
             # This step's forward waits for the copies on the device, so the
             # host does not sleep here.
             self.worker.make_compute_wait(jobs_to_flush)
+            for job in unflushed_deferred:
+                self._submit_store(job)
+        else:
+            for job in deferred:
+                self._submit_store(job)
 
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
