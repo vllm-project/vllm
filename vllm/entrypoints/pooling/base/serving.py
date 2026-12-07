@@ -20,7 +20,6 @@ from vllm.entrypoints.serve.engine.types import AnyRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.lora.request import LoRARequest
 from vllm.renderers.base import BaseRenderer
-from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
@@ -41,7 +40,6 @@ class PoolingBaseServing(ABC, BaseServing):
         models: OpenAIServingModels,
         *,
         request_logger: RequestLogger | None,
-        chat_template_config: ChatTemplateConfig | None = None,
         return_tokens_as_token_ids: bool = False,
         log_error_stack: bool = False,
     ):
@@ -56,7 +54,6 @@ class PoolingBaseServing(ABC, BaseServing):
         self.vllm_config = engine_client.vllm_config
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.log_error_stack = log_error_stack
-        self.chat_template_config = chat_template_config
 
         # Shared thread pool executor for preprocessing and postprocessing.
         self._executor: Executor = self.renderer._executor
@@ -244,7 +241,6 @@ class PoolingServing(PoolingBaseServing, ABC):
         self.io_processor = self.init_io_processor(
             vllm_config=self.vllm_config,
             renderer=self.renderer,
-            chat_template_config=self.chat_template_config,
         )
 
     @abstractmethod
@@ -252,7 +248,6 @@ class PoolingServing(PoolingBaseServing, ABC):
         self,
         vllm_config: VllmConfig,
         renderer: BaseRenderer,
-        chat_template_config: ChatTemplateConfig | None,
     ) -> PoolingIOProcessor:
         raise NotImplementedError
 

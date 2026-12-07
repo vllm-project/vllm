@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import warnings
 from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
@@ -22,7 +24,9 @@ from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer, ChatParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
+    ChatTemplateConfig,
     ChatTemplateContentFormatOption,
+    load_chat_template,
 )
 from vllm.renderers.inputs.preprocess import (
     conversation_to_seq,
@@ -53,7 +57,48 @@ class OfflineInferenceMixin:
     renderer: BaseRenderer
     llm_engine: "LLMEngine"
     model_config: ModelConfig
-    chat_template: str | None
+    runner_type: str
+
+    def setup_renderer(
+        self,
+        chat_template_config: ChatTemplateConfig | None = None,
+        chat_template: Path | str | None = None,
+    ) -> None:
+        if chat_template is not None:
+            warnings.warn(
+                "LLM(chat_template=...) is deprecated. "
+                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            if chat_template_config is None:
+                chat_template_config = ChatTemplateConfig(
+                    chat_template=load_chat_template(chat_template)
+                )
+
+        self.renderer = self.llm_engine.renderer
+        self.renderer.set_chat_template_config(chat_template_config)
+        self.renderer.warmup()
+
+        # The renderer thread pool is only consumed by the async renderer
+        # path; the synchronous `LLM` entrypoint runs multimodal
+        # preprocessing serially. Warn so the setting is not a silent
+        # no-op. See vllm-project/vllm#42901.
+        renderer_num_workers = self.model_config.renderer_num_workers
+        if (
+            renderer_num_workers is not None
+            and renderer_num_workers > 1
+            and self.runner_type != "pooling"
+        ):
+            logger.warning_once(
+                "`renderer_num_workers=%d` was set, but the offline `LLM` "
+                "entrypoint uses the synchronous renderer path and runs "
+                "multimodal preprocessing serially across prompts. The "
+                "renderer thread pool is only consumed by the async "
+                "renderer path used by `vllm serve` / `AsyncLLM`, so this "
+                "setting has no effect here.",
+                renderer_num_workers,
+            )
 
     def _resolve_mm_lora(
         self,
@@ -159,14 +204,8 @@ class OfflineInferenceMixin:
     def _preprocess_chat(
         self,
         conversations: Sequence[list[ChatCompletionMessageParam]],
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        chat_template_kwargs: dict[str, Any] | None = None,
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
-        tools: list[dict[str, Any]] | None = None,
+        chat_params: ChatParams,
         tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> Sequence[EngineInput]:
         """Convert a list of conversations into prompts so that they can then
         be used as input for other LLM APIs.
@@ -179,25 +218,6 @@ class OfflineInferenceMixin:
         """
         renderer = self.renderer
 
-        chat_params = ChatParams(
-            chat_template=(
-                self.chat_template if chat_template is None else chat_template
-            ),
-            chat_template_content_format=chat_template_content_format,
-            chat_template_kwargs=merge_kwargs(
-                chat_template_kwargs,
-                dict(
-                    add_generation_prompt=add_generation_prompt,
-                    continue_final_message=continue_final_message,
-                    tools=tools,
-                    tokenize=(
-                        renderer.is_mistral_tokenizer
-                        or self.model_config.enable_prompt_embeds
-                    ),
-                ),
-            ),
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
         # The chat template is responsible for emitting BOS/EOS, so do not let
         # the tokenizer add them again unless the caller asks for it. This
         # matches the online chat API (`ChatCompletionRequest.add_special_tokens`
@@ -208,6 +228,7 @@ class OfflineInferenceMixin:
             **(tokenization_kwargs or {}),
         }
         tok_params = renderer.default_chat_tok_params.with_kwargs(**tokenization_kwargs)
+        mm_processor_kwargs = chat_params.mm_processor_kwargs
         prompt_extras = (
             None
             if mm_processor_kwargs is None
@@ -222,32 +243,6 @@ class OfflineInferenceMixin:
         )
 
         return engine_inputs
-
-    def _preprocess_chat_one(
-        self,
-        conversation: list[ChatCompletionMessageParam],
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        chat_template_kwargs: dict[str, Any] | None = None,
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
-        tools: list[dict[str, Any]] | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> EngineInput:
-        (engine_input,) = self._preprocess_chat(
-            [conversation],
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
-            chat_template_kwargs=chat_template_kwargs,
-            add_generation_prompt=add_generation_prompt,
-            continue_final_message=continue_final_message,
-            tools=tools,
-            tokenization_kwargs=tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-
-        return engine_input
 
     def _params_to_seq(
         self,
@@ -375,8 +370,8 @@ class OfflineInferenceMixin:
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
@@ -412,8 +407,8 @@ class OfflineInferenceMixin:
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
@@ -424,30 +419,55 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
+        # The dedicated arguments take precedence over raw per-call kwargs.
+        template_kwargs = dict(chat_template_kwargs or {})
+        template_kwargs.pop("add_generation_prompt", None)
+        template_kwargs.pop("continue_final_message", None)
+        renderer = self.renderer
+        config = renderer.chat_template_config or ChatTemplateConfig()
+        chat_params = ChatParams(
+            chat_template=(
+                config.chat_template if chat_template is None else chat_template
+            ),
+            chat_template_content_format=(
+                config.chat_template_content_format
+                if chat_template_content_format == "auto"
+                else chat_template_content_format
+            ),
+            chat_template_kwargs=merge_kwargs(
+                {
+                    "add_generation_prompt": True,
+                    "continue_final_message": False,
+                    **(config.default_chat_template_kwargs or {}),
+                    **template_kwargs,
+                },
+                dict(
+                    add_generation_prompt=add_generation_prompt,
+                    continue_final_message=continue_final_message,
+                    tools=tools,
+                    tokenize=(
+                        renderer.is_mistral_tokenizer
+                        or self.model_config.enable_prompt_embeds
+                    ),
+                ),
+            ),
+            mm_processor_kwargs=mm_processor_kwargs,
+        )
+
         # When thinking is enabled or tools are provided, and the model
         # uses special tokens for structured output (e.g. Gemma4's
         # <|channel>, <|tool_call>, <|"|>), automatically set
         # skip_special_tokens=False so these tokens are preserved in
         # output.text for downstream parsing.
-        needs_parsing = (
-            chat_template_kwargs and chat_template_kwargs.get("enable_thinking")
-        ) or tools
-        if needs_parsing:
+        resolved_kwargs = chat_params.chat_template_kwargs
+        if resolved_kwargs.get("enable_thinking") or resolved_kwargs.get("tools"):
             self._adjust_params_for_parsing(seq_params)
 
         return self._render_and_add_requests(
             prompts=(
-                self._preprocess_chat_one(
-                    conversation,
-                    chat_template=chat_template,
-                    chat_template_content_format=chat_template_content_format,
-                    chat_template_kwargs=chat_template_kwargs,
-                    add_generation_prompt=add_generation_prompt,
-                    continue_final_message=continue_final_message,
-                    tools=tools,
-                    tokenization_kwargs=tokenization_kwargs,
-                    mm_processor_kwargs=mm_processor_kwargs,
-                )
+                self._preprocess_chat([conversation], chat_params, tokenization_kwargs)[
+                    0
+                ]
                 for conversation in maybe_tqdm(
                     seq_convs,
                     use_tqdm=use_tqdm,

@@ -53,16 +53,10 @@ class PoolingIOProcessor:
 
     name: str
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        renderer: BaseRenderer,
-        chat_template_config: ChatTemplateConfig | None,
-    ):
+    def __init__(self, vllm_config: VllmConfig, renderer: BaseRenderer):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.renderer = renderer
-        self._chat_template_config_override = chat_template_config
 
         # Shared thread pool executor for preprocessing
         self._executor: Executor = self.renderer._executor
@@ -282,11 +276,7 @@ class PoolingIOProcessor:
 
     @property
     def chat_template_config(self) -> ChatTemplateConfig:
-        return (
-            self._chat_template_config_override
-            or self.renderer.chat_template_config
-            or ChatTemplateConfig()
-        )
+        return self.renderer.chat_template_config or ChatTemplateConfig()
 
     @property
     def has_chat_template(self) -> bool:

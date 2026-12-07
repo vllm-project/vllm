@@ -466,7 +466,7 @@ Score templates are supported for **cross-encoder** models only. If you are usin
 
 Some scoring models require a specific prompt format to work correctly. You can specify a custom score template using the `--chat-template` parameter (see [Chat Template](../../serving/online_serving/README.md#chat-template)).
 
-For offline scoring, pass `chat_template` to the `LLM` constructor to use it for every `LLM.score` call. A `chat_template` passed to `LLM.score` overrides the constructor's template for that call.
+For offline scoring, pass a `ChatTemplateConfig` to the `LLM` constructor to set the default template for `LLM.score`. To load a UTF-8 template file, pass `ChatTemplateConfig(chat_template=Path(path))`. A `chat_template` passed to `LLM.score` overrides the configured template for that call.
 
 Like chat templates, the score template receives a `messages` list. For scoring, each message has a `role` attribute—either `"query"` or `"document"`. For the usual kind of point-wise cross-encoder, you can expect exactly two messages: one query and one document. To access the query and document content, use Jinja's `selectattr` filter:
 
@@ -497,7 +497,8 @@ vLLM does not apply a checkpoint's chat template by default, since many reranker
 - The other `processing_kwargs.chat_template` settings, such as `add_generation_prompt`, are passed to the template; the request's `chat_template_kwargs` override them.
 - Message contents are passed as strings, as with `--chat-template`.
 - vLLM does not restore the template suffix after truncation (`restore_suffix`). Use `max_tokens_per_doc` rather than `truncate_prompt_tokens` to truncate long documents.
-- `--chat-template` (or the `chat_template` argument of `LLM.score`) takes precedence over the saved template and its settings.
+- An explicit template supplied through `--chat-template` or `LLM(chat_template_config=...)` takes precedence over the saved template and its settings.
+- With the checkpoint template, `ChatTemplateConfig.default_chat_template_kwargs` override the checkpoint defaults. Request kwargs take precedence over both.
 - Models with a built-in score template keep using it.
 
 The template in use is logged at startup.

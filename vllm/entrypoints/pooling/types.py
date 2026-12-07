@@ -257,8 +257,7 @@ class EncodeChatRenderParams(RenderParams):
 class ScoringRenderParams(RenderParams):
     data_1: ScoreData
     data_2: ScoreData
-    chat_template: str | None
-    chat_template_content_format: ChatTemplateContentFormatOption
+    chat_params: NotRequired[ChatParams]
     max_tokens_per_query: int
     max_tokens_per_doc: int
 

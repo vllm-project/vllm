@@ -45,7 +45,7 @@ def renderer() -> Iterator[HfRenderer]:
 
 
 def test_rejects_untrusted_request_chat_template(renderer: HfRenderer):
-    processor = PoolingIOProcessor(renderer.config, renderer, None)
+    processor = PoolingIOProcessor(renderer.config, renderer)
     request = ChatRequestOptionsMixin(chat_template="template")
     with pytest.raises(VLLMValidationError) as exc_info:
         processor._resolve_chat_params(request.build_chat_params())
@@ -59,15 +59,15 @@ def test_rejects_untrusted_request_chat_template(renderer: HfRenderer):
     assert exc_info.value.value is None
 
 
-def test_pooling_chat_uses_explicit_template_config(renderer: HfRenderer):
-    renderer.set_chat_template_config(ChatTemplateConfig(chat_template="server"))
+def test_pooling_chat_uses_renderer_template_defaults(renderer: HfRenderer):
     config = ChatTemplateConfig(
         chat_template="pooling",
         chat_template_content_format="string",
         trust_request_chat_template=True,
         default_chat_template_kwargs={"enable_thinking": False},
     )
-    processor = PoolingIOProcessor(renderer.config, renderer, config)
+    renderer.set_chat_template_config(config)
+    processor = PoolingIOProcessor(renderer.config, renderer)
 
     request = ChatRequestOptionsMixin(chat_template="")
     params = processor._resolve_chat_params(request.build_chat_params())
@@ -79,7 +79,7 @@ def test_pooling_chat_uses_explicit_template_config(renderer: HfRenderer):
 
 def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
     renderer.set_chat_template_config(ChatTemplateConfig(chat_template="first"))
-    processor = PoolingIOProcessor(renderer.config, renderer, None)
+    processor = PoolingIOProcessor(renderer.config, renderer)
     request = ClassificationChatRequest(messages=[{"role": "user", "content": "Hi"}])
     ctx = PoolingServeContext(
         request=request,
@@ -184,12 +184,11 @@ def test_qwen3_reranker_warns_without_chat_template(monkeypatch):
     tokenizer.pad_token_id = 0
     renderer = MagicMock(is_mistral_tokenizer=False)
     renderer.get_tokenizer.return_value = tokenizer
-    chat_template_config = MagicMock(chat_template=None)
+    renderer.chat_template_config = None
 
     CrossEncoderIOProcessor(
         vllm_config=vllm_config,
         renderer=renderer,
-        chat_template_config=chat_template_config,
     )
 
     mock_logger.warning.assert_called_once()
@@ -230,12 +229,11 @@ def test_qwen3_vl_reranker_warns_with_vl_template(monkeypatch):
     tokenizer.pad_token_id = 0
     renderer = MagicMock(is_mistral_tokenizer=False)
     renderer.get_tokenizer.return_value = tokenizer
-    chat_template_config = MagicMock(chat_template=None)
+    renderer.chat_template_config = None
 
     CrossEncoderIOProcessor(
         vllm_config=vllm_config,
         renderer=renderer,
-        chat_template_config=chat_template_config,
     )
 
     mock_logger.warning.assert_called_once()
@@ -276,12 +274,11 @@ def test_qwen3_reranker_no_warning_when_template_provided(monkeypatch):
     tokenizer.pad_token_id = 0
     renderer = MagicMock(is_mistral_tokenizer=False)
     renderer.get_tokenizer.return_value = tokenizer
-    chat_template_config = MagicMock(chat_template="custom template")
+    renderer.chat_template_config = ChatTemplateConfig(chat_template="custom template")
 
     CrossEncoderIOProcessor(
         vllm_config=vllm_config,
         renderer=renderer,
-        chat_template_config=chat_template_config,
     )
 
     mock_logger.warning.assert_not_called()

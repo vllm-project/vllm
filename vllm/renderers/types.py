@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.exceptions import VLLMValidationError
@@ -11,13 +12,31 @@ if TYPE_CHECKING:
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
 
 
-@dataclass(slots=True)
+@dataclass(init=False, slots=True)
 class ChatTemplateConfig:
-    chat_template: str | None = None
-    chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
-    trust_request_chat_template: bool = False
-    default_chat_template_kwargs: dict[str, Any] | None = None
-    reasoning_effort_map: dict[str, str] | None = None
+    chat_template: str | None
+    chat_template_content_format: "ChatTemplateContentFormatOption"
+    trust_request_chat_template: bool
+    default_chat_template_kwargs: dict[str, Any] | None
+    reasoning_effort_map: dict[str, str] | None
+
+    def __init__(
+        self,
+        chat_template: Path | str | None = None,
+        chat_template_content_format: "ChatTemplateContentFormatOption" = "auto",
+        trust_request_chat_template: bool = False,
+        default_chat_template_kwargs: dict[str, Any] | None = None,
+        reasoning_effort_map: dict[str, str] | None = None,
+    ) -> None:
+        self.chat_template = (
+            chat_template.read_text(encoding="utf-8")
+            if isinstance(chat_template, Path)
+            else chat_template
+        )
+        self.chat_template_content_format = chat_template_content_format
+        self.trust_request_chat_template = trust_request_chat_template
+        self.default_chat_template_kwargs = default_chat_template_kwargs
+        self.reasoning_effort_map = reasoning_effort_map
 
     def resolve_reasoning_effort(self, effort: str | None) -> str | None:
         return map_reasoning_effort(effort, self.reasoning_effort_map)

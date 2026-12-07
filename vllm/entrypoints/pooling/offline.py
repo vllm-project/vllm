@@ -17,10 +17,7 @@ from vllm.outputs import (
     ScoringRequestOutput,
 )
 from vllm.pooling_params import PoolingParams
-from vllm.renderers.chat_utils import (
-    ChatTemplateConfig,
-    ChatTemplateContentFormatOption,
-)
+from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.tasks import SCORE_TYPE_MAP, PoolingTask, SupportedTask
 
 from .base.io_processor import PoolingIOProcessor
@@ -42,8 +39,6 @@ logger = init_logger(__name__)
 class PoolingOfflineMixin(OfflineInferenceMixin):
     """Offline inference for pooling models."""
 
-    runner_type: str
-    chat_template: str | None
     supported_tasks: tuple[SupportedTask, ...]
 
     def __init__(self):
@@ -51,12 +46,10 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         if self.pooling_task is not None:
             logger.info("Supported pooling task: %s", self.pooling_task)
 
-        self.chat_template_config = ChatTemplateConfig(chat_template=self.chat_template)
         self.pooling_io_processors = init_pooling_io_processors(
             supported_tasks=self.supported_tasks,
             vllm_config=self.llm_engine.vllm_config,
             renderer=self.renderer,
-            chat_template_config=self.chat_template_config,
         )
 
         # Use thread pool executor to accelerate preprocessing.
@@ -379,11 +372,14 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
             chat_template: The chat template to use for scoring. If None, use
-                the chat template passed to the LLM constructor.
+                the template in `LLM(chat_template_config=...)` when configured,
+                then fall back to the checkpoint's scoring template and kwargs.
+                Default kwargs from `chat_template_config` override checkpoint
+                kwargs.
             chat_template_content_format: The format of message content passed
                 to the scoring template: "string" for plain text, "openai" for
-                structured content blocks, or "auto" to detect from the
-                template. Defaults to "auto".
+                structured content blocks, or "auto" to use the LLM's default
+                format and detect it from the template if still unset.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.

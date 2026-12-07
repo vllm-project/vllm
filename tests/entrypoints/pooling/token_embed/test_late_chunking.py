@@ -45,7 +45,6 @@ from vllm.outputs import (
 )
 from vllm.pooling_params import LateChunkingParams
 from vllm.renderers import TokenizeParams
-from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.input_processor import InputProcessor
 
@@ -429,7 +428,6 @@ def token_embedding_serving(tmp_path):
             engine,
             OpenAIServingModels(engine, []),
             request_logger=None,
-            chat_template_config=ChatTemplateConfig(),
         )
     finally:
         renderer.shutdown()

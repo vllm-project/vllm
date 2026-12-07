@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from vllm.config.pooler import PoolerConfig
+from vllm.renderers import ChatParams
 
 
 def test_idefics_multimodal(
@@ -97,7 +98,12 @@ def test_gemma_multimodal(
         dtype="bfloat16",
     ) as vllm_model:
         llm = vllm_model.get_llm()
-        prompts = llm._preprocess_chat([messages])
+        chat_params = llm.renderer.resolve_chat_params(
+            ChatParams(
+                chat_template_kwargs={"tokenize": False, "add_generation_prompt": True}
+            )
+        )
+        prompts = llm._preprocess_chat([messages], chat_params)
 
         result = llm.classify(prompts)
         assert result[0].outputs.probs[0] > 0.95

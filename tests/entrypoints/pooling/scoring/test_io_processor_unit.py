@@ -50,7 +50,7 @@ from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
-from vllm.renderers import TokenizeParams
+from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     AsyncMultiModalItemTracker,
     ChatTemplateConfig,
@@ -103,7 +103,12 @@ def scoring_tokenizer():
 
 
 @pytest.fixture
-def llm_reranker_processor(tmp_path, scoring_tokenizer):
+def scoring_chat_template_config():
+    return None
+
+
+@pytest.fixture
+def llm_reranker_processor(tmp_path, scoring_tokenizer, scoring_chat_template_config):
     Qwen3Config(
         architectures=["Qwen3ForSequenceClassification"], use_sep_token=False
     ).save_pretrained(tmp_path)
@@ -119,7 +124,8 @@ def llm_reranker_processor(tmp_path, scoring_tokenizer):
     tokenizer = get_cached_tokenizer(TokenizersBackend.from_pretrained(tmp_path))
     renderer = HfRenderer(config, tokenizer)
     try:
-        yield CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
+        renderer.set_chat_template_config(scoring_chat_template_config)
+        yield CrossEncoderIOProcessor(config, renderer)
     finally:
         renderer.shutdown()
 
@@ -158,7 +164,6 @@ async def test_pooling_workers_share_only_their_request_media_budget(
     processor = AccountingProcessor(
         llm_reranker_processor.vllm_config,
         llm_reranker_processor.renderer,
-        ChatTemplateConfig(),
     )
     params = EncodeCMPLRenderParams(
         prompts=TokensPrompt(prompt_token_ids=[3]),
@@ -222,7 +227,9 @@ def test_offline_scoring_uses_default_template_unless_overridden(
     llm_reranker_processor, default_template, request_template, expected
 ):
     processor = llm_reranker_processor
-    processor.chat_template_config.chat_template = default_template
+    processor.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=default_template)
+    )
     ctx = OfflineScoringInputsContext(
         pooling_task="classify",
         tokenization_kwargs=None,
@@ -234,14 +241,8 @@ def test_offline_scoring_uses_default_template_unless_overridden(
     )
     factory, _ = processor.get_request_factory_offline(ctx)
     (request,) = factory()
-    text, prompt = processor.get_score_prompt(
-        request["data_1"],
-        request["data_2"],
-        request["tok_params"].get_encode_kwargs(),
-        chat_template=request["chat_template"],
-    )
+    prompt = processor.render(request)["prompts"]
 
-    assert text == expected
     assert prompt["prompt_token_ids"] == processor.tokenizer.encode(expected)
 
 
@@ -249,19 +250,24 @@ def test_offline_scoring_uses_default_template_unless_overridden(
     "request_kwargs,expected",
     [(None, "a a bc"), ({"instruction": "bc"}, "bc a bc")],
 )
+@pytest.mark.parametrize(
+    "scoring_chat_template_config",
+    [ChatTemplateConfig(default_chat_template_kwargs={"instruction": "a"})],
+)
 def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     llm_reranker_processor, request_kwargs, expected
 ):
     """`--default-chat-template-kwargs` reaches `/score` and `/rerank` templates,
     and request-level `chat_template_kwargs` still take precedence."""
     processor = llm_reranker_processor
-    processor.chat_template_config.default_chat_template_kwargs = {"instruction": "a"}
     text, _ = processor.get_score_prompt(
         "a",
         "bc",
         {},
-        chat_template="{{ instruction }} {{ messages[0].content }} "
-        "{{ messages[1].content }}",
+        chat_params=ChatParams(
+            chat_template="{{ instruction }} {{ messages[0].content }} "
+            "{{ messages[1].content }}",
+        ),
         chat_template_kwargs=request_kwargs,
     )
 
@@ -287,8 +293,6 @@ def test_truncation_keeps_jinavl_score_token(
         ScoringRenderParams(
             data_1="a",
             data_2="bc bc bc bc",
-            chat_template=None,
-            chat_template_content_format="string",
             max_tokens_per_query=0,
             max_tokens_per_doc=0,
             tok_params=TokenizeParams(
@@ -447,7 +451,9 @@ _BLOCK_TEMPLATE = """
 
 
 @pytest.fixture
-def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
+def multimodal_reranker_processor(
+    tmp_path, request, scoring_tokenizer, scoring_chat_template_config
+):
     model_type = getattr(request, "param", "mistral3")
     config_cls = Mistral3Config if model_type == "mistral3" else Qwen3VLConfig
     architecture = (
@@ -456,7 +462,7 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
     config_cls(architectures=[architecture], use_sep_token=False).save_pretrained(
         tmp_path
     )
-    scoring_tokenizer.chat_template = _BLOCK_TEMPLATE
+    scoring_tokenizer.chat_template = _BLOCK_TEMPLATE + "{{ suffix | default('') }}"
     scoring_tokenizer.save_pretrained(tmp_path)
     for filename, data in {
         "config_sentence_transformers.json": {"model_type": "CrossEncoder"},
@@ -466,6 +472,7 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
         "sentence_bert_config.json": {
             "transformer_task": "sequence-classification",
             "modality_config": {"message": {"format": "flat"}},
+            "processing_kwargs": {"chat_template": {"prefix": "a", "suffix": "a"}},
         },
     }.items():
         (tmp_path / filename).write_text(json.dumps(data))
@@ -481,11 +488,11 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
     tokenizer = get_cached_tokenizer(TokenizersBackend.from_pretrained(tmp_path))
     renderer = HfRenderer(config, tokenizer)
     try:
-        yield CrossEncoderIOProcessor(
-            config,
-            renderer,
-            ChatTemplateConfig(chat_template_content_format="openai"),
+        renderer.set_chat_template_config(
+            scoring_chat_template_config
+            or ChatTemplateConfig(chat_template_content_format="openai")
         )
+        yield CrossEncoderIOProcessor(config, renderer)
     finally:
         renderer.shutdown()
 
@@ -507,7 +514,7 @@ def test_scoring_template_keeps_images_distinct_from_literal_placeholder_text(
         },
     ]
     prompt, inputs = processor.get_score_prompt(
-        "a", document, {}, chat_template=_BLOCK_TEMPLATE
+        "a", document, {}, chat_params=ChatParams(chat_template=_BLOCK_TEMPLATE)
     )
     expected = "query:adocument:literal [literal IMG][IMG]"
     assert prompt == expected
@@ -539,7 +546,7 @@ def test_scoring_text_limits_share_budget_across_blocks_and_keep_images(
         "a bc",
         document,
         {},
-        chat_template=_BLOCK_TEMPLATE,
+        chat_params=ChatParams(chat_template=_BLOCK_TEMPLATE),
         max_tokens_per_query=1,
         max_tokens_per_doc=doc_limit,
     )
@@ -558,7 +565,11 @@ def test_scoring_text_limit_is_independent_of_adjacent_block_boundaries(
         [{"type": "text", "text": "a"}, {"type": "text", "text": "bc"}],
     ):
         prompt, _ = processor.get_score_prompt(
-            "a", document, {}, chat_template=_BLOCK_TEMPLATE, max_tokens_per_doc=2
+            "a",
+            document,
+            {},
+            chat_params=ChatParams(chat_template=_BLOCK_TEMPLATE),
+            max_tokens_per_doc=2,
         )
         assert prompt == "query:adocument:ab"
 
@@ -591,20 +602,21 @@ def test_string_scoring_templates_keep_model_placeholders(
             }
         ],
         {},
-        chat_template="{{ messages[0].content + messages[1].content }}",
-        chat_template_content_format="string",
+        chat_params=ChatParams(
+            chat_template="{{ messages[0].content + messages[1].content }}",
+            chat_template_content_format="string",
+        ),
     )
     assert prompt == "a<|vision_start|><|image_pad|><|vision_end|>"
 
 
+@pytest.mark.parametrize("scoring_chat_template_config", [ChatTemplateConfig()])
 def test_scoring_detects_structured_content_with_saved_template(
     multimodal_reranker_processor,
 ):
     processor = multimodal_reranker_processor
-    prompt, _ = processor.get_score_prompt(
-        "a", "bc", {}, chat_template_content_format="auto"
-    )
-    assert prompt == "query:adocument:bc"
+    prompt, _ = processor.get_score_prompt("a", "bc", {})
+    assert prompt == "query:adocument:bca"
 
     document = "bc"
     max_chars = 2 * processor.model_config.max_model_len
@@ -613,9 +625,63 @@ def test_scoring_detects_structured_content_with_saved_template(
     query = "a" * (max_chars - len(document))
     assert processor.valid_inputs(query, document).data_1 == [query]
     with pytest.raises(VLLMValidationError, match="Scoring prompt contains"):
-        processor.get_score_prompt(
-            query, document, {}, chat_template_content_format="auto"
+        processor.get_score_prompt(query, document, {})
+
+
+def test_scoring_uses_current_renderer_config_and_preserves_checkpoint_fallback(
+    multimodal_reranker_processor,
+):
+    processor = multimodal_reranker_processor
+    assert processor.renderer.chat_template_config == ChatTemplateConfig(
+        chat_template_content_format="openai"
+    )
+    processor.renderer.set_chat_template_config(
+        ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"})
+    )
+    prompt, _ = processor.get_score_prompt("a", "bc", {})
+    assert prompt == "query:adocument:bcb"
+
+    template = "{{ prefix | default('') }}{{ messages[0].content }}{{ suffix }}"
+    processor.renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=template, default_chat_template_kwargs={"suffix": "c"}
         )
+    )
+    prompt, _ = processor.get_score_prompt("a", "bc", {})
+    assert prompt == "ac"
+
+
+@pytest.mark.parametrize(
+    "scoring_chat_template_config",
+    [ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"})],
+)
+@pytest.mark.parametrize("request_kwargs,suffix", [(None, "b"), ({"suffix": "c"}, "c")])
+def test_scoring_overrides_checkpoint_template_kwargs(
+    multimodal_reranker_processor, request_kwargs, suffix
+):
+    prompt, _ = multimodal_reranker_processor.get_score_prompt(
+        "a", "bc", {}, chat_template_kwargs=request_kwargs
+    )
+    assert prompt == f"query:adocument:bc{suffix}"
+
+
+@pytest.mark.parametrize(
+    "scoring_chat_template_config",
+    [ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"})],
+)
+def test_scoring_per_call_template_uses_only_configured_kwargs(
+    multimodal_reranker_processor,
+):
+    template = "{{ prefix | default('') }}{{ messages[0].content }}{{ suffix }}"
+    prompt, _ = multimodal_reranker_processor.get_score_prompt(
+        "a",
+        "bc",
+        {},
+        chat_params=ChatParams(
+            chat_template=template, chat_template_content_format="string"
+        ),
+    )
+    assert prompt == "ab"
 
 
 # =============================================================================
@@ -630,8 +696,6 @@ def _make_render_params_with_extras(
     return ScoringRenderParams(
         data_1="a",
         data_2="bc",
-        chat_template=None,
-        chat_template_content_format="string",
         max_tokens_per_query=0,
         max_tokens_per_doc=0,
         tok_params=TokenizeParams(max_total_tokens=32),
@@ -652,7 +716,7 @@ def _call_get_score_prompt_with_media_io(
         "a",
         "bc",
         {},
-        chat_template=chat_template,
+        chat_params=ChatParams(chat_template=chat_template),
         media_io_kwargs=media_io_kwargs,  # type: ignore[arg-type]
     )
 

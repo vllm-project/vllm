@@ -8,7 +8,6 @@ from fastapi import FastAPI
 from vllm.config import ModelConfig, VllmConfig
 from vllm.plugins.io_processors import has_io_processor
 from vllm.renderers import BaseRenderer
-from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.tasks import POOLING_TASKS, SCORE_TYPE_MAP, SupportedTask
 
 from .base.io_processor import PoolingIOProcessor
@@ -35,7 +34,6 @@ def init_pooling_io_processors(
     supported_tasks: tuple[SupportedTask, ...],
     vllm_config: VllmConfig,
     renderer: BaseRenderer,
-    chat_template_config: ChatTemplateConfig | None,
 ) -> dict[str, PoolingIOProcessor]:
     model_config = vllm_config.model_config
     processors: dict[str, type[PoolingIOProcessor]] = {}
@@ -94,11 +92,7 @@ def init_pooling_io_processors(
         processors["late-interaction"] = ScoringIOProcessors["jina-reranking-scoring"]
 
     return {
-        task: processor_cls(
-            vllm_config=vllm_config,
-            renderer=renderer,
-            chat_template_config=chat_template_config,
-        )
+        task: processor_cls(vllm_config=vllm_config, renderer=renderer)
         for task, processor_cls in processors.items()
     }
 
