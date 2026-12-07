@@ -171,12 +171,6 @@ class KVBlockMetaTracker:
         self._requests.pop(req_id, None)
         self._block_tables.pop(req_id, None)
 
-    def expected_hashes(self, req_id: str, first_block: int) -> list[bytes]:
-        request = self._requests.get(req_id)
-        if request is None:
-            return []
-        return list(request.block_hashes[first_block:])
-
     def collect(
         self, scheduler_output: "SchedulerOutput"
     ) -> tuple[list[int], list[int], list[bytes]]:

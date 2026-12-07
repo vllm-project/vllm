@@ -54,7 +54,7 @@ class CopyingFakeNixlWrapper(FakeNixlWrapper):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.copyable: list[tuple[int, int]] = []
-        self.dlists: dict[int, np.ndarray] = {}
+        self.copyable_dlists: dict[int, np.ndarray] = {}
         self.copies: dict[int, list[tuple[int, int, int]]] = {}
         self.descriptors_posted = 0
         self.notifs: list[bytes] = []
@@ -80,7 +80,7 @@ class CopyingFakeNixlWrapper(FakeNixlWrapper):
         handle = super().prep_xfer_dlist(agent_name, descs, mem_type)
         descs = np.asarray(descs)
         if descs.ndim == 2 and descs.shape[1] == 3 and self._is_copyable(descs):
-            self.dlists[handle] = descs
+            self.copyable_dlists[handle] = descs
         return handle
 
     def make_prepped_xfer(
@@ -89,11 +89,11 @@ class CopyingFakeNixlWrapper(FakeNixlWrapper):
         handle = super().make_prepped_xfer(
             xfer_type, local, local_ids, remote, remote_ids, notif_msg
         )
-        if local in self.dlists and remote in self.dlists:
+        if local in self.copyable_dlists and remote in self.copyable_dlists:
             pairs = []
             for i, j in zip(local_ids, remote_ids):
-                dst, size, _ = self.dlists[local][i]
-                src, remote_size, _ = self.dlists[remote][j]
+                dst, size, _ = self.copyable_dlists[local][i]
+                src, remote_size, _ = self.copyable_dlists[remote][j]
                 assert size == remote_size
                 pairs.append((int(dst), int(src), int(size)))
             self.copies[handle] = pairs
@@ -441,3 +441,34 @@ def test_pull_validates_before_reporting_the_recv(
     )
     # Metadata reads are not KV transfers.
     assert worker.xfer_stats.num_successful_transfers == 1
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    CopyingFakeNixlWrapper,
+)
+def test_checkpoint_restore_moves_the_validator_to_the_new_agent(dist_init):
+    """A restored worker's metadata reads go through its new agent: the old
+    one's staging registrations and remotes do not survive the restore."""
+    connector, worker, producer = _make_connector("enforce")
+    producer.write([20, 21], make_entries(_HASHES[:2]))
+    source_agent = worker.nixl_wrapper
+
+    worker.kv_transfer_config.engine_id = "restored"
+    worker.checkpoint_restore()
+
+    agent = worker.nixl_wrapper
+    validator = worker._kv_validator
+    assert agent is not source_agent and validator is not None
+    agent.allow(producer.entries)
+    validator.add_remote(
+        _REMOTE,
+        0,
+        "peer",
+        producer.entries.data_ptr(),
+        NUM_BLOCKS,
+        0,
+        validator.identity,
+    )
+    assert _validate(validator, [20, 21], _HASHES[:2]) == 0
+    assert agent.descriptors_posted > 0
