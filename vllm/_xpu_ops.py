@@ -775,6 +775,8 @@ class xpu_ops:
         dynamic_causal: torch.Tensor | None = None,
         mask_mod: Callable | None = None,
         aux_tensors: list | None = None,
+        bidir_range: torch.Tensor | None = None,
+        bidir_clamp: bool = False,
         **kwargs,
     ):
         assert cu_seqlens_k is not None or seqused_k is not None, (
@@ -824,6 +826,8 @@ class xpu_ops:
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            bidir_range=bidir_range,
+            bidir_clamp=bidir_clamp,
         )
 
     @staticmethod

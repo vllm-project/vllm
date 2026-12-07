@@ -557,7 +557,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
-        return is_fa_version_supported(4)
+        return current_platform.is_xpu() or is_fa_version_supported(4)
 
     @classmethod
     def supports_sink(cls) -> bool:
@@ -618,6 +618,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
         if (
             use_mm_prefix
+            and not current_platform.is_xpu()
             and get_flash_attn_version(
                 head_size=head_size,
                 has_sinks=has_sink,
@@ -1474,40 +1475,48 @@ class FlashAttentionImpl(AttentionImpl):
             mm_prefix_query_ranges = attn_metadata.mm_prefix_query_range_tensor
             mm_mask_mod = None
             mm_aux = None
+            bidir_kwargs: dict[str, Any] = {}
             if (
                 mm_prefix_query_ranges is not None
                 and not is_dynamic_causal
                 and causal is True
-                and self.vllm_flash_attn_version == 4
             ):
-                # Triton convention: 1 + window_size[0]. Global layers store
-                # (-1, -1) → sw stays None.
-                layer_window = self.sliding_window
-                sw_val = (
-                    1 + layer_window[0]
-                    if layer_window is not None and layer_window[0] >= 0
-                    else None
-                )
-                # Gemma4: also clamp the bidirectional block to the
-                # sliding window when the layer opts in
-                # (mm_prefix_clamp_sliding_window flag from PR #47217).
-                mm_clamp_sw = 0
-                if (
-                    getattr(layer, "mm_prefix_clamp_sliding_window", False)
-                    and sw_val is not None
-                ):
-                    mm_clamp_sw = sw_val
-                mm_mask_mod = _make_mm_prefix_mask_mod(
-                    sliding_window=mm_clamp_sw,
-                    sliding_window_left=sw_val,
-                )
-                mm_aux = [mm_prefix_query_ranges, attn_metadata.query_start_loc]
-                # mm_prefix is (causal ∧ window) ∨ bidirectional-range —
-                # not ⊆ causal. FA #155 stopped auto-clearing causal/local
-                # when mask_mod is set, so the caller must disable them or
-                # the built-in causal path shorts out / clips the mask_mod.
-                causal = False
-                sliding_window_size = None
+                if current_platform.is_xpu():
+                    bidir_kwargs["bidir_range"] = mm_prefix_query_ranges
+                    bidir_kwargs["bidir_clamp"] = bool(
+                        getattr(layer, "mm_prefix_clamp_sliding_window", False)
+                        and self.sliding_window is not None
+                        and self.sliding_window[0] >= 0
+                    )
+                elif self.vllm_flash_attn_version == 4:
+                    # Triton convention: 1 + window_size[0]. Global layers store
+                    # (-1, -1) → sw stays None.
+                    layer_window = self.sliding_window
+                    sw_val = (
+                        1 + layer_window[0]
+                        if layer_window is not None and layer_window[0] >= 0
+                        else None
+                    )
+                    # Gemma4: also clamp the bidirectional block to the
+                    # sliding window when the layer opts in
+                    # (mm_prefix_clamp_sliding_window flag from PR #47217).
+                    mm_clamp_sw = 0
+                    if (
+                        getattr(layer, "mm_prefix_clamp_sliding_window", False)
+                        and sw_val is not None
+                    ):
+                        mm_clamp_sw = sw_val
+                    mm_mask_mod = _make_mm_prefix_mask_mod(
+                        sliding_window=mm_clamp_sw,
+                        sliding_window_left=sw_val,
+                    )
+                    mm_aux = [mm_prefix_query_ranges, attn_metadata.query_start_loc]
+                    # mm_prefix is (causal ∧ window) ∨ bidirectional-range —
+                    # not ⊆ causal. FA #155 stopped auto-clearing causal/local
+                    # when mask_mod is set, so the caller must disable them or
+                    # the built-in causal path shorts out / clips the mask_mod.
+                    causal = False
+                    sliding_window_size = None
 
             # R-SWA: use CuTE-DSL mask_mod on FA4 for exact token-level
             # mask without block-size approximation.  The mask_mod encodes
@@ -1566,6 +1575,7 @@ class FlashAttentionImpl(AttentionImpl):
                 s_aux=self.sinks,
                 mask_mod=rswa_mask_mod_fn or mm_mask_mod,
                 aux_tensors=rswa_aux or mm_aux,
+                **bidir_kwargs,
             )
             return output
 

@@ -874,3 +874,175 @@ def test_composite_shared_cache_across_image_and_causal_steps(
                     output.float(), expected, atol=2e-2, rtol=2e-2
                 )
             previous = end
+
+
+# --------------------------------------------------------------------------- #
+# XPU FlashAttention bidirectional mask support
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize(
+    ("selected_name", "head_size", "dtype", "expected_name"),
+    [
+        (None, 256, torch.bfloat16, "FLASH_ATTN"),
+        ("FLASH_ATTN", 256, torch.bfloat16, "FLASH_ATTN"),
+        (None, 128, torch.bfloat16, "FLASH_ATTN"),
+        (None, 256, torch.float32, "TRITON_ATTN"),
+        ("TRITON_FLASH_ATTN", 256, torch.bfloat16, "TRITON_FLASH_ATTN"),
+        ("TRITON_ATTN", 256, torch.bfloat16, "TRITON_ATTN"),
+    ],
+)
+def test_xpu_mm_prefix_backend_selection(
+    selected_name, head_size, dtype, expected_name
+):
+    """XPU defaults to FLASH_ATTN for mm_prefix models."""
+    from vllm.platforms.xpu import XPUPlatform
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    selected = AttentionBackendEnum[selected_name] if selected_name else None
+    cfg = AttentionSelectorConfig(
+        head_size=head_size,
+        dtype=dtype,
+        kv_cache_dtype=None,
+        block_size=64,
+        use_mm_prefix=True,
+    )
+    path = XPUPlatform.get_attn_backend_cls(selected, cfg)
+    assert path == AttentionBackendEnum[expected_name].get_path()
+    assert FlashAttentionBackend.supports_mm_prefix() is True
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize("clamp_window", [False, True])
+@pytest.mark.parametrize("sliding_window", [None, 128])
+def test_xpu_flash_attn_mm_prefix_matches_reference(clamp_window, sliding_window):
+    """End-to-end XPU FlashAttentionImpl.forward with mm_prefix_query_range_tensor
+    matches the float32 dense reference."""
+    from types import MethodType
+
+    from tests.v1.attention.test_attention_backends import (
+        MockAttentionLayer,
+        create_and_prepopulate_kv_cache,
+    )
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionImpl,
+        FlashAttentionMetadataBuilder,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    xpu_device = torch.device("xpu:0")
+    torch.manual_seed(0)
+    head_size, block_size = 128, 64
+    scale = head_size**-0.5
+    query_lens = [140, 64, 1]
+    seq_lens = [140, 192, 96]
+    mm_ranges = {0: [(10, 130)], 1: [(140, 180)], 2: [(10, 50)]}
+
+    vllm_config = create_vllm_config(
+        max_model_len=max(seq_lens),
+        block_size=block_size,
+        num_gpu_blocks=128,
+    )
+    mc = vllm_config.model_config
+    mc.is_mm_prefix_lm = True
+    mc.get_head_size = MethodType(lambda self: head_size, mc)
+    num_heads = mc.get_num_attention_heads(vllm_config.parallel_config)
+    num_kv_heads = mc.get_num_kv_heads(vllm_config.parallel_config)
+
+    batch_spec = BatchSpec(
+        seq_lens=seq_lens, query_lens=query_lens, name="xpu_mm_prefix"
+    )
+    kv_cache_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=DTYPE,
+        kv_quant_mode=get_kv_quant_mode(vllm_config.cache_config.cache_dtype),
+    )
+    common = create_common_attn_metadata(batch_spec, block_size, xpu_device)
+    common.mm_req_doc_ranges = mm_ranges
+
+    qs, k_fulls, v_fulls, k_ctxs, v_ctxs, new_ks, new_vs = [], [], [], [], [], [], []
+    for q_len, s_len in zip(query_lens, seq_lens):
+        ctx = s_len - q_len
+        qs.append(
+            torch.randn(q_len, num_heads, head_size, dtype=DTYPE, device=xpu_device)
+        )
+        k_full = torch.randn(
+            s_len, num_kv_heads, head_size, dtype=DTYPE, device=xpu_device
+        )
+        v_full = torch.randn(
+            s_len, num_kv_heads, head_size, dtype=DTYPE, device=xpu_device
+        )
+        k_fulls.append(k_full)
+        v_fulls.append(v_full)
+        k_ctxs.append(k_full[:ctx])
+        v_ctxs.append(v_full[:ctx])
+        new_ks.append(k_full[ctx:])
+        new_vs.append(v_full[ctx:])
+
+    query = torch.cat(qs)
+    key = torch.cat(new_ks)
+    value = torch.cat(new_vs)
+    kv_cache = create_and_prepopulate_kv_cache(
+        k_contexts=k_ctxs,
+        v_contexts=v_ctxs,
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=DTYPE,
+        device=xpu_device,
+        num_blocks=128,
+        common_attn_metadata=common,
+        layout=KVCacheLayout.LBNHC,
+        randomize_blocks=True,
+    )
+
+    layer_names = ["model.layers.0.self_attn.attn"]
+    with set_current_vllm_config(vllm_config):
+        builder = FlashAttentionMetadataBuilder(
+            kv_cache_spec, layer_names, vllm_config, xpu_device
+        )
+        attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+        impl = FlashAttentionImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=scale,
+            num_kv_heads=num_kv_heads,
+            alibi_slopes=None,
+            sliding_window=sliding_window,
+            kv_cache_dtype="auto",
+        )
+        mock_layer = MockAttentionLayer(xpu_device)
+        mock_layer.mm_prefix_clamp_sliding_window = clamp_window
+        output = torch.empty_like(query)
+        impl.do_kv_cache_update(
+            mock_layer, key, value, kv_cache, attn_metadata.slot_mapping
+        )
+        actual = impl.forward(
+            mock_layer, query, key, value, kv_cache, attn_metadata, output=output
+        )
+
+    mm_clamp_sw = sliding_window if (clamp_window and sliding_window is not None) else 0
+    expected = _dense_reference(
+        query,
+        k_fulls,
+        v_fulls,
+        query_lens,
+        seq_lens,
+        mm_ranges,
+        sliding_window,
+        scale,
+        mm_clamp_sw=mm_clamp_sw,
+    )
+    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
