@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from tests.kernels.moe.utils import _interleave_gate_up_rows
 from tests.kernels.utils import _assert_deterministic
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950
@@ -193,6 +194,7 @@ def ref_moe_forward(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     activation: str = "silu",
+    swiglu_limit: float | None = None,
 ) -> torch.Tensor:
     """Float32 mask-based MoE reference for the ROCm fused-MoE kernel."""
     num_tokens, hidden_dim = hidden_states.shape
@@ -222,6 +224,9 @@ def ref_moe_forward(
         gate = gate_up[:, :intermediate_dim]
         up = gate_up[:, intermediate_dim:]
         if activation == "silu":
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(-swiglu_limit, swiglu_limit)
             act = F.silu(gate) * up
         elif activation == "gelu":
             act = F.gelu(gate) * up
@@ -1225,8 +1230,15 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
         routing_method=RoutingMethodType.Renormalize,
     )
     mxfp4_backend = Mxfp4MoeBackend[backend]
-    for experts_cls in backend_to_kernel_cls(mxfp4_backend):
-        _validate_mxfp4_experts_config(experts_cls, moe_config, mxfp4_backend)
+    experts_classes = backend_to_kernel_cls(mxfp4_backend)
+    rejections = []
+    for experts_cls in experts_classes:
+        try:
+            _validate_mxfp4_experts_config(experts_cls, moe_config, mxfp4_backend)
+        except ValueError as e:
+            rejections.append(str(e))
+    # A backend may also list EP-only experts (MoRI); one class must accept.
+    assert len(rejections) < len(experts_classes), rejections
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
@@ -1739,6 +1751,161 @@ def test_aiter_fused_moe_block_fp8_accuracy(M, N, K, E, topk, default_vllm_confi
     )
 
     torch.testing.assert_close(out.float(), ref_out, atol=0.035, rtol=0.035)
+
+
+# SwiGLU clamp tests ------------------------------------------------------
+#
+# AITER before v0.1.30 accepts `swiglu_limit` for FP8 SiLU experts and drops it
+# (ROCm/aiter#7019, ROCm/aiter#7361), so these experts must not run on it.
+
+CLAMP_LIMIT = 10.0
+
+
+def _make_fp8_clamp_moe(
+    scale: str, swiglu_limit: float | None, layer_idx: int = 0
+) -> Any:
+    """A real MoE layer whose FP8 experts use `scale` weight scales."""
+    from tests.quantization.utils import quant_config_args
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    quant_config: Any
+    if scale == "block":
+        quant_config = Fp8Config(weight_block_size=[128, 128])
+    elif scale == "tensor":
+        quant_config = Fp8Config()
+    else:
+        quant_config = OnlineQuantizationConfig(
+            quant_config_args(moe="fp8_per_channel_static")
+        )
+    return FusedMoEFactory(
+        num_experts=6,
+        top_k=2,
+        hidden_size=256,
+        intermediate_size=384,
+        params_dtype=torch.bfloat16,
+        quant_config=quant_config,
+        swiglu_limit=swiglu_limit,
+        prefix=f"model.layers.{layer_idx}.mlp.experts",
+    )
+
+
+def _enable_aiter_by_global_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`VLLM_ROCM_USE_AITER=1` alone: AITER MoE is preferred, not required."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE", raising=False)
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("moe_backend", ["aiter", "auto", "triton"])
+@pytest.mark.parametrize("aiter_clamps", [False, True])
+@pytest.mark.parametrize("scale", ["block", "tensor", "channel"])
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_fp8_moe_selection_needs_swiglu_limit_support(
+    scale: str,
+    aiter_clamps: bool,
+    moe_backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+):
+    """FP8 experts of a model that sets `swiglu_limit` are served by AITER only
+    if its kernels apply the limit. Otherwise `auto` selects another backend
+    and an explicit `aiter` is rejected when the layer is built. Experts
+    without a limit stay on AITER."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config.kernel import KernelConfig
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+
+    _enable_aiter_by_global_toggle(monkeypatch)
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "fused_moe_fp8_applies_swiglu_limit",
+        classmethod(lambda cls: aiter_clamps),
+    )
+    default_vllm_config.kernel_config = KernelConfig(moe_backend=moe_backend)
+
+    def selected_backend(swiglu_limit: float | None) -> Fp8MoeBackend:
+        moe = _make_fp8_clamp_moe(scale, swiglu_limit, int(swiglu_limit is None))
+        return moe.routed_experts.quant_method.fp8_backend
+
+    if moe_backend == "triton":
+        assert selected_backend(CLAMP_LIMIT) is Fp8MoeBackend.TRITON
+        return
+    assert selected_backend(None) is Fp8MoeBackend.AITER
+    if aiter_clamps:
+        assert selected_backend(CLAMP_LIMIT) is Fp8MoeBackend.AITER
+    elif moe_backend == "auto":
+        assert selected_backend(CLAMP_LIMIT) is Fp8MoeBackend.TRITON
+    else:
+        with pytest.raises(ValueError, match=r"SwiGLU clamp.*AITER v0\.1\.30"):
+            selected_backend(CLAMP_LIMIT)
+
+
+@pytest.mark.parametrize("scale", ["block", "tensor"])
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_env_fp8_moe_applies_swiglu_limit(
+    scale: str,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+):
+    """With `VLLM_ROCM_USE_AITER=1`, FP8 experts match the clamped reference
+    whichever AITER is installed: on AITER if it applies `swiglu_limit`, on
+    another backend if it would drop it. Dropping the clamp costs ~290%."""
+    from tests.kernels.moe.utils import make_test_weights
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+
+    _enable_aiter_by_global_toggle(monkeypatch)
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    moe = _make_fp8_clamp_moe(scale, CLAMP_LIMIT)
+    layer = moe.routed_experts
+
+    num_experts, intermediate, hidden = 6, 384, 256
+    (w13_ref, w13, w13_scale, _), (w2_ref, w2, w2_scale, _) = make_test_weights(
+        num_experts,
+        intermediate,
+        hidden,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        block_shape=[128, 128] if scale == "block" else None,
+    )
+    scale_name = "weight_scale_inv" if scale == "block" else "weight_scale"
+    layer.w13_weight.data.copy_(w13)
+    layer.w2_weight.data.copy_(w2)
+    for name, value in (("w13", w13_scale), ("w2", w2_scale)):
+        assert value is not None
+        param = getattr(layer, f"{name}_{scale_name}")
+        # Per-tensor w13 holds the expert's scale once per gate/up half.
+        value = value.flatten(1).expand(-1, param[0].numel())
+        param.data.copy_(value.reshape(param.shape))
+    layer.quant_method.process_weights_after_loading(layer)
+
+    # 15x unit inputs put ~65% of the pre-activations beyond the limit.
+    num_tokens = 48
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16) * 15
+    router_logits = torch.randn(num_tokens, num_experts, dtype=torch.bfloat16)
+    with torch.no_grad(), set_forward_context(None, default_vllm_config):
+        out = moe(x, router_logits)
+
+    topk_weights, topk_ids = router_logits.float().softmax(-1).topk(2, dim=-1)
+    topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
+    expected = ref_moe_forward(
+        x, w13_ref, w2_ref, topk_weights, topk_ids, swiglu_limit=CLAMP_LIMIT
+    )
+    error = (out.float() - expected).norm() / expected.norm()
+    assert float(error) < 0.1, float(error)
+    uses_aiter = layer.quant_method.fp8_backend is Fp8MoeBackend.AITER
+    assert uses_aiter == rocm_aiter_ops.fused_moe_fp8_applies_swiglu_limit()
 
 
 # Weight alignment tests --------------------------------------------------

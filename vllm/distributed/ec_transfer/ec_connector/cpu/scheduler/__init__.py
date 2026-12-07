@@ -685,9 +685,14 @@ class ECCPUScheduler:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
-        feature = request.mm_features[index]
-        self._prepare_save(feature)
-        mm_hash = feature.identifier
+        self.prepare_local_save(request, index)
+        self.reserve_load(request, index)
+
+    def prepare_local_save(self, request: "Request", index: int) -> None:
+        self._prepare_save(request.mm_features[index])
+
+    def reserve_load(self, request: "Request", index: int) -> None:
+        mm_hash = request.mm_features[index].identifier
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
@@ -701,6 +706,15 @@ class ECCPUScheduler:
                     entry.shape,
                 )
                 self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        load = self._pending_loads.pop(identifier, None)
+        if load is None:
+            return False
+        transfer_id, _, _ = load
+        del self._load_acks[transfer_id]
+        self._cache.unpin(identifier)
+        return True
 
     def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
         freed_hashes = set(scheduler_output.free_encoder_mm_hashes)

@@ -146,6 +146,21 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_state_after_alloc(request, index)
 
+    def on_encoder_cache_allocated(
+        self, request: "Request", index: int, *, external_load: bool
+    ) -> None:
+        assert self.connector_scheduler is not None
+        if external_load:
+            self.connector_scheduler.reserve_load(request, index)
+
+    def commit_local_encode(self, request: "Request", index: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.prepare_local_save(request, index)
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.cancel_pending_load(identifier)
+
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:
