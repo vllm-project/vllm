@@ -61,6 +61,7 @@ from vllm.v1.request import Request
 from vllm.v1.simple_kv_offload.manager import (
     SimpleCPUOffloadScheduler,
     StoreRequestState,
+    TransferMeta,
 )
 
 
@@ -473,9 +474,7 @@ def test_secondary_hash_block_stored_metadata() -> None:
 
     cpu_block = sched.cpu_block_pool.get_new_blocks(1)[0]
     sched._process_store_completion(
-        gpu_block_ids,
-        [cpu_block.block_id],
-        block_meta,
+        TransferMeta(gpu_block_ids, [cpu_block.block_id], block_meta)
     )
 
     primary_event_hash = maybe_convert_block_hash(get_block_hash(primary_hash))
@@ -651,8 +650,7 @@ def test_mamba_block_size_not_scaled() -> None:
     gpu_blk.block_hash = mamba_hash
 
     sched._process_store_completion(
-        gpu_block_ids=[gpu_blk.block_id],
-        cpu_block_ids=[cpu_blk.block_id],
+        TransferMeta([gpu_blk.block_id], [cpu_blk.block_id])
     )
 
     events = list(sched.take_events())
@@ -694,8 +692,7 @@ def test_multi_group_fa_block_stored_group_idx() -> None:
         gpu_blk = gpu_pool.get_new_blocks(1)[0]
         gpu_blk.block_hash = make_block_hash_with_group_id(raw_hash, group_id=gidx)
         sched._process_store_completion(
-            gpu_block_ids=[gpu_blk.block_id],
-            cpu_block_ids=[cpu_blk.block_id],
+            TransferMeta([gpu_blk.block_id], [cpu_blk.block_id])
         )
 
     events = list(sched.take_events())

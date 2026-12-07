@@ -299,6 +299,60 @@ def test_store_orders_after_compute_write():
     assert fixed == 0, f"store raced compute even with the barrier: {fixed} corrupt"
 
 
+def test_lazy_store_saves_blocks_before_the_step_writes_them():
+    """Stores of reused blocks run in handle_preemptions, before the runner
+    zeroes or overwrites them on the compute stream. The step's other stores
+    still run after the forward."""
+    backend, gpu, cpu = _make_backend()
+    worker = SimpleCPUOffloadWorker(None, None, 0)
+    worker._backend = backend
+    try:
+        gpu[1].fill_(7)
+        metadata = SimpleCPUOffloadMetadata(
+            store_event=1,
+            store_gpu_blocks=[3],
+            store_cpu_blocks=[0],
+            reused_store_event=0,
+            reused_store_gpu_blocks=[1],
+            reused_store_cpu_blocks=[2],
+        )
+        worker.handle_preemptions(metadata)
+        worker.bind_connector_metadata(metadata)
+        gpu[1].zero_()
+        gpu[3].fill_(5)
+        worker.wait_for_save()
+    finally:
+        # Joins the copy thread, which issues the store of block 3.
+        backend.shutdown()
+    torch.accelerator.synchronize()
+    assert bool((cpu[2] == 7).all())
+    assert bool((cpu[0] == 5).all())
+
+
+class _DoneEvent:
+    def query(self) -> bool:
+        return True
+
+
+def test_reused_store_completes_apart_from_queued_stores():
+    """A store of reused blocks is reported when it completes, even while an
+    earlier store from the copy thread has not been issued yet."""
+    worker = _make_worker(kv_cache_config=None, cpu_capacity_bytes=0)
+    worker._backend = _RecordingBackend()
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(
+            store_event=0, store_gpu_blocks=[1], store_cpu_blocks=[1]
+        )
+    )
+    worker.wait_for_save()
+    worker._reused_store_events[1] = _DoneEvent()
+
+    worker.get_finished(set())
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_store_events == {1: 1}
+
+
 class _RecordingBackend:
     """Captures launch_copy calls without touching the GPU."""
 
