@@ -15,6 +15,7 @@ from tests.v1.attention.utils import (
 )
 from vllm.config import AttentionConfig
 from vllm.model_executor.layers.attention import Attention
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.flex_attention import (
@@ -617,18 +618,25 @@ def test_page_ownership_tables():
 
     Page 1 is shared by requests 0 and 65 but not 1, so a `req % 64` bit
     alone would wrongly give it to request 1. Request 63 uses the sign bit.
+    Request 2 reuses page 5 (as sliding window does), which must set its bit
+    once, and the third column is garbage past every other seq_len.
     """
     from vllm.v1.attention.backends.flex_attention import page_ownership_tables
 
-    num_reqs, num_words = 70, 3
+    num_reqs, num_words, num_pages = 70, 3, 2 * 70 + 1
     block_table = torch.arange(1, 2 * num_reqs + 1).view(num_reqs, 2)
+    block_table = torch.cat([block_table, torch.full((num_reqs, 1), 7)], dim=1)
     block_table[65, 0] = 1
+    block_table[2, 2] = block_table[2, 0]
     seq_lens = torch.full((num_reqs,), 32)
+    seq_lens[2] = 48
     p2l = physical_to_logical_mapping(
-        block_table, seq_lens, block_size=16, total_blocks=2 * num_reqs + 1
+        block_table, seq_lens, block_size=16, total_blocks=num_pages
     )
 
-    page_to_logical, page_owner_bits = page_ownership_tables(p2l, num_words)
+    page_to_logical, page_owner_bits = page_ownership_tables(
+        block_table, seq_lens, 16, num_pages, num_words
+    )
 
     assert page_owner_bits.shape == (num_words, p2l.shape[1])
     assert torch.equal(page_to_logical, p2l.amax(dim=0))
@@ -725,6 +733,7 @@ def test_flex_attention_paged_mask_batch_invariant(monkeypatch, batch_spec):
             block_table[rows, : common.block_table_tensor.shape[1]]
         )
         metadata = builder.build(0, common)
+        assert (metadata.page_owner_bits is not None) == current_platform.is_rocm()
         kernel_options = get_kernel_options(q, block_size, block_size, True)
         kernel_options["IS_DIVISIBLE"] = False
         return flex_attention_compiled(
