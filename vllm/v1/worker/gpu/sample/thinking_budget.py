@@ -185,11 +185,11 @@ def _update_committed_marker_cache_kernel(
         last_end = -1
 
     if scan_pos == 0 and last_start < 0 and last_end < 0:
-        # Cold scan: walk backward in vectorized blocks, stopping at the first
-        # block with a marker; only the relative order of the two positions
-        # found matters below.
+        # Walk backward until a natural end marker is found so we capture the
+        # earliest start marker strictly after it and ignore nested starts.
+        earliest_start = 2147483647
         block_hi = total_len
-        while block_hi > 0 and last_start < 0 and last_end < 0:
+        while block_hi > 0 and last_end < 0:
             block_lo = block_hi - BLOCK
             if block_lo < 0:
                 block_lo = 0
@@ -215,22 +215,23 @@ def _update_committed_marker_cache_kernel(
                 )
                 end_match = end_match & (actual == expected)
 
-            last_start = tl.max(tl.where(start_match, offs, -1), axis=0)
             last_end = tl.max(tl.where(end_match, offs, -1), axis=0)
+            cand_start = tl.min(
+                tl.where(
+                    start_match
+                    & ((last_end < 0) | (offs >= last_end + NATURAL_END_LEN)),
+                    offs,
+                    2147483647,
+                ),
+                axis=0,
+            )
+            if cand_start < 2147483647:
+                earliest_start = cand_start
             block_hi = block_lo
+        if earliest_start < 2147483647:
+            last_start = earliest_start
     else:
         for i in tl.range(scan_pos, total_len):
-            if i + START_LEN <= total_len:
-                start_match = True
-                for j in tl.static_range(0, START_LEN):
-                    expected = tl.load(reasoning_start_token_ids_ptr + j)
-                    actual = tl.load(
-                        all_token_ids_ptr + req_state_idx * all_token_ids_stride + i + j
-                    )
-                    start_match = start_match & (actual == expected)
-                if start_match:
-                    last_start = i
-
             if i + NATURAL_END_LEN <= total_len:
                 end_match = True
                 for j in tl.static_range(0, NATURAL_END_LEN):
@@ -241,6 +242,17 @@ def _update_committed_marker_cache_kernel(
                     end_match = end_match & (actual == expected)
                 if end_match:
                     last_end = i
+
+            if i + START_LEN <= total_len:
+                start_match = True
+                for j in tl.static_range(0, START_LEN):
+                    expected = tl.load(reasoning_start_token_ids_ptr + j)
+                    actual = tl.load(
+                        all_token_ids_ptr + req_state_idx * all_token_ids_stride + i + j
+                    )
+                    start_match = start_match & (actual == expected)
+                if start_match and (last_start <= last_end):
+                    last_start = i
 
     tl.store(cached_last_start_ptr + req_state_idx, last_start)
     tl.store(cached_last_end_ptr + req_state_idx, last_end)
@@ -287,42 +299,44 @@ def _thinking_budget_kernel(
     start_lo = total_len - START_LEN + 1
     if start_lo < 0:
         start_lo = 0
-    for i in tl.range(start_lo, effective_len - START_LEN + 1):
-        start_match = True
-        for j in tl.static_range(0, START_LEN):
-            expected = tl.load(reasoning_start_token_ids_ptr + j)
-            actual = _load_effective_token(
-                all_token_ids_ptr,
-                all_token_ids_stride,
-                input_ids_ptr,
-                cur_req_first_pos,
-                req_state_idx,
-                total_len,
-                i + j,
-            )
-            start_match = start_match & (actual == expected)
-        if start_match:
-            last_start = i
-
     end_lo = total_len - NATURAL_END_LEN + 1
     if end_lo < 0:
         end_lo = 0
-    for i in tl.range(end_lo, effective_len - NATURAL_END_LEN + 1):
-        end_match = True
-        for j in tl.static_range(0, NATURAL_END_LEN):
-            expected = tl.load(natural_reasoning_end_token_ids_ptr + j)
-            actual = _load_effective_token(
-                all_token_ids_ptr,
-                all_token_ids_stride,
-                input_ids_ptr,
-                cur_req_first_pos,
-                req_state_idx,
-                total_len,
-                i + j,
-            )
-            end_match = end_match & (actual == expected)
-        if end_match:
-            last_end = i
+    scan_lo = tl.minimum(start_lo, end_lo)
+    for i in tl.range(scan_lo, effective_len):
+        if i >= end_lo and i + NATURAL_END_LEN <= effective_len:
+            end_match = True
+            for j in tl.static_range(0, NATURAL_END_LEN):
+                expected = tl.load(natural_reasoning_end_token_ids_ptr + j)
+                actual = _load_effective_token(
+                    all_token_ids_ptr,
+                    all_token_ids_stride,
+                    input_ids_ptr,
+                    cur_req_first_pos,
+                    req_state_idx,
+                    total_len,
+                    i + j,
+                )
+                end_match = end_match & (actual == expected)
+            if end_match:
+                last_end = i
+
+        if i >= start_lo and i + START_LEN <= effective_len:
+            start_match = True
+            for j in tl.static_range(0, START_LEN):
+                expected = tl.load(reasoning_start_token_ids_ptr + j)
+                actual = _load_effective_token(
+                    all_token_ids_ptr,
+                    all_token_ids_stride,
+                    input_ids_ptr,
+                    cur_req_first_pos,
+                    req_state_idx,
+                    total_len,
+                    i + j,
+                )
+                start_match = start_match & (actual == expected)
+            if start_match and (last_start <= last_end):
+                last_start = i
 
     if last_start < 0 or last_start <= last_end:
         return

@@ -104,17 +104,29 @@ class CPUThinkingBudgetState:
         return use_thinking_budget
 
     @staticmethod
-    def _last_match(
+    def _scan_markers(
         tokens: list[int],
-        marker: tuple[int, ...],
+        start_marker: tuple[int, ...],
+        end_marker: tuple[int, ...],
         offset: int,
-        current: int,
-    ) -> int:
-        marker_list = list(marker)
-        for pos in range(len(tokens) - len(marker) + 1):
-            if tokens[pos : pos + len(marker)] == marker_list:
-                current = offset + pos
-        return current
+        last_start: int,
+        last_end: int,
+    ) -> tuple[int, int]:
+        start_list = list(start_marker)
+        end_list = list(end_marker)
+        start_len = len(start_list)
+        end_len = len(end_list)
+        n = len(tokens)
+        for pos in range(n):
+            if pos + end_len <= n and tokens[pos : pos + end_len] == end_list:
+                last_end = offset + pos
+            if (
+                pos + start_len <= n
+                and tokens[pos : pos + start_len] == start_list
+                and last_start <= last_end
+            ):
+                last_start = offset + pos
+        return last_start, last_end
 
     def _update_committed_cache(self, req_idx: int) -> int:
         total_len = int(self.req_states.total_len[req_idx])
@@ -125,18 +137,16 @@ class CPUThinkingBudgetState:
             self.cached_last_end[req_idx] = -1
 
         tokens = self.req_states.all_token_ids[req_idx, scan_pos:total_len].tolist()
-        self.cached_last_start[req_idx] = self._last_match(
+        last_start, last_end = self._scan_markers(
             tokens,
             self.reasoning_start_token_ids,
-            scan_pos,
-            int(self.cached_last_start[req_idx]),
-        )
-        self.cached_last_end[req_idx] = self._last_match(
-            tokens,
             self.natural_reasoning_end_token_ids,
             scan_pos,
+            int(self.cached_last_start[req_idx]),
             int(self.cached_last_end[req_idx]),
         )
+        self.cached_last_start[req_idx] = last_start
+        self.cached_last_end[req_idx] = last_end
         overlap = (
             max(
                 len(self.reasoning_start_token_ids),
@@ -177,16 +187,12 @@ class CPUThinkingBudgetState:
             ].tolist()
             tokens.extend(ctx.input_ids[first_row + 1 : row + 1].tolist())
 
-            last_start = self._last_match(
+            last_start, last_end = self._scan_markers(
                 tokens,
                 self.reasoning_start_token_ids,
-                tail_start,
-                int(self.cached_last_start[req_idx]),
-            )
-            last_end = self._last_match(
-                tokens,
                 self.natural_reasoning_end_token_ids,
                 tail_start,
+                int(self.cached_last_start[req_idx]),
                 int(self.cached_last_end[req_idx]),
             )
             if last_start < 0 or last_start <= last_end:
