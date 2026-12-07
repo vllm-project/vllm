@@ -2294,7 +2294,7 @@ async def test_activation_scores_follow_token_ids(
     """Scores are hidden exactly when `token_ids` are: with any parser,
     `include_reasoning=False` hides both. Scores do not need `return_token_ids`:
     a streamed token the parser holds back (here `<think>`) still sends its
-    row."""
+    row in its own chunk."""
     serving_chat = _build_serving_chat(_build_mock_engine(), **parser_kwargs)
     assert serving_chat.parser_cls is not None
     tokenizer = get_tokenizer("Qwen/Qwen3-0.6B")
@@ -2350,6 +2350,16 @@ async def test_activation_scores_follow_token_ids(
         choices = [choice for chunk in chunks for choice in chunk["choices"]]
         ids = [i for choice in choices for i in choice.get("token_ids") or []]
         rows = [r for choice in choices for r in choice.get("activation_scores", [])]
+        per_chunk = [
+            (choice.get("token_ids"), choice["activation_scores"])
+            for choice in choices
+            if "activation_scores" in choice
+        ]
+        assert per_chunk == [
+            ([token_id] if return_token_ids else None, [row])
+            for token_id, row in zip(token_ids, scores.tolist())
+            if include_reasoning
+        ]
     else:
         response = await serving_chat.chat_completion_full_generator(
             request,
