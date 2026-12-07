@@ -721,8 +721,9 @@ def test_cudagraph_pool_sleep(level):
 
 
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
 def test_wake_up_retries_host_backup_after_copy_failure(monkeypatch):
-    allocator = get_mem_allocator_instance()
+    allocator = cumem.CuMemAllocator.get_instance()
     expected = torch.arange(1024, dtype=torch.uint8, device=DEVICE_TYPE)
     with allocator.use_memory_pool(tag="weights"):
         weights = expected.clone()
@@ -751,6 +752,7 @@ def test_wake_up_retries_host_backup_after_copy_failure(monkeypatch):
     # keeps its host backup for the retry.
     assert calls == 1
     assert data.is_asleep
+    assert mapped_usage(allocator) == 0
     assert data.cpu_backup_tensor is backup
 
     allocator.wake_up()
@@ -767,8 +769,9 @@ def test_wake_up_retries_host_backup_after_copy_failure(monkeypatch):
     assert torch.equal(weights, expected)
 
 
+@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
 def test_get_pluggable_allocator_requires_loaded_library(monkeypatch):
-    allocator = get_mem_allocator_instance()
+    allocator = cumem.CuMemAllocator.get_instance()
     monkeypatch.setattr(cumem, "lib_name", None)
 
     with pytest.raises(RuntimeError, match="not loaded"):

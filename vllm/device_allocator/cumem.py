@@ -383,32 +383,36 @@ class CuMemAllocator:
         torch.accelerator.empty_cache()
 
         for ptr, data in self.pointer_to_data.items():
+            if not data.is_asleep:
+                continue
             if (
                 tags is not None
                 and data.tag in DEFERRABLE_TAGS
                 and data.tag not in tags
             ):
                 continue
-            if not data.is_asleep:
-                continue
             handle = data.handle
             self._create_and_map(handle)
-            data.is_asleep = False
-            if data.cpu_backup_tensor is not None:
-                try:
+            try:
+                if data.cpu_backup_tensor is not None:
                     self._copy(data.cpu_backup_tensor.data_ptr(), ptr, handle[1])
-                except Exception:
-                    # A failed restore must not leave the allocation mapped with
-                    # undefined contents. Undo the mapping so it stays asleep
-                    # and the next wake retries the copy; the host buffer is
-                    # kept for reuse.
-                    data.is_asleep = True
+                elif current_platform.is_rocm():
+                    # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
+                    libcudart.cudaMemset(ptr, 0, handle[1])
+                    torch.accelerator.synchronize()
+            except Exception:
+                # A failed restore must not leave the allocation mapped with
+                # undefined contents. Undo the mapping so it stays asleep and
+                # the next wake retries it; any host backup is kept for reuse.
+                try:
                     self._unmap_and_release(handle)
-                    raise
-            elif current_platform.is_rocm():
-                # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
-                libcudart.cudaMemset(ptr, 0, handle[1])
-                torch.accelerator.synchronize()
+                except Exception:
+                    logger.exception(
+                        "Failed to roll back mapping for tag %s during wake_up",
+                        data.tag,
+                    )
+                raise
+            data.is_asleep = False
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
