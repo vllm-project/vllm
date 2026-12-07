@@ -178,12 +178,15 @@ class HunyuanA13BToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
         """Extract tool calls for streaming mode."""
-        search_start = self._tool_tag_search_start(current_text)
-        block_start = self._find_tool_block_start(current_text, search_start)
+        block_start = self._find_tool_block_start(current_text)
         if block_start == -1:
             # Hold back a trailing partial "<tool_calls>" until we know
             # whether it is the tag.
-            held = partial_tag_overlap(current_text[search_start:], self.bot_string)
+            held = (
+                0
+                if self._in_think(current_text, len(current_text))
+                else partial_tag_overlap(current_text, self.bot_string)
+            )
             content = self._take_content(current_text, len(current_text) - held)
             return DeltaMessage(content=content) if content else None
 
@@ -195,26 +198,31 @@ class HunyuanA13BToolParser(ToolParser):
             delta.content = content
         return delta
 
-    def _tool_tag_search_start(self, text: str) -> int:
-        """Return the index from which a "<tool_calls>" tag counts.
+    @staticmethod
+    def _in_think(text: str, idx: int) -> bool:
+        """Return whether text[idx] is inside a <think> block.
 
-        Like preprocess_model_output, ignore tags inside <think>: search
-        after the last </think>, and nowhere while a <think> is still open.
+        As in preprocess_model_output, a <think> block runs to the next
+        </think>; one that is still open counts too. Only the text before
+        idx matters, so a tag keeps its status as more text streams in, even
+        if a tool argument later contains "<think>" or "</think>".
         """
-        think_end = text.rfind("</think>")
-        start = 0 if think_end == -1 else think_end + len("</think>")
-        return len(text) if "<think>" in text[start:] else start
+        before = text[:idx]
+        return before.rfind("<think>") > before.rfind("</think>")
 
-    def _find_tool_block_start(self, text: str, search_start: int) -> int:
+    def _find_tool_block_start(self, text: str) -> int:
         """Return where the tool-call block starts in text, or -1.
 
-        The block is a "<tool_calls>" tag followed by a JSON array, as in
-        preprocess_model_output. A reply that starts with "[" also opens one.
+        The block is a "<tool_calls>" tag outside <think> followed by a JSON
+        array, as in preprocess_model_output. A reply that starts with "["
+        also opens one.
         """
-        pos = search_start
+        pos = 0
         while (tag_idx := text.find(self.bot_string, pos)) != -1:
             after = consume_space(tag_idx + len(self.bot_string), text)
-            if after == len(text) or text[after] == "[":
+            if not self._in_think(text, tag_idx) and (
+                after == len(text) or text[after] == "["
+            ):
                 return tag_idx
             pos = tag_idx + len(self.bot_string)
         start_idx = consume_space(0, text)
