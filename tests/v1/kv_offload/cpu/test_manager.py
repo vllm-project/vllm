@@ -2777,6 +2777,77 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix():
     manager.complete_load([k_b], pin)
 
 
+def test_arc_shared_prefix_tree_does_not_treat_queued_siblings_as_cycles():
+    """Pushing one owner at a time keeps active_states to the DFS ancestor chain."""
+    k_a, k_b, k_e, k_c, k_d, k_newer = to_keys([1, 2, 3, 4, 5, 6])
+
+    def build_manager():
+        manager = make_cpu_manager(num_chunks=6, cache_policy="arc")
+        r1 = make_req_context("r1")
+        r1.set_offload_key_position(k_a, 16)
+        r1.set_offload_key_position(k_b, 32)
+        assert (
+            manager.prepare_store([k_a, k_b], r1, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([k_a, k_b], r1, trigger=StoreTrigger.ON_COMPUTE)
+
+        r2 = make_req_context("r2")
+        r2.set_offload_key_position(k_a, 16)
+        r2.set_offload_key_position(k_e, 32)
+        r2.set_offload_key_position(k_c, 48)
+        manager.prepare_load([k_a], r2)
+        manager.complete_load([k_a], r2)
+        assert (
+            manager.prepare_store([k_e, k_c], r2, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([k_e, k_c], r2, trigger=StoreTrigger.ON_COMPUTE)
+
+        r3 = make_req_context("r3")
+        r3.set_offload_key_position(k_a, 16)
+        r3.set_offload_key_position(k_e, 32)
+        r3.set_offload_key_position(k_d, 48)
+        manager.prepare_load([k_a, k_e], r3)
+        manager.complete_load([k_a, k_e], r3)
+        assert (
+            manager.prepare_store([k_d], r3, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([k_d], r3, trigger=StoreTrigger.ON_COMPUTE)
+
+        r_newer = make_req_context("r_newer")
+        r_newer.set_offload_key_position(k_newer, 16)
+        assert (
+            manager.prepare_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([k_newer], r_newer, trigger=StoreTrigger.ON_COMPUTE)
+        return manager, r1, r2, r_newer
+
+    manager, r1, r2, r_newer = build_manager()
+    output = manager.prepare_store(
+        to_keys([10, 11, 12]),
+        make_req_context("pressure-3"),
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+    assert output is not None
+    assert output.evicted_keys == [k_b, k_c, k_d]
+    assert manager.lookup(k_e, r2) is LookupResult.HIT
+    assert manager.lookup(k_a, r1) is LookupResult.HIT
+    assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+
+    manager, _, _, r_newer = build_manager()
+    output = manager.prepare_store(
+        to_keys([10, 11, 12, 13, 14]),
+        make_req_context("pressure-5"),
+        trigger=StoreTrigger.ON_COMPUTE,
+    )
+    assert output is not None
+    assert output.evicted_keys == [k_b, k_c, k_d, k_e, k_a]
+    assert manager.lookup(k_newer, r_newer) is LookupResult.HIT
+
+
 def test_arc_sharer_finishing_promotes_shared_t1_without_corrupting_writer():
     """Sharer promoting a shared T1 key cleans all remaining running owners."""
     manager = make_cpu_manager(num_chunks=3, cache_policy="arc")

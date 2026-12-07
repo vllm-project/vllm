@@ -282,6 +282,7 @@ class ARCCachePolicy(CachePolicy):
                                     owner_state, owner_pos
                                 ):
                                     pushed = True
+                                    break
                             if pushed:
                                 cursors[state_id] = idx
                                 break
