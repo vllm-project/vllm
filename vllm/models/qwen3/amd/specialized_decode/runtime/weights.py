@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Weight binding helpers for the Qwen3 RDNA dense specialized decode."""
+"""Weight binding helpers for the Qwen3 ROCm specialized decode."""
 
 from __future__ import annotations
 

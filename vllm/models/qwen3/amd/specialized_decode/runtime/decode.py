@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3 RDNA dense specialized decode runtime."""
+"""Qwen3 ROCm dense specialized decode runtime."""
 
 from __future__ import annotations
 
@@ -9,18 +9,15 @@ import contextlib
 import torch
 
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from . import backend
-from .caches import gather_kv_bindings
-from .planning import decide_step, layer_attn_metadata
+from .cache import gather_kv_bindings
+from .guards import decide_step, layer_attn_metadata
 from .weights import _head_dim, build_layer_bindings, final_norm, rope_cache
 
-log = init_logger(__name__)
 
-
-class Qwen3DenseSpecializedDecode:
+class SpecializedDecode:
     def __init__(self, owner, config):
         self.owner = owner
         self.config = config
@@ -35,11 +32,10 @@ class Qwen3DenseSpecializedDecode:
         self._kv_binding = None
         self._kv_signature = None
         self._out = None
-        self._off_reason = None
-        self._warned = False
         self._steps = 0
         self._pending_output_check = False
         self._stock_decode_request = False
+        self._create()
 
     def _check_lib_shape(self) -> None:
         shape = backend.shape()
@@ -73,16 +69,16 @@ class Qwen3DenseSpecializedDecode:
                 "kernel library support"
             )
 
-    def _create(self) -> bool:
+    def _create(self) -> None:
         model = self.owner.model
-        config = self.owner.config
+        model_config = self.owner.config
+        decode_config = self.config
         layers = build_layer_bindings(self.owner, self.config.qk_norm, self._keep)
         norm = final_norm(self.owner, self._keep)
         rope = rope_cache(self.owner, self._keep)
         embed = model.embed_tokens.weight
         if embed.dtype != torch.bfloat16:
-            self._off_reason = "embed_weight_dtype"
-            return False
+            raise ValueError("Qwen3 RDNA dense specialized decode requires BF16 embed")
         if not embed.is_contiguous():
             embed = embed.contiguous()
             self._keep.append(embed)
@@ -94,13 +90,10 @@ class Qwen3DenseSpecializedDecode:
             max_pos=rope.shape[0],
         )
         self._out = torch.empty(
-            1, config.hidden_size, dtype=torch.bfloat16, device=embed.device
+            (decode_config.max_rows, model_config.hidden_size),
+            dtype=torch.bfloat16,
+            device=embed.device,
         )
-        log.info(
-            "Qwen3 RDNA dense specialized decode backend ready (%s)",
-            backend.arch(),
-        )
-        return True
 
     @staticmethod
     def _binding_signature(binding) -> tuple:
@@ -127,19 +120,23 @@ class Qwen3DenseSpecializedDecode:
         self._kv_signature = self._binding_signature(bindings)
         return True
 
-    def _setup(self) -> bool:
+    def bind_caches(self) -> None:
         kv0 = self.owner.model.layers[0].self_attn.attn.kv_cache
         if not isinstance(kv0, torch.Tensor) or kv0.numel() == 0:
-            self._off_reason = "kv_cache_unallocated"
-            return False
+            raise RuntimeError(
+                "Qwen3 RDNA dense specialized decode initialization failed: "
+                "kv_cache_unallocated"
+            )
         bindings = gather_kv_bindings(
             self.owner.model,
             self.owner.config.num_key_value_heads,
             _head_dim(self.owner.config),
         )
         if bindings is None:
-            self._off_reason = "kv_cache_layout"
-            return False
+            raise RuntimeError(
+                "Qwen3 RDNA dense specialized decode initialization failed: "
+                "kv_cache_layout"
+            )
         signature = self._binding_signature(bindings)
         if self._kv_signature is not None:
             if signature != self._kv_signature:
@@ -147,21 +144,16 @@ class Qwen3DenseSpecializedDecode:
                     "Qwen3 RDNA dense specialized decode does not support "
                     "KV cache rebinding"
                 )
-            return True
+            return
         if current_platform.is_current_stream_capturing():
-            self._off_reason = "graph_capture_before_bind"
-            return False
-        if self._handle is None and not self._create():
             raise RuntimeError(
                 "Qwen3 RDNA dense specialized decode initialization failed: "
-                f"{self._off_reason}"
+                "graph_capture_before_bind"
             )
         if not self._bind(bindings):
             raise RuntimeError(
-                "Qwen3 RDNA dense specialized decode initialization failed: "
-                f"{self._off_reason}"
+                "Qwen3 RDNA dense specialized decode initialization failed: bind_failed"
             )
-        return True
 
     def maybe_forward(
         self,
@@ -181,6 +173,7 @@ class Qwen3DenseSpecializedDecode:
         if self._stock_decode_request:
             return None
         decision = decide_step(
+            config=self.config,
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
@@ -192,29 +185,29 @@ class Qwen3DenseSpecializedDecode:
             if num_decodes == 1 and num_prefills == 0:
                 self._stock_decode_request = True
             return None
-        if not self._setup():
-            return None
+        if self._kv_signature is None:
+            self.bind_caches()
         assert input_ids.dtype == torch.int32 and positions.dtype == torch.int64
         assert self._handle is not None and self._out is not None
-        rc = backend.launch(
-            self._handle,
-            input_ids,
-            positions,
-            decision.block_table,
-            decision.slot_mapping,
-            decision.seq_lens,
-            self._out,
-        )
-        if rc:
-            raise RuntimeError("Qwen3 RDNA dense specialized decode launch failed")
-        self._pending_output_check = True
-        if self._steps == 0:
-            log.info(
-                "Qwen3 RDNA dense specialized decode engaged (graph capture: %s)",
-                current_platform.is_current_stream_capturing(),
+        assert decision.block_table is not None
+        assert decision.slot_mapping is not None
+        assert decision.seq_lens is not None
+        out = self._out[: decision.num_rows]
+        for row in range(decision.num_rows):
+            rc = backend.launch(
+                self._handle,
+                input_ids[row : row + 1],
+                positions[row : row + 1],
+                decision.block_table[row : row + 1],
+                decision.slot_mapping[row : row + 1],
+                decision.seq_lens[row : row + 1],
+                out[row : row + 1],
             )
+            if rc:
+                raise RuntimeError("Qwen3 RDNA dense specialized decode launch failed")
+        self._pending_output_check = True
         self._steps += 1
-        return self._out
+        return out
 
     def _check_status(self) -> None:
         if self._handle is not None and (status := backend.status(self._handle)):

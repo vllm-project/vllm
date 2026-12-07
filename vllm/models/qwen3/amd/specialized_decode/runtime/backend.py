@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native op wrapper for the Qwen3 RDNA dense backend."""
+"""Native op wrapper for the Qwen3 ROCm dense backend."""
 
 from __future__ import annotations
 

@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Deployment qualification for the Qwen3 RDNA dense specialized decode."""
+"""Side-effect-free configuration for Qwen3 ROCm specialized decode."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
+
+AUTO, SPECIALIZED = "auto", "latency_specialized"
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,7 +24,13 @@ class DecodeConfig:
     head_dim: int = 128
     rms_norm_eps: float = 1e-6
     qk_norm: bool = True
-    supported_batch_sizes: tuple[int, ...] = (1,)
+    min_seq_len: int = 34
+    max_rows: int = 1
+    widths: tuple[int, ...] = (1,)
+    max_num_seqs: int = 8
+
+
+DECODE_CONFIG = DecodeConfig()
 
 
 def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
@@ -37,7 +45,7 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     scheduler = vllm_config.scheduler_config
     offload = getattr(vllm_config, "offload_config", None)
     config = model.hf_config.get_text_config()
-    decode_config = DecodeConfig()
+    decode_config = DECODE_CONFIG
     reasons: list[str] = []
 
     if not current_platform.is_rocm():
@@ -128,4 +136,10 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         raise ValueError(
             "Qwen3 RDNA dense specialized decode unsupported: " + "; ".join(reasons)
         )
-    return decode_config
+    rows = min(decode_config.max_rows, scheduler.max_num_seqs)
+    return replace(
+        decode_config,
+        max_rows=rows,
+        widths=tuple(range(1, rows + 1)),
+        max_num_seqs=scheduler.max_num_seqs,
+    )

@@ -193,7 +193,7 @@ def _capture_model(worker):
 
 def _decode_metadata():
     from vllm.forward_context import get_forward_context
-    from vllm.model_executor.models.qwen3_amd.specialized_decode.planning import (
+    from vllm.models.qwen3.amd.specialized_decode.runtime.guards import (
         layer_attn_metadata,
     )
 
@@ -456,8 +456,8 @@ def _run_probe() -> dict[str, object]:
     os.environ["VLLM_ROCM_USE_AITER"] = "0"
     _prepare_runtime()
 
-    from vllm.model_executor.models.qwen3_amd.specialized_decode.executor import (
-        Qwen3DenseSpecializedDecode,
+    from vllm.models.qwen3.amd.specialized_decode.runtime.decode import (
+        SpecializedDecode,
     )
     from vllm.platforms.rocm import on_gfx1151
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -465,7 +465,7 @@ def _run_probe() -> dict[str, object]:
     if not on_gfx1151():
         raise RuntimeError("needs a single gfx1151 ROCm GPU")
 
-    original_maybe_forward = Qwen3DenseSpecializedDecode.maybe_forward
+    original_maybe_forward = SpecializedDecode.maybe_forward
 
     def synchronized_maybe_forward(self, *args, **kwargs):
         out = original_maybe_forward(self, *args, **kwargs)
@@ -475,7 +475,7 @@ def _run_probe() -> dict[str, object]:
             self._check_status()
         return out
 
-    Qwen3DenseSpecializedDecode.maybe_forward = (  # type: ignore[method-assign]
+    SpecializedDecode.maybe_forward = (  # type: ignore[method-assign]
         synchronized_maybe_forward
     )
     try:
@@ -500,7 +500,7 @@ def _run_probe() -> dict[str, object]:
             ),
         }
     finally:
-        Qwen3DenseSpecializedDecode.maybe_forward = (  # type: ignore[method-assign]
+        SpecializedDecode.maybe_forward = (  # type: ignore[method-assign]
             original_maybe_forward
         )
 

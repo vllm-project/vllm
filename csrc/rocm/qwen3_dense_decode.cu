@@ -16,7 +16,7 @@
 #endif
 
 #define MK_MODEL_QWEN3_1_7B
-#include "vllm/model_executor/models/qwen3_amd/specialized_decode/dense_vllm.hip"
+#include "vllm/models/qwen3/amd/specialized_decode/mono/dense_vllm.hip"
 
 namespace {
 
