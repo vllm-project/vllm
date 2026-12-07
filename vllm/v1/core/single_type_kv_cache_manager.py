@@ -221,7 +221,6 @@ class SingleTypeKVCacheManager(ABC):
         self.group_block_size = kv_cache_group.block_size
         self.block_size = kv_cache_group.block_size * self.dcp_world_size
         self.block_pool = block_pool
-        self.kv_cache_group = kv_cache_group
         self.enable_caching = enable_caching
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
