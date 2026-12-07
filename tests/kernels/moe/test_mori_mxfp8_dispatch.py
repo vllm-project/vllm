@@ -173,7 +173,6 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterMxfp4Experts,
-        AiterMxfp4Mxfp8Experts,
     )
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
     from vllm.model_executor.layers.quantization import mxfp4 as mxfp4_quant
@@ -205,7 +204,7 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
             if moe.use_mxfp4_w4a4_dsv4
             else (
                 mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-                AiterMxfp4Mxfp8Experts,
+                AiterMxfp4Experts,
             )
         ),
     )

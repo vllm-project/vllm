@@ -67,7 +67,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
-    _backend_activation_key,
+    _runs_activation,
 )
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -362,12 +362,7 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
     if layer_kind == "linear":
         assert method.kernel.config.activation_quant_key == activation_quant_key
     elif activation_quant_key != kMxfp4Dynamic:  # The default may run BF16.
-        computed_key = (
-            kMxfp4Dynamic
-            if method.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(method.mxfp4_backend)
-        )
-        assert computed_key == activation_quant_key
+        assert _runs_activation(method.mxfp4_backend, activation_quant_key, method.moe)
 
 
 def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:

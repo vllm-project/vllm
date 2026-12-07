@@ -65,7 +65,12 @@ def _make_eep_experts(
             f"{experts_cls.__name__} experts do not support Elastic EP."
         )
 
-    return experts_cls(**experts_kwargs)
+    experts = experts_cls(**experts_kwargs)
+    if hasattr(source_experts, "q_dtype_a"):
+        # Resolved from the layer's `targets` spec, which is not in scope here.
+        assert hasattr(experts, "q_dtype_a")
+        experts.q_dtype_a = source_experts.q_dtype_a
+    return experts
 
 
 def make_eep_staged_quant_method(

@@ -167,8 +167,9 @@ class Mxfp4MoeBackend(Enum):
     BATCHED_MARLIN = "BATCHED_MARLIN"
     MARLIN = "MARLIN"
     # ROCm AITER backends
-    AITER_MXFP4_BF16 = "AITER_MXFP4_BF16"  # CK, AITER's default activation policy
+    AITER_MXFP4_BF16 = "AITER_MXFP4_BF16"  # CK, BF16 activations (pinned per call)
     AITER_MXFP4_MXFP8 = "AITER_MXFP4_MXFP8"  # CK, fixed MXFP8 (gfx950)
+    AITER_MXFP4_A_MIXED = "AITER_MXFP4_A_MIXED"  # CK, AITER's token-count policy
     # Legacy alias, resolves to the CK kernel. New code should name either
     # AITER_MXFP4_BF16 (CK) or AITER_TRITON_MXFP4_BF16 (Triton) explicitly.
     AITER = "AITER_MXFP4_BF16"
@@ -327,19 +328,19 @@ def backend_to_kernel_cls(
 
         return [BatchedMarlinExperts]
 
-    elif backend == Mxfp4MoeBackend.AITER_MXFP4_BF16:
+    elif backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+    ):
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
             AiterMxfp4Experts,
         )
 
+        # One class for the interleaved CK kernels: the activation dtype is passed
+        # per call, and `_backend_activation_key` says which key each backend runs.
         return [AiterMxfp4Experts]
-
-    elif backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
-        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-            AiterMxfp4Mxfp8Experts,
-        )
-
-        return [AiterMxfp4Mxfp8Experts]
 
     elif backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16:
         from vllm.model_executor.layers.fused_moe.experts.aiter_flydsl_mxfp4_moe import (  # noqa: E501
@@ -361,13 +362,6 @@ def backend_to_kernel_cls(
         )
 
         return [AiterW4A8ExpertsMonolithic]
-
-    elif backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
-        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-            AiterMxfp4Experts,
-        )
-
-        return [AiterMxfp4Experts]
 
     elif backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
@@ -433,6 +427,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "humming": [Mxfp4MoeBackend.HUMMING],
         "marlin": [Mxfp4MoeBackend.MARLIN],
         "aiter": [
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
@@ -440,6 +435,9 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         ],
+        "aiter_mxfp4_a_mixed": [Mxfp4MoeBackend.AITER_MXFP4_A_MIXED],
+        "aiter_mxfp4_mxfp8": [Mxfp4MoeBackend.AITER_MXFP4_MXFP8],
+        "aiter_mxfp4_bf16": [Mxfp4MoeBackend.AITER_MXFP4_BF16],
         "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
         "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
         "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
@@ -463,6 +461,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
@@ -506,6 +505,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     if current_platform.is_rocm():
         return [
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.EMULATION,
         ]
@@ -533,8 +533,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
-        # TODO: Use the real activation key once selection can preserve priority.
-        return None
+        return kMxfp8Dynamic
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
@@ -591,6 +590,40 @@ def resolve_default_moe_activation_key(
     return _user_moe_activation_override()
 
 
+def _runs_activation(
+    backend: Mxfp4MoeBackend,
+    requested_activation_key: QuantKey | None,
+    config: FusedMoEConfig,
+) -> bool:
+    """Whether `backend` is guaranteed to compute with `requested_activation_key`
+    for this layer: its fixed key.
+
+    `AITER_MXFP4_A_MIXED` keeps AITER's token-count policy and does not guarantee the
+    activation key."""
+    if backend == Mxfp4MoeBackend.AITER_MXFP4_A_MIXED:
+        return False
+    if backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+    ):
+        if not current_platform.is_rocm():
+            return False
+        from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            aiter_mxfp4_activation_keys,
+        )
+
+        # The interleaved kernels run BF16/MXFP8 on gfx950 only; the DeepSeek-V4
+        # A4W4 and SiTUv2 layouts run their own dtype instead.
+        served = (
+            (None,) if backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 else (kMxfp8Dynamic,)
+        )
+        return (
+            requested_activation_key in served
+            and requested_activation_key in aiter_mxfp4_activation_keys(config)
+        )
+    return _backend_activation_key(backend) == requested_activation_key
+
+
 def _aiter_deferred_activation_key(
     backend: Mxfp4MoeBackend, config: FusedMoEConfig, activation_key: QuantKey | None
 ) -> QuantKey | None:
@@ -599,45 +632,48 @@ def _aiter_deferred_activation_key(
     Only the interleaved (non-SiTU, non-a4w4) path can defer to MoRI.
     The token-count backend requires an explicit MXFP8 override; the fixed
     MXFP8 backend can also use the model's default activation key.
-    Raise if the experts cannot guarantee an explicit user request.
+    Raise if the layout cannot run an explicit user request; the oracle rejects
+    it at selection, so this only catches a layer built outside that path.
     """
     user_requested = _user_moe_activation_override_is_set()
     if activation_key is None and not user_requested:
         return None
-
-    from vllm._aiter_ops import rocm_aiter_ops
-
-    if config.activation == MoEActivation.SITU:
-        computed_key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(
-            rocm_aiter_ops.get_fused_moe_situv2_activation()
-        )
-    elif config.use_mxfp4_w4a4_dsv4:
-        computed_key = kMxfp4Dynamic
-    elif (
-        activation_key == kMxfp8Dynamic
-        and (backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8 or user_requested)
-        and config.use_mori_epv1_kernels
+    if backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
     ):
-        return kMxfp8Dynamic
-    elif backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
-        computed_key = kMxfp8Dynamic
-    else:
-        # Without explicit MXFP8 dispatch, AITER chooses by token count.
-        if user_requested:
-            requested = "null (BF16)" if activation_key is None else activation_key
-            raise ValueError(
-                f"quantization_config.moe.activation={requested} cannot run on "
-                f"{backend.value} experts, which choose BF16 or MXFP8 by token count."
-            )
+        # These run MXFP4 activations themselves; nothing to defer.
         return None
-    if activation_key != computed_key and user_requested:
+
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        aiter_mxfp4_activation_keys,
+    )
+
+    runs: tuple[QuantKey | None, ...] = (
+        (kMxfp8Dynamic,)
+        if backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
+        else ()
+        if backend == Mxfp4MoeBackend.AITER_MXFP4_A_MIXED
+        else aiter_mxfp4_activation_keys(config)
+    )
+    if activation_key not in runs:
+        if not user_requested:
+            # The oracle fell back to a backend that runs another activation.
+            return None
         requested = "null (BF16)" if activation_key is None else activation_key
-        computed = "null (BF16)" if computed_key is None else computed_key
         raise ValueError(
             f"quantization_config.moe.activation={requested} cannot run on "
-            f"{backend.value} experts in this "
-            f"configuration, which compute with activation={computed}."
+            f"{backend.value} experts for this layer's activation layout."
         )
+    if (
+        activation_key == kMxfp8Dynamic
+        and config.use_mori_epv1_kernels
+        and config.activation != MoEActivation.SITU
+        and not config.use_mxfp4_w4a4_dsv4
+    ):
+        # MoRI quantizes the activations itself, before dispatch; the experts
+        # then consume them as is. Without MoRI the experts quantize them.
+        return kMxfp8Dynamic
     return None
 
 
@@ -668,25 +704,31 @@ def _humming_input_schema(model_activation_key: QuantKey | None):
 
 
 def _applies_requested_activation(
-    backend: Mxfp4MoeBackend, requested_activation_key: QuantKey | None
+    backend: Mxfp4MoeBackend,
+    requested_activation_key: QuantKey | None,
+    config: FusedMoEConfig,
 ) -> bool:
-    """Whether `backend` quantizes activations to the requested key itself
-    rather than to a key of its own."""
-    # Humming quantizes activations itself to the user's override.
-    return backend == Mxfp4MoeBackend.EMULATION or (
-        backend == Mxfp4MoeBackend.HUMMING
-        and requested_activation_key == _user_moe_activation_override()
-    )
+    """Whether `backend` computes with the requested activation key: any key
+    for EMULATION, the user's override for Humming, else `_runs_activation`."""
+    # EMULATION quantizes activations to any requested key.
+    if backend == Mxfp4MoeBackend.EMULATION:
+        return True
+    # Humming quantizes activations itself, but only to the user's override.
+    if backend == Mxfp4MoeBackend.HUMMING:
+        return requested_activation_key == _user_moe_activation_override()
+    # AITER_MXFP4_BF16 runs BF16 or MXFP8 depending on the layer's layout.
+    return _runs_activation(backend, requested_activation_key, config)
 
 
 def _warn_on_bf16_fallback(
-    backend: Mxfp4MoeBackend, requested_activation_key: QuantKey | None
+    backend: Mxfp4MoeBackend,
+    requested_activation_key: QuantKey | None,
+    config: FusedMoEConfig,
 ) -> None:
     if (
         requested_activation_key is not None
-        and not _applies_requested_activation(backend, requested_activation_key)
+        and not _applies_requested_activation(backend, requested_activation_key, config)
         and _backend_activation_key(backend) is None
-        and backend != Mxfp4MoeBackend.AITER_MXFP4_MXFP8
     ):
         logger.warning_once(
             "No Mxfp4 MoE backend supports activation=%s for the deployment "
@@ -733,36 +775,88 @@ def _requested_kernel_cls(
     return [TrtLlmMxfp4LoRAExperts, *candidates]
 
 
+def _keeps_aiter_activation_policy(config: FusedMoEConfig) -> bool:
+    """Whether the layer leaves the activation dtype to AITER's token-count policy
+    (gpt-oss checkpoint weights); see `mxfp4_keeps_aiter_activation_policy`."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        mxfp4_keeps_aiter_activation_policy,
+    )
+
+    return mxfp4_keeps_aiter_activation_policy(config)
+
+
+def _model_defaults_to_mxfp8(config: FusedMoEConfig) -> bool:
+    """Whether a layer with no activation request runs MXFP8: everything but a
+    model that keeps AITER's policy (gpt-oss), and the SiTUv2 and DeepSeek-V4
+    A4W4 layouts, which select their dtype themselves."""
+    return not (
+        _keeps_aiter_activation_policy(config)
+        or config.activation == MoEActivation.SITU
+        or config.use_mxfp4_w4a4_dsv4
+    )
+
+
 def _filter_by_activation(
     backends: list[Mxfp4MoeBackend],
     requested_activation_key: QuantKey | None,
+    config: FusedMoEConfig,
+    explicit_null: bool,
 ) -> list[Mxfp4MoeBackend]:
-    """Pick variants matching `requested_activation_key`, followed by BF16
+    """Pick variants matching the requested activation, followed by BF16
     variants as a higher-precision fallback unless VLLM_STRICT_QUANT_SCHEME
-    forbids it; without one, prefer BF16 if the list has any, else keep the
-    list as-is so explicit non-BF16 picks (e.g. the `_afp8` aliases) still
-    land."""
-    bf16 = [b for b in backends if _backend_activation_key(b) is None]
+    forbids it. `explicit_null` is a user request for BF16 activations
+    (`activation: null`), which only the backends that actually run BF16 for
+    this layer's layout can serve."""
+    # Backends that compute with BF16 activations for this layer.
+    bf16 = [b for b in backends if _runs_activation(b, None, config)]
     if requested_activation_key is not None:
+        # Backends that compute with the requested activation (EMULATION runs any).
         matching = [
             b
             for b in backends
-            if _backend_activation_key(b) == requested_activation_key
+            if _runs_activation(b, requested_activation_key, config)
             or b == Mxfp4MoeBackend.EMULATION
         ]
         if envs.VLLM_STRICT_QUANT_SCHEME:
             bf16 = [
                 b
                 for b in bf16
-                if _applies_requested_activation(b, requested_activation_key)
+                if _applies_requested_activation(b, requested_activation_key, config)
             ]
         return matching + [b for b in bf16 if b not in matching]
-    return bf16 if bf16 else backends
+    if explicit_null:
+        return bf16
+    # No request: the model picks its default activation. A model that defaults
+    # to MXFP8 runs `AITER_MXFP4_MXFP8`, gpt-oss keeps AITER's token-count policy
+    # (`AITER_MXFP4_A_MIXED`), and the SiTUv2 / DeepSeek-V4 A4W4 layouts select
+    # their dtype themselves on `AITER_MXFP4_BF16`. Variants that always quantize
+    # activations to something else (A4W4, W4A8) are dropped, unless the list has
+    # nothing else.
+    if _keeps_aiter_activation_policy(config):
+        dropped = {Mxfp4MoeBackend.AITER_MXFP4_MXFP8}
+    elif _model_defaults_to_mxfp8(config):
+        dropped = {Mxfp4MoeBackend.AITER_MXFP4_A_MIXED}
+    else:
+        dropped = {
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+        }
+    default_variants = [
+        b
+        for b in backends
+        if b not in dropped
+        and (
+            _backend_activation_key(b) is None or b == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
+        )
+    ]
+    return default_variants if default_variants else backends
 
 
 def _get_requested_backends(
     runner_backend: MoEBackend,
     requested_activation_key: QuantKey | None,
+    config: FusedMoEConfig,
+    explicit_null: bool,
 ) -> list[Mxfp4MoeBackend]:
     backends = map_mxfp4_backend(runner_backend)
     if runner_backend == "b12x":
@@ -770,13 +864,17 @@ def _get_requested_backends(
             backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16]
             if requested_activation_key is None:
                 return backends
-            return _filter_by_activation(backends, requested_activation_key)
+            return _filter_by_activation(
+                backends, requested_activation_key, config, explicit_null
+            )
         # W4A8 is the high-throughput b12x path and is preferred when the
         # model does not request an activation format. Keep this as backend
         # policy instead of exposing a separate backend name per precision.
         if requested_activation_key is None:
             return backends
-    return _filter_by_activation(backends, requested_activation_key)
+    return _filter_by_activation(
+        backends, requested_activation_key, config, explicit_null
+    )
 
 
 def select_mxfp4_moe_backend(
@@ -803,12 +901,15 @@ def select_mxfp4_moe_backend(
 
     runner_backend = config.moe_backend
     requested_activation_key = _resolve_activation_key(activation_key)
+    explicit_null = (
+        requested_activation_key is None and _user_moe_activation_override_is_set()
+    )
 
     activation_format = config.activation_format
 
     if runner_backend != "auto":
         requested_backends = _get_requested_backends(
-            runner_backend, requested_activation_key
+            runner_backend, requested_activation_key, config, explicit_null
         )
         if activation_format.is_batched:
             requested_backends = [
@@ -842,14 +943,19 @@ def select_mxfp4_moe_backend(
             except ValueError as e:
                 last_error = e
             else:
-                _warn_on_bf16_fallback(requested_backend, requested_activation_key)
+                _warn_on_bf16_fallback(
+                    requested_backend, requested_activation_key, config
+                )
                 return selected
         assert last_error is not None
         raise last_error
 
     # Select kernels in order of backend.
     AVAILABLE_BACKENDS = _filter_by_activation(
-        _get_priority_backends_for_gpt_oss(), requested_activation_key
+        _get_priority_backends_for_gpt_oss(),
+        requested_activation_key,
+        config,
+        explicit_null,
     )
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
@@ -864,7 +970,7 @@ def select_mxfp4_moe_backend(
         kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
-            _warn_on_bf16_fallback(backend, requested_activation_key)
+            _warn_on_bf16_fallback(backend, requested_activation_key, config)
             return backend, kernel_cls
         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
 
@@ -911,7 +1017,9 @@ def select_deepseek_v4_mxfp4_moe_backend(
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         if runner_backend == "b12x":
-            requested_backends = _get_requested_backends(runner_backend, None)
+            requested_backends = _get_requested_backends(
+                runner_backend, None, config, explicit_null=False
+            )
         else:
             # Try every variant of the alias in priority order. Narrowing to
             # the BF16 variant would drop SM100+ W4A8 variants on devices where
@@ -921,7 +1029,10 @@ def select_deepseek_v4_mxfp4_moe_backend(
                 # Prefer the variants running the activations the experts
                 # were trained against.
                 requested_backends = _filter_by_activation(
-                    requested_backends, config.qat_activation_key
+                    requested_backends,
+                    config.qat_activation_key,
+                    config,
+                    explicit_null=False,
                 )
         if activation_format.is_batched:
             requested_backends = [
@@ -1029,6 +1140,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         aiter_uses_128 = backend in (
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
             Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         )
 
@@ -1972,6 +2084,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     elif mxfp4_backend in (
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
     ):
         # Initially introduced for DeepSeekV4
 
@@ -2383,6 +2496,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
@@ -2399,6 +2513,7 @@ def make_mxfp4_moe_quant_config(
         if moe_config is not None and mxfp4_backend in (
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
         ):
             # Weight post-processing and lazy init may run without a current
             # vLLM config, so there is no user override to apply.
