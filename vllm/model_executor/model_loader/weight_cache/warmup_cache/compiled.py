@@ -125,6 +125,8 @@ class CompileArtifactWarmupCache(WarmupCache):
         vllm_config = daemon.vllm_config
         factors = {
             "config": vllm_config.compile_factors(),
+            # A bundle only installs into the roots it was published from.
+            "roots": sorted(self.roots),
             "aiter_gemm_warmup": (
                 vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
             ),
@@ -193,8 +195,12 @@ class CompileArtifactWarmupCache(WarmupCache):
             bundle = _bundle(self.roots)
             if bundle is None:
                 return
-            for store in stores:
-                store.put(key, bundle)
+            wrote = [store.put(key, bundle) for store in stores]
+            if not all(wrote):
+                # The key holds another daemon's bundle, so advertising this
+                # one's checksum would fail every target that fetched it.
+                logger.info("A shared store already holds a compile cache: %s", key)
+                return
         except Exception as error:
             logger.warning(
                 "Cannot publish compile cache; continuing without it: %s", error

@@ -151,9 +151,9 @@ class FlashInferWarmupCache(WarmupCache):
         key, _ = self._runner_key(runner)
         if (data := self.store_sources[0].get(key)) is None:
             return
-        for store in self.store_sources:
-            store.put(key, data)
-        logger.info("Published the FlashInfer autotune table: %s", key)
+        wrote = [store.put(key, data) for store in self.store_sources]
+        if all(wrote):
+            logger.info("Published the FlashInfer autotune table: %s", key)
 
     def validate_payload(self, payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict) or len(payload) != 1:

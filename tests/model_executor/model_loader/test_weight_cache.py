@@ -2665,8 +2665,12 @@ class _MemoryArtifactStore:
     def get(self, key: str) -> bytes | None:
         return self.artifacts.get(key)
 
-    def put(self, key: str, data: bytes) -> None:
+    def put(self, key: str, data: bytes) -> bool:
+        """First writer wins, as in `MooncakeArtifactStore`."""
+        if key in self.artifacts:
+            return False
         self.artifacts[key] = data
+        return True
 
 
 def test_compile_cache_shared_store_round_trip(tmp_path, monkeypatch):
@@ -2771,6 +2775,35 @@ def test_compile_cache_publish_failure_is_a_miss(tmp_path, monkeypatch, failure)
     assert source.resolve({"version": 1}) is None
 
 
+def test_compile_cache_losing_the_publish_is_a_miss(tmp_path, monkeypatch):
+    """A store keeps its first writer, so a daemon whose bundle it refuses
+    answers D2D targets with a miss instead of an unmatchable checksum."""
+    from vllm.model_executor.model_loader.weight_cache.artifact_store import (
+        STORE_BACKENDS,
+    )
+    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
+        CompileArtifactWarmupCache,
+    )
+
+    store = _MemoryArtifactStore()
+    monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
+    winner_dir = tmp_path / "winner"
+    winner_dir.mkdir()
+    (winner_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
+    _set_compile_cache_dir(monkeypatch, winner_dir)
+    CompileArtifactWarmupCache(store_names=[store.name]).prepare(_BUNDLE_KEY)
+    published = store.get(_BUNDLE_KEY)
+
+    loser_dir = tmp_path / "loser"
+    loser_dir.mkdir()
+    (loser_dir / "kernel.cubin").write_bytes(b"other-kernel")
+    _set_compile_cache_dir(monkeypatch, loser_dir)
+    loser = CompileArtifactWarmupCache(store_names=[store.name])
+    loser.prepare(_BUNDLE_KEY)
+    assert loser.resolve({"version": 1}) is None
+    assert store.get(_BUNDLE_KEY) == published
+
+
 @pytest.mark.parametrize("failure", ["miss", "digest"])
 def test_compile_cache_store_failures_propagate(tmp_path, monkeypatch, failure):
     """Store misses and corrupt bundles must reach the caller for fallback."""
@@ -2796,7 +2829,7 @@ def test_compile_cache_store_failures_propagate(tmp_path, monkeypatch, failure):
     else:
         bundle = bytearray(store.get(payload["key"]))
         bundle[0] ^= 1
-        store.put(payload["key"], bytes(bundle))
+        store.artifacts[payload["key"]] = bytes(bundle)
 
     target_dir = tmp_path / "target"
     _set_compile_cache_dir(monkeypatch, target_dir)
