@@ -255,18 +255,14 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
 
     x = torch.randn(48, layer.input_size_per_partition, device="cuda").bfloat16()
     load(merged=False)
-    weight = layer.weight.float()
     adapted = LoRALinear(layer, lora.factors[layer_name])(x)
     load(merged=True)
-    # In FP32, the layer's product and the update's, which add up to the
-    # product with the merged weights. The adapted layer rounds each of them to
-    # BF16 before it adds them, so its error follows their sizes, not the size
-    # of their (possibly cancelling) sum.
-    own = x.float() @ weight.T
-    update = x.float() @ (layer.weight.float() - weight).T
-    error = (adapted.float() - (own + update)).abs()
-    bound = 2**-7 * (own.abs() + update.abs()) + 1e-2
-    assert (error <= bound).all(), f"largest error {error.max().item():.4f}"
+    merged = x.float() @ layer.weight.float().T
+    # BF16 rounds the layer's product, the adapter's two products and their
+    # sum: a few units in the last place of the largest output. A wrong column
+    # order moves outputs by the size of the update, far more.
+    atol = 2**-6 * merged.abs().max().item()
+    torch.testing.assert_close(adapted.float(), merged, rtol=0, atol=atol)
 
 
 @pytest.mark.skipif(
@@ -344,7 +340,7 @@ def test_greedy_output_is_the_same_with_and_without_solospec(vllm_runner, tmp_pa
             dtype="bfloat16",
             max_model_len=128,
             max_num_seqs=2,
-            max_num_batched_tokens=64,
+            max_num_batched_tokens=128,
             enable_prefix_caching=False,
             speculative_config=speculative_config,
             compilation_config={"cudagraph_capture_sizes": [1, 2, 4, 8]},
@@ -358,6 +354,8 @@ def test_greedy_output_is_the_same_with_and_without_solospec(vllm_runner, tmp_pa
                 and metric.name == "vllm:spec_decode_num_drafts"
             )
     assert num_drafts > 0
+    for run in outputs:
+        assert [len(ids) for ids, _, _ in run] == [24, 24]
     check_logprobs_close(
         outputs_0_lst=outputs[0],
         outputs_1_lst=outputs[1],
