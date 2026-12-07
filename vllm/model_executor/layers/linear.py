@@ -519,7 +519,7 @@ class ColumnParallelLinear(LinearBase):
         fused_gemm_comms: Opt this layer into a fused all-gather + GEMM
             kernel (default False). When set, the layer owns the
             sequence-parallel all-gather at its input: the GEMM fuses the
-            gather through the kernel selected from the registry when one
+            gather through the kernel selected from the factory when one
             supports this layer and accepts the input, otherwise the layer
             gathers explicitly before its ordinary GEMM.
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
@@ -632,7 +632,7 @@ class ColumnParallelLinear(LinearBase):
         if fused_gemm_comms and self.tp_size > 1:
             vllm_config = get_current_vllm_config_or_none()
             if vllm_config is not None:
-                self._agmm_kernel = AGMMFactory().create(self, vllm_config)
+                self._agmm_kernel = AGMMFactory.create(self, vllm_config)
 
     def _maybe_allow_fp8_block_shape_mismatch(self) -> None:
         quant_config = getattr(self, "quant_config", None)
@@ -1879,7 +1879,7 @@ class RowParallelLinear(LinearBase):
             kernel (default False). When given together with
             reduce_results=False, this layer owns the sequence-parallel
             reduce-scatter at its output: the GEMM fuses the reduce-scatter
-            through the kernel selected from the registry when one supports
+            through the kernel selected from the factory when one supports
             this layer and accepts the input, otherwise the layer
             reduce-scatters explicitly after its ordinary GEMM.
 
@@ -1975,7 +1975,7 @@ class RowParallelLinear(LinearBase):
         if fused_gemm_comms and not self.reduce_results and self.tp_size > 1:
             vllm_config = get_current_vllm_config_or_none()
             if vllm_config is not None:
-                self._mmrs_kernel = MMRSFactory().create(self, vllm_config)
+                self._mmrs_kernel = MMRSFactory.create(self, vllm_config)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         input_dim = getattr(param, "input_dim", None)

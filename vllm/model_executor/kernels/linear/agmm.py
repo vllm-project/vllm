@@ -15,8 +15,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-from vllm.model_executor.kernels.linear.collective import CollectiveLinearKernel
-from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
+from vllm.model_executor.kernels.linear.collective import (
+    CollectiveLinearFactory,
+    CollectiveLinearKernel,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -120,20 +122,24 @@ class SymmMemAGMMKernel(AGMMKernel):
         return sp_all_gather_matmul(x, layer.weight)
 
 
-class AGMMFactory:
+class AGMMFactory(CollectiveLinearFactory):
     """The factory selecting an AGMM kernel for one ColumnParallelLinear.
 
     Models opt a layer into fused all-gather + GEMM by passing
     `fused_gemm_comms=True` to the layer; the layer binds the kernel this
-    factory selects through `LinearKernelRegistry`: built-in backends are
-    generic, and a model needing its own kernel registers it there for its
-    model type.
+    factory selects: built-in backends are registered as generic, and a
+    model needing its own kernel registers it here for its model type.
     """
 
+    @classmethod
     def create(
-        self, layer: "ColumnParallelLinear", vllm_config: "VllmConfig"
+        cls, layer: "ColumnParallelLinear", vllm_config: "VllmConfig"
     ) -> "AGMMKernel | None":
         """Create the kernel for `layer`, or None to keep the unfused path."""
-        kernel = LinearKernelRegistry.create("agmm", layer, vllm_config)
+        kernel = super().create(layer, vllm_config)
         assert kernel is None or isinstance(kernel, AGMMKernel)
         return kernel
+
+    @classmethod
+    def _register_defaults(cls) -> None:
+        cls.register(SymmMemAGMMKernel)

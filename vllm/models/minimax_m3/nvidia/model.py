@@ -32,8 +32,10 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mmrs import GemmRsArMMRSKernel
-from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
+from vllm.model_executor.kernels.linear.mmrs import (
+    GemmRsArMMRSKernel,
+    MMRSFactory,
+)
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
@@ -181,8 +183,8 @@ class MiniMaxM3GemmRsArMMRSKernel(GemmRsArMMRSKernel):
         )
 
 
-LinearKernelRegistry.register(
-    "mmrs", MiniMaxM3GemmRsArMMRSKernel, model_types={"minimax_m3_text"}
+MMRSFactory.register(
+    MiniMaxM3GemmRsArMMRSKernel, model_types={"minimax_m3_text"}
 )
 
 

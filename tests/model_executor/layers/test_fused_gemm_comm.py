@@ -11,10 +11,10 @@ explicit communication + the ordinary QuantMethod GEMM otherwise.
 The opt-in is the `fused_gemm_comms` flag the model sets:
 - `fused_gemm_comms=False` (the default): the layer keeps its original
   behavior and adds no communication.
-- `fused_gemm_comms=True`: kernels are selected through AGMMFactory /
-  MMRSFactory backed by LinearKernelRegistry from the layer's quant method,
-  dtype, weight layout and hardware; a model needing its own kernel
-  registers it for its model type.
+- `fused_gemm_comms=True`: the layer binds the kernel selected by
+  AGMMFactory / MMRSFactory from the layer's quant method, dtype, weight
+  layout and hardware; a model needing its own kernel registers it on the
+  factory for its model type.
 """
 
 import sys
@@ -37,7 +37,6 @@ from vllm.model_executor.kernels.linear.mmrs import (
     MMRSFactory,
     MMRSKernel,
 )
-from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
 from vllm.model_executor.layers import linear as linear_module
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -135,15 +134,15 @@ def test_column_optin_without_kernel_falls_back(monkeypatch):
 
 
 def test_column_bound_kernel_is_used(monkeypatch):
-    """A bound kernel is used directly; the registry is not consulted at
-    forward time."""
+    """A bound kernel is used directly; kernel selection does not run
+    again at forward time."""
     local_input = torch.arange(8, dtype=torch.float32).view(4, 2)
     fused_output = torch.arange(8, dtype=torch.float32).view(8, 1)
     kernel = Mock()
     kernel.should_run.return_value = True
     kernel.return_value = fused_output
-    registry_create = Mock(side_effect=AssertionError("registry must not be consulted"))
-    monkeypatch.setattr(LinearKernelRegistry, "create", registry_create)
+    selection = Mock(side_effect=AssertionError("selection must not run again"))
+    monkeypatch.setattr(AGMMFactory, "create", selection)
     layer = _column_layer(factory=False)
     layer._agmm_kernel = kernel
 
@@ -159,8 +158,8 @@ def test_row_bound_kernel_is_used(monkeypatch):
     kernel = Mock()
     kernel.should_run.return_value = True
     kernel.return_value = fused_shard
-    registry_create = Mock(side_effect=AssertionError("registry must not be consulted"))
-    monkeypatch.setattr(LinearKernelRegistry, "create", registry_create)
+    selection = Mock(side_effect=AssertionError("selection must not run again"))
+    monkeypatch.setattr(MMRSFactory, "create", selection)
     layer = _row_layer(factory=False)
     layer._mmrs_kernel = kernel
 
@@ -403,22 +402,24 @@ def test_row_reduce_output_without_factory_is_partial():
 
 
 # ---------------------------------------------------------------------------
-# Factory selection through the registry
+# Factory kernel selection
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture
-def clean_kernel_registry():
-    saved = {k: list(v) for k, v in LinearKernelRegistry._registrations.items()}
-    saved_flag = LinearKernelRegistry._defaults_registered
-    LinearKernelRegistry._registrations = {"agmm": [], "mmrs": []}
-    # Keep the built-in backends out of these unit tests.
-    LinearKernelRegistry._defaults_registered = True
+def clean_factory_registrations():
+    factories = (AGMMFactory, MMRSFactory)
+    saved = [(list(f._registrations), f._defaults_registered) for f in factories]
+    for factory in factories:
+        factory._registrations = []
+        # Keep the built-in backends out of these unit tests.
+        factory._defaults_registered = True
     try:
         yield
     finally:
-        LinearKernelRegistry._registrations = saved
-        LinearKernelRegistry._defaults_registered = saved_flag
+        for factory, (registrations, flag) in zip(factories, saved):
+            factory._registrations = registrations
+            factory._defaults_registered = flag
 
 
 def _agmm_kernel_cls(*, can_implement: bool = True, initialize: bool = True):
@@ -465,58 +466,56 @@ def _vllm_config(model_type: str = "test_model"):
     )
 
 
-def test_factory_selects_highest_priority(clean_kernel_registry):
+def test_factory_selects_highest_priority(clean_factory_registrations):
     low = _agmm_kernel_cls()
     high = _agmm_kernel_cls()
-    LinearKernelRegistry.register("agmm", low, priority=0)
-    LinearKernelRegistry.register("agmm", high, priority=10)
+    AGMMFactory.register(low, priority=0)
+    AGMMFactory.register(high, priority=10)
 
-    kernel = AGMMFactory().create(Mock(), _vllm_config())
+    kernel = AGMMFactory.create(Mock(), _vllm_config())
 
     assert isinstance(kernel, high)
 
 
 def test_factory_skips_kernels_that_cannot_implement(
-    clean_kernel_registry,
+    clean_factory_registrations,
 ):
     incapable = _agmm_kernel_cls(can_implement=False)
     capable = _agmm_kernel_cls()
-    LinearKernelRegistry.register("agmm", incapable, priority=10)
-    LinearKernelRegistry.register("agmm", capable, priority=0)
+    AGMMFactory.register(incapable, priority=10)
+    AGMMFactory.register(capable, priority=0)
 
-    kernel = AGMMFactory().create(Mock(), _vllm_config())
+    kernel = AGMMFactory.create(Mock(), _vllm_config())
 
     assert isinstance(kernel, capable)
 
 
-def test_factory_falls_back_when_initialize_fails(clean_kernel_registry):
+def test_factory_falls_back_when_initialize_fails(clean_factory_registrations):
     failing = _mmrs_kernel_cls(initialize=False)
     working = _mmrs_kernel_cls()
-    LinearKernelRegistry.register("mmrs", failing, priority=10)
-    LinearKernelRegistry.register("mmrs", working, priority=0)
+    MMRSFactory.register(failing, priority=10)
+    MMRSFactory.register(working, priority=0)
 
-    kernel = MMRSFactory().create(Mock(), _vllm_config())
+    kernel = MMRSFactory.create(Mock(), _vllm_config())
 
     assert isinstance(kernel, working)
 
 
-def test_factory_model_specific_kernel_beats_generic(clean_kernel_registry):
+def test_factory_model_specific_kernel_beats_generic(clean_factory_registrations):
     generic = _mmrs_kernel_cls()
     model_specific = _mmrs_kernel_cls()
-    LinearKernelRegistry.register("mmrs", generic, priority=0)
-    LinearKernelRegistry.register(
-        "mmrs", model_specific, priority=0, model_types={"test_model"}
-    )
+    MMRSFactory.register(generic, priority=0)
+    MMRSFactory.register(model_specific, priority=0, model_types={"test_model"})
 
-    kernel = MMRSFactory().create(Mock(), _vllm_config(model_type="test_model"))
-    other = MMRSFactory().create(Mock(), _vllm_config(model_type="other_model"))
+    kernel = MMRSFactory.create(Mock(), _vllm_config(model_type="test_model"))
+    other = MMRSFactory.create(Mock(), _vllm_config(model_type="other_model"))
 
     assert isinstance(kernel, model_specific)
     assert isinstance(other, generic)
 
 
-def test_factory_returns_none_without_candidates(clean_kernel_registry):
-    assert MMRSFactory().create(Mock(), _vllm_config()) is None
+def test_factory_returns_none_without_candidates(clean_factory_registrations):
+    assert MMRSFactory.create(Mock(), _vllm_config()) is None
 
 
 # ---------------------------------------------------------------------------
@@ -815,12 +814,10 @@ class _WindowedGemmRsArKernel(GemmRsArMMRSKernel):
         )
 
 
-def test_mmrs_factory_selects_windowed_subclass(monkeypatch, clean_kernel_registry):
+def test_mmrs_factory_selects_windowed_subclass(monkeypatch, clean_factory_registrations):
     _patch_sm100_platform(monkeypatch)
     fake_module, _ = _fake_gemm_rs_ar_module(monkeypatch)
-    LinearKernelRegistry.register(
-        "mmrs", _WindowedGemmRsArKernel, model_types={"test_model"}
-    )
+    MMRSFactory.register(_WindowedGemmRsArKernel, model_types={"test_model"})
     layer = SimpleNamespace(output_size=256)
     vllm_config = _mmrs_vllm_config()
     vllm_config.model_config.hf_text_config = SimpleNamespace(
@@ -828,7 +825,7 @@ def test_mmrs_factory_selects_windowed_subclass(monkeypatch, clean_kernel_regist
     )
     vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=4096)
 
-    kernel = MMRSFactory().create(layer, vllm_config)
+    kernel = MMRSFactory.create(layer, vllm_config)
     assert isinstance(kernel, _WindowedGemmRsArKernel)
     assert kernel.min_tokens == 1024
     fake_module.maybe_init_gemm_rs_ar.assert_called_once_with(
@@ -838,7 +835,7 @@ def test_mmrs_factory_selects_windowed_subclass(monkeypatch, clean_kernel_regist
     # Below the window the kernel declines statically; no workspace init.
     fake_module.maybe_init_gemm_rs_ar.reset_mock()
     vllm_config.scheduler_config.max_num_batched_tokens = 512
-    assert MMRSFactory().create(layer, vllm_config) is None
+    assert MMRSFactory.create(layer, vllm_config) is None
     fake_module.maybe_init_gemm_rs_ar.assert_not_called()
 
 

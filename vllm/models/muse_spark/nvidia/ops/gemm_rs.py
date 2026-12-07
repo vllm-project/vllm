@@ -11,8 +11,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mmrs import MMRSKernel
-from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
+from vllm.model_executor.kernels.linear.mmrs import MMRSFactory, MMRSKernel
 from vllm.model_executor.layers.linear import (
     LinearBase,
     RowParallelLinear,
@@ -169,6 +168,6 @@ def _shared_workspace(
     return _workspace
 
 
-LinearKernelRegistry.register(
-    "mmrs", MuseSparkMMRSKernel, model_types={"muse_spark_text"}
+MMRSFactory.register(
+    MuseSparkMMRSKernel, model_types={"muse_spark_text"}
 )

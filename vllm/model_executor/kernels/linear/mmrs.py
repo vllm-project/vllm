@@ -15,8 +15,10 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.envs as envs
-from vllm.model_executor.kernels.linear.collective import CollectiveLinearKernel
-from vllm.model_executor.kernels.linear.registry import LinearKernelRegistry
+from vllm.model_executor.kernels.linear.collective import (
+    CollectiveLinearFactory,
+    CollectiveLinearKernel,
+)
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -53,8 +55,8 @@ class GemmRsArMMRSKernel(MMRSKernel):
 
         Models that measured a break-even point above the backend default
         register a subclass with the window baked in (see the model's
-        `LinearKernelRegistry` registration) instead of accepting every
-        forward the backend would fuse.
+        `MMRSFactory` registration) instead of accepting every forward the
+        backend would fuse.
         """
         self.min_tokens = min_tokens
         self.max_tokens = max_tokens
@@ -128,20 +130,24 @@ class GemmRsArMMRSKernel(MMRSKernel):
         warmup_gemm_rs_ar()
 
 
-class MMRSFactory:
+class MMRSFactory(CollectiveLinearFactory):
     """The factory selecting an MMRS kernel for one RowParallelLinear.
 
     Models opt a layer into fused GEMM + reduce-scatter by passing
     `fused_gemm_comms=True` to the layer; the layer binds the kernel this
-    factory selects through `LinearKernelRegistry`: built-in backends are
-    generic, and a model needing its own kernel registers it there for its
-    model type.
+    factory selects: built-in backends are registered as generic, and a
+    model needing its own kernel registers it here for its model type.
     """
 
+    @classmethod
     def create(
-        self, layer: "RowParallelLinear", vllm_config: "VllmConfig"
+        cls, layer: "RowParallelLinear", vllm_config: "VllmConfig"
     ) -> "MMRSKernel | None":
         """Create the kernel for `layer`, or None to keep the unfused path."""
-        kernel = LinearKernelRegistry.create("mmrs", layer, vllm_config)
+        kernel = super().create(layer, vllm_config)
         assert kernel is None or isinstance(kernel, MMRSKernel)
         return kernel
+
+    @classmethod
+    def _register_defaults(cls) -> None:
+        cls.register(GemmRsArMMRSKernel)
