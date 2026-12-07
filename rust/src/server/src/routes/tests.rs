@@ -1191,6 +1191,9 @@ fn generative_scoring_script(
                 received.push(decode_add_request(&recv_engine_message(dealer).await));
             }
             received.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+            // Like the engine, every row in the step has the step's widest
+            // width, padded with token 0 at -inf.
+            let width = label_logprobs.iter().map(Vec::len).max().unwrap_or(0);
             let outputs = received
                 .iter()
                 .zip(&label_logprobs)
@@ -1203,6 +1206,10 @@ fn generative_scoring_script(
                     // The sampled token first, then the requested ones.
                     let entries = std::iter::once((labels[0], logprobs[0]))
                         .chain(labels.iter().copied().zip(logprobs.iter().copied()))
+                        .chain(std::iter::repeat_n(
+                            (0, f32::NEG_INFINITY),
+                            width - logprobs.len(),
+                        ))
                         .map(|(token_id, logprob)| TokenLogprob {
                             token_id,
                             logprob,
@@ -1706,8 +1713,7 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
-        "/v1/messages/render",
+    const ROUTES: [&str; 3] = [
         "/v1/responses/render",
         "/v1/chat/completions/derender",
         "/v1/completions/derender",
@@ -2009,9 +2015,9 @@ fn add_lora_script(
     }
 }
 
-/// With scale-out enabled, the engine-backed server renders chat and
-/// completions with its own processors, so the engine's context window bounds
-/// the output budget; with scale-out disabled both routes answer 403.
+/// With scale-out enabled, the engine-backed server renders chat, completions
+/// and Messages with its own processors, so the engine's context window bounds
+/// the output budget; with scale-out disabled the routes answer 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn scale_out_render_routes_follow_scale_out_gate() {
@@ -2066,8 +2072,30 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "max_tokens");
 
+    let messages = json!({"model": "model", "messages": [{"role": "user", "content": "hello"}]});
+    let mut body = messages.clone();
+    body["max_tokens"] = json!(8);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["request_id"].as_str().unwrap().starts_with("chatcmpl-"),
+        "{json}"
+    );
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let mut body = messages;
+    body["max_tokens"] = json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_tokens");
+
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/messages/render",
+    ] {
         let response = disabled
             .clone()
             .call(
@@ -3974,6 +4002,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 hwm: 100_000,
                 max_queue_size: 100_000,
                 topic: "kv".to_string(),
+                frontend_endpoint: Some("ipc:///tmp/vllm-rs-i-kv0".to_string()),
             },
         ),
         ..default_ready_response()
@@ -4004,6 +4033,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "hwm": 100000,
                 "max_queue_size": 100000,
                 "topic": "kv",
+                "_frontend_endpoint": null,
             }
         })
     );
