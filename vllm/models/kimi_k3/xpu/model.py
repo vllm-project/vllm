@@ -152,7 +152,6 @@ class KimiK3ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
-        self.media_placeholder: int = self.config.media_placeholder_token_id
 
     def process_weights_after_loading(self) -> None:
         self.language_model.process_weights_after_loading()
