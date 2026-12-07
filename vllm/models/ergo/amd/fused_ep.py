@@ -20,7 +20,11 @@ if TYPE_CHECKING:
         ExpertWeights,
     )
 
-ROUTES = AmdKernelsRoutes("ergo", ("ergo_fused_ep8",))
+ROUTES = AmdKernelsRoutes(
+    "ergo",
+    ("ergo_fused_ep8", "ergo_flat_router"),
+    needs={"ergo_flat_router": ("ergo_fused_ep8",)},
+)
 
 
 @cache

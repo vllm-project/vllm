@@ -47,6 +47,12 @@ from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 
 from ..configs import ErgoConfig
+from .flat_router import (
+    FLAT_ROUTER_MAX_ROWS,
+    FLAT_ROUTER_NUM_EXPERTS,
+    flat_routes_from_logits,
+    warm_up_flat_router,
+)
 from .fused_ep import (
     ROUTES,
     amd_kernels_fused_ep,
@@ -246,6 +252,12 @@ class ErgoMoE(nn.Module):
         self._use_fused_ep = ROUTES.on("ergo_fused_ep8") and self._fused_ep_supported(
             vllm_config, config
         )
+        self._use_flat_router = (
+            self._use_fused_ep
+            and ROUTES.on("ergo_flat_router")
+            and num_experts == FLAT_ROUTER_NUM_EXPERTS
+            and vllm_config.lora_config is None
+        )
 
     def _fused_ep_supported(self, vllm_config: VllmConfig, config: ErgoConfig) -> bool:
         compilation = vllm_config.compilation_config
@@ -341,6 +353,8 @@ class ErgoMoE(nn.Module):
         )
         self._fused_ep_max_tokens = kernel.host.MAX_TOKENS
         self._fused_ep = get_fused_ep_workspace(kernel, self._fused_ep_weights)
+        if self._use_flat_router:
+            warm_up_flat_router(self.router_bias.device, self.routed_scaling_factor)
         logger.info_once("Using amd-kernels fused expert parallelism for Ergo decode.")
 
     @property
@@ -412,14 +426,19 @@ class ErgoMoE(nn.Module):
         context = get_forward_context()
         dp_metadata = context.dp_metadata
         rows_hint = None
+        use_flat_router = False
         if (
             dp_metadata is not None
             and context.cudagraph_runtime_mode == CUDAGraphMode.FULL
         ):
+            counts = dp_metadata.num_tokens_across_dp_cpu.tolist()
             rows_hint = fused_ep_rows_hint(
-                dp_metadata.num_tokens_across_dp_cpu.tolist(),
+                counts,
                 self._fused_ep_max_tokens,
                 context.cudagraph_runtime_mode,
+            )
+            use_flat_router = (
+                self._use_flat_router and max(counts) <= FLAT_ROUTER_MAX_ROWS
             )
         if rows_hint is None:
             return self.experts(
@@ -427,15 +446,31 @@ class ErgoMoE(nn.Module):
             )
 
         router = self.experts.router
-        if hidden_states.shape[0]:
-            topk_weights, topk_ids = router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=torch.int32,
-            )
-            is_padding = get_moe_padding_mask(hidden_states.shape[0])
-            if is_padding is not None and not router.masks_padding:
-                topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+        num_tokens = hidden_states.shape[0]
+        if num_tokens:
+            is_padding = get_moe_padding_mask(num_tokens)
+            if (
+                use_flat_router
+                and num_tokens <= FLAT_ROUTER_MAX_ROWS
+                and router_logits.dtype == torch.float32
+                and router_logits.is_contiguous()
+                and getattr(router, "capture_fn", None) is None
+            ):
+                topk_weights, topk_ids = flat_routes_from_logits(
+                    router_logits,
+                    self.router_bias,
+                    self.routed_scaling_factor,
+                    is_padding,
+                )
+                logger.info_once("Using Ergo's flat router for fused EP decode graphs.")
+            else:
+                topk_weights, topk_ids = router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=torch.int32,
+                )
+                if is_padding is not None and not router.masks_padding:
+                    topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
         else:
             # Idle ranks still handle routes dispatched by their peers.
             topk_weights = hidden_states.new_empty((0, self.top_k), dtype=torch.float32)
