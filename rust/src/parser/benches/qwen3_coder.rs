@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use vllm_parser::tool::test_utils::test_tools;
-use vllm_parser::tool::{Qwen3CoderToolParser, Tool, ToolParser};
+use vllm_parser::tool::{Qwen3CoderToolParser, Tool, ToolParser, ToolParserContext};
 use vllm_tokenizer::test_utils::TestTokenizer;
 
 mod utils;
@@ -64,8 +64,11 @@ fn tokenizer() -> TestTokenizer {
 }
 
 fn native_parser(tools: &[Tool], tokenizer: &TestTokenizer) -> Box<dyn ToolParser> {
-    Qwen3CoderToolParser::create(tools, Arc::new(tokenizer.clone()))
-        .expect("Qwen Coder parser should initialize")
+    Qwen3CoderToolParser::create(ToolParserContext {
+        tools,
+        tokenizer: Arc::new(tokenizer.clone()),
+    })
+    .expect("Qwen Coder parser should initialize")
 }
 
 fn run_stream_group(

@@ -54,6 +54,7 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
+    ClaimResult,
     JobId,
     JobResult,
     ParentManager,
@@ -231,6 +232,13 @@ class JobMetadata(NamedTuple):
     tier_idx: int
 
 
+class _SecondaryCopy(NamedTuple):
+    """Where a key was found, or that no tier has converged yet."""
+
+    tier_idx: int | None
+    result: LookupResult
+
+
 class _DeferredRelease(NamedTuple):
     event: threading.Event
     tier_idx: int
@@ -317,6 +325,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
                 f"defer_write_release: key {key!r} is not a pending write"
             )
             self._policy.remove(key)
+            self._retention.on_chunk_evicted(key)
             self._deferred_release_chunk_ids.add(chunk.chunk_id)
             chunk_ids.append(chunk.chunk_id)
         if chunk_ids and self.events is not None:
@@ -384,10 +393,16 @@ class _SecondaryTierFacingParent(ParentManager):
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         return self._m.lookup(key, req_context, exclude_tier_idx=self._origin_idx)
 
-    def create_store_job(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> TransferJob:
-        return self._m.create_store_job(keys, req_context, self._origin_idx)
+    def claim_hits(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        promote: bool = True,
+    ) -> ClaimResult:
+        # Settle finished jobs first, as lookup does.
+        self._m._maybe_process_finished_jobs()
+        return self._m._claim(keys, req_context, self._origin_idx, promote=promote)
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         return self._m.on_request_finished(
@@ -500,6 +515,11 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+
+    @override
+    def on_workers_ready(self) -> None:
+        for tier in self.secondary_tiers:
+            tier.start_background_init()
 
     @property
     @override
@@ -1107,6 +1127,54 @@ class TieringOffloadingManager(OffloadingManager):
         self._inflight_promotion_keys.add(key)
         return True
 
+    def _find_secondary_copy(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        exclude_tier_idx: int | None = None,
+    ) -> _SecondaryCopy | None:
+        """Return the first secondary copy of `key`, or RETRY if no tier has
+        converged; None when no allowed tier holds it."""
+        any_retry = False
+        for i, tier in enumerate(self.secondary_tiers):
+            if i == exclude_tier_idx:
+                continue
+            if not tier.access_mode.can_read:
+                continue
+            if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
+                continue
+            result = tier.lookup(key, req_context)
+            if result is LookupResult.HIT:
+                return _SecondaryCopy(i, result)
+            if result is LookupResult.RETRY:
+                any_retry = True
+        if any_retry:
+            return _SecondaryCopy(None, LookupResult.RETRY)
+        return None
+
+    def _locate(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        exclude_tier_idx: int | None = None,
+        *,
+        promote: bool = True,
+    ) -> tuple[LookupResult, int | None]:
+        """Where `key` is now, and the tier to promote it from if it is not
+        resident. HIT_PENDING without a tier is a primary write in flight."""
+        result = self.primary_tier.lookup(key, req_context)
+        if result is LookupResult.MISS and key in self._inflight_promotion_keys:
+            # A queued promotion claims its primary slot when it materializes.
+            return LookupResult.HIT_PENDING, None
+        if result is not LookupResult.MISS or not promote or self._promotions_held:
+            return result, None
+        copy = self._find_secondary_copy(key, req_context, exclude_tier_idx)
+        if copy is None:
+            return LookupResult.MISS, None
+        if copy.result is LookupResult.RETRY:
+            return LookupResult.RETRY, None
+        return LookupResult.HIT_PENDING, copy.tier_idx
+
     def _flush_pending_promotions(self) -> None:
         """Submit one batched submit_load() per (tier, request).
 
@@ -1199,7 +1267,7 @@ class TieringOffloadingManager(OffloadingManager):
         # _process_finished_jobs() handles two kinds of completions here:
         #  - Cascade completions (store to a secondary tier, either a local
         #    cascade or a store job created for a remote requester via
-        #    create_store_job()): decrements ref_cnt on the primary chunks
+        #    claim_hits()): decrements ref_cnt on the primary chunks
         #    that were read, making them evictable again once ref_cnt hits 0.
         #  - Promotion completions (secondary->primary loads): sets a
         #    not-yet-ready chunk's ref_cnt from -1 to 0 via complete_write(),
@@ -1280,8 +1348,10 @@ class TieringOffloadingManager(OffloadingManager):
             tier = self.secondary_tiers[tier_idx]
             if not self._should_store_to_tier(tier, len(ready_keys)):
                 continue
-            job_metadata = self.create_store_job(ready_keys, req_context, tier_idx)
-            tier.submit_store(job_metadata)
+            claim = self._claim(ready_keys, req_context, tier_idx, promote=False)
+            assert not claim.pending_keys and not claim.missing_keys
+            if claim.job is not None:
+                tier.submit_store(claim.job)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -1341,8 +1411,10 @@ class TieringOffloadingManager(OffloadingManager):
                     continue
                 if not self._should_store_to_tier(tier, len(keys)):
                     continue
-                job_metadata = self.create_store_job(keys, req_context, tier_idx)
-                tier.submit_store(job_metadata)
+                claim = self._claim(keys, req_context, tier_idx, promote=False)
+                assert not claim.pending_keys and not claim.missing_keys
+                if claim.job is not None:
+                    tier.submit_store(claim.job)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
@@ -1350,33 +1422,61 @@ class TieringOffloadingManager(OffloadingManager):
         state.pending_primary_stores -= 1
         self._maybe_finalize_request(req_id)
 
-    def create_store_job(
+    def _claim(
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
-        tier_idx: int = 0,
-    ) -> TransferJob:
-        """Pin chunks in the primary tier and create a tracked store job.
+        tier_idx: int,
+        *,
+        promote: bool = True,
+    ) -> ClaimResult:
+        """Shared claim path. `tier_idx` is excluded from promotion discovery."""
+        keys = list(dict.fromkeys(keys))
 
-        Calls prepare_read() to increment ref_cnt (protecting chunks
-        from eviction during the async transfer), allocates a job ID,
-        and registers the job in _jobs.
+        resident: list[OffloadKey] = []
+        pending: list[OffloadKey] = []
+        missing: list[OffloadKey] = []
+        to_promote: list[tuple[int, OffloadKey]] = []
 
-        The caller is responsible for the actual data transfer and
-        reporting completion via get_finished_jobs().
-        """
-        primary_chunks_spec = self.primary_tier.prepare_read(keys, req_context)
-        assert isinstance(primary_chunks_spec, CPULoadStoreSpec)
-        job_id = self._next_job_id()
-        job_metadata = TieringTransferJob(
-            is_promotion=False,
-            job_id=job_id,
-            req_context=req_context,
-            keys=keys,
-            chunk_ids=primary_chunks_spec.chunk_ids,
-        )
-        self._register_job(job_metadata, tier_idx)
-        return job_metadata
+        for key in keys:
+            result, source_tier = self._locate(
+                key, req_context, tier_idx, promote=promote
+            )
+            if result is LookupResult.HIT:
+                resident.append(key)
+            elif result is LookupResult.HIT_PENDING:
+                if source_tier is None:
+                    pending.append(key)
+                else:
+                    to_promote.append((source_tier, key))
+            else:
+                (pending if result is LookupResult.RETRY else missing).append(key)
+
+        job: TieringTransferJob | None = None
+        # Pin residents now: a promotion claims its primary slot later, when it
+        # materializes, and that allocation can evict idle chunks.
+        if resident:
+            # A serve claim is not a local load: pin without touching the
+            # request's recency.
+            primary_chunks_spec = self.primary_tier.prepare_read(resident, req_context)
+            assert isinstance(primary_chunks_spec, CPULoadStoreSpec)
+            job = TieringTransferJob(
+                is_promotion=False,
+                job_id=self._next_job_id(),
+                req_context=req_context,
+                keys=resident,
+                chunk_ids=primary_chunks_spec.chunk_ids,
+            )
+            self._register_job(job, tier_idx)
+
+        rejected: list[OffloadKey] = []
+        # A key the request's promotion budget cannot cover is rejected.
+        for source_tier, key in to_promote:
+            if self._initiate_promotion(source_tier, key, req_context):
+                pending.append(key)
+            else:
+                rejected.append(key)
+        return ClaimResult(job, pending, missing, rejected)
 
     @override
     def on_new_request(
