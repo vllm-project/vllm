@@ -116,6 +116,37 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
     --enable-expert-parallel         # Enable expert parallelism
 ```
 
+### Fused EP for Ergo on ROCm
+
+The `ergo_fused_ep8` [amd-kernels route](../features/amd_kernels.md) fuses
+dispatch, expert computation, and combine for `Amazon-FMR/Ergo` MXFP4. It
+selects fusion automatically when the installed package includes the Ergo
+fused EP kernel and the deployment uses eight gfx950 GPUs on one node with
+TP=1, DP=8, EP=8, and linear expert placement.
+
+```bash
+VLLM_ROCM_USE_AITER=1 \
+  vllm serve Amazon-FMR/Ergo \
+  --tensor-parallel-size 1 --data-parallel-size 8 --enable-expert-parallel \
+  --moe-backend aiter --all2all-backend allgather_reducescatter \
+  --attention-backend ROCM_AITER_UNIFIED_ATTN --max-model-len 65536 \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+In full decode graphs, all ranks select fusion when the maximum padded token
+count across DP ranks is between 1 and 1,024 and fits the kernel workspace.
+Prefill, eager execution, and unsupported deployments use all-gather and
+reduce-scatter. Fusion requires fixed EP membership, with EPLB, microbatching,
+fault tolerance, and stock `torch.compile` disabled.
+
+The provisional 1,024-row limit comes from
+[MI350X kernel measurements](https://github.com/Inferact/amd-kernels/pull/31#performance).
+Validate the limit in end-to-end serving with the released kernel before
+promoting the route.
+
+To compare with the staged implementation, add
+`--kernel-config '{"amd_kernels":{"disabled_routes":["ergo_fused_ep8"]}}'`.
+
 ### MoRI EP (ROCm)
 
 `--all2all-backend mori` moves MoE tokens with MoRI. It runs MoRI EPv2 (`mori.ops.dispatch_combine_v2`, which reads and writes peer GPU memory directly through a MoRI CCO symmetric-memory window) where EPv2 is supported, and MoRI EPv1 otherwise.
