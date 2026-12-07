@@ -75,6 +75,7 @@ from vllm.v1.worker.utils import (
     allocate_kv_cache,
     copy_kv_cache_blocks_inplace,
     customize_attention_spec,
+    customize_layer_config,
     map_kv_caches_to_kernel_blocks,
     prepare_kernel_block_sizes,
 )
@@ -1347,7 +1348,7 @@ def test_split_group_maps_manager_block_table():
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
 
 
-class _DraftAwareBackend:
+class _DraftAwareBackend(AttentionBackend):
     """Takes 512-token kernel pages, except on the draft layer."""
 
     @staticmethod
@@ -1357,13 +1358,28 @@ class _DraftAwareBackend:
     get_builder_cls = staticmethod(lambda: _TableBuilder)
     get_name = staticmethod(lambda: "DRAFT_AWARE")
 
+    @staticmethod
+    def get_impl_cls():
+        raise NotImplementedError
+
 
 def test_kernel_block_sizes_follow_each_groups_layers():
     """A target and a draft attention group share one KV cache group. Kernel
     block selection asks the backend about each group's own layers."""
     spec = AttentionSpec(
-        block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        block_size=512,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        block_stride_alignment=128,
     )
+    target_config = customize_layer_config(
+        _DraftAwareBackend, full_layer(spec), "target"
+    )
+    draft_config = customize_layer_config(_DraftAwareBackend, full_layer(spec), "draft")
+    assert target_config.supports_native_block_size
+    assert not draft_config.supports_native_block_size
+    assert target_config == draft_config
     target = AttentionGroup(_DraftAwareBackend, ["target"], spec, 0)
     draft = AttentionGroup(_DraftAwareBackend, ["draft"], spec, 0)
     kv_cache_config = SimpleNamespace(

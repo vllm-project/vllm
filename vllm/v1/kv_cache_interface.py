@@ -653,6 +653,9 @@ class KVCacheLayerConfig:
     is_draft: bool = field(default=False, kw_only=True, compare=False)
     """Whether a draft model owns this layer; excluded from equality so it never
     affects grouping."""
+    supports_native_block_size: bool = field(default=False, kw_only=True, compare=False)
+    """Whether this layer's attention backend can use the spec's block size
+    without subdividing it into kernel pages."""
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:

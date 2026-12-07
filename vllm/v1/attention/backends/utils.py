@@ -313,6 +313,8 @@ def resolve_kv_cache_layout(
     vllm_config: VllmConfig,
     supported_layouts: list[list[str]],
     layer_configs: Iterable[KVCacheLayerConfig] | None = None,
+    *,
+    worker_layer_configs: list[dict[str, KVCacheLayerConfig]] | None = None,
 ) -> KVCacheLayout:
     """Resolve one KV cache layout for the whole model.
 
@@ -352,6 +354,10 @@ def resolve_kv_cache_layout(
     # bytes is the same. If not block-compact, each spec must agree on HNC to alias
     # the same page (this aliasing is done by the Hybrid Memory Allocator, HMA).
     # Specs without per-layer views lay out their own raw backing tensor.
+    if worker_layer_configs is not None:
+        layer_configs = (
+            lc for worker in worker_layer_configs for lc in worker.values()
+        )
     layer_configs = tuple(lc for lc in layer_configs or () if lc.spec.has_layer_views)
     kv_cache_specs = [lc.spec for lc in layer_configs]
     hnc_shapes = {
@@ -393,16 +399,18 @@ def resolve_kv_cache_layout(
                 f"a block-outer KV cache layout; supported sets: {supported_layouts}."
             )
     quant_config = getattr(vllm_config, "quant_config", None)
-    prefer_block_outer = (
+    layerwise_recipe = (
         vllm_config.model_config is not None
-        and vllm_config.model_config.is_hybrid
         and cache_config.cache_dtype == "auto"
-        and cache_config.enable_prefix_caching
         and quant_config is not None
         and quant_config.has_layerwise_kv_cache()
         and len(hnc_shapes) > 1
     )
-    if prefer_block_outer:
+    if (
+        layerwise_recipe
+        and vllm_config.model_config.is_hybrid
+        and cache_config.enable_prefix_caching
+    ):
         candidates.sort(key=lambda layout: not layout.is_block_outermost)
 
     # An extensible KV cache commits one contiguous run per layer only under a
@@ -436,6 +444,14 @@ def resolve_kv_cache_layout(
             layout = candidates[0]
     else:
         layout = candidates[0]
+        if layerwise_recipe and not layout.is_block_outermost and worker_layer_configs:
+            from vllm.v1.core.kv_cache_planning import prefer_packed_attention_layout
+
+            packed = next((m for m in candidates if m.is_block_outermost), None)
+            if packed is not None and prefer_packed_attention_layout(
+                vllm_config, worker_layer_configs, layout, packed
+            ):
+                layout = packed
 
     logger.info_once("Using %s KV cache layout.", layout.name)
     cache_config.kv_cache_layout = layout.name

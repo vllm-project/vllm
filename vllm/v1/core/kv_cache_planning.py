@@ -5,6 +5,7 @@
 import math
 from collections import defaultdict
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -45,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheStage,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
     MLAAttentionSpec,
     compute_layout_strides,
 )
@@ -1331,6 +1333,68 @@ def _project_kv_cache_groups_to_worker(
             )
         )
     return projected_groups
+
+
+def prefer_packed_attention_layout(
+    vllm_config: VllmConfig,
+    workers: list[dict[str, KVCacheLayerConfig]],
+    default: KVCacheLayout,
+    packed: KVCacheLayout,
+) -> bool:
+    """Would packing reduce the cost of a max-length request across workers?"""
+    if (
+        vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        or vllm_config.cache_config.num_gpu_blocks_override is not None
+        or vllm_config.model_config.supports_kv_cache_grouping
+        or type(get_kv_cache_config_builder(vllm_config))
+        is not DefaultKVCacheConfigBuilder
+    ):
+        return False
+
+    # The packed planner can split a sliding-window bucket into several groups.
+    # A single native page size per policy keeps every split well defined.
+    policy_pages: dict[ManagerConfig, int] = {}
+    quant_modes = set()
+    for worker in workers:
+        for layer in worker.values():
+            spec = layer.spec
+            if type(spec) is not AttentionSpec or not layer.supports_native_block_size:
+                return False
+            page = spec.page_size_bytes
+            if policy_pages.setdefault(layer.manager_config, page) != page:
+                return False
+            quant_modes.add(spec.kv_quant_mode)
+    pages = set(policy_pages.values())
+    largest = max(pages, default=0)
+    if len(quant_modes) < 2 or all(largest % page == 0 for page in pages):
+        # The default planner can equalize integer page ratios using more
+        # tokens per block, retaining the smaller format's storage benefit.
+        return False
+
+    # Keep the resolver's shared config untouched while asking the planner for
+    # both alternatives. TP replicas can share the same projected cost.
+    probe = copy(vllm_config)
+    probe.cache_config = copy(vllm_config.cache_config)
+    stages = {frozenset(worker): worker for worker in workers if worker}
+
+    def costs(layout: KVCacheLayout) -> list[tuple[int, int]]:
+        probe.cache_config.kv_cache_layout = layout.name
+        groups = get_global_kv_cache_groups(probe, workers)
+        blocks = sum(group.max_allocated_blocks_per_request(probe) for group in groups)
+        costs_by_stage = []
+        for worker in stages.values():
+            projected = _project_kv_cache_groups_to_worker(groups, worker)
+            row = _get_kv_cache_bytes_per_block(projected, layout)
+            costs_by_stage.append((row, row * blocks))
+        return costs_by_stage
+
+    # A narrower row can still consume more memory if a request needs more
+    # block IDs. Also account for the permanently reserved null row.
+    baseline, candidate = costs(default), costs(packed)
+    return all(
+        row <= old_row and cost <= old_cost
+        for (row, cost), (old_row, old_cost) in zip(candidate, baseline)
+    ) and any(cost < old_cost for (_, cost), (_, old_cost) in zip(candidate, baseline))
 
 
 def get_pipeline_stages(

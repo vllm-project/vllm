@@ -36,6 +36,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
+    get_max_concurrency_for_kv_cache_config,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -646,6 +647,120 @@ def layerwise_config(tmp_path, request):
 
 
 class TestDensePacking:
+    @pytest.mark.skip_global_cleanup
+    @pytest.mark.parametrize("layerwise_config", [False], indirect=True)
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "auto",
+            "explicit_layout",
+            "mixed_sliding",
+            "explicit_dtype",
+            "backend_limit",
+            "second_stage_kernel_subdivision",
+            "short_context",
+            "divisible_pages",
+        ],
+    )
+    def test_gemma4_sliding_and_full_layerwise_pages(
+        self, layerwise_config, monkeypatch, case
+    ):
+        """Gemma 4 31B at TP2 has eight local sliding KV heads and two global."""
+        config = layerwise_config
+        config.cache_config.kv_cache_layout = None
+        config.model_config.max_model_len = 4096 if case == "short_context" else 131_072
+        config.scheduler_config.max_num_batched_tokens = 2048
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        if case == "explicit_layout":
+            monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LBHNC")
+        if case == "explicit_dtype":
+            config.cache_config.cache_dtype = "fp8"
+
+        def nvfp4(heads: int, head_size: int) -> AttentionSpec:
+            return AttentionSpec(
+                block_size=64,
+                num_kv_heads=heads,
+                head_size=head_size,
+                dtype=torch.uint8,
+                kv_quant_mode=KVQuantMode.NVFP4,
+                num_head_slots=2 * heads,
+                state_content_bytes=nvfp4_kv_cache_full_dim(head_size),
+            )
+
+        sliding = AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=256,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        )
+        full = (
+            replace(sliding, num_kv_heads=2, head_size=512, head_size_v=512)
+            if case == "explicit_dtype"
+            else nvfp4(2, 512)
+        )
+        if case == "divisible_pages":
+            sliding = nvfp4(8, 256)
+        layers = {}
+        for i in range(60):
+            if (i + 1) % 6 == 0:
+                layer = full_layer(full)
+            else:
+                spec = nvfp4(8, 256) if case == "mixed_sliding" and i == 0 else sliding
+                layer = sliding_window_layer(spec, sliding_window=1024)
+            layers[str(i)] = replace(
+                layer,
+                supports_native_block_size=not (
+                    case == "second_stage_kernel_subdivision" and i == 35
+                ),
+            )
+
+        supported = ["LBHNC"] if case == "backend_limit" else ["LBHNC", "BLHNC"]
+        workers = [layers]
+        if case == "second_stage_kernel_subdivision":
+            config.parallel_config.pipeline_parallel_size = 2
+            workers = [
+                {str(i): layers[str(i)] for i in range(start, start + 30)}
+                for start in (0, 30)
+            ]
+        layout = resolve_kv_cache_layout(
+            config, [supported] * len(workers), worker_layer_configs=workers
+        )
+        groups = get_kv_cache_groups(config, layers)
+        assert sorted(name for group in groups for name in group.layer_names) == sorted(
+            layers
+        )
+        assert all(
+            group.manager_config == layers[name].manager_config
+            for group in groups
+            for name in group.layer_names
+        )
+        if case == "auto":
+            assert layout is KVCacheLayout.BLHNC
+            assert all(
+                spec == layers[name].spec
+                for group in groups
+                for name, spec in group.kv_cache_specs.items()
+            )
+            expected_row_bytes = 10 * full.page_size_bytes
+        else:
+            assert layout is KVCacheLayout.LBHNC
+            expected_row_bytes = 10 * sliding.page_size_bytes
+        assert _get_kv_cache_bytes_per_block(groups, layout) == expected_row_bytes
+        # One physical budget, including all packed NVFP4 scales.
+        budget = 8 << 30
+        caches = get_kv_cache_configs(config, workers, [budget] * len(workers), groups)
+        # The two equal pipeline stages own half of each group's layers.
+        row_bytes_per_worker = expected_row_bytes // len(workers)
+        assert all(
+            cache.num_blocks == budget // row_bytes_per_worker for cache in caches
+        )
+        concurrency = get_max_concurrency_for_kv_cache_config(config, caches[0])
+        if case == "auto":
+            assert concurrency == pytest.approx(3.56, abs=0.01)
+        elif case == "short_context":
+            assert concurrency == pytest.approx(10.60, abs=0.01)
+
     @pytest.mark.skip_global_cleanup
     @pytest.mark.parametrize("layerwise_config", [False, True], indirect=True)
     def test_layerwise_packing_preserves_exact_pages_and_capacity(

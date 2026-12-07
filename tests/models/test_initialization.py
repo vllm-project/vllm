@@ -130,7 +130,7 @@ def can_initialize(
         layout = resolve_kv_cache_layout(
             vllm_config,
             self.model_executor.get_supported_kv_cache_layouts(),
-            [lc for layers in layer_configs for lc in layers.values()],
+            worker_layer_configs=layer_configs,
         )
         global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
         vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)
