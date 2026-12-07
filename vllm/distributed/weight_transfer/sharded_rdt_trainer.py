@@ -12,7 +12,7 @@ import os
 import uuid
 import warnings
 import weakref
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import ray
@@ -21,8 +21,9 @@ import torch
 from vllm.distributed.weight_transfer.base import (
     TrainerInitInfo,
 )
-from vllm.distributed.weight_transfer.packed_tensor import dtype_name
 from vllm.distributed.weight_transfer.sharded_rdt_engine import (
+    ShardedRDTWeightTransferInitInfo,
+    ShardedRDTWeightTransferUpdateInfo,
     check_ray_rdt_version,
     deregister_nixl_memory,
     register_nixl_memory,
@@ -111,6 +112,8 @@ class ShardedRDTTrainerWeightTransferEngine(
     init_info_cls = ShardedRDTTrainerInitInfo
     backend_label = "Sharded RDT"
     backend_tag = "rdt"
+    worker_init_info_cls = ShardedRDTWeightTransferInitInfo
+    worker_update_info_cls = ShardedRDTWeightTransferUpdateInfo
 
     def _remote(self, method: str, *args: Any) -> Any:
         """Call a server method; return its ref. The seam tests replace."""
@@ -122,35 +125,10 @@ class ShardedRDTTrainerWeightTransferEngine(
     def _wait(self, handle: Any) -> Any:
         return ray.get(handle)
 
-    def get_worker_init_payload(self) -> dict:
-        """The worker-side init payload, from retained state; no collective,
-        so a restarted inference engine can rejoin between syncs.
-
-        Raises:
-            RuntimeError: before `trainer_init` gathered the server names.
-
-        """
-        if self._server_names is None:
-            raise RuntimeError("get_worker_init_payload needs trainer_init first.")
-        from vllm.distributed.weight_transfer.sharded_rdt_engine import (
-            ShardedRDTWeightTransferInitInfo,
-        )
-
-        ii = self._init_info
-        return asdict(
-            ShardedRDTWeightTransferInitInfo(
-                trainer_actor_names=self._server_names,
-                trainer_actor_namespace=ii.trainer_actor_namespace,
-                names=[m.name for m in self._meta],
-                dtype_names=[dtype_name(m.dtype) for m in self._meta],
-                shapes=[list(m.shape) for m in self._meta],
-                owner_sets=self._owner_sets,
-                name_owner_class=self._name_owner_class,
-                num_consumers=ii.num_consumers,
-                workers_per_replica=ii.workers_per_replica,
-                buffer_bytes=ii.buffer_bytes,
-                num_buffers=ii.num_buffers,
-            )
+    def _reach(self) -> dict:
+        return dict(
+            trainer_actor_names=self._server_names,
+            trainer_actor_namespace=self._init_info.trainer_actor_namespace,
         )
 
     def _spawn_server(self) -> None:
@@ -184,16 +162,6 @@ class ShardedRDTTrainerWeightTransferEngine(
         if gpu_ids:
             env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
             env_vars["CUDA_VISIBLE_DEVICES"] = str(gpu_ids[0])
-        served = {
-            m.name: (dtype_name(m.dtype), tuple(m.shape))
-            for m in self._meta
-            if m.name in self._owned_names
-        }
-        units = {
-            m.name: u
-            for m, u in zip(self._meta, self._units)
-            if m.name in self._owned_names
-        }
         server_cls = ray.remote(_RDTProducerServer).options(
             name=self._server_name,
             namespace=ii.trainer_actor_namespace,
@@ -208,22 +176,8 @@ class ShardedRDTTrainerWeightTransferEngine(
             ),
             runtime_env={"env_vars": env_vars} if env_vars else {},
         )
-        self._server = server_cls.remote(
-            served=served,
-            units=units,
-            arena_bytes=self._arena_bytes(),
-            bucket_bytes=ii.buffer_bytes,
-            stall_timeout_s=ii.stall_timeout_s,
-            workers_per_replica=ii.workers_per_replica,
-        )
+        self._server = server_cls.remote(**self._server_settings())
         self._rpc("warmup_nixl")
-
-    def _update_payload(self) -> dict:
-        from vllm.distributed.weight_transfer.sharded_rdt_engine import (
-            ShardedRDTWeightTransferUpdateInfo,
-        )
-
-        return asdict(ShardedRDTWeightTransferUpdateInfo(sync_idx=self._sync_idx))
 
     def _fail_producers(self, message: str) -> None:
         """Fail this sync on every producer."""

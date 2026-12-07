@@ -15,11 +15,10 @@ import gc
 import itertools
 import threading
 import time
-from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Self
 
 import torch
@@ -40,8 +39,10 @@ from vllm.distributed.weight_transfer.packed_tensor import dtype_name
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_NUM_BUFFERS,
+    DEFAULT_STALL_TIMEOUT_S,
     PIECE_ALIGNMENT,
     FlatPiece,
+    ServerAPI,
     ShardedRouter,
     WireBucket,
     arena_bytes,
@@ -59,9 +60,6 @@ logger = init_logger(__name__)
 
 # Units a rank gathers ahead of the ones its consumers still read.
 DEFAULT_GATHER_LOOKAHEAD = 2
-# Seconds without progress before a producer fails the sync: a consumer that
-# dies mid-sync never frees its buckets, which would wedge the gather loop.
-DEFAULT_STALL_TIMEOUT_S = 300.0
 _STALL_POLL_S = 5.0
 # Storages at most this large share one export slot and CUDA-IPC handle.
 _EXPORT_RING_MAX_BYTES = 64 << 20
@@ -69,9 +67,8 @@ _EXPORT_RING_MAX_BYTES = 64 << 20
 
 @dataclass
 class ShardedTrainerInitInfo:
-    """What every trainer rank is set up with, whatever the transport; the
-    same on every rank. A transport's class adds `TrainerInitInfo` and its
-    own settings."""
+    """What every trainer rank is set up with, the same on every rank. A
+    transport's class adds `TrainerInitInfo` and its own settings."""
 
     num_consumers: int
     """Inference workers across the whole fleet."""
@@ -222,25 +219,6 @@ class _Published:
     tensors: dict[str, torch.Tensor] | None
     bases: dict[Any, torch.Tensor]
     exports: dict[Any, tuple]
-
-
-class ServerAPI(ABC):
-    """What a server of buckets offers the workers that pull from it. The
-    server implements it once; a transport only carries the three calls."""
-
-    @abstractmethod
-    def register_consumer(self, consumer_id: int, buckets: list[WireBucket]) -> None:
-        """Record the buckets `consumer_id` pulls from here, in pull order."""
-
-    @abstractmethod
-    def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
-        """Serve bucket `seq` of `consumer_id` in sync `sync_idx`, once it is
-        there to serve."""
-
-    @abstractmethod
-    def release(self, offset: int) -> None:
-        """A reader is done with the served copy at `offset`; called once per
-        reader."""
 
 
 class _TrainerServer(ServerAPI):
@@ -841,6 +819,9 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
     # How a backend names itself in messages and in log tags; each sets them.
     backend_label: str
     backend_tag: str
+    # The init and update info of its workers; each backend sets them.
+    worker_init_info_cls: type[Any]
+    worker_update_info_cls: type[Any]
 
     def __init__(
         self,
@@ -866,24 +847,20 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         # this rank's units in gather order, each with its owned names
         self._owned_units: dict[int, list[str]] = {}
         self._unit_ordinal: dict[int, int] = {}
-        # What is held for each unit handed to the server, by unit, until
-        # the unit is released.
+        # Per unit handed to the server, until it is released: its tensors
+        # (an export must outlive its import) and the event that orders the
+        # server's reads after them.
         self._inflight: dict[int, Any] = {}
-        # In `_inflight`: the gathered tensors shared with the server and the
-        # event that orders the server's reads after them. A CUDA-IPC export
-        # must outlive its import, so they stay until released.
         # Reusable export slots for small tensors, one per resident unit; kept
-        # across syncs, since reallocating them each sync fragments the
-        # caching allocator.
+        # across syncs, since reallocating them fragments the caching allocator.
         self._export_ring: list[torch.Tensor | None] = []
         self._export_ring_args: list[tuple | None] = []
         self._slot_of_unit: dict[int, int] = {}
         # last sync's exported storages: one still alive is not a temporary
         self._last_exported: dict[int, StorageWeakRef] = {}
-        # data_ptr -> (storage weakref, its last share's reduce args): the
-        # storages this sync exported; the weakref catches an address reused
-        # by a new allocation.
-        self._handle_cache: dict[int, tuple] = {}
+        # this sync's exported storages, by data_ptr; the weakref catches an
+        # address reused by a new allocation
+        self._exported: dict[int, StorageWeakRef] = {}
         self._sync_idx = -1
 
     # ---------------- the transport, supplied by a subclass ----------------
@@ -904,8 +881,8 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         """Start this rank's server and set `_server_name`."""
         raise NotImplementedError
 
-    def _update_payload(self) -> dict:
-        """The update info of this sync, for the workers."""
+    def _reach(self) -> dict:
+        """The init info fields that say how the workers reach the servers."""
         raise NotImplementedError
 
     def _fail_producers(self, message: str) -> None:
@@ -921,14 +898,14 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             self._export_ring = [None] * nslots
             self._export_ring_args = [None] * nslots
         self._slot_of_unit = {}
-        self._handle_cache = {}
+        self._exported = {}
 
     def _publish_unit(
         self, unit: int, names: list[str], tensors: list[torch.Tensor]
     ) -> Any:
         """Hand one gathered unit to the server without waiting; record it in
         `_inflight`, empty `tensors`, and return a handle `_wait` takes."""
-        entries, refs, ready = self._export(unit, names, tensors, self._handle_cache)
+        entries, refs, ready = self._export(unit, names, tensors)
         tensors.clear()
         self._inflight[unit] = (refs, ready)
         return self._remote("publish_unit", unit, entries)
@@ -937,7 +914,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         """The gather loop of this sync is over, whether it failed or not."""
         # the server's IPC base cache is per sync, so the handles are too
         self._export_ring_args = [None] * len(self._export_ring)
-        self._last_exported = {sid: ref for sid, (ref, _) in self._handle_cache.items()}
+        self._last_exported = self._exported
 
     # ---------------- construction ----------------
 
@@ -1071,6 +1048,54 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         router.validate()
         return router.consumers_of(self.rank)
 
+    def _server_settings(self) -> dict:
+        """What this rank's server is made with, whatever the transport."""
+        ii = self._init_info
+        owned = [
+            (m, unit)
+            for m, unit in zip(self._meta, self._units)
+            if m.name in self._owned_names
+        ]
+        return dict(
+            served={m.name: (dtype_name(m.dtype), tuple(m.shape)) for m, _ in owned},
+            units={m.name: unit for m, unit in owned},
+            arena_bytes=self._arena_bytes(),
+            bucket_bytes=ii.buffer_bytes,
+            stall_timeout_s=ii.stall_timeout_s,
+            workers_per_replica=ii.workers_per_replica,
+        )
+
+    def get_worker_init_payload(self) -> dict:
+        """The worker-side init payload, from retained state; no collective,
+        so a restarted inference engine can rejoin between syncs.
+
+        Raises:
+            RuntimeError: before `trainer_init` gathered the servers.
+
+        """
+        if self._server_names is None:
+            raise RuntimeError("get_worker_init_payload needs trainer_init first.")
+        ii = self._init_info
+        return asdict(
+            self.worker_init_info_cls(
+                names=[m.name for m in self._meta],
+                dtype_names=[dtype_name(m.dtype) for m in self._meta],
+                shapes=[list(m.shape) for m in self._meta],
+                owner_sets=self._owner_sets,
+                name_owner_class=self._name_owner_class,
+                num_consumers=ii.num_consumers,
+                workers_per_replica=ii.workers_per_replica,
+                buffer_bytes=ii.buffer_bytes,
+                num_buffers=ii.num_buffers,
+                stall_timeout_s=ii.stall_timeout_s,
+                **self._reach(),
+            )
+        )
+
+    def _update_payload(self) -> dict:
+        """The update info of this sync, for the workers."""
+        return asdict(self.worker_update_info_cls(sync_idx=self._sync_idx))
+
     # ---------------- per sync ----------------
 
     def send_weights(self, live_consumer_ids: Collection[int] | None = None) -> None:
@@ -1199,11 +1224,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             self._slot_of_unit.pop(int(unit), None)
 
     def _export(
-        self,
-        unit: int,
-        names: list[str],
-        tensors: list[torch.Tensor],
-        handle_cache: dict[int, tuple],
+        self, unit: int, names: list[str], tensors: list[torch.Tensor]
     ) -> tuple[tuple, dict[str, torch.Tensor], Any]:
         """Share one unit's tensors over CUDA IPC: each large storage once,
         the small ones packed into an export slot. Returns the entries for
@@ -1227,14 +1248,10 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             ust = tensor.untyped_storage()
             sid = ust.data_ptr()
             if sid not in storages:
-                # A share of its own for every unit. torch frees an exported
-                # storage only when each share of it was received once, and
-                # the server imports a storage anew for a unit published
-                # after an earlier unit of it was released: a share received
-                # twice leaves the storage allocated for good.
-                reduce_args = _reduce_storage(ust, tensor.device)
-                handle_cache[sid] = (StorageWeakRef(ust), reduce_args)
-                storages[sid] = reduce_args
+                # A share of its own for every unit: torch frees an exported
+                # storage only if each share of it was received exactly once.
+                storages[sid] = _reduce_storage(ust, tensor.device)
+                self._exported[sid] = StorageWeakRef(ust)
             views[name] = (
                 sid,
                 dtype_name(tensor.dtype),
@@ -1251,9 +1268,9 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             want = self._unit_ordinal[unit] % len(self._export_ring)
             slot = self._slot_of_unit[unit] = want if want in free else free[0]
             st, vw, rf = self._pack_for_export(small, slot)
-            ((slot_sid, reduce_args),) = st.items()
+            (slot_sid,) = st
             ust = next(iter(rf.values())).untyped_storage()
-            handle_cache[slot_sid] = (StorageWeakRef(ust), reduce_args)
+            self._exported[slot_sid] = StorageWeakRef(ust)
             storages.update(st)
             views.update(vw)
             refs.update(rf)
@@ -1276,7 +1293,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             or (
                 (last := self._last_exported.get(sid)) is not None
                 and not last.expired()
-                and last == handle_cache[sid][0]
+                and last == self._exported[sid]
             )
         )
         return (storages, views, handle, keep), refs, ready

@@ -31,6 +31,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_BUFFER_BYTES,
     DEFAULT_NUM_BUFFERS,
+    DEFAULT_STALL_TIMEOUT_S,
     PIECE_ALIGNMENT,
     Box,
     FlatPiece,
@@ -94,7 +95,7 @@ class ShardedWeightTransferInitInfo(WeightTransferInitInfo):
     """Independent inference deployments in the fleet (uniform); must match
     the trainer's `workers_per_replica`."""
 
-    stall_timeout_s: float = 300.0
+    stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
     """Seconds without a word from a source before a worker that waits on
     it fails the sync; the trainer's own value."""
 

@@ -13,6 +13,7 @@ docs/training/weight_updates/engines/.
 
 import itertools
 import math
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,9 @@ if TYPE_CHECKING:
 
 DEFAULT_BUFFER_BYTES = 1 << 30
 DEFAULT_NUM_BUFFERS = 2
+# Seconds without progress before a sync fails: a peer that dies mid-sync
+# never answers or frees its buckets, which would wedge the other side.
+DEFAULT_STALL_TIMEOUT_S = 300.0
 
 Box = tuple[tuple[int, int], ...]
 # One bucket on the wire: (name, box) per piece.
@@ -224,3 +228,22 @@ def arena_bytes(*, buffer_bytes: int, num_buffers: int, num_consumers: int) -> i
     for a free still on its way and for fragmentation."""
     bucket = buffer_bytes + PIECE_ALIGNMENT
     return (num_buffers * max(1, num_consumers) + 1) * bucket
+
+
+class ServerAPI(ABC):
+    """What a server of buckets offers the workers that pull from it. The
+    server implements it once; a transport only carries the three calls."""
+
+    @abstractmethod
+    def register_consumer(self, consumer_id: int, buckets: list[WireBucket]) -> None:
+        """Record the buckets `consumer_id` pulls from here, in pull order."""
+
+    @abstractmethod
+    def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
+        """Serve bucket `seq` of `consumer_id` in sync `sync_idx`, once it is
+        there to serve."""
+
+    @abstractmethod
+    def release(self, offset: int) -> None:
+        """A reader is done with the served copy at `offset`; called once per
+        reader."""

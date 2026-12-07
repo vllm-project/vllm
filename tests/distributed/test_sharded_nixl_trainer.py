@@ -10,13 +10,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from multiprocessing.connection import Connection
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm.distributed import nixl_utils
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
+from vllm.distributed.weight_transfer.sharded_common import WireBucket
+from vllm.distributed.weight_transfer.sharded_engine import _Bucket
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     NIXLConsumerAPI,
     ShardedNIXLWeightTransferInitInfo,
@@ -28,6 +29,7 @@ from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
     _ServerLink,
     _start_server,
 )
+from vllm.platforms import current_platform
 
 WAIT_S = 20.0
 START_S = 300.0
@@ -154,7 +156,7 @@ class _NoClient:
 
 
 @pytest.mark.skipif(
-    not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
+    not (nixl_utils.is_nixl_available() and current_platform.is_cuda()),
     reason="needs NIXL and a GPU",
 )
 def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
@@ -186,7 +188,7 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
         payload = json.loads(json.dumps(engine.get_worker_init_payload()))
         info = ShardedNIXLWeightTransferInitInfo(**payload)
         assert api.connect(info, 0) == 1
-        buckets = [[(name, ((0, 1 << 12),))] for name, _ in pairs]
+        buckets: list[WireBucket] = [[(name, ((0, 1 << 12),))] for name, _ in pairs]
         arena = None
         for _ in range(2):  # twice, as after a new plan: on a new arena
             if arena is not None:
@@ -194,12 +196,17 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
             arena = torch.empty(2 << 14, dtype=torch.uint8, device="cuda")
             api.pin(arena)
             api.register([buckets])
+        assert arena is not None
         slots = arena.split(1 << 14)
         with ThreadPoolExecutor(max_workers=1) as rank:
             sync = rank.submit(engine.send_weights)
             for first in range(0, 6, 2):
                 pulls = [
-                    api.issue(SimpleNamespace(producer=0, seq=first + i), 0, slots[i])
+                    api.issue(
+                        _Bucket(0, first + i, first + i, buckets[first + i], 1 << 14),
+                        0,
+                        slots[i],
+                    )
                     for i in range(2)
                 ]
                 waiting = list(pulls)
@@ -241,7 +248,7 @@ class _FreshStack(WeightSource):
 
 
 @pytest.mark.skipif(
-    not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
+    not (nixl_utils.is_nixl_available() and current_platform.is_cuda()),
     reason="needs NIXL and a GPU",
 )
 def test_a_rank_gets_back_a_tensor_that_two_units_used():
@@ -276,7 +283,7 @@ def test_a_rank_gets_back_a_tensor_that_two_units_used():
 
 
 @pytest.mark.skipif(
-    not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
+    not (nixl_utils.is_nixl_available() and current_platform.is_cuda()),
     reason="needs NIXL and a GPU",
 )
 def test_a_failed_sync_on_one_rank_stops_the_other_ranks_server():

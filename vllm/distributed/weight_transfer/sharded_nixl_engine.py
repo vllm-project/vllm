@@ -23,7 +23,10 @@ import torch
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed import nixl_utils
-from vllm.distributed.weight_transfer.sharded_common import WireBucket
+from vllm.distributed.weight_transfer.sharded_common import (
+    DEFAULT_STALL_TIMEOUT_S,
+    WireBucket,
+)
 from vllm.distributed.weight_transfer.sharded_engine import (
     ConsumerAPI,
     ShardedWeightTransferEngine,
@@ -191,10 +194,8 @@ class _NIXLAgent:
         device_index: int,
         release: bytes,
     ) -> Any:
-        """Start reading `target.numel()` bytes at `address` of `peer` into
-        `target`; `peer` gets the message `release` when the read is done.
-        Both ends are pinned memory on the same kind of device. Returns the
-        handle `read_done` takes.
+        """Start a read of `peer`'s pinned bytes at `address` into `target`;
+        `peer` gets `release` once it is done. Returns what `read_done` takes.
 
         Raises:
             RuntimeError: NIXL refused the read.
@@ -253,6 +254,21 @@ class ShardedNIXLWeightTransferUpdateInfo(ShardedWeightTransferUpdateInfo):
     """Update info for the sharded NIXL backend."""
 
 
+def wire_buckets(raw: Any) -> list[WireBucket]:
+    """A bucket list as it was before it went through JSON.
+
+    Raises:
+        ValueError: `raw` is not a bucket list.
+
+    """
+    try:
+        return [
+            [(name, tuple(map(tuple, box))) for name, box in bucket] for bucket in raw
+        ]
+    except TypeError as e:
+        raise ValueError(f"Sharded NIXL: not a bucket list: {raw!r:.80}") from e
+
+
 class _Pull:
     """One pull in flight: whom it asks, and what came back."""
 
@@ -267,9 +283,8 @@ class _Pull:
 
 
 class NIXLConsumerAPI(ConsumerAPI):
-    """The NIXL transport of a worker: the worker's own NIXL agent, which
-    its receive arena is registered with, and messages to the trainer
-    servers."""
+    """The NIXL transport of a worker: its own NIXL agent, which its receive
+    arena is registered with, and messages to the trainer servers."""
 
     def __init__(self) -> None:
         self._agent: _NIXLAgent | None = None
@@ -283,7 +298,7 @@ class NIXLConsumerAPI(ConsumerAPI):
         self._landed = threading.Condition()
         # seconds a source may stay silent while this worker waits on it,
         # and when each source was last heard
-        self._stall_s = 300.0
+        self._stall_s = DEFAULT_STALL_TIMEOUT_S
         self._heard: dict[str, float] = {}
 
     def _on_message(
@@ -413,8 +428,15 @@ class NIXLConsumerAPI(ConsumerAPI):
             # the source frees the bucket's block when this read is done
             release = encode("release", offset, pull.sync_idx)
             reads.append(agent.read(pull.peer, target, address, device_index, release))
+        deadline = time.monotonic() + self._stall_s
         while reads:
             reads = [read for read in reads if not agent.read_done(read)]
+            if reads and time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Sharded NIXL stall: {len(reads)} read(s) of sync "
+                    f"{handles[0].sync_idx} were not done for "
+                    f"{self._stall_s:.0f}s; their source most likely died"
+                )
             if reads:
                 time.sleep(_POLL_SYNC_S)
         with self._landed:

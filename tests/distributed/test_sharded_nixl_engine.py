@@ -5,6 +5,7 @@ that reads its incoming messages, and one read of a peer's memory; and a
 worker's startup on it."""
 
 import ctypes
+import dataclasses
 import gc
 import json
 import multiprocessing
@@ -23,6 +24,7 @@ from vllm.distributed.weight_transfer import (
     WeightTransferTrainerFactory,
     sharded_nixl_engine,
 )
+from vllm.distributed.weight_transfer.sharded_engine import _Bucket
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     NIXLConsumerAPI,
     ShardedNIXLWeightTransferEngine,
@@ -31,13 +33,20 @@ from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     blob_to_text,
     decode,
     encode,
+    text_to_blob,
 )
 from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
     ShardedNIXLTrainerWeightTransferEngine,
     _NIXLTrainerServer,
 )
+from vllm.platforms import current_platform
 
 WAIT_S = 20.0
+
+
+def _bucket(seq: int = 0) -> _Bucket:
+    """Bucket `seq` of trainer rank 0: the whole of `w`."""
+    return _Bucket(producer=0, seq=seq, unit=0, pieces=[("w", ((0, 8),))], nbytes=32)
 
 
 class _Sync:
@@ -87,9 +96,9 @@ class _Wrapper:
             target.inbox.append((self.name, message))
 
     def get_new_notifs(self):
-        self.polls += 1
         with self.lock:
             got, self.inbox = self.inbox, []
+        self.polls += 1
         out: dict[str, list[bytes]] = {}
         for sender, message in got:
             out.setdefault(sender, []).append(message)
@@ -226,7 +235,6 @@ def test_a_sync_wakes_the_reader_from_its_idle_sleep(standin, monkeypatch):
     while _Wrapper.agents["b"].polls == 0:  # its first poll, then the long sleep
         assert time.monotonic() < deadline
         time.sleep(0.001)
-    time.sleep(0.05)
     a.send("b", "issue", 1)
     with pytest.raises(queue.Empty):
         got_b.get(timeout=0.3)
@@ -300,7 +308,7 @@ def test_a_worker_registers_its_buckets_and_its_pinned_arena(startup):
     (bucket,) = server._buckets[3]
     assert bucket.pieces == (("w", (slice(0, 8),)),) and bucket.nbytes == 32
     # the blob the registration carried names the worker's receive arena
-    worker = server._peers[3]
+    (worker,) = _Wrapper.agents["trainer"].known
     assert [arena.data_ptr(), 64] in _Wrapper.agents["trainer"].known[worker]
     api.unpin(arena)
     assert not _Wrapper.agents[worker].pinned
@@ -317,6 +325,35 @@ def test_a_refused_registration_raises_on_the_worker(startup):
     assert 0 in server._buckets
 
 
+def test_a_malformed_registration_is_refused(startup, standin):
+    """A registration with no bucket list is answered, not left to stop the
+    server's reader thread."""
+    server, _, info = startup
+    got: queue.SimpleQueue = queue.SimpleQueue()
+    worker = standin("worker", lambda *message: got.put(message))
+    trainer = worker.add_peer(text_to_blob(info.trainer_blobs[0]))
+    body = json.dumps({"blob": blob_to_text(worker.blob)}).encode()
+    worker.send(trainer, "register", 5, body=body)
+    sender, kind, fields, why = got.get(timeout=WAIT_S)
+    assert (sender, kind, fields) == (trainer, "refused", [5])
+    assert b"not a bucket list" in why and 5 not in server._buckets
+
+
+def test_a_read_that_never_ends_fails_after_the_stall_time(startup, monkeypatch):
+    server, api, info = startup
+    api.connect(dataclasses.replace(info, stall_timeout_s=0.3), 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]])
+    server.begin_sync([3], 0)
+    pull = api.issue(_bucket(), 0, arena[:32])
+    server._publish(0, {"w": torch.arange(8, dtype=torch.float32)})
+    assert api.wait([pull]) == [pull]
+    monkeypatch.setattr(_Wrapper, "check_xfer_state", lambda self, handle: "PROC")
+    with pytest.raises(RuntimeError, match="stall: 1 read.* of sync 0"):
+        api.get([pull], [arena[:32]])
+
+
 def test_a_pull_lands_in_its_slot_and_its_read_frees_the_block(startup):
     server, api, info = startup
     api.connect(info, 3)
@@ -327,7 +364,7 @@ def test_a_pull_lands_in_its_slot_and_its_read_frees_the_block(startup):
     server.begin_sync([3], 0)
     target = arena[:32]
     # issued before its unit is gathered: the source answers once it is
-    pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, target)
+    pull = api.issue(_bucket(), 0, target)
     server._publish(0, {"w": weights})
     assert api.wait([pull]) == [pull]
     api.get([pull], [target])
@@ -343,8 +380,10 @@ def test_a_pull_its_source_refuses_fails_on_the_worker(startup):
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
     api.register([[[("w", ((0, 8),))]]])
-    pull = api.issue(SimpleNamespace(producer=0, seq=5), 0, arena[:32])
-    with pytest.raises(RuntimeError, match="bucket 5 in sync 0 failed.*never regist"):
+    pull = api.issue(_bucket(5), 0, arena[:32])
+    with pytest.raises(
+        RuntimeError, match="bucket 5 in sync 0 failed.*never registered"
+    ):
         api.wait([pull])
 
 
@@ -378,7 +417,7 @@ def test_a_source_that_stops_answering_fails_its_reader_after_the_stall_time(
         api.connect(info, 0)
         target = torch.zeros(32, dtype=torch.uint8)
         t0 = time.monotonic()
-        pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, target)
+        pull = api.issue(_bucket(), 0, target)
         with pytest.raises(RuntimeError, match="stall.*bucket 0 in sync 0.*silent"):
             api.wait([pull])
         assert time.monotonic() - t0 >= 0.3
@@ -403,7 +442,7 @@ def test_a_failed_sync_stops_every_trainer_server_at_once(startup):
         arena = torch.zeros(64, dtype=torch.uint8)
         api.pin(arena)
         api.register([[[("w", ((0, 8),))]]])
-        pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, arena[:32])
+        pull = api.issue(_bucket(), 0, arena[:32])
         first.fail_sync("update_weights failed: boom", 0)
         with pytest.raises(RuntimeError, match="boom"):
             second.wait_freed()
@@ -447,7 +486,7 @@ def _peer_process(conn) -> None:
 
 
 @pytest.mark.skipif(
-    not (nixl_utils.is_nixl_available() and torch.cuda.is_available()),
+    not (nixl_utils.is_nixl_available() and current_platform.is_cuda()),
     reason="needs NIXL and a GPU",
 )
 def test_two_processes_exchange_messages_and_one_reads_the_other():

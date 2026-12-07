@@ -17,20 +17,20 @@ import sys
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from typing import Any, ClassVar
 
 import torch
 
 from vllm.distributed.weight_transfer.base import TrainerInitInfo
-from vllm.distributed.weight_transfer.packed_tensor import dtype_name
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     ShardedNIXLWeightTransferInitInfo,
     ShardedNIXLWeightTransferUpdateInfo,
     _NIXLAgent,
     blob_to_text,
     text_to_blob,
+    wire_buckets,
 )
 from vllm.distributed.weight_transfer.sharded_trainer import (
     ShardedTrainerInitInfo,
@@ -210,7 +210,6 @@ class _NIXLTrainerServer(_TrainerServer):
         self._name = name
         self._agent: _NIXLAgent | None = None
         self._pinned: Any = None
-        self._peers: dict[int, str] = {}  # registered workers, by consumer id
         self._others: list[str] = []  # the other ranks' trainer servers
         # A pull waits for its unit and for arena room, so each runs on a
         # thread of its own, off the reader thread.
@@ -267,16 +266,11 @@ class _NIXLTrainerServer(_TrainerServer):
         buckets, and answer it: registered, or why it is refused."""
         assert self._agent is not None
         peer = self._agent.add_peer(text_to_blob(request["blob"]))
-        buckets = [
-            [(name, tuple(map(tuple, box))) for name, box in bucket]
-            for bucket in request["buckets"]
-        ]
         try:
-            self.register_consumer(consumer_id, buckets)
+            self.register_consumer(consumer_id, wire_buckets(request.get("buckets")))
         except ValueError as e:
             self._agent.send(peer, "refused", consumer_id, body=str(e).encode())
             return
-        self._peers[consumer_id] = peer
         self._agent.send(peer, "registered", consumer_id)
 
     def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
@@ -328,9 +322,8 @@ class _NIXLTrainerServer(_TrainerServer):
 
 
 def _run_server() -> None:  # unref: ignore[unused-function]
-    """The trainer server's program. Its rank starts it as a child process
-    with the server's end of their socket as the argument; the rank's first
-    call makes the server, on the rank's GPU."""
+    """The trainer server's program: a child process of its rank, given the
+    server's end of their socket. The rank's first call makes the server."""
     conn = Connection(int(sys.argv[1]))
     try:
         call_id, _, (device_index, settings) = conn.recv()
@@ -358,6 +351,8 @@ class ShardedNIXLTrainerWeightTransferEngine(
     init_info_cls = ShardedNIXLTrainerInitInfo
     backend_label = "Sharded NIXL"
     backend_tag = "nixl"
+    worker_init_info_cls = ShardedNIXLWeightTransferInitInfo
+    worker_update_info_cls = ShardedNIXLWeightTransferUpdateInfo
 
     def _remote(self, method: str, *args: Any) -> Any:
         return self._server.call(method, *args)
@@ -368,46 +363,12 @@ class ShardedNIXLTrainerWeightTransferEngine(
     def _wait(self, handle: Any) -> Any:
         return handle.result()
 
-    def get_worker_init_payload(self) -> dict:
-        """The worker-side init payload, from retained state; no collective,
-        so a restarted inference engine can rejoin between syncs.
-
-        Raises:
-            RuntimeError: before `trainer_init` gathered the servers' blobs.
-
-        """
-        if self._server_names is None:
-            raise RuntimeError("get_worker_init_payload needs trainer_init first.")
-        ii = self._init_info
-        return asdict(
-            ShardedNIXLWeightTransferInitInfo(
-                trainer_blobs=self._server_names,
-                names=[m.name for m in self._meta],
-                dtype_names=[dtype_name(m.dtype) for m in self._meta],
-                shapes=[list(m.shape) for m in self._meta],
-                owner_sets=self._owner_sets,
-                name_owner_class=self._name_owner_class,
-                num_consumers=ii.num_consumers,
-                workers_per_replica=ii.workers_per_replica,
-                buffer_bytes=ii.buffer_bytes,
-                num_buffers=ii.num_buffers,
-                stall_timeout_s=ii.stall_timeout_s,
-            )
-        )
+    def _reach(self) -> dict:
+        return dict(trainer_blobs=self._server_names)
 
     def _spawn_server(self) -> None:
         ii = self._init_info
         name = f"vllm_nixl_producer_{uuid.uuid4().hex[:12]}_rk{ii.rank}"
-        served = {
-            m.name: (dtype_name(m.dtype), tuple(m.shape))
-            for m in self._meta
-            if m.name in self._owned_names
-        }
-        units = {
-            m.name: u
-            for m, u in zip(self._meta, self._units)
-            if m.name in self._owned_names
-        }
         # The child has the rank's environment, so the same device index is
         # the same GPU there.
         device_index = (
@@ -419,12 +380,7 @@ class ShardedNIXLTrainerWeightTransferEngine(
             name=name,
             # every pull in flight may wait in the server for its unit
             pull_threads=max(1, len(self._pullers()) * ii.num_buffers),
-            served=served,
-            units=units,
-            arena_bytes=self._arena_bytes(),
-            bucket_bytes=ii.buffer_bytes,
-            stall_timeout_s=ii.stall_timeout_s,
-            workers_per_replica=ii.workers_per_replica,
+            **self._server_settings(),
         )
         self._server = _start_server()
         try:
@@ -434,9 +390,6 @@ class ShardedNIXLTrainerWeightTransferEngine(
         except BaseException:
             self.shutdown()
             raise
-
-    def _update_payload(self) -> dict:
-        return asdict(ShardedNIXLWeightTransferUpdateInfo(sync_idx=self._sync_idx))
 
     def _all_gather_server_names(self, world: int, rank: int) -> list[str]:
         names = super()._all_gather_server_names(world, rank)

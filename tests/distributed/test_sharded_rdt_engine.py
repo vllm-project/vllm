@@ -510,7 +510,7 @@ def test_shared_files_import_no_transport(name):
         source = f.read()
     assert not re.findall(r"\bray\b|rdt", source, re.IGNORECASE)
     tree = ast.parse(source)
-    imported = set()
+    imported: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             imported.update(alias.name for alias in node.names)
