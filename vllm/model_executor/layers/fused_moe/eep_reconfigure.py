@@ -67,13 +67,15 @@ def _make_eep_experts(
 
     experts = experts_cls(**experts_kwargs)
     mxfp4_backend = getattr(quant_method, "mxfp4_backend", None)
-    if mxfp4_backend is not None and hasattr(experts, "q_dtype_a"):
+    if mxfp4_backend is not None:
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            AiterMxfp4Experts,
             aiter_mxfp4_q_dtype_a,
         )
 
-        # The rebuilt experts run the same backend as the ones they replace.
-        experts.q_dtype_a = aiter_mxfp4_q_dtype_a(moe_config, mxfp4_backend)
+        if isinstance(experts, AiterMxfp4Experts):
+            # The rebuilt experts run the same backend as the ones they replace.
+            experts.q_dtype_a = aiter_mxfp4_q_dtype_a(moe_config, mxfp4_backend)
     return experts
 
 

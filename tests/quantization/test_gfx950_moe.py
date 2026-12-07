@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
+    kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
 
@@ -184,7 +185,8 @@ def test_mxfp4_dispatches_to_aiter(
     elif case == "separated-a4w4":
         config.use_mxfp4_w4a4_dsv4 = True
 
-    activation_key = kMxfp4Dynamic if case == "w4a4" else None
+    # Online `None` is an explicit BF16 request, so the fixed-MXFP8 case asks for it.
+    activation_key = {"w4a4": kMxfp4Dynamic, "fixed-mxfp8": kMxfp8Dynamic}.get(case)
     method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=activation_key)
     assert method.mxfp4_backend == Mxfp4MoeBackend[expected_backend]
     assert method.experts_cls is not None
