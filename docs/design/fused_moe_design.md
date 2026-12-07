@@ -324,7 +324,7 @@ The base `apply()` and `apply_monolithic()` implementations raise `NotImplemente
 
 2. **Quantization config construction** (`make_quant_config` / `make_*_moe_quant_config`): Builds a `FusedMoEQuantConfig` from the loaded weight parameters (scales, zero points, block shapes). This config describes the quantization scheme for each of the four tensors (a1, a2, w1, w2) and is passed to the kernel at construction time. Not used by the unquantized oracle.
 
-3. **Weight post-processing** (`convert_to_kernel_format` / `convert_to_*_moe_kernel_format`): Transforms weights into the layout expected by the selected backend after loading. For example, AITER and FlashInfer require specific weight permutations. The default is a no-op pass-through.
+3. **Weight post-processing** (`convert_to_kernel_format` / `convert_to_*_moe_kernel_format`): Transforms loaded weights into the selected backend's layout. For example, AITER and FlashInfer require specific weight permutations. In the FP8 path, `convert_to_fp8_moe_kernel_format()` calls the selected experts class's `prepare_fp8_weights()` hook when available and otherwise returns the tensors unchanged.
 
 4. **Kernel construction** (`make_kernel` / `make_*_moe_kernel`): Constructs the unified `FusedMoEKernel` facade by pairing the selected `FusedMoEExperts` subclass with the appropriate `FusedMoEPrepareAndFinalize` subclass. Both components must use the modular interface or both must use the monolithic interface. The resulting `FusedMoEKernel` is stored on `FusedMoEMethodBase.moe_kernel`.
 

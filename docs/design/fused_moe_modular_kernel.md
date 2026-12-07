@@ -61,14 +61,15 @@ FusedMoEKernel  (top-level wrapper)
 
 ### TopKWeightAndReduce
 
-The TopK Weight Application and Reduction components happen right after the Unpermute operation and before the All2All Combine. Note that the `FusedMoEExpertsModular` is responsible for the Unpermute and `FusedMoEPrepareAndFinalizeModular` is responsible for the All2All Combine. There is value in doing the TopK Weight Application and Reduction in the `FusedMoEExpertsModular`. But some implementations choose to do it `FusedMoEPrepareAndFinalizeModular`. In order to enable this flexibility, we have a TopKWeightAndReduce abstract class.
+Output-side top-k weighting and reduction can be fused into the experts or delegated to prepare/finalize. The `TopKWeightAndReduce` interface lets the experts describe what finalization still needs to do. The adapter combines the outputs for its own dispatch.
+
+For models that set `apply_router_weight_on_input=True`, the experts' `router_weight_application()` selects the pre-activation weighting stage. With `RouterWeightApplication.PREPARE` (the default), prepare applies the weights to the inputs. With `RouterWeightApplication.GEMM1`, prepare leaves the inputs unweighted and the experts apply the weights in the first GEMM. For example, [static INT8 `TritonExperts`](../../vllm/model_executor/layers/fused_moe/experts/triton_moe.py) applies them after GEMM1 bias and before activation. In both cases, GEMM2 and finalization skip weighting and perform any remaining reduction.
 
 Please find the implementations of TopKWeightAndReduce [here](../../vllm/model_executor/layers/fused_moe/topk_weight_and_reduce.py).
 
-`FusedMoEPrepareAndFinalizeModular::finalize()` method accepts a `TopKWeightAndReduce` argument that is invoked inside the method.
-The `FusedMoEKernelModularImpl` acts as a bridge between the `FusedMoEExpertsModular` and `FusedMoEPrepareAndFinalize` implementations to determine where the TopK Weight Application and Reduction happens.
+`FusedMoEKernelModularImpl` passes the experts' `TopKWeightAndReduce` choice to the adapter's `finalize()` or `finalize_async()` method.
 
-* `FusedMoEExpertsModular::finalize_weight_and_reduce_impl` method returns `TopKWeightAndReduceNoOP` if the `FusedMoEExpertsModular` implementation does the weight application and reduction itself.
+* `FusedMoEExpertsModular::finalize_weight_and_reduce_impl` returns `TopKWeightAndReduceNoOP` when the expert output is ready to combine without further weighting or top-k reduction.
 * `FusedMoEExpertsModular::finalize_weight_and_reduce_impl` method returns `TopKWeightAndReduceContiguous` / `TopKWeightAndReduceNaiveBatched` / `TopKWeightAndReduceDelegate` if the `FusedMoEExpertsModular` implementation needs the `FusedMoEPrepareAndFinalizeModular::finalize()` to do the weight application and reduction.
 
 ### FusedMoEPrepareAndFinalizeModular
@@ -126,7 +127,7 @@ It is sometimes efficient to perform TopK weight application and Reduction insid
 
 `FusedMoEKernel` is the top-level wrapper that composes a `FusedMoEPrepareAndFinalize` and a `FusedMoEExperts`. Based on whether both components are modular or monolithic, it creates either a `FusedMoEKernelModularImpl` or `FusedMoEKernelMonolithicImpl`.
 
-`FusedMoEKernelModularImpl` pseudocode/sketch:
+`FusedMoEKernelModularImpl` pseudocode with routine arguments omitted.
 
 ```py
 class FusedMoEKernel:
@@ -135,10 +136,12 @@ class FusedMoEKernel:
                  fused_experts: FusedMoEExperts):
         # Creates FusedMoEKernelModularImpl or FusedMoEKernelMonolithicImpl
         # based on the types of prepare_finalize and fused_experts.
-        if modular:
+        if both_modular:
             self.impl = FusedMoEKernelModularImpl(prepare_finalize, fused_experts)
-        else:
+        elif both_monolithic:
             self.impl = FusedMoEKernelMonolithicImpl(prepare_finalize, fused_experts)
+        else:
+            raise ValueError("Prepare/finalize and experts must use the same interface")
 
 class FusedMoEKernelModularImpl:
     def __init__(self,
@@ -147,9 +150,11 @@ class FusedMoEKernelModularImpl:
 
         self.prepare_finalize = prepare_finalize
         self.fused_experts = fused_experts
+        self.router_weight_application = fused_experts.router_weight_application()
 
-    def apply(self, hidden_states, w1, w2, topk_weights, topk_ids, ...):
-        # allocate final output
+    def apply(self, hidden_states, topk_weights, topk_ids,
+              apply_router_weight_on_input, ...):
+        # Allocate final output in the original token layout.
         output = hidden_states.new_empty(
             (
                 *hidden_states.shape[:-1],
@@ -157,27 +162,39 @@ class FusedMoEKernelModularImpl:
             )
         )
 
-        # quantize and dispatch inputs
-        a1q, *_ = self._prepare(hidden_states, ...)
-
-        # allocate expert workspaces and fused-expert output
-        workspace13, workspace2, fused_out, _ = self._allocate_buffers(...)
-
-        # execute fused_experts; apply writes into fused_out
-        deferred = self.fused_experts.apply(
-            output=fused_out,
-            hidden_states=a1q,
-            workspace13=workspace13,
-            workspace2=workspace2,
+        # Quantize when needed and dispatch. Keep the routing returned by prepare.
+        weight_in_prepare = (
+            apply_router_weight_on_input
+            and self.router_weight_application == RouterWeightApplication.PREPARE
+        )
+        a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
+            hidden_states, topk_weights, topk_ids,
+            apply_router_weight_on_input=weight_in_prepare,
             ...,
         )
 
-        # return early if finalization was deferred to a fused consumer
-        if deferred is not None:
-            return deferred
+        # Allocate workspaces and run the experts on the prepared inputs.
+        fused_out = self._fused_experts(
+            a1q=a1q,
+            a1q_scale=a1q_scale,
+            expert_tokens_meta=expert_tokens_meta,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            ...,
+        )
 
-        # apply top-k weights, reduce, and combine into output
-        return self._finalize(output, fused_out, ...)
+        # Hand off deferred output when the adapter allows it.
+        if isinstance(fused_out, UnfinalizedMoEOutput):
+            if not self.prepare_finalize.supports_deferred_moe_finalize():
+                raise RuntimeError("Adapter cannot pass through deferred MoE output")
+            return fused_out
+
+        # Finish any remaining top-k aggregation and combine into output.
+        return self._finalize(
+            output, fused_out, hidden_states, topk_weights, topk_ids,
+            apply_router_weight_on_input, ...,
+        )
 ```
 
 ## How-To
@@ -215,9 +232,9 @@ This section describes the significance of the various functions exposed by the 
 
 `FusedMoEPrepareAndFinalizeModular::topk_indices_dtype()`: Data type of the TopK ids. Some All2All kernels have strict requirements pertaining to the data type of the TopK ids. This requirement is passed on to the `FusedMoe::select_experts` function so it could be respected. If there are no strict requirements return None.
 
-`FusedMoEPrepareAndFinalizeModular::max_num_tokens_per_rank()`: This is the maximum number of tokens that would be submitted to the All2All Dispatch at once.
+`FusedMoEPrepareAndFinalizeModular::max_num_tokens_per_rank()` gives the configured per-rank dispatch limit. The kernel builder requires a concrete value for `BatchedExperts` and forwards it as `max_num_tokens` to the experts constructor.
 
-`FusedMoEPrepareAndFinalizeModular::num_dispatchers()`: Total number of dispatching units. This value determines the size of the Dispatch output. The Dispatch output is of shape (num_local_experts, max_num_tokens, K). Here max_num_tokens = num_dispatchers() * max_num_tokens_per_rank().
+`FusedMoEPrepareAndFinalizeModular::num_dispatchers()` gives the dispatch count used for capacity planning. For a batched adapter, `num_dispatchers() * max_num_tokens_per_rank()` is a common bound on the number of rows per expert. The runtime tensor has shape `(num_local_experts, capacity, K)`. An adapter can return a smaller capacity, as `BatchedPrepareAndFinalize` does for small batches. Use `expert_num_tokens` to determine how many rows are valid for each expert.
 
 We suggest picking an already existing `FusedMoEPrepareAndFinalizeModular` implementation that matches your All2All implementation closely and using it as a reference.
 

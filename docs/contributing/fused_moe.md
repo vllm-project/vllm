@@ -8,8 +8,8 @@ Start with the [Fused MoE design](../design/fused_moe_design.md) for component o
 
 | Change | Main implementation | Production integration |
 | ------ | ------------------- | ---------------------- |
-| New experts compute kernel | `FusedMoEExpertsModular` or `FusedMoEExpertsMonolithic` under `fused_moe/experts/` | Add candidates and any weight conversion to the relevant quantization-family oracle. |
-| New dispatch/combine backend | All2All manager and prepare/finalize adapter | Connect backend configuration, communicator construction, activation-format selection, and the prepare/finalize factory. |
+| New experts compute kernel | `FusedMoEExpertsModular` or `FusedMoEExpertsMonolithic` under `fused_moe/experts/` | Connect the experts to the relevant oracle and provide any backend-specific weight preparation. |
+| New dispatch/combine backend | Prepare/finalize adapter under `fused_moe/prepare_finalize/` and an All2All manager | Connect backend configuration, communicator construction, activation-format selection, and the prepare/finalize factory. |
 | New MoE quantization method | `FusedMoEMethodBase` subclass under `quantization/` | Return it from the quantization config for `RoutedExperts`; implement weight loading, post-processing, and execution. |
 | New selection policy or quantization-family oracle | Module under `fused_moe/oracle/` | Connect the quantization method to selection, conversion, quantization-config construction, and kernel assembly. |
 
@@ -29,7 +29,7 @@ Add the adapter under [`fused_moe/experts/`](../../vllm/model_executor/layers/fu
 
 For the optional [monolithic precomputed-routing path](../design/fused_moe_design.md#monolithic-kernels-with-precomputed-routing), implement `apply_precomputed_routing()` on the experts and `prepare_routed()` on prepare/finalize; both must opt in through `supports_precomputed_routing()`. Preserve `topk_ids == -1` for padding rows and test the DP-padding path. `RoutedExperts` calls this kernel interface directly, bypassing the quant method's usual execution entry point.
 
-For modular experts, specify the two scratch-buffer shapes and output shape. Override `workspace_dtype()` if the default activation dtype is unsuitable. Choose the top-k weight/reduction implementation according to whether the experts or finalization perform that work; do not apply router weights a second time when they were already applied to the input.
+For modular experts, specify the two scratch-buffer shapes and output shape. Override `workspace_dtype()` if the default activation dtype is unsuitable. Choose the top-k weight/reduction implementation according to whether the experts or finalization perform that work. If the model requests input-side weighting, `router_weight_application()` selects `PREPARE` (the default) or `GEMM1`. Once weights have been applied, GEMM2 and finalization must skip weighting while still performing any remaining reduction. See the [top-k weighting contract](../design/fused_moe_modular_kernel.md#topkweightandreduce).
 
 Use an existing adapter with the same layout and quantization scheme as a reference. For example, [`TritonExperts`](../../vllm/model_executor/layers/fused_moe/experts/triton_moe.py) demonstrates a modular adapter and extending the shared support checker.
 
@@ -48,7 +48,7 @@ The inherited `is_supported_config()` combines these predicates with checks for 
 
 In particular:
 
-- Declare `PaddedStandard` only if inactive rows marked by `topk_ids == -1` cannot affect valid results. Such rows may contain uninitialized data. A padding-aware experts implementation can also accept `Standard`, but the reverse is not true.
+- Declare `PaddedStandard` only if the experts implementation ignores padding rows completely. Padding rows have `-1` in every top-k ID slot and may contain uninitialized data. A `PaddedStandard` experts implementation can also accept `Standard` input.
 - For `BatchedExperts`, consume the valid-token metadata rather than treating the entire per-expert capacity as valid. The common kernel builder supplies `max_num_tokens` and `num_dispatchers` to the constructor.
 - Set `expects_unquantized_inputs` when input quantization belongs inside the experts. Pair it only with prepare/finalize implementations that support `defer_input_quant=True`.
 - If the executed activation quantization differs from the requested scheme, implement `executed_activation_key()` consistently with the kernel and weight-conversion path. This lets the shared checker enforce strict quantization-scheme selection.
@@ -56,11 +56,11 @@ In particular:
 
 ### 3. Make the experts selectable
 
-Extend the oracle for each supported quantization family, following [Extend or add an oracle](#extend-or-add-an-oracle). For an FP8 implementation, the integration points are in [`oracle/fp8.py`](../../vllm/model_executor/layers/fused_moe/oracle/fp8.py):
+Extend the oracle for each supported quantization family, following [Extend or add an oracle](#extend-or-add-an-oracle). For an in-tree FP8 implementation, start with [`oracle/fp8.py`](../../vllm/model_executor/layers/fused_moe/oracle/fp8.py).
 
 1. Add the class to `backend_to_kernel_cls()` for the appropriate backend enum. Introduce an enum member only if it represents a distinct backend choice.
 2. Update automatic-selection priority and explicit backend mapping where applicable. A class that is never reached by either path will not be used.
-3. Add the required weight/scale conversion to `convert_to_fp8_moe_kernel_format()` and any backend-specific settings to quantization-config construction. A new kernel may require different packing even when the checkpoint scheme is unchanged.
+3. Implement `prepare_fp8_weights()` on the experts class when it requires weight or scale conversion. `convert_to_fp8_moe_kernel_format()` calls that hook on the selected class and passes the tensors through when the hook is absent. See [`DeepGemmExperts.prepare_fp8_weights()`](../../vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py) for an example. Put any backend-specific runtime settings in quantization-config construction.
 4. Pass any nonstandard constructor arguments through kernel assembly. The common `make_moe_kernel()` helper accepts `experts_kwargs` and `prepare_finalize_kwargs`.
 
 Keep model weights owned by `RoutedExperts`. If the adapter needs additional post-load preparation or retained constants, implement its `process_weights_after_loading()`/`kept_constants` contract and ensure the calling quantization method invokes the corresponding initialization hooks.
@@ -87,7 +87,7 @@ Add the adapter under [`fused_moe/prepare_finalize/`](../../vllm/model_executor/
 
 - `activation_format` is a property describing the output of preparation.
 - `topk_indices_dtype()` declares a routing-ID dtype requirement, or returns `None`.
-- `max_num_tokens_per_rank()` and `num_dispatchers()` describe dispatch capacity; return `None` for the maximum if there is no fixed token limit.
+- `max_num_tokens_per_rank()` and `num_dispatchers()` describe dispatch capacity. Return a concrete per-rank bound for `BatchedExperts` so the kernel builder can construct the experts. Other layouts can return `None` when no bound is needed. The runtime buffer can be smaller than the allocation bound, with token metadata identifying valid rows.
 - `output_is_reduced()` describes cross-rank reduction ownership, not just top-k reduction within a token.
 
 Honor the input-quantization ownership contract. Preserve or return the routing IDs, weights, and token metadata needed by the experts and combine operation. Account for local/global expert IDs and routing tables when expert placement is not contiguous.
@@ -175,7 +175,8 @@ For the FP8 example, the relevant symbols in [`oracle/fp8.py`](../../vllm/model_
 
 - Map each backend to an ordered list of candidate experts classes, including layout-specific variants where needed.
 - Include a new backend in automatic priority only on the configurations where it should be considered. Compatibility checks belong in the experts support predicates; priority expresses preference among supported choices.
-- If exposing a new `--moe-backend` value, update `MoEBackend` in [`vllm/config/kernel.py`](../../vllm/config/kernel.py) and the relevant oracle mapping. A new enum member alone does not create a valid public option. A new implementation behind an existing choice may not need a new public value.
+- For a new in-tree `--moe-backend` value, extend `InTreeMoEBackend` in [`vllm/config/kernel.py`](../../vllm/config/kernel.py) and the relevant oracle mapping. A new implementation behind an existing choice can reuse that backend name.
+- For an out-of-tree FP8 backend, expose the name and experts class through [`Platform.get_moe_backends()`](../../vllm/platforms/interface.py). Use a name distinct from the in-tree options. With `auto`, the FP8 oracle tries the platform registrations in order before falling back to in-tree selection. An explicit platform backend also goes through the compatibility checks.
 - Preserve existing environment-variable precedence, layout remapping, and quantization-fallback policy. Explicit selection must still be checked against the deployment configuration.
 
 ### 3. Reuse probing and assembly helpers

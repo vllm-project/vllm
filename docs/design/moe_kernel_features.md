@@ -14,7 +14,7 @@ The quantization types describe example MoE schemes each adapter can serve. The 
 
 Async prepare/finalize can enable Dual Batch Overlap (DBO) and shared-expert overlap during combine, subject to the deployment configuration. The synchronous AllGather/ReduceScatter adapter also supports DBO on ROCm.
 
-Some models, such as Llama 4, apply router weights to expert inputs. In the communication table, `Y` means the adapter can apply the weights for top-1 routing. The paired experts must honor that choice when computing or combining outputs.
+Some models, such as Llama 4, apply router weights before the expert activation. In the communication table, `Y` means the adapter can apply the weights during prepare for top-1 routing. Experts can also request input-side weighting in GEMM1. See the [top-k weighting contract](./fused_moe_modular_kernel.md#topkweightandreduce).
 
 Select a communication backend with `--all2all-backend` or `ParallelConfig.all2all_backend`. The [deployment guide](../serving/expert_parallel_deployment.md#backend-selection-guide) describes how `auto` resolves the choice. The removed `naive` and `pplx` options resolve to `allgather_reducescatter`. `flashinfer_all2allv` is a deprecated alias for `flashinfer_nvlink_two_sided`.
 
