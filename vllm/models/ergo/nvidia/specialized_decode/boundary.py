@@ -380,20 +380,31 @@ class _ErgoBoundaryKernel:
         multicast into the routed mailbox at `stage`;
         waits for every peer of the cluster."""
         values = cute.make_rmem_tensor(cute.make_layout((TOP_K, VEC_BF16)), Float32)
+        scales = cute.make_rmem_tensor(cute.make_layout((TOP_K, VEC_BF16)), Float32)
+        rows = cute.make_rmem_tensor(cute.make_layout((TOP_K,)), Int32)
         slots = cute.make_rmem_tensor(cute.make_layout((TOP_K,)), Int32)
+        route_weights = cute.make_rmem_tensor(cute.make_layout((TOP_K,)), Float32)
         cute.arch.cluster_wait()
+        # Every load is issued before the first exchange: the routes' indices,
+        # then their rows, norm scales and weights.
         for k in cutlass.range_constexpr(TOP_K):
             route = Int64(token) * TOP_K + k
-            row = permuted_idx[route]
-            slot = topk_ids[route] - local_offset
-            if row < 0 or Uint32(slot) >= Uint32(num_local):
+            rows[k] = permuted_idx[route]
+            slots[k] = topk_ids[route] - local_offset
+            route_weights[k] = topk_weights[route]
+        for k in cutlass.range_constexpr(TOP_K):
+            slot = slots[k]
+            if rows[k] < 0 or Uint32(slot) >= Uint32(num_local):
                 slot = Int32(-1)
             slots[k] = slot
             values[k, None].fill(0.0)
+            scales[k, None].fill(0.0)
             if slot >= 0:
                 values[k, None].store(
-                    load_bf16x8_as_f32(routes, Int64(row) * H + column)
+                    load_bf16x8_as_f32(routes, Int64(rows[k]) * H + column)
                 )
+                scales[k, None].store(load_f32x8(norm_scale, Int64(slot) * H + column))
+        for k in cutlass.range_constexpr(TOP_K):
             x = values[k, None].load()
             square = (x * x).reduce(cute.ReductionOp.ADD, 0.0, 0)
             for offset in (16, 8, 4, 2, 1):
@@ -414,12 +425,10 @@ class _ErgoBoundaryKernel:
                 total = total + cute.arch.load(
                     (squares + (k * NSLOT + s)).llvm_ptr, Float32
                 )
-            slot = slots[k]
-            if slot >= 0:
-                weight = load_f32x8(norm_scale, Int64(slot) * H + column)
+            if slots[k] >= 0:
                 y = values[k, None].load() * cute.math.rsqrt(total * INV_H + eps)
-                y = (y * weight).to(BFloat16).to(Float32)
-                acc.store(acc.load() + y * topk_weights[Int64(token) * TOP_K + k])
+                y = (y * scales[k, None].load()).to(BFloat16).to(Float32)
+                acc.store(acc.load() + y * route_weights[k])
         element = (
             (Int64(stage) * self.tp + self.rank) * self.capacity + Int64(token)
         ) * H + column
