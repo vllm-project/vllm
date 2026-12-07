@@ -678,6 +678,7 @@ class EngineArgs:
     mm_processor_device: MMProcessorDevice = "auto"
     mm_ipc_gpu_memory_gb: float = MultiModalConfig.mm_ipc_gpu_memory_gb
     mm_device_do_normalize: bool | None = MultiModalConfig.mm_device_do_normalize
+    mm_device_do_resize: bool = MultiModalConfig.mm_device_do_resize
     # LoRA fields
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
@@ -1615,6 +1616,9 @@ class EngineArgs:
                 "default": None,
             },
         )
+        multimodal_group.add_argument(
+            "--mm-device-do-resize", **multimodal_kwargs["mm_device_do_resize"]
+        )
 
         # LoRA related configs
         lora_kwargs = get_kwargs(LoRAConfig)
@@ -2115,6 +2119,7 @@ class EngineArgs:
             mm_tensor_ipc=self.mm_tensor_ipc,
             mm_ipc_gpu_memory_gb=self.mm_ipc_gpu_memory_gb,
             mm_device_do_normalize=self.mm_device_do_normalize,
+            mm_device_do_resize=self.mm_device_do_resize,
             mm_processor_device=self.mm_processor_device,
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,

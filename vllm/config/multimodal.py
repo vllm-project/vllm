@@ -385,6 +385,10 @@ class MultiModalConfig:
     Move the do_normalize computation in the mm preprocessing to before the ViT, 
     and let the device do it, so that CPU computation can be saved.
     """
+    mm_device_do_resize: bool = False
+    """Resize images on the device instead of the CPU. The API server sends the
+    decoded `uint8` pixels at their source resolution. Requires
+    `mm_device_do_normalize`."""
     mm_processor_cache_gb: float = Field(default=4, ge=0)
     """The size (in GiB) of the multi-modal processor cache, which is used to
     avoid re-processing past multi-modal inputs.

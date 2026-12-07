@@ -482,6 +482,7 @@ class ModelConfig:
     mm_tensor_ipc: InitVar[MMTensorIPC] = None
     mm_ipc_gpu_memory_gb: InitVar[float | None] = None
     mm_device_do_normalize: InitVar[bool | None] = None
+    mm_device_do_resize: InitVar[bool | None] = None
     mm_processor_device: InitVar[MMProcessorDevice | None] = None
 
     def compile_factors(self) -> CompileFactors:
@@ -628,6 +629,7 @@ class ModelConfig:
         mm_tensor_ipc: MMTensorIPC,
         mm_ipc_gpu_memory_gb: float | None,
         mm_device_do_normalize: bool | None,
+        mm_device_do_resize: bool | None,
         mm_processor_device: MMProcessorDevice | None,
     ) -> None:
         # Keep set served_model_name before maybe_model_redirect(self.model)
@@ -946,6 +948,7 @@ class ModelConfig:
                 mm_device_do_normalize=self._resolve_mm_device_do_normalize(
                     mm_device_do_normalize
                 ),
+                mm_device_do_resize=mm_device_do_resize,
             )
 
             mm_config_kwargs = {
@@ -966,6 +969,17 @@ class ModelConfig:
                     f"supported by {self._model_info.architecture} "
                     f"(supported methods: {supported_pruning})."
                 )
+
+            if self.multimodal_config.mm_device_do_resize:
+                if not self._model_info.supports_mm_device_do_resize:
+                    raise ValueError(
+                        f"{self._model_info.architecture} does not support "
+                        "mm_device_do_resize."
+                    )
+                if not self.multimodal_config.mm_device_do_normalize:
+                    raise ValueError(
+                        "mm_device_do_resize requires mm_device_do_normalize."
+                    )
 
             if (
                 self.renderer_num_workers > 1

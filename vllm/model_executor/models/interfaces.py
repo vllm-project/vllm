@@ -242,6 +242,12 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     `multimodal_config.mm_device_do_normalize`.
     """
 
+    supports_mm_device_do_resize: ClassVar[bool] = False
+    """
+    A flag that indicates whether this model supports
+    `multimodal_config.mm_device_do_resize`.
+    """
+
     supports_tower_connector_lora: ClassVar[bool] = False
     """
     A flag that indicates whether this model supports

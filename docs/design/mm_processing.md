@@ -128,6 +128,10 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 - **float32 compute for free** — arithmetic runs in fp32 inside the kernel regardless of I/O dtypes. Accuracy matches fp32, with no extra bandwidth: intermediates stay in registers, and no global fp32 tensor is materialised.
 - **Preallocated output with batch-dim padding** — callers can pass a larger buffer; only the leading `N` rows are written, so buffers are reusable across calls.
 
+#### Resizing on the Device (`mm_device_do_resize`)
+
+`--mm-device-do-resize` moves image resizing and patchifying to the GPU for Qwen2.5-VL. The API server computes the patch grid from the image size, so the prompt is unchanged, and sends the decoded `uint8` pixels at their source resolution. The model resizes them with torchvision (bicubic, antialiased) before `FusedMMInputNorm`. It requires `mm_device_do_normalize`. Videos are still resized on the CPU.
+
 #### Resizing on the Device (Nemotron VL)
 
 With `mm_device_do_normalize`, most models still resize images and video frames on the CPU, in `uint8`. Nemotron VL models (`NemotronH_Nano_VL_V2` and the Nemotron Omni architectures above) can resize them on the GPU instead, with [CV-CUDA](https://github.com/CVCUDA/CV-CUDA). This is opt-in and needs CV-CUDA, which the `cvcuda` extra installs (`cvcuda-cu13`, or `cvcuda-cu12` for vLLM built with CUDA 12):

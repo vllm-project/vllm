@@ -85,3 +85,14 @@ def test_ppl(
         },
         mm_processor_kwargs=_pixel_factor(factor),
     )
+
+
+def test_ppl_mm_device_do_resize(hf_runner, vllm_runner):
+    model_info, factor, _ = MODELS[1]
+    vqa_ppl_test(
+        hf_runner,
+        vllm_runner,
+        model_info,
+        vllm_extra_kwargs={"mm_device_do_resize": True},
+        mm_processor_kwargs=_pixel_factor(factor),
+    )

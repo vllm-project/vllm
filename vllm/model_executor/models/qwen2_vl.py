@@ -34,6 +34,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 from einops import rearrange
+from PIL import Image
+from torchvision.transforms.v2 import functional as tvF
 from transformers import BatchFeature
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor, Qwen2VLProcessor
 from transformers.models.qwen2_vl.configuration_qwen2_vl import (
@@ -755,6 +757,38 @@ class Qwen2VisionTransformer(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
+def resize_and_patchify(
+    images: Sequence[torch.Tensor] | torch.Tensor,
+    image_grid_thw: torch.Tensor,
+    patch_size: int,
+    merge_size: int,
+    temporal_patch_size: int,
+) -> torch.Tensor:
+    patches = []
+    for image, (_, grid_h, grid_w) in zip(images, image_grid_thw.tolist()):
+        pixels = tvF.resize(
+            image.permute(2, 0, 1),
+            [grid_h * patch_size, grid_w * patch_size],
+            interpolation=tvF.InterpolationMode.BICUBIC,
+            antialias=True,
+        )
+        pixels = pixels.reshape(
+            pixels.shape[0],
+            grid_h // merge_size,
+            merge_size,
+            patch_size,
+            grid_w // merge_size,
+            merge_size,
+            patch_size,
+        ).permute(1, 4, 2, 5, 0, 3, 6)
+        patches.append(
+            pixels.unsqueeze(5)
+            .expand(-1, -1, -1, -1, -1, temporal_patch_size, -1, -1)
+            .reshape(grid_h * grid_w, -1)
+        )
+    return torch.cat(patches)
+
+
 def _create_qwen2vl_field_factory(
     spatial_merge_size: int,
 ) -> Callable[
@@ -778,6 +812,7 @@ def _create_qwen2vl_field_factory(
             pixel_values=MultiModalFieldConfig.flat_from_sizes(
                 "image", image_pixel_grid_sizes
             ),
+            pixel_values_raw=MultiModalFieldConfig.batched("image"),
             image_embeds=MultiModalFieldConfig.flat_from_sizes(
                 "image", image_embed_grid_sizes
             ),
@@ -1317,6 +1352,44 @@ class Qwen2VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessingInfo])
             )
             for modality in ("image", "video")
         ]
+
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        images = hf_data.get("images")
+        if not (
+            self.info.ctx.get_mm_config().mm_device_do_resize
+            and isinstance(images, list)
+            and all(isinstance(image, Image.Image) for image in images)
+        ):
+            return super()._call_hf_processor(hf_data, hf_kwargs)
+
+        hf_data = {k: v for k, v in hf_data.items() if k != "images"}
+        processed = (
+            super()._call_hf_processor(hf_data, hf_kwargs)
+            if hf_data
+            else BatchFeature()
+        )
+        image_processor = self.info.get_image_processor(**hf_kwargs)
+        patch_size = image_processor.patch_size
+        image_grid_thw = []
+        for image in images:
+            size, _ = self.info._get_vision_info(
+                image_width=image.width,
+                image_height=image.height,
+                image_processor=image_processor,
+                mm_kwargs=hf_kwargs,
+            )
+            image_grid_thw.append(
+                [1, size.height // patch_size, size.width // patch_size]
+            )
+        processed["pixel_values_raw"] = [
+            torch.from_numpy(np.array(image.convert("RGB"))) for image in images
+        ]
+        processed["image_grid_thw"] = torch.tensor(image_grid_thw)
+        return processed
 
     def _get_mm_fields_config(
         self,
