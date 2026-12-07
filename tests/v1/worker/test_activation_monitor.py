@@ -355,7 +355,7 @@ def test_probe_rejects_unknown_normalization(tmp_path):
         )
 
 
-# `{}` is the reference format's default for linear probes.
+# `{}` also means no normalization.
 @pytest.mark.parametrize("normalization", [None, {}, {"type": "none"}])
 def test_linear_probe_accepts_no_normalization(tmp_path, normalization):
     config = _write_probe(

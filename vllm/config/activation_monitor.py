@@ -35,9 +35,8 @@ class ProbeModelIdentity(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
 
 
 class RMSNormalization(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
-    """`rms_norm` normalization. Like the probe format's reference loader,
-    require the training-time dtypes rather than guess them: a wrong guess
-    silently shifts scores."""
+    """`rms_norm` normalization. The training-time dtypes are required, not
+    guessed: a wrong guess silently shifts scores."""
 
     epsilon: Annotated[float, msgspec.Meta(gt=0)]
     input_dtype: ProbeDtype
@@ -57,7 +56,7 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True):  # type: ignore[call
     hidden_size: int | None = None
     feature_size: int | None = None
     compute_dtype: ProbeDtype = "float32"
-    # A dict as in the reference format, where `{}` also means none.
+    # A dict, not a union tagged on `type`, since `{}` also means none.
     normalization: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
