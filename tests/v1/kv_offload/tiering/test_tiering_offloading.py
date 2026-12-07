@@ -3440,6 +3440,7 @@ class TestTieringOffloadingManagerWithFsTier:
                 data_parallel_rank_local=None,
                 is_parallelism_agnostic=True,
             ),
+            kv_cache_layout="LBNHC",
         )
         return FileSystemTierManager(
             offloading_spec=offloading_spec,
