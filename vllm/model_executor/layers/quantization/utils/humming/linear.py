@@ -51,7 +51,8 @@ def restore_source_parameters(layer: torch.nn.Module) -> None:
     record = layer.__dict__.get("_humming_params", {})
     source = {n: ref and ref() for n, (ref, _) in record.items()}
     if not record or any(
-        p is not None and params.get(n) is not p for n, p in source.items()
+        ref is not None and (source[n] is None or params.get(n) is not source[n])
+        for n, (ref, _) in record.items()
     ):
         # first run, or the parameters were recreated (layerwise reload)
         layer._humming_params = {
@@ -62,15 +63,14 @@ def restore_source_parameters(layer: torch.nn.Module) -> None:
         return
     kept = {id(p) for p in source.values()}
     # merged with those still set aside, in case the last rerun failed
-    created = layer._humming_created | {
+    layer._humming_created |= {
         n: p for n, p in params.items() if p is not None and id(p) not in kept
     }
-    for n, p in [*created.items(), *source.items()]:
+    for n, p in source.items():
         if p is not None:
             for k in _FLAGS:
                 p.__dict__.pop(k, None)
-            p.__dict__.update(record[n][1] if p is source.get(n) else {})
-    layer._humming_created = created
+            p.__dict__.update(record[n][1])
     params.clear()
     params.update(source)
 
@@ -87,7 +87,7 @@ def replace_layer_parameters(
     params = layer._parameters
     created = layer.__dict__.get("_humming_created", {})
     for name in tensors:
-        if name not in params and name in created:
+        if params.get(name) is None and name in created:
             params[name] = created[name]  # a rerun keeps its object and address
     replaced = {id(p) for name in tensors if (p := params.get(name)) is not None}
     leftovers = {
@@ -130,8 +130,12 @@ def replace_layer_parameters(
         retire_parameter(layer, name)
     for name, tensor in tensors.items():
         if (p := params.get(name)) is not None and p is created.get(name):
-            # a later step may grow it again: write into its whole storage
-            tensor = p.data = _in_own_storage(p, tensor, whole_storage=True)
+            # a later step may grow it again: write into its whole storage,
+            # contiguous if its strided layout does not fit there
+            for t in (tensor, tensor.contiguous()):
+                if (view := _in_own_storage(p, t, whole_storage=True)) is not t:
+                    tensor = p.data = view
+                    break
         set_kernel_parameter(layer, name, tensor)
 
 

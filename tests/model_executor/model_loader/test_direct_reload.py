@@ -50,6 +50,7 @@ from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import (
     kernel_parameters,
+    move_parameter,
     replace_parameter,
     retire_parameter,
 )
@@ -156,15 +157,16 @@ def _pad(layer):  # (f): kernel layout larger than the checkpoint's
 def _humming_like(layer):  # (h): converts by name, renames and retires
     restore_source_parameters(layer)
     src = kernel_parameters(layer)  # checkpoint names, live only
-    scale = src["weight_scale_inv"] * src["weight_scale_2"]
+    scale = src["scale_inv"] * src["weight_scale_2"]
     tensors = {
         "weight": (src["weight"] * scale).to(torch.bfloat16),
-        "weight_scale": src["weight_scale_inv"].data,  # aliases the loaded scale
-        "input_scale": scale / 448,  # created here
+        "weight_scale": src["scale_inv"].data,  # aliases the loaded scale
+        "input_scale": (scale / 448).repeat(6)[::2],  # created here, strided
     }
     replace_layer_parameters(layer, tensors, list(layer._parameters))
     # a later step grows a tensor the first one created
-    grown = kernel_parameters(layer)["input_scale"].repeat(4)
+    input_scale = kernel_parameters(layer)["input_scale"]
+    grown = torch.cat([input_scale, input_scale[:1]])
     replace_layer_parameters(layer, {"input_scale": grown}, ["input_scale"])
 
 
@@ -223,6 +225,8 @@ class _ToyModel(torch.nn.Module):
             param = torch.nn.Parameter(torch.empty(shape, dtype=dtype), False)
             parent.register_parameter(local, param)
         quantize_on_load(self.online, "weight", _quantize_int8, "weight_scale")
+        # (h): a runtime name set at creation, as compressed-tensors does
+        move_parameter(self.rename, "weight_scale_inv", "scale_inv")
 
     def load_weights(self, weights):
         params = dict(self.named_parameters())

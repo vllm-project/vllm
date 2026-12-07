@@ -157,7 +157,7 @@ class HummingInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
         name_map = {"weight": weight_name, "weight_scale": weight_scale_name}
         quant_config = {"quant_method": "humming", "dtype": "int8"}
         weight = getattr(layer, weight_name)
-        weight.data = weight.data + 128
+        weight.data.add_(128)  # in place: a rerun keeps its address
 
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         self.layer_config = prepare_humming_linear_layer_config(layer, quant_config)
