@@ -163,7 +163,7 @@ steps:
   agent_tags:
     label: production
     gpu: 1+
-    mem: 16+
+    mem: 24+
   automatic_shard: true
   _raw_old_commands:
   - pytest -v -s tests/v1/e2e/general/test_kv_sharing_fast_prefill.py
