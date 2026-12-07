@@ -71,7 +71,7 @@ def test_hisparse_core_backend_takes_any_layout_and_nvfp4():
     block-outermost layout matters. NVFP4 K and V are one 288-byte row per token
     (nvfp4_rows.py), so it is supported."""
     assert not SdsaAttentionBackend.supports_hisparse()
-    assert SdsaAttentionBackend.supported_kv_cache_layouts() == (KVCacheLayout.LBHNC,)
+    assert SdsaAttentionBackend.supported_kv_cache_layouts() == (KVCacheLayout.BLHNC,)
     assert "nvfp4" in SdsaAttentionBackend.supported_kv_cache_dtypes
 
     assert SdsaHiSparseAttentionBackend.supports_hisparse()
@@ -81,18 +81,17 @@ def test_hisparse_core_backend_takes_any_layout_and_nvfp4():
     )
 
 
-def test_hisparse_connector_layout_is_a_candidate_only_for_the_hisparse_core():
-    """HiSparse's connector asks for BLNHC (non-MLA); the plain core would
-    veto it, since it supports LBHNC only."""
+def test_hisparse_connector_layout_is_supported_by_the_sdsa_backends():
+    """HiSparse's connector asks for BLHNC, the layout every SDSA backend declares,
+    so the resolver accepts it with the plain core and with the HiSparse core."""
     plain = get_supported_kv_cache_layouts([SdsaAttentionBackend, SdsaIndexerBackend])
     hisparse = get_supported_kv_cache_layouts(
         [SdsaHiSparseAttentionBackend, SdsaIndexerBackend]
     )
-    assert KVCacheLayout.BLNHC not in plain
-    assert KVCacheLayout.BLNHC in hisparse
-    assert all(
-        layout.is_block_outermost for layout in hisparse if layout.name == "BLNHC"
-    )
+    assert KVCacheLayout.BLHNC in plain
+    assert KVCacheLayout.BLHNC in hisparse
+    assert KVCacheLayout.BLNHC not in hisparse
+    assert KVCacheLayout.BLHNC.is_block_outermost
 
 
 @pytest.mark.parametrize("fp8", [True, False])
@@ -177,7 +176,7 @@ def test_hisparse_groups_sdsa_cores_indexers_and_gdp(fp8):
     resident = [g for g in groups if issubclass(g.manager_cls, HiSparseDeviceManager)]
     hot = [g for g in groups if issubclass(g.manager_cls, HiSparseHotManager)]
     derived = {
-        name.removesuffix(".hisparse_resident")
+        name.removesuffix(".hisparse_device")
         for g in resident
         for name in g.layer_names
     }
