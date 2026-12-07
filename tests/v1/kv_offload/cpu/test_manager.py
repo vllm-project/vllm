@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     LoadStoreSpec,
     LookupResult,
     Medium,
@@ -16,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -26,6 +28,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
 def make_req_context(
@@ -172,6 +175,54 @@ def test_cpu_stored_event_carries_request_context():
     assert event.req_context is req_context
 
 
+def test_on_step_end_reports_the_stored_events_and_stats():
+    manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    req_context = make_req_context("writer")
+    keys = to_keys([1])
+    manager.prepare_store(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            [CompletedTransfer(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)]
+        )
+    )
+
+    assert manager.lookup(keys[0], req_context) == LookupResult.HIT
+    [event] = result.events
+    assert event.keys == keys
+    assert not event.removed
+    assert result.stats is not None
+    assert not result.pending
+    assert manager.on_step_end(StepEndContext()).events == []
+
+
+def test_on_step_end_completes_loads_and_failed_stores():
+    manager = make_cpu_manager(num_chunks=4)
+    loaded, failed = to_keys([1]), to_keys([2])
+    manager.prepare_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_load(loaded, _EMPTY_REQ_CTX)
+    manager.prepare_store(failed, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    check_split_usage_stats(manager, write=0.25, read=0.25, total=0.5)
+
+    manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(loaded, _EMPTY_REQ_CTX, trigger=None),
+                CompletedTransfer(
+                    failed,
+                    _EMPTY_REQ_CTX,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=False,
+                ),
+            ]
+        )
+    )
+
+    check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
+    assert manager.lookup(failed[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+
+
 def test_cpu_eviction_removed_precedes_stored():
     """An eviction is announced before the store that reuses its capacity."""
     manager = make_cpu_manager(num_chunks=2, enable_events=True)
@@ -252,6 +303,21 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
 
     # chunk 2 must still be present in the cache
     assert manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
+
+
+def test_commit_hits_refuses_a_missing_key_and_reports_host():
+    """The CPU manager reserves nothing: it refuses a set with a missing key
+    and reports every committed key as a host hit."""
+    manager = make_cpu_manager()
+    stored, missing = to_keys([1, 2])
+    manager.prepare_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+    assert manager.commit_hits([stored], _EMPTY_REQ_CTX) == {
+        stored: CacheHitSource.HOST
+    }
+    assert manager.commit_hits([stored, missing], _EMPTY_REQ_CTX) is None
+    assert manager.commit_hits([], _EMPTY_REQ_CTX) is None
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():
@@ -874,7 +940,7 @@ def test_lru_batch_eviction_failure_is_atomic():
     assert [key for key, _ in evicted] == [keys[0]]
 
 
-def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
+def test_lru_repeated_pin_cycles_keep_one_index_entry():
     manager = make_cpu_manager(num_chunks=1, cache_policy="lru")
     policy = manager._policy
     assert isinstance(policy, LRUCachePolicy)
@@ -889,7 +955,7 @@ def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
         manager.prepare_load([key], _EMPTY_REQ_CTX)
         manager.complete_load([key], _EMPTY_REQ_CTX)
 
-    assert len(policy._heap) < 64
+    assert len(list(policy._iter_evictable())) == 1
     evicted = policy.evict(1, set())
     assert evicted is not None
     assert [evicted_key for evicted_key, _ in evicted] == [key]
@@ -1712,6 +1778,41 @@ def test_store_threshold_counts_a_key_once_per_request(store_threshold: int):
     assert manager.counts[cold] == 2
 
 
+def test_store_threshold_counts_again_for_a_reused_request_id():
+    """A finished request's per-request state is gone, so a later request
+    with the same id counts its offers again."""
+    manager = make_cpu_manager(num_chunks=4, store_threshold=2)
+    key = to_key(1)
+    first = make_req_context("req")
+    manager.prepare_store([key], first, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(first)
+
+    output = manager.prepare_store(
+        [key], make_req_context("req"), trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert output.keys_to_store == [key]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_finished_request_id_used_again_warns_unless_restarted(
+    caplog_vllm, restarted: bool
+):
+    """A finished req_id used again without on_new_request is logged."""
+    manager = make_cpu_manager(num_chunks=4)
+    first = make_req_context("req")
+    manager.prepare_store([to_key(1)], first, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(first)
+
+    second = make_req_context("req")
+    if restarted:
+        manager.on_new_request(second)
+    manager.prepare_store([to_key(2)], second, trigger=StoreTrigger.ON_COMPUTE)
+
+    warned = any("after it finished" in r.getMessage() for r in caplog_vllm.records)
+    assert warned is not restarted
+
+
 def test_evictable_cache_chunk_count(monkeypatch):
     """Verifies _num_evictable_cache_chunks is maintained correctly through the
     full store/load lifecycle, eviction, failed stores, concurrent loads,
@@ -2475,6 +2576,29 @@ def test_arc_request_finishing_after_reset_ignores_pre_reset_chunks():
     assert manager.lookup(other_key, other) is LookupResult.HIT
 
 
+def test_arc_reused_request_id_starts_with_clean_running_state():
+    manager = make_cpu_manager(num_chunks=2, cache_policy="arc")
+    first_key, second_key = to_keys([1, 2])
+    first = make_req_context("req")
+    first.set_offload_key_position(first_key, 16)
+    assert (
+        manager.prepare_store([first_key], first, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store([first_key], first, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(first)
+
+    second = make_req_context("req")
+    second.set_offload_key_position(second_key, 32)
+    assert (
+        manager.prepare_store([second_key], second, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store([second_key], second, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(second)
+    assert manager.lookup(second_key, second) is LookupResult.HIT
+
+
 def test_lru_failed_store_retry_preserves_prefix_order():
     manager = make_cpu_manager(num_chunks=2)
     ctx = make_req_context("retry")
@@ -2528,6 +2652,36 @@ def test_lru_reset_discards_unfinished_request_recency():
     )
     assert output is not None
     assert output.evicted_keys == [other_key]
+
+
+def test_lru_reused_request_id_gets_a_new_rank():
+    manager = make_cpu_manager(num_chunks=2)
+    first = make_req_context("req")
+    old_key, finished_key, running_key = to_keys([1, 2, 3])
+    for ctx, key in ((first, old_key), (make_req_context("other"), finished_key)):
+        ctx.set_offload_key_position(key, 16)
+        assert (
+            manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_request_finished(ctx)
+
+    # Still running, so it ranks newer than the finished request.
+    running = make_req_context("req")
+    running.set_offload_key_position(running_key, 16)
+    output = manager.prepare_store(
+        [running_key], running, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert output.evicted_keys == [old_key]
+    manager.complete_store([running_key], running, trigger=StoreTrigger.ON_COMPUTE)
+
+    output = manager.prepare_store(
+        [to_key(4)], make_req_context("new"), trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert output.evicted_keys == [finished_key]
 
 
 def test_older_lru_request_does_not_demote_a_newer_shared_access():
