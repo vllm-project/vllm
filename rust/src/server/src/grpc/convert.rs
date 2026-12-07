@@ -194,9 +194,7 @@ fn build_sampling_params(
     if let Some(d) = decoding {
         params.presence_penalty = d.presence_penalty;
         params.frequency_penalty = d.frequency_penalty;
-        if d.repetition_penalty != 0.0 {
-            params.repetition_penalty = Some(d.repetition_penalty);
-        }
+        params.repetition_penalty = d.repetition_penalty;
         params.repetition_detection = d.repetition_detection.map(|r| RepetitionDetectionParams {
             max_pattern_size: r.max_pattern_size,
             min_pattern_size: r.min_pattern_size,
@@ -822,6 +820,42 @@ mod tests {
         assert_eq!(
             (params.presence_penalty, params.frequency_penalty),
             (0.0, 0.5)
+        );
+    }
+
+    /// An explicit zero is not "no penalty": the HTTP path lowers it as an
+    /// explicit value and rejects it as out of range, so gRPC must too instead
+    /// of inheriting the model default.
+    #[test]
+    fn grpc_zero_repetition_penalty_is_rejected_like_http() {
+        let request = pb::GenerateRequest {
+            decoding: Some(pb::DecodingParameters {
+                repetition_penalty: Some(0.0),
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        let text = to_text_request(decoded, false, &served()).unwrap();
+        let result = vllm_text::lower_text_request(
+            text,
+            vec![1],
+            SamplingHints {
+                default_repetition_penalty: Some(1.5),
+                ..Default::default()
+            },
+            SamplingLimits {
+                max_model_len: 256,
+                max_logprobs: 20,
+                model_vocab_size: 512,
+                tokenizer_vocab_size: 512,
+            },
+            StructuredOutputBackend::Xgrammar,
+            &TestTokenizer::new(),
+        );
+        assert!(
+            result.is_err(),
+            "an explicit zero repetition_penalty must be rejected, not replaced by the default"
         );
     }
 
