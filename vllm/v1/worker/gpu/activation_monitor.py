@@ -4,15 +4,18 @@ import numpy as np
 import torch
 from torch import nn
 
-from vllm.config import VllmConfig
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation_monitor import (
     ActivationMonitor,
     load_activation_monitor,
 )
-from vllm.model_executor.models.interfaces import supports_eagle3
+from vllm.model_executor.models.interfaces import SupportsEagle3, supports_eagle3
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    get_eagle3_aux_layers_from_config,
+)
 
 logger = init_logger(__name__)
 
@@ -28,6 +31,39 @@ class ActivationMonitorRunner:
     def __init__(self, monitor: ActivationMonitor) -> None:
         self.monitor = monitor
         self.scored_req_ids: set[str] = set()
+        # The layers the decoder returns aux hidden states for, and where the
+        # probe's layers, and a drafter's, sit among them.
+        self.aux_layers = monitor.aux_layers
+        self.aux_indices = list(range(len(monitor.aux_layers)))
+        self.drafter_aux_indices: list[int] | None = None
+
+    def set_aux_layers(
+        self, model: SupportsEagle3, spec_config: SpeculativeConfig | None
+    ) -> None:
+        """Make the decoder return the probe's layers and, for a drafter that
+        reads aux hidden states, the drafter's, once each in layer order."""
+        layers = self.monitor.aux_layers
+        if spec_config is not None and spec_config.uses_aux_hidden_states:
+            # The layers set_eagle3_aux_hidden_state_layers would set.
+            drafter = sorted(
+                set(
+                    get_eagle3_aux_layers_from_config(spec_config)
+                    or model.get_eagle3_default_aux_hidden_state_layers()
+                )
+            )
+            layers = tuple(sorted(set(layers) | set(drafter)))
+            self.aux_indices = [layers.index(i) for i in self.monitor.aux_layers]
+            self.drafter_aux_indices = [layers.index(i) for i in drafter]
+            logger.info(
+                "Aux hidden state layers %s: %s for the activation monitor, %s "
+                "for the drafter",
+                list(layers),
+                list(self.monitor.aux_layers),
+                drafter,
+            )
+        # Monitors reject pipeline parallelism, so skip the PP aux slots and relay.
+        model.set_aux_hidden_state_layers(layers)
+        self.aux_layers = layers
 
     def add_request(self, req_id: str, sampling_params: SamplingParams | None) -> None:
         if sampling_params is not None and sampling_params.return_activation_scores:
@@ -51,7 +87,7 @@ class ActivationMonitorRunner:
             ValueError: The decoder returned too few or too many.
 
         """
-        layers = list(self.monitor.aux_layers)
+        layers = list(self.aux_layers)
         returned = 0 if aux_hidden_states is None else len(aux_hidden_states)
         if returned != len(layers):
             raise ValueError(
@@ -92,13 +128,18 @@ class ActivationMonitorRunner:
     def _score_rows(
         self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
     ) -> torch.Tensor:
-        return self.monitor([h[input_batch.logits_indices] for h in aux_hidden_states])
+        return self.monitor(
+            [aux_hidden_states[i][input_batch.logits_indices] for i in self.aux_indices]
+        )
 
 
 def init_activation_monitor(
     model: nn.Module, vllm_config: VllmConfig, device: torch.device
 ) -> ActivationMonitorRunner:
     """Loads the probe and makes the decoder return the residuals it reads.
+
+    The decoder also returns the residuals that a drafter which reads aux
+    hidden states needs.
 
     The residuals come back through the aux hidden state outputs that EAGLE-3
     uses, so CUDA graphs and torch.compile need no special handling.
@@ -118,7 +159,8 @@ def init_activation_monitor(
         num_hidden_layers=hf_config.num_hidden_layers,
         device=device,
     )
-    model.set_aux_hidden_state_layers(monitor.aux_layers)
+    runner = ActivationMonitorRunner(monitor)
+    runner.set_aux_layers(model, vllm_config.speculative_config)
     logger.info(
         "Loaded activation monitor %s (%s, taps=%s, outputs=%s)",
         config.model,
@@ -126,4 +168,4 @@ def init_activation_monitor(
         list(monitor.spec.tap_ids),
         [output.name for output in monitor.spec.outputs],
     )
-    return ActivationMonitorRunner(monitor)
+    return runner

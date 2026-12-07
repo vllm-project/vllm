@@ -166,7 +166,7 @@ with an error and that step's tokens are not returned.
 Startup fails for:
 
 - pipeline parallelism
-- speculative methods that use aux hidden states, such as EAGLE-3 and DFlash
+- speculative methods other than DFlash and EAGLE-3 that use aux hidden states
 - adaptive verification (`enable_adaptive_verification`)
 - KV transfer (disaggregated prefill), which is not validated with a monitor
   yet. The prefill instance samples one token, which vLLM's example proxies

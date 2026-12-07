@@ -2309,11 +2309,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> list[torch.Tensor] | None:
         """Returns the aux hidden states the speculator reads.
 
-        With a monitor, they belong to the monitor, so the speculator gets none.
+        With a monitor, these are the drafter's own layers, or None if the
+        drafter reads no aux hidden states.
         """
-        if self.activation_monitor is not None:
+        monitor = self.activation_monitor
+        if monitor is None:
+            return aux_hidden_states
+        if monitor.drafter_aux_indices is None or aux_hidden_states is None:
             return None
-        return aux_hidden_states
+        return [aux_hidden_states[i] for i in monitor.drafter_aux_indices]
 
     @torch.inference_mode()
     @step_eplb_after()
