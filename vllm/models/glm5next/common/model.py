@@ -1639,8 +1639,8 @@ def _lora_base_layer_name(name: str) -> str:
 def _remap_glm5next_kv_scale_name(name: str, params_dict: dict) -> str | None:
     """Map GLM5Next checkpoint cache scales to its nested MLA parameters.
 
-    GLM checkpoints use ``self_attn.attn`` (or bare ``self_attn``) scale
-    names, while vLLM registers them under ``self_attn.mla_attn.mla_attn``.
+    GLM checkpoints use `self_attn.attn` (or bare `self_attn`) scale
+    names, while vLLM registers them under `self_attn.mla_attn.mla_attn`.
     Keep this format-specific mapping here so other models using the shared
     KV-scale remapper retain their existing naming behavior.
     """
