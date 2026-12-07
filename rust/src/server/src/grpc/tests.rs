@@ -60,6 +60,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
 use vllm_llm::EngineCoreLlm;
 use vllm_metrics::METRICS;
+use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, SamplingHints, TextBackend};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
@@ -480,6 +481,21 @@ async fn setup_app_state_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    setup_app_state_with_chat(engine_id, ready, backend, |chat| chat, script).await
+}
+
+/// Like [`setup_app_state_with_engine_script`], with `customize` applied to
+/// the chat LLM.
+async fn setup_app_state_with_chat<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<dyn ChatTextBackend>,
+    customize: impl FnOnce(ChatLlm) -> ChatLlm,
+    script: F,
+) -> (Arc<AppState>, EngineHealth, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = engine_id.into();
@@ -505,7 +521,10 @@ where
     let engine_health = EngineHealth::subscribe(&llm);
 
     let chat = ChatLlm::from_shared_backend(llm, backend).with_served_model_name("test-model");
-    let state = Arc::new(AppState::new(vec!["test-model".to_string()], chat));
+    let state = Arc::new(AppState::new(
+        vec!["test-model".to_string()],
+        customize(chat),
+    ));
     (state, engine_health, engine_task)
 }
 
@@ -1332,6 +1351,99 @@ async fn prompt_media_round_trips_to_an_ec_or_kv_consumer() {
         engine_task.await.expect("mock engine task");
         lm_only_task.abort();
     }
+}
+
+/// With the SHM processor cache, the engine receives a cache address for each
+/// prepared item, on the put and on later hits, and `prompt_media` still
+/// returns the item's CPU kwargs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            // Room for the image's `pixel_values`.
+            data_buffer_size: 1 << 24,
+            max_object_size: 1 << 23,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let state_cache = Arc::clone(&cache);
+    let (state, engine_health, engine_task) = setup_app_state_with_chat(
+        b"engine-grpc-prompt-media-shm",
+        default_ready_response(),
+        multimodal_backend(),
+        |chat| chat.with_mm_processor_cache(Some(state_cache)),
+        |dealer, push| {
+            boxed_test_future(async move {
+                for _ in 0..2 {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    let features = request.mm_features.as_ref().expect("multimodal features");
+                    let data = features[0].data.as_ref().expect("feature data");
+                    assert_eq!(
+                        data.keys().collect::<Vec<_>>(),
+                        ["address", "image_grid_thw", "monotonic_id", "signature"]
+                    );
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(
+                            &request.request_id,
+                            default_stream_output_specs(),
+                        ),
+                    )
+                    .await;
+                }
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) = start_grpc_test_server(
+        InferenceServer::new(InferenceServiceImpl::new(state.clone())),
+        ControlServer::new(ControlServiceImpl::new(state)),
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    for request_id in ["test-prompt-media-shm-put", "test-prompt-media-shm-hit"] {
+        let request = pb::GenerateRequest {
+            request_id: request_id.to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::DataUri(
+                    TINY_PNG_DATA_URI.to_string(),
+                )),
+                mime_type: String::new(),
+                uuid: "image-1".to_string(),
+            }],
+            response: Some(pb::ResponseOptions {
+                prompt_media: true,
+                ..Default::default()
+            }),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prompt_info =
+            generate_prompt_info(&mut client, request, false).await.expect("generate");
+        let Some(pb::media_item::Source::Features(feature)) = &prompt_info.media[0].source else {
+            panic!("prompt media must be preprocessed features");
+        };
+        let kwargs = crate::mm_wire::decode_kwargs(feature.kwargs.as_deref().unwrap())
+            .expect("msgpack kwargs");
+        assert_eq!(kwargs.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+        assert!(cache.is_cached(&feature.identifier));
+    }
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
