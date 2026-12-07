@@ -38,9 +38,14 @@ def xpu_packages() -> set[str]:
     if not entries:
         raise ValueError(f"Missing or empty WHEELS array in {publisher}")
 
-    # Triton is not XPU-only; it still uses the +xpu suffix.
-    packages = {package for package, _, _ in (entry.split() for entry in entries)}
-    return packages - {"triton"}
+    return {package for package, _, _ in (entry.split() for entry in entries)}
+
+
+def is_xpu_dependency(filename: str) -> bool:
+    package = normalize_package_name(filename.split("-", 1)[0])
+    if package == "triton":
+        return filename.startswith("triton-") and "+xpu-" in filename
+    return package in xpu_packages()
 
 
 if not sys.version_info >= (3, 12):
@@ -116,7 +121,7 @@ def parse_from_filename(file: str) -> WheelFileInfo:
                 version = version_part
             # Otherwise keep the full version string (variant stays None)
 
-    if normalize_package_name(package_name) in xpu_packages():
+    if is_xpu_dependency(file):
         variant = "xpu"
 
     return WheelFileInfo(
@@ -489,11 +494,7 @@ if __name__ == "__main__":
         # upload-wheels.sh ensures no "dev" is in args.version
         wheel_files = list(
             filter(
-                lambda x: (
-                    (version in x and "dev" not in x)
-                    or (x.startswith("triton-") and "+xpu-" in x)
-                    or normalize_package_name(x.split("-", 1)[0]) in xpu_packages()
-                ),
+                lambda x: (version in x and "dev" not in x) or is_xpu_dependency(x),
                 wheel_files,
             )
         )
