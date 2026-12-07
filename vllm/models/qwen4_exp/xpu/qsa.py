@@ -378,7 +378,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             selected_indices,
             block_table,
             token_to_req,
-            output,
+            out=output,
             k_scale=k_scale,
             v_scale=v_scale,
             output_gate=output_gate,
