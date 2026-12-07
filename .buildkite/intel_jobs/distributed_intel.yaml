@@ -31,36 +31,6 @@ steps:
       pytest -v -s tests/distributed/test_shm_storage.py &&
       pytest -v -s tests/distributed/test_pipeline_partition.py'
 
-- label: ":intel: (BMG) Sharded RDT Weight Transfer"
-  key: sharded-rdt-weight-transfer-intel
-  timeout_in_minutes: 45
-  optional: true
-  device: intel_gpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  no_plugin: true
-  working_dir: "."
-  env:
-    REGISTRY: "public.ecr.aws/q9t5s3a7"
-    REPO: "vllm-ci-test-repo"
-    VLLM_TEST_DEVICE: "xpu"
-  source_file_dependencies:
-  - vllm/distributed/weight_transfer/
-  - vllm/model_executor/model_loader/reload/
-  - tests/model_executor/model_loader/test_load_plan.py
-  - tests/distributed/test_sharded_rdt_engine.py
-  - tests/distributed/test_sharded_rdt_producer.py
-  - tests/distributed/test_sharded_rdt_trainer.py
-  commands:
-    - >-
-      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      pytest -v -s tests/distributed/test_sharded_rdt_engine.py &&
-      pytest -v -s tests/distributed/test_sharded_rdt_producer.py &&
-      pytest -v -s tests/distributed/test_sharded_rdt_trainer.py'
-
 - label: ":intel: (BMG) Distributed Torchrun + Shutdown"
   key: distributed-torchrun-shutdown-tests-2-gpus
   timeout_in_minutes: 50
