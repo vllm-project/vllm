@@ -285,6 +285,7 @@ impl ChatBackend for FakeTextBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -337,6 +338,7 @@ impl ChatBackend for FakeMultimodalBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -383,6 +385,7 @@ fn qwen_multimodal_model_info(
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
