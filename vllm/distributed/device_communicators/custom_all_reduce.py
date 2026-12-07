@@ -315,11 +315,6 @@ class CustomAllreduce:
             self._dispatch_max_size = min(
                 ROCM_RDNA4_PCIE_CUSTOM_ALL_REDUCE_MAX_SIZES[world_size], max_size
             )
-            logger.info_once(
-                "Custom allreduce on RDNA4 over PCIe peer-to-peer: release start "
-                "barrier, messages smaller than %d bytes.",
-                self._dispatch_max_size,
-            )
         if same_node and world_size > 2 and not fully_connected:
             logger.warning(
                 "Custom allreduce is disabled because it's not supported on"
@@ -343,6 +338,12 @@ class CustomAllreduce:
             )
             return
 
+        if rdna4:
+            logger.info_once(
+                "Custom allreduce on RDNA4 over PCIe peer-to-peer: release start "
+                "barrier, messages smaller than %d bytes.",
+                self._dispatch_max_size,
+            )
         self.disabled = False
         # Buffers memory are owned by this Python class and passed to C++.
         # Metadata composes of two parts: metadata for synchronization and a
