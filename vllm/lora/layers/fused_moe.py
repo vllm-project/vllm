@@ -8,6 +8,7 @@ from transformers import PreTrainedConfig
 
 from vllm import envs
 from vllm.config.lora import LoRAConfig
+from vllm.config.parallel import AG_RS_ALL2ALL_BACKENDS
 from vllm.distributed.utils import divide
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
@@ -247,7 +248,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 )
             moe_config = self.moe_config
             all2all_backend = moe_config.moe_parallel_config.all2all_backend
-            assert all2all_backend == "allgather_reducescatter", (
+            assert all2all_backend in AG_RS_ALL2ALL_BACKENDS, (
                 "Fused MoE LoRA with EP currently only supports "
                 f"all2all_backend='allgather_reducescatter', got '{all2all_backend}'."
             )

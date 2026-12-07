@@ -7,6 +7,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
+from vllm.config.parallel import AG_RS_ALL2ALL_BACKENDS
 from vllm.logger import init_logger
 
 from .base_device_communicator import DeviceCommunicatorBase
@@ -34,7 +35,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
         if self.use_all2all:
             if self.all2all_backend in (
                 "naive",
-                "allgather_reducescatter",
+                *AG_RS_ALL2ALL_BACKENDS,
                 "alltoall_batched",
             ):
                 from .all2all import AgRsAll2AllManager

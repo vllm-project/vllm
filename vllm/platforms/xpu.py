@@ -501,11 +501,13 @@ class XPUPlatformBase(Platform):
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm.v1.worker.xpu_worker.XPUWorker"
 
+        from vllm.config.parallel import AG_RS_ALL2ALL_BACKENDS
+
         # Batched experts can only be fed by a batched dispatch.
         if (
             parallel_config.enable_expert_parallel
             and vllm_config.kernel_config.moe_backend == "batched_triton"
-            and parallel_config.all2all_backend == "allgather_reducescatter"
+            and parallel_config.all2all_backend in AG_RS_ALL2ALL_BACKENDS
         ):
             parallel_config.all2all_backend = "alltoall_batched"
             # The token budget was already sized for a non-batched dispatch.
