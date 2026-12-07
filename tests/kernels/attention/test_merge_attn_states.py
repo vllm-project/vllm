@@ -11,6 +11,9 @@ from vllm._custom_ops import (
     scaled_fp8_quant,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.merge_attn_states import (
+    merge_attn_states as merge_attn_states_dispatch,
+)
 from vllm.v1.attention.ops.triton_merge_attn_states import (
     merge_attn_states as merge_attn_states_triton,
 )
@@ -422,3 +425,231 @@ def test_merge_attn_states(
         len(NUM_BATCH_TOKENS) * len(HEAD_SIZES) * len(NUM_QUERY_HEADS) * len(DTYPES)
     ):
         generate_markdown_table()
+
+
+def _reference_merge_attn_states(
+    prefix_output: torch.Tensor,
+    prefix_lse: torch.Tensor,
+    suffix_output: torch.Tensor,
+    suffix_lse: torch.Tensor,
+    prefill_tokens_with_context: int | None = None,
+    output_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact fp32 reference matching merge_attn_states semantics."""
+    num_tokens = prefix_output.shape[0]
+    if prefill_tokens_with_context is None:
+        prefill_tokens_with_context = num_tokens
+    p_lse = torch.where(
+        torch.isinf(prefix_lse), torch.full_like(prefix_lse, float("-inf")), prefix_lse
+    ).float()
+    s_lse = torch.where(
+        torch.isinf(suffix_lse), torch.full_like(suffix_lse, float("-inf")), suffix_lse
+    ).float()
+    max_lse = torch.maximum(p_lse, s_lse)
+    p_exp = torch.exp(p_lse - max_lse)
+    s_exp = torch.exp(s_lse - max_lse)
+    out_se = p_exp + s_exp
+    both_empty = max_lse == float("-inf")
+
+    out_lse = torch.log(out_se) + max_lse
+    out_lse = torch.where(both_empty, torch.full_like(out_lse, float("-inf")), out_lse)
+    if prefill_tokens_with_context < num_tokens:
+        out_lse[:, prefill_tokens_with_context:] = suffix_lse[
+            :, prefill_tokens_with_context:
+        ]
+
+    p_scale = (p_exp / out_se).transpose(0, 1).unsqueeze(-1)
+    s_scale = (s_exp / out_se).transpose(0, 1).unsqueeze(-1)
+    merged = (
+        prefix_output.float() * p_scale + suffix_output.float() * s_scale
+    ).masked_fill(both_empty.transpose(0, 1).unsqueeze(-1), 0.0)
+    if prefill_tokens_with_context < num_tokens:
+        merged[prefill_tokens_with_context:] = suffix_output[
+            prefill_tokens_with_context:
+        ].float()
+
+    if output_scale is not None:
+        shape = merged.shape
+        out_fp8, _ = scaled_fp8_quant(merged.reshape(-1, shape[-1]), output_scale)
+        return out_fp8.reshape(shape), out_lse
+    return merged.to(prefix_output.dtype), out_lse
+
+
+@pytest.mark.parametrize("prefill_tokens_with_context", [None, 1, 2])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
+)
+def test_merge_attn_states_head_sliced_views(
+    merge_fn, prefill_tokens_with_context: int | None, dtype: torch.dtype
+):
+    """Regression for #69130: head-sliced prefix/suffix/output views have
+    stride(0) > num_heads * stride(1), so both Triton and native CUDA kernels
+    must index tokens with each tensor's own stride(0)."""
+    device = torch.device(current_platform.device_type)
+    num_tokens, visible_heads, total_heads, head_size = 4, 1, 3, 128
+
+    prefix_storage = torch.full(
+        (num_tokens, total_heads, head_size), 11.0, dtype=dtype, device=device
+    )
+    suffix_storage = torch.full(
+        (num_tokens, total_heads, head_size), 17.0, dtype=dtype, device=device
+    )
+    prefix = prefix_storage[:, 1 : 1 + visible_heads, :]
+    suffix = suffix_storage[:, :visible_heads, :]
+    for t in range(num_tokens):
+        prefix[t].fill_(float(t + 1))
+        suffix[t].fill_(float(t + 5))
+
+    prefix_lse = torch.linspace(
+        -0.5, 0.7, visible_heads * num_tokens, dtype=torch.float32, device=device
+    ).reshape(visible_heads, num_tokens)
+    suffix_lse = torch.linspace(
+        0.2, -0.4, visible_heads * num_tokens, dtype=torch.float32, device=device
+    ).reshape(visible_heads, num_tokens)
+
+    out_ref, out_lse_ref = _reference_merge_attn_states(
+        prefix,
+        prefix_lse,
+        suffix,
+        suffix_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+    )
+
+    out_storage = torch.full(
+        (num_tokens, total_heads, head_size), -31.0, dtype=dtype, device=device
+    )
+    out = out_storage[:, 1 : 1 + visible_heads, :]
+    out_lse = torch.empty_like(prefix_lse)
+    merge_fn(
+        out,
+        prefix,
+        prefix_lse,
+        suffix,
+        suffix_lse,
+        out_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+    )
+    torch.testing.assert_close(out.float(), out_ref.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_lse, out_lse_ref, atol=1e-4, rtol=1e-4)
+    # Ensure untouched head slices in out_storage were not clobbered.
+    assert torch.all(out_storage[:, :1, :] == -31.0)
+    assert torch.all(out_storage[:, 1 + visible_heads :, :] == -31.0)
+
+
+@pytest.mark.parametrize("prefill_tokens_with_context", [None, 1])
+@pytest.mark.parametrize(
+    "merge_fn",
+    [merge_attn_states_dispatch, merge_attn_states_native, merge_attn_states_triton],
+)
+def test_merge_attn_states_different_head_strides(
+    merge_fn, prefill_tokens_with_context: int | None
+) -> None:
+    """Prefix, suffix, and output may mix token-major and head-major layouts."""
+    device = torch.device(current_platform.device_type)
+    num_tokens, num_heads, head_size = 3, 2, 128
+
+    prefix = torch.randn(
+        (num_tokens, num_heads, head_size), dtype=torch.bfloat16, device=device
+    )
+    suffix = torch.randn(
+        (num_heads, num_tokens, head_size), dtype=torch.bfloat16, device=device
+    ).transpose(0, 1)
+    output_backing = torch.empty(
+        (num_heads, num_tokens, head_size), dtype=torch.bfloat16, device=device
+    )
+    output = output_backing.transpose(0, 1)
+
+    prefix_lse = torch.randn(
+        (num_heads, num_tokens), dtype=torch.float32, device=device
+    )
+    suffix_lse = torch.randn(
+        (num_heads, num_tokens), dtype=torch.float32, device=device
+    )
+    out_ref, out_lse_ref = _reference_merge_attn_states(
+        prefix,
+        prefix_lse,
+        suffix,
+        suffix_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+    )
+    out_lse = torch.empty_like(prefix_lse)
+    merge_fn(
+        output,
+        prefix,
+        prefix_lse,
+        suffix,
+        suffix_lse,
+        out_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+    )
+    torch.testing.assert_close(output.float(), out_ref.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_lse, out_lse_ref, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("use_fp8", [False, True])
+@pytest.mark.parametrize("prefill_tokens_with_context", [None, 2])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
+)
+def test_merge_attn_states_unaligned_strides_and_fp8(
+    merge_fn,
+    dtype: torch.dtype,
+    prefill_tokens_with_context: int | None,
+    use_fp8: bool,
+) -> None:
+    """Non-16-byte-aligned head/token strides and offsets must not trigger
+    misaligned memory accesses in the CUDA kernel (including FP8 output)."""
+    device = torch.device(current_platform.device_type)
+    num_tokens, num_heads, head_size = 4, 3, 64
+    padded_head_dim = head_size + 3  # intentionally not a multiple of 4 or 8
+
+    prefix_storage = torch.randn(
+        (num_tokens, num_heads, padded_head_dim), dtype=dtype, device=device
+    )
+    suffix_storage = torch.randn(
+        (num_tokens, num_heads, padded_head_dim), dtype=dtype, device=device
+    )
+    # Slice starting at offset 1 so both data_ptr and head/token strides are unaligned.
+    prefix = prefix_storage[:, :, 1 : 1 + head_size]
+    suffix = suffix_storage[:, :, 1 : 1 + head_size]
+
+    output_dtype = current_platform.fp8_dtype() if use_fp8 else dtype
+    output_scale = (
+        torch.tensor([0.1], dtype=torch.float32, device=device) if use_fp8 else None
+    )
+    out_storage = torch.zeros(
+        (num_tokens, num_heads, padded_head_dim), dtype=output_dtype, device=device
+    )
+    output = out_storage[:, :, 1 : 1 + head_size]
+
+    prefix_lse = torch.randn(
+        (num_heads, num_tokens), dtype=torch.float32, device=device
+    )
+    suffix_lse = torch.randn(
+        (num_heads, num_tokens), dtype=torch.float32, device=device
+    )
+    out_ref, out_lse_ref = _reference_merge_attn_states(
+        prefix,
+        prefix_lse,
+        suffix,
+        suffix_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+        output_scale=output_scale,
+    )
+    out_lse = torch.empty_like(prefix_lse)
+    merge_fn(
+        output,
+        prefix,
+        prefix_lse,
+        suffix,
+        suffix_lse,
+        out_lse,
+        prefill_tokens_with_context=prefill_tokens_with_context,
+        output_scale=output_scale,
+    )
+    atol = 0.25 if use_fp8 else 2e-2
+    rtol = 0.25 if use_fp8 else 2e-2
+    torch.testing.assert_close(output.float(), out_ref.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_lse, out_lse_ref, atol=1e-4, rtol=1e-4)
