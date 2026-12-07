@@ -262,6 +262,10 @@ class SchedulerInterface(ABC):
         """Returns total uncomputed prompt tokens across running and waiting."""
         return 0
 
+    def get_dp_lb_admitted_counts(self) -> tuple[int, int]:
+        """Returns monotonic `(admitted_reqs, admitted_prompt_tokens)`."""
+        return 0, 0
+
     @abstractmethod
     def make_stats(self) -> "SchedulerStats | None":
         """Make a SchedulerStats object for logging.

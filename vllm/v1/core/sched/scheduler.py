@@ -248,6 +248,9 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
+        # Monotonic admission counters for DP prefill-token load balancing.
+        self._dp_lb_admitted_reqs: int = 0
+        self._dp_lb_admitted_prompt_tokens: int = 0
         # Scheduling policy
         try:
             self.policy = SchedulingPolicy(self.scheduler_config.policy)
@@ -3381,6 +3384,10 @@ class Scheduler(SchedulerInterface):
             total += num_prefill_tokens(req)
         return total
 
+    def get_dp_lb_admitted_counts(self) -> tuple[int, int]:
+        """Returns monotonic `(admitted_reqs, admitted_prompt_tokens)`."""
+        return self._dp_lb_admitted_reqs, self._dp_lb_admitted_prompt_tokens
+
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
 
@@ -3407,6 +3414,8 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            self._dp_lb_admitted_reqs += 1
+            self._dp_lb_admitted_prompt_tokens += request.num_prompt_tokens
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
