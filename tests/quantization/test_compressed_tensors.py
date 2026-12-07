@@ -298,7 +298,8 @@ def test_compressed_tensors_w8a8_dynamic_per_token(
             ),
             marks=pytest.mark.xfail(
                 current_platform.is_xpu(),
-                reason="XPUwNa16 int4 per-channel fails on XPU: ISSUE_URL",
+                reason="XPUwNa16 int4 per-channel fails on XPU: "
+                "https://github.com/vllm-project/vllm/issues/72551",
                 strict=True,
             ),
         ),
