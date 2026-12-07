@@ -150,6 +150,7 @@ from vllm.v1.worker.gpu.kv_connector import (
     KVConnector,
     get_kv_connector,
 )
+from vllm.v1.worker.gpu.kv_integrity import KVIntegrityChecker
 from vllm.v1.worker.gpu.lora_utils import (
     LoraState,
     create_lora_capture_hook,
@@ -379,6 +380,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # KV Connector if configured.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
+        self.kv_integrity: KVIntegrityChecker | None = None
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
@@ -2226,6 +2228,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if self.kv_integrity is not None and not dummy_run:
+            self.kv_integrity.check(
+                scheduler_output, input_batch, block_tables, slot_mappings
+            )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:

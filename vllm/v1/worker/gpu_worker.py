@@ -139,6 +139,7 @@ from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_m
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
+from .gpu.kv_integrity import maybe_create_kv_integrity_checker
 from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
 from .utils import request_memory
 
@@ -1251,6 +1252,12 @@ class Worker(WorkerBase):
             from vllm._aiter_ops import rocm_aiter_ops
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
+
+        if not self.vllm_config.is_mm_encoder_only:
+            # Created after warmup, whose steps read context they never wrote.
+            self.model_runner.kv_integrity = maybe_create_kv_integrity_checker(
+                self.model_runner
+            )
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
