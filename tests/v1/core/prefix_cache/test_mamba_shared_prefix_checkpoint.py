@@ -56,8 +56,7 @@ def _stub(manager, block_size, hash_block_size):
         hash_block_size < block_size and manager.coordinator.enable_partial_hash_hits
     )
     return SimpleNamespace(
-        block_size=block_size,
-        kv_cache_manager=manager,
+        cache_config=SimpleNamespace(block_size=block_size),
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         max_num_scheduled_tokens=1 << 20,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,

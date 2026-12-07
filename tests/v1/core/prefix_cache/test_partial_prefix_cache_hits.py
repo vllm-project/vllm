@@ -187,7 +187,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
     assert manager.coordinator.enable_partial_hash_hits
     scheduler = SimpleNamespace(
         block_size=block_size * dcp_world_size,
-        mamba_block_size=block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -253,7 +253,7 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
     hash_block_size = 32
     mock = SimpleNamespace(
         block_size=scheduler_block_size,
-        mamba_block_size=block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -303,7 +303,7 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
     prompt_length = 30000
     mock = SimpleNamespace(
         block_size=block_size,
-        mamba_block_size=block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -342,7 +342,7 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
     prompt_length = 1300
     mock = SimpleNamespace(
         block_size=block_size,
-        mamba_block_size=block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(
             long_prefill_token_threshold=long_prefill_threshold
@@ -651,7 +651,7 @@ def _resume_mid_block(retention_interval, prompt_len):
 def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
     scheduler = SimpleNamespace(
         block_size=64,
-        mamba_block_size=64,
+        cache_config=SimpleNamespace(block_size=64),
         hash_block_size=16,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -976,7 +976,7 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
     manager.coordinator.retention_interval = 0 if case == "local_junction" else None
     scheduler = SimpleNamespace(
         block_size=mamba_block_size,
-        mamba_block_size=mamba_block_size,
+        cache_config=SimpleNamespace(block_size=mamba_block_size),
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -2059,7 +2059,7 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
     block_size = 1536
     hash_block_size = 128
     mock = SimpleNamespace(
-        mamba_block_size=block_size,
+        cache_config=SimpleNamespace(block_size=block_size),
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=1,
