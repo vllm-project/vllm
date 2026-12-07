@@ -121,8 +121,12 @@ def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
     Q = Q.contiguous().half()
     if not D_tensor.is_contiguous():
         D_tensor = D_tensor.contiguous()
-    # The kernel casts each document tile to fp16 before the dot product.
-    if D_tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    # Cast tiles on load only for short queries and narrow embeddings.
+    # The smallest query bucket takes at most two passes over the documents.
+    # Wider tiles and repeated reads can cost more than a single fp16 copy.
+    if D_tensor.dtype != torch.float16 and (
+        Lq > 32 or d > 128 or D_tensor.dtype not in (torch.float32, torch.bfloat16)
+    ):
         D_tensor = D_tensor.half()
 
     doc_offsets = doc_offsets.to(torch.int32).contiguous()
@@ -134,7 +138,6 @@ def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
 
     # Pad Q dimension if needed (Q is small, safe to copy).
     # D is NOT padded — the kernel uses k_mask to handle d < d_pad.
-    # This preserves zero-copy: D_tensor is read in-place.
     if d < d_pad:
         Q_pad = torch.zeros(Lq, d_pad, device=Q.device, dtype=Q.dtype)
         Q_pad[:, :d] = Q
@@ -175,13 +178,11 @@ def flash_maxsim_rerank_direct(
     doc_lengths: torch.Tensor,
     max_seqlen_d: int,
 ) -> torch.Tensor:
-    """TRUE zero-copy: score query against docs scattered in a batch tensor.
+    """Score one query against documents at the given offsets in a packed tensor.
 
-    The kernel reads doc embeddings directly from batch_tensor at the
-    positions specified by doc_offsets. No torch.stack, no torch.cat,
-    no copy of any kind. The batch tensor is the model's output.
-
-    Memory for doc scoring: 0 bytes additional.
+    Contiguous fp16 documents are read directly. For short queries with
+    narrow embeddings, the kernel can also read fp32 and bf16 documents
+    directly and convert each tile to fp16 before the dot product.
 
     Args:
         Q: [Lq, d] — single query embedding (from cache)
