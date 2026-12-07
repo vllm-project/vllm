@@ -16,7 +16,10 @@ For each language this reports, on text you provide:
   character (whole characters, or byte fragments that open one) that are in it;
 - the oracle ceiling ratio: tokens per verification step of a perfect drafter
   restricted to the draft vocabulary, divided by the same with the full
-  vocabulary. The ratio does not depend on the length of the text units.
+  vocabulary. The ratio does not depend on the length of the text units;
+- token cost: mean tokens per text unit and the share of single-byte tokens.
+  The ratio compares against the same tokenizer, so text split into single
+  bytes can reach a ratio of 1 while costing many tokens.
 
 A low ratio proves the head cannot draft the language. A high ratio does not
 prove that it will: acceptance also depends on what the head was trained on.
@@ -102,13 +105,13 @@ def is_char_start(b: bytes) -> bool:
     return any(not c.isspace() and not _is_ascii_or_punct(c) for c in text)
 
 
-def char_start_ids(vocab: dict[str, int]) -> set[int]:
-    """Ids of the vocabulary entries that start a non-ASCII character."""
+def vocab_bytes(vocab: dict[str, int]) -> dict[int, bytes]:
+    """Raw bytes of every vocabulary entry, keyed by token id."""
     decoder = _byte_level_decoder()
     byte_level = "Ġ" in "".join(vocab) and (
         sum(all(c in decoder for c in t) for t in vocab) > 0.9 * len(vocab)
     )
-    return {i for t, i in vocab.items() if is_char_start(token_bytes(t, byte_level))}
+    return {i: token_bytes(t, byte_level) for t, i in vocab.items()}
 
 
 def declared_languages(config: dict[str, Any]) -> list[str] | None:
@@ -156,9 +159,14 @@ def coverage_report(
     sequences: Iterable[Sequence[int]],
     draft_ids: set[int],
     starts: set[int],
+    single_bytes: set[int],
     k: int,
 ) -> dict[str, float]:
-    """Coverage and oracle-ceiling ratio of one language's token sequences."""
+    """Coverage, oracle-ceiling ratio and token cost of one language's sequences.
+
+    The ratio does not see token cost: text that the target splits into single
+    bytes can reach a ratio of 1 while costing many tokens per text unit.
+    """
     seqs = [s for s in sequences if s]
     tokens = [t for s in seqs for t in s]
     start_tokens = [t for t in tokens if t in starts]
@@ -176,6 +184,9 @@ def coverage_report(
         "ceiling": mean_ceil,
         "full_vocab_ceiling": mean_full,
         "ceiling_ratio": mean_ceil / mean_full,
+        "tokens_per_unit": len(tokens) / max(1, len(seqs)),
+        "single_byte_share": sum(t in single_bytes for t in tokens)
+        / max(1, len(tokens)),
     }
 
 
@@ -241,11 +252,12 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
     parser.add_argument("--revision", default=None, help="Target model revision.")
     parser.add_argument(
         "--text",
-        action="append",
+        action="extend",
+        nargs="+",
         required=True,
         metavar="LANG=FILE",
-        help="UTF-8 text in one language, one text unit per line. Repeat per "
-        "language, e.g. --text en=en.txt --text ta=ta.txt.",
+        help="UTF-8 text per language, one text unit per line, e.g. "
+        "--text en=en.txt ta=ta.txt.",
     )
     parser.add_argument(
         "--num-speculative-tokens",
@@ -279,15 +291,16 @@ def main(args: argparse.Namespace) -> None:
     else:
         print(f"Draft vocabulary: {len(draft_ids)} of {len(vocab)} target tokens.")
     print(f"Declared languages: {declared if declared else 'not declared (unknown)'}")
-    starts = char_start_ids(vocab)
+    raw = vocab_bytes(vocab)
+    starts = {i for i, b in raw.items() if is_char_start(b)}
+    single_bytes = {i for i, b in raw.items() if len(b) == 1}
     k = args.num_speculative_tokens
 
     results: dict[str, dict[str, Any]] = {}
-    header = "lang  tokens  char-starts  ceiling (full)  ratio"
-    print(header)
+    print("lang  tokens  char-starts  ceiling (full)  ratio  tokens/unit  bytes")
     for lang, lines in texts.items():
         seqs = [tokenizer.encode(line, add_special_tokens=False) for line in lines]
-        r = coverage_report(seqs, draft_ids, starts, k)
+        r = coverage_report(seqs, draft_ids, starts, single_bytes, k)
         flags: list[str] = []
         if r["ceiling_ratio"] < args.warn_ratio:
             flags.append("WARN: the draft vocabulary cannot draft this language")
@@ -297,7 +310,8 @@ def main(args: argparse.Namespace) -> None:
         print(
             f"{lang:5} {r['token_coverage']:6.1%}  {r['char_start_coverage']:11.1%}"
             f"  {r['ceiling']:4.2f} ({r['full_vocab_ceiling']:4.2f})"
-            f"  {r['ceiling_ratio']:5.2f}  {'; '.join(flags)}"
+            f"  {r['ceiling_ratio']:5.2f}  {r['tokens_per_unit']:11.1f}"
+            f"  {r['single_byte_share']:5.1%}  {'; '.join(flags)}"
         )
     if args.output_json:
         Path(args.output_json).write_text(

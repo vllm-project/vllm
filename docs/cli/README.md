@@ -136,10 +136,10 @@ vllm bench {forward, latency, serve, throughput}
 
 ### draft-coverage
 
-Check whether an EAGLE-3 draft head can draft the languages you serve. Heads usually draft over a pruned vocabulary (`d2t`), and a head whose vocabulary was chosen from text in other languages can lack the tokens that start a character in your script, which can cap acceptance below two tokens per step. For each language, on text you provide (one text unit per line), it reports token coverage, character-start coverage and the ratio of the oracle tokens-per-step ceiling to the full-vocabulary one, and warns below `--warn-ratio` (0.5). A low ratio proves the head cannot draft the language; a high one does not prove it will.
+Check whether an EAGLE-3 draft head can draft the languages you serve. Heads usually draft over a pruned vocabulary (`d2t`), and a head whose vocabulary was chosen from text in other languages can lack the tokens that start a character in your script, which can cap acceptance below two tokens per step. For each language, on text you provide (one text unit per line), it reports token coverage, character-start coverage and the ratio of the oracle tokens-per-step ceiling to the full-vocabulary one, and warns below `--warn-ratio` (0.5). A low ratio proves the head cannot draft the language; a high one does not prove it will. It also reports the mean tokens per text unit and the share of single-byte tokens, since text that the target splits into single bytes can reach a ratio of 1 while costing many tokens.
 
 ```bash
-vllm bench draft-coverage     --model Qwen/Qwen3-8B     --draft RedHatAI/Qwen3-8B-speculator.eagle3     --text en=en.txt --text ta=ta.txt
+vllm bench draft-coverage     --model Qwen/Qwen3-8B     --draft RedHatAI/Qwen3-8B-speculator.eagle3     --text en=en.txt ta=ta.txt
 ```
 
 See [vllm bench draft-coverage](./bench/draft_coverage.md) for the full reference of all available arguments.

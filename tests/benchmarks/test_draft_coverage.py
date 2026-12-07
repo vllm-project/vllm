@@ -9,7 +9,6 @@ from safetensors.torch import save_file
 
 from vllm.benchmarks.draft_coverage import (
     add_cli_args,
-    char_start_ids,
     coverage_report,
     declared_languages,
     draft_target_ids,
@@ -19,6 +18,7 @@ from vllm.benchmarks.draft_coverage import (
     main,
     oracle_tokens_per_step,
     token_bytes,
+    vocab_bytes,
 )
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -47,10 +47,12 @@ def test_is_char_start(token, expected):
     assert is_char_start(token) is expected
 
 
-def test_char_start_ids_byte_level_vocab():
+def test_vocab_bytes_detects_byte_level_vocab():
     # GPT-2 alphabet: 0x20 -> "Ġ", 0xe0 -> "à", 0xae -> "®", 0xa4 -> "¤"
     vocab = {"Ġthe": 0, "à®": 1, "¤": 2, "à®¤": 3, ".": 4}
-    assert char_start_ids(vocab) == {1, 3}
+    raw = vocab_bytes(vocab)
+    assert raw[0] == b" the" and raw[3] == TAMIL_TA
+    assert {i for i, b in raw.items() if is_char_start(b)} == {1, 3}
 
 
 def test_draft_target_ids_from_offsets():
@@ -67,12 +69,22 @@ def test_oracle_tokens_per_step():
 
 def test_coverage_report_ratio():
     seqs = [[1, 2, 1, 2, 1, 2, 1, 2]]
-    r = coverage_report(seqs, draft_ids={1}, starts={2}, k=3)
+    r = coverage_report(seqs, draft_ids={1}, starts={2}, single_bytes=set(), k=3)
     assert r["token_coverage"] == 0.5
     assert r["char_start_coverage"] == 0.0
     assert r["ceiling"] == 2.0 and r["full_vocab_ceiling"] == 4.0
     assert r["ceiling_ratio"] == 0.5
-    assert math.isnan(coverage_report(seqs, {1}, set(), 3)["char_start_coverage"])
+    assert math.isnan(
+        coverage_report(seqs, {1}, set(), set(), 3)["char_start_coverage"]
+    )
+
+
+def test_coverage_report_token_cost():
+    # A ratio of 1 can hide text the target splits into single bytes.
+    r = coverage_report([[7, 7, 7, 8], [7, 7]], {7, 8}, set(), single_bytes={7}, k=3)
+    assert r["ceiling_ratio"] == 1.0
+    assert r["tokens_per_unit"] == 3.0
+    assert r["single_byte_share"] == 5 / 6
 
 
 @pytest.mark.parametrize(
@@ -142,11 +154,12 @@ def _parse(argv):
     return parser.parse_args(argv)
 
 
-def test_cli_args_defaults_and_repeated_text():
-    args = _parse(
-        ["--model", "m", "--draft", "d", "--text", "en=a.txt", "--text", "ta=b.txt"]
-    )
+def test_cli_args_defaults_and_text_forms():
+    base = ["--model", "m", "--draft", "d"]
+    args = _parse(base + ["--text", "en=a.txt", "ta=b.txt"])
     assert args.text == ["en=a.txt", "ta=b.txt"]
+    repeated = _parse(base + ["--text", "en=a.txt", "--text", "ta=b.txt"])
+    assert repeated.text == ["en=a.txt", "ta=b.txt"]
     assert args.num_speculative_tokens == 3
     assert args.warn_ratio == 0.5
     assert args.output_json is None
@@ -173,8 +186,7 @@ def test_main_flags_language_the_draft_cannot_draft(tmp_path, capsys, tiny_targe
             [
                 "--model", str(target_dir),
                 "--draft", str(tmp_path / "draft"),
-                "--text", f"en={tmp_path / 'en.txt'}",
-                "--text", f"ta={tmp_path / 'ta.txt'}",
+                "--text", f"en={tmp_path / 'en.txt'}", f"ta={tmp_path / 'ta.txt'}",
                 "--output-json", str(out),
             ]
         )
