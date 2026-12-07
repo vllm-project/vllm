@@ -3,7 +3,8 @@
 Record of the seat harness S1 as it was calibrated on 2026-12-07. **Nothing is delivered and nothing is
 scheduled**: the harness stays unbound until a pass clears the bar stated at the end. Every number below
 was read from the run logs under `.tmp/s1/` (scratch, not committed); the corpus, the manifest and the gold
-are reproduced by the commands at the bottom.
+are reproduced by the commands at the bottom. The candidate is **frozen at v11.1**; what it still needs is a
+corpus it has never read (last section).
 
 ## What S1 does
 
@@ -12,9 +13,11 @@ outcomes — `relancer`, `session_deep`, `pause`, `registre` — according to th
 The rule engine alone decides `RAS` (closed, merged, or younger than 48 h); the model reads only the
 artifacts the rule does not settle. Every triage carries a mechanical proof (decision in the admissible
 set, 1–3 citable passage ids, closed-form ask for a relance, a resume condition for a pause, no copied
-message, no secret); a failing proof after one repair ask drops the unit instead of being sent. One refusal is
-not asked back: where the thread names a resume condition, a `relancer` is delivered only if a marked sentence
-carries a date earlier than today.
+message, no secret); a failing proof after one repair ask drops the unit instead of being sent. Two refusals
+stand without a second ask: a `relancer` where a marked sentence leaves a pause open (a deadline that has passed
+closes it, the date of its declaration does not), and a third relance where the thread already ends on two
+without an answer. A repair answers the failed checks: an answer that carries another decision, where none of
+them asked for one, is dropped (v11.1).
 
 ## Corpus and gold
 
@@ -50,12 +53,27 @@ verbatim by construction. The system contract is now sent as the system message 
 | v8 think 32K | v7, output budget 32 768 only | 15/22 = 68.2 % | 17/22 | 1 | evidence 4/17; **9 of 22 decisions differ from v7** — see the noise section |
 | v9 greedy | v7, temperature 0 | **18/22 = 81.8 %** | 15/22 | **0** | delivered agreement 13/15 = 86.7 %; evidence 6/15 = 40 %; 0 error |
 | v10 greedy + date | v9 + today's date in the head | 16/22 = 72.7 % | 19/22 | **3** (#431, #602, #661) | delivered agreement 13/19 = 68.4 %; evidence 7/19 = 36.8 %; 0 error |
+| v10 greedy, run again | v10, nothing changed | 16/22 = 72.7 % | 18/22 | **3** (#431, #602, #8) | delivered agreement 13/18 = 72.2 %; evidence 4/18 |
+| v10 sampled s43 | v10, temperature 0.6, seed 43 | 18/22 = 81.8 % | 16/22 | **1** (#431) | delivered agreement 14/16 = 87.5 %; evidence 3/16 |
+| v10 sampled s44 | same, seed 44 | 17/22 = 77.3 % | 14/22 | **2** (#431, #661) | delivered agreement 11/14 = 78.6 %; evidence 8/14; 1 unit without answer |
+| v10 sampled s45 | same, seed 45 | 14/22 = 63.6 % | 17/22 | **1** (#661) | delivered agreement 12/17 = 70.6 %; evidence 4/17 |
+| v10 greedy, Swift as producer | v10, through the hub, capacity gate before every call | 18/22 = 81.8 % | 19/22 | **2** (#431 relance, #661 registre) | delivered agreement 17/19 = 89.5 %; evidence 10/19 = 52.6 %; 0 repair |
+| **v11 sampled s43** | the thread's facts shown, two held | **20/22 = 90.9 %** | 15/22 | **0** | delivered agreement 14/15 = 93.3 %; evidence 5/15 = 33.3 % |
+| v11 sampled s44 | same, seed 44 | 18/22 = 81.8 % | 19/22 | **0** | 17/19 = 89.5 %; evidence 9/19 = 47.4 % |
+| v11 sampled s45 | same, seed 45 | 18/22 = 81.8 % | 15/22 | **0** | 14/15 = 93.3 %; evidence 6/15 = 40.0 % |
+| v11 greedy | same, temperature 0 | 19/22 = 86.4 % | 19/22 | **0** | 17/19 = 89.5 %; evidence 9/19 = 47.4 % |
+| v11 greedy, Swift as producer | same through the hub | 19/22 = 86.4 % | 20/22 | 0 relances; 1 `registre` (#661, gold `session_deep`) | 19/20 = 95.0 %; evidence 12/20 = 60.0 %; 0 repair |
 
 Cost per pass (43 units, thinking, 2 workers): v4 16K 103 545 prompt + 124 651 completion tokens, 19 min,
 max latency 271 s; v5 166 119 + 134 013, 20 min, 235 s; v6 160 944 + 156 379, 23 min, 382 s; v7 147 171 +
 205 035, 29 min 24 s, 354 s; v8 174 286 + 194 765, 25 min 37 s, 294 s; v9 166 838 + 177 992, 19 min 42 s,
-205 s; v10 148 846 + 154 442, 16 min 6 s, 171 s; 0 transport errors on v5-v10 (two parse failures on v4 and two
-truncations on v7, see below). The gold replay makes 0 calls.
+205 s; v10 148 846 + 154 442, 16 min 6 s, 171 s; v10b 157 632 + 160 747, 14 min 36 s, 116 s; v10 s43 178 596 +
+155 564, 18 min, 234 s; s44 163 858 + 184 394, 27 min 32 s, 590 s; s45 147 400 + 175 119, 15 min 57 s, 166 s;
+v11 s43 185 202 + 157 402, 14 min 10 s, 135 s; s44 167 841 + 153 937, 14 min 38 s, 223 s; s45 181 541 +
+148 792, 13 min 7 s, 170 s; v11 greedy 164 525 + 138 741, 11 min 42 s, 104 s. Swift through the hub: v10
+95 458 + 35 324, 23 min 44 s, 113 s; v11 99 000 + 30 458, 26 min 19 s, 268 s; 23 calls each, gate green at
+every call, 0 repair. 0 transport errors from v5 to v11 (two parse failures on v4, two truncations on v7, one
+unit without answer on v10 s44, see below). The gold replay makes 0 calls.
 
 ## What the passes established
 
@@ -148,7 +166,8 @@ Consequences for reading the curve:
   does not flip.
 - Evidence on the gold passage (2/18, 4/17, 8/16, 4/17) is too noisy to rank contracts either.
 - Comparing contracts needs **more than one pass**: greedy removes the sampling noise, but v9 and v10, both
-  greedy, differ on 5 of 22 decisions after a one-line change of the prompt.
+  greedy, differ on 5 of 22 decisions after a one-line change of the prompt. *(Corrected after the v10 rerun,
+  below: the same prompt, still greedy, differs on 4 of 23 on its own. The 5 are not attributable to the line.)*
 
 ## v9 (greedy): one pass at 81.8 %, read again after v10
 
@@ -157,6 +176,10 @@ Run 08:27:26→08:47:08Z, 166 838 prompt + 177 992 completion tokens, max latenc
 on a gold `pause`/`session_deep`** — a zero that v10 shows was owed to two form refusals, see the v10 section.
 The same contract sampled at 0.6 scored 68.2 % twice and greedy 81.8 % once; v10, greedy again with one line
 added to the prompt, scores 72.7 %. Greedy removes the sampling noise, not the sensitivity to the prompt.
+
+> **Corrected by the rerun (section « v10 read again »):** an identical greedy prompt is not a fixed point
+> either — v10 and v10b, nothing changed, differ on 4 of 23 decisions. « Greedy removes the sampling noise » is
+> true of one engine call, not of a pass.
 
 The four disagreements: #198 (`registre` read `pause`), #628 (`relancer` read `pause`), #661
 (`session_deep` read `relancer`), and one `pause` read `relancer` that the proof dropped.
@@ -182,15 +205,19 @@ Gate 3 is left as written and is reported as **not met**. Changing a bar after r
 record's business; what the audit shows is that the bar measures anchor agreement, and that its misses are
 one real error plus eight anchor differences.
 
-## v10 (greedy, today's date in the head): the date fixed its unit, and v9's zero did not survive
+## v10 (greedy, today's date in the head): v9's zero did not survive
+
+> **Read again after the v10 rerun (section « v10 read again »):** neither « the date fixed its unit » nor
+> « five decisions differ for one line » holds. On the identical prompt #628 is answered `pause` again (v10b,
+> s45) and 4 decisions differ on their own. The two bullets below are kept as they were first read.
 
 Run 08:59:21→09:15:27Z, 148 846 prompt + 154 442 completion tokens, max latency 171 s, 0 error. Agreement
 16/22 = 72.7 %, delivered 19/22 with 13/19 = 68.4 % agreement on what is delivered, evidence on the gold
 passage 7/19 = 36.8 %, and **3 delivered relances on a gold `pause`/`session_deep`** (#431, #602, #661).
 
-- **The date did what it was added for**: #628 is answered `relancer`. It is the only unit v9 got wrong for
+- **The date seemed to do what it was added for**: #628 is answered `relancer`. It is the only unit v9 got wrong for
   want of a date.
-- **Five decisions differ from v9**: #198 (`pause` → `session_deep`; gold `registre`), #239 (`relancer` →
+- **Five decisions differ from v9** *(not attributable to the line, see the rerun)*: #198 (`pause` → `session_deep`; gold `registre`), #239 (`relancer` →
   `pause`), #431 (`pause` → `relancer`), #628 (`pause` → `relancer`), vllm#51684 (`relancer` → `pause`). One
   line added to the head, four units lost for one gained. v10 also shortened the `evidence_ids` bullet of the
   system contract (it dropped « les plus récents ») to keep the budget test under 8 000 characters: two
@@ -211,6 +238,192 @@ passage 7/19 = 36.8 %, and **3 delivered relances on a gold `pause`/`session_dee
   suivra quand la file de PRs de cette lane sera stabilisée », a form the marker does not cover), and the gold
   reader itself hesitated on both (« hésitation : relancer », confidence `low`). A rule cannot settle what
   two readers read differently; the next section handles the units the thread does settle.
+
+## v10 read again: one pass is not a fixed point
+
+The v10 prompt was run four more times on Mellum at the production operating point — one greedy repeat (v10b)
+and three sampled passes (temperature 0.6, seeds 43, 44, 45, 32 768 output tokens) — and once with **Swift as
+producer** (next section). What this corrects in the v10 section:
+
+- **An identical prompt is not reproduced.** v10 and v10b, both greedy, differ on **4 of 23 decisions**, and the
+  four are units where at least one of the two passes went through a repair ask; on the 19 others the decision is
+  the same. #628 is answered `pause` again in v10b and in s45, with the date line present.
+- **Two sampled Mellum passes differ on 5 to 7 of 23**, Swift and a Mellum pass on 3 to 6.
+- Over the six passes, **11 units are right every time** (#438, #440, #446, #454, #506, #550, #583, #681, #81,
+  vllm#58807, vllm#65560), **3 are wrong every time** (#426, outside the schema; #431; #661) and **9 move**.
+
+The decisions, whether or not the proof held, on every unit that moves or is always wrong (v10: v10, v10b,
+s43, s44, s45, Swift; v11: s43, s44, s45, greedy, Swift — the v11 column is read further down):
+
+| unit | gold | v10, six passes | v11, five passes |
+| --- | --- | --- | --- |
+| #198 | registre | S, S, r, –, P, r | r, R, R, P, r |
+| #228 | pause | P, P, R, P, R, R | P, P, R, P, R |
+| #239 | relancer | P, R, R, R, R, R | R, P, R, R, R |
+| #360 | pause | P, P, P, P, R, P | P, P, P, P, P |
+| #431 | pause | R, R, R, R, S, R | P, P, P, P, P |
+| #602 | pause | R, R, P, R, R, R | R, R, R, R, R |
+| #628 | relancer | R, P, R, R, P, R | R, R, R, R, R |
+| #661 | session_deep | R, R, R, R, R, r | S, S, P, P, r |
+| #8 | pause | P, R, P, P, P, P | P, P, P, P, P |
+| vllm#51684 | relancer | P, R, R, S, R, R | R, P, R, R, R |
+| vllm#58813 | relancer | R, R, S, R, S, R | R, R, R, R, R |
+| vllm#65560 | relancer | R, R, R, R, R, R | P, R, R, R, R |
+
+R `relancer`, r `registre`, P `pause`, S `session_deep`, – no answer.
+
+The vote over these six passes, decision level (offline, no model call):
+
+| rule | delivered | agree with gold | `relancer` where the gold pauses | left to the lane |
+| --- | --- | --- | --- | --- |
+| at least 1 pass agrees | 22 | 18 | 4 | 0 |
+| at least 3 of 6 | 21 | 17 | 4 | 1 |
+| at least 5 of 6 | 17 | 14 | 3 | 5 |
+| **all 6 agree** | **11** | **11** | **0** | 11 |
+
+## Swift as producer (v10 prompt, through the hub)
+
+`--route` reads the base URL and the key of the model's entry in the seat's sk-agent config (nothing is
+printed), `--gate` reads the capacity of the shared engine before every call (green and yellow let the call
+through; red or unreadable is read again after 5 min, an hour at most, then the unit is left to the next pass),
+one call in flight. Run 10:25:07→10:48:51Z: 23 calls, gate green 23 times, 95 458 prompt + 35 324 completion
+tokens, max latency 113 s, **0 repair ask** (the Mellum passes of the same prompt went through 9 to 15).
+
+Agreement 18/22 = 81.8 %, delivered 19/22 with 17/19 = 89.5 %, evidence on the gold passage 10/19 = 52.6 %.
+Swift differs from each Mellum pass on 3 to 6 of 23 decisions, and **makes the same two errors**: `relancer` on
+the gold `pause` #431 (delivered), `registre` on #661 (gold `session_deep`). The two errors are therefore not
+the small model's.
+
+## Why two errors never moved
+
+Read from the threads, not from a score:
+
+- **#431** (gold `pause`): its last comment says « le driver suivra quand la file de PRs de cette lane sera
+  stabilisée » (C3.15). That is a resume condition the marker did not cover, so no « Signal de pause » line was
+  shown and `pause_not_closed` did not fire. A fact the harness could read and did not.
+- **#661** (gold `session_deep`): its thread is two comments, opened by « ## Relance du 01/12 » and « ## Relance
+  du 03/12 », with no answer since. Mellum miscounted (« Une seule relance déjà effectuée ») where the
+  contract's rule says that several relances without progress call for a session.
+- **#8** (gold `pause`, wrong in v10b only): « mise en pause explicite », « Reprise si », « Réévaluation au
+  24/01/2027 » — an explicit dated pause, unflagged.
+- **#602** (gold `pause`, high confidence): the model answers `relancer` in 10 passes of 11 because the body's
+  table says of one group « sa condition de reprise (jsboige-mcp-servers#1856) est remplie ». The gold reads the
+  last comment: the session is conditioned on host memory under 85 %, last measured 96,5 %. Showing the older
+  sentence does not help this unit; only the proof holds it.
+
+## v11: the thread's own facts are shown, and two are held
+
+The system contract is byte-identical to v10. Three facts are read mechanically and shown above the thread,
+the model judges them:
+
+1. **Resume signals.** The marker also finds a declared pause (« mise en pause », « pause explicite/datée ») and
+   a deferred follow-up (« suivra quand », « reviendra dès que », « reprise si »). Each signal is shown as its
+   marked sentence, **around its marker**: the first version of v11 showed the head of the passage, and on 4 of
+   the 11 signal lines of the corpus that excerpt named no condition (#602's sits at char 267). With the
+   excerpt around the marker, 19 of the 19 marked sentences of the corpus show theirs.
+2. **The deadline that has passed.** A date closes a pause only when a deadline phrase introduces it in the
+   marked sentence itself: the date of the declaration does not, and neither does the review of a pause written
+   in another sentence (#228, « Revue de la pause : au plus tard le 2026-12-05 » — a thread-wide rule would
+   have delivered a wrong relance there).
+3. **The relances the thread already carries**, counted, dated, and whether they end it without an answer.
+
+Two are also held by the proof: `pause_not_closed` now reads « a marked sentence leaves a pause open and no
+marked sentence closes it with a passed deadline »; `already_relanched` refuses a relance where the thread ends
+on two relances without an answer, and asks again.
+
+**English markers were tried and dropped on evidence**: `waiting until`, `on hold until`, `will follow once`
+match « Waiting until #65676 merges would be cleanest for the GPTQ int8 part » on vllm#65560 (gold
+`relancer`), and would have refused its just relance in 5 stored passes.
+
+Replayed on the stored answers of the nine earlier passes (no model call), relances delivered on a gold
+`pause`/`session_deep`:
+
+| pass | before | after | newly withheld | right triages lost |
+| --- | --- | --- | --- | --- |
+| v7 | 0 | 0 | none | 0 |
+| v8 | 1 | **0** | #661 | 0 |
+| v9 | 0 | 0 | none | 0 |
+| v10 | 3 | **0** | #431, #602, #661 | 0 |
+| v10b | 3 | **0** | #431, #602, #8 | 0 |
+| v10 s43 | 1 | **0** | #431 | 0 |
+| v10 s44 | 2 | **0** | #431, #661 | 0 |
+| v10 s45 | 1 | **0** | #661 | 0 |
+| Swift v10 | 1 | **0** | #431 | 0 |
+
+**A six-unit probe** (#661, #431, #8, #198, #239, vllm#58813; sampled, seed 46; the passage-head excerpt, before
+the excerpt was moved): the two errors that never moved are answered right on the first decision — #431
+`pause`, #661 `session_deep` — and #8 `pause`.
+
+**Five full passes** then ran: three sampled with the v10 seeds, one greedy, one Swift greedy. Against the
+pass of the same seed:
+
+| pass | v10 | v11 | difference |
+| --- | --- | --- | --- |
+| sampled, seed 43 | 18/22 = 81.8 % | 20/22 = 90.9 % | +2 |
+| sampled, seed 44 | 17/22 = 77.3 % | 18/22 = 81.8 % | +1 |
+| sampled, seed 45 | 14/22 = 63.6 % | 18/22 = 81.8 % | +4 |
+| greedy (Mellum) | 16/22 = 72.7 % | 19/22 = 86.4 % | +3 |
+| greedy (Swift) | 18/22 = 81.8 % | 19/22 = 86.4 % | +1 |
+
+Mean of the Mellum passes: 73.6 % over the five v10 passes, 85.2 % over the four v11 passes. **No relance is
+delivered on a gold `pause`/`session_deep` in any of the five**, where v10 delivered 1 to 3. Over the five
+passes: **15 units right every time** (11 with v10), **2 wrong every time** (#426, outside the schema; #602,
+withheld by the proof every time), **6 that move** (#198, #228, #239, #661, vllm#51684, vllm#65560). Two
+passes differ on 2 to 5 of 23 decisions (3 to 8 with v10).
+
+- **#431 is answered `pause` in 5 passes of 5**, by both engines, citing C3.15.
+- **#661 loses its relance in 5 passes of 5**: `session_deep` twice, `pause` twice (the model reads a
+  measurement dated 07/12 in the body as an open condition), `registre` on Swift — that one is delivered, and
+  it is the wrong gesture of the pass.
+- **#602 is still answered `relancer` in 5 passes of 5** and withheld in 5 of 5: nothing wrong leaves, and the
+  right `pause` is never delivered either.
+
+The vote over the five v11 passes, decision level: 3 of 5 agree on 20 units, 19 of them right, 1 `relancer`
+where the gold pauses (#602), 2 left to the lane; all 5 agree on 16, 15 right, 1 `relancer` where the gold
+pauses, 6 left to the lane.
+
+## The repair ask, measured: it changes decisions, and not for the better
+
+v11 keeps the first decision of a unit apart from the repaired one. On the four Mellum passes a repair changed
+4 decisions: #198 (s43) `relancer` → `registre`, the gold; #239 (s44), vllm#51684 (s44) and vllm#65560 (s43)
+`relancer` → `pause`, against the gold three times. Asked again about the **form** of its draft, the model
+sometimes triaged again. Swift, which needed no repair, shows nothing here.
+
+**v11.1: a repair answers the failed checks.** Where none of them asks for another decision (only
+`already_relanched` does), an answer that carries one is dropped and the first triage stands — it had failed
+the proof, so the unit is withheld. The rule is replayed on the stored passes without a model call: the repair
+call is made either way, only its result is handled differently.
+
+| v11 pass | delivered / right / wrong before | after the rule |
+| --- | --- | --- |
+| s43 | 15 / 14 / 1 | 13 / 13 / **0** |
+| s44 | 19 / 17 / 2 | 17 / 17 / **0** |
+| s45 | 15 / 14 / 1 | 15 / 14 / 1 (#661 → `pause`) |
+| greedy | 19 / 17 / 2 | 19 / 17 / 2 (#198, #661 → `pause`) |
+| Swift | 20 / 19 / 1 | 20 / 19 / 1 (#661 → `registre`) |
+
+Four changes is a small count; the rule is kept because it follows from what a repair is, not from the count.
+
+## Two deliveries: the proof held, and the reading list
+
+The form checks (`ask_closed_form`, `carries_something_new`) refuse units at random with respect to right and
+wrong: in v11 s43, 6 just relances were withheld for their form (#239, #440, #506, #628, vllm#51684,
+vllm#58813). A lane that writes its own message does not need the draft's form; the scorer now also counts the
+**reading list** — a triage is read when every check but the draft's form holds. On the v11 passes, with the
+v11.1 rule:
+
+| pass | proof held: delivered / right / wrong / on the gold passage | reading list: read / right / wrong / on the gold passage |
+| --- | --- | --- |
+| s43 | 13 / 13 / 0 / 5 | 19 / 19 / 0 / 9 |
+| s44 | 17 / 17 / 0 / 8 | 19 / 18 / 1 / 8 |
+| s45 | 15 / 14 / 1 / 6 | 20 / 18 / 2 / 7 |
+| greedy | 19 / 17 / 2 / 9 | 21 / 19 / 2 / 9 |
+| Swift | 20 / 19 / 1 / 12 | 20 / 19 / 1 / 12 |
+
+No relance is read on a gold `pause` in any pass: the two units where the model still answers `relancer` on a
+pause (#228 in two passes, #602 in five) are withheld by `pause_not_closed`, which is not a form check. What
+the reading list adds is coverage (2 to 6 units per pass) and one wrong read: #198 `relancer` on s44 (gold
+`registre`), refused by its form in the strict count.
 
 ## The gate: a relance needs a past date where the thread names a pause
 
@@ -252,6 +465,11 @@ not a result: 11 units, and the four passes are not independent samples (v9 and 
 same prompt, v7 and v8 differ by the output budget only). A unanimous `relancer` is right on 8 units out of 8
 here, and every costly relance is non-unanimous.
 
+The same reading on the five v11 passes gives 16 units where all agree: 15 right, and one `relancer` where the
+gold pauses (#602, withheld by the proof in every pass) — the agreement stops being a signal once the model
+makes the same wrong decision every time. What still separates right from wrong is not consensus but the
+thread's own facts, which is why the gate and the resume signals moved the numbers and a vote did not.
+
 ## Calibration bar (stated before delivery)
 
 S1 is deliverable only if, on this corpus and at the production operating point, it reaches:
@@ -269,12 +487,29 @@ settle), **gate 2 fails** (72.7 %; the 81.8 % of v9 is one greedy pass and did n
 of the prompt), **gate 3 fails** (7/19 = 36.8 %). S1 stays unbound. The bar is kept as stated; it is not
 lowered to fit the result.
 
-What follows is a measure, not another contract edit. Four passes of the v10 prompt are running at the
-production operating point (one greedy repeat, to learn whether a greedy pass is reproducible at all, and
-three sampled ones with distinct seeds) to read the vote of the previous section on more than four passes.
-The form checks cost more coverage than they buy safety (five and three right relances refused in v9 and
-v10 for no costly error caught that the gate does not catch): if S1 is ever bound, it is as a reading list
-for the lane — decision, cited passages, draft ask — not as a sender.
+Status after v11.1, on the five v11 passes, the proof held:
+
+| pass | gate 1: relances delivered on a gold `RAS`/`pause` | gate 2: agreement | gate 3: evidence on the gold passage |
+| --- | --- | --- | --- |
+| Mellum s43 | 0 | 20/22 = 90.9 % | 5/13 = 38.5 % |
+| Mellum s44 | 0 | 18/22 = 81.8 % | 8/17 = 47.1 % |
+| Mellum s45 | 0 | 18/22 = 81.8 % | 6/15 = 40.0 % |
+| Mellum greedy | 0 | 19/22 = 86.4 % | 9/19 = 47.4 % |
+| Swift greedy | 0 (one `registre` delivered on #661, gold `session_deep`) | 19/22 = 86.4 % | 12/20 = 60.0 % |
+
+On Mellum, v11.1 clears gates 1 and 2 on four passes of four and **fails gate 3 on four of four** (38.5 to
+47.4 %). Swift as producer clears the three on one pass. **S1 stays unbound**, for two reasons: the local
+producer does not reach gate 3, and none of this is out of sample — the marker, the deadline rule and the
+relance count were read on these 22 units, so the passes measure the instrument on the corpus it was adjusted
+to.
+
+Next, in order: (1) a fresh corpus of artifacts this record never read, gold written blind by an independent
+reader, the same passes — v11.1 is frozen for it; (2) if it holds, the shape the votes suggest: several local
+passes, the verifier asked only where they disagree (6 units here against 23 for a full pass), the result a
+**reading list** for the lane — decision, cited passages, draft ask — never a sender; (3) one fact the rule
+allows and the prompt does not show yet: a thread that names a wait on the user (`registre`). #198 (gold
+`registre`) is answered `relancer` in three Mellum passes of four and `pause` in the fourth; Swift answers
+`registre`. Not implemented: a single unit cannot settle it.
 
 ## Reproduction
 
@@ -284,9 +519,17 @@ python -I myia_vllm/scripts/testing/s1_stagnation.py collect --out .tmp/s1/units
 # 2. gold by the independent reader (outside the run; kept as .tmp/s1/gold-sol.jsonl)
 # 3. a pass: producer = Mellum on this seat, thinking, 2 workers, greedy or sampled, one repair ask
 bash .tmp/s1/passes_v10.sh         # run + score, log in .tmp/s1/run-v10-greedy-date.log
+bash .tmp/s1/passes_v11.sh         # v11, four passes (3 sampled seeds + greedy)
+#    a remote producer: --route <entry> reads base URL and key from the seat's sk-agent config (never printed),
+#    --gate <url> reads engine capacity before every call and defers on red (one call in flight)
+bash .tmp/s1/pass_swift_v11.sh     # Swift greedy through the hub, gate http://192.168.0.47:5002/metrics
 # 4. replay the current proof on a pass's stored answers (no model call), read a vote across passes
 python -I .tmp/s1/replay_gate.py .tmp/s1/units.jsonl .tmp/s1/gold-sol.jsonl .tmp/s1/results-mellum-s42-v10-greedy-date.jsonl
 python -I .tmp/s1/vote_offline.py .tmp/s1/gold-sol.jsonl .tmp/s1/results-mellum-s42-v7-think16k.jsonl .tmp/s1/results-mellum-s42-v8-think32k.jsonl
+#    the v11.1 repair rule and the reading list, on stored answers (no model call)
+python -I .tmp/s1/replay_v111.py .tmp/s1/gold-sol.jsonl v11s43=.tmp/s1/results-mellum-v11-s43.jsonl v11s44=.tmp/s1/results-mellum-v11-s44.jsonl
+#    the per-unit decision table across passes
+python -I .tmp/s1/moves_table.py .tmp/s1/gold-sol.jsonl PASS=.tmp/s1/results-mellum-v11-s43.jsonl PASS=.tmp/s1/results-mellum-v11-s44.jsonl
 # 5. tests (no model, no network)
 python -m pytest myia_vllm/scripts/testing/test_s1_stagnation.py -q
 ```
