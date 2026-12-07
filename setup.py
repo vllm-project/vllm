@@ -1117,6 +1117,10 @@ class precompiled_wheel_utils:
                     exact_members.update(
                         {
                             "vllm/_C.abi3.so",
+                            # x86 CPU wheels ship per-ISA variants of _C;
+                            # CpuPlatform.import_kernels() selects one at runtime.
+                            "vllm/_C_AVX512.abi3.so",
+                            "vllm/_C_AVX2.abi3.so",
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C_stable_libtorch.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
@@ -1620,6 +1624,14 @@ if _is_cpu():
     else:
         ext_modules.append(CMakeExtension(name="vllm._C"))
 
+    if (
+        platform.machine() in ("aarch64",)
+        and torch.cpu.get_capabilities().get("sve", False)
+        and torch.cpu.get_capabilities().get("bf16", False)
+    ):
+        ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
+        ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
+
 if _build_custom_ops():
     if _is_hip():
         ext_modules.append(CMakeExtension(name="vllm._C"))
@@ -1646,6 +1658,9 @@ package_data = {
         "models/inkling2/nvidia/ops/*.cu",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
+        # numa_utils.py execs NUMA-bound workers through this wrapper (default
+        # best-effort binding and --numa-bind); .git-less builds need it listed.
+        "utils/numa_wrapper.sh",
         "third_party/flash_linear_attention/LICENSE",
         # DeepGEMM JIT include headers (vendored via cmake)
         "third_party/deep_gemm/include/**/*.cuh",
@@ -1727,7 +1742,7 @@ setup(
     install_requires=get_requirements(),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
-        "zen": ["zentorch==2.14.0.2"],
+        "zen": ["zentorch==2.14.0.3"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
         "fastsafetensors": ["fastsafetensors >= 0.3.3"],
