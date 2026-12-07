@@ -744,6 +744,8 @@ Drift per unit across the six passes: #4981, #5057 and #2450 are wrong in **6 of
 
 **Runner instrument note.** `end_run.py` returns `s1.report(records)`, which is 1 whenever any unit is held by a form check — so every battery pass logs `run exit=1` with all 24 answers written and 0 error. It is a coverage report, not a crash; the battery scripts read the result files, not that exit code.
 
+**A vote over the four greedy passes buys nothing (offline, no model call).** Majority vote over x-42, x-44, y-42, y-44: **17/24 = 70.8 %**, below a single greedy pass. The four passes are unanimous on 18 units, right on 15, and **the three unanimously wrong units are exactly the systematic ones** (#2450, #4981, #5057). The 6 split units are #2190, #4150, #5098, #5139, #5140, #5141 — four of them gold `relancer` answered `pause` in 2 or 3 passes. So consensus still is not a signal of correctness (the v11 lesson), and the only useful shape for a verifier remains a **router**: asked on the 6 split units instead of 24.
+
 ### Arm z, stated and frozen before the third corpus (smoke only at this point)
 
 Arm z changes **three prompt lines only** — same schema as y, same rule, same view of the thread:
