@@ -4,6 +4,7 @@
 - TestHf3fsMockClient      : file-backed mock client I/O correctness
 - TestHF3FSKVConnectorStats: metric collection, aggregation, serialisation
 - test_ptrs_to_int64        : pointers >= 2**63 survive the int64 storage
+- test_gather_scatter_block_past_int32_elements: a block at element 2**31
 """
 
 import os
@@ -16,6 +17,9 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
     HF3FSKVConnectorStats,
     _ptrs_to_int64,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils import (
+    gather_scatter_helper,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.utils.hf3fs_mock_client import (
     Hf3fsClient as MockHf3fsClient,
@@ -257,3 +261,38 @@ def test_ptrs_to_int64(ptr, expected):
     # Must fit in an int64 tensor and round-trip to the original bit pattern.
     t = torch.tensor([converted], dtype=torch.int64)
     assert t.item() & (2**64 - 1) == ptr
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_gather_scatter_block_past_int32_elements():
+    # One [B, H, N, C] layer of 131,073 blocks of 16,384 elements: the last block
+    # starts at element 2**31. The uint8 layer takes about 2 GiB.
+    num_blocks, num_heads, tokens_per_block, content_size = 131073, 8, 16, 128
+    free, _ = torch.accelerator.get_memory_info()
+    if free < 4 * 1024**3:
+        pytest.skip("needs about 4 GiB of free GPU memory")
+    layer = torch.zeros(
+        (num_blocks, num_heads, tokens_per_block, content_size),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    ptrs = torch.tensor([layer.data_ptr()], device="cuda", dtype=torch.int64)
+    first_token = (num_blocks - 1) * tokens_per_block
+    token_indices = list(range(first_token, first_token + tokens_per_block))
+    total_tokens = num_blocks * tokens_per_block
+    shape_args = (tokens_per_block, num_heads, content_size, layer.stride())
+    torch.manual_seed(0)
+    src = torch.randint(1, 256, (1, num_heads, tokens_per_block, content_size))
+    src = src.to(device="cuda", dtype=torch.uint8)
+
+    gather_scatter_helper.scatter_kv_caches(
+        ptrs, total_tokens, src, token_indices, *shape_args
+    )
+    assert torch.equal(layer[-1], src[0])
+
+    dst = torch.zeros_like(src)
+    gather_scatter_helper.gather_kv_caches(
+        ptrs, total_tokens, dst, token_indices, *shape_args
+    )
+    assert torch.equal(dst, src)
