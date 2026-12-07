@@ -72,6 +72,27 @@ class TestChatTemplateDefaultsAndOverrides:
             "Hello", add_special_tokens=False
         )
 
+    def test_legacy_template_attribute_updates_chat_and_enqueue_chat(self, llm):
+        original = llm.chat_template
+        assert original is not None and "{{ suffix }}" in original
+        template = "{{ messages[-1].content[0].text }} {{ suffix }} updated"
+        try:
+            llm.chat_template = template
+            assert llm.chat_template == template
+            output = _call_chat(llm, self.messages, continue_final_message=False)
+            llm.enqueue_chat(
+                self.messages,
+                SamplingParams(max_tokens=1, temperature=0),
+                continue_final_message=False,
+            )
+            (queued_output,) = llm.wait_for_completion()
+            expected = llm.get_tokenizer().encode(
+                "Hello default updated", add_special_tokens=False
+            )
+            assert output.prompt_token_ids == queued_output.prompt_token_ids == expected
+        finally:
+            llm.chat_template = original
+
     @pytest.mark.parametrize(
         "continue_final_message,expected",
         [

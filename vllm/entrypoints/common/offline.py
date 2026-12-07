@@ -28,7 +28,6 @@ from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateConfig,
     ChatTemplateContentFormatOption,
-    load_chat_template,
 )
 from vllm.renderers.inputs.preprocess import (
     conversation_to_seq,
@@ -73,14 +72,12 @@ class OfflineInferenceMixin:
                 DeprecationWarning,
                 stacklevel=3,
             )
+            if chat_template_config is None:
+                chat_template_config = ChatTemplateConfig(chat_template=chat_template)
         if chat_template_config is not None:
             chat_template_config = replace(
                 chat_template_config,
                 chat_template=chat_template_config.resolve_offline_template(),
-            )
-        elif chat_template is not None:
-            chat_template_config = ChatTemplateConfig(
-                chat_template=load_chat_template(chat_template)
             )
 
         self.renderer = self.llm_engine.renderer
@@ -106,6 +103,17 @@ class OfflineInferenceMixin:
                 "setting has no effect here.",
                 renderer_num_workers,
             )
+
+    @property
+    def chat_template(self) -> str | None:
+        """The default chat template stored on the renderer."""
+        config = self.renderer.chat_template_config
+        return config.chat_template if config is not None else None
+
+    @chat_template.setter
+    def chat_template(self, template: str | None) -> None:
+        config = self.renderer.chat_template_config or ChatTemplateConfig()
+        self.renderer.set_chat_template_config(replace(config, chat_template=template))
 
     def _resolve_mm_lora(
         self,

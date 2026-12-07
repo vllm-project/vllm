@@ -6,11 +6,14 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from transformers import GPT2Config
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import GPT2Config, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
@@ -23,7 +26,7 @@ from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 @pytest.fixture
 def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
-    """Factory for a tokenizer-less `HfRenderer` on a synthetic GPT2 config."""
+    """Factory for an `HfRenderer` on a synthetic GPT2 config."""
     GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
     created: list[HfRenderer] = []
 
@@ -31,9 +34,10 @@ def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
         *,
         chat_template_config: ChatTemplateConfig | None = None,
         mm_request_policy: MultiModalRequestPolicy | None = None,
+        tokenizer: TokenizersBackend | None = None,
     ) -> HfRenderer:
         model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
-        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=None)
+        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=tokenizer)
         if chat_template_config is not None:
             renderer.set_chat_template_config(chat_template_config)
         if mm_request_policy is not None:
@@ -163,17 +167,35 @@ class TestOfflineTemplateResolution:
         assert config.to_chat_params().chat_template == name
 
     @pytest.mark.parametrize("copy_config", [False, True], ids=["original", "copied"])
-    def test_path_contents_matching_builtin_name_stay_literal(
-        self, tmp_path: Path, copy_config: bool
+    @pytest.mark.parametrize("as_string", [False, True], ids=["path", "string"])
+    def test_file_contents_matching_template_names_stay_literal(
+        self, tmp_path: Path, make_renderer, copy_config: bool, as_string: bool
     ) -> None:
         name = "template_chatml.jinja"
         path = tmp_path / "template.jinja"
         path.write_text(name, encoding="utf-8")
 
-        config = _make_config(chat_template=path)
+        config = _make_config(chat_template=str(path) if as_string else path)
         if copy_config:
             config = replace(config, default_chat_template_kwargs={"test": True})
-        assert config.resolve_offline_template() == name
+        tokenizer = TokenizersBackend(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+            chat_template={name: "named template"},
+        )
+        renderer = make_renderer(tokenizer=tokenizer)
+        messages: list[ChatCompletionMessageParam] = [{"role": "user", "content": "hi"}]
+        for template, expected in (
+            (config.resolve_offline_template(), name),
+            (name, "named template"),
+        ):
+            _, prompt = renderer.render_messages(
+                messages,
+                ChatParams(
+                    chat_template=template, chat_template_kwargs={"tokenize": False}
+                ),
+            )
+            assert prompt.get("prompt") == expected
 
     def test_missing_string_path_raises_validation_error(self, tmp_path: Path) -> None:
         config = _make_config(chat_template=str(tmp_path / "missing.jinja"))

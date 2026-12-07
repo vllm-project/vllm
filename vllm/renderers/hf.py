@@ -63,6 +63,7 @@ from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .types import LiteralChatTemplate
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Set
@@ -330,6 +331,12 @@ def resolve_chat_template(
 ) -> str | None:
     # 1st priority: The given chat template
     if chat_template is not None:
+        if isinstance(chat_template, LiteralChatTemplate):
+            templates = getattr(tokenizer, "chat_template", None)
+            if isinstance(templates, dict):
+                # HF also looks up names inside apply_chat_template.
+                while chat_template in templates:
+                    chat_template = "{{ '' }}" + chat_template
         # Resolve template names (e.g. "tool_use") to actual Jinja content
         # so that downstream kwargs detection can parse template variables.
         return tokenizer.get_chat_template(chat_template, tools=tools)

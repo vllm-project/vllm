@@ -12,8 +12,8 @@ if TYPE_CHECKING:
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
 
 
-class _FileChatTemplate(str):
-    """Template text already read from a file."""
+class LiteralChatTemplate(str):
+    """Resolved Jinja source that should not be looked up by name."""
 
 
 @dataclass(init=False, slots=True)
@@ -33,7 +33,7 @@ class ChatTemplateConfig:
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> None:
         self.chat_template = (
-            _FileChatTemplate(chat_template.read_text(encoding="utf-8"))
+            LiteralChatTemplate(chat_template.read_text(encoding="utf-8"))
             if isinstance(chat_template, Path)
             else chat_template
         )
@@ -44,12 +44,13 @@ class ChatTemplateConfig:
 
     def resolve_offline_template(self) -> str | None:
         """Resolve a startup template source for `LLM`."""
-        if isinstance(self.chat_template, _FileChatTemplate):
+        if isinstance(self.chat_template, LiteralChatTemplate):
             return self.chat_template
 
         from vllm.renderers.chat_utils.chat_template import load_chat_template
 
-        return load_chat_template(self.chat_template)
+        template = load_chat_template(self.chat_template)
+        return LiteralChatTemplate(template) if template is not None else None
 
     def resolve_reasoning_effort(self, effort: str | None) -> str | None:
         return map_reasoning_effort(effort, self.reasoning_effort_map)
