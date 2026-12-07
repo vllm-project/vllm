@@ -51,6 +51,9 @@ FT_UTILITY_METHOD = "handle_fault_tolerance"
 # apply POSTs are fired concurrently),.
 _ROUND_CHECKIN_TIMEOUT_SEC = 10
 
+# Maximum timeout for the final recovery vote
+_RECOVERY_VOTE_TIMEOUT_MAX_SEC = 60
+
 
 class EngineCoreSentinel:
     """Manages fault tolerance state for a single engine core."""
@@ -491,14 +494,31 @@ class EngineCoreSentinel:
 
         success = torch.tensor([local_error is None], dtype=torch.int32)
         if self._initial_dp_size > 1:
+            dp_group = cast("DPEngineCoreProc", engine).dp_group
+            original_timeout = (
+                self.parallel_config.cpu_distributed_timeout
+                or _get_default_timeout(Backend.GLOO)
+            )
+            vote_timeout = timedelta(
+                seconds=min(
+                    _RECOVERY_VOTE_TIMEOUT_MAX_SEC,
+                    self.engine_recovery_timeout_sec / 2,
+                )
+            )
             try:
+                set_gloo_backend_timeout(
+                    dp_group,
+                    vote_timeout,
+                )
                 dist.all_reduce(
                     success,
                     op=dist.ReduceOp.MIN,
-                    group=cast("DPEngineCoreProc", engine).dp_group,
+                    group=dp_group,
                 )
             except Exception:
                 success.zero_()
+            finally:
+                set_gloo_backend_timeout(dp_group, original_timeout)
         if success.item():
             return
 
