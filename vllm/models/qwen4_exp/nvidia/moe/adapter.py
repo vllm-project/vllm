@@ -10,7 +10,6 @@ group share one workspace; each layer only brings its weights.
 
 from __future__ import annotations
 
-import weakref
 from typing import TYPE_CHECKING
 
 import torch
@@ -21,7 +20,6 @@ from vllm.model_executor.layers.fused_moe.self_dispatching import (
     warmup_inputs,
 )
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 
 from .deployment import SUPPORTED_CAPABILITIES
 from .layout import HIDDEN, NUM_EXPERTS, TOPK
@@ -33,7 +31,7 @@ if TYPE_CHECKING:
     )
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-    from .runtime import Qwen4MegaMoEWeights, Qwen4MegaMoEWorkspace
+    from .runtime import Qwen4MegaMoEWeights
 
 # Layer parameter behind each per-expert tensor the megakernel reads.
 _KERNEL_PARAMS = (
@@ -44,8 +42,6 @@ _KERNEL_PARAMS = (
     ("fc1_alpha", "w13_weight_scale_2"),
     ("fc2_alpha", "w2_weight_scale_2"),
 )
-
-_warmed_up: weakref.WeakSet[Qwen4MegaMoEWorkspace] = weakref.WeakSet()
 
 
 def supports_current_device() -> bool:
@@ -137,15 +133,12 @@ class Qwen4MegaMoELayer:
         )
         self._workspace.bind(weights)
         self._weights = weights
-        self._sp_size = moe.moe_parallel_config.sp_size
 
     def num_tokens_hint(self, num_tokens: int) -> int:
         """Token count that selects the kernel variants: the largest step over
         the DP ranks, which every EP rank agrees on."""
         max_dp_tokens = max_num_tokens_across_dp()
-        if max_dp_tokens is None:
-            return num_tokens
-        return cdiv(max_dp_tokens, self._sp_size)
+        return num_tokens if max_dp_tokens is None else max_dp_tokens
 
     def __call__(
         self,
@@ -174,7 +167,7 @@ class Qwen4MegaMoELayer:
         first use per variant, independently of the layer weights.
         """
         workspace = self._workspace
-        if workspace in _warmed_up:
+        if workspace.warmed_up:
             return
         hidden_states, topk_ids, topk_weights = warmup_inputs(
             HIDDEN, NUM_EXPERTS, TOPK, self._weights.w13.device
@@ -183,4 +176,4 @@ class Qwen4MegaMoELayer:
         for hint in workspace.warmup_hints():
             self(hidden_states, topk_ids, topk_weights, output, num_tokens_hint=hint)
         torch.accelerator.synchronize()
-        _warmed_up.add(workspace)
+        workspace.warmed_up = True

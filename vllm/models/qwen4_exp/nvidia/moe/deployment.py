@@ -140,10 +140,12 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     redundant = parallel.eplb_config.num_redundant_experts
     if parallel.enable_eplb and redundant:
         reasons.append(f"{redundant} redundant EPLB experts")
-    if parallel.enable_dbo:
-        reasons.append("dual batch overlap")
-    if vllm_config.weight_transfer_config is not None:
-        reasons.append("runtime weight transfer")
+    # One shared workspace per EP group: no concurrent micro-batches, no EP
+    # group that changes at runtime.
+    if parallel.use_ubatching:
+        reasons.append("micro-batching (dual batch overlap or ubatch size > 1)")
+    if parallel.enable_elastic_ep:
+        reasons.append("elastic EP")
     if vllm_config.lora_config is not None:
         reasons.append("LoRA")
     if capability is None:
@@ -169,27 +171,29 @@ def _unsupported_reasons(vllm_config: "VllmConfig") -> list[str]:
 
 def maybe_select_qwen4_mega_moe(vllm_config: "VllmConfig") -> None:
     """Resolve `--moe-backend auto` to qwen4_mega_moe for a Qwen4Exp target
-    that the megakernel runs; otherwise leave the default selection alone."""
+    that the megakernel runs, and keep the MTP draft of a qwen4_mega_moe
+    target (automatic or explicit) off the megakernel."""
     kernel_config = vllm_config.kernel_config
     architectures = vllm_config.model_config.architectures or ()
-    if kernel_config.moe_backend != "auto" or not (
-        QWEN4_MEGA_MOE_ARCHITECTURES.intersection(architectures)
-    ):
+    if not QWEN4_MEGA_MOE_ARCHITECTURES.intersection(architectures):
         return
-    reasons = _unsupported_reasons(vllm_config)
-    if reasons:
+    if kernel_config.moe_backend == "auto":
+        reasons = _unsupported_reasons(vllm_config)
+        if reasons:
+            logger.info_once(
+                "moe_backend='auto': not using %s (%s).",
+                QWEN4_MEGA_MOE,
+                "; ".join(reasons),
+            )
+            return
         logger.info_once(
-            "moe_backend='auto': not using %s (%s).",
+            "moe_backend='auto': using %s on DEP%d.",
             QWEN4_MEGA_MOE,
-            "; ".join(reasons),
+            vllm_config.parallel_config.data_parallel_size,
         )
+        kernel_config.moe_backend = QWEN4_MEGA_MOE
+    if kernel_config.moe_backend != QWEN4_MEGA_MOE:
         return
-    logger.info_once(
-        "moe_backend='auto': using %s on DEP%d.",
-        QWEN4_MEGA_MOE,
-        vllm_config.parallel_config.data_parallel_size,
-    )
-    kernel_config.moe_backend = QWEN4_MEGA_MOE
     # The megakernel runs only the target's routed experts; the MTP head
     # (FP8 experts) picks its own backend.
     speculative_config = vllm_config.speculative_config

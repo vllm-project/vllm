@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Persistent FC1 GEMM for SM100 with A-row gather and SwiGLU fusion:
-acc = alpha[expert] * (SFA * A[token_ids]) @ (SFB * B[expert]), then
-C = NVFP4(SwiGLU(up, gate)) with generated block scales SFC. A and SFA are
-gathered with LDGSTS, B and SFB loaded with TMA, and 1-CTA tcgen05 block-scaled
-MMAs accumulate 128x256 tiles in TMEM. The scheduler warp ends the tile stream
-at `num_non_exiting_tiles`; A rows at or past a tile's mn_limit are not read.
-"""
 
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
@@ -40,6 +33,14 @@ at `num_non_exiting_tiles`; A rows at or past a tile's mn_limit are not read.
 # flashinfer/fused_moe/cute_dsl/blackwell/
 #   blockscaled_contiguous_gather_grouped_gemm_act_fusion.py
 # Trimmed to the SM100 1-CTA 128x256 NVFP4 SwiGLU path with NVFP4 output.
+
+"""Persistent FC1 GEMM for SM100 with A-row gather and SwiGLU fusion:
+acc = alpha[expert] * (SFA * A[token_ids]) @ (SFB * B[expert]), then
+C = NVFP4(SwiGLU(up, gate)) with generated block scales SFC. A and SFA are
+gathered with LDGSTS, B and SFB loaded with TMA, and 1-CTA tcgen05 block-scaled
+MMAs accumulate 128x256 tiles in TMEM. The scheduler warp ends the tile stream
+at `num_non_exiting_tiles`; A rows at or past a tile's mn_limit are not read.
+"""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -109,7 +110,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.stream_sources = stream_sources
         # qwen4_mega_moe: object with `num_ctas`, `RING`, `fit(smem, warps)`
         # (a copy sized to the B stages, with `warps`) and `run(peers, rank,
-        # lws, cta, smem, mbars)`. Its first `num_ctas` CTAs run it
+        # lws, cta, smem, mbar)`. Its first `num_ctas` CTAs run it
         # (staging in the B stages) before their roles; tiles are then claimed
         # from a counter, so these CTAs join the GEMM once done.
         self.pusher = pusher

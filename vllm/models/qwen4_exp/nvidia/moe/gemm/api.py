@@ -71,7 +71,7 @@ def _check_sm100(device: torch.device) -> None:
         raise ValueError(f"qwen4_mega_moe GEMMs require SM10x, got SM{major}{minor}")
 
 
-def _stream() -> cuda.CUstream:
+def current_cu_stream() -> cuda.CUstream:
     return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
 
@@ -205,7 +205,7 @@ def fc1(
         cutlass.Int64(b.data_ptr()),
         cutlass.Int64(b_scale.data_ptr()),
     )
-    stream = _stream()
+    stream = current_cu_stream()
 
     key = (
         topk,
@@ -337,7 +337,7 @@ def fc2(
         ),
     )
     dims = (permuted_m, n, k, num_experts, num_tokens, topk, *direct_args)
-    stream = _stream()
+    stream = current_cu_stream()
 
     key = (topk, mac, direct_write_home_rank is not None, evict_first_b)
     compiled = _fc2_cache.get(key)

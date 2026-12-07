@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
 )
+from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 from vllm.models.qwen4_exp.nvidia.moe.adapter import Qwen4MegaMoELayer
 from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
 from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
@@ -110,9 +111,10 @@ class RandomExperts:
         return self._experts[expert]
 
 
-def _load_experts(layer: MoERunner, experts: RandomExperts) -> None:
+def load_experts(layer: MoERunner, experts: RandomExperts) -> None:
     """Load the checkpoint like the model loader does: through the weight
-    loader, one expert and shard at a time, the weights of local experts only."""
+    loaders, one expert and shard at a time, the weights of local experts only
+    (a weight reload wraps the parameters' loaders)."""
     routed = layer.routed_experts
     ep_rank = routed.moe_config.moe_parallel_config.ep_rank
     local_experts = routed.moe_config.num_local_experts
@@ -120,7 +122,7 @@ def _load_experts(layer: MoERunner, experts: RandomExperts) -> None:
 
         def load(name: str, weight: torch.Tensor, shard: str, index=index) -> None:
             param = getattr(routed, name)
-            routed.weight_loader(param, weight, name, shard, index, False)
+            param.weight_loader(param, weight, name, shard, index, False)
 
         for shard in ("w1", "w3"):
             load("w13_input_scale", experts.w13_input_scale[index], shard)
@@ -154,7 +156,8 @@ def make_layer(index: int, device: torch.device, experts: RandomExperts) -> MoER
             ),
             prefix=f"model.layers.{index}.mlp.experts",
         )
-    _load_experts(layer, experts)
+        record_metadata_for_reloading(layer)
+    load_experts(layer, experts)
     layer.routed_experts.quant_method.process_weights_after_loading(
         layer.routed_experts
     )

@@ -35,6 +35,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     TOP_K,
     RandomExperts,
     dep_rank,
+    load_experts,
     make_flashinfer_reference,
     make_layer,
     mega_moe_of,
@@ -68,6 +69,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
+from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 from vllm.models.qwen4_exp.nvidia.moe.adapter import (
     qwen4_mega_moe_unsupported_reasons,
 )
@@ -351,6 +353,15 @@ def _quantization(quantization_config: dict) -> dict:
             {"all2all_backend": "deepep_low_latency", "lora": True},
             ("all2all backend deepep_low_latency", "LoRA"),
         ),
+        (
+            {
+                "all2all_backend": "deepep_low_latency",
+                "ubatch_size": 2,
+                "enable_eplb": True,
+                "enable_elastic_ep": True,
+            },
+            ("all2all backend", "micro-batching", "elastic EP"),
+        ),
         ({"capability": DeviceCapability(9, 0)}, ("device capability 9.0",)),
     ],
 )
@@ -418,6 +429,25 @@ def _resolved(
     )
 
 
+_DEP2_SERVER_ARGS = [
+    "--load-format",
+    "dummy",
+    "--skip-tokenizer-init",
+    "--language-model-only",
+    "--data-parallel-size",
+    "2",
+    "--enable-expert-parallel",
+    "--max-model-len",
+    "64",
+    "--max-num-seqs",
+    "4",
+    "--kv-cache-memory-bytes",
+    str(64 << 20),
+    "--compilation-config",
+    '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}',
+]
+
+
 @requires_sm100
 def test_dep2_server_serves_on_auto_selected_megakernel(qwen4_checkpoint, capfd):
     """`vllm serve` on DEP2 without `--moe-backend` runs the routed experts on
@@ -425,24 +455,7 @@ def test_dep2_server_serves_on_auto_selected_megakernel(qwen4_checkpoint, capfd)
     if torch.accelerator.device_count() < 2:
         pytest.skip("Need at least 2 GPUs")
     max_tokens = 8
-    server_args = [
-        "--load-format",
-        "dummy",
-        "--skip-tokenizer-init",
-        "--language-model-only",
-        "--data-parallel-size",
-        "2",
-        "--enable-expert-parallel",
-        "--max-model-len",
-        "64",
-        "--max-num-seqs",
-        "4",
-        "--kv-cache-memory-bytes",
-        str(64 << 20),
-        "--compilation-config",
-        '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}',
-    ]
-    with RemoteOpenAIServer(qwen4_checkpoint, server_args) as server:
+    with RemoteOpenAIServer(qwen4_checkpoint, _DEP2_SERVER_ARGS) as server:
         completion = server.get_client().completions.create(
             model=qwen4_checkpoint,
             prompt=[[2, 3, 4], [5, 6], [7, 8, 9, 10], [11]],
@@ -475,13 +488,16 @@ def test_auto_resolves_to_the_explicit_config(qwen4_model_config):
 
 @requires_sm100
 @pytest.mark.parametrize("draft_moe_backend", [None, "flashinfer_trtllm"])
-def test_mtp_draft_leaves_the_megakernel(qwen4_model_config, draft_moe_backend):
+@pytest.mark.parametrize("moe_backend", ["auto", QWEN4_MEGA_MOE])
+def test_mtp_draft_leaves_the_megakernel(
+    qwen4_model_config, moe_backend, draft_moe_backend
+):
     """The MTP head, whose experts the megakernel cannot run, gets `auto` (or
     keeps its explicit backend) with the regular all2all, on the target's DP
-    port."""
+    port, whether the target's qwen4_mega_moe is automatic or explicit."""
     vllm_config = _resolved(
         qwen4_model_config,
-        "auto",
+        moe_backend,
         draft_moe_backend,
         mtp=True,
         data_parallel_size=4,
@@ -660,12 +676,42 @@ def _layers_match_reference(
         rel_l2 = _rel_l2(output, expected[0, 0])
         assert rel_l2 < MAX_REL_L2, f"rank {rank}, after EPLB swap: rel-L2 {rel_l2}"
 
+        # A weight reload (`reload_weights` after sleep level 2, weight updates)
+        # processes new experts on fresh tensors and copies them into the layer's
+        # storage: the layer runs on the new experts and keeps no second copy.
+        expert_bytes = sum(
+            weight.numel() * weight.element_size()
+            for weight in layers[1].get_expert_weights()
+        )
+        allocated = torch.accelerator.memory_allocated(device)
+        start_reload(layers[1])
+        load_experts(layers[1], RandomExperts(7000, device))
+        finish_reload(layers[1], vllm_config.model_config, device)
+        growth = torch.accelerator.memory_allocated(device) - allocated
+        assert growth < expert_bytes // 2, (
+            f"rank {rank}: the reload kept {growth} of {expert_bytes} expert bytes"
+        )
+        reference = make_flashinfer_reference(layers[1])
+        step, hidden_states, router_logits = inputs[0]
+        with set_forward_context(
+            None,
+            vllm_config,
+            num_tokens=step[rank],
+            num_tokens_across_dp=torch.tensor(step, dtype=torch.int32),
+        ):
+            output = layers[1](hidden_states, router_logits)
+        torch.accelerator.synchronize()
+        rel_l2 = _rel_l2(
+            output, reference(hidden_states, *route(hidden_states, router_logits))
+        )
+        assert rel_l2 < MAX_REL_L2, f"rank {rank}, after a reload: rel-L2 {rel_l2}"
+
 
 @requires_sm100
 def test_dep4_layers_match_flashinfer_cutedsl_reference():
     """Two layers share one workspace; eager steps with different token counts
-    per rank, a CUDA graph replay and an EPLB expert swap all match the
-    single-GPU reference."""
+    per rank, a CUDA graph replay, an EPLB expert swap and a weight reload all
+    match the single-GPU reference."""
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
     distributed_run(_layers_match_reference, EP_SIZE, get_open_port())

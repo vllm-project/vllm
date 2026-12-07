@@ -627,6 +627,11 @@ steps:
   - vllm/models/qwen4_exp/nvidia/moe/
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/self_dispatching.py
+  # The automatic selection, the pass-through all2all and the MTP draft config.
+  - vllm/model_executor/models/config.py
+  - vllm/config/kernel.py
+  - vllm/config/speculative.py
+  - vllm/distributed/device_communicators/all2all.py
   - tests/models/qwen4_exp/nvidia/
   working_dir: "/vllm-workspace/"
   commands:
@@ -635,7 +640,8 @@ steps:
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[2]"
-    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py -k dep2_server
+    # The selection and config tests and the DEP2 server test (DEP4 cases skip).
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
 
 - label: ":nvidia: (4xB200) Qwen4 Mega MoE DEP4"
   key: qwen4-mega-moe-dep4-4xb200

@@ -1,21 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Persistent warp-specialized grouped NVFP4 GEMM with fused MoE finalize for SM100
-(CuTe DSL).
-
-A (permuted_m x K) holds the rows of each expert in 128-row tiles, B is
-(N x K x num_experts); both are K-major NVFP4 with E4M3 block scales (vector 16)
-in the MMA layout. Each valid permuted row r with e =
-permuted_idx_to_expanded_idx[r] adds bf16(alpha[expert] *
-token_final_scales[e // topK, e % topK] * acc) into token row e // topK of the
-output with a bulk bf16 reduce-add.
-
-Warps: 0-3 epilogue (TMEM -> registers -> smem -> bulk reduce), 4 MMA
-(tcgen05.mma block-scaled, scale factors copied smem -> TMEM), 5 TMA loads (A
-and its scales multicast across the cluster's N CTAs), 6 tile scheduler, 7
-per-row finalize metadata loader. Tiles from num_non_exiting_tiles on are not
-scheduled and rows past a tile's mn_limit are not written.
-"""
 
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
@@ -50,6 +34,23 @@ scheduled and rows past a tile's mn_limit are not written.
 #   blockscaled_contiguous_grouped_gemm_finalize_fusion.py
 # Trimmed to the NVFP4 x NVFP4 fused-finalize path: 1-CTA 128x256 MMA tiles,
 # bf16 output.
+
+"""Persistent warp-specialized grouped NVFP4 GEMM with fused MoE finalize for SM100
+(CuTe DSL).
+
+A (permuted_m x K) holds the rows of each expert in 128-row tiles, B is
+(N x K x num_experts); both are K-major NVFP4 with E4M3 block scales (vector 16)
+in the MMA layout. Each valid permuted row r with e =
+permuted_idx_to_expanded_idx[r] adds bf16(alpha[expert] *
+token_final_scales[e // topK, e % topK] * acc) into token row e // topK of the
+output with a bulk bf16 reduce-add.
+
+Warps: 0-3 epilogue (TMEM -> registers -> smem -> bulk reduce), 4 MMA
+(tcgen05.mma block-scaled, scale factors copied smem -> TMEM), 5 TMA loads (A
+and its scales multicast across the cluster's N CTAs), 6 tile scheduler, 7
+per-row finalize metadata loader. Tiles from num_non_exiting_tiles on are not
+scheduled and rows past a tile's mn_limit are not written.
+"""
 
 import cuda.bindings.driver as cuda
 import cutlass

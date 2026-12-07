@@ -3,9 +3,11 @@
 """Inline-PTX helpers on raw 64-bit global and 32-bit shared addresses.
 
 The communication kernels address the symmetric buffers of all EP ranks
-through raw peer pointers, so they use explicit PTX instead of CuTe tensors
-where `cute.arch` and `vllm.cute_utils` have no equivalent; `gptr` / `sptr`
-turn a raw address into the pointer `cute.arch` takes.
+through raw peer pointers. These helpers take such addresses directly:
+volatile, predicated and Lamport-polled accesses, the scalar acquire / relaxed
+accesses of the flag protocol, bulk copies and E4M3 conversions. `gptr` /
+`sptr` turn a raw address into the pointer `cute.arch` takes, for the
+operations the kernels use from `cute.arch` and `vllm.cute_utils`.
 """
 
 import cutlass.cute as cute

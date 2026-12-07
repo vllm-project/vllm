@@ -67,14 +67,23 @@ class Qwen4MegaMoEExperts(SelfDispatchingExperts):
         layout, which the megakernel reads in place. As for
         `FLASHINFER_CUTEDSL`, the input scales are folded into the alphas.
         The first layer of a workspace also compiles every kernel variant.
+
+        A weight reload processes fresh tensors on a new experts object and
+        then copies them into the layer's original storage, which the layer's
+        first binding (and its captured CUDA graphs) reads; that binding is
+        kept on the layer and reused.
         """
         validate_qwen4_mega_moe_layer(layer)  # type: ignore[arg-type]
         layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
         layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
-        self.mega_moe = Qwen4MegaMoELayer(
-            self.moe_config, qwen4_mega_moe_weights(layer, self.quant_config)
-        )
-        self.mega_moe.warmup()
+        mega_moe = getattr(layer, "_qwen4_mega_moe", None)
+        if mega_moe is None:
+            mega_moe = Qwen4MegaMoELayer(
+                self.moe_config, qwen4_mega_moe_weights(layer, self.quant_config)
+            )
+            mega_moe.warmup()
+            layer._qwen4_mega_moe = mega_moe
+        self.mega_moe = mega_moe
 
     def apply(
         self,

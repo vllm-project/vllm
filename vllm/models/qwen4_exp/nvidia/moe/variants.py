@@ -3,8 +3,8 @@
 """Which kernels a Qwen4 MoE megakernel call runs.
 
 The variants switch at token counts per rank of the largest rank's batch
-(the hint) that every EP rank agrees on. `SWITCH_POINTS` holds the defaults,
-a `Tuning` the values of one workspace and `select_variants` turns a tuning
+(the hint) that every EP rank agrees on. `SWITCH_POINTS` holds the switch
+points, a `Tuning` those of one EP size and `select_variants` turns a tuning
 and a hint into the call's `Variants`. Pure Python: no CUDA needed.
 """
 
@@ -81,8 +81,9 @@ _NO_TINY_SORT = (
     "qwen4_mega_moe: up to TINY_SORT tokens per rank DispatchSort does not "
     "sort and TcGemm builds its own expert tables, so TINY_SORT must not "
     f"exceed TC_MAX nor the {TC_OWN_HINTS[-1]} tokens TcGemm's own tables are "
-    "built for; a one-CTA sort for these sizes is not implemented. Override "
-    "TINY_SORT with 0 to sort them with all DispatchSort CTAs instead."
+    "built for; a one-CTA sort for these sizes is not implemented. Set "
+    "TINY_SORT to 0 in SWITCH_POINTS to sort them with all DispatchSort CTAs "
+    "instead."
 )
 
 

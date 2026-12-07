@@ -14,7 +14,6 @@ Which kernels a call runs is decided in `variants.py`.
 
 from dataclasses import dataclass
 
-import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import torch
 import torch.distributed as dist
@@ -26,6 +25,7 @@ from vllm.utils.math_utils import round_up
 from .combine import Combine
 from .dispatch import DispatchPush, DispatchSort
 from .gemm import api as gemm_api
+from .gemm.api import current_cu_stream
 from .layout import (
     DISPATCH_SENTINEL,
     EP_SIZES,
@@ -82,10 +82,6 @@ class Qwen4MegaMoEWeights:
     fc2_alpha: torch.Tensor
     a1_gscale: torch.Tensor
     a2_gscale: torch.Tensor
-
-
-def _stream() -> cuda.CUstream:
-    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
 
 class Qwen4MegaMoEWorkspace:
@@ -166,6 +162,7 @@ class Qwen4MegaMoEWorkspace:
             )
         self._tc_tokens = min(self.cap, tuning.tc_max)
         self.tuning = tuning
+        self.warmed_up = False
         self._variants: dict[int, Variants] = {}
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
@@ -214,7 +211,9 @@ class Qwen4MegaMoEWorkspace:
         if fn is None:
             kernel = DispatchSort(self.cap, self.geo, num_ctas, **variant)
             z64, z32 = Int64(0), Int32(0)
-            fn = cute.compile(kernel, z64, z64, z64, z32, z64, z64, z32, z64, _stream())
+            fn = cute.compile(
+                kernel, z64, z64, z64, z32, z64, z64, z32, z64, current_cu_stream()
+            )
             self._dispatch_fns[key] = fn
         return fn
 
@@ -224,7 +223,9 @@ class Qwen4MegaMoEWorkspace:
         if fn is None:
             kernel = Combine(self.cap, self.geo, num_ctas, **variant)
             z64, z32 = Int64(0), Int32(0)
-            fn = cute.compile(kernel, z64, z64, z32, z64, z64, z32, z64, _stream())
+            fn = cute.compile(
+                kernel, z64, z64, z32, z64, z64, z32, z64, current_cu_stream()
+            )
             self._combine_fns[key] = fn
         return fn
 
@@ -354,8 +355,8 @@ class Qwen4MegaMoEWorkspace:
                 evict_first=evict_first,
                 lamport=lamport,
             )
-            fn = self._tc_fns[key] = cute.compile(k, *args, _stream())
-        fn(*args, _stream())
+            fn = self._tc_fns[key] = cute.compile(k, *args, current_cu_stream())
+        fn(*args, current_cu_stream())
 
     def run(
         self,
@@ -412,7 +413,7 @@ class Qwen4MegaMoEWorkspace:
             Int64(self.peers.data_ptr()),
             Int32(self.rank),
             Int64(self.lws.data_ptr()),
-            _stream(),
+            current_cu_stream(),
         )
         if v.tc:
             self._tc(w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0)
@@ -427,7 +428,7 @@ class Qwen4MegaMoEWorkspace:
             Int64(self.peers.data_ptr()),
             Int32(self.rank),
             Int64(self.lws.data_ptr()),
-            _stream(),
+            current_cu_stream(),
         )
         return output
 

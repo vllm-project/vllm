@@ -379,7 +379,10 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
 
 @contextmanager
 def _compiled_kernels() -> Iterator[list[str]]:
-    """Names of the kernels CuTe DSL compiles in the block."""
+    """Names of the kernels CuTe DSL compiles in the block. The megakernel
+    has no compile counter; it looks `cute.compile` up on the module at each
+    compile, so the wrapper sees every compile (and an empty warmup list fails
+    the test instead of passing)."""
     compiled: list[str] = []
     compile_kernel = cute.compile
 
@@ -415,6 +418,8 @@ def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | N
                 )
             torch.accelerator.synchronize()
         failures = [f"rank {rank}: compiled {name} after the warmup" for name in swept]
+        if not warmup:
+            failures.append(f"rank {rank}: the warmup compiled no kernel")
         if not torch.isfinite(out).all():
             failures.append(f"rank {rank}: non-finite output at the capacity")
         kernels = [None] * world_size
