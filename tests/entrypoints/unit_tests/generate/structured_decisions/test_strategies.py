@@ -126,12 +126,14 @@ def test_strategy_selection():
     )
     lfm = "Lfm2VlForConditionalGeneration"
     assert select_read_strategy(model(lfm), generate) is LiquidStrategy
-    for gemma4 in (
+    for next_token in (
         "Gemma4ForCausalLM",
         "Gemma4ForConditionalGeneration",
         "Gemma4UnifiedForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     ):
-        assert select_read_strategy(model(gemma4), generate) is NextTokenStrategy
+        assert select_read_strategy(model(next_token), generate) is NextTokenStrategy
     with pytest.raises(ValueError, match="does not support LlamaForCausalLM"):
         select_read_strategy(model("LlamaForCausalLM"), generate)
     with pytest.raises(ValueError, match="not raw_logits"):
