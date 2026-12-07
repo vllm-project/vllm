@@ -12,7 +12,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Sequence, Sized
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -253,14 +253,16 @@ class MultiprocExecutor(Executor):
                         shared_worker_lock=shared_worker_lock,
                         is_driver_worker=self._is_driver_worker(global_rank),
                         inherited_fds=inherited_fds,
-                        use_numa_wrapper=thread_bindings is None,
+                        numa_binding=(
+                            thread_bindings[local_rank]
+                            if thread_bindings is not None
+                            else None
+                        ),
                     )
 
             if concurrent:
                 # Start workers in parallel to overlap their slow spawn imports.
-                self._start_workers_concurrently(
-                    start_worker, unready_workers, thread_bindings
-                )
+                self._start_workers_concurrently(start_worker, unready_workers)
             else:
                 for local_rank in range(self.local_world_size):
                     unready_worker_handle = start_worker(local_rank)
@@ -371,7 +373,6 @@ class MultiprocExecutor(Executor):
         self,
         start_worker: Callable[[int], "UnreadyWorkerProcHandle"],
         unready_workers: list["UnreadyWorkerProcHandle"],
-        thread_bindings: list[numa_utils.WorkerNumaBinding] | None = None,
     ) -> None:
         """Start all local workers from threads, raising the first failure.
 
@@ -382,12 +383,7 @@ class MultiprocExecutor(Executor):
         started: list[UnreadyWorkerProcHandle | None] = [None] * self.local_world_size
 
         def start_and_record(local_rank: int) -> None:
-            with (
-                nullcontext()
-                if thread_bindings is None
-                else numa_utils.bind_worker_thread(thread_bindings[local_rank])
-            ):
-                started[local_rank] = start_worker(local_rank)
+            started[local_rank] = start_worker(local_rank)
 
         try:
             with ThreadPoolExecutor(max_workers=self.local_world_size) as pool:
@@ -914,7 +910,7 @@ class WorkerProc:
         shared_worker_lock: LockType,
         is_driver_worker: bool,
         inherited_fds: list[int] | None = None,
-        use_numa_wrapper: bool = True,
+        numa_binding: numa_utils.WorkerNumaBinding | None = None,
     ) -> UnreadyWorkerProcHandle:
         context = get_mp_context()
         # Ready pipe to communicate readiness from child to parent
@@ -945,12 +941,25 @@ class WorkerProc:
             daemon=True,
         )
 
-        with (
-            numa_utils.configure_subprocess(vllm_config, local_rank)
-            if use_numa_wrapper
-            else nullcontext()
-        ):
-            proc.start()
+        if numa_binding is not None:
+            logger.info(
+                "Launching worker rank %d with NUMA binding %s", rank, numa_binding
+            )
+        numa_context = (
+            numa_utils.bind_worker_thread(numa_binding)
+            if numa_binding is not None
+            else numa_utils.configure_subprocess(vllm_config, local_rank)
+        )
+        try:
+            with numa_context:
+                proc.start()
+        except BaseException:
+            # Restoration can fail after start(), before the executor owns the handle.
+            if proc.pid is not None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                proc.join()
+            raise
 
         # Close child ends of pipes here in the parent
         ready_writer.close()

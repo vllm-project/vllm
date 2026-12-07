@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
+import errno
+import multiprocessing
 import os
+import threading
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
@@ -9,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from vllm.config import ParallelConfig
+from vllm.config import DeviceConfig, ParallelConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.utils import numa_utils
 
@@ -1071,27 +1076,188 @@ def _worker_start_mode(monkeypatch, vllm_config):
     return exc_info.value.args[0]
 
 
-@pytest.mark.parametrize("reject_last_rank", [False, True])
-def test_auto_numa_worker_start_requires_a_binding_for_every_rank(
-    monkeypatch, reject_last_rank
+class _NumaHost:
+    """Linux affinity and libnuma state, with independent state per thread."""
+
+    available = True
+    max_node = 2
+    read_policy = True
+    original_cpus = frozenset(range(8))
+    original_memory = (1, 4)
+
+    def __init__(self):
+        self.state = threading.local()
+        self.rejected_cpus = set()
+        self.rejected_policies = set()
+        self.affinity_writes = []
+        self.policy_writes = []
+
+    def get_affinity(self, pid):
+        return getattr(self.state, "cpus", self.original_cpus)
+
+    def set_affinity(self, pid, cpus):
+        cpus = frozenset(cpus)
+        self.affinity_writes.append(cpus)
+        if cpus in self.rejected_cpus:
+            raise OSError(errno.EPERM, "CPU affinity rejected")
+        self.state.cpus = cpus
+
+    def numa_available(self):
+        return 0 if self.available else -1
+
+    def numa_max_node(self):
+        assert self.available
+        return self.max_node
+
+    def memory(self):
+        return getattr(self.state, "memory", self.original_memory)
+
+    def get_mempolicy(self, mode, mask, *_):
+        if not self.read_policy:
+            return -1
+        saved_mode, saved_mask = self.memory()
+        ctypes.cast(mode, ctypes.POINTER(ctypes.c_int)).contents.value = saved_mode
+        if mask is not None:
+            ctypes.cast(
+                mask, ctypes.POINTER(ctypes.c_ulong)
+            ).contents.value = saved_mask
+        return 0
+
+    def set_mempolicy(self, mode, mask, *_):
+        policy = mode, ctypes.cast(mask, ctypes.POINTER(ctypes.c_ulong)).contents.value
+        self.policy_writes.append(policy)
+        if policy in self.rejected_policies:
+            ctypes.set_errno(errno.EPERM)
+            return -1
+        self.state.memory = policy
+        return 0
+
+
+@pytest.fixture
+def numa_host(monkeypatch):
+    host = _NumaHost()
+    monkeypatch.setattr(numa_utils, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        numa_utils, "_sched_getaffinity", host.get_affinity, raising=False
+    )
+    monkeypatch.setattr(
+        numa_utils, "_sched_setaffinity", host.set_affinity, raising=False
+    )
+    monkeypatch.setattr(numa_utils, "get_libnuma", lambda: host)
+    monkeypatch.setattr(numa_utils, "get_memory_affinity", lambda: [0, 1, 2])
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/numactl")
+    return host
+
+
+@pytest.mark.parametrize("failure", [None, "start", "restore", "both"])
+def test_bind_worker_thread_restores_policy(numa_host, failure, caplog):
+    binding = numa_utils.WorkerNumaBinding((0, 1), 2, 1)
+    if failure in ("restore", "both"):
+        numa_host.rejected_policies.add(numa_host.original_memory)
+
+    def start():
+        with numa_utils.bind_worker_thread(binding):
+            assert numa_host.get_affinity(0) == {0, 1}
+            assert numa_host.memory() == (2, 2)
+            if failure in ("start", "both"):
+                raise ValueError("start failed")
+
+    if failure in ("start", "both"):
+        with pytest.raises(ValueError, match="start failed"):
+            start()
+    elif failure == "restore":
+        with pytest.raises(OSError, match="Operation not permitted"):
+            start()
+    else:
+        start()
+    assert numa_host.get_affinity(0) == numa_host.original_cpus
+    assert numa_host.policy_writes == [(2, 2), numa_host.original_memory]
+    if failure in ("restore", "both"):
+        assert numa_host.memory() == (2, 2)
+    else:
+        assert numa_host.memory() == numa_host.original_memory
+    if failure == "both":
+        assert "Could not restore" in caplog.text
+
+
+@pytest.mark.parametrize("memory_rejected", [False, True])
+@pytest.mark.parametrize("explicit_cpus", [False, True])
+def test_prepare_worker_bindings_probes_each_binding_once(
+    numa_host, monkeypatch, memory_rejected, explicit_cpus
+):
+    nodes_read = []
+
+    def read_cpulist(node):
+        nodes_read.append(node)
+        return "0-1"
+
+    monkeypatch.setattr(numa_utils, "_read_node_cpulist", read_cpulist)
+    config = ParallelConfig(
+        tensor_parallel_size=4,
+        distributed_executor_backend="mp",
+        numa_bind_nodes=[1] * 4,
+        numa_bind_cpus=["0-1"] * 4 if explicit_cpus else None,
+    )
+    if memory_rejected:
+        numa_host.rejected_policies.add((2, 2))
+        numa_host.read_policy = False
+    expected = (
+        numa_utils.WorkerNumaBinding((0, 1))
+        if memory_rejected
+        else numa_utils.WorkerNumaBinding((0, 1), 2, 1)
+    )
+    assert numa_utils.get_worker_thread_bindings(config) == [expected] * 4
+    assert numa_host.affinity_writes == [{0, 1}]
+    assert numa_host.policy_writes == [(2, 2)]
+    assert nodes_read == ([] if explicit_cpus else [1])
+    assert numa_host.get_affinity(0) == numa_host.original_cpus
+    assert numa_host.memory() == numa_host.original_memory
+
+
+@pytest.mark.parametrize(
+    "reason", ["platform", "libnuma", "kernel", "wide", "unreadable"]
+)
+def test_prepare_worker_bindings_requires_supported_policy(
+    numa_host, monkeypatch, reason
+):
+    config = ParallelConfig(numa_bind_nodes=[1], numa_bind_cpus=["0-1"])
+    if reason == "platform":
+        monkeypatch.setattr(numa_utils.sys, "platform", "darwin")
+    elif reason == "libnuma":
+        monkeypatch.setattr(numa_utils, "get_libnuma", lambda: None)
+    elif reason == "kernel":
+        numa_host.available = False
+    elif reason == "wide":
+        numa_host.max_node = numa_utils._NODE_MASK_BITS
+    else:
+        numa_host.read_policy = False
+    assert numa_utils.get_worker_thread_bindings(config) is None
+    if reason != "unreadable":
+        assert numa_host.policy_writes == []
+
+
+@pytest.mark.parametrize("rejected_node", [None, 0, 1])
+def test_auto_numa_worker_start_keeps_concurrency(
+    monkeypatch, numa_host, rejected_node
 ):
     _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 0, 1, 1], visible_gpus=4)
     monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
-    rejected = ["--preferred="]
-    if reject_last_rank:
-        rejected.append("--cpunodebind=1")
-    monkeypatch.setattr(
-        numa_utils,
-        "_probe_numactl_args",
-        lambda args: all(x not in args for x in rejected),
-    )
     vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+    vllm_config.parallel_config.numa_bind_cpus = ["0-1", "0-1", "2-3", "2-3"]
+    if rejected_node is not None:
+        numa_host.rejected_cpus.add(frozenset((0, 1) if rejected_node == 0 else (2, 3)))
 
-    concurrent = _worker_start_mode(monkeypatch, vllm_config)
-
-    assert concurrent is not reject_last_rank
-    assert vllm_config.parallel_config.numa_bind is True
-    assert vllm_config.parallel_config._numa_bind_auto is True
+    assert _worker_start_mode(monkeypatch, vllm_config)
+    assert vllm_config.parallel_config.numa_bind is (rejected_node is None)
+    assert vllm_config.parallel_config._numa_bind_auto is (rejected_node is None)
+    assert (
+        numa_host.policy_writes
+        == {
+            None: [(1, 1), (1, 2)],
+            0: [],
+            1: [(1, 1)],
+        }[rejected_node]
+    )
 
 
 def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
@@ -1104,3 +1270,59 @@ def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
 
     assert vllm_config.parallel_config.numa_bind is False
     assert concurrent
+
+
+def _report_worker_start_context(ready_pipe, **kwargs):
+    ready_pipe.send(os.environ["VLLM_TEST_NUMA_CONTEXT"])
+    ready_pipe.close()
+
+
+@pytest.mark.parametrize("thread_binding", [False, True])
+def test_worker_process_inherits_selected_numa_context(monkeypatch, thread_binding):
+    from vllm.v1.executor import multiproc_executor
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    @contextmanager
+    def record_context(label, *args):
+        monkeypatch.setenv("VLLM_TEST_NUMA_CONTEXT", label)
+        try:
+            yield
+        finally:
+            monkeypatch.delenv("VLLM_TEST_NUMA_CONTEXT")
+
+    ctx = multiprocessing.get_context("spawn")
+    monkeypatch.setattr(multiproc_executor, "get_mp_context", lambda: ctx)
+    monkeypatch.setattr(
+        WorkerProc, "worker_main", staticmethod(_report_worker_start_context)
+    )
+    monkeypatch.setattr(
+        numa_utils, "configure_subprocess", partial(record_context, "wrapper")
+    )
+    monkeypatch.setattr(
+        numa_utils, "bind_worker_thread", partial(record_context, "thread")
+    )
+    config = VllmConfig(device_config=DeviceConfig("cpu"))
+    shared_lock = ctx.Lock()
+    worker = WorkerProc.make_worker_process(
+        config,
+        0,
+        0,
+        "",
+        None,
+        shared_lock,
+        True,
+        numa_binding=numa_utils.WorkerNumaBinding((0,)) if thread_binding else None,
+    )
+    try:
+        assert "VLLM_TEST_NUMA_CONTEXT" not in os.environ
+        assert worker.ready_pipe.poll(30)
+        assert worker.ready_pipe.recv() == ("thread" if thread_binding else "wrapper")
+        worker.proc.join(10)
+        assert worker.proc.exitcode == 0
+    finally:
+        if worker.proc.is_alive():
+            worker.proc.kill()
+            worker.proc.join()
+        worker.ready_pipe.close()
+        if worker.death_writer is not None:
+            worker.death_writer.close()

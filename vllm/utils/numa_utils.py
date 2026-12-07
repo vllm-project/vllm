@@ -12,28 +12,34 @@ import multiprocessing
 import os
 import subprocess
 import sys
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import psutil
-import regex as re
 
 from vllm import envs
-from vllm.utils.cpu_resource_utils import parse_id_list
+from vllm.utils.cpu_resource_utils import get_memory_affinity, parse_id_list
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
+
+_sched_getaffinity = cast(
+    Callable[[int], set[int]], getattr(os, "sched_getaffinity", None)
+)
+_sched_setaffinity = cast(
+    Callable[[int, Iterable[int]], None], getattr(os, "sched_setaffinity", None)
+)
 
 logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
 _MPOL_DEFAULT = 0
-_WORKER_MEMORY_POLICIES = {
-    "--preferred": 1,
-    "--membind": 2,
-}  # MPOL_PREFERRED, MPOL_BIND
+_MPOL_PREFERRED = 1
+_MPOL_BIND = 2
 _NODE_MASK_BITS = ctypes.sizeof(ctypes.c_ulong) * 8
 # Linux reads maxnode - 1 bits from the mask.
 _MAXNODE = ctypes.c_ulong(_NODE_MASK_BITS + 1)
@@ -183,7 +189,6 @@ def _can_auto_bind(
         return False
     try:
         from vllm.platforms import current_platform
-        from vllm.utils.cpu_resource_utils import parse_id_list
 
         if not _is_auto_numa_available(verbose=False, require_unbound_process=True):
             return False
@@ -357,7 +362,14 @@ def _get_numa_node(parallel_config, gpu_index: int) -> int:
     return numa_nodes[gpu_index]
 
 
-def _maybe_get_pct_cpu_binding(numa_nodes: list[int]) -> list[int] | None:
+def _read_node_cpulist(node: int) -> str:
+    return Path(f"/sys/devices/system/node/node{node}/cpulist").read_text().strip()
+
+
+def _maybe_get_pct_cpu_binding(
+    numa_nodes: list[int],
+    read_cpulist: Callable[[int], str] = _read_node_cpulist,
+) -> list[int] | None:
     """Return the union of PCT priority cores across `numa_nodes` (or None).
 
     PCT (Priority Core Turbo) lets a subset of cores boost above the rest;
@@ -379,14 +391,11 @@ def _maybe_get_pct_cpu_binding(numa_nodes: list[int]) -> list[int] | None:
     if sku is None:
         return None
 
-    from vllm.utils.cpu_resource_utils import parse_id_list
-
     stride = sku.priority_stride
     union_cpus: set[int] = set()
     for numa_node in numa_nodes:
-        cpulist_path = Path(f"/sys/devices/system/node/node{numa_node}/cpulist")
         try:
-            cpulist_raw = cpulist_path.read_text().strip()
+            cpulist_raw = read_cpulist(numa_node)
         except OSError:
             continue
         if not cpulist_raw:
@@ -413,33 +422,38 @@ def _maybe_get_pct_cpu_binding(numa_nodes: list[int]) -> list[int] | None:
     return sorted(union_cpus)
 
 
-def _get_cpu_binding(
-    parallel_config, gpu_index: int, numa_nodes: list[int]
-) -> str | None:
-    """Return the CPU list a process should be pinned to (or None)."""
+def _get_worker_numa_spec(
+    parallel_config: "ParallelConfig",
+    local_rank: int,
+    dp_local_rank: int | None = None,
+    *,
+    read_cpulist: Callable[[int], str] = _read_node_cpulist,
+) -> tuple[int, str | None, int]:
+    gpu_index = parallel_config.get_local_gpu_index(local_rank, dp_local_rank)
+    node = _get_numa_node(parallel_config, gpu_index)
     cpu_bindings = parallel_config.numa_bind_cpus
     if cpu_bindings is None:
-        pct_cpus = _maybe_get_pct_cpu_binding(numa_nodes)
-        if pct_cpus is None:
-            return None
-        return ",".join(str(c) for c in pct_cpus)
-
-    if gpu_index >= len(cpu_bindings):
+        pct_cpus = _maybe_get_pct_cpu_binding([node], read_cpulist)
+        cpus = ",".join(map(str, pct_cpus)) if pct_cpus else None
+    elif gpu_index < len(cpu_bindings):
+        cpus = cpu_bindings[gpu_index]
+    else:
         raise ValueError(
             f"GPU index {gpu_index} exceeds numa_bind_cpus size "
             f"{len(cpu_bindings)}. Ensure the binding lists cover every visible GPU."
         )
-    return cpu_bindings[gpu_index]
+    mode = _MPOL_PREFERRED if parallel_config._numa_bind_auto else _MPOL_BIND
+    return node, cpus, mode
 
 
 def _get_numactl_worker_args(
     parallel_config, local_rank: int, dp_local_rank: int | None = None
 ) -> str:
     """Compute the numactl args for a single TP/PP worker subprocess."""
-    gpu_index = parallel_config.get_local_gpu_index(local_rank, dp_local_rank)
-    numa_node = _get_numa_node(parallel_config, gpu_index)
-    cpu_binding = _get_cpu_binding(parallel_config, gpu_index, [numa_node])
-    memory_policy = "preferred" if parallel_config._numa_bind_auto else "membind"
+    numa_node, cpu_binding, mode = _get_worker_numa_spec(
+        parallel_config, local_rank, dp_local_rank
+    )
+    memory_policy = "preferred" if mode == _MPOL_PREFERRED else "membind"
     memory_arg = f"--{memory_policy}={numa_node}"
 
     if cpu_binding is not None:
@@ -569,102 +583,153 @@ def _resolve_numactl_args(numactl_args: str) -> str:
 
 
 class WorkerNumaBinding(NamedTuple):
-    cpus: list[int]
+    cpus: tuple[int, ...]
     mode: int = _MPOL_DEFAULT
-    nodemask: int = 0
+    node: int | None = None
 
 
-def _worker_thread_binding(args: str) -> WorkerNumaBinding | None:
-    """Translate the CPU and optional single-node memory flags for a worker."""
-    if not args:
-        return None
-    cpu_arg, *memory_args = args.split()
-    flag, _, cpulist = cpu_arg.partition("=")
+def _set_mempolicy(mode: int, mask: int) -> None:
+    libnuma = get_libnuma()
+    assert libnuma is not None
+    if libnuma.set_mempolicy(mode, ctypes.byref(ctypes.c_ulong(mask)), _MAXNODE):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _probe_worker_binding(
+    binding: WorkerNumaBinding, allowed_nodes: set[int]
+) -> WorkerNumaBinding:
+    # This runs in a disposable thread so the engine's affinity and policy
+    # are unaffected even if the kernel won't let us restore them.
+    if not binding.cpus:
+        logger.warning("No CPUs available for worker NUMA node %d", binding.node)
+        return WorkerNumaBinding(())
     try:
-        if flag == "--cpunodebind" and re.fullmatch(r"[0-9]+", cpulist):
-            cpulist = Path(
-                f"/sys/devices/system/node/node{cpulist}/cpulist"
-            ).read_text()
-        elif flag != "--physcpubind" or not re.fullmatch(r"[0-9,-]+", cpulist):
-            return None
-        cpus = parse_id_list(cpulist.strip())
-    except (OSError, ValueError):
-        return None
-    if not cpus:
-        return None
-    if not memory_args:
-        return WorkerNumaBinding(cpus)
-    if len(memory_args) != 1:
-        return None
-    flag, _, node = memory_args[0].partition("=")
-    mode = _WORKER_MEMORY_POLICIES.get(flag)
-    if mode is None or not re.fullmatch(r"[0-9]+", node):
-        return None
-    node_id = int(node)
-    if node_id >= _NODE_MASK_BITS:
-        return None
-    return WorkerNumaBinding(cpus, mode, 1 << node_id)
+        _sched_setaffinity(0, binding.cpus)
+    except OSError as e:
+        logger.warning("Cannot set worker CPU affinity %s: %s", binding.cpus, e)
+        return WorkerNumaBinding(())
+    assert binding.node is not None
+    if binding.node not in allowed_nodes:
+        logger.warning("Worker NUMA node %d is outside the memory cpuset", binding.node)
+        return WorkerNumaBinding(binding.cpus)
+    try:
+        _set_mempolicy(binding.mode, 1 << binding.node)
+    except OSError as e:
+        logger.warning("Cannot bind worker memory to node %d: %s", binding.node, e)
+        return WorkerNumaBinding(binding.cpus)
+    return binding
 
 
 def get_worker_thread_bindings(
     parallel_config: "ParallelConfig",
 ) -> list[WorkerNumaBinding] | None:
-    """Prepare every local rank before any thread starts, or keep wrapper starts."""
+    """Prepare bindings for concurrent spawn, or fall back to the serial wrapper."""
     from shutil import which
 
-    if which("numactl") is None:
+    if sys.platform != "linux" or which("numactl") is None:
         return None
+    libnuma = get_libnuma()
+    if (
+        libnuma is None
+        or libnuma.numa_available() < 0
+        or libnuma.numa_max_node() >= _NODE_MASK_BITS
+    ):
+        return None
+
+    try:
+        allowed_cpus = _sched_getaffinity(0)
+        allowed_nodes = set(get_memory_affinity())
+    except (OSError, ValueError):
+        return None
+    if not allowed_nodes:
+        return None
+
+    read_cpulist = cache(_read_node_cpulist)
+
+    @cache
+    def parse_cpus(node: int, cpu_list: str | None) -> tuple[int, ...]:
+        if cpu_list is None:
+            if node not in allowed_nodes:
+                return ()
+            cpu_list = read_cpulist(node)
+        return tuple(parse_id_list(cpu_list))
+
+    can_restore_memory = _get_mempolicy(ctypes.c_ulong()) is not None
     bindings = []
-    for local_rank in range(parallel_config.local_world_size):
-        args = _get_numactl_worker_args(parallel_config, local_rank)
-        binding = _worker_thread_binding(_resolve_numactl_args(args))
-        if binding is None:
-            return None
-        bindings.append(binding)
-    if any(binding.mode for binding in bindings):
-        libnuma = get_libnuma()
-        if (
-            libnuma is None
-            or libnuma.numa_max_node() >= _NODE_MASK_BITS
-            or _get_mempolicy(ctypes.c_ulong()) is None
-        ):
-            return None
+    probed: dict[WorkerNumaBinding, WorkerNumaBinding] = {}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for rank in range(parallel_config.local_world_size):
+            node, cpu_list, mode = _get_worker_numa_spec(
+                parallel_config, rank, read_cpulist=read_cpulist
+            )
+            try:
+                cpus = parse_cpus(node, cpu_list)
+            except (OSError, ValueError):
+                return None
+            # numactl checks explicit CPU lists against the inherited affinity.
+            # Let the wrapper handle ranges with endpoints outside that mask.
+            if cpu_list is not None and not allowed_cpus.issuperset(cpus):
+                return None
+            requested = WorkerNumaBinding(cpus, mode, node)
+            if requested not in probed:
+                probed[requested] = pool.submit(
+                    _probe_worker_binding, requested, allowed_nodes
+                ).result()
+            binding = probed[requested]
+            if binding.mode and not can_restore_memory:
+                return None
+            bindings.append(binding)
+            if not binding.cpus and parallel_config._numa_bind_auto:
+                _disable_auto_numa_bind(parallel_config)
+                bindings.extend(
+                    [binding] * (parallel_config.local_world_size - rank - 1)
+                )
+                break
     return bindings
 
 
 @contextmanager
 def bind_worker_thread(binding: WorkerNumaBinding):
-    """Set affinity and memory policy inherited by a spawned child."""
-    if sys.platform != "linux":
-        raise RuntimeError("Worker thread binding requires Linux")
-    cpus, mode, nodemask = binding
-    original_cpus = os.sched_getaffinity(0)
+    """Apply each worker's bindings to its starting thread for spawn."""
+    if not binding.cpus:
+        yield
+        return
+    original_cpus = _sched_getaffinity(0)
     original_mask = ctypes.c_ulong()
-    original_mode = _get_mempolicy(original_mask) if mode else None
-    if mode and original_mode is None:
+    original_mode = _get_mempolicy(original_mask) if binding.mode else None
+    if binding.mode and original_mode is None:
         raise OSError("Cannot read the starting thread's NUMA memory policy")
-    libnuma = get_libnuma() if mode else None
-    os.sched_setaffinity(0, cpus)
+    _sched_setaffinity(0, binding.cpus)
+    applied_memory_policy = False
+    startup_failed = False
     try:
-        if libnuma is not None and libnuma.set_mempolicy(
-            mode, ctypes.byref(ctypes.c_ulong(nodemask)), _MAXNODE
-        ):
-            error = ctypes.get_errno()
-            raise OSError(
-                error, f"Cannot set worker memory policy: {os.strerror(error)}"
-            )
-        try:
-            yield
-        finally:
-            if libnuma is not None and libnuma.set_mempolicy(
-                original_mode, ctypes.byref(original_mask), _MAXNODE
-            ):
-                error = ctypes.get_errno()
-                raise OSError(
-                    error, f"Cannot restore thread memory policy: {os.strerror(error)}"
-                )
+        if binding.node is not None:
+            _set_mempolicy(binding.mode, 1 << binding.node)
+            applied_memory_policy = True
+        yield
+    except BaseException:
+        startup_failed = True
+        raise
     finally:
-        os.sched_setaffinity(0, original_cpus)
+        try:
+            try:
+                if applied_memory_policy:
+                    assert original_mode is not None
+                    _set_mempolicy(original_mode, original_mask.value)
+            finally:
+                _sched_setaffinity(0, original_cpus)
+        except OSError:
+            if not startup_failed:
+                raise
+            logger.exception("Could not restore the worker starting thread's binding")
+
+
+def _disable_auto_numa_bind(parallel_config: "ParallelConfig") -> None:
+    if parallel_config._numa_bind_auto:
+        parallel_config.numa_bind = False
+        parallel_config.numa_bind_nodes = None
+        parallel_config._numa_bind_auto = False
 
 
 def resolve_numa_bind(
@@ -723,10 +788,7 @@ def configure_subprocess(
     numactl_args = _resolve_numactl_args(numactl_args)
     if not numactl_args:
         # No NUMA binding possible here; launch without the wrapper.
-        if parallel_config._numa_bind_auto:
-            parallel_config.numa_bind = False
-            parallel_config.numa_bind_nodes = None
-            parallel_config._numa_bind_auto = False
+        _disable_auto_numa_bind(parallel_config)
         yield
         return
     if envs.VLLM_WORKER_MULTIPROC_METHOD == "spawn":
