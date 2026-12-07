@@ -58,7 +58,7 @@ them when `requirements/cuda.txt` moves to a new FlashInfer.
 
 Two more depend on FlashInfer's interface, not its version:
 
-- the pinned low-latency MXFP8 GEMM tactics up to 8 rows (GB300) wrap that
+- the pinned low-latency MXFP8 GEMM tactics for 5-8 rows (GB300) wrap that
   GEMM's `autotune_tactics`; without it, or when it does not list a pinned tactic,
   the GEMMs tune over every tactic;
 - the sparse-MLA decode's persistent KV counters need the
@@ -106,7 +106,7 @@ graph.
 | The whole Markov chain in one cooperative kernel per rank, the Markov head sharded by vocabulary over the TP ranks (`sampling/sharded_markov.py`) | the same, at up to 8 request rows (4 at 8 ranks) |
 | Aux hidden-state means on the mHC side stream | all executor steps |
 | Routed experts on CuTe DSL routing and `tcgen05` GEMM kernels (`moe/routed_expert_gemm.py`) | 1-192 rows; the DSpark draft's, with a finalize kernel, 1-8 rows |
-| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's low-latency CuTe DSL MXFP8 GEMM with pinned tactics | 1-8 rows |
+| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's low-latency CuTe DSL MXFP8 GEMM (pinned tactics for 5-8 rows) | 1-8 rows |
 | `fused_wqa_wkv`, `wq_b` and `wo_b` on the low-latency GEMM with a 16-, 32- or 48-row activation tile where its shape has a wide tactic, else on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics | 9-48 rows |
 | `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics instead of per-start autotuning | 49-384 rows |
 | Compressor, indexer-weight and indexer `wk` projections on a low-batch BF16 GEMM; the index key store reads `wk`'s FP32 output | 1-8 rows |
