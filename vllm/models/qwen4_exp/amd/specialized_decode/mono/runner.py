@@ -86,8 +86,7 @@ class MonoRunner:
         cus = torch.cuda.get_device_properties(self.device).multi_processor_count
         if cus < BLOCKS:
             raise RuntimeError(
-                f"Qwen4 monokernel: a launch needs {BLOCKS} CUs and this GPU has "
-                f"{cus} (a partitioned GPU?)"
+                f"Qwen4 monokernel: {cus} CUs (a launch needs {BLOCKS}, a whole GPU)"
             )
         self.max_layers = int(max_layers)
         # word 0: the step epoch; the guard's deadline and error words follow
