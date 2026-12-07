@@ -32,10 +32,6 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mmrs import (
-    GemmRsArMMRSKernel,
-    MMRSFactory,
-)
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
@@ -142,6 +138,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from .ops.gemm_rs import MiniMaxM3GemmRsArMMRSKernel  # noqa: F401  # registers the kernel on MMRSFactory
 from .specialized_decode import specialized_decode_config
 
 if TYPE_CHECKING:
@@ -155,37 +152,6 @@ logger = init_logger(__name__)
 FUSED_MOE_FINALIZE_MAX_TOKENS = 32
 
 _QKV_FUSED_EPILOGUE_MIN_TOKENS = 512
-
-# Smallest batch whose o_proj/down_proj runs the fused GEMM-RS kernel. Below
-# it, the GEMM followed by sp_reduce_scatter is as fast (TP4 GB300, see
-# benchmarks/kernels/benchmark_gemm_rs_ar.py --model minimax_m3). Injected
-# into the kernel selected through MiniMaxM3GemmRsArMMRSKernel.
-_GEMM_RS_MIN_TOKENS = 1024
-
-
-class MiniMaxM3GemmRsArMMRSKernel(GemmRsArMMRSKernel):
-    """GEMM-RS with MiniMax-M3's measured dispatch threshold.
-
-    When the scheduler can never batch `_GEMM_RS_MIN_TOKENS` tokens, the
-    kernel is unavailable and no collective workspace is initialized.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(min_tokens=_GEMM_RS_MIN_TOKENS)
-
-    @classmethod
-    def can_implement(
-        cls, layer: RowParallelLinear, vllm_config: VllmConfig
-    ) -> bool:
-        return super().can_implement(layer, vllm_config) and (
-            vllm_config.scheduler_config.max_num_batched_tokens
-            >= _GEMM_RS_MIN_TOKENS
-        )
-
-
-MMRSFactory.register(
-    MiniMaxM3GemmRsArMMRSKernel, model_types={"minimax_m3_text"}
-)
 
 
 def _supports_qkv_fused_epilogue(attn: "MiniMaxM3SparseAttention") -> bool:
