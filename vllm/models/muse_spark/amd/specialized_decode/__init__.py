@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Muse Spark PTPC FP8 specialized decode on MI300X / MI325X (gfx942, TP8 = EP8):
-persistent FlyDSL launches, one a decoder layer, for plain decode steps of up
-to `runtime.MAX_ROWS` rows (`--monokernel` on gfx942). See README.md."""
+persistent FlyDSL launches, one a decoder layer, for decode steps (plain or
+DSpark verify) of up to `runtime.MAX_ROWS` rows (`--monokernel` on gfx942).
+See README.md."""
 
 import importlib
 
@@ -51,6 +52,7 @@ def attach(lm: nn.Module) -> None:
     route_scale = float(
         lm.vllm_config.model_config.hf_text_config.routed_scaling_factor
     )
+    query_len = lm.vllm_config.uniform_decode_query_len
     model.mono = runtime.SpecializedDecode(
         model,
         rank=rank,
@@ -58,10 +60,12 @@ def attach(lm: nn.Module) -> None:
         device=torch.device("cuda", torch.accelerator.current_device_index()),
         widths=widths,
         route_scale=route_scale,
+        query_len=query_len,
     )
     logger.info(
         "Muse Spark gfx942 decode attached: layers 1-60 of decode steps of %s "
-        "rows run as FlyDSL launches (experts %s)",
+        "rows (%d a request) run as FlyDSL launches (experts %s)",
         ",".join(map(str, widths)),
+        query_len,
         "AITER (16, 16) shuffle" if model.mono.experts_shuffled else "row-major",
     )

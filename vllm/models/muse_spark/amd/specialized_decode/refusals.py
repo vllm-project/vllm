@@ -94,8 +94,9 @@ def deployment_refusals(lm: nn.Module, tp_rank: int, tp_size: int) -> list[str]:
         )
     if getattr(parallel, "use_sequence_parallel_moe", False):
         reasons.append("sequence-parallel MoE on")
-    if vc.speculative_config is not None:
-        reasons.append("speculative decoding on (the kernels serve plain decode)")
+    spec = vc.speculative_config
+    if spec is not None and not spec.use_dspark():
+        reasons.append(f"speculative method {spec.method} (kernels: none or DSpark)")
     if vc.lora_config is not None:
         reasons.append("LoRA on")
     if vc.model_config.dtype != torch.bfloat16:
@@ -226,13 +227,14 @@ def layer_refusals(model: nn.Module) -> list[str]:
 
 
 def step_refusal(
-    rows: int, widths: Sequence[int], names: Sequence[str], aux_layers
+    rows: int, widths: Sequence[int], names: Sequence[str], query_len: int
 ) -> str | None:
-    """Why this step runs stock, from rank-invariant data only; None = kernels."""
+    """Why this step runs stock, from rank-invariant data only; None = kernels.
+
+    `query_len` is the tokens a decode request brings: 1, or 1 + the draft
+    tokens of a DSpark verify step."""
     if rows not in widths:
         return f"rows:{rows}"
-    if aux_layers:
-        return "aux-hidden-states"
     ctx = get_forward_context()
     if ctx.cudagraph_runtime_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
         return f"cudagraph:{ctx.cudagraph_runtime_mode.name}"
@@ -251,8 +253,13 @@ def step_refusal(
             md, "num_extends", None
         ) not in (0, None):
             return "not-decode"
-        if getattr(md, "num_decodes", None) != rows:
-            return f"width:{rows}/{getattr(md, 'num_decodes', None)}"
+        decodes = getattr(md, "num_decodes", None)
+        if decodes is None or decodes * query_len != rows:
+            return f"width:{rows}/{decodes}"
+        if query_len > 1:
+            decode = getattr(md, "decode_metadata", None)
+            if decode is None or decode.max_query_len != query_len:
+                return f"query-len:{getattr(decode, 'max_query_len', None)}"
     return None
 
 

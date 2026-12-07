@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from vllm.logger import init_logger
+from vllm.models.muse_spark.common.layers import norm_then_gated_residual
 
 from ..mono.decoder import _routed_experts
 from ..mono.peer import PeerBuffer
@@ -168,11 +169,13 @@ class Buffers:
 
 
 def built_widths(vllm_config) -> list[int]:
-    """The CUDA graph capture sizes up to `MAX_ROWS` (every decode width
-    vLLM pads to), or its powers of two when there are none."""
+    """The CUDA graph capture sizes up to `MAX_ROWS` that hold whole decode
+    requests (every decode width vLLM pads to), or powers of two of a
+    request's rows when there are none."""
+    q = vllm_config.uniform_decode_query_len
     sizes = vllm_config.compilation_config.cudagraph_capture_sizes or []
-    widths = sorted({s for s in sizes if 1 <= s <= MAX_ROWS})
-    return widths or [1, 2, 4, 8, 16]
+    widths = sorted({s for s in sizes if 1 <= s <= MAX_ROWS and s % q == 0})
+    return widths or [q * n for n in (1, 2, 4, 8, 16) if q * n <= MAX_ROWS]
 
 
 # --------------------------------------------------------------------------
@@ -200,8 +203,10 @@ class SpecializedDecode:
         device,
         widths: Sequence[int],
         route_scale: float,
+        query_len: int = 1,
     ):
         self.rank, self.group, self.device = rank, group, device
+        self.query_len = query_len
         self.refresh_weights(model)
         first = self.tables[FIRST_LAYER]
         ld13, ld2, shuffled = first.w13_ld, first.w2_ld, first.shuffled
@@ -258,9 +263,7 @@ class SpecializedDecode:
                 layers[i].self_attn.attn.layer_name
                 for i in range(FIRST_LAYER, LAST_LAYER + 2)
             ]
-            reason = step_refusal(
-                x.shape[0], tuple(self.widths), names, model.aux_hidden_state_layers
-            )
+            reason = step_refusal(x.shape[0], tuple(self.widths), names, self.query_len)
         if reason is not None:
             if reason not in self._fallbacks:
                 self._fallbacks.add(reason)
@@ -275,7 +278,11 @@ class SpecializedDecode:
 
         from ..model import norm_residual_then_norm  # model.py imports this package
 
+        # aux layer `j` is the residual after layers 0 .. j - 1, as on the stock path
+        aux_layers = model.aux_hidden_state_layers
         y = layers[0](positions, x)
+        if FIRST_LAYER in aux_layers:
+            aux_hidden_states.append(norm_then_gated_residual(y))
         attn = layers[FIRST_LAYER].self_attn
         attn_input, stream = norm_residual_then_norm(
             y, attn.pre_qkv_proj_norm, out_dtype=layers[FIRST_LAYER].default_dtype
@@ -312,10 +319,15 @@ class SpecializedDecode:
                 stream=cur,
             )
             qkv_in = qkv_out
+            if i + 1 in aux_layers:
+                aux_hidden_states.append(bufs.stream(rows).clone())
 
         last = layers[LAST_LAYER + 1]
         o, og = _attend(last.self_attn, qkv_in, positions)
-        return last.after_attention(bufs.stream(rows), last.self_attn.back(o, og))
+        y = last.after_attention(bufs.stream(rows), last.self_attn.back(o, og))
+        if LAST_LAYER + 2 in aux_layers:
+            aux_hidden_states.append(norm_then_gated_residual(y))
+        return y
 
     def poll_health(self) -> None:
         """Raise if a launch timed out waiting for a peer rank or the grid

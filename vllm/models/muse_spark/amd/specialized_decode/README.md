@@ -1,7 +1,8 @@
 # Muse Spark specialized decode (MI300X / MI325X, FlyDSL)
 
 `--monokernel` for `MuseSparkForCausalLM` (Quark PTPC FP8) on MI300X / MI325X:
-decoder layers 1-60 of a plain decode step of up to `MAX_ROWS` rows run as
+decoder layers 1-60 of a decode step (plain, or a DSpark verify step) of up
+to `MAX_ROWS` rows run as
 persistent FlyDSL launches, one a layer, from the layer's attention output to
 the next layer's QKV + o-gate. vLLM's QK-norm / RoPE / KV insert and attention
 op run between the launches; layer 0, layer 61 and every step the kernels do
@@ -13,7 +14,7 @@ not cover run vLLM's stock path.
   raises): gfx942 with 304 CUs, tensor parallel size 8 with
   `--enable-expert-parallel` (linear placement, 32 experts a rank, no EPLB,
   no sequence-parallel MoE), no PP / DP / DCP / PCP, no speculative decoding
-  or LoRA, bf16. Dense layers: FP8 per-channel weights in the row-major
+  other than DSpark, no LoRA, bf16. Dense layers: FP8 per-channel weights in the row-major
   layout (not AITER's preshuffled kernels), dynamic per-token inputs. Experts:
   FP8 `w13` / `w2` with per-channel scales, row-major (Triton MoE) or in
   AITER's (16, 16) shuffle (`--moe-backend aiter`; the kernels address the
@@ -22,8 +23,11 @@ not cover run vLLM's stock path.
   `--attention-config '{"use_prefill_query_quantization": true}'` (FP8-query
   prefill attention) works alongside, since it changes prefills only.
 - Steps (checked every forward; anything else runs stock): decode-only
-  batches whose row count is a built width (the CUDA graph capture sizes up to
-  `MAX_ROWS` = 64), FULL CUDA graph or eager, no aux hidden states. The
+  batches of `uniform_decode_query_len` rows a request (1, or 1 + the draft
+  tokens under DSpark) whose row count is a built width (the CUDA graph
+  capture sizes up to `MAX_ROWS` = 64 that hold whole requests), FULL CUDA
+  graph or eager. DSpark's aux hidden states are copied from the kernels'
+  residual stream after the launch of each aux layer. The
   kernels build and pass their test up to 128 rows, but on MI325X stock with
   the tuned Triton MoE config is as fast from 64 rows on, so wider steps run
   stock.
