@@ -7,6 +7,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
@@ -301,6 +302,12 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         if runtime is None:
             from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
+            extra: dict[str, Any] = {}
+            # The small-input route can hang multi-group CUDA-graph capture;
+            # off by default, small steps take the staged route instead. See
+            # VLLM_ROCM_MEGAMOE_SMALL_ROUTE.
+            if not envs.VLLM_ROCM_MEGAMOE_SMALL_ROUTE:
+                extra["small_m_mtprs"] = ()
             runtime = MegaMoEV2(
                 rank=self.ep_rank,
                 world_size=self.ep_size,
@@ -320,6 +327,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 # here, not per layer: see _ensure_runtimes for why.
                 routed=True,
                 large_m_state_slots=max(self._num_layer_slots, 1),
+                **extra,
             )
             self._runtime_cache[key] = runtime
         return runtime

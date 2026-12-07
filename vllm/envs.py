@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: bool = False
     VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS: int = 160
+    VLLM_ROCM_MEGAMOE_SMALL_ROUTE: bool = False
     VLLM_ROCM_USE_AITER_TRITON_ROPE: bool = False
     VLLM_ROCM_USE_AITER_FP8BMM: bool = False
     VLLM_ROCM_USE_AITER_FP4BMM: bool = False
@@ -1477,6 +1478,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # there. 160 is the measured gfx950 crossover for 2048-key rows, H 8..16.
     "VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "160")
+    ),
+    # Whether the AITER MegaMoE path builds the fused small-input route and
+    # hints decode-sized batches to it. Off by default: the small route can
+    # hang multi-group DEP2/DEP4 CUDA-graph capture (observed in prefill
+    # warm-up), so small steps stay on the staged route and only the eager
+    # large-input route is used. Turn on to reproduce the small-route decode
+    # numbers once capture is stable on your FlyDSL build.
+    "VLLM_ROCM_MEGAMOE_SMALL_ROUTE": lambda: (
+        os.getenv("VLLM_ROCM_MEGAMOE_SMALL_ROUTE", "False").lower() in ("true", "1")
     ),
     # Whether to use aiter rope.
     # By default is disabled.

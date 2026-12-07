@@ -406,6 +406,46 @@ def test_get_runtime_passes_routed_and_slots(monkeypatch):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("small_route", [False, True])
+def test_get_runtime_small_route_switch(monkeypatch, small_route):
+    """VLLM_ROCM_MEGAMOE_SMALL_ROUTE off (default) disables the small-input
+    route (small_m_mtprs=()) so small steps stay on the staged route and the
+    multi-group capture hang is avoided; on, AITER's default is kept."""
+    calls = []
+
+    class FakeMegaMoEV2:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+    fake_mod = ModuleType("aiter.ops.flydsl.kernels.mega_moe")
+    fake_mod.MegaMoEV2 = FakeMegaMoEV2  # type: ignore[attr-defined]
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_runtime_cache", {})
+    for name in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.kernels.mega_moe", fake_mod)
+    monkeypatch.setattr(
+        torch.accelerator, "current_device_index", lambda: 0, raising=False
+    )
+    monkeypatch.setattr(
+        mega_moe_module.envs, "VLLM_ROCM_MEGAMOE_SMALL_ROUTE", small_route
+    )
+
+    experts = _make_experts(monkeypatch, max_num_batched_tokens=128)
+    experts.get_runtime(128)
+
+    assert len(calls) == 1
+    if small_route:
+        assert "small_m_mtprs" not in calls[0]
+    else:
+        assert calls[0]["small_m_mtprs"] == ()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "moe_backend, targets, fused",
     [
