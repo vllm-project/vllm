@@ -1112,8 +1112,9 @@ class Worker(WorkerBase):
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
-            # nearly all the memory warmup may commit: release them, so the
-            # sizing steps run beside only the blocks they address.
+            # nearly all the memory warmup may commit. The sizing steps and
+            # capture address only the null block, so release them:
+            # extend_kv_cache commits the size measured after capture.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
             # Null stale ids past each row's last block, which the shrink unmapped:
             # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
@@ -1124,12 +1125,6 @@ class Worker(WorkerBase):
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
-            if not self.model_config.enforce_eager:
-                # Warmup's blocks hold garbage and capture addresses only the
-                # null block: release them so the graphs fit (encoder graphs
-                # can take GiBs). extend_kv_cache commits the size measured
-                # after capture.
-                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:

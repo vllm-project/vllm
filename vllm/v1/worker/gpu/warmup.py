@@ -597,39 +597,39 @@ def run_kv_cache_sizing_warmup(
     prompt_logprobs = max_logprobs if max_logprobs != 0 else None
     max_num_tokens = model_runner.scheduler_config.max_num_batched_tokens
     max_prompt_len = min(max_num_tokens, model_runner.max_model_len)
-    # Prompt logprobs are computed for every token of a step that requests
-    # them, so request them on a single-prompt step: on the full budget,
-    # max_logprobs=-1 would reserve full-vocab logprobs for every token.
-    # Without room for a second prefill request the steps would be the same.
-    if (
-        prompt_logprobs is not None
-        and max_prompt_len < max_num_tokens
-        and model_runner.max_num_reqs > 1
-    ):
+    # Blocks committed for the steps' prompts would take the memory they
+    # measure, so their KV goes to the null block.
+    with _null_block_writes(model_runner):
+        # Prompt logprobs are computed for every token of a step that requests
+        # them, so request them on a single-prompt step: on the full budget,
+        # max_logprobs=-1 would reserve full-vocab logprobs for every token.
+        # Without room for a second prefill request the steps would be the same.
+        if (
+            prompt_logprobs is not None
+            and max_prompt_len < max_num_tokens
+            and model_runner.max_num_reqs > 1
+        ):
+            run_mixed_prefill_decode_warmup(
+                model_runner,
+                worker_execute_model,
+                worker_sample_tokens,
+                max_prompt_len,
+                prompt_logprobs=prompt_logprobs,
+                prefill_only_fallback=True,
+                mixed_step_context=_measure_sizing_step(model_runner),
+            )
+            prompt_logprobs = None
         run_mixed_prefill_decode_warmup(
             model_runner,
             worker_execute_model,
             worker_sample_tokens,
-            max_prompt_len,
+            max_num_tokens,
             prompt_logprobs=prompt_logprobs,
             prefill_only_fallback=True,
             mixed_step_context=_measure_sizing_step(model_runner),
         )
-        prompt_logprobs = None
-    run_mixed_prefill_decode_warmup(
-        model_runner,
-        worker_execute_model,
-        worker_sample_tokens,
-        max_num_tokens,
-        prompt_logprobs=prompt_logprobs,
-        prefill_only_fallback=True,
-        mixed_step_context=_measure_sizing_step(model_runner),
-    )
-    # The step above holds the fewest prompts. Per-sequence or per-chunk
-    # state (linear attention, SSMs) peaks with a prompt in every slot.
-    # Committing blocks for all its prompts would take the memory the step
-    # measures, so its KV goes to the null block.
-    with _null_block_writes(model_runner):
+        # The step above holds the fewest prompts. Per-sequence or per-chunk
+        # state (linear attention, SSMs) peaks with a prompt in every slot.
         run_mixed_prefill_decode_warmup(
             model_runner,
             worker_execute_model,
@@ -639,22 +639,25 @@ def run_kv_cache_sizing_warmup(
             spread_prefills=True,
             mixed_step_context=_measure_sizing_step(model_runner),
         )
-    if model_runner.model_config.use_mla:
-        from vllm.model_executor.layers.attention.mla_attention import (
-            MLACommonMetadataBuilder,
-        )
+        if model_runner.model_config.use_mla:
+            from vllm.model_executor.layers.attention.mla_attention import (
+                MLACommonMetadataBuilder,
+            )
 
-        # Fill one chunked-context workspace, so the measured peak covers
-        # up-projecting a prefix cache hit's context.
-        workspace_size = (
-            MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(
-                model_runner.vllm_config
+            # Fill one chunked-context workspace, so the measured peak covers
+            # up-projecting a prefix cache hit's context.
+            workspace_size = (
+                MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(
+                    model_runner.vllm_config
+                )
             )
-        )
-        with _measure_sizing_step(model_runner):
-            run_context_prefill_warmup(
-                model_runner, worker_execute_model, worker_sample_tokens, workspace_size
-            )
+            with _measure_sizing_step(model_runner):
+                run_context_prefill_warmup(
+                    model_runner,
+                    worker_execute_model,
+                    worker_sample_tokens,
+                    workspace_size,
+                )
 
 
 @torch.inference_mode()

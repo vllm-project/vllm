@@ -963,7 +963,8 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     """warmup_kernels can commit nearly all the blocks warmup may commit (e.g.
     hybrid models' speculative Mamba blocks for max_num_seqs requests). They
     are released before the sizing steps, whose transients would otherwise not
-    fit beside them; the steps commit only the blocks they address."""
+    fit beside them; the steps write their KV to the null block and commit
+    none."""
     from vllm.v1.worker import gpu_worker
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -980,6 +981,7 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
         kv_cache = model_runner.extensible_kv_cache
         committed["sizing warmup"] = kv_cache.num_committed_blocks
         run_kv_cache_sizing_warmup(model_runner, *args)
+        committed["after sizing warmup"] = kv_cache.num_committed_blocks
 
     monkeypatch.setattr(gpu_worker, "warmup_kernels", recording_warmup_kernels)
     monkeypatch.setattr(
@@ -994,7 +996,7 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     ):
         pass
     assert committed["kernel warmup"] > 1
-    assert committed["sizing warmup"] == 1
+    assert committed["sizing warmup"] == committed["after sizing warmup"] == 1
 
 
 @requires_cuda

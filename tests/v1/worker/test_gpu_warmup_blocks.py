@@ -797,38 +797,6 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
     assert len(step.scheduled_cached_reqs.req_ids) == num_decodes
 
 
-def test_sizing_warmup_spread_step_commits_no_blocks(monkeypatch):
-    """Blocks for a prompt in every slot would take the memory the spread step
-    measures: its KV goes to the null block, so it commits none and still runs
-    the prompts the KV cache can hold."""
-    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
-    runner.model_config = SimpleNamespace(
-        get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
-    )
-    runner.max_num_reqs = 1024
-    # Room for the full-budget step's 129 blocks, not for 1024 prompts.
-    runner.extensible_kv_cache = cache = _StubExtensibleCache(200)
-    monkeypatch.setattr(
-        warmup, "_measure_sizing_step", lambda runner: contextlib.nullcontext()
-    )
-    redirected_steps: list[SchedulerOutput] = []
-
-    def execute_model(scheduler_output) -> None:
-        if runner.block_tables.redirect_writes_to_null_block:
-            redirected_steps.append(scheduler_output)
-
-    warmup.run_kv_cache_sizing_warmup(
-        runner, execute_model, lambda grammar_output: None
-    )
-
-    # Only the full-budget step commits: its 129 blocks and the null block.
-    assert cache.commits == [130]
-    # The 199 blocks besides the null block hold the 64-block prompt and 135
-    # one-block prompts.
-    assert len(redirected_steps[0].scheduled_new_reqs) == 136
-    assert not runner.block_tables.redirect_writes_to_null_block
-
-
 def test_pack_prefill_lens_fewest_prompts_matches_full_length_split():
     """With the fewest prompts that hold the tokens, packing gives the
     full-length prompts and then the remainder, as the mixed warmup always
