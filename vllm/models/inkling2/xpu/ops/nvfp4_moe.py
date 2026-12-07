@@ -40,17 +40,10 @@ from .platform import use_kernel_autotune, use_kernel_td
 GROUP_SIZE = 16
 
 # Batches with fewer rows (token x slot) per expert than `split_dots_bound`
-# take the split-dots path (`use_split_dots`). The bound depends on the
-# shape and on the weight loads (kernel timings, one Intel Arc Pro B70,
-# Inkling 2 expert shapes, uniform top-8 routing, rows per expert 8 / 16 /
-# 32 / 64 / 128; default / split time, w13 and w2):
-# - Mini (hidden 2304, 128 experts), pointer loads: 2.1x at 8 rows,
-#   0.82-0.83 at 16, 0.53-0.70 at 32: split below 16 rows;
-# - Mini, tensor-descriptor loads: 8.4-9.8x at 8, 1.9-2.3x at 16,
-#   0.85-0.93 at 32: split below 32 rows;
-# - Small (hidden 4608, 384 experts), either load path: 1.2x / 3.2-3.4x at
-#   8, 2.0-2.3x / 11x at 16, 1.6-1.85x / 4.2-4.3x at 32, 0.75-0.86 /
-#   0.35-0.36 at 64: split below 64 rows.
+# take the split-dots path (`use_split_dots`). The bound is where the
+# split-dots path stops being faster on the B70 for the Inkling 2 expert
+# shapes: 16 rows for Mini (hidden 2304) with pointer loads, 32 with
+# tensor-descriptor loads, and 64 for Small (hidden 4608) with either.
 # One bound serves both GEMMs, and it uses the mean rows per expert, so a
 # hot expert can get more rows than the bound.
 SPLIT_DOTS_SMALL_HIDDEN_BOUNDS = {False: 16, True: 32}
@@ -146,12 +139,9 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
 
 
 # With `VLLM_TRITON_USE_TD` unset, batches of up to this many rows per expert
-# load the packed weights through a tensor descriptor (`use_nvfp4_moe_td`).
-# Kernel timings, one Intel Arc Pro B70, Inkling-2-Mini experts, uniform
-# top-8 routing, descriptor / pointer time, each with its path and
-# triton.autotune pick: 0.67-0.96 at 1-16 rows per expert (split-dots path;
-# 0.60-0.87 at the same tile), 1.29-1.32 at 24, 1.17-1.18 at 32 and 4.1-4.2
-# at 64-256 (default path; 1.5-2.6 at the same tile at every size).
+# load the packed weights through a tensor descriptor (`use_nvfp4_moe_td`):
+# on the B70 the descriptor load is faster there (split-dots path) and slower
+# above (the default path lowers it to one-row 2D block reads).
 NVFP4_TD_MAX_ROWS_PER_EXPERT = 16
 
 

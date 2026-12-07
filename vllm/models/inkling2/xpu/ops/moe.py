@@ -291,10 +291,8 @@ def _select_kernel_tuned(small: bool):
     (`small`) or more; the fixed 4 / 1 first
     (VLLM_TRITON_FORCE_FIRST_CONFIG). `SMALL` in the key keeps the two
     tuners apart, also in Triton's on-disk autotuning cache."""
-    # More than 256 tokens: the tuned warps were within 0.98-1.00 of the
-    # fixed 1 except where the pick was tuned (Mini, 300 tokens: 0.51; not
-    # carried to 2048), so the fixed warps run (A/A-controlled timings, one
-    # B70).
+    # Above 256 tokens tuning did not beat the fixed warps on the B70, so
+    # that tuner lists the fixed config only.
     warps = (4, 2, 8) if small else (1,)
     # The fixed launch passes no num_stages: XPU's default, 2.
     return autotune(

@@ -343,7 +343,6 @@ vllm/tracing/utils.py:unused-attribute:SpanAttributes.GEN_AI_LATENCY_TIME_IN_SCH
 vllm/tracing/utils.py:unused-attribute:SpanAttributes.GEN_AI_RESPONSE_MODEL
 vllm/tracing/utils.py:unused-attribute:SpanAttributes.GEN_AI_USAGE_NUM_SEQUENCES
 vllm/transformers_utils/chat_templates/registry.py:unused-function:register_chat_template_fallback_path
-vllm/triton_utils/force_first_config.py:unused-function:is_installed
 vllm/usage/usage_lib.py:unused-attribute:UsageMessage.cpu_family_model_stepping
 vllm/usage/usage_lib.py:unused-attribute:UsageMessage.cpu_type
 vllm/usage/usage_lib.py:unused-attribute:UsageMessage.cuda_runtime

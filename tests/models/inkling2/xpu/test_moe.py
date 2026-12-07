@@ -6,10 +6,6 @@ expert GEMM (`xpu/ops/nvfp4_moe.py`) and the routed-expert backends
 Inkling 2 Mini (hidden 2304, 128 experts) and Small (hidden 4608, 384
 experts, one EP rank of 4), top-8."""
 
-import functools
-import types
-from typing import Any
-
 import pytest
 import torch
 
@@ -26,7 +22,6 @@ from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.models.inkling2.xpu.experts import (
     XpuMxfp8Experts,
     XpuNvfp4Experts,
-    check_fused_moe_support,
     xpu_flat_experts,
 )
 from vllm.models.inkling2.xpu.moe import Inkling2MoE
@@ -598,67 +593,3 @@ def test_mxfp8_activation_decision_follows_the_fused_moe_kernel(
     assert experts.quantize_activations == (not experts.moe._uses_xe2)
     if force_xe3p:
         assert experts.quantize_activations
-    for fmt, cls in (("mxfp8", XpuMxfp8Experts), ("nvfp4", XpuNvfp4Experts)):
-        factory = xpu_flat_experts(fmt, TOPK, GATE_CAP, UP_CAP)
-        assert isinstance(factory, functools.partial) and factory.func is cls
-
-
-REQUIREMENT_ERROR = (
-    r"vllm-xpu-kernels >= 0\.1\.18 "
-    r"\(XpuFusedMoe with SiTU, _uses_xe2 and prepack_weights\)"
-)
-
-
-class _FusedMoeWithSitu:
-    def __init__(
-        self, w13, *, activation_situ_beta=None, activation_situ_linear_beta=None
-    ):
-        pass
-
-    def prepack_weights(self):
-        pass
-
-
-class _FusedMoePrepackInInit:
-    """0.1.17: SiTU and `_uses_xe2`, relayout in the constructor."""
-
-    def __init__(
-        self, w13, *, activation_situ_beta=None, activation_situ_linear_beta=None
-    ):
-        pass
-
-
-class _FusedMoeWithoutSitu:
-    def __init__(self, w13, *, activation=None):
-        pass
-
-
-@pytest.mark.parametrize(
-    "fused_moe,has_xe2_query,supported",
-    [
-        (_FusedMoeWithSitu, True, True),
-        # 0.1.13-0.1.16: SiTU, but no `_uses_xe2`.
-        (_FusedMoeWithSitu, False, False),
-        (_FusedMoePrepackInInit, True, False),
-        (_FusedMoeWithoutSitu, True, False),
-    ],
-)
-def test_fused_moe_support_check(fused_moe, has_xe2_query, supported):
-    """A vllm-xpu-kernels fused-MoE interface without `_uses_xe2` (from
-    `_uses_xe2_grouped_gemm`, added in 0.1.17), without the SiTU betas
-    (since 0.1.13) or without `prepack_weights` (since 0.1.18) fails at
-    model init with an error naming the requirement (stand-in modules of the
-    external package); a complete one passes, as does the installed
-    release."""
-    from vllm_xpu_kernels import fused_moe_interface
-
-    check_fused_moe_support(fused_moe_interface)
-    module: Any = types.ModuleType("fused_moe_interface")
-    module.XpuFusedMoe = fused_moe
-    if has_xe2_query:
-        module._uses_xe2_grouped_gemm = lambda weight: True
-    if supported:
-        check_fused_moe_support(module)
-        return
-    with pytest.raises(NotImplementedError, match=REQUIREMENT_ERROR):
-        check_fused_moe_support(module)

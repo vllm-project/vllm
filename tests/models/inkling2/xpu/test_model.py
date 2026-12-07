@@ -7,6 +7,7 @@ tiny random-weight engines of both architectures (TP=1, BF16 KV), with their
 routed-experts capture and the DSpark draft."""
 
 import json
+import logging
 import subprocess
 import sys
 
@@ -19,6 +20,7 @@ from tests.models.inkling2.xpu.utils import (
     TINY_LOOP_CONFIG,
     write_config,
 )
+from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -60,11 +62,20 @@ def test_xpu_dispatch_imports_no_cuda_package():
     )
     line = next(x for x in result.stdout.splitlines() if x.startswith("PROBE="))
     probe = json.loads(line.removeprefix("PROBE="))
-    assert probe["classes"] == {
-        "Inkling2DSparkModel": "vllm.models.inkling2.xpu.dspark",
-        "Inkling2ForConditionalGeneration": "vllm.models.inkling2.xpu.model",
-        "Inkling2LoopForConditionalGeneration": "vllm.models.inkling2.xpu.loop",
+    classes = probe["classes"]
+    assert classes["Inkling2DSparkModel"] == "vllm.models.inkling2.xpu.dspark"
+    assert classes["Inkling2ForConditionalGeneration"] == (
+        "vllm.models.inkling2.xpu.model"
+    )
+    assert classes["Inkling2LoopForConditionalGeneration"] == (
+        "vllm.models.inkling2.xpu.loop"
+    )
+    elsewhere = {
+        name: module
+        for name, module in classes.items()
+        if not module.startswith("vllm.models.inkling2.xpu.")
     }
+    assert not elsewhere, elsewhere
     loaded = [
         name
         for name in probe["modules"]
@@ -267,6 +278,33 @@ def test_loop_blend_matches_per_stream_controllers(tmp_path, dist_init, tokens):
         torch.testing.assert_close(out[s].float(), ref.float(), atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize(
+    "text_overrides,warns",
+    [
+        ({"loop_share_cache": True}, True),
+        ({"loop_share_cache": True, "loop_num_passes": 1}, False),
+        ({}, False),
+    ],
+    ids=["shared-cache", "single-pass", "separate-pass-caches"],
+)
+def test_loop_shared_cache_warning(
+    tmp_path, dist_init, caplog_vllm, text_overrides, warns
+):
+    """Building the looped model warns once for multiple loop passes with a
+    shared KV cache, as `nvidia/loop.py` does."""
+    config = _vllm_config(
+        tmp_path, TINY_LOOP_CONFIG, hf_overrides={"text_config": text_overrides}
+    )
+    _build_model(config)
+    prefix = "Inkling2 loop_share_cache=True with multiple loop passes"
+    warnings = [
+        record
+        for record in caplog_vllm.records
+        if record.levelno == logging.WARNING and record.getMessage().startswith(prefix)
+    ]
+    assert len(warnings) == int(warns)
+
+
 def _memory_fraction(fraction: float, min_gib: float = 4.0) -> float:
     """`fraction` of the device memory, at least `min_gib` GiB."""
     total = current_platform.get_device_total_memory() / 2**30
@@ -457,9 +495,9 @@ def test_graphs_match_eager(vllm_runner, tmp_path, config):
 
 
 def _dspark_run(vllm_runner, model, prompts, draft_sample_method):
-    """Tokens of `prompts` (24 per prompt, greedy unless probabilistic
-    drafting) and the drafted / accepted token counts (0 / 0 without a
-    draft)."""
+    """(tokens, text, top-5 logprobs) of `prompts` (24 tokens per prompt,
+    greedy unless probabilistic drafting) and the drafted / accepted token
+    counts (0 / 0 without a draft)."""
     from tests.v1.e2e.spec_decode.utils import get_spec_decode_metric_value
 
     spec = None
@@ -478,6 +516,7 @@ def _dspark_run(vllm_runner, model, prompts, draft_sample_method):
                 temperature=1.0 if draft_sample_method == "probabilistic" else 0,
                 ignore_eos=True,
                 detokenize=False,
+                logprobs=5,
             ),
         )
         counts: list[float] = [0.0, 0.0]
@@ -487,7 +526,10 @@ def _dspark_run(vllm_runner, model, prompts, draft_sample_method):
                 get_spec_decode_metric_value(metrics, f"vllm:spec_decode_num_{n}")
                 for n in ("draft_tokens", "accepted_tokens")
             ]
-    return [list(o.outputs[0].token_ids) for o in outputs], counts
+    results = [
+        (list(o.outputs[0].token_ids), "", o.outputs[0].logprobs) for o in outputs
+    ]
+    return results, counts
 
 
 @pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
@@ -495,20 +537,27 @@ def test_tiny_model_dspark_generates(vllm_runner, tmp_path, draft_sample_method)
     """The DSpark draft (dummy weights; target feature capture, draft KV and
     graphs) drafts 7 tokens per step for a chunked 298-token prompt next to
     a short one. With dummy weights the greedy draft never matches the
-    target, so greedy drafting checks the rejection path: the tokens equal
-    the target's own greedy decode. Probabilistic drafting at temperature 1
-    checks the acceptance path: drafted tokens are accepted."""
+    target, so greedy drafting checks the rejection path: the tokens match
+    the target's own greedy decode up to near-ties (`check_logprobs_close`:
+    verification runs other batch shapes than plain decode). Probabilistic
+    drafting at temperature 1 checks the acceptance path: drafted tokens are
+    accepted."""
     model = write_config(tmp_path, TINY_CONFIG)
     prompts = [list(range(2, 300)), [5, 5, 5]]
-    tokens, (drafted, accepted) = _dspark_run(
+    outputs, (drafted, accepted) = _dspark_run(
         vllm_runner, model, prompts, draft_sample_method
     )
     assert drafted > 0 and 0 <= accepted <= drafted
     if draft_sample_method == "probabilistic":
         assert accepted > 0
-    for token_ids in tokens:
+    for token_ids, _, _ in outputs:
         assert len(token_ids) == 24
         assert all(0 <= t < 1000 for t in token_ids)
     if draft_sample_method == "greedy":
         raw, _ = _dspark_run(vllm_runner, model, prompts, None)
-        assert tokens == raw
+        check_logprobs_close(
+            outputs_0_lst=raw,
+            outputs_1_lst=outputs,
+            name_0="no-draft",
+            name_1="dspark",
+        )

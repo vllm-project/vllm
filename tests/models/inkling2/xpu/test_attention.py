@@ -617,10 +617,12 @@ def test_block_attention_descriptor_path_matches_pointer_path(
     inputs = _draft_case(64)
     k, v = inputs["key_cache"], inputs["value_cache"]
     group = inputs["q"].shape[1] // k.shape[2]
-    assert rel_ops.use_kv_descriptors(k, v, rel_ops._block_m(_DRAFT_BLOCK, group))
+    block_m = rel_ops._block_m(_DRAFT_BLOCK, group)
     outs = []
     for use_td in ("1", "0"):
         kernel_env(VLLM_TRITON_USE_TD=use_td)
+        # The launch below takes the descriptor loads exactly when asked to.
+        assert rel_ops.use_kv_descriptors(k, v, block_m) == (use_td == "1")
         outs.append(_run_draft(inputs, is_local, num_splits))
     assert not outs[0].isnan().any()
     torch.testing.assert_close(outs[0], outs[1], atol=1e-2, rtol=1e-2)

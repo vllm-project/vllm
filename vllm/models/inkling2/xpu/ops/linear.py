@@ -266,14 +266,10 @@ def _token_bucket(tokens: int) -> int:
     return next(b for b, _ in _TOKEN_BUCKETS if tokens <= b)
 
 
-# Where tuning gave no gain (A/A-controlled kernel timings, one B70, Inkling 2
-# router N = 128 / 384 and dynamic-tap N = 32 shapes), the fixed tile runs:
-# up to 16 tokens (tuned / fixed 0.95-1.04, so that bucket lists the fixed
-# tile only); 17-128 tokens with N > 128 (the Small router: the pick was
-# 1.05-1.19x slower than the fixed tile); above 256 tokens with N > 32 (both
-# routers 1.02). Tuning stays where it gained: 17-128 tokens at N <= 128
-# (0.75-0.86) and 129-256 tokens (0.50-0.88); above 256 tokens the N = 32
-# taps run the one tile that fits their width (0.61 of the fixed tile).
+# The fixed tile runs alone where tuning did not beat it on the B70 (Inkling 2
+# router N = 128 / 384 and dynamic-tap N = 32 shapes): up to 16 tokens,
+# 17-128 tokens with N > 128, and above 256 tokens with N > 32. The other
+# buckets keep their tuned tiles.
 _FIXED_ONLY_ABOVE_N = {128: 128, 1 << 62: 32}
 
 

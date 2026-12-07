@@ -69,7 +69,10 @@ class Inkling2VisionAttention(nn.Module):
         qkv = self.qkv_proj(hidden)
         apply_rotary_qk_(qkv, metadata.meta, self.num_heads)
         q, k, v = qkv.view(-1, 3, self.num_heads, self.head_dim).unbind(1)
-        kwargs = dict(
+        out = flash_attn_varlen_func(
+            q,
+            k,
+            v,
             cu_seqlens_q=metadata.cu_seqlens,
             cu_seqlens_k=metadata.cu_seqlens,
             max_seqlen_q=metadata.max_seqlen,
@@ -77,7 +80,6 @@ class Inkling2VisionAttention(nn.Module):
             softmax_scale=self.head_dim**-0.5,
             causal=False,
         )
-        out = flash_attn_varlen_func(q, k, v, **kwargs)
         return self.out_proj(out.view(hidden.shape))
 
 

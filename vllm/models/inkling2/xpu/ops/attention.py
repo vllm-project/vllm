@@ -384,8 +384,7 @@ def _decode_attention(
         return
     # Small batches spread the merge over more programs; larger ones merge a
     # whole head per (narrow) program. Large batches always run this fixed
-    # config: the tuned picks were within 0.96-1.00 of it (A/A-controlled
-    # timings on a B70).
+    # config: tuning did not beat it on the B70.
     if large:
         block_d, num_warps = head_dim, 2 if num_splits > 32 else 1
     else:

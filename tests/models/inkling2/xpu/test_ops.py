@@ -28,6 +28,7 @@ from vllm.models.inkling2.xpu.ops.attn_res import attn_res
 from vllm.models.inkling2.xpu.ops.conv_mix import conv_mix
 from vllm.models.inkling2.xpu.ops.loop import pair_rms_norm
 from vllm.models.inkling2.xpu.ops.norm import rms_norm
+from vllm.models.inkling2.xpu.ops.platform import use_kernel_td
 from vllm.models.inkling2.xpu.ops.sconv import (
     attention_prologue,
     shift_rel_proj,
@@ -400,9 +401,11 @@ def test_attn_res_without_norm_returns_fp32_mix(num_stack, with_addend, tokens):
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-4)
 
 
-def _run_short_conv(steps, fused_residual, pad, seed=0):
+def _run_short_conv(steps, fused_residual, pad, seed=0, td_inputs=None):
     """`short_conv` over the chunked `steps` of 4 requests: per request the
-    concatenated outputs and its inputs, and the conv-state cache."""
+    concatenated outputs and its inputs, and the conv-state cache. With a
+    `td_inputs` list, appends per launch whether its tensors meet the
+    tensor-descriptor condition of `short_conv`."""
     torch.manual_seed(seed)
     block, heads, stream_width, offset, row = 4, 2, 128, 128, 1024
     channels = heads * stream_width
@@ -426,6 +429,12 @@ def _run_short_conv(steps, fused_residual, pad, seed=0):
             if fused_residual:
                 kwargs["out"] = kwargs["residual"]
             x, meta = pad_rows(x, meta, pad)
+        if td_inputs is not None:
+            td_inputs.append(
+                tensor_descriptor_compatible(
+                    x, kwargs.get("out"), kwargs.get("addend"), kwargs.get("residual")
+                )
+            )
         out = short_conv(x, weight, cache, *meta, offset, stream_width, **kwargs)
         for j, i in enumerate(reqs):
             outs[i].append(out[starts[j] : starts[j + 1]])
@@ -456,7 +465,13 @@ def test_short_conv_descriptor_path_matches_pointer_path(kernel_env, fused_resid
     results = []
     for use_td in ("0", "1"):
         kernel_env(VLLM_TRITON_USE_TD=use_td)
-        outs, _, cache = _run_short_conv(LONG_STEPS, fused_residual, 0)
+        assert use_kernel_td() == (use_td == "1")
+        td_inputs: list[bool] = []
+        outs, _, cache = _run_short_conv(
+            LONG_STEPS, fused_residual, 0, td_inputs=td_inputs
+        )
+        # Every launch could take the descriptor path, so with TD on it did.
+        assert td_inputs and all(td_inputs)
         results.append((outs, cache))
     (td_outs, td_cache), (outs, cache) = results[1], results[0]
     assert torch.equal(td_cache, cache)
