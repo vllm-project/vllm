@@ -314,8 +314,8 @@ def _unrepeat(
     offset: int,
     dims: list[tuple[int, int, int]],
 ) -> list[tuple[Box, int, tuple[int, ...], tuple[int, ...]]]:
-    """(box, destination offset, shape, strides) per residue mod r of a copy
-    from a `repeat_interleave`."""
+    """(box, destination offset, shape, strides) per residue mod r of the
+    repeated dim, so each write reads its box once."""
     inner, d, r = rep
     virtual = list(inner.shape)
     virtual[d] *= r

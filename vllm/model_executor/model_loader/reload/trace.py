@@ -88,6 +88,8 @@ class TraceTensor(torch.Tensor):
     _sink: "_PlanSink"
     _geom: torch.Tensor | None
     _lost: str | None
+    # after repeat_interleave: `_geom` views the repeated shape; this is
+    # (geometry before the repeat, dim, repeats)
     _rep: tuple[torch.Tensor, int, int] | None
 
     @staticmethod
