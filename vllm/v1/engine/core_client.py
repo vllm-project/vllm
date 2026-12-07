@@ -1836,9 +1836,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
         self._prefill_token_lb: PrefillTokenDPLB | None = (
             PrefillTokenDPLB(
                 client_count,
-                max_num_batched_tokens=(
-                    vllm_config.scheduler_config.max_num_batched_tokens
-                ),
                 shared_state=dplb_shared_state,
             )
             if vllm_config.parallel_config.data_parallel_lb_mode == "prefill_tokens"

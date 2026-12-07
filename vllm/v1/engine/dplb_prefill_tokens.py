@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prefill-token-aware load balancing helper for `DPLBAsyncMPClient`."""
 
-import math
-import random
 import sys
 import time
 from collections import Counter, defaultdict
@@ -14,14 +12,6 @@ from typing import Any, Protocol, cast
 
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.v1.engine import EngineCoreRequest
-
-# Boltzmann soft-argmin parameters used when multiple API servers cannot share
-# local SHM state (e.g. multi-host front-ends) so concurrent servers spread
-# across similarly loaded ranks instead of all herding onto one rank between
-# coordinator snapshots.
-_SOFTMAX_TEMP_RATIO = 0.20
-_MAX_STEP_TEMP_FLOOR = 8192
-_MAX_EXP_ARG = 50.0
 
 # Minimum engine capacity for the shared-memory counter table (~1.5 KiB for 64
 # engines) so Elastic EP scale-up stays within the shared buffer.
@@ -65,10 +55,9 @@ class SharedPrefillTokenState:
             waiting[i] + running[i] + max(0, dispatched_reqs[i] - admitted_reqs[i])
         )
 
-    This eliminates both thundering-herd collisions and Boltzmann random
-    sampling collisions on equal-length bursts (e.g. C1) while preserving exact
-    in-flight accounting across heterogeneous prefill streams (C2/C3) and
-    decode-only tie-breaking.
+    This eliminates cross-process routing collisions on equal-length bursts
+    (e.g. C1) while preserving exact in-flight accounting across heterogeneous
+    prefill streams (C2/C3) and decode-only tie-breaking.
     """
 
     CONFIG_KEY = "mp_dplb_prefill_tokens"
@@ -119,31 +108,22 @@ class PrefillTokenDPLB:
     With multiple co-located API servers (`client_count > 1` and shared memory
     attached via `SharedPrefillTokenState`), selection runs deterministic
     exact-conservation `argmin` across all local API servers under a tiny
-    cross-process lock—eliminating both thundering-herd and random-collision
-    imbalance across equal-length and heterogeneous workloads.
+    cross-process lock—eliminating cross-process routing collisions across
+    equal-length and heterogeneous workloads.
 
-    When multiple API servers cannot share local SHM (e.g. multi-host
-    front-ends), selection falls back to Boltzmann soft-argmin sampling (scaled
-    by the mean token load and floored by one prefill step, up to 8192 tokens)
-    so concurrent servers spread across similarly loaded ranks. Single-client
-    deployments (`client_count == 1`) and exact token ties (including idle or
-    decode-only states) use deterministic `(tok_score, req_score)` argmin.
+    When shared memory is unavailable (single API server or multi-host
+    front-ends), selection uses deterministic per-client `(tok_score,
+    req_score)` argmin with local optimistic increments.
     """
 
     def __init__(
         self,
         client_count: int,
-        max_num_batched_tokens: int = 2048,
-        rng: random.Random | None = None,
         shared_state: SharedPrefillTokenState | None = None,
         clock_ms: Callable[[], int] = _monotonic_ms,
         idle_heal_ms: int = _DEFAULT_IDLE_HEAL_MS,
     ) -> None:
         self.client_count = client_count
-        self._step_temp_floor = float(
-            min(max(1, max_num_batched_tokens), _MAX_STEP_TEMP_FLOOR)
-        )
-        self._rng = rng if rng is not None else random.Random()
         self._shared = shared_state
         self._clock_ms = clock_ms
         self._idle_heal_ms = idle_heal_ms
@@ -302,11 +282,7 @@ class PrefillTokenDPLB:
             return self._select_engine_index_shm(current_counts, request)
 
         num_engines = len(current_counts)
-        tok_scores: list[float] = []
         min_score = (float(sys.maxsize), float(sys.maxsize))
-        min_tok = float(sys.maxsize)
-        max_tok = 0.0
-        tok_sum = 0.0
         eng_index = 0
         for i in range(num_engines):
             idx = (eng_start_index + i) % num_engines
@@ -318,33 +294,10 @@ class PrefillTokenDPLB:
             if waiting:
                 req_score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
             tok_score = self._token_score(entry, eng, inflight)
-            if self.client_count > 1:
-                tok_scores.append(tok_score)
-                tok_sum += tok_score
-                if tok_score < min_tok:
-                    min_tok = tok_score
-                if tok_score > max_tok:
-                    max_tok = tok_score
             score = (tok_score, req_score)
             if score < min_score:
                 min_score = score
                 eng_index = idx
-
-        if self.client_count > 1 and max_tok > min_tok:
-            temp = max(
-                self._step_temp_floor,
-                _SOFTMAX_TEMP_RATIO * (tok_sum / num_engines),
-            )
-            weights = [
-                math.exp(-min(_MAX_EXP_ARG, (t - min_tok) / temp)) for t in tok_scores
-            ]
-            threshold = self._rng.random() * sum(weights)
-            acc = 0.0
-            for i, weight in enumerate(weights):
-                acc += weight
-                if acc >= threshold:
-                    eng_index = (eng_start_index + i) % num_engines
-                    break
 
         prompt_tokens = self._prompt_tokens(request)
         chosen_entry = current_counts[eng_index]
