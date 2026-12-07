@@ -10,6 +10,8 @@ import numpy as np
 import prometheus_client
 import pytest
 import torch
+from tokenizers import Tokenizer, decoders, models
+from transformers import TokenizersBackend
 
 from tests.v1.engine.utils import (
     NUM_PROMPT_LOGPROBS_UNDER_TEST,
@@ -40,6 +42,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreRequest,
     FinishReason,
+    SpecDecodeDelta,
 )
 from vllm.v1.engine.output_processor import (
     OutputProcessor,
@@ -2207,3 +2210,61 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+@pytest.mark.parametrize("stop, reason", [("xxx", "stop"), ("!", "length")])
+def test_spec_decode_metrics_accumulate_until_finish(stop, reason, detailed):
+    params = SamplingParams(stop=stop, max_tokens=4)
+    tokenizer = Tokenizer(models.WordLevel({"prompt": 0, "x": 1}))
+    tokenizer.decoder = decoders.Fuse()
+    frontend = OutputProcessor(
+        TokenizersBackend(tokenizer_object=tokenizer), collect_stats=False
+    )
+    frontend.add_request(
+        EngineCoreRequest(
+            request_id="r",
+            external_req_id="r",
+            prompt_token_ids=[0],
+            mm_features=None,
+            sampling_params=params,
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        ),
+        prompt=None,
+    )
+
+    for i, (ids, drafted, verified, accepted) in enumerate(
+        [([1], 0, 0, 0), ([1, 1], 3, 2, 1), ([1], 2, 1, 0)]
+    ):
+        steps = [(drafted, accepted, verified)] if i else []
+        step = EngineCoreOutput(
+            request_id="r",
+            new_token_ids=ids,
+            spec_decode_delta=SpecDecodeDelta(3, detailed, steps),
+            finish_reason=FinishReason.LENGTH if i == 2 else None,
+        )
+        (out,) = frontend.process_outputs([step]).request_outputs
+        assert isinstance(out, RequestOutput)
+        (completion,) = out.outputs
+        if out.finished:
+            break
+        assert completion.spec_decode_metrics is None
+
+    assert completion.finish_reason == reason
+    assert completion.spec_decode_metrics is not None
+    stats = completion.spec_decode_metrics.to_dict()
+    assert stats["acceptance_histogram"] == (
+        [0, 1, 0, 0] if reason == "stop" else [1, 1, 0, 0]
+    )
+    assert stats["num_draft_tokens"] == (3 if reason == "stop" else 5)
+    assert stats["num_verified_draft_tokens"] == (2 if reason == "stop" else 3)
+    if detailed:
+        assert stats["per_step_accepted"] == ([1] if reason == "stop" else [1, 0])
+        assert stats["per_step_drafted"] == ([3] if reason == "stop" else [3, 2])
+        assert stats["per_step_verified"] == ([2] if reason == "stop" else [2, 1])
+    else:
+        assert "per_step_accepted" not in stats

@@ -21,7 +21,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
-    EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeDelta,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -372,6 +372,11 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
                         Some(token_logprobs(token_ids)),
                         None,
                     );
+                    output.spec_decode_delta = Some(Box::new(SpecDecodeDelta {
+                        num_spec_tokens: 3,
+                        detailed: true,
+                        steps: vec![(3, step as u32 % 3, 2)],
+                    }));
                     // One [layer, top_k] = [1, 2] routing row per token.
                     let rows: Vec<u8> = token_ids.iter().flat_map(|&id| [id as u8, 0]).collect();
                     output.routed_experts = Some(Box::new(WireNdArray::from_raw(
@@ -440,6 +445,43 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
         start,
         end,
     };
+    // Each snapshot ends at its delivery boundary, even if a consumer keeps
+    // earlier outputs alive. The terminal snapshot covers every verify step.
+    let steps: Vec<_> = outputs
+        .iter()
+        .map(|out| {
+            let metrics = &out.spec_decode_metrics.as_ref().unwrap().totals;
+            assert_eq!(
+                metrics.num_draft_tokens,
+                3 * metrics.per_step_accepted.len() as u64
+            );
+            metrics.per_step_accepted.as_slice()
+        })
+        .collect();
+    assert_eq!(steps, [&[0][..], &[0, 1, 2, 0], &[0, 1, 2, 0, 1, 2]]);
+    assert_eq!(
+        outputs.last().unwrap().spec_decode_metrics.as_ref().unwrap().totals.histogram,
+        [2, 2, 2, 0]
+    );
+    // A text stop on token 2 is in the first raw step of merged tokens
+    // [2, 3, 4, 5]. Later verify steps must not count toward that request.
+    let stopped = outputs[1].spec_decode_metrics.clone().unwrap().into_metrics(Some(1));
+    assert_eq!(stopped.histogram, [1, 1, 0, 0]);
+    assert_eq!(stopped.per_step_accepted, [0, 1]);
+    assert_eq!(
+        (stopped.num_draft_tokens, stopped.num_verified_tokens),
+        (6, 4)
+    );
+    // Stopping on token 4 (in the raw step which also produced 5) keeps the whole step.
+    assert_eq!(
+        outputs[1]
+            .spec_decode_metrics
+            .clone()
+            .unwrap()
+            .into_metrics(Some(3))
+            .per_step_accepted,
+        [0, 1, 2, 0]
+    );
     // Each output carries the labels of its own tokens, merged like the tokens.
     let labels = |runs: &[(&str, usize)]| {
         let mut labels = WeightVersions::default();

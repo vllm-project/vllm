@@ -160,6 +160,9 @@ pub struct EngineCoreOutput {
     /// set on its final output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<(String, u64, u64)>>,
+    /// Verify steps since the previous output. Older engines send a terminal snapshot.
+    #[serde(default, deserialize_with = "deserialize_spec_decode_delta")]
+    pub spec_decode_delta: Option<Box<SpecDecodeDelta>>,
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
@@ -187,6 +190,56 @@ impl RequestError {
     pub fn is_validation_error(&self) -> bool {
         self.code == Self::VALIDATION_ERROR
     }
+}
+
+/// Compact engine wire format. Each step contains (drafted, accepted, verified).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
+pub struct SpecDecodeDelta {
+    pub num_spec_tokens: u32,
+    pub detailed: bool,
+    pub steps: Vec<(u64, u32, u64)>,
+}
+
+// Older Omni engines put their multimodal output map in this extension slot.
+fn deserialize_spec_decode_delta<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<Box<SpecDecodeDelta>>, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::SeqAccessDeserializer};
+
+    struct DeltaVisitor;
+    impl<'de> Visitor<'de> for DeltaVisitor {
+        type Value = Option<Box<SpecDecodeDelta>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a spec-decode delta, a legacy Omni output map, or nil")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let delta = SpecDecodeDelta::deserialize(SeqAccessDeserializer::new(seq))?;
+            if delta.steps.iter().any(|(_, accepted, _)| *accepted > delta.num_spec_tokens) {
+                return Err(serde::de::Error::custom(
+                    "accepted tokens exceed the histogram width",
+                ));
+            }
+            Ok(Some(Box::new(delta)))
+        }
+    }
+    de.deserialize_any(DeltaVisitor)
 }
 
 /// Raw per-sequence speculative-decoding accumulator.
@@ -589,6 +642,8 @@ mod tests {
             .clone();
         // Omni appends multimodal_output, is_segment_finished, and
         // new_prompt_len_snapshot. Unknown payloads may contain nested values.
+        // This frame came from Omni before the delta slot was added.
+        assert_eq!(fields.pop(), Some(OpaqueValue::Nil));
         fields.extend([
             OpaqueValue::Map(vec![(
                 "audio".into(),
@@ -670,6 +725,7 @@ mod tests {
                             error: None,
                             watermarking: None,
                             aux_objects: None,
+                            spec_decode_delta: None,
                         },
                     ],
                     scheduler_stats: None,

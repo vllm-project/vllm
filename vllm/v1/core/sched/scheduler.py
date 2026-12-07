@@ -85,7 +85,6 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
     PrefixCacheStats,
-    RequestSpecDecodeMetrics,
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -2511,11 +2510,9 @@ class Scheduler(SchedulerInterface):
             ):
                 # Not a prefill chunk, so this step added placeholders.
                 request.num_output_placeholder_steps -= 1
-            verified_draft = scheduled_spec_token_ids and (
+            if scheduled_spec_token_ids and (
                 generated_token_ids or self.num_sampled_tokens_per_step == 0
-            )
-            if verified_draft:
-                assert scheduled_spec_token_ids is not None
+            ):
                 if num_drafted_tokens_per_req is not None:
                     assert num_verified_tokens_per_req is not None
                     num_draft_tokens = num_drafted_tokens_per_req[req_index]
@@ -2542,12 +2539,9 @@ class Scheduler(SchedulerInterface):
                     num_accepted_tokens=num_accepted,
                     num_verified_tokens=num_verified,
                 )
-                if request.spec_decode_metrics is not None:
-                    request.spec_decode_metrics.observe(
-                        num_draft_tokens=num_draft_tokens,
-                        num_accepted=num_accepted,
-                        detailed=self.spec_decode_metrics_level == "detailed",
-                        num_verified_tokens=num_verified,
+                if request.pending_spec_decode_steps is not None:
+                    request.pending_spec_decode_steps.append(
+                        (num_draft_tokens, num_accepted, num_verified)
                     )
 
             # Frees inputs held back by pending output placeholders.
@@ -2694,26 +2688,6 @@ class Scheduler(SchedulerInterface):
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
             if should_emit_output:
-                spec_metrics = request.spec_decode_metrics
-                if spec_metrics is not None and finish_reason is None:
-                    if (
-                        request.sampling_params is not None
-                        and request.sampling_params.stop
-                    ):
-                        # The frontend can finish this request on this output. Send
-                        # only this step, even at the detailed reporting level.
-                        spec_metrics = RequestSpecDecodeMetrics.new(
-                            self.num_spec_tokens
-                        )
-                        if verified_draft:
-                            spec_metrics.observe(
-                                num_draft_tokens=num_draft_tokens,
-                                num_accepted=num_accepted,
-                                num_verified_tokens=num_verified,
-                                detailed=self.spec_decode_metrics_level == "detailed",
-                            )
-                    else:
-                        spec_metrics = None
                 client_outputs = outputs[request.client_index]
                 if num_logprob_positions is not None:
                     logprob_rows[request.client_index].append(
@@ -2732,7 +2706,10 @@ class Scheduler(SchedulerInterface):
                         stop_reason=request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
-                        spec_decode_metrics=spec_metrics,
+                        spec_decode_delta=request.take_spec_decode_delta(
+                            self.num_spec_tokens,
+                            self.spec_decode_metrics_level == "detailed",
+                        ),
                         kv_transfer_params=kv_transfer_params,
                         ec_transfer_params=ec_transfer_params,
                         trace_headers=request.trace_headers,
@@ -3260,9 +3237,7 @@ class Scheduler(SchedulerInterface):
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
-                request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
-                    self.num_spec_tokens
-                )
+                request.pending_spec_decode_steps = []
             if self.connector is not None:
                 kv_transfer_params = request.kv_transfer_params
                 if kv_transfer_params and kv_transfer_params.get("do_remote_prefill"):

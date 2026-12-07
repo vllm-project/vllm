@@ -12,7 +12,7 @@ use futures::{Stream, StreamExt as _, pin_mut};
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
+    EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, SpecDecodeDelta, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -174,6 +174,49 @@ fn finish_reason_from_engine(
     })
 }
 
+/// Cumulative counts at the end of a delivery, plus the raw step boundaries
+/// needed if a text stop truncates a coalesced delivery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecDecodeSnapshot {
+    pub totals: Arc<RequestSpecDecodeMetrics>,
+    later_deltas: Vec<(usize, Box<SpecDecodeDelta>)>,
+}
+
+impl From<RequestSpecDecodeMetrics> for SpecDecodeSnapshot {
+    fn from(metrics: RequestSpecDecodeMetrics) -> Self {
+        Self {
+            totals: Arc::new(metrics),
+            later_deltas: Vec::new(),
+        }
+    }
+}
+
+impl SpecDecodeSnapshot {
+    /// Keep all verify work up to and including the raw output containing the
+    /// last retained token. A speculative step can yield more than one token.
+    pub fn into_metrics(self, kept_tokens: Option<usize>) -> RequestSpecDecodeMetrics {
+        let mut totals = Arc::unwrap_or_clone(self.totals);
+        if let Some(limit) = kept_tokens {
+            for (offset, delta) in self.later_deltas.into_iter().rev() {
+                if offset < limit {
+                    break;
+                }
+                for (drafted, accepted, verified) in delta.steps {
+                    totals.histogram[accepted as usize] -= 1;
+                    totals.num_draft_tokens -= drafted;
+                    totals.num_verified_tokens -= verified;
+                    if delta.detailed {
+                        totals.per_step_drafted.pop();
+                        totals.per_step_accepted.pop();
+                        totals.per_step_verified.pop();
+                    }
+                }
+            }
+        }
+        totals
+    }
+}
+
 /// Token and logprob output item returned by [`GenerateOutputStream`].
 ///
 /// Original Python output reference:
@@ -200,8 +243,8 @@ pub struct GenerateOutput {
     pub ec_transfer_params: Option<Box<serde_json::Value>>,
     /// Sampling support sets aligned one-to-one with `token_ids`.
     pub sampling_mask: Option<SamplingMask>,
-    /// Per-request speculative-decoding metrics, present on terminal outputs.
-    pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
+    /// Cumulative verify counts through this output, including a frontend text stop.
+    pub spec_decode_metrics: Option<Box<SpecDecodeSnapshot>>,
     /// Weight-version labels of `token_ids`. Consumers append the labels of
     /// every output they keep and build the spans when the request finishes,
     /// so text decoding can drop the labels of tokens cut off by a stop string.
@@ -269,7 +312,6 @@ impl GenerateOutput {
         self.finish_reason = next.finish_reason;
         self.kv_transfer_params = next.kv_transfer_params;
         self.ec_transfer_params = next.ec_transfer_params;
-        self.spec_decode_metrics = next.spec_decode_metrics;
         self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
         self.timestamps = next.timestamps;
@@ -320,6 +362,7 @@ pub struct GenerateOutputStream {
     remote_prefill_cached_tokens: Option<usize>,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
+    spec_decode_metrics: Option<Arc<RequestSpecDecodeMetrics>>,
     /// Removes this request's external→internal tracking edge on drop. Held for
     /// its `Drop` side effect only; never read directly.
     _request_guard: RequestGuard,
@@ -344,6 +387,7 @@ impl GenerateOutputStream {
             })),
             raw_stream,
             request_metrics,
+            spec_decode_metrics: None,
             _request_guard: request_guard,
         }
     }
@@ -359,20 +403,44 @@ impl GenerateOutputStream {
     fn merge_delivery(&mut self, delivery: EngineCoreStreamDelivery) -> Result<GenerateOutput> {
         // Match rather than iterate, so the common single output is converted
         // without first being moved into an iterator.
-        let mut outputs = match delivery {
-            EngineCoreStreamDelivery::One(output) => return self.convert_output(output),
-            EngineCoreStreamDelivery::Many(outputs) => outputs.into_iter(),
+        let mut later_deltas = Vec::new();
+        let mut merged = match delivery {
+            EngineCoreStreamDelivery::One(output) => self.convert_output(output)?.0,
+            EngineCoreStreamDelivery::Many(outputs) => {
+                let mut outputs = outputs.into_iter();
+                let first = outputs.next().expect("deliveries are never empty");
+                let mut merged = self.convert_output(first)?.0;
+                for raw in outputs {
+                    let (output, delta) = self.convert_output(raw)?;
+                    if let Some(delta) = delta
+                        && !delta.steps.is_empty()
+                    {
+                        later_deltas.push((merged.token_ids.len(), delta));
+                    }
+                    merged.merge(output);
+                }
+                merged
+            }
         };
-        let first = outputs.next().expect("deliveries are never empty");
-        let mut merged = self.convert_output(first)?;
-        for raw in outputs {
-            merged.merge(self.convert_output(raw)?);
-        }
+        let totals = if merged.finished() {
+            self.spec_decode_metrics.take()
+        } else {
+            self.spec_decode_metrics.clone()
+        };
+        merged.spec_decode_metrics = totals.map(|totals| {
+            Box::new(SpecDecodeSnapshot {
+                totals,
+                later_deltas,
+            })
+        });
         Ok(merged)
     }
 
     /// Convert one raw engine-core output.
-    fn convert_output(&mut self, raw: EngineCoreStreamOutput) -> Result<GenerateOutput> {
+    fn convert_output(
+        &mut self,
+        raw: EngineCoreStreamOutput,
+    ) -> Result<(GenerateOutput, Option<Box<SpecDecodeDelta>>)> {
         let received_at = current_unix_timestamp_secs();
         self.request_metrics.observe_output(raw.timestamp, received_at, &raw.output);
         let weight_versions =
@@ -425,6 +493,40 @@ impl GenerateOutputStream {
         {
             self.request_metrics.record_finished(received_at, finish_reason.clone());
         }
+        if let Some(delta) = raw.spec_decode_delta.as_deref() {
+            let SpecDecodeDelta {
+                num_spec_tokens,
+                detailed,
+                steps,
+            } = delta;
+            let snapshot = self.spec_decode_metrics.get_or_insert_with(|| {
+                Arc::new(RequestSpecDecodeMetrics {
+                    num_spec_tokens: u64::from(*num_spec_tokens),
+                    histogram: vec![0; *num_spec_tokens as usize + 1],
+                    ..Default::default()
+                })
+            });
+            if snapshot.num_spec_tokens != u64::from(*num_spec_tokens) {
+                return Err(crate::Error::SpecDecodeWidthChanged {
+                    request_id: raw.request_id,
+                });
+            }
+            if !steps.is_empty() {
+                let metrics = Arc::make_mut(snapshot);
+                for &(drafted, accepted, verified) in steps {
+                    metrics.histogram[accepted as usize] += 1;
+                    metrics.num_draft_tokens += drafted;
+                    metrics.num_verified_tokens += verified;
+                    if *detailed {
+                        metrics.per_step_drafted.push(drafted);
+                        metrics.per_step_accepted.push(u64::from(accepted));
+                        metrics.per_step_verified.push(verified);
+                    }
+                }
+            }
+        } else if let Some(snapshot) = raw.spec_decode_metrics {
+            self.spec_decode_metrics = Some(Arc::from(snapshot));
+        }
         let output = GenerateOutput {
             request_id: raw.request_id,
             prompt_info: self.pending_prompt_info.take(),
@@ -435,13 +537,13 @@ impl GenerateOutputStream {
             kv_transfer_params: raw.kv_transfer_params,
             ec_transfer_params: raw.ec_transfer_params,
             sampling_mask,
-            spec_decode_metrics: raw.spec_decode_metrics,
+            spec_decode_metrics: None,
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
             timestamps: self.request_metrics.timestamps(),
         };
 
-        Ok(output)
+        Ok((output, raw.spec_decode_delta))
     }
 }
 
@@ -565,7 +667,8 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     };
                     collected.kv_transfer_params = output.kv_transfer_params.map(|value| *value);
                     collected.ec_transfer_params = output.ec_transfer_params.map(|value| *value);
-                    collected.spec_decode_metrics = output.spec_decode_metrics.map(|value| *value);
+                    collected.spec_decode_metrics =
+                        output.spec_decode_metrics.map(|snapshot| snapshot.into_metrics(None));
                     collected.weight_versions = weight_versions.spans();
                     collected.routed_experts = routed_experts.concat()?;
                     if let Some(mask) = collected.sampling_mask.as_ref()

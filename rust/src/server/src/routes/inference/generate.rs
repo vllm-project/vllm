@@ -1104,7 +1104,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = stream_output(Some(&[11]), Vec::new(), Some(FinishReason::stop_eos()));
-        output.spec_decode_metrics = Some(Box::new(metrics.clone()));
+        output.spec_decode_metrics = Some(Box::new(metrics.clone().into()));
 
         for include_usage in [false, true] {
             let chunks: Vec<_> = generate_chunk_stream(

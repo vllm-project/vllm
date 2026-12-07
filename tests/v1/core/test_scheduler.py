@@ -76,7 +76,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.engine import CheckpointState, FinishReason
+from vllm.v1.engine import CheckpointState, FinishReason, SpecDecodeDelta
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -3250,36 +3250,35 @@ def test_block_drafters_cap_requests_instead_of_draft_slots(
 
 # Note - these test cases mirror some of those in test_rejection_sampler.py
 @pytest.mark.parametrize(
-    "spec_tokens,output_tokens,expected,expected_per_req",
+    "spec_tokens,output_tokens,expected,accepted_per_req",
     [
-        ([[1, 2, 3]], [[1, 2, 3, 4]], (1, 3, 3, [1, 1, 1]), [[0, 0, 0, 1]]),  # perfect
-        ([[1, 2, 3]], [[1, 5]], (1, 3, 1, [1, 0, 0]), [[0, 1, 0, 0]]),  # early mismatch
+        ([[1, 2, 3]], [[1, 2, 3, 4]], (1, 3, 3, [1, 1, 1]), [3]),  # perfect
+        ([[1, 2, 3]], [[1, 5]], (1, 3, 1, [1, 0, 0]), [1]),  # early mismatch
         (
             [[1, 2], [3]],
             [[1, 2, 5], [3, 4]],
             (2, 3, 3, [2, 1]),
-            [[0, 0, 1], [0, 1, 0]],
+            [2, 1],
         ),  # multiple sequences
-        ([[1]], [[1, 2]], (1, 1, 1, [1]), [[0, 1]]),  # single token sequence
-        ([[]], [[5]], (0, 0, 0, [0]), [[0, 0]]),  # empty sequence -> empty accumulator
+        ([[1]], [[1, 2]], (1, 1, 1, [1]), [1]),  # single token sequence
+        ([[]], [[5]], (0, 0, 0, [0]), [0]),  # no draft
         (
             [[1, 2, 3], [4, 5, 6]],
             [[1, 2, 7], [4, 8]],
             (2, 6, 3, [2, 1, 0]),
-            [[0, 0, 1, 0], [0, 1, 0, 0]],
+            [2, 1],
         ),  # multiple mismatches
     ],
 )
 def test_schedule_spec_decoding_stats(
-    spec_tokens, output_tokens, expected, expected_per_req
+    spec_tokens, output_tokens, expected, accepted_per_req
 ):
     """Test scheduling behavior with speculative decoding.
 
     This test verifies that:
     1. Speculated tokens get scheduled correctly
     2. The aggregate SpecDecodingStats count draft and accepted tokens
-    3. The per-request accumulator (enabled via per_request_spec_decode_metrics)
-       buckets the same acceptance by accepted draft count (j)
+    3. Each engine output reports the accepted count for that request.
     """
     num_spec_tokens = max(1, max(len(t) for t in spec_tokens))
     scheduler = create_scheduler(
@@ -3368,17 +3367,18 @@ def test_schedule_spec_decoding_stats(
         assert stats.num_accepted_tokens == expected[2]
         assert stats.num_accepted_tokens_per_pos == expected[3]
 
-    # Per-request accumulator: the same acceptance, bucketed by accepted draft
-    # count (j) on each request rather than summed across the batch. The
-    # accumulator is created eagerly on add_request, so every request has one
-    # (an empty histogram when it drafted nothing).
-    for i, req_id in enumerate(req_ids):
-        spec_decode_metrics = scheduler.requests[req_id].spec_decode_metrics
-        assert spec_decode_metrics is not None
-        payload = spec_decode_metrics.to_dict()
-        assert payload["acceptance_histogram"] == expected_per_req[i]
-        assert payload["num_draft_tokens"] == len(spec_tokens[i])
-        assert "per_step_accepted" not in payload  # summary level
+    # Each output carries only the counts verified for its own request.
+    for i, out in enumerate(engine_core_outputs[0].outputs):
+        assert out.request_id == req_ids[i]
+        delta = out.spec_decode_delta
+        assert isinstance(delta, SpecDecodeDelta)
+        assert delta.num_spec_tokens == num_spec_tokens
+        assert not delta.detailed
+        if spec_tokens[i]:
+            k = len(spec_tokens[i])
+            assert delta.steps == [(k, accepted_per_req[i], k)]
+        else:
+            assert delta.steps == []
 
 
 def _run_spec_verify_steps(
@@ -3390,7 +3390,7 @@ def _run_spec_verify_steps(
     step each. `num_drafted_per_round` and `num_verified_per_round`
     optionally set the drafted and verified draft counts the model runner
     reports.
-    Returns the request.
+    Returns the emitted outputs, starting with prefill.
     """
     [req] = create_requests(num_requests=1, num_tokens=1)
     scheduler.add_request(req)
@@ -3410,15 +3410,19 @@ def _run_spec_verify_steps(
         )
 
     # Prefill: sample one token.
-    scheduler.update_from_output(scheduler.schedule(), _mk_output([[0]]))
+    outputs = scheduler.update_from_output(scheduler.schedule(), _mk_output([[0]]))[
+        0
+    ].outputs
     drafted = num_drafted_per_round or [None] * len(rounds)
     verified = num_verified_per_round or [None] * len(rounds)
     for (spec, out), num_drafted, num_verified in zip(rounds, drafted, verified):
         scheduler.update_draft_token_ids(DraftTokenIds([rid], [spec]))
         output = scheduler.schedule()
         model_output = _mk_output([out], num_drafted, num_verified)
-        scheduler.update_from_output(output, model_output)
-    return req
+        updates = scheduler.update_from_output(output, model_output)
+        if updates:
+            outputs.extend(updates[0].outputs)
+    return outputs
 
 
 @pytest.mark.parametrize(
@@ -3435,7 +3439,7 @@ def test_per_request_spec_decode_detailed_records_per_step(
     # outputs below accept 3, 1, then 0 drafts across the steps. The model
     # runner reports how many draft tokens the drafter proposed and how many
     # of them it verified.
-    req = _run_spec_verify_steps(
+    prefill, *outputs = _run_spec_verify_steps(
         scheduler,
         [
             ([1, 2, 3], [1, 2, 3, 4]),  # accept 3
@@ -3445,13 +3449,30 @@ def test_per_request_spec_decode_detailed_records_per_step(
         num_drafted_per_round=drafted_per_step,
         num_verified_per_round=verified_per_step,
     )
-    spec_decode_metrics = scheduler.requests[req.request_id].spec_decode_metrics
-    assert spec_decode_metrics is not None
-    payload = spec_decode_metrics.to_dict()
-    assert payload["per_step_accepted"] == [3, 1, 0]
-    assert payload["per_step_drafted"] == (drafted_per_step or [3, 3, 3])
-    assert payload["per_step_verified"] == (verified_per_step or [3, 3, 3])
-    assert payload["num_spec_steps"] == 3
+    assert isinstance(prefill.spec_decode_delta, SpecDecodeDelta)
+    assert prefill.spec_decode_delta.steps == []
+    for output, drafted, verified, accepted in zip(
+        outputs,
+        drafted_per_step or [3, 3, 3],
+        verified_per_step or [3, 3, 3],
+        [3, 1, 0],
+        strict=True,
+    ):
+        delta = output.spec_decode_delta
+        assert isinstance(delta, SpecDecodeDelta) and delta.detailed
+        assert delta.steps == [(drafted, accepted, verified)]
+
+
+def test_per_request_spec_decode_preserves_verification_without_output():
+    scheduler = create_scheduler(
+        num_speculative_tokens=2, per_request_spec_decode_metrics="detailed"
+    )
+    scheduler.num_sampled_tokens_per_step = 0  # diffusion has no bonus token
+    prefill, emitted = _run_spec_verify_steps(scheduler, [([1, 2], []), ([3], [3])])
+    assert isinstance(prefill.spec_decode_delta, SpecDecodeDelta)
+    assert prefill.spec_decode_delta.steps == []
+    assert isinstance(emitted.spec_decode_delta, SpecDecodeDelta)
+    assert emitted.spec_decode_delta.steps == [(2, 0, 2), (1, 1, 1)]
 
 
 def test_spec_decode_stats_keep_batch_after_empty_draft():
@@ -3492,8 +3513,8 @@ def test_spec_decode_stats_keep_batch_after_empty_draft():
 def test_per_request_spec_decode_acceptance_disabled_by_default():
     scheduler = create_scheduler(num_speculative_tokens=3)
     assert scheduler.spec_decode_metrics_level == "none"
-    req = _run_spec_verify_steps(scheduler, [([1, 2, 3], [1, 2, 3, 4])])
-    assert scheduler.requests[req.request_id].spec_decode_metrics is None
+    outputs = _run_spec_verify_steps(scheduler, [([1, 2, 3], [1, 2, 3, 4])])
+    assert all(output.spec_decode_delta is None for output in outputs)
 
 
 def test_spec_decoding_stats_empty_output():

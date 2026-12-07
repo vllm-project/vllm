@@ -365,9 +365,9 @@ class RequestSpecDecodeMetrics:
     Accumulates, over one sequence's verify steps, a histogram of accepted
     draft-token counts (`j`, draft-only) and the total number of proposed
     draft tokens. When `detailed` is requested it also records the ordered
-    per-step accepted/proposed sequences (`summary` omits them). Tracked per
-    engine `Request` (one per sampled sequence, so `n > 1` yields one per
-    child), surfaced via `EngineCoreOutput` and the response
+    per-step accepted/proposed sequences (`summary` omits them). Accumulated per
+    frontend request from the deltas in `EngineCoreOutput` (one per sampled
+    sequence, so `n > 1` yields one per child), surfaced in the response
     `metrics.speculative_decoding` for single-sequence requests (see
     `to_dict`).
 
@@ -417,16 +417,6 @@ class RequestSpecDecodeMetrics:
             self.per_step_accepted.append(num_accepted)
             self.per_step_drafted.append(num_draft_tokens)
             self.per_step_verified.append(num_verified_tokens)
-
-    def merge(self, other: "RequestSpecDecodeMetrics") -> None:
-        """Accumulate the verification steps from another engine output."""
-        for i, count in enumerate(other.histogram):
-            self.histogram[i] += count
-        self.num_draft_tokens += other.num_draft_tokens
-        self.num_verified_tokens += other.num_verified_tokens
-        self.per_step_accepted.extend(other.per_step_accepted)
-        self.per_step_drafted.extend(other.per_step_drafted)
-        self.per_step_verified.extend(other.per_step_verified)
 
     def to_dict(self) -> dict[str, Any]:
         """Payload matching `SpeculativeDecodingMetrics` for the response.

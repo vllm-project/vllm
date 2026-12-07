@@ -276,7 +276,7 @@ pub async fn decoded_text_event_stream(
 
         let kv_transfer_params = output.kv_transfer_params;
         let ec_transfer_params = output.ec_transfer_params;
-        let spec_decode_metrics = output.spec_decode_metrics.map(|metrics| *metrics);
+
         let mut finish_reason = output.finish_reason;
         let mut stop_str_matched = false;
         let suppress_terminal_stop_token = finish_reason.as_ref().is_some_and(|r| r.is_stop())
@@ -428,7 +428,9 @@ pub async fn decoded_text_event_stream(
                     finish_reason: reason,
                     kv_transfer_params,
                     ec_transfer_params,
-                    spec_decode_metrics,
+                    spec_decode_metrics: output
+                        .spec_decode_metrics
+                        .map(|snapshot| snapshot.into_metrics(truncate_tokens_to)),
                     weight_versions,
                     routed_experts: routed_experts.map(Box::new),
                     timestamps: output.timestamps,
@@ -664,12 +666,15 @@ mod tests {
                 outputs: vec![
                     GenerateOutput::for_test(Some(Arc::clone(&prompt)), vec![0xe4], None),
                     GenerateOutput {
-                        spec_decode_metrics: Some(Box::new(RequestSpecDecodeMetrics {
-                            num_spec_tokens: 2,
-                            histogram: vec![0, 1, 0],
-                            num_draft_tokens: 2,
-                            ..Default::default()
-                        })),
+                        spec_decode_metrics: Some(Box::new(
+                            RequestSpecDecodeMetrics {
+                                num_spec_tokens: 2,
+                                histogram: vec![0, 1, 0],
+                                num_draft_tokens: 2,
+                                ..Default::default()
+                            }
+                            .into(),
+                        )),
                         timestamps: RequestTimestamps {
                             queued_ts: 8.0,
                             scheduled_ts: 9.0,
@@ -1065,6 +1070,39 @@ mod tests {
             })
         );
         assert_eq!(output.usage.output_token_count, 4);
+    }
+
+    #[tokio::test]
+    async fn stream_stop_string_keeps_spec_decode_snapshot_of_matched_output() {
+        let mut first = GenerateOutput::for_test(Some(Arc::from([])), ascii_tokens("ab"), None);
+        let mut second = GenerateOutput::for_test(None, ascii_tokens("cxyz"), None);
+        let metrics = RequestSpecDecodeMetrics {
+            num_spec_tokens: 2,
+            histogram: vec![0, 1, 1],
+            num_draft_tokens: 4,
+            ..Default::default()
+        };
+        first.spec_decode_metrics = Some(Box::new(
+            RequestSpecDecodeMetrics {
+                histogram: vec![0, 1, 0],
+                num_draft_tokens: 2,
+                ..metrics.clone()
+            }
+            .into(),
+        ));
+        second.spec_decode_metrics = Some(Box::new(metrics.clone().into()));
+        let output = decoded_text_event_stream(
+            "spec-stop".into(),
+            Arc::new(TestTokenizer::new()),
+            stream::iter([Ok(first), Ok(second)]),
+            opts(&["cx"], 0),
+            false,
+        )
+        .collect_output()
+        .await
+        .unwrap();
+        assert!(output.finish_reason.is_stop());
+        assert_eq!(output.spec_decode_metrics, Some(metrics));
     }
 
     #[tokio::test]

@@ -167,7 +167,8 @@ impl Error {
                 LlmError::Unavailable { .. }
                 | LlmError::QueueFull
                 | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
-                LlmError::SamplingMaskTokenCountMismatch { .. }
+                LlmError::SpecDecodeWidthChanged { .. }
+                | LlmError::SamplingMaskTokenCountMismatch { .. }
                 | LlmError::AuxOutputRows(_)
                 | LlmError::Remote { .. } => ErrorKind::Internal,
             },

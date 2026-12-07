@@ -32,7 +32,12 @@ from vllm.tracing import (
 )
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
-from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine import (
+    EngineCoreOutput,
+    EngineCoreRequest,
+    FinishReason,
+    SpecDecodeDelta,
+)
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -233,8 +238,7 @@ class RequestState:
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
-        # Per-sequence spec-decode accumulator; arrives once (on finish) via
-        # EngineCoreOutput, then attached to this sequence's CompletionOutput.
+        # Accumulate engine verification deltas until this sequence finishes.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
         self.stats = (
@@ -835,12 +839,19 @@ class OutputProcessor:
                 req_state.observe_prefill(engine_core_output)
                 req_state.is_prefilling = False
 
-            if (metrics := engine_core_output.spec_decode_metrics) is not None:
-                if engine_core_output.finished or req_state.spec_decode_metrics is None:
-                    # Core terminal outputs already cover the entire request.
-                    req_state.spec_decode_metrics = metrics
-                else:
-                    req_state.spec_decode_metrics.merge(metrics)
+            if isinstance(
+                delta := engine_core_output.spec_decode_delta, SpecDecodeDelta
+            ):
+                if req_state.spec_decode_metrics is None:
+                    req_state.spec_decode_metrics = RequestSpecDecodeMetrics.new(
+                        delta.num_spec_tokens
+                    )
+                for drafted, accepted, verified in delta.steps:
+                    req_state.spec_decode_metrics.observe(
+                        drafted, accepted, verified, detailed=delta.detailed
+                    )
+            elif engine_core_output.spec_decode_metrics is not None:
+                req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
 
             request_error = None
             if (
