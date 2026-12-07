@@ -1292,6 +1292,40 @@ def _rocm_aiter_triton_per_token_fp8_gemm_fake(
     return torch.empty(A.shape[0], B.shape[0], dtype=out_dtype, device=A.device)
 
 
+def _rocm_aiter_tgemm_per_token_fp8_gemm_impl(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    # B is the [N, K] weight. AITER's tuned GEMM picks the row for this M (a
+    # tuned hipBLASLt solution, or torch._scaled_mm) on every call, so
+    # torch.compile does not specialize on M.
+    from aiter.tuned_gemm import tgemm
+
+    return tgemm.mm(
+        A,
+        B,
+        bias=bias,
+        otype=out_dtype,
+        scale_a=As.reshape(-1, 1),
+        scale_b=Bs.reshape(1, -1),
+    )
+
+
+def _rocm_aiter_tgemm_per_token_fp8_gemm_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    return torch.empty(A.shape[0], B.shape[0], dtype=out_dtype, device=A.device)
+
+
 def _rocm_aiter_triton_gemm_a8w8_blockscale_preshuffle_impl(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -3771,6 +3805,12 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_tgemm_per_token_fp8_gemm",
+                op_func=_rocm_aiter_tgemm_per_token_fp8_gemm_impl,
+                fake_impl=_rocm_aiter_tgemm_per_token_fp8_gemm_fake,
+            )
+
+            direct_register_custom_op(
                 op_name="rocm_aiter_triton_gemm_a8w8_blockscale_preshuffle",
                 op_func=_rocm_aiter_triton_gemm_a8w8_blockscale_preshuffle_impl,
                 fake_impl=_rocm_aiter_triton_gemm_a8w8_blockscale_preshuffle_fake,
@@ -4176,6 +4216,19 @@ class rocm_aiter_ops:
     ) -> torch.Tensor:
         return torch.ops.vllm.rocm_aiter_triton_per_token_fp8_gemm(
             A, B, out_dtype, As, Bs, bias, max_m
+        )
+
+    @staticmethod
+    def tgemm_per_token_fp8_gemm(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_tgemm_per_token_fp8_gemm(
+            A, B, out_dtype, As, Bs, bias
         )
 
     @staticmethod
@@ -5341,6 +5394,48 @@ class rocm_aiter_ops:
             )
         except (AssertionError, ImportError):
             return False
+
+    @staticmethod
+    @functools.cache
+    def is_tgemm_per_token_fp8_tuned(
+        n: int, k: int, q_dtype: torch.dtype, out_dtype: torch.dtype
+    ) -> bool:
+        """Whether AITER's tuned GEMM table has a hipBLASLt row for this
+        device and (N, K): an fp8 x fp8 GEMM with per-token and per-channel
+        scales (``scaleAB``) and ``out_dtype`` output, at any M. Rows are keyed
+        on the GPU's arch and CU count, so a table tuned on one part of an
+        arch is not taken on another."""
+        if not current_platform.is_rocm():
+            return False
+        probes = (
+            [1, 2, 4]
+            + list(range(8, 513, 8))
+            + [1024, 1536]
+            + [2**i for i in range(11, 15)]
+        )
+        try:
+            from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+            from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+            gfx, cu_num = get_gfx_runtime(), get_cu_num()
+            for m in probes:
+                config = get_GEMM_A16W16_tuned_config(
+                    m,
+                    n,
+                    k,
+                    False,
+                    str(q_dtype),
+                    str(out_dtype),
+                    True,
+                    False,
+                    gfx,
+                    cu_num,
+                )
+                if config is not None and config.get("libtype") == "hipblaslt":
+                    return True
+        except (AttributeError, ImportError, KeyError, OSError, TypeError):
+            return False
+        return False
 
     @staticmethod
     @functools.cache

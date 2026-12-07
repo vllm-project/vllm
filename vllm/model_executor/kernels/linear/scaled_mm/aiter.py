@@ -341,10 +341,12 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
 
 class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
-    """Per-token FP8 activations x per-channel FP8 weights on AITER: the CK
-    `gemm_a8w8` for (N, K) with tuned CSV rows, else the Triton
-    `gemm_a8w8_per_token_scale` for (N, K) with tuned configs up to TRITON_MAX_M
-    (`torch._scaled_mm` above). Both take the weight as `[N, K]`."""
+    """Per-token FP8 activations x per-channel FP8 weights on AITER: AITER's
+    tuned GEMM (`tgemm`) for (N, K) with tuned hipBLASLt rows for this GPU's
+    arch and CU count, else the CK `gemm_a8w8` for (N, K) with tuned CSV rows,
+    else the Triton `gemm_a8w8_per_token_scale` for (N, K) with tuned configs up
+    to TRITON_MAX_M (`torch._scaled_mm` above). All take the weight as
+    `[N, K]`."""
 
     # Largest batch sent to the Triton GEMM; larger batches run on row-wise
     # torch._scaled_mm.
@@ -356,13 +358,18 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         super().__init__(c, layer_param_names)
         assert c.weight_shape is not None
         n, k = c.weight_shape
-        self.use_triton = not self._ck_tuned(n, k)
-        logger.info_once(
-            "AITER per-token FP8 GEMM for N=%d K=%d: %s",
-            n,
-            k,
-            "Triton gemm_a8w8_per_token_scale" if self.use_triton else "CK gemm_a8w8",
-        )
+        # tgemm rows are keyed on the CU count, unlike the per-arch Triton
+        # configs: on a part the Triton configs were not tuned for (128-CU
+        # gfx950, MI350P), they lose to plain torch._scaled_mm at decode sizes.
+        self.use_tgemm = self._tgemm_tuned(c, n, k)
+        self.use_triton = not self.use_tgemm and not self._ck_tuned(n, k)
+        if self.use_tgemm:
+            backend = "AITER tuned GEMM (hipBLASLt)"
+        elif self.use_triton:
+            backend = "Triton gemm_a8w8_per_token_scale"
+        else:
+            backend = "CK gemm_a8w8"
+        logger.info_once("AITER per-token FP8 GEMM for N=%d K=%d: %s", n, k, backend)
 
     @classmethod
     def is_supported(
@@ -379,6 +386,15 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
     def _ck_tuned(n: int, k: int) -> bool:
         return rocm_aiter_ops.is_per_token_w8a8_gemm_tuned(
             n, k, current_platform.fp8_dtype()
+        )
+
+    @staticmethod
+    def _tgemm_tuned(c: FP8ScaledMMLinearLayerConfig, n: int, k: int) -> bool:
+        return (
+            not c.activation_quant_key.scale.static
+            and rocm_aiter_ops.is_tgemm_per_token_fp8_tuned(
+                n, k, current_platform.fp8_dtype(), c.out_dtype
+            )
         )
 
     @classmethod
@@ -409,10 +425,15 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
                 "requires per token activation scales and per channel weight scales.",
             )
 
-        # Aiter's per-token Gemms perform better than torch only when tuned: CK
-        # for (N, K), or Triton (OCP FP8, dynamic activation scales, bfloat16
-        # output) for (N, K) at every M up to TRITON_MAX_M.
-        if not (cls._ck_tuned(N, K) or cls._triton_tuned(c, N, K)):
+        # Aiter's per-token Gemms perform better than torch only when tuned:
+        # tgemm hipBLASLt rows for (N, K) on this GPU (dynamic activation
+        # scales), CK for (N, K), or Triton (OCP FP8, dynamic activation
+        # scales, bfloat16 output) for (N, K) at every M up to TRITON_MAX_M.
+        if not (
+            cls._tgemm_tuned(c, N, K)
+            or cls._ck_tuned(N, K)
+            or cls._triton_tuned(c, N, K)
+        ):
             return (
                 False,
                 (
@@ -452,6 +473,10 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         output_shape[-1] = B.shape[0]
+        if self.use_tgemm:
+            return rocm_aiter_ops.tgemm_per_token_fp8_gemm(
+                A, B, out_dtype, As, Bs, bias
+            ).view(*output_shape)
         if self.use_triton:
             return rocm_aiter_ops.triton_per_token_fp8_gemm(
                 A, B, out_dtype, As, Bs, bias, self.TRITON_MAX_M
