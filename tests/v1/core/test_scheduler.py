@@ -10291,3 +10291,62 @@ def test_ec_eviction_discarded_when_encoder_input_is_missing():
 
     scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
     publisher.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_get_num_uncomputed_prompt_tokens_prefix_cache_and_running(
+    enable_prefix_caching: bool,
+):
+    """Uncomputed prompt tokens subtract computed chunked-prefill progress for
+    running requests and prefix-cache hits for waiting requests."""
+    scheduler = create_scheduler(
+        max_num_seqs=1,
+        max_num_batched_tokens=32,
+        enable_prefix_caching=enable_prefix_caching,
+        block_size=16,
+    )
+    # Run and finish req0 (64 tokens) to populate the prefix cache.
+    req0, req1, req2 = create_requests(
+        3, num_tokens=64, same_prompt=True, max_tokens=1, block_size=16
+    )
+    scheduler.add_request(req0)
+    for _ in range(2):
+        out = scheduler.schedule()
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=[req0.request_id],
+                sampled_token_ids=[
+                    [EOS_TOKEN_ID] if req0.num_computed_tokens >= 64 else []
+                ],
+            ),
+        )
+    assert not scheduler.running
+
+    # Admit req1 (1st 32-token chunk scheduled) while req2 waits with same prompt.
+    scheduler.add_request(req1)
+    scheduler.add_request(req2)
+    out = scheduler.schedule()
+    if enable_prefix_caching:
+        # req1 hit 48 cached tokens (full 64-token hit leaves 1 token to run)
+        # and finished prefill in this step; waiting req2's estimate excludes
+        # the cached prefix rather than reporting all 64 prompt tokens.
+        assert req2 in scheduler.waiting
+        expected = scheduler.prefill_estimator.num_prefill_tokens(req2)
+        assert expected < 64
+        assert scheduler.get_num_uncomputed_prompt_tokens() == expected
+    else:
+        # req1 computed 32/64 tokens (32 remaining) + waiting req2 has 64.
+        assert out.num_scheduled_tokens[req1.request_id] == 32
+        assert req2 in scheduler.waiting
+        assert scheduler.get_num_uncomputed_prompt_tokens() == 32 + 64
+
+
+def test_get_num_uncomputed_prompt_tokens_bounds_waiting_scan():
+    """Waiting-queue scan is bounded to `_DP_LB_MAX_WAITING_SCAN` requests."""
+    from vllm.v1.core.sched.scheduler import _DP_LB_MAX_WAITING_SCAN
+
+    scheduler = create_scheduler(max_num_seqs=1, enable_prefix_caching=False)
+    for req in create_requests(_DP_LB_MAX_WAITING_SCAN + 40, num_tokens=16):
+        scheduler.add_request(req)
+    assert scheduler.get_num_uncomputed_prompt_tokens() == _DP_LB_MAX_WAITING_SCAN * 16
