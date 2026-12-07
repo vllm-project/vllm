@@ -82,6 +82,8 @@ Prefix reuse still requires a shared prefix with a saved Mamba checkpoint. The m
 The convolution cache and ReplaySSM replay inputs remain in BF16.
 Each Mamba backend declares the SSM state dtypes it supports, and vLLM rejects other combinations at startup.
 Currently, only FlashInfer ReplaySSM decoding declares 8-bit state, with Triton prefill (the default `--mamba-prefill-backend`).
+8-bit state fits more requests in the same cache memory, so it raises throughput when the cache caps the batch below the size where throughput saturates.
+Otherwise, throughput stays close to that of FP16 state.
 
 ```bash
 vllm serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
