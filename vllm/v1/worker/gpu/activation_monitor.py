@@ -45,7 +45,7 @@ class ActivationMonitorRunner:
         layers = self.monitor.aux_layers
         drafter: list[int] | None = None
         if spec_config is not None and spec_config.uses_aux_hidden_states:
-            # The layers set_eagle3_aux_hidden_state_layers would set.
+            # The layers the drafter reads without a monitor.
             drafter = sorted(
                 set(
                     get_eagle3_aux_layers_from_config(spec_config)

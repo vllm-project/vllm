@@ -121,22 +121,29 @@ def test_monitor_rejects_unsupported_speculation(tmp_path, method, kwargs, match
         config.verify_with_speculative_config(spec_config)
 
 
-@pytest.mark.parametrize("method", ["dflash", "eagle3"])
-def test_drafter_and_monitor_share_residual_taps(tmp_path, dist_init, method):
+@pytest.mark.parametrize(
+    ("method", "eagle3_layers"),
+    [("dflash", None), ("eagle3", (3, 1)), ("eagle3", None)],
+    ids=["dflash", "eagle3", "eagle3-default-layers"],
+)
+def test_drafter_and_monitor_share_residual_taps(
+    tmp_path, dist_init, method, eagle3_layers
+):
     """With the runner built by init_activation_monitor, the decoder returns
     the drafter's and the probe's layers once each, in forward order, and
-    each consumer reads its own."""
+    each consumer reads its own: the drafter the same layers as without a
+    monitor."""
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    spec_config = _speculative_config(tmp_path, method)
+    spec_config = _speculative_config(tmp_path, method, eagle3_layers=eagle3_layers)
     vllm_config = VllmConfig(model_config=spec_config.target_model_config)
     with set_current_vllm_config(vllm_config):
         model = Qwen3ForCausalLM(vllm_config=vllm_config)
 
-    # Without a monitor, the drafter reads layers 1 and 3.
+    # The layers the drafter reads without a monitor.
     set_eagle3_aux_hidden_state_layers(model, spec_config)
-    assert model.model.aux_hidden_state_layers == (1, 3)
+    drafter_layers = model.model.aux_hidden_state_layers
 
     hidden = _TINY_QWEN3["hidden_size"]
     config = _write_probe(
@@ -158,16 +165,19 @@ def test_drafter_and_monitor_share_residual_taps(tmp_path, dist_init, method):
         ),
         CPU,
     )
-    assert model.model.aux_hidden_state_layers == (1, 2, 3)
-    assert runner.drafter_aux_indices == [0, 2]
+    layers = model.model.aux_hidden_state_layers
+    assert layers == (1, 2, 3)
+    drafter_aux_indices = runner.drafter_aux_indices
+    assert drafter_aux_indices is not None
+    assert tuple(layers[i] for i in drafter_aux_indices) == drafter_layers
 
-    # The drafter reads layers 1 and 3, and the probe layers 2 and 3.
+    # The drafter reads its own layers, and the probe layers 2 and 3.
     aux_hidden_states = [torch.randn(4, hidden) for _ in range(3)]
     torch.testing.assert_close(
         GPUModelRunner._drafter_aux_hidden_states(
             SimpleNamespace(activation_monitor=runner), aux_hidden_states
         ),
-        [aux_hidden_states[0], aux_hidden_states[2]],
+        [aux_hidden_states[i] for i in drafter_aux_indices],
     )
     batch = InputBatch.make_dummy(1, 4, InputBuffers(4, 8, CPU))
     runner.add_request(batch.req_ids[0], SamplingParams(return_activation_scores=True))
