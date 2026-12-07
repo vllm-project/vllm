@@ -22,7 +22,6 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
-    _backend_activation_key,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -176,24 +175,11 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.w13_precision_config: Any = None
         self.w2_precision_config: Any = None
 
+        # The oracle only offers backends that run the requested activation, and
+        # the experts resolve AITER's dtype themselves (`aiter_mxfp4_q_dtype_a`).
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # Validate against the oracle's selection tier; EMULATION computes MXFP4.
-        backend_key = (
-            kMxfp4Dynamic
-            if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(self.mxfp4_backend)
-        )
-        if (
-            self.activation_quant_key != kMxfp4Dynamic
-            and self.activation_quant_key != backend_key
-        ):
-            raise NotImplementedError(
-                f"online MXFP4 MoE backend '{self.mxfp4_backend}' cannot honour "
-                f"activation={self.activation_quant_key}; it computes "
-                f"activation={backend_key}."
-            )
 
     def maybe_roundup_sizes(
         self,
