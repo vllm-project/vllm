@@ -43,6 +43,7 @@ class ActivationMonitorRunner:
         """Make the decoder return the probe's layers and, for a drafter that
         reads aux hidden states, the drafter's, once each in layer order."""
         layers = self.monitor.aux_layers
+        drafter: list[int] | None = None
         if spec_config is not None and spec_config.uses_aux_hidden_states:
             # The layers set_eagle3_aux_hidden_state_layers would set.
             drafter = sorted(
@@ -52,8 +53,6 @@ class ActivationMonitorRunner:
                 )
             )
             layers = tuple(sorted(set(layers) | set(drafter)))
-            self.aux_indices = [layers.index(i) for i in self.monitor.aux_layers]
-            self.drafter_aux_indices = [layers.index(i) for i in drafter]
             logger.info(
                 "Aux hidden state layers %s: %s for the activation monitor, %s "
                 "for the drafter",
@@ -61,9 +60,13 @@ class ActivationMonitorRunner:
                 list(self.monitor.aux_layers),
                 drafter,
             )
+        self.aux_layers = layers
+        self.aux_indices = [layers.index(i) for i in self.monitor.aux_layers]
+        self.drafter_aux_indices = (
+            None if drafter is None else [layers.index(i) for i in drafter]
+        )
         # Monitors reject pipeline parallelism, so skip the PP aux slots and relay.
         model.set_aux_hidden_state_layers(layers)
-        self.aux_layers = layers
 
     def add_request(self, req_id: str, sampling_params: SamplingParams | None) -> None:
         if sampling_params is not None and sampling_params.return_activation_scores:
