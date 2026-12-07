@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The SoloSpec draft pass of a Nemotron-H target.
 
-The method is described in `vllm/v1/worker/gpu/spec_decode/solospec/`. With
-SoloSpec, this module builds the draft pass from the adapter folder: the draft
+The method is described in `vllm/v1/worker/gpu/spec_decode/solospec/`. This
+module builds the draft pass from the adapter folder: the draft
 model with the adapter's LoRA factors (`solospec_draft.py`), the experts of its
 MoE layers with shared routing (`solospec_moe.py`), and the metadata of the
 Mamba layers' read-only pass, which with ReplaySSM reads the committed SSM
