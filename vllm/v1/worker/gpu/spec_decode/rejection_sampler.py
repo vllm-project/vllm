@@ -41,6 +41,11 @@ def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
 
 def get_max_chunk_logits(vocab_size: int) -> int:
     """Largest number of logits rows one verification chunk may hold."""
+    if vocab_size == 0:
+        # Pooling-only models (e.g. Terratorch) have no vocabulary;
+        # adaptive verification is never enabled for them so this value
+        # is never used, but we must not divide by zero.
+        return 1
     return max(1, MAX_CHUNK_BYTES // (vocab_size * _FP32_BYTES))
 
 
@@ -79,7 +84,7 @@ def _flatten_sampled_kernel(
         tl.store(flat_sampled_ptr + start_idx + i, token_id)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _gather_draft_sampled_kernel(
     # [num_logits]
     draft_sampled_ptr,

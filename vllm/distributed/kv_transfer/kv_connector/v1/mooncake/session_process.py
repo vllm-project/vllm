@@ -155,7 +155,6 @@ class _SessionService:
 
         self._zmq: zmq.asyncio.Context | None = None
         self._router: zmq.asyncio.Socket | None = None
-        self._listener_task: asyncio.Task | None = None
 
         # Producer state
         self._send_meta: dict[str, _SendState] = {}
@@ -342,7 +341,9 @@ class _SessionService:
             self._side_channel_port,
         )
         await self._register_with_bootstrap()
-        self._listener_task = asyncio.create_task(self._listen())
+        listener = asyncio.create_task(self._listen())
+        self._tasks.add(listener)
+        listener.add_done_callback(self._tasks.discard)
         sweep = asyncio.create_task(self._sweep_sends())
         self._tasks.add(sweep)
         sweep.add_done_callback(self._tasks.discard)
@@ -1230,7 +1231,6 @@ class SessionProcess:
         self.invalid_block_ids = invalid_block_ids
         self.failed_recving = failed_recving
         self._stats = stats
-        self._device_id = device_id
         self.side_channel_port = 0
 
         self._encoder = msgspec.msgpack.Encoder()
