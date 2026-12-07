@@ -3,9 +3,13 @@
 
 import math
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8DynamicTensorSym,
@@ -19,6 +23,53 @@ from vllm.platforms import current_platform
 
 from .base import Fp8LinearKernel, Fp8LinearLayerConfig
 from .block_base import Fp8BlockLinearKernel
+
+if TYPE_CHECKING:
+    from ..mxfp8.xpu import XPUMxFp8LinearKernel
+
+logger = init_logger(__name__)
+
+
+def block_fp8_to_mxfp8_(
+    weight: torch.Tensor,
+    block_scale: torch.Tensor,
+    block_size: Sequence[int],
+) -> torch.Tensor:
+    """Requantize a block-FP8 weight to OCP MXFP8 in place.
+
+    Each 1x32 group along K of the dequantized weight gets the power-of-two
+    scale 2^ceil(log2(amax / 448)), so no group clips.
+
+    Args:
+        weight: [N, K] float8_e4m3fn weight, overwritten with the MXFP8 values.
+        block_scale: [ceil(N / block_n), ceil(K / block_k)] dequantization
+            scales (float32 or E8M0).
+        block_size: (block_n, block_k) of ``block_scale``.
+
+    Returns:
+        E8M0 scales [N, K // 32], the MXFP8 checkpoint layout.
+
+    """
+    block_n, block_k = block_size
+    n, k = weight.shape
+    assert k % 32 == 0, f"MXFP8 needs K ({k}) to be a multiple of 32"
+    fp8_max = torch.finfo(weight.dtype).max
+    scale = block_scale.float()
+    e8m0 = torch.empty((n, k // 32), dtype=torch.uint8, device=weight.device)
+    # About 1K rows (whole row blocks) per step bounds the float32 temporaries.
+    rows = block_n * max(1, 1024 // block_n)
+    for r0 in range(0, n, rows):
+        r1 = min(n, r0 + rows)
+        s = scale[r0 // block_n : (r1 + block_n - 1) // block_n]
+        s = s.repeat_interleave(block_n, dim=0)[: r1 - r0]
+        s = s.repeat_interleave(block_k, dim=1)[:, :k]
+        w = (weight.data[r0:r1].float() * s).view(r1 - r0, k // 32, 32)
+        amax = w.abs().amax(dim=-1).clamp_min(torch.finfo(torch.float32).tiny)
+        exp = torch.ceil(torch.log2(amax / fp8_max)).clamp(-127, 127)
+        q = (w / torch.exp2(exp).unsqueeze(-1)).clamp(-fp8_max, fp8_max)
+        weight.data[r0:r1] = q.view(r1 - r0, k).to(weight.dtype)
+        e8m0[r0:r1] = (exp + 127).to(torch.uint8)
+    return e8m0.view(torch.float8_e8m0fnu)
 
 
 class XPUW8A8Fp8LinearKernel(Fp8LinearKernel):
@@ -220,7 +271,71 @@ class XPUFp8BlockLinearKernel(Fp8BlockLinearKernel):
             return False, "XPUFp8BlockLinearKernel only support on XPU"
         return True, None
 
+    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+        super().__init__(config)
+        # Set at load when VLLM_XPU_BLOCK_FP8_AS_MXFP8 converts the layer.
+        self.mxfp8: XPUMxFp8LinearKernel | None = None
+
+    def input_quant_key(self) -> QuantKey | None:
+        if self.mxfp8 is not None:
+            return self.mxfp8.input_quant_key()
+        return super().input_quant_key()
+
+    def _can_convert_to_mxfp8(self, layer: torch.nn.Module) -> bool:
+        if (
+            not envs.VLLM_XPU_BLOCK_FP8_AS_MXFP8
+            or not self.apply_input_quant
+            or getattr(layer, "is_bmm", False)
+        ):
+            return False
+        weight = layer.weight
+        scale = self._get_layer_params(layer).block_scale
+        return (
+            weight.dim() == 2
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.shape[1] % 32 == 0
+            and scale.dtype in (torch.float32, torch.float8_e8m0fnu)
+        )
+
+    def _convert_to_mxfp8(self, layer: torch.nn.Module) -> None:
+        from ..mxfp8.Mxfp8LinearKernel import Mxfp8LinearLayerConfig
+        from ..mxfp8.xpu import XPUMxFp8LinearKernel
+
+        params = self._get_layer_params(layer)
+        mx_scale = block_fp8_to_mxfp8_(
+            layer.weight, params.block_scale, self.weight_group_shape
+        )
+        # The block scales no longer describe the weight.
+        delattr(layer, params.block_scale_attr)
+        layer.register_parameter(
+            "weight_scale", torch.nn.Parameter(mx_scale, requires_grad=False)
+        )
+        layer.weight_block_size = [1, 32]
+        self.mxfp8 = XPUMxFp8LinearKernel(
+            Mxfp8LinearLayerConfig(weight_shape=tuple(layer.weight.shape))
+        )
+        self.mxfp8.process_weights_after_loading(layer)
+        logger.info_once(
+            "VLLM_XPU_BLOCK_FP8_AS_MXFP8: block-FP8 linear weights requantized "
+            "to MXFP8 (1x32 E8M0 scales)."
+        )
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if self.mxfp8 is None:
+            return super().apply_weights(layer, x, bias, **kwargs)
+        assert isinstance(x, torch.Tensor)
+        return self.mxfp8.apply_weights(layer, x, bias)
+
     def process_weights_after_loading(self, layer: torch.nn.Module):
+        if self._can_convert_to_mxfp8(layer):
+            self._convert_to_mxfp8(layer)
+            return
         super().process_weights_after_loading(layer)
         scale_attr = (
             "weight_scale_inv" if hasattr(layer, "weight_scale_inv") else "weight_scale"

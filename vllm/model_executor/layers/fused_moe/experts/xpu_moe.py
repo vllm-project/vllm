@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, cast
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -41,6 +43,138 @@ if TYPE_CHECKING:
 
 if current_platform.is_xpu():
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
+
+logger = init_logger(__name__)
+
+
+def block_fp8_moe_to_mxfp8_(
+    weight: torch.Tensor,
+    block_scale: torch.Tensor,
+    block_size: Sequence[int],
+    num_shards: int = 1,
+) -> torch.Tensor:
+    """Requantize 3D block-FP8 MoE weights [E, N, K] to OCP MXFP8 in place.
+
+    Each 1x32 group along K of the dequantized weight gets the power-of-two
+    scale 2^ceil(log2(amax / 448)), so no group clips. When ``num_shards > 1``
+    (e.g. gated ``w13``) and ``(N // num_shards) % block_n != 0``, each shard's
+    block scales are padded independently along dim 1 and are requantized
+    separately.
+
+    Args:
+        weight: [E, N, K] float8_e4m3fn weight, overwritten in place.
+        block_scale: [E, scale_n, ceil(K / block_k)] dequantization scales
+            (float32 or E8M0).
+        block_size: (block_n, block_k) of ``block_scale``.
+        num_shards: Number of N-sharded weights concatenated along dim 1
+            (2 for gated w13, 1 for w2 or non-gated w13).
+
+    Returns:
+        E8M0 scales [E, N, K // 32].
+
+    """
+    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
+        block_fp8_to_mxfp8_,
+    )
+
+    block_n, _ = block_size
+    num_experts, n, k = weight.shape
+    assert k % 32 == 0, f"MXFP8 needs K ({k}) to be a multiple of 32"
+
+    if num_shards > 1 and (n // num_shards) % block_n != 0:
+        shard_n = n // num_shards
+        scale_shard_n = block_scale.shape[1] // num_shards
+        e8m0 = torch.empty(
+            (num_experts, n, k // 32),
+            dtype=torch.float8_e8m0fnu,
+            device=weight.device,
+        )
+        for shard in range(num_shards):
+            r0 = shard * shard_n
+            s0 = shard * scale_shard_n
+            e8m0[:, r0 : r0 + shard_n, :] = block_fp8_moe_to_mxfp8_(
+                weight[:, r0 : r0 + shard_n, :],
+                block_scale[:, s0 : s0 + scale_shard_n, :],
+                block_size,
+                num_shards=1,
+            )
+        return e8m0
+
+    if (
+        weight.is_contiguous()
+        and n % block_n == 0
+        and block_scale.shape[1] == n // block_n
+    ):
+        # Every expert's rows are whole block_n blocks, so flattening (E, N)
+        # preserves the block-row alignment and reuses the 2D kernel directly.
+        w_2d = weight.data.view(num_experts * n, k)
+        s_2d = block_scale.reshape(num_experts * block_scale.shape[1], -1)
+        mx_scale = block_fp8_to_mxfp8_(w_2d, s_2d, block_size)
+        return mx_scale.view(num_experts, n, k // 32)
+
+    e8m0 = torch.empty(
+        (num_experts, n, k // 32),
+        dtype=torch.float8_e8m0fnu,
+        device=weight.device,
+    )
+    for e in range(num_experts):
+        e8m0[e] = block_fp8_to_mxfp8_(weight[e], block_scale[e], block_size)
+    return e8m0
+
+
+def maybe_convert_xpu_block_fp8_moe_to_mxfp8(
+    layer: torch.nn.Module,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w13_input_scale: torch.Tensor | None,
+    w2_input_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Requantize eligible XPU block-FP8 MoE weights to OCP MXFP8 in place.
+
+    Called from ``XPUExpertsBlockFp8.prepare_fp8_weights`` when
+    ``VLLM_XPU_BLOCK_FP8_AS_MXFP8`` is enabled. Updates
+    ``layer.weight_block_size = [1, 32]`` on conversion so downstream
+    ``make_fp8_moe_quant_config`` and ``make_fp8_moe_kernel`` select the
+    MXFP8 path; leaves ineligible layers unchanged.
+    """
+    if not envs.VLLM_XPU_BLOCK_FP8_AS_MXFP8:
+        return w13, w2, w13_scale, w2_scale
+
+    block_size = getattr(layer, "weight_block_size", None)
+    if (
+        block_size is None
+        or len(block_size) != 2
+        or list(block_size) == [1, 32]
+        or w13_input_scale is not None
+        or w2_input_scale is not None
+        or w13.dim() != 3
+        or w2.dim() != 3
+        or w13.dtype != torch.float8_e4m3fn
+        or w2.dtype != torch.float8_e4m3fn
+        or w13.shape[2] % 32 != 0
+        or w2.shape[2] % 32 != 0
+        or w13_scale.dim() != 3
+        or w2_scale.dim() != 3
+        or w13_scale.dtype not in (torch.float32, torch.float8_e8m0fnu)
+        or w2_scale.dtype not in (torch.float32, torch.float8_e8m0fnu)
+    ):
+        return w13, w2, w13_scale, w2_scale
+
+    moe_config = getattr(layer, "moe_config", None)
+    w13_num_shards = moe_config.w13_num_shards if moe_config is not None else 1
+
+    w13_scale = block_fp8_moe_to_mxfp8_(
+        w13, w13_scale, block_size, num_shards=w13_num_shards
+    )
+    w2_scale = block_fp8_moe_to_mxfp8_(w2, w2_scale, block_size, num_shards=1)
+    layer.weight_block_size = [1, 32]
+    logger.info_once(
+        "VLLM_XPU_BLOCK_FP8_AS_MXFP8: block-FP8 MoE weights requantized to "
+        "OCP MXFP8 1x32."
+    )
+    return w13, w2, w13_scale, w2_scale
 
 
 class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
@@ -400,6 +534,26 @@ class XPUExpertsMxFp8(XPUExpertsFp8):
 
 
 class XPUExpertsBlockFp8(XPUExperts):
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return maybe_convert_xpu_block_fp8_moe_to_mxfp8(
+            layer=layer,
+            w13=w13,
+            w2=w2,
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
+            w13_input_scale=w13_input_scale,
+            w2_input_scale=w2_input_scale,
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
