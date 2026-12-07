@@ -1437,6 +1437,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     if n == out.shape[0]:
                         out = combined
                     else:
+                        if self.use_pcp and combined.shape[1] != out.shape[1]:
+                            # A2A already scattered the decode heads over TP.
+                            out = finalize_mla_pcp_decode(out, self.num_heads)
                         out[:n] = combined
                 if self.use_pcp:
                     out = finalize_mla_pcp_decode(out, self.num_heads)

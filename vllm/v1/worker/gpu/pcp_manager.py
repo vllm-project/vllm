@@ -216,10 +216,10 @@ class PCPManager:
             )
         if (
             parallel_config.max_dcp_size > 1
-            and parallel_config.dcp_comm_backend != "ag_rs"
+            and parallel_config.dcp_comm_backend not in ("ag_rs", "a2a")
         ):
             raise NotImplementedError(
-                "MRV2 PCP + DCP requires dcp_comm_backend='ag_rs'; got "
+                "MRV2 PCP + DCP requires dcp_comm_backend='ag_rs' or 'a2a'; got "
                 f"'{parallel_config.dcp_comm_backend}'."
             )
 
