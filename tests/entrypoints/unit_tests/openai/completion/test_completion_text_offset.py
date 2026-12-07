@@ -201,8 +201,6 @@ async def test_echo_tokenization_retains_source_offsets(
             config.model_config,
             renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
         generation = await serving.render_completion_request(request)
         rendered = await serving.online_renderer.render_completion(request)
