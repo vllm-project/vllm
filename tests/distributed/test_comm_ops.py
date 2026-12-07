@@ -29,8 +29,8 @@ from vllm.distributed.parallel_state import (
     _RetainedHandle,
     single_pp_stage,
 )
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
 from ..utils import (
     init_test_distributed_environment,

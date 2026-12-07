@@ -18,10 +18,12 @@ meta:
     810e: bf16
   hardware:
     b300: verified
+    b200: verified
     gb200: verified
     h200: verified
     h100: supported
-    rtx_pro_6000: supported
+    rtx_pro_6000: verified
+    dgx_spark_gb10: verified
     mi350x: verified
     mi355x: verified
     m890: verified
@@ -89,7 +91,7 @@ variants:
     model_id: "Qwen/Qwen4-35B-A3B-FP8"
     precision: fp8
     vram_minimum_gb: 48
-    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, mi350x, mi355x, m890]
+    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, dgx_spark_gb10, mi350x, mi355x, m890]
     precision_hardware: {}
     description: "Official FP8 checkpoint: 39.7 GB model and 20.5 GB N-gram table; the MI350X / MI355X command adds --quantization-config '{\"moe\":\"mxfp4\"}' to re-quantize the routed experts to MXFP4 at load"
     hardware_overrides:
@@ -141,6 +143,14 @@ strategy_overrides:
       810e:
         extra_args:
           - "--enable-expert-parallel"
+      dgx_spark_gb10:
+        extra_args:
+          # NVFP4 K/V cache is not supported on SM121.
+          - "--kv-cache-dtype"
+          - "fp8"
+          # Unified memory; leave room for the host.
+          - "--gpu-memory-utilization"
+          - "0.75"
 
 hardware_overrides:
   hopper:
@@ -168,6 +178,16 @@ hardware_overrides:
       - "--monokernel"
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
+
+troubleshooting:
+  - title: "engine input registration timed out after 600s"
+    when: { hardware: [dgx_spark_gb10] }
+    body: |
+      On DGX Spark, the first start after downloading the checkpoint can take
+      longer than the 600 s ready timeout. Set
+      `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or flush the page cache first as
+      NVIDIA's [DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
+      page describes.
 
 guide: |
   ## Overview
@@ -197,7 +217,8 @@ guide: |
 
   - **Hardware:** one NVIDIA GPU, such as H200 or datacenter Blackwell (B200,
     B300, GB200, GB300), one AMD MI350X or MI355X, one Zhenwu M890 PPU, or two Zhenwu
-    810E PPUs (TP2 with expert parallelism); H100 fits the FP8 checkpoint.
+    810E PPUs (TP2 with expert parallelism); H100 and DGX Spark (GB10) fit
+    the FP8 checkpoint.
     GPU-resident weights take 39.7 GB (FP8) or 72.7 GB (BF16).
   - **Host memory:** 20.5 GB (FP8) or 41 GB (BF16) for the N-gram table, which
     is offloaded to host RAM by default, plus runtime headroom.
@@ -215,6 +236,9 @@ guide: |
     to skip the vision encoder for text-only workloads.
   - **Startup speed:** on NVIDIA, `--disable-flashinfer-autotune` speeds up
     startup; remove it for the best prefill speed.
+  - **DGX Spark (GB10):** NVFP4 K/V cache is not supported on SM121; the
+    command uses FP8 instead. GPU and CPU share memory, so
+    `--gpu-memory-utilization 0.75` leaves room for the host.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
     which quantizes them at load; its `--quantization-config` keeps attention
