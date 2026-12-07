@@ -452,18 +452,10 @@ The `split_audio` function:
 
 vLLM automatically normalizes audio channels for models that require specific audio formats. When loading audio with libraries like `torchaudio`, stereo files return shape `[channels, time]`, but many audio models (particularly Whisper-based models) expect mono audio with shape `[time]`.
 
-**Supported models with automatic mono conversion:**
+All audio models in vLLM take mono audio, so vLLM automatically:
 
-- **Whisper** and all Whisper-based models
-- **Qwen2-Audio**
-- **Qwen2.5-Omni** / **Qwen3-Omni** (inherits from Qwen2.5-Omni)
-- **Ultravox**
-
-For these models, vLLM automatically:
-
-1. Detects if the model requires mono audio via the feature extractor
-2. Converts multi-channel audio to mono using channel averaging
-3. Handles both `(channels, time)` format (torchaudio) and `(time, channels)` format (soundfile)
+1. Converts multi-channel audio to mono using channel averaging
+2. Handles both `(channels, time)` format (torchaudio) and `(time, channels)` format (soundfile)
 
 When you provide `(audio, sample_rate)`, either layout is resampled along the time axis to the model's required sample rate before channel averaging.
 
