@@ -5,7 +5,6 @@ import asyncio
 import importlib
 import inspect
 import os
-import random
 import signal
 import time
 import uuid
@@ -470,7 +469,7 @@ def test_dplb_prefill_tokens_multi_client_in_transit():
     """With multiple API servers, another server's single running request must
     not cancel this client's unreflected long prompt after a snapshot rebind,
     while already-reflected global load must not double-count local tokens."""
-    lb = PrefillTokenDPLB(client_count=8, rng=random.Random(0))
+    lb = PrefillTokenDPLB(client_count=8)
     engines = [bytes([0, 0]), bytes([1, 0])]
     inflight: Counter[bytes] = Counter()
 
@@ -509,73 +508,6 @@ def test_dplb_prefill_tokens_multi_client_in_transit():
     assert lb._token_score(after_remove[1], engines[1], inflight[engines[1]]) == 0.0
 
 
-def test_dplb_prefill_tokens_multi_client_soft_argmin_anti_herding():
-    """With multiple API servers, Boltzmann soft-argmin spreads picks across
-    similarly loaded ranks instead of herding onto one rank, avoids heavily
-    loaded or KV-pressured ranks, and preserves deterministic argmin for exact
-    ties and single-client deployments."""
-    engines = [bytes([i, 0]) for i in range(4)]
-    inflight: Counter[bytes] = Counter()
-    req = make_request(SamplingParams(max_tokens=1), prompt_tokens_ids=[1] * 4_000)
-
-    # 8 independent API servers seeing the same snapshot with 3 near-tied light
-    # ranks and 1 overloaded rank must spread across the light ranks.
-    counts_spread: Counter[int] = Counter()
-    for trial in range(40):
-        lb = PrefillTokenDPLB(
-            client_count=8,
-            max_num_batched_tokens=8192,
-            rng=random.Random(trial),
-        )
-        snap = [
-            [0, 1, 0.1, 20_000],
-            [0, 1, 0.1, 22_000],
-            [0, 1, 0.1, 24_000],
-            [0, 4, 0.2, 200_000],
-        ]
-        counts_spread[lb.select_engine_index(snap, engines, inflight, 0, req)] += 1
-    assert len({r for r in (0, 1, 2) if counts_spread[r] > 0}) == 3
-    assert counts_spread[3] == 0
-
-    # Exact token ties (decode-only or equal backlog) fall back to req_score
-    # deterministically even with client_count > 1.
-    two_engines = engines[:2]
-    for seed in range(20):
-        lb = PrefillTokenDPLB(
-            client_count=8,
-            max_num_batched_tokens=8192,
-            rng=random.Random(seed),
-        )
-        dec_snap = [[0, 10, 0.2, 0], [0, 2, 0.2, 0]]
-        assert lb.select_engine_index(dec_snap, two_engines, inflight, 0, req) == 1
-        tie_snap = [[0, 5, 0.2, 64_000], [0, 1, 0.2, 64_000]]
-        assert lb.select_engine_index(tie_snap, two_engines, inflight, 0, req) == 1
-
-    # Single API server stays strictly deterministic even on a 1-token gap.
-    for seed in range(20):
-        lb_single = PrefillTokenDPLB(
-            client_count=1,
-            max_num_batched_tokens=8192,
-            rng=random.Random(seed),
-        )
-        near_snap = [[0, 1, 0.1, 20_000], [0, 1, 0.1, 20_001]]
-        assert (
-            lb_single.select_engine_index(near_snap, two_engines, inflight, 0, req) == 0
-        )
-
-    # Multi-client KV-pressure penalty (80K vs 20K) avoids the pressured rank.
-    kv_picks: Counter[int] = Counter()
-    for seed in range(40):
-        lb_kv = PrefillTokenDPLB(
-            client_count=8,
-            max_num_batched_tokens=8192,
-            rng=random.Random(seed),
-        )
-        kv_snap = [[2, 1, 1.0, 20_000], [0, 1, 0.2, 20_000]]
-        kv_picks[lb_kv.select_engine_index(kv_snap, two_engines, inflight, 0, req)] += 1
-    assert kv_picks[1] >= 36
-
-
 def test_dplb_prefill_tokens_kv_pressure_and_decode_tiebreak():
     """High KV usage amplifies token backlog when requests wait; zero-prefill
     ties fall back to req_count scoring."""
@@ -608,7 +540,6 @@ def test_dplb_prefill_tokens_shm_conservation_and_zero_collision():
     def make_lb() -> PrefillTokenDPLB:
         return PrefillTokenDPLB(
             client_count=8,
-            max_num_batched_tokens=8192,
             shared_state=SharedPrefillTokenState(counters, lock, cap),
             clock_ms=lambda: now_ms[0],
             idle_heal_ms=2_000,
