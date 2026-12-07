@@ -8500,6 +8500,71 @@ def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():
     assert stalled in scheduler.kv_holding_waiting
 
 
+def test_running_skip_releases_only_new_encoder_cache_hits():
+    """A zero-token step must preserve the prior chunk's encoder reference."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        long_prefill_token_threshold=599,
+        max_model_len=2048,
+        encoder_cache_size=576,
+    )
+    scheduler.num_prefill_lookahead = 3
+    manager = scheduler.encoder_cache_manager
+    owner = create_requests(
+        1,
+        num_tokens=574,
+        mm_hashes_list=[["owner_image"]],
+        mm_positions=[[PlaceholderRange(0, 574)]],
+        req_ids=["owner"],
+    )[0]
+    manager.allocate(owner, 0)
+
+    filler = create_requests(1, num_tokens=1198, max_tokens=1, req_ids=["filler"])[0]
+    running = create_requests(
+        1,
+        num_tokens=4,
+        mm_hashes_list=[["prior_image", "next_image"]],
+        mm_positions=[[PlaceholderRange(0, 2), PlaceholderRange(2, 1)]],
+        req_ids=["running"],
+    )[0]
+    scheduler.add_request(filler)
+    scheduler.add_request(running)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"filler": 599, "running": 1}
+    assert first.scheduled_encoder_inputs == {"running": [0]}
+    assert manager.get_cached_input_ids(running) == {0}
+
+    # Make the second image a hit before the running request's next step.
+    manager.free(owner)
+    seed = create_requests(
+        1,
+        num_tokens=1,
+        mm_hashes_list=[["next_image"]],
+        mm_positions=[[PlaceholderRange(0, 1)]],
+        req_ids=["seed"],
+    )[0]
+    assert manager.can_allocate(seed, 0, 576, 0)
+    manager.allocate(seed, 0)
+    manager.free(seed)
+
+    successor = create_requests(
+        1,
+        num_tokens=578,
+        mm_hashes_list=[["successor_image"]],
+        mm_positions=[[PlaceholderRange(0, 574)]],
+        req_ids=["successor"],
+    )[0]
+    scheduler.add_request(successor)
+    output = scheduler.schedule()
+
+    assert "running" not in output.num_scheduled_tokens
+    assert manager.get_cached_input_ids(running) == {0}
+    assert output.num_scheduled_tokens["successor"] == 1
+    assert output.scheduled_encoder_inputs == {"successor": [0]}
+    assert "next_image" in output.free_encoder_mm_hashes
+
+
 def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
     """Skipping a waiting request after an encoder hit must release its pin.
 
