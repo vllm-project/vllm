@@ -244,13 +244,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir CppHeaderParser
 # projects/hrr: clr (10.2 and later) includes hrr/hrr_api_args.h from it.
+# runtimes/api-headers: clr (10.3 and later) includes the ABCE headers from it.
 RUN git init -q /src && cd /src \
     && git remote add origin ${ROCM_SYSTEMS_REPO} \
     && git config core.sparseCheckout true \
     && git config remote.origin.promisor true \
     && git config remote.origin.partialclonefilter blob:none \
     && git sparse-checkout init --cone \
-    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip projects/hrr shared cmake \
+    && git sparse-checkout set projects/rocr-runtime projects/clr projects/hip projects/hrr runtimes/api-headers shared cmake \
     && git fetch --filter=blob:none --depth 1 origin ${ROCM_RUNTIME_COMMIT} \
     && git checkout -q FETCH_HEAD
 # libelf is taken from the SDK's own vendored sysdeps rather than apt -- the wheel image has no
