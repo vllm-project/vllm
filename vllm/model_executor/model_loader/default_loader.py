@@ -572,6 +572,11 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
+        # Start every rank's checkpoint I/O at the same time so a shared
+        # filesystem services the ranks together instead of serializing them.
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()
+
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
 
         self.counter_after_loading_weights = time.perf_counter()
