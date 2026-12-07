@@ -33,18 +33,17 @@ are made on the GPU from the same inputs as the core's kernels (no host sync).
 # ruff: noqa: E501
 
 import ctypes
+from typing import Any
 
 import torch
 
+from vllm.model_executor.layers.mamba import abstract as mamba_abstract
 from vllm.models.nemotron_shortcut.nvidia import gdp_frv
 from vllm.models.nemotron_shortcut.nvidia.gdp_recur import load_kernels
 
-try:
-    from vllm.model_executor.layers.mamba.abstract import (  # type: ignore[attr-defined]
-        TwoSlotStateCopy,
-    )
-except ImportError:  # a core without the two-slot speculative state
-    TwoSlotStateCopy = None  # type: ignore[assignment, misc]
+# The core's two-slot speculative state class, or None with a core that does
+# not have it; looked up by name, since only such cores define it.
+TwoSlotStateCopy: Any = getattr(mamba_abstract, "TwoSlotStateCopy", None)
 
 MODE_PRECOPY = 0
 MODE_POSTPROCESS = 1
@@ -184,7 +183,11 @@ def _as_int64(address: int) -> int:
     return address - (1 << 64) if address >= 1 << 63 else address
 
 
-class FrvAlignReplay(TwoSlotStateCopy or object):  # type: ignore[misc]
+# The core's two-slot state class when the core has one, else a plain base.
+_FrvAlignBase: Any = TwoSlotStateCopy or object
+
+
+class FrvAlignReplay(_FrvAlignBase):
     """The two-slot replacement of the block-boundary copies' GDP temporal
     state copies, for all GDP layers (see the module docstring). Launches are
     graph-safe and need no host sync."""

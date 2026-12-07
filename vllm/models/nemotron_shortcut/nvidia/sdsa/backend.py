@@ -569,14 +569,14 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             dcp_rounds=dcp_rounds,
         )
 
-    def update_draft_decode_metadata(  # type: ignore[override]
-        self, metadata: SdsaIndexerMetadata
-    ) -> None:
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
         """Redo build()'s device writes for the batch's current lengths, with
         capture-safe ops only (the dense decode selector's: its lengths and the
         rows' requests). A draft decode step's lengths are a view of the
         drafter's seq_lens, which each step advances on the device, so the
         step's CUDA graph records this."""
+        # The metadata is the one this builder's build() returned.
+        assert isinstance(metadata, SdsaIndexerMetadata)
         lengths, rows = metadata.decode_lengths, metadata.decode_rows
         if lengths is None or metadata.prefill is not None:
             raise RuntimeError(

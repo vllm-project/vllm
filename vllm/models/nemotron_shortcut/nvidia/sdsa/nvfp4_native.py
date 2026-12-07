@@ -159,7 +159,9 @@ def _decode_fp8(
             other=0.0,
         )
     # Each packed byte's block scale: one layout conversion, the table shared.
-    sf = tl.reshape(tl.broadcast_to(sf[:, :, None], (BLOCK_N, 16, 8)), (BLOCK_N, 128))
+    # Triton compiles only the HAS_SCALES branch it takes, and callers that
+    # set HAS_SCALES pass `scales`, so `sf` is never None here.
+    sf = tl.reshape(tl.broadcast_to(sf[:, :, None], (BLOCK_N, 16, 8)), (BLOCK_N, 128))  # ty: ignore[not-subscriptable]
     lo, hi, sign = _magnitude_bytes(sf.to(tl.float32))
     first, second = _select_bytes(packed, lo, hi, sign)
     dims = tl.join(

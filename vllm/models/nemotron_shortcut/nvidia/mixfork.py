@@ -17,12 +17,16 @@ rows, so the prefill rows keep sharing the decode rows' expert-weight pass.
 """
 
 from collections.abc import Callable
+from typing import TypeVar
 
 import torch
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+_DecodeOut = TypeVar("_DecodeOut")
+_PrefillOut = TypeVar("_PrefillOut")
 
 # The side stream's priority (lower is higher; the compute stream is at 0).
 SIDE_PRIORITY = -1
@@ -48,10 +52,10 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 def run_pair(
-    decode_fn: Callable[[], object],
-    prefill_fn: Callable[[], object],
+    decode_fn: Callable[[], _DecodeOut],
+    prefill_fn: Callable[[], _PrefillOut],
     device: torch.device,
-) -> tuple[object, object]:
+) -> tuple[_DecodeOut, _PrefillOut]:
     """Run the decode and the prefill branch concurrently; return (decode,
     prefill).
 

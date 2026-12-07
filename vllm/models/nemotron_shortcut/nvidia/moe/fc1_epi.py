@@ -37,6 +37,7 @@ import hashlib
 import importlib
 import inspect
 import math
+from typing import cast
 
 from vllm.logger import init_logger
 
@@ -76,7 +77,9 @@ def kernel_modules():
     try:
         kernel = importlib.import_module(_KERNEL_MODULE)
         wrapper = importlib.import_module(_WRAPPER_MODULE)
-        with open(inspect.getsourcefile(kernel), "rb") as f:  # type: ignore[arg-type]
+        # A module without a source file (None) fails in open() and is
+        # reported below like a missing module.
+        with open(cast(str, inspect.getsourcefile(kernel)), "rb") as f:
             sha = hashlib.sha256(f.read()).hexdigest()[:16]
         kernel.BlockScaledContiguousGatherGroupedGemmKernel._pre_fc2_act  # noqa: B018
         wrapper._gather_kernel_cache  # noqa: B018

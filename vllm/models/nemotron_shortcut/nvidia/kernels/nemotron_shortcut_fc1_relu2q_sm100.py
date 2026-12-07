@@ -37,7 +37,7 @@
 # with modifications for FlashInfer integration.
 # Original: https://github.com/NVIDIA/TensorRT-LLM
 
-from typing import Optional, Tuple, Type, Union
+from typing import Any, Optional, Tuple, Type, Union, cast
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -923,7 +923,8 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+            # @cute.struct adds size_in_bytes(), which a type checker cannot see
+            smem=cast(Any, self.shared_storage).size_in_bytes(),
             min_blocks_per_mp=1,
             stream=stream,
             use_pdl=self.enable_pdl,
@@ -1116,10 +1117,11 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
         #
         # Setup smem tensor A/B/SFA/SFB/C
         #
-        # (EPI_TILE_M, EPI_TILE_N, STAGE)
+        # (EPI_TILE_M, EPI_TILE_N, STAGE); __call__ passes the staged epilogue
+        # layout, a ComposedLayout (never None)
         sC = storage.sC.get_tensor(
-            c_smem_layout_staged.outer,  # type: ignore[union-attr]
-            swizzle=c_smem_layout_staged.inner,  # type: ignore[union-attr]
+            cast(cute.ComposedLayout, c_smem_layout_staged).outer,
+            swizzle=cast(cute.ComposedLayout, c_smem_layout_staged).inner,
         )
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = storage.sA.get_tensor(

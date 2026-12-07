@@ -1380,6 +1380,8 @@ def _orig_pre(layer, streams):
 def _sdsa_prequant_projections(layer, q):
     """NemotronShortcutSparseAttention.project with pre-quantized FP8 inputs:
     (qkv, indexer_q, indexer_k), as forward_projected takes them."""
+    # Only reached after _fp8_prequant_ok, which needs the model glue imported.
+    assert _QuantizedActivation is not None and _kFp8StaticTensorSym is not None
     outs = []
     for lin, data in zip(_fp8_linears(layer), q):
         qa = _QuantizedActivation(

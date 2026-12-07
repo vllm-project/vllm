@@ -1101,7 +1101,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         npend = torch.empty(batch, dtype=torch.int32, device=spec_indices.device)
         npend.copy_(num_accepted[:batch]).sub_(1).clamp_(0, width - 1)
         tables = (dst, read, rec, npend)
-        attn_metadata._gdp_two_slot_tables = (cache_key, tables)  # type: ignore[attr-defined]
+        # Kept in the instance dict, as metadata_cached keeps its entries.
+        attn_metadata.__dict__["_gdp_two_slot_tables"] = (cache_key, tables)
         return tables
 
     def _spec_slot_tables(
@@ -1406,6 +1407,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             if split is not None:
                 assert checkpoint is not None
+                if gates is None:
+                    assert decay is not None and beta is not None
+                    split_g, split_beta = decay.exp(), beta.float()
+                else:
+                    split_g, split_beta = gates[0], gates[1]
                 return self._split_prefill(
                     split,
                     checkpoint,
@@ -1414,8 +1420,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     query=query,
                     key=key,
                     value=value,
-                    g=decay.exp() if gates is None else gates[0],  # type: ignore[union-attr]
-                    beta=beta.float() if gates is None else gates[1],  # type: ignore[union-attr]
+                    g=split_g,
+                    beta=split_beta,
                     initial_state=initial_state,
                     conv_state=conv_state,
                     ssm_state=ssm_state,

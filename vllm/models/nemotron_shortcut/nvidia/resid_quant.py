@@ -1130,7 +1130,7 @@ def nvfp4_input_ok(linear) -> bool:
     input_quant_key, the same swizzled 128x4 layout as scaled_fp4_quant) with
     an unpadded K and no bias. Evaluated outside tracing (at module init: the
     key is exposed in create_weights)."""
-    if _kNvfp4Dynamic is None or linear is None:
+    if _kNvfp4Dynamic is None or _get_input_quant_key is None or linear is None:
         return False
     if getattr(linear, "bias", None) is not None:
         return False
@@ -1145,7 +1145,12 @@ def fp8_static_input_ok(linear) -> bool:
     FP8 input whose GEMM takes its scale from layer.input_scale."""
     import vllm.envs as envs
 
-    if envs.VLLM_BATCH_INVARIANT or _rf._kFp8StaticTensorSym is None or linear is None:
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        or _rf._kFp8StaticTensorSym is None
+        or _get_input_quant_key is None
+        or linear is None
+    ):
         return False
     if _get_input_quant_key(linear) != _rf._kFp8StaticTensorSym:
         return False
@@ -1160,6 +1165,8 @@ def fp8_static_input_ok(linear) -> bool:
 def quantized(q: torch.Tensor, sf: torch.Tensor) -> Any:
     """NVFP4 data + swizzled scale factors as the QuantizedActivation an NVFP4
     linear consumes (bf16 [T, 2 * q.shape[1]] before quantization)."""
+    # Only called where nvfp4_input_ok held, which needs the model glue.
+    assert _QuantizedActivation is not None and _kNvfp4Dynamic is not None
     return _QuantizedActivation(
         data=q,
         scale=sf.view(torch.float8_e4m3fn),
@@ -1497,6 +1504,8 @@ def fc2_norm_quant_project(norm, projection, x: torch.Tensor) -> torch.Tensor:
 
         with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
             return projection(norm(x))[0]
+    # Only used where fp8_static_input_ok held, which needs the model glue.
+    assert _QuantizedActivation is not None and _rf._kFp8StaticTensorSym is not None
     q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
     torch.ops._C.rms_norm_static_fp8_quant(
         q, x, norm.weight.data, sc, norm.variance_epsilon

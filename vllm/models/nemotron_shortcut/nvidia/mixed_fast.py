@@ -161,7 +161,8 @@ class SparseDecodeLauncher:
             # Whole blocks: one launch configured as one block; then the
             # remainder (if any) exactly as the loop launches it.
             setter = fmha_config_setter()
-            setter(step)  # type: ignore[misc]
+            assert setter is not None  # one_launch_split is 0 without it
+            setter(step)
             try:
                 if state:
                     a = self._template.copy()
@@ -176,7 +177,7 @@ class SparseDecodeLauncher:
                 else:
                     self(query[:full], out[:full], tables[:full], lengths[:full])
             finally:
-                setter(0)  # type: ignore[misc]
+                setter(0)
             if full < query.size(0):
                 self.launch_all(
                     query[full:], out[full:], tables[full:], lengths[full:], step
@@ -203,6 +204,9 @@ class SparseDecodeLauncher:
         lengths: torch.Tensor | None,
         batch: int | None = None,
     ) -> list:
+        if batch is None:
+            assert query is not None  # only the template passes no query
+            batch = query.size(0)
         return [
             out,
             None,  # out_scale_factor
@@ -220,7 +224,7 @@ class SparseDecodeLauncher:
             -1.0,  # o_sf_scale
             -1,  # o_sf_vec_size
             0,  # o_sf_start_index
-            query.size(0) if batch is None else batch,  # type: ignore[union-attr]  # batch_size
+            batch,  # batch_size
             -1,  # window_left
             self.top_k,  # sparse_top_k
             self.sm_count,
@@ -1136,9 +1140,10 @@ def install_triton_fast_launch() -> bool:
         )
         return kernel
 
-    patched = fast_run
-    patched.__snv_fast__ = True  # type: ignore[attr-defined]
-    patched.__wrapped__ = orig_run  # type: ignore[attr-defined]
+    # Typed as Any: the marker and the original are set as function attributes.
+    patched: Any = fast_run
+    patched.__snv_fast__ = True
+    patched.__wrapped__ = orig_run
     JITFunction.run = patched
     return True
 
