@@ -53,6 +53,10 @@ class OffloadingConnectorWorker:
         parallel = self.spec.config.parallel
         self._is_store_writer = (
             not self.spec.replicated_layout
+            or (
+                not self.spec.config.replicated_layout
+                and any(g.replicated_layout for g in self.spec.config.groups)
+            )
             or self.spec.config.canonical_layout
             or parallel.rank == 0
             or (

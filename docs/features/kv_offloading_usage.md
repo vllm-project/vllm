@@ -82,7 +82,7 @@ vllm serve <model> \
   }'
 ```
 
-With tensor parallelism on one node, KV cache groups that are the same on every rank (for example, attention with a single KV head) are stored once in host memory instead of once per rank.
+With tensor parallelism on one node and the `mp` backend, the CPU tier stores KV cache groups that are the same on every rank (for example, attention with a single KV head) once in host memory. Groups split across ranks keep one slice per rank. Multi-tier setups use this layout only when every group is replicated.
 
 ## Multi-Tier Setup
 

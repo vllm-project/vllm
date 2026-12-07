@@ -12,7 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 import numpy as np
@@ -30,8 +30,8 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.group_layout import GroupedCPUOffloadLayout
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -285,8 +285,6 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
-        group_cpu_rows: list[list[TensorRows]] | None = None,
-        store_group_mask: tuple[bool, ...] | None = None,
     ):
         """Initialize a CopyPlanner.
 
@@ -298,15 +296,11 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
-            group_cpu_rows: optional host rows indexed by group and reference.
-            store_group_mask: groups this rank writes on device-to-CPU transfers.
 
         """
         assert len(cpu_rows) > 0
 
         self.cpu_rows = cpu_rows
-        self.group_cpu_rows = group_cpu_rows
-        self.store_group_mask = store_group_mask
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self.blocks_per_chunk = blocks_per_chunk
@@ -362,12 +356,6 @@ class CopyPlanner:
         layout: one whole-page copy per (block, ref).
 
         Returns (op_idx past the filled descriptors, bytes added)."""
-        if (
-            self.device_to_cpu
-            and self.store_group_mask is not None
-            and not self.store_group_mask[g_idx]
-        ):
-            return op_idx, 0
         num_bytes = 0
         for d, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
             t_idx = data_ref.tensor_idx
@@ -383,11 +371,7 @@ class CopyPlanner:
                 cpu_block_ids,
                 self.blocks_per_chunk,
                 cpu_out[op_idx:end_idx],
-                (
-                    self.group_cpu_rows[g_idx][d]
-                    if self.group_cpu_rows is not None
-                    else self.cpu_rows[t_idx]
-                ),
+                self.cpu_rows[t_idx],
                 skip_count=cpu_skip_count,
             )
             all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
@@ -561,8 +545,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
-        group_cpu_rows: list[list[TensorRows]] | None = None,
-        store_group_mask: tuple[bool, ...] | None = None,
         *,
         engine: CopyEngine,
     ):
@@ -577,8 +559,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
-            group_cpu_rows: optional host rows indexed by group and reference.
-            store_group_mask: groups this rank writes on device-to-CPU transfers.
             engine: copy engine for this direction.
 
         """
@@ -592,8 +572,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
-            group_cpu_rows,
-            store_group_mask,
         )
         # Kept alive while their rows are addressed.
         self.cpu_tensors = cpu_tensors
@@ -781,7 +759,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
-        group_layout: GroupedCPUOffloadLayout | None = None,
+        groups: tuple[OffloadingGroupConfig, ...] = (),
         rank: int = 0,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
@@ -795,7 +773,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._mmap_region = mmap_region
         pin_memory = PIN_MEMORY
         self._pin_memory = pin_memory
-        self._worker_slot_only = not canonical_layout and group_layout is None
+        self._worker_slot_only = not canonical_layout
         self._defer_host_setup = defer_host_setup and mmap_region is not None
         self._prefault_shard = prefault_shard
         self._pin_pace = pin_pace
@@ -807,7 +785,7 @@ class CPUOffloadingWorker(OffloadingWorker):
             self._ready.set()
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
         if mmap_region is not None and pin_memory and not self._defer_host_setup:
-            pin_mmap_region(mmap_region, worker_slot_only=self._worker_slot_only)
+            pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
         # A deferred region is pinned before is_ready(), or never used.
         host_memory_is_pinned = pin_memory and (
             mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
@@ -819,37 +797,32 @@ class CPUOffloadingWorker(OffloadingWorker):
             else None
         )
 
-        group_cpu_rows: list[list[TensorRows]] | None = None
-        store_group_mask: tuple[bool, ...] | None = None
         cpu_tensors: list[torch.Tensor] = []
-        if group_layout is not None:
-            if canonical_layout or mmap_region is None:
-                raise ValueError("Per-group rows require a direct shared CPU region")
-            if len(kv_caches.group_data_refs) != len(group_layout.groups):
-                raise ValueError("Registered groups differ from CPU row configuration")
-            group_cpu_rows = []
-            for group_idx, refs in enumerate(kv_caches.group_data_refs):
-                group = group_layout.groups[group_idx]
-                if (
-                    sum(ref.page_size_bytes for ref in refs)
-                    != group.worker_payload_bytes
-                ):
-                    raise ValueError("Registered KV payload differs from CPU group row")
-                offset = group_layout.rank_offset(group_idx, rank)
-                views = []
+        cpu_refs = kv_caches.group_data_refs
+        if groups:
+            # Groups can share a device tensor but need different CPU offsets.
+            assert mmap_region is not None and not canonical_layout
+            assert len(groups) == len(cpu_refs)
+            cpu_refs = []
+            for group, refs in zip(groups, kv_caches.group_data_refs):
+                assert sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
+                offset = (
+                    (0 if group.replicated_layout else rank)
+                    * group.kv_bytes_per_block
+                    * blocks_per_chunk
+                )
+                group_refs = []
                 for ref in refs:
-                    page_bytes = ref.page_size_bytes * blocks_per_chunk
-                    views.append(mmap_region.create_group_view(offset, page_bytes))
-                    offset += page_bytes
-                group_cpu_rows.append([TensorRows.of(view) for view in views])
-                cpu_tensors.extend(views)
-            store_group_mask = tuple(
-                group_layout.is_writer(group_idx, rank)
-                for group_idx in range(len(group_layout.groups))
-            )
-
+                    group_refs.append(replace(ref, tensor_idx=len(cpu_tensors)))
+                    cpu_tensors.append(
+                        mmap_region.create_next_worker_view(
+                            ref.page_size_bytes * blocks_per_chunk, offset=offset
+                        )
+                    )
+                    offset += ref.page_size_bytes * blocks_per_chunk
+                cpu_refs.append(group_refs)
         for t_idx, kv_cache_tensor in enumerate(
-            kv_caches.tensors if group_layout is None else ()
+            kv_caches.tensors if not groups else ()
         ):
             device_page_size_bytes = kv_cache_tensor.page_size_bytes
             cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
@@ -884,14 +857,18 @@ class CPUOffloadingWorker(OffloadingWorker):
         ]
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
+            refs = cpu_refs
+            if device_to_cpu and groups:
+                refs = [
+                    [] if group.replicated_layout and rank != 0 else group_refs
+                    for group, group_refs in zip(groups, cpu_refs)
+                ]
             return SingleDirectionOffloadingHandler(
                 cpu_tensors=cpu_tensors,
                 blocks_per_chunk=blocks_per_chunk,
-                layer_refs_per_group=kv_caches.group_data_refs,
+                layer_refs_per_group=refs,
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
-                group_cpu_rows=group_cpu_rows,
-                store_group_mask=store_group_mask,
                 engine=self._runtime.create_copy_engine(
                     device_to_cpu=device_to_cpu,
                     host_memory_is_pinned=host_memory_is_pinned,

@@ -443,7 +443,9 @@ class SharedOffloadRegion:
             raise RuntimeError("Shared offload region has been released.")
         return self._base
 
-    def create_next_worker_view(self, tensor_page_size: int) -> torch.Tensor:
+    def create_next_worker_view(
+        self, tensor_page_size: int, *, offset: int | None = None
+    ) -> torch.Tensor:
         """Allocate a strided int8 view for this worker, one canonical tensor.
 
         Must be called once per canonical tensor. The full mmap layout is:
@@ -464,9 +466,13 @@ class SharedOffloadRegion:
 
         Args:
             tensor_page_size: Bytes per chunk for this tensor.
+            offset: Start a group at this byte offset within the worker's slot.
 
         """
         assert self.rank is not None
+        if offset is not None:
+            assert 0 <= offset <= self.cpu_page_size
+            self._worker_offset = self.rank * self.cpu_page_size + offset
         new_offset = self._worker_offset + tensor_page_size
         assert new_offset <= self._worker_area_end, (
             f"Worker offset {new_offset} exceeds worker area end "
@@ -482,19 +488,6 @@ class SharedOffloadRegion:
         self._worker_offset = new_offset
         self._views.append(worker_layer_view)
         return worker_layer_view
-
-    def create_group_view(self, offset: int, page_bytes: int) -> torch.Tensor:
-        """Return one group's row view; different groups may overlap."""
-        if offset < 0 or page_bytes <= 0 or offset + page_bytes > self._row_stride:
-            raise ValueError("Group view exceeds the shared CPU row")
-        view = torch.as_strided(
-            self.base_tensor,
-            size=(self.num_chunks, page_bytes),
-            stride=(self._row_stride, 1),
-            storage_offset=offset,
-        )
-        self._views.append(view)
-        return view
 
     def create_next_canonical_view(self, tensor_page_size: int) -> torch.Tensor:
         """Allocate a strided int8 view shared by all workers for one

@@ -64,8 +64,8 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
-    worker_payload_bytes: int = 0
-    tp_replicated: bool = False
+    kv_bytes_per_block: int = 0
+    replicated_layout: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,11 +132,8 @@ class OffloadingConfig:
     model: OffloadingModelConfig
     cache: OffloadingCacheConfig
     parallel: OffloadingParallelConfig
-    # True when the offloaded bytes of every worker are expected to be
-    # byte-identical per block (pure-MLA model, single-node TP-only
-    # parallelism), enabling a single-copy host layout in backends that
-    # support it. Aggregate layout decision; per-layer replication metadata
-    # is planned for CanonicalKVCacheRef (#48408).
+    # True when every group uses a single-copy host layout. Mixed layouts
+    # use the per-group values and are not parallelism-agnostic.
     replicated_layout: bool = False
     # True when the canonical per-layer host byte layout was requested via
     # kv_connector_extra_config; certified per-layer at worker registration.
@@ -145,5 +142,3 @@ class OffloadingConfig:
     kv_cache_layout: str | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
-    # Store TP-replicated groups once in the shared CPU rows.
-    deduplicate_replicated_groups: bool = False

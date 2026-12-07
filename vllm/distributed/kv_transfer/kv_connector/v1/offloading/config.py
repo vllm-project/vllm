@@ -31,7 +31,6 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.cpu.group_layout import attention_group_is_replicated
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -73,13 +72,6 @@ def get_sliding_window_size_in_chunks(
 
     assert issubclass(kv_cache_group.manager_cls, FullAttentionManager)
     return None
-
-
-def _payload_bytes(spec: KVCacheSpec) -> int:
-    if isinstance(spec, AttentionSpec):
-        return spec.unpadded_page_size_bytes
-    assert isinstance(spec, MambaSpec)
-    return replace(spec, page_size_padded=None).page_size_bytes
 
 
 def build_offloading_config(
@@ -194,20 +186,68 @@ def build_offloading_config(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
-    replicated_layout = (
-        vllm_config.model_config.use_mla
-        and kv_tp_replicas == parallel_config.tensor_parallel_size
+    canonical_layout = bool(extra_config.get("canonical_layout", False))
+    tp_size = parallel_config.tensor_parallel_size
+    replicated_layout = False
+    if (
+        not canonical_layout
+        and tp_size > 1
         and worker_kv_bytes_per_block > 0
-        # The offloaded KV must be replicated across the entire TP group.
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.decode_context_parallel_size == 1
-        and parallel_config.world_size == parallel_config.tensor_parallel_size
+        and parallel_config.world_size == tp_size
         and parallel_config.distributed_executor_backend == "mp"
         and parallel_config.local_world_size > 1
-    )
-
-    canonical_layout = bool(extra_config.get("canonical_layout", False))
+        and all(
+            isinstance(spec, MambaSpec)
+            or (isinstance(spec, AttentionSpec) and spec.page_size_padded is None)
+            for _, group in selected_groups
+            for spec in group.kv_cache_specs.values()
+        )
+        and (
+            (vllm_config.model_config.use_mla and kv_tp_replicas == tp_size)
+            or (
+                parallel_config.local_world_size == tp_size
+                and kv_cache_config.hisparse_host_num_blocks is None
+                and all(
+                    not t.host_resident
+                    and t.layer_stride >= kv_cache_config.num_blocks * t.block_stride
+                    for t in kv_cache_config.kv_cache_tensors
+                )
+            )
+        )
+    ):
+        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        group_replicated = tuple(
+            kv_cache_groups_tp_replicas([group], tp_size) == tp_size
+            or all(
+                isinstance(spec, AttentionSpec)
+                and spec.max_tp_shards in (None, 1)
+                and spec.num_kv_heads == total_kv_heads == 1
+                for spec in group.kv_cache_specs.values()
+            )
+            for _, group in selected_groups
+        )
+        replicated_layout = all(group_replicated)
+        if replicated_layout or (
+            any(group_replicated)
+            and extra_config.get("spec_name", "CPUOffloadingSpec")
+            == "CPUOffloadingSpec"
+        ):
+            groups = tuple(
+                replace(
+                    group,
+                    kv_bytes_per_block=sum(
+                        replace(spec, page_size_padded=None).page_size_bytes
+                        for spec in kv_group.kv_cache_specs.values()
+                    ),
+                    replicated_layout=replicated,
+                )
+                for group, (_, kv_group), replicated in zip(
+                    groups, selected_groups, group_replicated
+                )
+            )
 
     # Only canonical pages can be parallelism-invariant: they are
     # topology-free, so every config whose mappings derive portable, group by
@@ -281,49 +321,6 @@ def build_offloading_config(
             )
         )
 
-    # Keep KV groups that are the same on every TP rank once in the shared rows.
-    tp_size = parallel_config.tensor_parallel_size
-    group_specs = [list(group.kv_cache_specs.values()) for _, group in selected_groups]
-    deduplicate_groups = (
-        not replicated_layout
-        and not canonical_layout
-        and tp_size > 1
-        and parallel_config.pipeline_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and parallel_config.world_size == tp_size
-        and parallel_config.local_world_size == tp_size
-        and parallel_config.distributed_executor_backend == "mp"
-        and kv_cache_config.hisparse_host_num_blocks is None
-        and all(
-            not t.host_resident
-            and t.layer_stride >= kv_cache_config.num_blocks * t.block_stride
-            for t in kv_cache_config.kv_cache_tensors
-        )
-        and all(
-            isinstance(spec, (AttentionSpec, MambaSpec))
-            for specs in group_specs
-            for spec in specs
-        )
-    )
-    if deduplicate_groups:
-        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
-        tp_replicated = [
-            kv_cache_groups_tp_replicas([group], tp_size) == tp_size
-            or attention_group_is_replicated(specs, total_kv_heads)
-            for (_, group), specs in zip(selected_groups, group_specs)
-        ]
-        deduplicate_groups = any(tp_replicated)
-    if deduplicate_groups:
-        groups = tuple(
-            replace(
-                group,
-                worker_payload_bytes=sum(_payload_bytes(spec) for spec in specs),
-                tp_replicated=replicated,
-            )
-            for group, specs, replicated in zip(groups, group_specs, tp_replicated)
-        )
-
     kv_events_config = vllm_config.kv_events_config
     cache_dtype = (
         vllm_config.model_config.dtype
@@ -364,6 +361,5 @@ def build_offloading_config(
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
-        deduplicate_replicated_groups=deduplicate_groups,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
     )

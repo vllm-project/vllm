@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -1148,7 +1149,6 @@ def test_replicated_layout_for_dsa_style_groups(
     ("kwargs", "case"),
     [
         ({"tensor_parallel_size": 1}, "tp1"),
-        ({"use_mla": False}, "use-mla-false"),
         ({"pipeline_parallel_size": 2, "world_size": 4}, "pp2"),
         ({"prefill_context_parallel_size": 2, "world_size": 4}, "pcp2"),
         ({"decode_context_parallel_size": 2}, "dcp2"),
@@ -1160,7 +1160,6 @@ def test_replicated_layout_for_dsa_style_groups(
     ],
     ids=[
         "tp1",
-        "use-mla-false",
         "pp2",
         "pcp2",
         "dcp2",
@@ -1179,6 +1178,10 @@ def test_multi_node_mla_replication_is_independent_of_backend():
     assert _replicated_layout(
         _make_mla_kv_cache_config(), nnodes=2, extra_config={"spec_name": "CustomSpec"}
     )
+
+
+def test_replicated_layout_does_not_require_mla():
+    assert _replicated_layout(_make_mla_kv_cache_config(), use_mla=False)
 
 
 _SWA_SPEC = SlidingWindowManager.layer_config(
@@ -1370,7 +1373,9 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
     replicas = max(1, tp_size // total_kv_heads) if canonical else 1
     assert off_config.canonical_kv_replicas == replicas
     expected_bytes = 8192 * (
-        total_kv_heads if canonical else max(total_kv_heads, tp_size)
+        total_kv_heads
+        if canonical or off_config.replicated_layout
+        else max(total_kv_heads, tp_size)
     )
     expected_bytes = round_up(expected_bytes, off.BLOCK_SIZE_ALIGNMENT)
     assert off.kv_bytes_per_chunk == expected_bytes
@@ -1446,8 +1451,146 @@ def test_replicated_groups_are_stored_once_when_supported(
 
     offloading_config = build_offloading_config(config, kv_cache_config)
 
-    assert offloading_config.deduplicate_replicated_groups is expected
-    assert [group.tp_replicated for group in offloading_config.groups] == [
+    assert not offloading_config.replicated_layout
+    assert [group.replicated_layout for group in offloading_config.groups] == [
         expected,
         False,
     ]
+
+
+@pytest.mark.parametrize("tiering", [False, True])
+def test_replicated_groups_mla_and_mamba(tiering: bool):
+    config = _make_vllm_config(
+        tensor_parallel_size=4,
+        use_mla=True,
+        extra_config={"spec_name": "TieringOffloadingSpec"} if tiering else {},
+    )
+    config.parallel_config.distributed_executor_backend = "mp"
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["attention"], _mla_spec()),
+            _mamba_group(["state"]),
+        ],
+    )
+    offload = build_offloading_config(config, kv_cache_config)
+    assert [group.replicated_layout for group in offload.groups] == [
+        not tiering,
+        False,
+    ]
+    assert not offload.replicated_layout
+    mapper = FileMapper.from_offloading_spec(
+        "/tmp/kv", MockOffloadingSpec(offload), parallel_agnostic=True
+    )
+    assert mapper.fields["tp_size"] == 4
+    assert "replicated_layout" not in mapper.fields
+
+
+def test_replicated_groups_all_mla_preserve_layout():
+    config = _make_vllm_config(tensor_parallel_size=4, use_mla=True)
+    config.parallel_config.distributed_executor_backend = "mp"
+    kv_cache_config = _make_mla_kv_cache_config()
+    offload = build_offloading_config(config, kv_cache_config)
+    assert offload.replicated_layout
+    assert all(group.replicated_layout for group in offload.groups)
+    assert offload.worker_kv_bytes_per_block == 2 * _MLA_PAGE
+    mapper = FileMapper.from_offloading_spec(
+        "/tmp/kv", MockOffloadingSpec(offload), parallel_agnostic=True
+    )
+    assert mapper.fields["tp_size"] == 1
+    assert mapper.fields["replicated_layout"] is True
+
+
+@pytest.mark.parametrize("total_heads", [1, 4])
+@pytest.mark.parametrize("max_tp_shards", [None, 1, 4])
+def test_replicated_groups_single_head_attention(total_heads, max_tp_shards):
+    config = _make_vllm_config(tensor_parallel_size=4)
+    config.parallel_config.distributed_executor_backend = "mp"
+    get_kv_heads = config.model_config.get_total_num_kv_heads
+    assert isinstance(get_kv_heads, MagicMock)
+    get_kv_heads.return_value = total_heads
+    kv_cache_config = _make_kv_cache_config()
+    base_spec = kv_cache_config.kv_cache_groups[0].kv_cache_specs["layer"]
+    assert isinstance(base_spec, AttentionSpec)
+    kv_cache_config.kv_cache_groups = [
+        make_kv_cache_group_from_specs(
+            {
+                "layer": replace(
+                    base_spec,
+                    max_tp_shards=max_tp_shards,
+                ),
+                "auxiliary": replace(_mla_spec(), dtype=torch.uint8),
+            }
+        )
+    ]
+    offload = build_offloading_config(config, kv_cache_config)
+    expected = max_tp_shards == 1 or (max_tp_shards is None and total_heads == 1)
+    assert offload.replicated_layout is expected
+    assert offload.groups[0].replicated_layout is expected
+
+
+@pytest.mark.parametrize("padded", ["attention", "state"])
+def test_replicated_groups_accept_only_mamba_padding(padded):
+    config = _make_vllm_config(tensor_parallel_size=4, use_mla=True)
+    config.parallel_config.distributed_executor_backend = "mp"
+    specs = {"attention": _mla_spec(), "state": _mamba_spec()}
+    specs[padded] = replace(
+        specs[padded], page_size_padded=2 * specs[padded].page_size_bytes
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["attention"], specs["attention"]),
+            make_kv_cache_group(["state"], specs["state"], MambaManager, _MAMBA_ALIGN),
+        ],
+    )
+    offload = build_offloading_config(config, kv_cache_config)
+    assert not offload.replicated_layout
+    assert [group.replicated_layout for group in offload.groups] == [
+        padded == "state",
+        False,
+    ]
+    if padded == "state":
+        assert [group.kv_bytes_per_block for group in offload.groups] == [
+            _MLA_PAGE,
+            _mamba_spec().page_size_bytes,
+        ]
+
+
+def test_replicated_groups_exclude_padded_mla():
+    kv_cache_config = _make_mla_kv_cache_config()
+    kv_cache_config.kv_cache_groups = [
+        make_kv_cache_group(
+            ["layer"], replace(_mla_spec(), page_size_padded=2 * _MLA_PAGE)
+        )
+    ]
+    assert not _replicated_layout(kv_cache_config)
+
+
+@pytest.mark.parametrize("case", ["packed", "host", "multi-node", "canonical"])
+def test_replicated_groups_exclude_unsupported_layouts(case):
+    config = _make_vllm_config(
+        tensor_parallel_size=4,
+        extra_config={"canonical_layout": case == "canonical"},
+    )
+    config.parallel_config.distributed_executor_backend = "mp"
+    if case == "multi-node":
+        config.parallel_config.nnodes = 2
+    kv_cache_config = _make_kv_cache_config()
+    group = kv_cache_config.kv_cache_groups[0]
+    base_spec = group.kv_cache_specs["layer"]
+    assert isinstance(base_spec, AttentionSpec)
+    kv_cache_config.kv_cache_groups = [
+        make_kv_cache_group(["layer"], replace(base_spec, max_tp_shards=1)),
+        _mamba_group(["state"]),
+    ]
+    tensor = kv_cache_config.kv_cache_tensors[0]
+    if case == "packed":
+        tensor.layer_stride = tensor.block_stride
+    if case == "host":
+        tensor.host_resident = True
+    offload = build_offloading_config(config, kv_cache_config)
+    assert not offload.replicated_layout
+    assert not any(group.replicated_layout for group in offload.groups)

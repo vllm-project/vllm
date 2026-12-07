@@ -4,12 +4,12 @@ import ctypes
 import mmap
 import time
 import uuid
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
 
-from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -20,16 +20,13 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.group_layout import (
-    GroupedCPUOffloadLayout,
-    attention_group_is_replicated,
-)
+from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import (
-    CopyPlanner,
+    CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
-    TensorRows,
     _build_copy_plan,
     _canonical_block_sizes,
     _canonical_page_ids,
@@ -307,83 +304,73 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
             region.cleanup()
 
 
-def test_per_group_rows_share_replicas_and_keep_shards():
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2, 3])
+def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk):
+    """Shared device tensors must map to separate replicated and split CPU rows."""
     groups = (
         OffloadingGroupConfig(
-            16, ("replicated",), 0, worker_payload_bytes=16, tp_replicated=True
+            2, ("replicated",), 0, kv_bytes_per_block=32, replicated_layout=True
         ),
-        OffloadingGroupConfig(16, ("sharded",), 1, worker_payload_bytes=16),
-    )
-    layout = GroupedCPUOffloadLayout(groups, 4, 1, mmap.PAGESIZE)
-    assert layout.row_bytes == mmap.PAGESIZE
-    assert [layout.rank_offset(0, rank) for rank in range(4)] == [0] * 4
-    assert [layout.rank_offset(1, rank) for rank in range(4)] == [
-        0,
-        16,
-        32,
-        48,
-    ]
-    assert [layout.is_writer(0, rank) for rank in range(4)] == [
-        True,
-        False,
-        False,
-        False,
-    ]
-    assert all(layout.is_writer(1, rank) for rank in range(4))
-
-
-def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path):
-    groups = (
-        OffloadingGroupConfig(
-            2, ("replicated",), 0, worker_payload_bytes=16, tp_replicated=True
-        ),
-        OffloadingGroupConfig(2, ("sharded",), 1, worker_payload_bytes=16),
-    )
-    layout = GroupedCPUOffloadLayout(groups, 2, 1, mmap.PAGESIZE)
-    region = SharedOffloadRegion(
-        engine_id="group-test",
-        num_chunks=4,
-        rank=0,
-        kv_bytes_per_chunk=layout.row_bytes,
-        cpu_page_size=layout.row_bytes,
-        mmap_path=str(tmp_path / "group.mmap"),
-        populate=False,
+        OffloadingGroupConfig(2, ("split",), 1, kv_bytes_per_block=32),
     )
     workers = []
-    tensors = []
+    caches = []
+    regions = []
     try:
         for rank in range(2):
-            tensor = torch.zeros(4, 16, dtype=torch.int8)
-            refs = [[CanonicalKVCacheRef(0, 16)], [CanonicalKVCacheRef(0, 16)]]
-            caches = CanonicalKVCaches([CanonicalKVCacheTensor(tensor, 16)], refs)
-            views = [
-                region.create_group_view(layout.rank_offset(group, rank), 16)
-                for group in range(2)
+            region = SharedOffloadRegion(
+                engine_id="group-test",
+                num_chunks=4,
+                rank=0,
+                kv_bytes_per_chunk=mmap.PAGESIZE,
+                cpu_page_size=mmap.PAGESIZE,
+                mmap_path=str(tmp_path / "group.mmap"),
+                populate=False,
+            )
+            regions.append(region)
+            tensors = [
+                torch.zeros(2 * blocks_per_chunk, 16, dtype=torch.int8)
+                for _ in range(2)
             ]
-            tensors.append(tensor)
-            workers.append((caches, views))
+            cache = CanonicalKVCaches(
+                [CanonicalKVCacheTensor(tensor, 16) for tensor in tensors],
+                [
+                    [CanonicalKVCacheRef(0, 16), CanonicalKVCacheRef(1, 16)]
+                    for _ in groups
+                ],
+            )
+            caches.append(cache)
+            runtime = MagicMock(spec=DeviceRuntime)
+            runtime.create_copy_engine.return_value = MagicMock(spec=CopyEngine)
+            workers.append(
+                CPUOffloadingWorker(
+                    cache,
+                    blocks_per_chunk,
+                    4,
+                    region,
+                    groups=groups,
+                    rank=rank,
+                    runtime=runtime,
+                )
+            )
 
         def transfer(rank, group_idx, store):
-            tensor = tensors[rank]
-            if store:
-                tensor.fill_(11 + rank if group_idx == 0 else 20 + rank)
-            else:
-                tensor.zero_()
-            caches, views = workers[rank]
-            planner = CopyPlanner(
-                [TensorRows.of(views[0])],
-                1,
-                caches.group_data_refs,
-                device_to_cpu=store,
-                group_cpu_rows=[[TensorRows.of(view)] for view in views],
-                store_group_mask=tuple(
-                    layout.is_writer(group, rank) for group in range(2)
-                ),
+            cache = caches[rank]
+            for index, tensor in enumerate(cache.tensors):
+                tensor.tensor.fill_(
+                    (11 + rank if group_idx == 0 else 20 + rank) + 30 * index
+                    if store
+                    else 0
+                )
+            worker = workers[rank]
+            planner = worker._store_handler if store else worker._load_handler
+            count = blocks_per_chunk + 1
+            sizes = tuple(count if idx == group_idx else 0 for idx in range(2))
+            spec = GPULoadStoreSpec(
+                list(range(count)), group_sizes=sizes, block_indices=(0, 0)
             )
-            sizes = tuple(2 if idx == group_idx else 0 for idx in range(2))
-            spec = GPULoadStoreSpec([0, 1], group_sizes=sizes, block_indices=(0, 0))
-            pointers = resolve_device_pointers(spec, caches)
-            src, dst, lengths = [np.zeros(4, dtype=np.uint64) for _ in range(3)]
+            pointers = resolve_device_pointers(spec, cache)
+            src, dst, lengths = [np.zeros(2 * count, dtype=np.uint64) for _ in range(3)]
             count, _ = planner._fill_ops(
                 pointers,
                 CPULoadStoreSpec([2 * group_idx, 2 * group_idx + 1]),
@@ -398,43 +385,18 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path):
             return count
 
         for rank in range(2):
-            assert transfer(rank, 0, True) == (2 if rank == 0 else 0)
-            assert transfer(rank, 1, True) == 2
+            assert transfer(rank, 0, True) == (
+                2 * (blocks_per_chunk + 1) if rank == 0 else 0
+            )
+            assert transfer(rank, 1, True) == 2 * (blocks_per_chunk + 1)
         for rank in range(2):
-            assert transfer(rank, 0, False) == 2
-            assert torch.all(tensors[rank][:2] == 11)
-            assert transfer(rank, 1, False) == 2
-            assert torch.all(tensors[rank][:2] == 20 + rank)
+            for group_idx in range(2):
+                assert transfer(rank, group_idx, False) == 2 * (blocks_per_chunk + 1)
+                for index, tensor in enumerate(caches[rank].tensors):
+                    expected = (11 if group_idx == 0 else 20 + rank) + 30 * index
+                    assert torch.all(tensor.tensor[: blocks_per_chunk + 1] == expected)
     finally:
-        region.cleanup()
-
-
-def test_single_head_attention_is_replicated_when_metadata_is_missing():
-    core = AttentionSpec(
-        block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
-    )
-    auxiliary = AttentionSpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=32,
-        dtype=torch.uint8,
-        max_tp_shards=1,
-    )
-    assert core.max_tp_shards is None
-    assert attention_group_is_replicated([core, auxiliary], total_kv_heads=1)
-    assert not attention_group_is_replicated([core, auxiliary], total_kv_heads=4)
-    explicit_shard = AttentionSpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
-        max_tp_shards=4,
-    )
-    assert not attention_group_is_replicated([explicit_shard], total_kv_heads=1)
-    recurrent = MambaSpec(
-        block_size=16,
-        shapes=((32, 3),),
-        dtypes=(torch.bfloat16,),
-    )
-    assert not attention_group_is_replicated([recurrent], total_kv_heads=1)
-    assert not attention_group_is_replicated([], total_kv_heads=1)
+        for worker in workers:
+            worker.shutdown()
+        for region in regions:
+            region.cleanup()
