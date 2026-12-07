@@ -7,8 +7,6 @@ the tests stub it with known values so they assert ordering deterministically
 without having to populate the KV cache.
 """
 
-import time
-
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
@@ -144,42 +142,12 @@ def test_ignores_usage_threshold():
     assert _order(scheduler)[0] == reqs[2].request_id
 
 
-def test_overdue_requests_go_first_oldest_first():
-    # A request past peek_lpm_max_wait_s is not passed over by warmer ones.
-    scheduler = _peek_scheduler()
-    scheduler.peek_lpm_max_wait_s = 5.0
-    reqs = create_requests(num_requests=4, num_tokens=40)
-    now = time.time()
-    for r, age in zip(reqs, [1.0, 9.0, 0.5, 6.0]):
-        r.arrival_time = now - age
-        scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    _stub_hits(scheduler, {ids[0]: 16, ids[2]: 32})
-    scheduler._reorder_waiting_peek_lpm()
-    # Overdue: ids[1] (9 s) then ids[3] (6 s); then by hit: ids[2], ids[0].
-    assert _order(scheduler) == [ids[1], ids[3], ids[2], ids[0]]
-
-
-def test_max_wait_zero_disables_bound():
-    scheduler = _peek_scheduler()
-    scheduler.peek_lpm_max_wait_s = 0.0
-    reqs = create_requests(num_requests=2, num_tokens=40)
-    reqs[0].arrival_time = time.time() - 3600
-    for r in reqs:
-        scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    _stub_hits(scheduler, {ids[1]: 16})
-    scheduler._reorder_waiting_peek_lpm()
-    assert _order(scheduler) == [ids[1], ids[0]]
-
-
 def test_ties_follow_arrival_not_a_previous_reorder():
     # A request moved ahead by an earlier hit does not keep its place once the
     # hit is gone: equal hits fall back to arrival order.
     scheduler = _peek_scheduler()
     old, new = create_requests(num_requests=2, num_tokens=40)
     old.arrival_time, new.arrival_time = 1.0, 2.0
-    scheduler.peek_lpm_max_wait_s = 0.0
     for r in (old, new):
         scheduler.add_request(r)
     _stub_hits(scheduler, {new.request_id: 16})

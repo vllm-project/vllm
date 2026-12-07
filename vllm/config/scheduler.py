@@ -207,13 +207,13 @@ class SchedulerConfig:
       value means earlier handling) and time of arrival deciding any ties).
     - "peek-lpm" means longest-prefix-match: on each step that can admit a
       request, the waiting queue is reordered so requests with the deepest
-      cached prefix are admitted first (ties by arrival), except that requests
-      older than `peek_lpm_max_wait_s` go first, oldest first. Unlike
-      `cache_aware_admission_window`, it ignores
-      `cache_aware_admission_threshold`. Requests that hold KV blocks, or
-      that may load KV asynchronously while async KV load limits are set, are
-      queued separately and not reordered. Needs prefix caching; without it,
-      runs as fcfs."""
+      cached prefix are admitted first (ties by arrival). There is no bound
+      on waiting: under sustained load, requests without a cached prefix wait
+      while cached ones keep arriving. Unlike `cache_aware_admission_window`,
+      it ignores `cache_aware_admission_threshold`. Requests that hold KV
+      blocks, or that may load KV asynchronously while async KV load limits
+      are set, are queued separately and not reordered. Needs prefix caching;
+      without it, runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -305,15 +305,6 @@ class SchedulerConfig:
     admission order without an eviction to avoid, which is a fairness cost for
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
-
-    peek_lpm_max_wait_s: float = Field(default=10.0, ge=0.0)
-    """Age, in seconds since arrival, after which "peek-lpm" stops reordering
-    past a request.
-
-    Older requests go ahead of the reorder, oldest first, so a cold request
-    cannot be passed over indefinitely by requests with cached prefixes. When
-    the queue wait itself exceeds this, admission is effectively fcfs. 0
-    disables the bound. Only used by "peek-lpm"."""
 
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
@@ -410,7 +401,6 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
-            "peek_lpm_max_wait_s",
             "async_scheduling",
             "stream_interval",
         }

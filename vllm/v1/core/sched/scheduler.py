@@ -467,7 +467,6 @@ class Scheduler(SchedulerInterface):
             self.policy == SchedulingPolicy.PEEK_LPM
             and self.cache_config.enable_prefix_caching
         )
-        self.peek_lpm_max_wait_s = self.scheduler_config.peek_lpm_max_wait_s
         if self.policy == SchedulingPolicy.PEEK_LPM:
             if not self.peek_lpm:
                 logger.warning(
@@ -3198,10 +3197,9 @@ class Scheduler(SchedulerInterface):
     def _reorder_waiting_peek_lpm(self) -> None:
         """Reorder the whole waiting queue by longest-prefix-match.
 
-        Deepest cached prefix first, arrival order breaking ties; a request
-        that arrived more than `peek_lpm_max_wait_s` ago goes ahead of the
-        rest, oldest first. Only plain, not-yet-computed WAITING requests move;
-        others keep their exact position.
+        Deepest cached prefix first, arrival order breaking ties. Only plain,
+        not-yet-computed WAITING requests move; others keep their exact
+        position.
         """
         waiting = self.waiting
         if len(waiting) < 2:
@@ -3217,14 +3215,10 @@ class Scheduler(SchedulerInterface):
             return
         reqs = [head[i] for i in slots]
         get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        max_wait = self.peek_lpm_max_wait_s
-        overdue_before = time.time() - max_wait if max_wait else float("-inf")
 
-        def rank(j: int) -> tuple[int, int, float, int]:
+        def rank(j: int) -> tuple[int, float, int]:
             request = reqs[j]
-            if request.arrival_time < overdue_before:
-                return (0, 0, request.arrival_time, j)
-            return (1, -get_num_cached(request), request.arrival_time, j)
+            return (-get_num_cached(request), request.arrival_time, j)
 
         order = sorted(range(len(reqs)), key=rank)
         if order == list(range(len(reqs))):
