@@ -898,6 +898,37 @@ def test_deepseek_v4_small_regex_matches_vllm_names():
     assert find_matched_target(runtime, module, [rewritten]) == rewritten
 
 
+def test_alternation_regex_target_maps_every_branch():
+    """compressed-tensors saves a non-rectangular name set as `^(?:a|b)\\Z`.
+
+    Each branch must get the same renames as a single-path target.
+    """
+    saved = (
+        r"re:^(?:layers\.0\.ffn\.shared_experts\.w2"
+        r"|layers\.3\.ffn\.shared_experts\.w2|mtp\.0\.ffn\.shared_experts\.w2)\Z"
+    )
+    config = CompressedTensorsConfig(
+        target_scheme_map={saved: {"weights": "fp8"}},
+        ignore=[],
+        quant_format="pack-quantized",
+    )
+    config.apply_vllm_mapper(
+        WeightsMapper(
+            orig_to_new_prefix={"layers.": "model.layers."},
+            orig_to_new_substr={
+                ".shared_experts.w2": ".shared_experts.down_proj",
+                "mtp.": None,
+            },
+        )
+    )
+    (target,) = config.target_scheme_map
+    module = torch.nn.Linear(1, 1)
+    for layer, matched in ((0, True), (3, True), (1, False)):
+        name = f"model.layers.{layer}.ffn.shared_experts.down_proj"
+        assert (find_matched_target(name, module, [target]) == target) is matched
+    assert "mtp" not in target
+
+
 # Test constants for activation quantization
 _STATIC_SYM_INT8_ACT = QuantizationArgs(
     num_bits=8,
