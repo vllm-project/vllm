@@ -3,8 +3,8 @@
 Record of the seat harness S1 as it was calibrated on 2026-12-07. **Nothing is delivered and nothing is
 scheduled**: the harness stays unbound until a pass clears the bar stated at the end. Every number below
 was read from the run logs under `.tmp/s1/` (scratch, not committed); the corpus, the manifest and the gold
-are reproduced by the commands at the bottom. The candidate is **frozen at v11.1**; what it still needs is a
-corpus it has never read (last section).
+are reproduced by the commands at the bottom. The candidate is **frozen at v11.1**; it has now been read on a
+corpus it had never seen, and it did not carry over (last section): S1 stays unbound.
 
 ## What S1 does
 
@@ -511,6 +511,53 @@ allows and the prompt does not show yet: a thread that names a wait on the user 
 `registre`) is answered `relancer` in three Mellum passes of four and `pause` in the fourth; Swift answers
 `registre`. Not implemented: a single unit cannot settle it.
 
+## Out of sample (2026-12-07 13:36→13:48Z): the calibration does not carry over
+
+Step (1) was run the same day, on the frozen v11.1 candidate, before the numbers above were known good.
+
+**The corpus.** 12 open artifacts of `jsboige/roo-extensions` — a repository this record had never read
+(the 43 calibration units came from `jsboige/vllm` and `vllm-project/vllm`) — with no activity for 48 h or
+more, collected at 13:36Z from a pool of 25 (the 12 smallest threads, 2.4 to 43 KB). **Gold written blind**
+by an independent stronger reader (`sol`), in a separate context given only the dumped threads and the rule:
+no harness, no answers (none existed yet), no record. It checks clean (`gold_check`, 12/12, quotes verbatim)
+and is not degenerate — 6 `relancer`, 3 `pause`, 2 `registre`, 1 `session_deep`; 4 labels `high`, 2 `low`.
+
+**Two passes, same operating points as the calibration** (both `--now 2026-12-07T13:45Z`, one repair ask):
+s43 (temperature 0.6, seed 43, 32 768 output tokens) 79 633 + 63 776 tokens, 6 min 5 s, max latency 94,8 s,
+3 repairs; greedy (16 384) 79 846 + 63 636, 5 min 27 s, 92,6 s, 2 repairs. 0 error, 0 unit without answer.
+
+| pass | gate 1: relances delivered on a gold `pause` | gate 2: agreement | gate 3: evidence on the gold passage | reading list |
+| --- | --- | --- | --- | --- |
+| s43 | **1** (#5041) | **7/12 = 58.3 %** | 2/7 = 28.6 % | 9/12, 4/9 = 44.4 %, 2/9 |
+| greedy | 0 | **5/12 = 41.7 %** | 1/9 = 11.1 % | 9/12, 4/9 = 44.4 %, 1/9 |
+
+**All three gates fail on both passes.** And the failures are not noise:
+
+- **The model never produces `registre` or `session_deep`** — 0 in 24 answers. Both gold `registre` units
+  (#5050, #5102) are answered `relancer` in both passes, and the gold `session_deep` (#2404) is answered
+  `pause` then `relancer`. This is the same defect #198 and #661 showed in sample; on 22 units it cost 2
+  units, on this corpus it costs 3 of 12, and it is now the dominant term.
+- **`pause_not_closed` over-fires on this repo**: 3 failed checks per pass, withholding four relances the gold
+  reader judged right (#1997, #2245, #4565, #2404). The marker reads a resume condition the gold did not.
+- **The two passes disagree on 5 of 12 decisions** (#1997, #2404, #4565, #4830, #5041): pass-to-pass noise is
+  as large as the effect, as in sample.
+- One costly error at the delivered level, s43: #5041, gold `pause`, answered `relancer`, and the proof held.
+
+**What this settles.** The 85.2 % of the in-sample v11 passes was **not evidence of generalisation**: on
+unseen artifacts from another repository the same frozen candidate lands at 42-58 %, with none of the four
+classes it never emits. The calibration bar did its job — it kept a harness unbound that would have delivered
+wrong triages. Two limits on the reading, both stated rather than used as excuses: 12 units is small, and the
+`--lane` line named the vLLM fleet while these artifacts belong to several lanes (the decision vocabulary is
+lane-agnostic, `ball` is not — ball agreement was 9/12 on both passes).
+
+**What it implies for the next iteration**, in order: (1) the missing mechanism is not the gate but the two
+_classes the model never chooses_; the candidate parked as (3) above (show the sentence that names a wait on
+the user, as v11 shows the resume signals) is now the first thing to try, and `session_deep` needs the same
+treatment (its relance count is shown but not made decisive); (2) the marker must learn the roo-extensions
+phrasings it fires on — read the three failing threads first, they are the only evidence of over-fire;
+(3) only then a new out-of-sample corpus, written blind the same way. Until a candidate clears the bar on a
+corpus it never saw, **S1 stays unbound**.
+
 ## Reproduction
 
 ```bash
@@ -530,6 +577,12 @@ python -I .tmp/s1/vote_offline.py .tmp/s1/gold-sol.jsonl .tmp/s1/results-mellum-
 python -I .tmp/s1/replay_v111.py .tmp/s1/gold-sol.jsonl v11s43=.tmp/s1/results-mellum-v11-s43.jsonl v11s44=.tmp/s1/results-mellum-v11-s44.jsonl
 #    the per-unit decision table across passes
 python -I .tmp/s1/moves_table.py .tmp/s1/gold-sol.jsonl PASS=.tmp/s1/results-mellum-v11-s43.jsonl PASS=.tmp/s1/results-mellum-v11-s44.jsonl
+# 5. out of sample: a corpus from a repo the calibration never read, gold written blind, same passes
+python -I myia_vllm/scripts/testing/s1_stagnation.py collect --repo jsboige/roo-extensions --numbers <n,n,...> --out .tmp/s1/units-oos.jsonl
+python -I .tmp/s1/dump_readable.py .tmp/s1/units-oos12.jsonl .tmp/s1/oos-dump 2026-12-07T13:45:00Z   # then the reader writes gold-oos.jsonl
+python -I .tmp/s1/gold_check.py .tmp/s1/units-oos12.jsonl .tmp/s1/gold-oos.jsonl
+bash .tmp/s1/passes_oos.sh
+python -I myia_vllm/scripts/testing/s1_stagnation.py score .tmp/s1/results-mellum-oos-s43.jsonl --gold .tmp/s1/gold-oos.jsonl
 # 5. tests (no model, no network)
 python -m pytest myia_vllm/scripts/testing/test_s1_stagnation.py -q
 ```
