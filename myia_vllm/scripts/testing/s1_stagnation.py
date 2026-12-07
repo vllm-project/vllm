@@ -102,7 +102,9 @@ HYPOTHETICAL = re.compile(                # a pause one proposes to write later 
     r"\bje\s+(?:pos(?:erai|erais|e)|consign(?:erai|erais|e)|class(?:erai|erais|e))\b"
     r"|sera\s+pos[ée]e|\bau\s+prochain\s+(?:cycle|balayage)\b|\bsi\s+la\s+session\s+glisse\b", re.I)
 RELANCE_HEAD = re.compile(                # a comment that opens on a relance, markdown decoration aside
-    r"^(?:[#*_>\-\s]|\[[^\]]{1,40}\])*(?:(?:on|je|nous)\s+)?(?:relance(?:nt|r|z|s)?|relan[cç]ons|relancement)\b",
+    r"^(?:[#*_>\-\s]|\[(?![^\]]*relan)[^\]]{1,60}\])*"    # decoration, and a leading [TAG] that is not the relance
+    r"(?:#\d+\s*[-–—:]*\s*)?"                               # the fleet's sweep repeats the artifact number first
+    r"\[?\s*(?:(?:on|je|nous)\s+)?(?:relance(?:nt|r|z|s)?|relan[cç]ons|relancement)\b",
     re.I)
 RELANCE_REPEAT = 2            # relances in a row without an answer: the next move is a session, not a third copy
 SECRET = re.compile(

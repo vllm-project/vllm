@@ -317,6 +317,23 @@ def test_the_relances_a_thread_already_carries_are_counted_and_shown():
     assert "Relances déjà dans le fil : aucune." in s1.build_prompt(unit(), NOW, 8000)[1]
 
 
+def test_the_fleet_sweep_writes_its_relances_with_a_tag_and_the_number():
+    def thread(*bodies):
+        return unit(comments=[dict(author="bob", created_at="2026-12-01T00:00:00Z", body=body) for body in bodies])
+
+    # measured on jsboige/roo-extensions: 4 threads in 12 carried relances the marker read as none
+    for body in ("**[RELANCE] #2245 - myia-po-2027:roo-extensions, balayage des issues du 30/11 (04:42Z). La pause",
+                 "[INFO] #1997 - relance (myia-po-2027:roo-extensions, balayage des issues, 30/11) : la pause",
+                 "[RELANCE] Mesure neuve du 30/11 vers 02:35Z, depuis myia-po-2025",
+                 "**[RELANCE - audit flotte 2026-08-31]** (34 agents, issue rapport à venir)"):
+        assert s1.relances(thread(body)) == ([1], 1), body
+    for body in ("[RESULT] myia-ai-01: FAIL - no actionable result produced",
+                 "[RELEASED] myia-ai-01:roo-extensions",
+                 "**Réponse du coordinateur à la relance de po-2027 (30/11) : option (b), adaptée.**",
+                 "[INFO] myia-po-2027:roo-extensions - reprise de `wt/2245-responsive-wake` : suite du listener"):
+        assert s1.relances(thread(body)) == ([], 0), body
+
+
 def test_a_third_relance_is_refused_and_asked_again():
     twice = unit(comments=[relance("12-01"), relance("12-03")])
     assert failed(s1.prove(twice, answer(something_new=RELANCE), NOW)) == ["already_relanched"]
