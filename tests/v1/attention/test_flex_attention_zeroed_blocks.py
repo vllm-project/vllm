@@ -32,6 +32,9 @@ PROMPTS = [
 ]
 # NaN in both float16 and bfloat16.
 NAN_BITS16 = 0x7FC0
+# Each one is all the prompts in another order. They are long enough for a
+# resend to take several blocks from the prefix cache.
+LONG_PROMPTS = [" ".join(PROMPTS[i:] + PROMPTS[:i]) for i in range(len(PROMPTS))]
 
 
 def test_flex_attention_backend_asks_for_zeroed_blocks():
@@ -96,3 +99,56 @@ def test_flex_attention_does_not_read_stale_kv_cache(vllm_runner, monkeypatch):
         # Blocks that no request has taken since still hold the NaN.
         assert call_workers(_nan_share, tuple())[0] > 0
         assert generate() == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FlexAttention needs CUDA")
+def test_flex_attention_prefix_cache_hit_does_not_read_stale_kv_cache(
+    vllm_runner, monkeypatch
+):
+    """With prefix caching on, a resend takes the blocks of its prefix from the
+    cache and allocates new blocks for the rest. NaN in every block before the
+    first request must not reach the output, neither in the first generation
+    nor in the resend."""
+    # The test fills the KV cache itself, so the engine core has to run here.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+    def make_runner():
+        return vllm_runner(
+            MODEL,
+            attention_config={"backend": "FLEX_ATTENTION"},
+            enable_prefix_caching=True,
+            gpu_memory_utilization=0.5,
+        )
+
+    def generate(runner):
+        # The runner's helper drops the request outputs, and the hit of the
+        # resend is part of what this test checks.
+        return runner.llm.generate(
+            runner.get_inputs(LONG_PROMPTS),
+            sampling_params=SamplingParams(temperature=0, max_tokens=32),
+            use_tqdm=False,
+        )
+
+    def token_ids(outputs):
+        return [list(output.outputs[0].token_ids) for output in outputs]
+
+    # A clean engine says which tokens the NaN must not change. It generates
+    # twice, because a resend does not have to repeat the first generation
+    # token for token: its prefill has another shape.
+    with make_runner() as clean:
+        expected = [token_ids(generate(clean)) for _ in range(2)]
+
+    with make_runner() as runner:
+        engine_core = runner.llm.llm_engine.engine_core.engine_core
+        call_workers = engine_core.model_executor.collective_rpc
+        call_workers(_fill_kv_cache_with_nan, tuple())
+        assert call_workers(_nan_share, tuple())[0] > 0
+
+        for tokens in expected:
+            outputs = generate(runner)
+            assert token_ids(outputs) == tokens
+        # The resend read its prompt from the cache, so the zeroing is the only
+        # thing that separates its new blocks from the NaN.
+        assert all(output.num_cached_tokens for output in outputs), [
+            output.num_cached_tokens for output in outputs
+        ]
