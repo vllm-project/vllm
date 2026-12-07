@@ -182,10 +182,14 @@ async fn prebound_http_socket_does_not_accept_connections_before_serving() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let socket = dir.path().join("server.sock");
     let (llm, _) = TestLlm::tracked();
-    let _server = Server::new(server_config(dir.path(), &socket), LlmSource::Provided(llm))
-        .bind_http_socket()
-        .await
-        .expect("bind HTTP");
+    let _server = Server::new(
+        server_config(dir.path(), &socket),
+        LlmSource::Provided(llm),
+        crate::builtin_registry(),
+    )
+    .bind_http_socket()
+    .await
+    .expect("bind HTTP");
     let error = std::os::unix::net::UnixStream::connect(&socket).expect_err("not listening");
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }
@@ -197,7 +201,7 @@ async fn failed_server_start_releases_prebound_unix_socket() {
     let mut config = server_config(dir.path(), &socket);
     config.max_logprobs = Some(-2);
     let (llm, _) = TestLlm::tracked();
-    let server = Server::new(config, LlmSource::Provided(llm))
+    let server = Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
         .bind_http_socket()
         .await
         .expect("bind HTTP");
@@ -219,7 +223,7 @@ async fn provided_llm_is_served_and_shut_down() {
     let config = server_config(model_dir.path(), &socket);
     let (llm, shut_down) = TestLlm::tracked();
     let shutdown = CancellationToken::new();
-    let server = Server::new(config, LlmSource::Provided(llm))
+    let server = Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
         .bind_http_socket()
         .await
         .expect("bind HTTP");

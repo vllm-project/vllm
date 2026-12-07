@@ -274,6 +274,7 @@ mod tests {
                 Arc::new(qwen3_vl_tokenizer()),
                 std::collections::HashMap::new(),
                 &std::collections::HashMap::new(),
+                &crate::multimodal::models::test_helpers::builtin(),
             )
         };
 

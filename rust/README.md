@@ -48,8 +48,8 @@ For example:
 VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B
 ```
 
-To also expose the Rust frontend's gRPC inference, control, and render services,
-add `--grpc-port`. The HTTP listener remains on `--port`:
+To also expose the Rust frontend's gRPC inference, control, and KV event
+services, add `--grpc-port`. The HTTP listener remains on `--port`:
 
 ```bash
 VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B \
@@ -66,7 +66,9 @@ frontend process and cannot be combined with `--headless` or
 
 The separate `vllm serve MODEL --grpc --port 50051` command launches the Python
 SMG `VllmEngine` gRPC server in place of HTTP. The Rust listener exposes the
-`vllm.Inference`, `vllm.Control`, and `vllm.Render` services alongside HTTP. These are different
+`vllm.Inference`, `vllm.Control`, and `vllm.KvEvents` services alongside HTTP.
+`vllm.KvEvents` streams the KV cache events of engines started with
+`--kv-events-config`; see [the protocol notes](proto/README.md#kv-cache-events). These are different
 gRPC APIs; `--grpc` and `--grpc-port` are mutually exclusive.
 
 ### gRPC health checks
@@ -220,18 +222,6 @@ curl http://127.0.0.1:8000/v1/chat/completions/render \
     "max_completion_tokens": 16
   }'
 ```
-
-Pass `--grpc-port` to also serve the `vllm.Render` gRPC service on `--host`.
-`Render.RenderChat` accepts a typed chat request; `Render.Render` accepts a raw
-JSON body with `API_CHAT`. The raw RPC's `mm_payload` enum alone controls media
-output: unspecified and `MM_PAYLOAD_TENSORS` include inline tensors;
-`MM_PAYLOAD_NONE` retains hashes and placeholder ranges only. JSON
-`mm_payload` and `return_mm_kwargs` do not select the gRPC output mode.
-
-The response includes prompt token IDs, the structured-output constraint,
-reasoning gate, and preprocessed media.
-See [the renderer documentation](../docs/serving/online_serving/renderer.md#rust-raw-json-grpc-rendering)
-and [`render.proto`](proto/render.proto) for the contract.
 
 ### Example Request
 

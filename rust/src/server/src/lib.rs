@@ -58,7 +58,8 @@ use tracing::{info, trace, warn};
 use vllm_chat::multimodal::MmProcessorCache;
 use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
 pub use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
+    RendererSelection,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
 pub use vllm_llm::AdmissionLimits;
@@ -119,6 +120,7 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
 /// load any static LoRA adapters from `--lora-modules`.
 async fn build_state(
     config: &ServerConfig,
+    registry: &ModelRegistry,
     llm: LlmSource,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 ) -> Result<Arc<AppState>> {
@@ -140,7 +142,7 @@ async fn build_state(
             hf_overrides: config.hf_overrides.clone(),
             generation_config: config.generation_config,
             override_generation_config: config.override_generation_config.clone(),
-            renderer: config.renderer,
+            renderer: config.renderer.clone(),
             tool_call_parser: config.tool_call_parser.clone(),
             reasoning_parser: config.reasoning_parser.clone(),
             language_model_only: config.language_model_only,
@@ -154,6 +156,7 @@ async fn build_state(
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
         },
+        registry,
     )
     .await
     .context("failed to create chat/text backends")?;
@@ -265,6 +268,7 @@ async fn connect_engine_core(
         model_name: metrics_model_name,
         client_index: 0,
         engine_stats_enabled: !engine_core.disable_log_stats,
+        assign_kv_event_addresses: config.grpc_listener_mode.is_some(),
     })
     .await
     .context("failed to connect to engine core")?;
@@ -326,17 +330,20 @@ pub enum LlmSource {
 pub struct Server {
     config: ServerConfig,
     llm: LlmSource,
+    registry: ModelRegistry,
     extend_router: RouterExtension,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     http_socket: Option<BoundSocket>,
 }
 
 impl Server {
-    /// Serve the `Llm` that `llm` describes, configured by `config`.
-    pub fn new(config: ServerConfig, llm: LlmSource) -> Self {
+    /// Serve the `Llm` that `llm` describes, configured by `config`, with the
+    /// model families in `registry`.
+    pub fn new(config: ServerConfig, llm: LlmSource, registry: ModelRegistry) -> Self {
         Self {
             config,
             llm,
+            registry,
             extend_router: Box::new(|router| router),
             mm_processor_cache: None,
             http_socket: None,
@@ -381,6 +388,7 @@ impl Server {
         serve(
             self.config,
             self.llm,
+            self.registry,
             self.mm_processor_cache,
             self.http_socket,
             shutdown,
@@ -393,12 +401,13 @@ impl Server {
 async fn serve(
     config: ServerConfig,
     llm: LlmSource,
+    registry: ModelRegistry,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     http_socket: Option<BoundSocket>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
-    config.validate().context("invalid OpenAI frontend configuration")?;
+    config.validate(&registry).context("invalid OpenAI frontend configuration")?;
     if let LlmSource::EngineCore(engine_core) = &llm {
         (engine_core.validate(&config)).context("invalid engine-core configuration")?;
     }
@@ -417,7 +426,7 @@ async fn serve(
     // Also check shutdown during the (potentially long) startup handshake and
     // static LoRA loading.
     let state = tokio::select! {
-        result = build_state(&config, llm, mm_processor_cache) => result?,
+        result = build_state(&config, &registry, llm, mm_processor_cache) => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
@@ -438,6 +447,12 @@ async fn serve(
     };
     let bind_address = listener.local_addr_display()?;
 
+    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
+    // token. Caller cancellation propagates into both protocols; if either
+    // protocol exits first, we cancel this child token so its sibling also
+    // begins a graceful drain.
+    let server_shutdown = shutdown.child_token();
+
     // Optionally bind the gRPC Inference server on a separate port. Bind
     // synchronously here so bind errors (port in use, permission denied, ...)
     // surface before serving rather than being deferred until shutdown.
@@ -455,27 +470,27 @@ async fn serve(
             .context("invalid gRPC TLS configuration")?;
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
         let (health_reporter, health_service) = health_reporter();
-        // Control drives the engine-core client directly, so it is only served
-        // over an `EngineCoreLlm`.
-        let control_service = state.has_engine_core_client().then(|| {
+        // Control and KvEvents drive the engine-core client directly, so they
+        // are only served over an `EngineCoreLlm`.
+        let has_engine_core = state.has_engine_core_client();
+        let control_service = has_engine_core.then(|| {
             grpc::ControlGrpcService::new(
                 grpc::ControlServiceImpl::new(state.clone())
                     .with_engine_shutdown(manages_engine.then(|| shutdown.clone())),
             )
             .max_decoding_message_size(message_limit)
         });
+        let kv_events_service = has_engine_core.then(|| {
+            grpc::KvEventsGrpcService::new(grpc::KvEventsServiceImpl::new(
+                state.clone(),
+                server_shutdown.clone(),
+            ))
+        });
         let engine_health = grpc::EngineHealth::subscribe(state.llm());
-        let health_monitor = grpc::HealthMonitor::register(
-            health_reporter,
-            engine_health,
-            control_service.is_some(),
-        )
-        .await;
+        let health_monitor =
+            grpc::HealthMonitor::register(health_reporter, engine_health, has_engine_core).await;
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
-                .max_decoding_message_size(message_limit);
-        let render_service =
-            grpc::RenderGrpcService::new(grpc::RenderServiceImpl::new(state.clone()))
                 .max_decoding_message_size(message_limit);
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
@@ -484,7 +499,7 @@ async fn serve(
             .add_service(health_service)
             .add_optional_service(control_service)
             .add_service(inference_service)
-            .add_service(render_service);
+            .add_optional_service(kv_events_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {
         None
@@ -497,11 +512,6 @@ async fn serve(
     };
     let model = model.as_str();
 
-    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
-    // token. Caller cancellation propagates into both protocols; if either
-    // protocol exits first, we cancel this child token so its sibling also
-    // begins a graceful drain.
-    let server_shutdown = shutdown.child_token();
     let force_shutdown = CancellationToken::new();
     let shutdown_deadline = Arc::new(OnceLock::new());
     let health_fut = monitor_llm_health(
@@ -679,6 +689,14 @@ where
     drop(listener);
     graceful.shutdown().await;
     Ok(())
+}
+
+/// The registry with the model families built into `vllm-chat`, for tests.
+#[cfg(test)]
+pub(crate) fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(vllm_chat::register_builtin_models);
+    registry
 }
 
 #[cfg(test)]
