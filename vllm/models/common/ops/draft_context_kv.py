@@ -210,6 +210,8 @@ class ContextKVWriter:
             else ()
         )
         if self._addresses != cache_pointers + scale_pointers:
+            # A captured graph would replay the H2D copy from a transient buffer.
+            assert not torch.cuda.is_current_stream_capturing()
             self._cache_ptrs = async_tensor_h2d(cache_pointers, kv.device, torch.int64)
             self._scale_ptrs = (
                 async_tensor_h2d(scale_pointers, kv.device, torch.int64)
