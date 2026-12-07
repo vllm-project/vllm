@@ -72,6 +72,11 @@ At the start of each step, P can send complete cached-prefix blocks, including b
 
 ### Layerwise limits
 
+- Per-layer hooks in the AMD DeepSeek V3.2 and MiniMax M3 fused attention paths
+  are deferred to follow-up work. Without these hooks, remaining KV becomes
+  available at the final prefill forward through `wait_for_save()`, reducing
+  opportunities for per-layer overlap.
+
 - Use `MooncakeConnector` directly for layerwise transfer. Composition through
   `MultiConnector` is not supported: early completion accounting is not
   integrated with its multi-connector save barrier.
