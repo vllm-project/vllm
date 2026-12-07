@@ -54,6 +54,11 @@ steps:
   - vllm/lora
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/models/transformers/moe.py
+  - vllm/model_executor/models/paddleocr_vl.py
+  - vllm/model_executor/models/qwen3_vl.py
+  - vllm/model_executor/models/vision.py
+  - vllm/multimodal/encoder_sharding.py
+  - vllm/v1/worker/gpu/mm/
   - tests/lora
   working_dir: "/vllm-workspace/"
   commands:
@@ -71,6 +76,7 @@ steps:
     - pytest -v -s -x tests/lora/test_gptoss_tp.py
     - pytest -v -s -x tests/lora/test_qwen35_densemodel_lora.py
     - pytest -v -s -x tests/lora/test_gemma4_tp.py
+    - pytest -v -s -x tests/lora/test_qwenvl.py::test_qwen3vl_image_dp_mixed_lora
     - pytest -v -s -x tests/lora/test_sequence_classification.py::test_batched_loras_tp
   mirror:
     amd:

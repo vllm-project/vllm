@@ -18,6 +18,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
+from vllm.multimodal.encoder_sharding import publish_encoder_shard
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -396,6 +397,9 @@ def run_dp_sharded_mrope_vision_model(
     grid_thw_list: list[list[int]],
     *,
     rope_type: Literal["rope_3d", "rope_2d"],
+    vision_forward: (
+        Callable[[torch.Tensor, list[list[int]]], torch.Tensor] | None
+    ) = None,
 ) -> tuple[torch.Tensor, ...]:
     """Run a vision model with data parallelism (DP) sharding.
     The function will shard the input image tensor on the
@@ -410,6 +414,7 @@ def run_dp_sharded_mrope_vision_model(
                    Different rope types have different dimension to do ViT.
                    "rope_3d" for 3D rope (e.g., Qwen2.5-VL)
                    "rope_2d" for 2D rope (e.g., Kimi-VL)
+        vision_forward: Optional encoder and projector callable for flat outputs.
 
     Returns:
         torch.Tensor: Output image embeddings
@@ -510,6 +515,8 @@ def run_dp_sharded_mrope_vision_model(
         getattr(vision_model, "dtype", None) or next(vision_model.parameters()).dtype
     )
 
+    publish_encoder_shard(image_idxs_local)
+
     # Run the vision model on the local pixel_values_local
     if rope_type == "rope_2d":
         if pixel_values_local.shape[0] > 0:
@@ -527,7 +534,8 @@ def run_dp_sharded_mrope_vision_model(
             )
     else:
         if pixel_values_local.shape[0] > 0:
-            image_embeds_local = vision_model(pixel_values_local, local_grid_thw_list)
+            forward = vision_model if vision_forward is None else vision_forward
+            image_embeds_local = forward(pixel_values_local, local_grid_thw_list)
         else:
             # Handle empty case
             image_embeds_local = torch.empty(

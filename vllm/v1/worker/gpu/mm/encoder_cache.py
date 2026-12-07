@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Iterator
 from dataclasses import replace
 
 import torch
@@ -33,6 +34,19 @@ class EncoderCache:
         for input_id, data in updates.items():
             # Replace entries so EngineCore keeps its original payload for replay.
             features[input_id] = replace(features[input_id], data=data)
+
+    def iter_pending_inputs(
+        self, scheduled_inputs: dict[str, list[int]]
+    ) -> Iterator[tuple[str, MultiModalFeatureSpec]]:
+        for req_id, input_ids in scheduled_inputs.items():
+            features = self.mm_features[req_id]
+            for input_id in input_ids:
+                feature = features[input_id]
+                if (
+                    feature.data is not None
+                    and feature.identifier not in self.encoder_outputs
+                ):
+                    yield req_id, feature
 
     def reset_mm_cache(self) -> None:
         """Clear the multi-modal cache that was used during profiling,

@@ -98,7 +98,11 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-from .vision import get_vit_attn_backend
+from .vision import (
+    get_vit_attn_backend,
+    is_vit_use_data_parallel,
+    run_dp_sharded_mrope_vision_model,
+)
 
 
 def smart_resize(
@@ -336,6 +340,8 @@ class Projector(nn.Module):
         # Keep in sync with get_mm_lora_token_counts / processing (not hard-coded 2).
         merge = int(getattr(vision_config, "spatial_merge_size", 2))
         self.merge_kernel_size = (merge, merge)
+        self.spatial_merge_size = merge
+        self.out_hidden_size = text_config.hidden_size
 
         self.hidden_size = (
             self.vision_config.hidden_size
@@ -349,12 +355,14 @@ class Projector(nn.Module):
         # Leave unquantized (quant_config=None) to match the previous nn.Linear
         # projector; quantized checkpoints that never listed mlp_AR in ignore
         # lists would otherwise fail or change numerics.
+        use_data_parallel = is_vit_use_data_parallel()
         self.linear_1 = ColumnParallelLinear(
             self.hidden_size,
             self.hidden_size,
             bias=True,
             quant_config=None,
             prefix=maybe_prefix(prefix, "linear_1"),
+            disable_tp=use_data_parallel,
         )
         self.linear_2 = RowParallelLinear(
             self.hidden_size,
@@ -362,14 +370,15 @@ class Projector(nn.Module):
             bias=True,
             quant_config=None,
             prefix=maybe_prefix(prefix, "linear_2"),
+            disable_tp=use_data_parallel,
         )
 
     def forward(
         self,
         image_features: tuple[torch.Tensor, ...],
-        image_grid_thw: torch.Tensor,
+        image_grid_thw: list[list[int]],
     ) -> tuple[torch.Tensor, ...]:
-        # Callers pass one tensor per image (see _process_image_input).
+        # Callers pass one tensor per image.
         m1, m2 = self.merge_kernel_size
         # Norm and MLP are per-token, so run them once over all images;
         # only the spatial merge depends on each image's grid.
@@ -552,13 +561,9 @@ class SiglipAttention(nn.Module):
     ) -> None:
         super().__init__()
 
-        self.tp_size = parallel_state.get_tensor_model_parallel_world_size()
-        self.tp_rank = parallel_state.get_tensor_model_parallel_rank()
+        use_data_parallel = is_vit_use_data_parallel()
         self.hidden_size_per_attention_head = dist_utils.divide(
             projection_size, num_heads
-        )
-        self.num_attention_heads_per_partition = dist_utils.divide(
-            num_heads, self.tp_size
         )
 
         self.qkv_proj = QKVParallelLinear(
@@ -569,12 +574,17 @@ class SiglipAttention(nn.Module):
             bias=True,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
+            disable_tp=use_data_parallel,
         )
+        self.tp_size = self.qkv_proj.tp_size
+        self.tp_rank = self.qkv_proj.tp_rank
+        self.num_attention_heads_per_partition = self.qkv_proj.num_heads
         self.out_proj = RowParallelLinear(
             input_size=projection_size,
             output_size=embed_dim,
             quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
+            disable_tp=use_data_parallel,
         )
         self.attn = MMEncoderAttention(
             num_heads=self.num_attention_heads_per_partition,
@@ -954,6 +964,16 @@ class SiglipVisionModel(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
+# AutoModel rejects PaddleOCRTextModel (its config_class is the composite
+# config) and ignores registrations for config classes it already knows by name.
+class _PaddleOCRTextConfig(PaddleOCRTextConfig):
+    pass
+
+
+class _PaddleOCRTextModel(PaddleOCRTextModel):
+    config_class = _PaddleOCRTextConfig  # unref: ignore[unused-attribute]
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     PaddleOCRVLMultiModalProcessor,
     info=PaddleOCRVLProcessingInfo,
@@ -983,6 +1003,7 @@ class PaddleOCRVLForConditionalGeneration(
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
+    supports_encoder_tp_data = True
     supports_tower_connector_lora = True
 
     @classmethod
@@ -998,6 +1019,9 @@ class PaddleOCRVLForConditionalGeneration(
         quant_config = vllm_config.quant_config
 
         self.config = config
+        multimodal_config = vllm_config.model_config.multimodal_config
+        assert multimodal_config is not None
+        self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
 
         with self._mark_tower_model(vllm_config, "image"):
             self.visual = SiglipVisionModel(
@@ -1015,13 +1039,14 @@ class PaddleOCRVLForConditionalGeneration(
             # TODO: Remove this shim when PaddleOCR-VL is migrated after
             # https://github.com/huggingface/transformers/pull/50671.
             AutoModel.register(
-                PaddleOCRTextConfig,
-                PaddleOCRTextModel,
+                _PaddleOCRTextConfig,
+                _PaddleOCRTextModel,
                 exist_ok=True,
             )
+            text_config = _PaddleOCRTextConfig.from_dict(config.text_config.to_dict())
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
-                hf_config=config.text_config,
+                hf_config=text_config,
                 architectures=["TransformersForCausalLM"],
                 prefix=maybe_prefix(prefix, "language_model"),
             )
@@ -1184,11 +1209,31 @@ class PaddleOCRVLForConditionalGeneration(
     def _process_image_input(
         self, image_input: PaddleOCRImagePixelInputs
     ) -> MultiModalEmbeddings:
-        image_grid_thw = image_input.image_grid_thw
-        grids = [tuple(grid) for grid in image_grid_thw.tolist()]
-        vision_outputs = self.encode_image(image_input.pixel_values, grids).squeeze(0)
-        vision_outputs = vision_outputs.split([math.prod(grid) for grid in grids])
-        return self.mlp_AR(vision_outputs, image_grid_thw)
+        grids = image_input.image_grid_thw.tolist()
+        pixel_values = image_input.pixel_values
+        if self.use_data_parallel:
+            return run_dp_sharded_mrope_vision_model(
+                self.mlp_AR,
+                pixel_values,
+                grids,
+                rope_type="rope_3d",
+                vision_forward=self._encode_and_project_shard,
+            )
+
+        return self._encode_and_project_images(pixel_values, grids)
+
+    def _encode_and_project_images(
+        self, pixel_values: torch.Tensor, grids: list[list[int]]
+    ) -> tuple[torch.Tensor, ...]:
+        vision_grids = [(t, h, w) for t, h, w in grids]
+        vision_outputs = self.encode_image(pixel_values, vision_grids).squeeze(0)
+        per_image = vision_outputs.split([math.prod(grid) for grid in grids])
+        return self.mlp_AR(per_image, grids)
+
+    def _encode_and_project_shard(
+        self, pixel_values: torch.Tensor, grids: list[list[int]]
+    ) -> torch.Tensor:
+        return torch.cat(self._encode_and_project_images(pixel_values, grids))
 
     def embed_multimodal(self, **kwargs) -> MultiModalEmbeddings:
         image_input = self._parse_and_validate_image_input(**kwargs)

@@ -3,7 +3,7 @@
 import threading
 import time
 from collections.abc import Collection
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -21,6 +21,7 @@ from vllm.multimodal.utils import (
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.lora import get_encoder_lora
 from vllm.v1.worker.utils import (
     EncoderTimingStats,
     reserve_encoder_cache_residency,
@@ -85,27 +86,20 @@ class EncoderRunner:
     ) -> tuple[list[str], list[tuple[str, MultiModalKwargsItem]]]:
         mm_hashes: list[str] = []
         mm_kwargs: list[tuple[str, MultiModalKwargsItem]] = []
-        for req_id, encoder_input_ids in scheduled_encoder_inputs.items():
-            mm_features = self.encoder_cache.mm_features[req_id]
-            for mm_input_id in encoder_input_ids:
-                mm_feature = mm_features[mm_input_id]
-                if mm_feature.data is None:
-                    continue
-                if mm_feature.identifier in self.encoder_cache.encoder_outputs:
-                    continue
-                if mm_feature.modality == "prompt_embeds":
-                    # Passthrough modality: the tensor is already in the
-                    # model's embedding space, so no encoder runs. Cache it
-                    # directly so gather_mm_embeddings splices it via the
-                    # standard is_mm_embed path.
-                    embeds = mm_feature.data["embedding"].data
-                    assert isinstance(embeds, torch.Tensor)
-                    self.encoder_cache.encoder_outputs[mm_feature.identifier] = (
-                        async_tensor_h2d(embeds, device=self.device)
-                    )
-                    continue
-                mm_hashes.append(mm_feature.identifier)
-                mm_kwargs.append((mm_feature.modality, mm_feature.data))
+        for _, mm_feature in self.encoder_cache.iter_pending_inputs(
+            scheduled_encoder_inputs
+        ):
+            assert mm_feature.data is not None
+            if mm_feature.modality == "prompt_embeds":
+                # Passthrough inputs are already in the model's embedding space.
+                embeds = mm_feature.data["embedding"].data
+                assert isinstance(embeds, torch.Tensor)
+                self.encoder_cache.encoder_outputs[mm_feature.identifier] = (
+                    async_tensor_h2d(embeds, device=self.device)
+                )
+                continue
+            mm_hashes.append(mm_feature.identifier)
+            mm_kwargs.append((mm_feature.modality, mm_feature.data))
 
         return mm_hashes, mm_kwargs
 
@@ -188,23 +182,27 @@ class EncoderRunner:
         # Stable-sort items by modality so each modality is encoded in as few
         # batches as possible. The returned outputs are restored to input order.
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
+        lora = get_encoder_lora()
+        assert lora is None or len(lora.items) == len(mm_kwargs)
         encoder_outputs: list[torch.Tensor] = []
         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
             [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
         ):
+            batch_order = order[len(encoder_outputs) : len(encoder_outputs) + num_items]
             cg_manager = self.cudagraph_manager
-            cudagraph_output = (
-                cg_manager.execute(mm_kwargs_batch)
-                if cg_manager is not None
-                and cg_manager.is_captured()
-                and cg_manager.supports_batch(modality, mm_kwargs_batch)
-                else None
-            )
-            batch_outputs = (
-                cudagraph_output
-                if cudagraph_output is not None
-                else self.model.embed_multimodal(**mm_kwargs_batch)
-            )
+            with nullcontext() if lora is None else lora.batch(batch_order):
+                cudagraph_output = (
+                    cg_manager.execute(mm_kwargs_batch)
+                    if cg_manager is not None
+                    and cg_manager.is_captured()
+                    and cg_manager.supports_batch(modality, mm_kwargs_batch)
+                    else None
+                )
+                batch_outputs = (
+                    cudagraph_output
+                    if cudagraph_output is not None
+                    else self.model.embed_multimodal(**mm_kwargs_batch)
+                )
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
             encoder_outputs.extend(batch_outputs)
         return [encoder_outputs[i] for i in np.argsort(order)]

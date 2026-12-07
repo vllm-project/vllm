@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from huggingface_hub.utils import HfHubHTTPError, HFValidationError
@@ -126,6 +127,13 @@ def from_layer(
     packed_modules_list: list,
     model_config: PreTrainedConfig | None = None,
 ) -> nn.Module:
+    if (
+        lora_config.fully_sharded_loras
+        and isinstance(layer, LinearBase)
+        and layer.disable_tp
+    ):
+        # Replicated encoder layers run on different inputs on each rank.
+        lora_config = replace(lora_config, fully_sharded_loras=False)
     for lora_cls in _all_lora_classes:
         # specifying kwargs so they can be easily accessed in decorator
         if lora_cls.can_replace_layer(

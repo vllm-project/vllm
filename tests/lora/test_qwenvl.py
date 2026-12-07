@@ -3,9 +3,11 @@
 from dataclasses import dataclass
 
 import pytest
+from PIL import Image, ImageDraw, ImageFont
 
 import vllm
 from tests.conftest import VllmRunner
+from tests.utils import multi_gpu_test
 from vllm.assets.image import ImageAsset
 from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
@@ -277,6 +279,83 @@ def test_qwen3vl_vision_lora(
                 expected_outputs=EXPECTED_OUTPUTS,
                 lora_id=lora_id,
             )
+
+
+@multi_gpu_test(num_gpus=2)
+def test_qwen3vl_image_dp_mixed_lora(
+    qwen3vl_vision_lora_files, monkeypatch: pytest.MonkeyPatch
+):
+    """Each rank of a DP-sharded encoder maps its local items to their LoRAs."""
+    _enable_deterministic_lora_shrink(monkeypatch)
+    images = []
+    # Distinct sizes so the load balancer places the LoRA image on another rank.
+    for size, word, color in (
+        (320, "SMALL", "lightblue"),
+        (560, "LARGE", "gold"),
+        (448, "MID", "lightgreen"),
+    ):
+        image = Image.new("RGB", (size, size), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((size // 8, size // 8, size * 7 // 8, size * 7 // 8), fill=color)
+        draw.text(
+            (size // 5, size // 3),
+            word,
+            font=ImageFont.load_default(size=52),
+            fill="black",
+        )
+        images.append(image)
+
+    prompt = Qwen2VLTester.PROMPT_TEMPLATE.replace(
+        "What is in the image?", "Describe this image in one phrase."
+    )
+    adapter = LoRARequest("qwen-vision", 1, qwen3vl_vision_lora_files)
+    adapters = [None, adapter, None]
+    with VllmRunner(
+        QWEN3VL_MODEL_PATH,
+        tensor_parallel_size=2,
+        mm_encoder_tp_mode="data",
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        enable_lora=True,
+        enable_tower_connector_lora=True,
+        fully_sharded_loras=True,
+        max_loras=2,
+        max_lora_rank=32,
+        max_model_len=2048,
+        max_num_seqs=3,
+        max_num_batched_tokens=2048,
+        gpu_memory_utilization=0.3,
+        enable_prefix_caching=False,
+        mm_processor_cache_gb=0,
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+    ) as runner:
+        config = runner.llm.llm_engine.model_config.get_multimodal_config()
+        assert config.mm_encoder_tp_mode == "data"
+
+        def generate(images, lora_requests):
+            return runner.generate_greedy_logprobs(
+                [prompt] * len(images),
+                4,
+                20,
+                images=images,
+                lora_request=lora_requests,
+                use_tqdm=False,
+            )
+
+        mixed = generate(images, adapters)
+        references = [
+            generate([image], [request])[0]
+            for image, request in zip(images, adapters, strict=True)
+        ]
+        [base] = generate([images[1]], [None])
+
+    # The adapter changes the output, so a misrouted mapping would be visible.
+    assert base[0] != references[1][0]
+    for output, reference in zip(mixed, references, strict=True):
+        assert output[:2] == reference[:2]
+        assert [{t: lp.logprob for t, lp in step.items()} for step in output[2]] == [
+            {t: lp.logprob for t, lp in step.items()} for step in reference[2]
+        ]
 
 
 def test_qwen2vl_multiple_lora_types(
