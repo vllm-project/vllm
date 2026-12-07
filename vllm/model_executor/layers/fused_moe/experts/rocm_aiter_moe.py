@@ -8,6 +8,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -36,6 +37,11 @@ if TYPE_CHECKING:
     from aiter import ActivationType
 
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+logger = init_logger(__name__)
+
+
+_FP8_WEIGHT_KEYS = (kFp8Static128BlockSym, kFp8StaticTensorSym, kFp8StaticChannelSym)
 
 
 class AiterQuantType(IntEnum):
@@ -541,6 +547,24 @@ class AiterExperts(mk.FusedMoEExpertsModular):
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
+        # Checked first and by weight scheme, so that every FP8 class of the
+        # backend reports it and it is the reason shown for a rejected backend.
+        if (
+            weight_key in _FP8_WEIGHT_KEYS
+            and moe_config.swiglu_limit is not None
+            and moe_config.activation == MoEActivation.SILU
+            and rocm_aiter_ops.is_fused_moe_enabled()
+            and not rocm_aiter_ops.fused_moe_fp8_applies_swiglu_limit()
+        ):
+            logger.warning_once(
+                "AITER FP8 MoE is not used: applying swiglu_limit=%s needs AITER "
+                "v0.1.30 or newer (ROCm/aiter#7019).",
+                moe_config.swiglu_limit,
+            )
+            return False, (
+                "kernel does not support the SwiGLU clamp for FP8 before AITER "
+                "v0.1.30 (ROCm/aiter#7019)"
+            )
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -658,6 +682,21 @@ class AiterUnquantizedExperts(AiterExperts):
     """Unquantized (bf16/fp16) weights and activations."""
 
     _AITER_QUANT_TYPE = AiterQuantType.NO
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        # Only AITER's bf16 a16wmix path applies the clamp; CK has no
+        # clamped epilogue for unquantized fp16.
+        if (
+            moe_config.swiglu_limit is not None
+            and moe_config.in_dtype != torch.bfloat16
+        ):
+            return False, "kernel supports the SwiGLU clamp only with bf16"
+        return AiterExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     @staticmethod
     def _supports_quant_scheme(
