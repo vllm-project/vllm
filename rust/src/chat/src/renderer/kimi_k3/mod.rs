@@ -8,14 +8,18 @@ mod encoding;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::DynTokenizer;
 
-use super::{ChatRenderer, RenderedPrompt, RendererSelection};
+use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::Result;
 use crate::request::ChatRequest;
+
+/// Config `model_type` of Kimi K3.1 checkpoints.
+pub(crate) const KIMI_K31_MODEL_TYPE: &str = "kimi_k31";
 
 /// Kimi K3 checkpoint generation rendered by [`KimiK3ChatRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +33,7 @@ pub enum KimiK3Variant {
 impl KimiK3Variant {
     /// Resolve the variant from the checkpoint's `model_type`.
     pub fn from_model_type(model_type: &str) -> Self {
-        if model_type == RendererSelection::KIMI_K31_MODEL_TYPE {
+        if model_type == KIMI_K31_MODEL_TYPE {
             Self::K31
         } else {
             Self::K3
@@ -65,6 +69,14 @@ impl KimiK3ChatRenderer {
             default_template_kwargs,
             variant,
         }
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(Self::new(
+            ctx.tokenizer,
+            ctx.default_chat_template_kwargs,
+            KimiK3Variant::from_model_type(ctx.model_type),
+        )))
     }
 }
 

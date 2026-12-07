@@ -108,6 +108,7 @@ async def init_app_state(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
         request_logger=request_logger,
+        enable_prompt_token_ids=args.enable_prompt_token_ids,
         enable_auto_tools=args.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
         tool_parser=args.tool_call_parser,

@@ -57,6 +57,28 @@ def test_gather_correctness(pool_dtype, batch, strided):
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "padding,storage_offset",
+    [(1, 0), (0, 1)],
+    ids=["unaligned-stride", "unaligned-base"],
+)
+def test_gather_unaligned_rows(padding, storage_offset):
+    row_size = 128
+    storage = torch.arange(
+        4 * (row_size + padding) + storage_offset,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    pool = storage[storage_offset:].view(4, row_size + padding)[:, :row_size]
+    indices = torch.tensor([3, 2, 1], device="cuda", dtype=torch.int32)
+    has = torch.tensor([True, False, True], device="cuda")
+
+    want = pool[indices]
+    want[~has] = 0
+    got = gather_initial_states(pool, indices, has)
+    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("batch", [1, 3, 64, 256])
 @pytest.mark.parametrize(
