@@ -302,9 +302,7 @@ class SinusoidalPositionEncoder(torch.nn.Module):
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         depth = hidden_states.size(-1)
-        encoding = self.encode(
-            positions.unsqueeze(0), depth, hidden_states.dtype
-        )
+        encoding = self.encode(positions.unsqueeze(0), depth, hidden_states.dtype)
         return hidden_states + encoding[0]
 
 
@@ -633,13 +631,11 @@ class Transformer(nn.Module):
 
         if self.blocks is not None:
             attn_backend = self.blocks[0].self_attn.attn.attn_backend
-            cu_seqlens, max_seqlen, sequence_lengths = (
-                _prepare_packed_attn_metadata(
-                    attn_backend,
-                    out_lengths,
-                    hidden_states.size(-1),
-                    hidden_states.device,
-                )
+            cu_seqlens, max_seqlen, sequence_lengths = _prepare_packed_attn_metadata(
+                attn_backend,
+                out_lengths,
+                hidden_states.size(-1),
+                hidden_states.device,
             )
             for block in self.blocks:
                 hidden_states = block(
@@ -742,12 +738,8 @@ class FunASRModel(nn.Module):
         else:
             lengths = [int(length) for length in speech_lengths]
 
-        packed, encoder_out_lens = self.encoder.audio_encoder(
-            speech, lengths
-        )
-        outputs, _ = self.encoder.audio_adaptor(
-            packed, encoder_out_lens
-        )
+        packed, encoder_out_lens = self.encoder.audio_encoder(speech, lengths)
+        outputs, _ = self.encoder.audio_adaptor(packed, encoder_out_lens)
         return outputs
 
 
