@@ -8,7 +8,16 @@ relancer, session_deep, pause, or registre when a criterion waits for the user. 
 carries a mechanical proof; one that fails a check is dropped, never delivered.
 
 The rule alone decides RAS, without a model call. The model is asked only about an open artifact
-with no activity for 48 h or more, where the rule admits no fourth state.
+with no activity for 48 h or more, where the rule admits no fourth state. Its answer is held to a
+strict JSON schema (the server guarantees the keys, the decision vocabulary and the passage ids),
+proved, and asked again with the failed checks while the proof fails, up to --repairs times.
+
+The thread is cut into passages with an id (T, B2, C4.1, R1). The model cites ids, never copies
+text: it locates the evidence, the harness renders the passage from the source, so a delivered
+quote is verbatim by construction. (A free-copy contract was measured and dropped: without
+reasoning the producer returned 32 non-verbatim quotes out of 46 and no quote at all on 6 of 23
+units; with reasoning on, its reasoning ran to the token budget on 14 of 23 units at 4096 and on
+7 of 23 at 16384.)
 
 v0 collects, triages and scores. It writes nothing to GitHub nor to a dashboard: the lane reads
 the artifact in full before any action and stays the actor of its own sweep.
@@ -37,8 +46,14 @@ from pathlib import Path
 MIN_AGE_DAYS = 2.0          # the rule's own threshold: no progress for more than 48 h
 STALE = ["relancer", "session_deep", "pause"]
 NUDGE = ("relancer", "registre")
-LENGTHS = {"evidence_quote": 400, "reason": 500, "something_new": 900, "resume_when": 400}
+BALLS = ("us", "user", "other")
+FIELDS = ("decision", "ball", "ball_who", "evidence_ids", "reason", "something_new", "resume_when")
+LENGTHS = {"ball_who": 80, "reason": 500, "something_new": 900, "resume_when": 400}
+EVIDENCE_MAX_COUNT = 3
+PASSAGE_MIN, PASSAGE_MAX = 15, 600     # a citable passage: one paragraph, or one cut of a longer one
 COPIED_MAX = 0.6            # a relance that copies this share of an earlier message is a recopy
+FOLD = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"', "–": "-",
+                      "—": "-", " ": " ", "…": "..."})
 USER_WAIT = re.compile(
     r"ask[\s_-]?user"
     r"|(?:en\s+attente|attend\w*)\s+(?:de\s+la\s+|de\s+|du\s+|des\s+|d'|le\s+|la\s+|l'|un(?:e)?\s+)?"
@@ -55,13 +70,30 @@ SYSTEM = """Tu tries un artefact GitHub (issue ou PR) pour le balayage de stagna
 - Une relance qui recopie un message précédent n'est pas une relance.
 Tous les agents de la flotte publient sous le même compte GitHub : qui parle se lit dans le texte (signature de lane), pas dans le login.
 Réponds avec un seul objet JSON, sans texte autour :
-{"decision": "", "who_holds_the_ball": "", "evidence_quote": "", "reason": "", "something_new": "", "resume_when": ""}
+{"decision": "", "ball": "", "ball_who": "", "evidence_ids": [""], "reason": "", "something_new": "", "resume_when": ""}
 - decision : une des valeurs permises listées plus bas.
-- who_holds_the_ball : "us" (cette lane doit agir), "user", ou "other: <qui>".
-- evidence_quote : copie verbatim d'un passage du fil qui justifie la décision (400 caractères au plus).
+- ball : "us" (une lane de la flotte doit agir), "user" (le user doit arbitrer), ou "other" (quelqu'un hors de la flotte : un mainteneur amont, un relecteur étranger, un bot).
+- ball_who : qui doit agir, en clair ; requis seulement si ball vaut "other".
+- evidence_ids : de 1 à 3 identifiants de passages du fil, recopiés tels qu'ils sont affichés entre crochets (T, B2, C4.1, R1). Ce sont les passages qui justifient la décision : les plus récents, ceux qui disent qui attend quoi.
 - reason : phrases simples, 500 caractères au plus.
-- something_new : pour relancer et registre seulement : ce qui se passe, ce qui est demandé (oui/non ou a/b/c), ce qui arrive sans réponse ; 900 caractères au plus ; sinon "".
+- something_new : pour relancer et registre seulement : ce qui se passe, ce qui est demandé (une question à laquelle on répond par oui/non, ou un choix a/b/c), ce qui arrive sans réponse ; 900 caractères au plus ; sinon "".
 - resume_when : pour pause seulement, la condition de reprise ; sinon ""."""
+REMINDER = ("Rappel avant de répondre : ball vaut \"us\", \"user\" ou \"other\" (jamais un login) ; evidence_ids "
+            "contient de 1 à 3 identifiants de passages affichés entre crochets (T, B2, C4.1...), rien d'autre ; "
+            "pour relancer et registre, something_new se termine par une question à laquelle on répond par oui/non, "
+            "ou par un choix a/b/c.")
+HOW_TO_FIX = {
+    "decision_allowed": "la décision n'est pas permise pour cet artefact ; choisis en une parmi celles listées.",
+    "evidence_anchored": "les identifiants de passages ne conviennent pas : donne de 1 à 3 identifiants différents, "
+                         "recopiés tels qu'ils sont affichés entre crochets dans le fil (T, B2, C4.1...).",
+    "ask_closed_form": "la relance n'a pas de demande en forme fermée : termine-la par une question à laquelle on "
+                       "répond par oui/non, ou par un choix a/b/c.",
+    "carries_something_new": "la relance recopie un message précédent : apporte un fait, une échéance passée ou "
+                             "une demande nouvelle, en tes propres mots.",
+    "resume_condition": "la pause n'a pas de condition de reprise : écris ce qui la lèvera.",
+    "field_ball": "ball vaut \"us\", \"user\" ou \"other\" ; si ball vaut \"other\", ball_who dit qui.",
+    "no_secret": "le texte contient un motif de secret : retire-le.",
+}
 
 
 def utc(text):
@@ -88,7 +120,8 @@ def thread_parts(unit):
 
 
 def norm(text):
-    return " ".join(text.split())
+    """Whitespace and typography folded: a copy is judged on its words, not on its apostrophes."""
+    return " ".join(text.translate(FOLD).split())
 
 
 def allowed_decisions(unit, now):
@@ -99,13 +132,75 @@ def allowed_decisions(unit, now):
     return STALE + (["registre"] if marker else [])
 
 
+def passages(unit):
+    """The thread cut into citable passages with an id (T, B2, C4.1, R1)."""
+    out = []
+
+    def pieces(paragraph):
+        if len(norm(paragraph)) <= PASSAGE_MAX:
+            return [paragraph]
+        cut, piece = [], ""
+        for line in paragraph.splitlines():
+            for sentence in re.split(r"(?<=[.!?])\s+", line):
+                if len(piece) + len(sentence) + 1 > PASSAGE_MAX and piece:
+                    cut.append(piece)
+                    piece = ""
+                piece = piece + " " + sentence if piece else sentence
+        return [piece[start:start + PASSAGE_MAX] for piece in cut + [piece]
+                for start in range(0, len(piece), PASSAGE_MAX)]
+
+    def add(text, prefix, numbered=False):
+        parts = [part.strip() for paragraph in re.split(r"\n\s*\n", text or "") for part in pieces(paragraph)]
+        for k, part in enumerate((p for p in parts if len(norm(p)) >= PASSAGE_MIN), 1):
+            out.append(("%s%d" % (prefix, k) if numbered else prefix if k == 1 else "%s.%d" % (prefix, k), part))
+
+    add(unit.get("title"), "T")
+    add(unit.get("body"), "B", numbered=True)
+    for k, comment in enumerate(unit.get("comments", []), 1):
+        add(comment.get("body"), "C%d" % k)
+    for k, review in enumerate(unit.get("reviews", []), 1):
+        add(review.get("body"), "R%d" % k)
+    return out
+
+
+def shown(unit, room):
+    """The passages the prompt carries: the head of the body first (a quarter of the room), then the end
+    of the thread before its start, because the end of a thread decides. Returned in thread order."""
+    allp, kept, used = passages(unit), {}, 0
+
+    def take(pid, text, limit):
+        nonlocal used
+        if used + len(text) + len(pid) + 60 <= limit:          # 60: the passage's line and its share of a header
+            kept[pid], used = text, used + len(text) + len(pid) + 60
+
+    for pid, text in allp:
+        if pid[0] not in "TB":
+            break
+        take(pid, text, room // 4)
+    tail = lambda letter: [p for p in allp if p[0][0] == letter][::-1]
+    for pid, text in tail("C") + tail("R") + [p for p in tail("B") if p[0] not in kept]:
+        take(pid, text, room)
+    return [p for p in allp if p[0] in kept]
+
+
+def output_schema(allow, ids):
+    """The strict schema sent to the producer: keys, decision vocabulary and passage ids are the server's job."""
+    text = {"type": "string"}
+    return {"type": "object", "additionalProperties": False, "required": list(FIELDS), "properties": {
+        "decision": {"type": "string", "enum": allow}, "ball": {"type": "string", "enum": list(BALLS)},
+        "ball_who": text, "evidence_ids": {"type": "array", "items": {"type": "string", "enum": ids},
+                                           "minItems": 1, "maxItems": EVIDENCE_MAX_COUNT},
+        "reason": text, "something_new": text, "resume_when": text}}
+
+
 def clip(text, head, tail=0):
     if len(text) <= head + tail + 200:
         return text
     return text[:head] + "\n[...]\n" + (text[-tail:] if tail else "")
 
 
-def build_prompt(unit, now, max_chars=24000, lane=""):
+def prompt_parts(unit, now, max_chars=24000, lane=""):
+    """The prompt in three pieces: the system text, the metadata head, the passages shown."""
     allow = allowed_decisions(unit, now)
     head = ["Artefact : %s %s -- %s" % (unit["kind"], unit["id"], clip(unit.get("title") or "", 300)),
             "État : %s%s. Auteur : %s. Créé : %s. Dernière activité : %s (il y a %.1f j)." % (
@@ -116,21 +211,29 @@ def build_prompt(unit, now, max_chars=24000, lane=""):
             "Décisions permises : %s." % ", ".join(allow)]
     if lane:
         head.append("Lane qui balaie : %s. « us » = cette lane." % lane)
-    body = clip(unit.get("body") or "", min(9000, max_chars // 2), min(3000, max_chars // 8))
-    blocks, room = [], max_chars - sum(len(line) + 1 for line in head) - len(body) - 10
-    for comment in reversed(unit.get("comments", [])[-8:]):       # the end of a thread decides
-        block = "--- %s -- %s :\n%s" % (comment.get("author"), comment.get("created_at"),
-                                        clip(comment.get("body") or "", 1800))
-        if len(block) <= room:
-            blocks.insert(0, block)
-            room -= len(block) + 2
-    for review in reversed(unit.get("reviews", [])[-5:]):
-        block = "--- revue %s (%s) -- %s :\n%s" % (review.get("author"), review.get("state"),
-                                                   review.get("submitted_at"), clip(review.get("body") or "", 1800))
-        if len(block) <= room:
-            blocks.insert(0, block)
-            room -= len(block) + 2
-    return "\n".join(head), "\n\n".join(["CORPS :\n" + body] + blocks)
+    kept = shown(unit, max(0, max_chars - len(SYSTEM) - sum(len(line) + 1 for line in head) - len(REMINDER) - 200))
+    if not kept:
+        raise ValueError("nothing to read: no passage of this artifact fits the budget")
+    return SYSTEM, head, kept
+
+
+def build_prompt(unit, now, max_chars=24000, lane=""):
+    system, head, kept = prompt_parts(unit, now, max_chars, lane)
+    blocks, source = [], None
+    for pid, text in kept:
+        group = pid.split(".")[0] if pid[0] in "CR" else pid[0]
+        if group != source:
+            if group[0] == "C":
+                row = unit["comments"][int(group[1:]) - 1]
+                blocks.append("--- %s -- %s :" % (row.get("author"), row.get("created_at")))
+            elif group[0] == "R":
+                row = unit["reviews"][int(group[1:]) - 1]
+                blocks.append("--- revue %s (%s) -- %s :" % (row.get("author"), row.get("state"), row.get("submitted_at")))
+            else:
+                blocks.append("TITRE :" if group == "T" else "CORPS :")
+            source = group
+        blocks.append("[%s] %s" % (pid, text))
+    return system, "\n\n".join(["\n".join(head), "\n".join(blocks), REMINDER])
 
 
 def parse_output(raw):
@@ -156,6 +259,13 @@ def copied_share(draft, unit):
     return best / len(draft)
 
 
+def cited_ids(unit, output):
+    """The evidence ids the model cited that exist in this artifact."""
+    ids = output.get("evidence_ids")
+    known = dict(passages(unit))
+    return [i for i in ids if isinstance(i, str) and i in known] if isinstance(ids, list) else []
+
+
 def prove(unit, output, now):
     """The mechanical proof of one triage; one failing check drops the unit."""
     checks = []
@@ -170,12 +280,13 @@ def prove(unit, output, now):
         value = output.get(field)
         check("field_" + field, isinstance(value, str) and len(value) <= limit,
               "len=%d" % len(value) if isinstance(value, str) else "absent-or-not-text")
-    ball = output.get("who_holds_the_ball")
-    check("field_who_holds_the_ball",
-          ball in ("us", "user") or (isinstance(ball, str) and ball.startswith("other:") and len(ball) <= 80),
+    ball = output.get("ball")
+    check("field_ball", ball in BALLS and (ball != "other" or len(norm(output.get("ball_who") or "")) >= 3),
           "absent-or-out-of-vocabulary")
-    quote = norm(output.get("evidence_quote") or "")
-    check("quote_verbatim", len(quote) >= 20 and quote in norm(" ".join(thread_parts(unit))), "len=%d" % len(quote))
+    asked, cited = output.get("evidence_ids"), cited_ids(unit, output)
+    check("evidence_anchored", isinstance(asked, list) and 1 <= len(asked) <= EVIDENCE_MAX_COUNT
+          and len(cited) == len(asked) and len(set(cited)) == len(cited),
+          "%d/%d known" % (len(cited), len(asked) if isinstance(asked, list) else 0))
     draft = norm(output.get("something_new") or "")
     if decision in NUDGE:
         check("ask_closed_form", bool(ASK.search(draft)))
@@ -188,21 +299,50 @@ def prove(unit, output, now):
     return checks
 
 
-def triage(unit, answer, now, max_chars=24000, lane=""):
-    """One unit: the rule alone when it suffices, the model otherwise. A failure drops the unit."""
-    record = {"id": unit["id"], "decision": None, "output": None, "proof": [], "proof_ok": False, "error": None}
-    if allowed_decisions(unit, now) == ["RAS"]:
-        record.update(decision="RAS", proof_ok=True, proof=[{
+def feedback(checks):
+    """What a failing proof tells the model, check by check."""
+    return "\n".join("- %s : %s" % (c["name"], HOW_TO_FIX.get(
+        c["name"], "corrige ce champ : présent, texte, dans la limite de taille et le vocabulaire demandés."))
+                     for c in checks if not c["ok"])
+
+
+def triage(unit, answer, now, max_chars=24000, lane="", repairs=0):
+    """One unit: the rule alone when it suffices, the model otherwise, one more ask per failed proof.
+    A failure that stands drops the unit."""
+    allow = allowed_decisions(unit, now)
+    record = {"id": unit["id"], "decision": None, "output": None, "evidence": [], "proof": [], "proof_ok": False,
+              "error": None, "first_pass_ok": None, "repairs": 0, "allowed": allow}
+    if allow == ["RAS"]:
+        record.update(decision="RAS", proof_ok=True, first_pass_ok=True, proof=[{
             "name": "mechanical", "ok": True,
             "detail": "closed or active less than %g days ago" % MIN_AGE_DAYS}])
         return record
     try:
         system, user = build_prompt(unit, now, max_chars, lane)
-        record.update(answer(unit, system, user))
-        output = parse_output(record.get("raw") or "")
-        record["output"], record["decision"] = output, output.get("decision")
-        record["proof"] = prove(unit, output, now)
-    except Exception as error:                   # recorded, never raised: the other units go on
+        turns = [dict(role="system", content=system), dict(role="user", content=user)]
+        raw = answer(unit, turns)
+        record.update(raw)
+        output = parse_output(raw["raw"])
+        checks = prove(unit, output, now)
+        record["first_pass_ok"] = all(c["ok"] for c in checks)
+        for _ in range(repairs):
+            if all(c["ok"] for c in checks):
+                break
+            turns = turns + [dict(role="assistant", content=raw["raw"]), dict(role="user", content=feedback(checks))]
+            raw = answer(unit, turns)
+            record["repairs"] += 1
+            record["raw"], record["finish_reason"] = raw["raw"], raw.get("finish_reason")
+            for field in ("prompt_tokens", "completion_tokens", "latency_s"):
+                record[field] = round((record.get(field) or 0) + (raw.get(field) or 0), 2)
+            try:
+                output = parse_output(raw["raw"])
+            except ValueError:
+                continue               # the repair did not parse: the failed proof stands
+            checks = prove(unit, output, now)
+        cited = cited_ids(unit, output)
+        record.update(output=output, decision=output.get("decision"), proof=checks,
+                      evidence=[dict(id=pid, text=text) for pid, text in passages(unit) if pid in cited])
+    except Exception as error:         # recorded, never raised: the other units go on
         record["error"] = "%s: %s" % (type(error).__name__, str(error)[:300])
     record["proof_ok"] = record["error"] is None and all(c["ok"] for c in record["proof"])
     return record
@@ -221,20 +361,30 @@ def secret_headers(env_file, env_name):
     raise SystemExit("%s absent from %s" % (env_name, env_file))
 
 
-def model_ask(args, headers):
-    def ask(unit, system, user):
+def model_ask(args, headers, now):
+    def ask(unit, turns):
+        shown_ids = [pid for pid, _ in prompt_parts(unit, now, args.max_chars, args.lane)[2]]
         body = dict(model=args.model, temperature=args.temperature, top_p=0.95, top_k=20, seed=args.seed,
-                    max_tokens=args.max_tokens,
-                    messages=[dict(role="system", content=system), dict(role="user", content=user)])
+                    max_tokens=args.max_tokens, messages=turns,
+                    response_format={"type": "json_schema", "json_schema": {
+                        "name": "triage", "strict": True,
+                        "schema": output_schema(allowed_decisions(unit, now), shown_ids)}})
         if args.thinking is not None:
             body["chat_template_kwargs"] = {"enable_thinking": args.thinking}
         request = urllib.request.Request(
             args.base_url.rstrip("/") + "/chat/completions", data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers=dict(headers, **{"Content-Type": "application/json", "User-Agent": "generic-client/1.0"}),
             method="POST")
-        started = time.time()
-        with urllib.request.urlopen(request, timeout=args.timeout) as reply:
-            data = json.loads(reply.read().decode("utf-8", "replace"))
+        for attempt in (1, 2):                # one more try on a transport failure, never on a model answer
+            started = time.time()
+            try:
+                with urllib.request.urlopen(request, timeout=args.timeout) as reply:
+                    data = json.loads(reply.read().decode("utf-8", "replace"))
+                break
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(2)
         choice = data["choices"][0]
         usage = data.get("usage") or {}
         return dict(raw=choice["message"].get("content") or "", latency_s=round(time.time() - started, 2),
@@ -243,14 +393,28 @@ def model_ask(args, headers):
     return ask
 
 
+def gold_passage(unit, quote):
+    """The passage that carries a gold evidence quote: the one it overlaps the most."""
+    known, quote, best = passages(unit), norm(quote or ""), (0, None)
+    if not quote:
+        return next((pid for pid, _ in known if pid[0] == "B"), known[0][0])
+    for pid, text in known:
+        size = difflib.SequenceMatcher(None, norm(text), quote, autojunk=False).find_longest_match(
+            0, len(norm(text)), 0, len(quote)).size
+        if size > best[0]:
+            best = (size, pid)
+    return best[1]
+
+
 def gold_answer(gold, now):
     """The gold label replayed as a producer answer: validates the proof and the scorer."""
-    def answer(unit, system, user):
+    def answer(unit, turns):
         label = gold[unit["id"]]
-        thread = norm(" ".join(thread_parts(unit)))
-        output = dict(decision=label["decision"], who_holds_the_ball=label.get("who", "us"),
-                      evidence_quote=thread[:200], reason="gold label replayed as a producer answer",
-                      something_new="", resume_when="")
+        who = label.get("who", "us")
+        output = dict(decision=label["decision"], ball=ball_of(who),
+                      ball_who=who.split(":", 1)[1].strip() if who.startswith("other") else "",
+                      evidence_ids=[gold_passage(unit, label.get("evidence_quote"))],
+                      reason="gold label replayed as a producer answer", something_new="", resume_when="")
         if label["decision"] in NUDGE:
             output["something_new"] = ("Validation du harnais : ce message apporte un fait nouveau. "
                                        "Peux-tu répondre par oui ou non ?")
@@ -261,8 +425,14 @@ def gold_answer(gold, now):
     return answer
 
 
+def ball_of(who):
+    who = str(who)
+    return who if who in BALLS else ("other" if who.startswith("other") else "us")
+
+
 def read_jsonl(path):
-    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line.lstrip("﻿")) for line in Path(path).read_text(encoding="utf-8-sig").splitlines()
+            if line.strip()]
 
 
 def write_jsonl(path, rows):
@@ -279,9 +449,10 @@ def report(records):
         for check in record["proof"]:
             if not check["ok"]:
                 fails[check["name"]] = fails.get(check["name"], 0) + 1
-    print("units=%d proof_ok=%d decisions=%s failed_checks=%s errors=%d prompt_tokens=%d completion_tokens=%d "
-          "max_latency_s=%s" % (
-              len(records), sum(r["proof_ok"] for r in records), by, fails, sum(r["error"] is not None for r in records),
+    print("units=%d proof_ok=%d first_pass_ok=%d repairs=%d decisions=%s failed_checks=%s errors=%d "
+          "prompt_tokens=%d completion_tokens=%d max_latency_s=%s" % (
+              len(records), sum(r["proof_ok"] for r in records), sum(bool(r.get("first_pass_ok")) for r in records),
+              sum(r.get("repairs") or 0 for r in records), by, fails, sum(r["error"] is not None for r in records),
               sum(r.get("prompt_tokens") or 0 for r in records), sum(r.get("completion_tokens") or 0 for r in records),
               max([r.get("latency_s") or 0 for r in records] or [0])))
     return 0 if all(r["proof_ok"] for r in records) else 1
@@ -296,7 +467,11 @@ def score(args):
     gold = {g["id"]: g for g in read_jsonl(args.gold)}
     records = [r for r in records if r["id"] in gold]
     rule = [r for r in records if any(c["name"] == "mechanical" for c in r["proof"])]
-    read = [r for r in records if r not in rule]
+    # a gold the rule does not admit (a stale artifact labelled RAS) is outside the schema: it is
+    # counted on its own, never as a model error and never in the agreement
+    outside = [r["id"] for r in records if r not in rule and r.get("allowed")
+               and gold[r["id"]]["decision"] not in r["allowed"]]
+    read = [r for r in records if r not in rule and r["id"] not in outside]
 
     def agree(rows):
         return sum(r["decision"] == gold[r["id"]]["decision"] for r in rows)
@@ -306,15 +481,28 @@ def score(args):
         want = gold[record["id"]]["decision"]
         if record["decision"] != want:
             pairs[(want, str(record["decision"]))] = pairs.get((want, str(record["decision"])), 0) + 1
-    drift = [r["id"] for r in read if gold[r["id"]]["decision"] in NUDGE and r["decision"] not in NUDGE]
-    spam = [r["id"] for r in read if r["decision"] in NUDGE and gold[r["id"]]["decision"] not in NUDGE]
+    proved = [r for r in read if r["proof_ok"]]          # only a proved triage is delivered
+    drift = [r["id"] for r in proved if gold[r["id"]]["decision"] in NUDGE and r["decision"] not in NUDGE]
+    spam = [r["id"] for r in proved if r["decision"] in NUDGE and gold[r["id"]]["decision"] not in NUDGE]
+    balls = [r for r in read if isinstance(r.get("output"), dict)]
+
+    def on_gold(record):
+        quote = norm(gold[record["id"]].get("evidence_quote") or "")
+        return any(difflib.SequenceMatcher(None, quote, norm(e["text"]), autojunk=False).find_longest_match(
+            0, len(quote), 0, len(e["text"])).size >= 0.5 * len(quote) for e in record.get("evidence") or [])
+
+    print("gold outside the admissible answers: %d %s" % (len(outside), outside))
     print("gold: units=%d agreement=%d | rule-decided units=%d, gold other than RAS on %d | model-read units=%d "
-          "agreement=%d/%d = %.1f%%" % (
+          "agreement=%d/%d = %.1f%% | ball agreement=%d/%d" % (
               len(records), agree(records), len(rule), len(rule) - agree(rule),
-              len(read), agree(read), len(read), 100.0 * agree(read) / max(1, len(read))))
+              len(read), agree(read), len(read), 100.0 * agree(read) / max(1, len(read)),
+              sum(r["output"].get("ball") == ball_of(gold[r["id"]].get("who")) for r in balls), len(balls)))
+    print("delivered (proof held): %d/%d, agreement on delivered %d/%d = %.1f%% | evidence on the gold passage %d/%d" % (
+        len(proved), len(read), agree(proved), len(proved), 100.0 * agree(proved) / max(1, len(proved)),
+        sum(on_gold(r) for r in proved), len(proved)))
     print("confusions (gold -> answered):", sorted(pairs.items(), key=lambda kv: -kv[1]))
-    print("accepted drift (gold %s answered otherwise): %d %s" % (" or ".join(NUDGE), len(drift), drift))
-    print("relance where the gold says RAS or pause: %d %s" % (len(spam), spam))
+    print("accepted drift (delivered triage, gold %s answered otherwise): %d %s" % (" or ".join(NUDGE), len(drift), drift))
+    print("relance delivered where the gold says RAS or pause: %d %s" % (len(spam), spam))
     return 1 if code or len(drift) > args.max_drift or len(spam) > args.max_spam else 0
 
 
@@ -327,9 +515,9 @@ def run(args):
         units = [u for u in units if u["id"] in gold]
         answer = gold_answer(gold, now)
     else:
-        answer = model_ask(args, secret_headers(args.env_file, args.env_name))
+        answer = model_ask(args, secret_headers(args.env_file, args.env_name), now)
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
-        records = list(pool.map(lambda unit: triage(unit, answer, now, args.max_chars, lane), units))
+        records = list(pool.map(lambda unit: triage(unit, answer, now, args.max_chars, lane, args.repairs), units))
     write_jsonl(args.out, records)
     return report(records)
 
@@ -425,6 +613,7 @@ def main():
     running.add_argument("--max-tokens", type=int, default=4096)
     running.add_argument("--temperature", type=float, default=0.6)
     running.add_argument("--seed", type=int, default=42)
+    running.add_argument("--repairs", type=int, default=1, help="more asks while the proof fails")
     thinking = running.add_mutually_exclusive_group()
     thinking.add_argument("--thinking", dest="thinking", action="store_true", help="send enable_thinking: true")
     thinking.add_argument("--no-thinking", dest="thinking", action="store_false", help="send enable_thinking: false")
