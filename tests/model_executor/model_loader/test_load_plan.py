@@ -616,9 +616,14 @@ def test_mirror_buffer_falls_back(loader, reason):
         # one tensor into two shards, as Gemma-4's K=V layers load k_proj
         (lambda p, w: (p[0].copy_(w), p[1].copy_(w.detach())), (4,), (2, 4), 2),
         (lambda p, w: p.copy_(w.view_as(p)), (6, 4), (2, 3, 4), 1),  # GDN conv1d
-        # per-block-row scales repeated per row (MXFP8 with 32x32 blocks), then
-        # sliced off a repeat boundary: one write per residue
-        (lambda p, w: p.copy_(w.repeat_interleave(2, 0)[1:5]), (3, 4), (4, 4), 2),
+        # block scales repeated per element (MXFP8 with 32x32 blocks), sliced
+        # off a repeat boundary: one write per residue
+        (
+            lambda p, w: p.copy_(w.t().repeat_interleave(2, 1)[:, 1:7]),
+            (4, 3),
+            (3, 6),
+            2,
+        ),
     ],
     ids=["unflatten", "split", "contiguous", "setitem", "detach", "view_as", "repeat"],
 )

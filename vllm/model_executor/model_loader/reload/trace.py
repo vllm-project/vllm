@@ -176,12 +176,14 @@ class TraceTensor(torch.Tensor):
     def _repeatable(self, args: tuple, kwargs: dict) -> bool:
         """`repeat_interleave(int, int)` of a view not repeated before; any
         other goes to dispatch."""
-        if self._geom is None or self._rep is not None or set(kwargs) - {"dim"}:
+        if self._geom is None or self._rep is not None:
             return False
-        params = (*args, *kwargs.values())
-        if len(params) != 2 or not all(type(p) is int for p in params):
+        names = ("repeats", "dim")
+        if len(args) > 2 or set(kwargs) - set(names[len(args) :]):
             return False
-        repeats, dim = params
+        repeats, dim = (*args, *(kwargs.get(n) for n in names[len(args) :]))
+        if type(repeats) is not int or type(dim) is not int:
+            return False
         return repeats >= 0 and -self.dim() <= dim < self.dim()
 
     def _repeat(self, repeats: int, dim: int) -> "TraceTensor":
