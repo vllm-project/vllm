@@ -175,8 +175,6 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.w13_precision_config: Any = None
         self.w2_precision_config: Any = None
 
-        # The oracle only offers backends that run the requested activation, and
-        # the experts resolve AITER's dtype themselves (`aiter_mxfp4_q_dtype_a`).
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )

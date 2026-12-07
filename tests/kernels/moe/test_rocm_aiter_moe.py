@@ -905,10 +905,8 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         w1_bias=bias1,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
-    experts = AiterMxfp4Experts(moe_config, quant_config)
-    # One experts class serves every `AITER_MXFP4_*` backend: the dtype is
-    # resolved from the layer's request at construction, which this test skips.
-    experts.q_dtype_a = kMxfp8Dynamic.dtype if use_mxfp8 else None
+    experts_cls = AiterMxfp4Experts if use_mxfp8 else AiterMxfp4Experts
+    experts = experts_cls(moe_config, quant_config)
     workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(
