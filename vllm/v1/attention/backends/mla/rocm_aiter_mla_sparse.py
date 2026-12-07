@@ -9,7 +9,11 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -18,6 +22,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import np_to_pinned_tensor
@@ -28,10 +33,12 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.rocm_aiter_mla import (
     AiterMLAHelper,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
+    SparseMLAPrefillRoute,
     align_blocks_to_rows,
     flat_kv_row_view,
     triton_filter_and_convert_dcp_index,
@@ -49,6 +56,10 @@ from vllm.v1.worker.workspace import current_workspace_manager
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
 logger = init_logger(__name__)
+
+# Max heads per program on the bf16 / fp8_ds_mla path of AITER's Triton
+# sparse_mla_fwd (aiter sparse_mla.py).
+AITER_SPARSE_MLA_HEAD_TILE = 16
 
 
 @triton.jit
@@ -551,6 +562,73 @@ def generate_sparse_seqlen_triton(
     return out
 
 
+_COMPACT_SCAN_MAX_TOKENS = 2048
+
+
+@triton.jit
+def _compact_topk_to_ragged_kernel(
+    topk_ptr,  # int32 [num_tokens, topk_stride], valid entries first
+    counts_ptr,  # int32 [num_tokens]
+    indptr_ptr,  # int32 [num_tokens + 1]
+    out_ptr,  # int32 [>= indptr[num_tokens]]
+    topk_stride,
+    num_tokens,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr,
+    SCAN: tl.constexpr,
+):
+    token_id = tl.program_id(0)
+    count = tl.load(counts_ptr + token_id)
+    if SCAN:
+        # Each row sums the counts before it, saving the prefix-sum launches.
+        row_start = 0
+        for scan_start in range(0, token_id, SCAN_BLOCK):
+            scan = scan_start + tl.arange(0, SCAN_BLOCK)
+            row_start += tl.sum(
+                tl.load(counts_ptr + scan, mask=scan < token_id, other=0)
+            )
+        tl.store(indptr_ptr + token_id, row_start)
+        if token_id == num_tokens - 1:
+            tl.store(indptr_ptr + num_tokens, row_start + count)
+    else:
+        row_start = tl.load(indptr_ptr + token_id)
+    offsets = tl.arange(0, BLOCK)
+    indices = tl.load(
+        topk_ptr + token_id * topk_stride + offsets,
+        mask=offsets < tl.minimum(count, WIDTH),
+    )
+    tl.store(out_ptr + row_start + offsets, indices, mask=offsets < count)
+
+
+def compact_topk_to_ragged(
+    topk_indices: torch.Tensor,
+    valid_counts: torch.Tensor,
+    indptr: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Pack each row's first valid_counts entries into a ragged index stream."""
+    num_tokens, width = topk_indices.shape
+    # The in-kernel scan is quadratic in num_tokens; past a few thousand rows
+    # a separate cumsum is cheaper.
+    scan = num_tokens <= _COMPACT_SCAN_MAX_TOKENS
+    if not scan:
+        indptr[:1].zero_()
+        torch.cumsum(valid_counts, dim=0, out=indptr[1 : num_tokens + 1])
+    _compact_topk_to_ragged_kernel[(num_tokens,)](
+        topk_indices,
+        valid_counts,
+        indptr,
+        out,
+        topk_indices.stride(0),
+        num_tokens,
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        SCAN_BLOCK=1024,
+        SCAN=scan,
+    )
+
+
 class ROCMAiterMLASparseBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -604,6 +682,53 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         from vllm.platforms.rocm import on_mi3xx
 
         return on_mi3xx()
+
+    @classmethod
+    def supports_hisparse(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_combination(
+        cls,
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: CacheDType | None,
+        block_size: int | None,
+        use_mla: bool,
+        has_sink: bool,
+        use_sparse: bool,
+        use_mm_prefix: bool,
+        device_capability: DeviceCapability,
+    ) -> str | None:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None or vllm_config.attention_config.hisparse_config is None:
+            return None
+        return cls.hisparse_unsupported_reason(
+            head_size, dtype, kv_cache_dtype, has_sink
+        )
+
+    @staticmethod
+    def hisparse_unsupported_reason(
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: str | None,
+        has_sink: bool,
+    ) -> str | None:
+        from vllm.platforms.rocm import on_gfx950
+
+        # The hot-buffer path runs aiter's Triton sparse MLA kernel, which has
+        # 64-bit offsets and no persistent metadata.
+        if not on_gfx950():
+            return "HiSparse requires gfx950"
+        if kv_cache_dtype not in (None, "auto", "bfloat16", "fp8", "fp8_e4m3"):
+            return f"HiSparse does not support kv-cache dtype {kv_cache_dtype!r}"
+        if dtype != torch.bfloat16:
+            return "HiSparse requires a bfloat16 model"
+        if has_sink:
+            return "HiSparse does not support attention sinks"
+        if head_size != 576:
+            return "HiSparse requires the 512 + 64 MLA head layout"
+        return None
 
 
 # Indexer writes per shared top-k buffer, in layer construction order.
@@ -675,12 +800,18 @@ class ROCMAiterMLASparseMetadataBuilder(
         # never reads the persistent metadata either.
         # fp8_ds_mla never reads it either: its forward_mqa branch always
         # routes to aiter's Triton sparse_mla_fwd.
-        self._use_persistent_metadata = all(
-            getattr(attention_context[name].impl, "sinks", None) is None
-            and not getattr(attention_context[name].impl, "use_aiter_sparse_mla", False)
-            and getattr(attention_context[name].impl, "kv_cache_dtype", None)
-            != "fp8_ds_mla"
-            for name in layer_names
+        # HiSparse attends on the hot buffer through the Triton kernel too.
+        self._use_persistent_metadata = (
+            vllm_config.attention_config.hisparse_config is None
+            and all(
+                getattr(attention_context[name].impl, "sinks", None) is None
+                and not getattr(
+                    attention_context[name].impl, "use_aiter_sparse_mla", False
+                )
+                and getattr(attention_context[name].impl, "kv_cache_dtype", None)
+                != "fp8_ds_mla"
+                for name in layer_names
+            )
         )
         # Bounds the KV-split heuristic (see `_sparse_decode_max_split`).
         self._num_compute_units = current_platform.num_compute_units()
@@ -714,6 +845,8 @@ class ROCMAiterMLASparseMetadataBuilder(
         self.paged_kv_indptr = torch.zeros(
             [max_num_batched_tokens + 1], dtype=torch.int32, device=device
         )
+        if self.use_shardq:
+            self._shardq_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
 
         # ----- Persistent MLA metadata buffers -----
         # The aiter sparse decode kernel supports a "persistent" path that
@@ -809,7 +942,8 @@ class ROCMAiterMLASparseMetadataBuilder(
             common_prefix_len, common_attn_metadata, fast_build=fast_build
         )
         use_dense_prefill = (
-            metadata.prefill is not None and metadata.prefill.use_dense_mha
+            metadata.prefill is not None
+            and metadata.prefill.route is SparseMLAPrefillRoute.DENSE_MHA
         )
         num_reqs = metadata.num_decodes if use_dense_prefill else metadata.num_reqs
         num_tokens = int(common_attn_metadata.query_start_loc_cpu[num_reqs].item())
@@ -969,7 +1103,30 @@ class ROCMAiterMLASparseMetadataBuilder(
         metadata.reduce_indptr = reduce_indptr
         metadata.reduce_final_map = reduce_final_map
         metadata.reduce_partial_map = reduce_partial_map
+        if metadata.shardq is not None and not dcp:
+            self._build_shardq_metadata(metadata)
         return metadata
+
+    def _build_shardq_metadata(self, metadata: ROCMAiterMLASparseMetadata) -> None:
+        """Narrows the paged KV fields to this rank's ShardQ tokens."""
+        assert metadata.shardq is not None and metadata.paged_kv_indptr is not None
+        shard = metadata.shardq.attn_metadata
+        assert isinstance(shard, ROCMAiterMLASparseMetadata)
+        num_decode_tokens = metadata.shardq.num_decode_tokens
+        rows = metadata.shardq.local_token_ids + num_decode_tokens
+        num_rows = rows.shape[0]
+        indptr = self._shardq_kv_indptr[: num_rows + 1]
+        torch.cumsum(metadata.paged_kv_indptr.diff()[rows], dim=0, out=indptr[1:])
+        # Past the decode tokens' entries, which the decode call remaps.
+        start = num_decode_tokens * self.topk_tokens
+        shard.paged_kv_indices = self.paged_kv_indices[
+            start : start + num_rows * self.topk_tokens
+        ]
+        shard.paged_kv_indptr = indptr
+        shard.qo_indptr = self.qo_indptr[: num_rows + 1]
+        shard.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
+        shard.num_actual_tokens = num_rows
+        shard.attn_out_dtype = self.model_dtype
 
 
 # Take from
@@ -1005,6 +1162,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
+    use_hisparse = False
 
     def __init__(
         self,
@@ -1114,6 +1272,49 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     "using the default sparse MLA path instead.",
                     reason,
                 )
+        # ShardQ queries carry every rank's heads; only Triton takes any count.
+        self.use_shardq = self.use_shardq and (
+            kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla
+        )
+        # Below this tile, ShardQ's all-head query covers more heads per KV
+        # read; at or above it, ShardQ only adds the exchange. Per-tensor fp8
+        # tiles wider and is unmeasured, so it stays off there too.
+        if self.use_shardq and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE:
+            logger.info_once(
+                "Disabling sparse MLA ShardQ: %d local heads already fill "
+                "AITER's %d-head tile, so ShardQ adds only exchange cost.",
+                self.num_heads,
+                AITER_SPARSE_MLA_HEAD_TILE,
+            )
+            self.use_shardq = False
+
+        self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
+        if self.use_hisparse:
+            # The DeepSeek V3.2 AMD model picks this backend without the
+            # selector, so run the selector's HiSparse check here as well.
+            reason = ROCMAiterMLASparseBackend.hisparse_unsupported_reason(
+                self.kv_lora_rank + self.qk_rope_head_dim,
+                vllm_config.model_config.dtype,
+                self.kv_cache_dtype,
+                self.sinks is not None,
+            )
+            if reason is not None:
+                raise NotImplementedError(f"ROCM_AITER_MLA_SPARSE: {reason}.")
+            # Ragged index stream over the hot buffer (or the staged prefill
+            # rows), rebuilt per call from the index group's physical top-k.
+            assert self.topk_indices_buffer is not None
+            # The query is requested with them: q_concat_buffer starts at the
+            # same workspace offset, so the index stream would overwrite it.
+            self._hisparse_scratch_specs = (
+                (q_concat_shape, vllm_config.model_config.dtype),
+                ((max_tokens + 1,), torch.int32),
+                ((max_tokens * self.topk_indices_buffer.shape[1],), torch.int32),
+            )
+            current_workspace_manager().get_simultaneous(*self._hisparse_scratch_specs)
+
+    def _attn_sink(self, q: torch.Tensor) -> torch.Tensor | None:
+        """Returns the sinks for the heads of `q`."""
+        return self.sinks
 
     def _aiter_sparse_mla_unsupported_reason(
         self, vllm_config: VllmConfig
@@ -1158,9 +1359,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         store_mxfp4_mla(kv_c_normed, slot_mapping.flatten(), kv_cache)
 
     def record_logical_topk_ready(self) -> None:
-        # This impl shares the top-k indices buffer via SharedTopkIndicesBuffer
-        # but does not participate in sparse-MLA index groups.
-        pass
+        # Only the HiSparse top-k conversion waits on this event.
+        if self.use_hisparse:
+            super().record_logical_topk_ready()
 
     def _forward_mla(
         self,
@@ -1419,22 +1620,24 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         """
         num_actual_tokens = attn_metadata.num_actual_tokens
         output = torch.empty(
-            [q.shape[0], self.num_heads, self.kv_lora_rank],
+            [q.shape[0], q.shape[1], self.kv_lora_rank],
             dtype=attn_metadata.attn_out_dtype,
             device=q.device,
         )
+        q = q[:num_actual_tokens]
+        assert attn_metadata.paged_kv_indptr is not None
         rocm_aiter_ops.triton_sparse_mla_fwd(
-            q[:num_actual_tokens],
+            q,
             kv_c_and_k_pe_cache.view(-1, 1, 1, q.shape[-1]),
             output[:num_actual_tokens],
             self.scale,
-            attn_metadata.paged_kv_indptr,
+            attn_metadata.paged_kv_indptr[: q.shape[0] + 1],
             attn_metadata.paged_kv_indices,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
             q_scale=layer._q_scale,
             kv_scale=layer._k_scale,
-            attn_sink=self.sinks,
+            attn_sink=self._attn_sink(q),
             # triton_convert_req_index_to_global_index writes 0, never -1,
             # for an invalid top-k entry, so no slot in the stream is negative.
             has_invalid=False,
@@ -1450,6 +1653,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
+
+        if self.use_hisparse:
+            # The common path resolves top-k into the hot buffer and calls
+            # _forward_mqa_kernel.
+            return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
 
         fp8_attention = self.kv_cache_dtype.startswith("fp8")
         # fp8_ds_mla is an opaque per-token byte format (fp8 latent + per-128
@@ -1560,8 +1768,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         ):
             # Get topk indices
             assert self.topk_indices_buffer is not None
+            topk_start = attn_metadata.topk_start
             topk_indices = fit_kpool_indices_to_aiter(
-                self.topk_indices_buffer[:num_actual_toks], attn_metadata.topk_tokens
+                self.topk_indices_buffer[topk_start : topk_start + num_actual_toks],
+                attn_metadata.topk_tokens,
             )
 
             triton_convert_req_index_to_global_index(
@@ -1578,15 +1788,13 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             attn_metadata.remapped_epoch = self.index_epoch
 
         if fp8_ds_mla_cache:
-            assert self.sinks is None, (
-                "the fp8_ds_mla sparse MLA path does not support attention sinks"
-            )
             if q.dtype != torch.bfloat16:
                 # A packed fp8 query would need a q_scale the aiter wrapper
                 # does not accept; only the dequantized bf16 form is supported.
                 raise NotImplementedError(
                     f"fp8_ds_mla sparse MLA requires a bf16 query, got {q.dtype}"
                 )
+            assert attn_metadata.paged_kv_indptr is not None
             output = torch.empty(
                 [q.shape[0], q.shape[1], self.kv_lora_rank],
                 dtype=attn_metadata.attn_out_dtype,
@@ -1601,7 +1809,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(1),
                 output,
                 self.scale,
-                attn_metadata.paged_kv_indptr,
+                attn_metadata.paged_kv_indptr[: q.shape[0] + 1],
                 attn_metadata.paged_kv_indices,
                 kv_lora_rank=self.kv_lora_rank,
                 qk_rope_head_dim=self.qk_rope_head_dim,
@@ -1609,6 +1817,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 # for an invalid top-k entry, so no slot in the stream is
                 # negative.
                 has_invalid=False,
+                attn_sink=self._attn_sink(q),
             )
             return output, None
 
@@ -1628,3 +1837,69 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         return self._forward_mla(
             layer, mla_padded_q, kv_c_and_k_pe_cache.unsqueeze(1), attn_metadata
         )
+
+    def _forward_mqa_kernel(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        valid_counts: torch.Tensor,
+        *,
+        layer: AttentionLayer,
+        block_size: int,
+        is_decode: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """HiSparse attention over physical rows of the hot buffer or staging."""
+        fp8_dtype = current_platform.fp8_dtype()
+        fp8_attention = self.kv_cache_dtype.startswith("fp8")
+        q_buf, indptr_buf, indices_buf = current_workspace_manager().get_simultaneous(
+            *self._hisparse_scratch_specs
+        )
+        if isinstance(q, tuple):
+            ql_nope, q_pe = q
+            if fp8_attention:
+                q = layer._decode_concat_quant_fp8_op(  # type: ignore[attr-defined]
+                    ql_nope, q_pe, layer._q_scale
+                )
+            else:
+                q = q_buf[: ql_nope.shape[0]]
+                ops.concat_mla_q(ql_nope, q_pe, q)
+        elif fp8_attention and q.dtype != fp8_dtype:
+            original_q_shape = q.shape
+            q, _ = ops.scaled_fp8_quant(q.view(q.shape[0], -1), layer._q_scale)
+            q = q.view(original_q_shape)
+        # Physical top-k are flat rows: the hot buffer and the staged prefill
+        # rows are compact, so their block size need not match block_size.
+        if kv_cache.is_contiguous():
+            kv_rows = kv_cache.view(-1, kv_cache.shape[-1])
+        else:
+            kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
+        if fp8_attention:
+            kv_rows = kv_rows.view(fp8_dtype)
+
+        num_tokens = topk_indices.shape[0]
+        indptr = indptr_buf[: num_tokens + 1]
+        compact_topk_to_ragged(topk_indices, valid_counts, indptr, indices_buf)
+        output = torch.empty(
+            [num_tokens, self.num_heads, self.kv_lora_rank],
+            dtype=self.q_concat_buffer.dtype,
+            device=q.device,
+        )
+        rocm_aiter_ops.triton_sparse_mla_fwd(
+            q,
+            kv_rows.view(-1, 1, 1, q.shape[-1]),
+            output,
+            self.scale,
+            indptr,
+            indices_buf,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            q_scale=layer._q_scale if fp8_attention else None,
+            kv_scale=layer._k_scale if fp8_attention else None,
+            attn_sink=None,
+            has_invalid=False,
+        )
+        # Graph padding rows select no keys, and the no-sink normalization of
+        # an empty row is NaN.
+        output.masked_fill_((valid_counts == 0)[:, None, None], 0)
+        return output, None

@@ -62,6 +62,7 @@ class TestResponsesRequestSamplingParams:
             stop=["END", "STOP"],
             stop_token_ids=[42, 43],
             ignore_eos=True,
+            min_tokens=10,
             spaces_between_special_tokens=False,
             thinking_token_budget=128,
             vllm_xargs={"custom": "value"},
@@ -74,6 +75,7 @@ class TestResponsesRequestSamplingParams:
         assert sampling_params.stop == ["END", "STOP"]
         assert sampling_params.stop_token_ids == [42, 43]
         assert sampling_params.ignore_eos is True
+        assert sampling_params.min_tokens == 10
         assert sampling_params.spaces_between_special_tokens is False
         assert sampling_params.thinking_token_budget == 128
         assert sampling_params.extra_args == {"custom": "value"}
@@ -101,6 +103,7 @@ class TestResponsesRequestSamplingParams:
 
         assert sampling_params.repetition_penalty == 1.0  # None → 1.0
         assert sampling_params.stop == []  # Empty list
+        assert sampling_params.min_tokens == 0
         assert sampling_params.thinking_token_budget is None
         assert sampling_params.extra_args == {}  # Empty dict
 

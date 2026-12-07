@@ -31,8 +31,14 @@ from vllm.entrypoints.generate.structured_decisions.serving import (
     ServingStructuredDecisions,
     parse_questions,
 )
+from vllm.entrypoints.openai.decisions.adapters import make_read_question
 from vllm.entrypoints.openai.decisions.api_router import register_decisions_api_router
-from vllm.entrypoints.openai.decisions.protocol import DecisionRequest
+from vllm.entrypoints.openai.decisions.protocol import (
+    ChoiceAnswer,
+    DecisionRequest,
+    ScoreLevel,
+    ScoreQuestion,
+)
 from vllm.entrypoints.openai.decisions.question_types import (
     LABELS,
     QUESTION_TYPES,
@@ -73,8 +79,10 @@ from vllm.outputs import (
     PoolingRequestOutput,
     RequestOutput,
 )
+from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 
 TRACE_HEADERS = {
@@ -196,15 +204,11 @@ def test_decisions_state_initializes(qwen):
         model_config=model("Qwen3ForCausalLM"), renderer=None, input_processor=None
     )
     state = State()
-    state.online_renderer = SimpleNamespace(
-        renderer=SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    )
+    state.online_renderer = SimpleNamespace(renderer=_prompt_renderer(tokenizer))
     state.openai_serving_models = OpenAIServingModels(
         engine, [BaseModelPath(name="test-model", model_path="test-model")]
     )
-    args = Namespace(chat_template_content_format="auto")
-
-    strategy = init_decisions_state(engine, state, args, None, None, {}, ("generate",))
+    strategy = init_decisions_state(engine, state, None, ("generate",))
 
     assert isinstance(strategy, NextTokenStrategy)
     assert isinstance(state.openai_serving_decisions, OpenAIServingDecisions)
@@ -216,26 +220,24 @@ def test_next_token_takes_images_when_the_model_does(qwen, multimodal):
     engine = SimpleNamespace(
         model_config=model("Qwen3_5ForConditionalGeneration", multimodal=multimodal)
     )
-    renderer = SimpleNamespace(
-        renderer=SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    )
-    strategy = NextTokenStrategy(ReadContext(engine, renderer, None, "auto", {}))
+    renderer = SimpleNamespace(renderer=_prompt_renderer(tokenizer))
+    strategy = NextTokenStrategy(ReadContext(engine, renderer))
     assert strategy.modalities == (frozenset({"image"}) if multimodal else frozenset())
+
+
+def _prompt_renderer(tokenizer):
+    renderer = SimpleNamespace(
+        chat_template_config=None, get_tokenizer=lambda: tokenizer
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    return renderer
 
 
 def test_unsupported_decisions_state_does_not_block_startup():
     engine = SimpleNamespace(model_config=model("Qwen3ForCausalLM", "raw_logits"))
     state = State()
 
-    strategy = init_decisions_state(
-        engine,
-        state,
-        Namespace(chat_template_content_format="auto"),
-        None,
-        None,
-        {},
-        ("generate",),
-    )
+    strategy = init_decisions_state(engine, state, None, ("generate",))
 
     assert strategy is None
     assert state.openai_serving_decisions is None
@@ -270,8 +272,8 @@ def test_gemma4_labels_start_the_reply(model_name, reply_start):
     engine = SimpleNamespace(
         model_config=SimpleNamespace(supports_multimodal_inputs=True)
     )
-    renderer = SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    context = ReadContext(engine, SimpleNamespace(renderer=renderer), None, "auto", {})
+    renderer = _prompt_renderer(tokenizer)
+    context = ReadContext(engine, SimpleNamespace(renderer=renderer))
     # Construction fails unless every label is one token at the reply's start.
     strategy = NextTokenStrategy(context)
     assert tokenizer.decode(strategy._generation_prompt()).endswith(reply_start)
@@ -293,13 +295,13 @@ def engine_and_renderer(qwen, request):
     engine.model_config = model_config
     engine.renderer = renderer
     engine.input_processor = MagicMock()
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(trust_request_chat_template=getattr(request, "param", False))
+    )
     online_renderer = OnlineRenderer(
         model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
-        trust_request_chat_template=getattr(request, "param", False),
     )
     yield engine, online_renderer
     renderer.shutdown()
@@ -336,7 +338,7 @@ def serving_and_engine(engine_and_renderer):
         )
 
     engine.generate.side_effect = generate
-    strategy = NextTokenStrategy(ReadContext(engine, online_renderer, None, "auto", {}))
+    strategy = NextTokenStrategy(ReadContext(engine, online_renderer))
     return serving(engine, strategy), engine
 
 
@@ -605,7 +607,7 @@ def joint_schema(request, qwen, engine_and_renderer):
         yield PoolingRequestOutput(request_id, PoolingOutput(data), ids, 0, True)
 
     engine.encode.side_effect = encode
-    strategy = request.param(ReadContext(engine, online_renderer, None, "auto", {}))
+    strategy = request.param(ReadContext(engine, online_renderer))
     return serving(engine, strategy), engine, tokenizer
 
 
@@ -624,6 +626,7 @@ async def test_joint_schema_reads_every_question_at_once(joint_schema):
     assert tokenizer.decode(ids) == JOINT_SCHEMA_PROMPT
     assert prompt["cache_salt"] == "salt"
     assert params.task == "token_classify"
+    assert params.use_activation is True
     schema = params.extra_kwargs["joint_schema"]
     assert schema["question_types"] == [1, 0, 2]
     assert schema["option_counts"] == [3, 2, 3]
@@ -869,7 +872,7 @@ def d3(engine_and_renderer):
         )
 
     engine.encode.side_effect = encode
-    strategy = D3Strategy(ReadContext(engine, online_renderer, None, "auto", {}))
+    strategy = D3Strategy(ReadContext(engine, online_renderer))
     return serving(engine, strategy), engine, tokenizer
 
 
@@ -930,6 +933,34 @@ async def test_d3_takes_more_options_than_letters(d3):
 
 
 @pytest.mark.asyncio
+async def test_decisions_serving_unlabeled_choices_exceed_label_limit(d3):
+    """Exercise the serving layer directly with an unlabeled read strategy.
+
+    D3's classify task is not exposed at `/v1/decisions` by HTTP initialization.
+    This fixture bypasses that initialization to test the serving option limit.
+    """
+    serving, engine, tokenizer = d3
+    create = OpenAIServingDecisions(serving.models, serving.strategy).create_decisions
+    choices = [{"value": f"option {i}"} for i in range(40)]
+    response = await create(
+        DecisionRequest(
+            model=D3_REQUEST["model"],
+            input="",
+            questions=[{"type": "choice", "instructions": "x", "choices": choices}],
+        )
+    )
+    assert not isinstance(response, ErrorResponse), response
+    text = tokenizer.decode(engine.encode.call_args.args[0]["prompt_token_ids"])
+    # The decisions adapter names each option by its value's JSON text.
+    assert '\nZ: "option 25": \nAA: "option 26": \n' in text
+    assert '\nAN: "option 39": \n\n' in text
+    (answer,) = response.answers
+    assert isinstance(answer, ChoiceAnswer)
+    assert len(answer.probabilities) == 40
+    assert math.fsum(p.probability for p in answer.probabilities) == pytest.approx(1)
+
+
+@pytest.mark.asyncio
 async def test_d3_rejects_instructions(d3):
     serving, engine, _ = d3
     response = await serving.create_decision(
@@ -941,40 +972,59 @@ async def test_d3_rejects_instructions(d3):
 
 
 @pytest.mark.parametrize(
-    "type_name,criteria,ask",
+    "q,ask",
     [
         (
-            "choice",
-            {"billing": "Charges", "app_fault": None},
+            build_question(
+                "q", "choice", "Which?", {"billing": "Charges", "app_fault": None}, 26
+            ),
             (
                 "Which?\n\nOptions:\nA Charges\nB app fault\n\n"
                 "Reply with the option code only."
             ),
         ),
         (
-            "choice",
-            {"a": "Berlin", "b": "Paris"},
+            build_question("q", "choice", "Which?", {"a": "Berlin", "b": "Paris"}, 26),
             "Which?\n\nOptions:\na Berlin\nb Paris\n\nReply with the option code only.",
         ),
         (
-            "noul",
-            {"true": "asks to cancel", "false": "anything else"},
+            build_question(
+                "q",
+                "noul",
+                "Which?",
+                {"true": "asks to cancel", "false": "anything else"},
+                26,
+            ),
             (
                 "Which?\nYes: asks to cancel\nNo: anything else\n\n"
                 "Reply with yes or no only."
             ),
         ),
         (
-            "score",
-            ["low", "high"],
+            build_question("q", "score", "Which?", ["low", "high"], 26),
             "Which?\n\n0 low\n1 high\n\nReply with a single digit 0-1 only.",
+        ),
+        pytest.param(
+            make_read_question(
+                0,
+                ScoreQuestion(
+                    type="score",
+                    instructions="Which?",
+                    levels=[
+                        ScoreLevel(label="damage", description="cosmetic"),
+                        ScoreLevel(label="damage", description="unusable"),
+                    ],
+                ),
+            ),
+            "Which?\n\n0 damage - cosmetic\n1 damage - unusable\n\n"
+            "Reply with a single digit 0-1 only.",
+            id="decisions-score-descriptions",
         ),
     ],
 )
-def test_liquid_prompt_matches_the_checkpoint(type_name, criteria, ask):
+def test_liquid_prompt_matches_the_checkpoint(q, ask):
     # The wording of prompt.py in LiquidAI/d1-3B, which the model was trained on.
     strategy = object.__new__(LiquidStrategy)
-    q = build_question("q", type_name, "Which?", criteria, 26)
     assert strategy._content(strategy.render_state(None), q) == ask
     assert strategy._content("Hi.", q) == f"Hi.\n\n\nQUESTION:\n{ask}"
     state = strategy.render_state({"k": "é"})
@@ -1041,7 +1091,7 @@ def decision_server(engine_and_renderer):
             )
 
     engine = Engine()
-    strategy = NextTokenStrategy(ReadContext(engine, renderer, None, "auto", {}))
+    strategy = NextTokenStrategy(ReadContext(engine, renderer))
     models = OpenAIServingModels(
         engine, [BaseModelPath(name="test-model", model_path="test-model")]
     )
@@ -1102,7 +1152,7 @@ def test_systemone_enforces_request_template_trust(decision_server, template_kwa
     server = decision_server
     body = decision_body("systemone") | {"chat_template_kwargs": template_kwargs}
     untrusted = (
-        not server.renderer.trust_request_chat_template
+        not server.renderer.chat_template_config.trust_request_chat_template
         and (template_kwargs or {}).get("chat_template") is not None
     )
     # Retain the reply framing to exercise a usable template override.
@@ -1234,12 +1284,8 @@ def dgemma(dgemma_renderer):
         vllm_config.model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
-    strategy = DiffusionGemmaCanvasStrategy(
-        ReadContext(engine, online_renderer, None, "auto", {})
-    )
+    strategy = DiffusionGemmaCanvasStrategy(ReadContext(engine, online_renderer))
     assert strategy.joint_reads and strategy.served == 256
     return serving(engine, strategy), engine, strategy
 
