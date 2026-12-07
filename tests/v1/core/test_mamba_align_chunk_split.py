@@ -1006,3 +1006,316 @@ def test_mamba_prefill_split_declarative_matrix(
                 < blk.block_hash_num_tokens
                 <= (slot + 1) * spec.block_size
             )
+
+
+@pytest.mark.parametrize(
+    ("mamba_block_size", "cache_block_size", "dcp_world_size", "prompt_len", "budget"),
+    [
+        # Qwen3.8-Flash-Next + DFlash2 geometry (#68779): Mamba=1600, DFlash=64
+        (1600, 64, 1, 23000, 8192),
+        # Nemotron + DFlash geometry (#68779): Mamba=4544, DFlash=64
+        (4544, 64, 1, 20000, 8192),
+        # DCP=4 with smaller cache_config.block_size: align on Mamba block (512),
+        # not scheduler_block_size (2048) or cache_config.block_size (64).
+        (512, 64, 4, 3000, 1500),
+    ],
+)
+def test_mamba_align_split_uses_mamba_block_size_when_cache_block_size_is_smaller(
+    mamba_block_size: int,
+    cache_block_size: int,
+    dcp_world_size: int,
+    prompt_len: int,
+    budget: int,
+) -> None:
+    """When a drafter (e.g. DFlash sliding-window group = 64) pulls
+    `cache_config.block_size` below the Mamba block size, chunked prefill must
+    still split on `mamba_block_size` rather than `cache_config.block_size`."""
+    stub = SimpleNamespace(
+        block_size=mamba_block_size * dcp_world_size,
+        mamba_block_size=mamba_block_size,
+        cache_config=SimpleNamespace(
+            block_size=cache_block_size, mamba_block_size=mamba_block_size
+        ),
+        num_hash_lookahead_tokens=0,
+        max_num_scheduled_tokens=budget,
+        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        mamba_partial_cache_hit=False,
+        mamba_shared_prefix_checkpoint=False,
+        hash_block_size=mamba_block_size * dcp_world_size,
+        mamba_has_prefill_checkpoint_blocks=False,
+        mamba_prefill_checkpoint_alignment=None,
+    )
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=mamba_block_size)
+    chunk_ends: list[int] = []
+    while request.num_computed_tokens < prompt_len:
+        rem = prompt_len - request.num_computed_tokens
+        step = Scheduler._mamba_block_aligned_split(stub, request, min(rem, budget))
+        assert step > 0
+        request.num_computed_tokens += step
+        chunk_ends.append(request.num_computed_tokens)
+
+    # Every non-final chunk must land on a Mamba block boundary, and the
+    # penultimate chunk must land on the last Mamba block boundary.
+    assert all(end % mamba_block_size == 0 for end in chunk_ends[:-1]), (
+        f"chunk_ends={chunk_ends} not aligned to mamba_block_size={mamba_block_size}"
+    )
+    expected_last_cacheable = (prompt_len // mamba_block_size) * mamba_block_size
+    assert expected_last_cacheable in chunk_ends
+
+
+def test_scheduler_hybrid_mamba_smaller_cache_block_size_prefix_cache_hits(
+    _opt_model_config: ModelConfig,
+) -> None:
+    """End-to-end Scheduler regression for #68779: when `cache_config.block_size`
+    (64) is smaller than `MambaSpec.block_size` (1600), the first 23K prompt
+    must cache Mamba blocks at multiples of 1600 so a follow-up sharing that
+    prefix gets 22,400 cached tokens instead of 0."""
+    mamba_block = 1600
+    dflash_block = 64
+    prompt_len = 23000
+    budget = 8192
+    max_model_len = 32768
+    num_blocks = 1024
+
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=budget,
+        max_model_len=max_model_len,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=_opt_model_config.is_encoder_decoder,
+        watermark=0.0,
+        scheduler_reserve_full_isl=False,
+    )
+    cache_config = CacheConfig(
+        block_size=dflash_block,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+    )
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=_opt_model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=dflash_block,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=mamba_block,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=0,
+                    num_prefill_checkpoint_blocks=0,
+                ),
+            ),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=mamba_block,
+        hash_block_size=dflash_block,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+    assert scheduler.mamba_block_size == mamba_block
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(dflash_block, sha256, 0)
+    tokens = list(range(100, 100 + prompt_len + 200))
+
+    def _make_req(req_id: str, prompt_tokens: list[int], max_tokens: int) -> Request:
+        return Request(
+            request_id=req_id,
+            prompt_token_ids=prompt_tokens,
+            sampling_params=SamplingParams(ignore_eos=True, max_tokens=max_tokens),
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+
+    req1 = _make_req("req1", tokens[:prompt_len], max_tokens=2)
+    scheduler.add_request(req1)
+    chunk_ends: list[int] = []
+    for _ in range(16):
+        out = scheduler.schedule()
+        if (
+            req1.request_id in out.num_scheduled_tokens
+            and req1.num_computed_tokens <= prompt_len
+        ):
+            chunk_ends.append(req1.num_computed_tokens)
+        scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+        if req1.is_finished():
+            break
+    assert req1.is_finished()
+    # Every full prefill chunk lands on a Mamba block boundary (1600),
+    # including 22400 (14 * 1600), followed by the partial-tail stop at 22976.
+    assert chunk_ends == [8000, 16000, 22400, 22976, 23000]
+
+    # Verify the Mamba block at 22400 is actually cached in the block pool
+    # (before the fix, chunks landed at 8192/16384 and 22400 was never cached).
+    pool = scheduler.kv_cache_manager.block_pool
+    assert (
+        pool.get_cached_block(
+            req1.block_hashes[22400 // dflash_block - 1], [MAMBA_GROUP_ID]
+        )
+        is not None
+    )
+
+    req2 = _make_req("req2", tokens[: prompt_len + 200], max_tokens=2)
+    scheduler.add_request(req2)
+    out = scheduler.schedule()
+    assert out.scheduled_new_reqs[0].req_id == req2.request_id
+    assert out.scheduled_new_reqs[0].num_computed_tokens >= 22400
+
+
+def test_scheduler_hybrid_mamba_dense_retention_no_stale_state_poisoning(
+    _opt_model_config: ModelConfig,
+) -> None:
+    """Regression for #68779 failure mode 2: with dense Mamba retention
+    (`prefix_cache_retention_interval=None`) and a smaller drafter
+    `cache_config.block_size` (64), every cached Mamba slot must materialize
+    its state at the exact token position its prefix hash claims (no stale
+    state poisoned from a misaligned chunk boundary)."""
+    mamba_block = 4544
+    dflash_block = 64
+    prompt_len = 20000
+    budget = 8192
+    max_model_len = 32768
+    num_blocks = 1024
+
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=budget,
+        max_model_len=max_model_len,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=_opt_model_config.is_encoder_decoder,
+        watermark=0.0,
+        scheduler_reserve_full_isl=False,
+    )
+    cache_config = CacheConfig(
+        block_size=dflash_block,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+    )
+    cache_config.num_gpu_blocks = num_blocks
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=_opt_model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=dflash_block,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                MambaManager.layer_config(
+                    MambaSpec(
+                        block_size=mamba_block,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                    ),
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=0,
+                    num_prefill_checkpoint_blocks=0,
+                ),
+            ),
+        ],
+        prefix_cache_retention_interval=None,
+    )
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=mamba_block,
+        hash_block_size=dflash_block,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+    assert scheduler.mamba_block_size == mamba_block
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(dflash_block, sha256, 0)
+    tokens = list(range(500, 500 + prompt_len + 200))
+    req1 = Request(
+        request_id="req1",
+        prompt_token_ids=tokens[:prompt_len],
+        sampling_params=SamplingParams(ignore_eos=True, max_tokens=2),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(req1)
+
+    mamba_mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[
+        MAMBA_GROUP_ID
+    ]
+    # Track the exact token count materialized into each Mamba block slot at
+    # each prefill chunk end (mirroring the worker's SSM state write).
+    state_at: dict[int, int] = {}
+    chunk_ends: list[int] = []
+    for _ in range(16):
+        out = scheduler.schedule()
+        if (
+            req1.request_id in out.num_scheduled_tokens
+            and req1.num_computed_tokens <= prompt_len
+        ):
+            end = req1.num_computed_tokens
+            chunk_ends.append(end)
+            blocks = mamba_mgr.req_to_blocks[req1.request_id]
+            slot = (end - 1) // mamba_block
+            state_at[blocks[slot].block_id] = end
+        scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+        if req1.is_finished():
+            break
+    assert req1.is_finished()
+    assert all(end % mamba_block == 0 for end in chunk_ends[:-2])
+
+    # Every published Mamba block hash must match the actual materialized state.
+    pool = scheduler.kv_cache_manager.block_pool
+    for pos in range(mamba_block, prompt_len, mamba_block):
+        cached = pool.get_cached_block(
+            req1.block_hashes[pos // dflash_block - 1], [MAMBA_GROUP_ID]
+        )
+        assert cached is not None, f"expected Mamba block cached at {pos}"
+        (blk,) = cached
+        assert state_at.get(blk.block_id) == pos, (
+            f"Mamba slot {blk.block_id} hashed at {pos} holds "
+            f"state@{state_at.get(blk.block_id)}"
+        )
+
+    req2 = Request(
+        request_id="req2",
+        prompt_token_ids=tokens[: prompt_len + 200],
+        sampling_params=SamplingParams(ignore_eos=True, max_tokens=2),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(req2)
+    out = scheduler.schedule()
+    assert out.scheduled_new_reqs[0].num_computed_tokens >= 4 * mamba_block
