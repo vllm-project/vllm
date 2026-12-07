@@ -337,7 +337,6 @@ pub(super) struct CompletionStreamChoice {
     pub stop_reason: Option<Value>,
     pub token_ids: Option<Vec<u32>>,
     /// Activation monitor scores of this chunk's tokens, when requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub activation_scores: Option<Vec<Vec<f32>>>,
     pub prompt_token_ids: Option<Vec<u32>>,
     /// Set on the final chunk only; covers the whole output.
