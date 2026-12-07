@@ -3,11 +3,11 @@
 
 import glob
 import tempfile
+from datetime import timedelta
 
 import huggingface_hub.constants
 import pytest
 import torch
-from fastsafetensors import parallel_loader
 
 from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
@@ -18,11 +18,8 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.platforms import current_platform
 
 
-@pytest.mark.parametrize("early_close", [False, True])
-def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
-    events = []
-    loaders = []
-    loader_group = object()
+def _patch_parallel_loader(monkeypatch, loaders, events, close_error=False):
+    parallel_loader = pytest.importorskip("fastsafetensors.parallel_loader")
 
     class FakeParallelLoader:
         def __init__(self, pg, hf_weights_files, **kwargs):
@@ -36,16 +33,38 @@ def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
 
         def close(self):
             events.append("close")
+            if close_error:
+                raise RuntimeError("close failed")
 
     monkeypatch.setattr(parallel_loader, "ParallelLoader", FakeParallelLoader)
 
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
-    monkeypatch.setattr(weight_utils, "in_single_pp_stage", lambda: False)
+
+def _patch_common_loader_state(monkeypatch, distributed, world_size, single_pp_stage):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: distributed)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    monkeypatch.setattr(weight_utils, "in_single_pp_stage", lambda: single_pp_stage)
     monkeypatch.setattr(current_platform, "current_device", lambda: 0)
 
-    def new_group(ranks):
+
+@pytest.mark.parametrize("early_close", [False, True])
+def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
+    events = []
+    loaders = []
+    loader_group = object()
+    configured_timeout = timedelta(seconds=17)
+    _patch_parallel_loader(monkeypatch, loaders, events)
+    _patch_common_loader_state(monkeypatch, True, 2, False)
+    monkeypatch.setattr(
+        weight_utils,
+        "get_distributed_timeout_or_none",
+        lambda: configured_timeout,
+        raising=False,
+    )
+
+    def new_group(ranks, timeout, group_desc):
         assert ranks == [0, 1]
+        assert timeout is configured_timeout
+        assert group_desc == "fastsafetensors_load"
         events.append("create")
         return loader_group
 
@@ -79,12 +98,90 @@ def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
     assert events == ["create", "close", "destroy"]
 
 
+def test_fastsafetensors_destroys_group_when_close_raises(monkeypatch):
+    events = []
+    loaders = []
+    loader_group = object()
+    _patch_parallel_loader(monkeypatch, loaders, events, close_error=True)
+    _patch_common_loader_state(monkeypatch, True, 2, False)
+    monkeypatch.setattr(
+        weight_utils,
+        "get_distributed_timeout_or_none",
+        lambda: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "new_group",
+        lambda **kwargs: events.append("create") or loader_group,
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "destroy_process_group",
+        lambda group: events.append("destroy"),
+    )
+
+    weights = fastsafetensors_weights_iterator(["model.safetensors"], False)
+    with pytest.raises(RuntimeError, match="close failed"):
+        list(weights)
+
+    assert loaders[0].pg is loader_group
+    assert events == ["create", "close", "destroy"]
+
+
+def test_fastsafetensors_single_rank_uses_world_group(monkeypatch):
+    events = []
+    loaders = []
+    _patch_parallel_loader(monkeypatch, loaders, events)
+    _patch_common_loader_state(monkeypatch, True, 1, False)
+
+    def unexpected_group_operation(*args, **kwargs):
+        raise AssertionError("single-rank loading must keep WORLD")
+
+    monkeypatch.setattr(torch.distributed, "new_group", unexpected_group_operation)
+    monkeypatch.setattr(
+        torch.distributed, "destroy_process_group", unexpected_group_operation
+    )
+
+    weights = fastsafetensors_weights_iterator(["model.safetensors"], False)
+    assert [(name, tensor.item()) for name, tensor in weights] == [("weight-0", 0)]
+    assert loaders[0].pg is torch.distributed.group.WORLD
+    assert events == ["close"]
+
+
+@pytest.mark.parametrize(
+    ("distributed", "single_pp_stage"), [(False, False), (True, True)]
+)
+def test_fastsafetensors_uses_single_group_without_world_broadcast(
+    monkeypatch, distributed, single_pp_stage
+):
+    events = []
+    loaders = []
+    _patch_parallel_loader(monkeypatch, loaders, events)
+    _patch_common_loader_state(monkeypatch, distributed, 2, single_pp_stage)
+
+    def unexpected_group_operation(*args, **kwargs):
+        raise AssertionError("non-broadcast loading must not create or destroy groups")
+
+    monkeypatch.setattr(torch.distributed, "new_group", unexpected_group_operation)
+    monkeypatch.setattr(
+        torch.distributed, "destroy_process_group", unexpected_group_operation
+    )
+
+    weights = fastsafetensors_weights_iterator(["model.safetensors"], False)
+    assert [(name, tensor.item()) for name, tensor in weights] == [("weight-0", 0)]
+    fastsafetensors = pytest.importorskip("fastsafetensors")
+    assert isinstance(loaders[0].pg, fastsafetensors.SingleGroup)
+    assert events == ["close"]
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="fastsafetensors requires NVIDIA/AMD GPUs",
 )
 @pytest.mark.parametrize("queue_size", [0, 1])
 def test_fastsafetensors_model_loader(monkeypatch, queue_size):
+    pytest.importorskip("fastsafetensors")
     monkeypatch.setenv("VLLM_FASTSAFETENSORS_QUEUE_SIZE", str(queue_size))
     with tempfile.TemporaryDirectory() as tmpdir:
         huggingface_hub.constants.HF_HUB_OFFLINE = False

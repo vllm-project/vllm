@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +44,7 @@ from vllm.distributed import (
     in_single_pp_stage,
     model_parallel_is_initialized,
 )
+from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import (
     QuantizationConfig,
@@ -1279,6 +1280,30 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+@contextmanager
+def _fastsafetensors_process_group(
+    distributed: bool, world_size: int
+) -> Generator[Any, None, None]:
+    # Other pipeline stages do not load a model built as a single stage, so
+    # collectives that include their ranks would hang.
+    if not distributed or in_single_pp_stage():
+        yield SingleGroup()
+        return
+    if world_size == 1:
+        yield torch.distributed.group.WORLD
+        return
+
+    pg = torch.distributed.new_group(
+        ranks=list(range(world_size)),
+        timeout=get_distributed_timeout_or_none(),
+        group_desc="fastsafetensors_load",
+    )
+    try:
+        yield pg
+    finally:
+        torch.distributed.destroy_process_group(pg)
+
+
 def fastsafetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1294,18 +1319,6 @@ def fastsafetensors_weights_iterator(
 
     distributed = torch.distributed.is_initialized()
     world_size = torch.distributed.get_world_size() if distributed else 1
-    # Other pipeline stages do not load a model built as a single stage, so
-    # collectives that include their ranks would hang.
-    use_world_group = distributed and not in_single_pp_stage()
-    # Own multi-rank groups so their NCCL buffers can be released after loading.
-    temporary_pg = use_world_group and world_size > 1
-    if temporary_pg:
-        pg = torch.distributed.new_group(ranks=list(range(world_size)))
-    elif use_world_group:
-        pg = torch.distributed.group.WORLD
-    else:
-        pg = SingleGroup()
-
     device = torch.device(f"cuda:{current_platform.current_device()}")
     hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
 
@@ -1334,6 +1347,10 @@ def fastsafetensors_weights_iterator(
     # tensor -- restarting mid-stream would reload earlier shards.
     pl = None
     yielded = False
+    group_stack = ExitStack()
+    pg = group_stack.enter_context(
+        _fastsafetensors_process_group(distributed, world_size)
+    )
     try:
         try:
             pl = _make_loader(nogds)
@@ -1353,10 +1370,11 @@ def fastsafetensors_weights_iterator(
             pl = _make_loader(nogds=True)
             yield from pl.iterate_weights()
     finally:
-        if pl is not None:
-            pl.close()
-        if temporary_pg:
-            torch.distributed.destroy_process_group(pg)
+        try:
+            if pl is not None:
+                pl.close()
+        finally:
+            group_stack.close()
 
 
 _ENGRAM_WEIGHT_RE = re.compile(
