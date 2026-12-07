@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The SoloSpec adapter and the linear layers of the draft model that apply it.
 
-The draft model calls the target's linear layers and adds the adapter's
-low-rank product itself, so the target's modules, forward and graphs stay
-unchanged.
+The draft model runs the target's own modules and their forward. A module with
+adapted linear layers runs as a shallow copy (`with_lora`) in which these
+layers add the adapter's low-rank product to their output, so the target's
+modules and graphs stay unchanged.
 """
 
+import copy
 from collections.abc import Collection
 from itertools import accumulate
 from typing import NamedTuple
@@ -132,15 +134,39 @@ class LoRALinear(nn.Module):
             (ranks[i], ranks[i + 1], f.offset) for i, f in enumerate(factors)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """The layer's output with the adapter's update added in place."""
-        output, _ = self.linear(x)
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The layer's output with the adapter's update added in place, and the
+        layer's output bias, as vLLM's linear layers return them."""
+        output, bias = self.linear(x)
         if self.lora_a is None:
-            return output
+            return output, bias
         projected = F.linear(x, self.lora_a)
         for i, (start, end, offset) in enumerate(self.parts):
             lora_b = getattr(self, f"lora_b_{i}")
             output[:, offset : offset + lora_b.shape[0]].addmm_(
                 projected[:, start:end], lora_b.t()
             )
-        return output
+        return output, bias
+
+
+def with_lora(
+    module: nn.Module, name: str, factors: dict[str, list[LoRAFactors]]
+) -> nn.Module:
+    """`module`, named `name` in the model, with the adapter's update on its
+    adapted linear layers (`factors`, as in `SoloSpecLoRA`). A module without
+    adapted layers comes back as it is. Otherwise the result is a shallow copy
+    of the module, with its own forward and the module's parameters, buffers
+    and attributes, whose submodules are treated the same way. The module
+    stays unchanged."""
+    if name in factors:
+        return LoRALinear(module, factors[name])
+    if not any(key.startswith(f"{name}.") for key in factors):
+        return module
+    adapted = copy.copy(module)
+    adapted._modules = {
+        child_name: None
+        if child is None
+        else with_lora(child, f"{name}.{child_name}", factors)
+        for child_name, child in module._modules.items()
+    }
+    return adapted

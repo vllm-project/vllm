@@ -134,8 +134,9 @@ def test_adapter_maps_onto_the_target_layers(target, tmp_path):
     """q, k and v update their slices of qkv_proj, the other modules their own
     layer, with B scaled by alpha / r, also with an alpha of its own (the
     pattern names the module as the adapter does). The draft model keeps the
-    factors of its layers as buffers outside its state dict; a MoE layer runs
-    as it is."""
+    factors of its layers as buffers outside its state dict. An adapted layer
+    is a copy of the target's layer with the target's other modules; the
+    target stays unchanged, and a MoE layer runs as it is."""
     in_proj = "backbone.layers.0.mixer.in_proj"
     factors = _write_adapter(
         tmp_path, _hf_sizes(target.config, "backbone"), alpha_pattern={in_proj: 64}
@@ -171,22 +172,26 @@ def test_adapter_maps_onto_the_target_layers(target, tmp_path):
     draft = NemotronHDraftModel(target, lora, kept_layers(3, []))
     layers = target.model.layers
     assert draft.layers[2] is layers[2]
-    assert draft.layers[0].in_proj.linear is layers[0].mixer.in_proj
-    assert draft.layers[1].attn is layers[1].mixer.attn
+    assert draft.layers[0] is not layers[0]
+    assert draft.layers[0].norm is layers[0].norm
+    assert draft.layers[0].mixer.conv1d is layers[0].mixer.conv1d
+    assert draft.layers[0].mixer.in_proj.linear is layers[0].mixer.in_proj
+    assert draft.layers[1].mixer.attn is layers[1].mixer.attn
+    assert not any(isinstance(m, LoRALinear) for m in target.modules())
     lora_buffers = {
         name: buffer for name, buffer in draft.named_buffers() if "lora" in name
     }
     assert lora_buffers.keys() == {
-        "layers.0.in_proj.lora_a",
-        "layers.0.in_proj.lora_b_0",
-        "layers.0.out_proj.lora_a",
-        "layers.0.out_proj.lora_b_0",
-        "layers.1.qkv_proj.lora_a",
-        "layers.1.qkv_proj.lora_b_0",
-        "layers.1.qkv_proj.lora_b_1",
-        "layers.1.qkv_proj.lora_b_2",
-        "layers.1.o_proj.lora_a",
-        "layers.1.o_proj.lora_b_0",
+        "layers.0.mixer.in_proj.lora_a",
+        "layers.0.mixer.in_proj.lora_b_0",
+        "layers.0.mixer.out_proj.lora_a",
+        "layers.0.mixer.out_proj.lora_b_0",
+        "layers.1.mixer.qkv_proj.lora_a",
+        "layers.1.mixer.qkv_proj.lora_b_0",
+        "layers.1.mixer.qkv_proj.lora_b_1",
+        "layers.1.mixer.qkv_proj.lora_b_2",
+        "layers.1.mixer.o_proj.lora_a",
+        "layers.1.mixer.o_proj.lora_b_0",
     }
     assert all(buffer.is_cuda for buffer in lora_buffers.values())
     assert not any("lora" in name for name in draft.state_dict())
@@ -282,7 +287,7 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
 
     x = torch.randn(48, layer.input_size_per_partition, device="cuda").bfloat16()
     load(merged=False)
-    adapted = LoRALinear(layer, lora.factors[layer_name])(x)
+    adapted, _ = LoRALinear(layer, lora.factors[layer_name])(x)
     load(merged=True)
     merged = x.float() @ layer.weight.float().T
     # BF16 rounds the layer's product, the adapter's two products and their
@@ -323,7 +328,7 @@ def test_adapted_fp8_layer_keeps_its_own_product(vllm_config):
 
     x = torch.randn(48, inner, device="cuda").bfloat16()
     own = layer(x)[0]
-    adapted = LoRALinear(layer, [factors])(x)
+    adapted, _ = LoRALinear(layer, [factors])(x)
     assert layer.weight.dtype == torch.float8_e4m3fn
     update = x.float() @ factors.lora_a.float().T @ factors.lora_b.float().T
     torch.testing.assert_close(
