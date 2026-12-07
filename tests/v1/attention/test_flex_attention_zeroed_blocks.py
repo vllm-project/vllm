@@ -24,8 +24,10 @@ PROMPTS = [
     "Q: What is 17 * 23?\nA:",
     "Once upon a time, in a small village by the sea,",
     "List three primary colors and explain each in one line:\n1.",
-    "Translate to German: 'The weather is nice today and I would like to go "
-    "for a walk.'",
+    (
+        "Translate to German: 'The weather is nice today and I would like to go "
+        "for a walk.'"
+    ),
     "The quick brown fox jumps over the lazy dog. " * 3,
 ]
 # NaN in both float16 and bfloat16.
