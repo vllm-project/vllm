@@ -742,6 +742,7 @@ steps:
   - tests/models/test_deepseek_dspark_packed_mapping.py
   - tests/models/test_dspark_mla.py
   - tests/models/transformers/test_layer_registry.py
+  - tests/models/test_cohere2_moe.py
   - tests/models/test_cohere2_moe_parallel_block.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
@@ -774,6 +775,7 @@ steps:
       tests/models/test_gemma4_slot.py
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
+      tests/models/test_cohere2_moe.py
       tests/models/test_cohere2_moe_parallel_block.py
       tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
