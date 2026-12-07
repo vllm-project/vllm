@@ -97,6 +97,7 @@ def test_invocations_routes_structured_decisions():
     catches a regression if that registration is dropped: the body would then
     match no request type and never reach the handler.
     """
+    received: list = []
 
     class _Decision:
         def model_dump(self):
@@ -104,6 +105,7 @@ def test_invocations_routes_structured_decisions():
 
     class _Handler:
         async def create_decision(self, request, raw_request):
+            received.append(request.state)
             return _Decision()
 
     app = FastAPI()
@@ -126,5 +128,9 @@ def test_invocations_routes_structured_decisions():
         },
     )
 
+    # The decisions handler ran, meaning the body routed there (not to a
+    # generate/pooling type). Asserting the handler was reached, rather than the
+    # response body, keeps this robust to how the SageMaker wrapper serializes
+    # the result.
     assert response.status_code == 200, response.text
-    assert response.json()["object"] == "structured_decision"
+    assert received == ["The package arrived broken."]
