@@ -9,6 +9,7 @@ Tests cover:
 """
 
 import math
+import os
 
 import multiprocess as mp
 import pytest
@@ -615,7 +616,7 @@ def _distributed_chunked_a2a_worker(env: dict[str, str]) -> None:
         from vllm.v1.attention.ops import dcp
 
         rank, world_size = dist.get_rank(), dist.get_world_size()
-        B, h_per_rank, D = 101, 2, 32
+        B, h_per_rank, D = 1501, 2, 128
         device = f"cuda:{local_rank}"
         generator = torch.Generator(device=device)
         generator.manual_seed(1234 + rank)
@@ -630,9 +631,10 @@ def _distributed_chunked_a2a_worker(env: dict[str, str]) -> None:
         cp_attn_lse = torch.randn(
             world_size * h_per_rank, B, device=device, generator=generator
         ).t()
-        # Empty shards change within a chunk; rows from 98 on are padding.
+        # At 1 MiB a chunk is 496 rows. Requests and the padding from row 1490
+        # on cross chunk boundaries, and empty shards change within a chunk.
         query_start_loc = torch.tensor(
-            [0, 7, 40, 41, 90, 98], dtype=torch.int32, device=device
+            [0, 7, 490, 500, 1200, 1490], dtype=torch.int32, device=device
         )
         seq_lens = torch.tensor(
             [3, 0, 9, 5 * (rank % 2), 2], dtype=torch.int32, device=device
@@ -649,10 +651,14 @@ def _distributed_chunked_a2a_worker(env: dict[str, str]) -> None:
                 query_start_loc=query_start_loc,
             )
 
+        def chunk_rows(chunk_mb: str) -> int:
+            os.environ["VLLM_DCP_A2A_CHUNK_MB"] = chunk_mb
+            dcp._dcp_a2a_chunk_rows.cache_clear()
+            return dcp._dcp_a2a_chunk_rows(world_size, h_per_rank, D + 2, 2)
+
+        assert chunk_rows("0") == 0
         expected = (*reduce(True), reduce(False))
-        row_bytes = world_size * h_per_rank * (D + 2) * cp_attn_out.element_size()
-        dcp.DCP_A2A_CHUNK_BYTES = 16 * row_bytes
-        assert 2 * dcp._dcp_a2a_chunk_rows(world_size, h_per_rank, D + 2, 2) < B
+        assert chunk_rows("1") == 496
         actual = (*reduce(True), reduce(False))
         for a, e in zip(actual, expected):
             torch.testing.assert_close(a, e, rtol=0, atol=0, equal_nan=True)

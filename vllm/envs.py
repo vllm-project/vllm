@@ -217,6 +217,7 @@ if TYPE_CHECKING:
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
+    VLLM_DCP_A2A_CHUNK_MB: int = 256
     VLLM_DEEP_GEMM_WARMUP: Literal[
         "skip",
         "full",
@@ -2603,6 +2604,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
     ),
+    # Send buffer size in MiB of one chunk of the eager DCP a2a LSE combine.
+    # Batches larger than two chunks are streamed through two fixed-size buffer
+    # pairs. 0 disables chunking.
+    "VLLM_DCP_A2A_CHUNK_MB": lambda: int(os.getenv("VLLM_DCP_A2A_CHUNK_MB", "256")),
     # Whether to enable dual cuda streams for LoRA computation
     # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
     # overlap the base layer compute with the LoRA fast path).

@@ -999,7 +999,7 @@ def dcp_a2a_lse_reduce(
     chunk_rows = _dcp_a2a_chunk_rows(
         world_size, H_per_rank, D + lse_pack_dim, cp_attn_out.element_size()
     )
-    if 2 * chunk_rows < B:
+    if 0 < 2 * chunk_rows < B and not torch.cuda.is_current_stream_capturing():
         return _dcp_a2a_lse_reduce_chunked(
             cp_attn_out,
             cp_attn_lse,
@@ -1044,19 +1044,24 @@ def dcp_a2a_lse_reduce(
     )
 
 
-# Byte size of one chunk's send buffer. Batches larger than two chunks are
-# combined through two fixed-size buffer pairs, so the transient no longer grows
-# with the batch; smaller ones need no more memory unchunked.
-DCP_A2A_CHUNK_BYTES = 256 << 20
-
-
+@functools.cache
 def _dcp_a2a_chunk_rows(
     world_size: int, h_per_rank: int, packed_dim: int, element_size: int
 ) -> int:
-    """Rows per chunk, a multiple of 16 so every chunk's slices keep the pointer
-    alignment of the kernels warm_up_dcp_fallback compiles."""
+    """Rows per chunk of VLLM_DCP_A2A_CHUNK_MB of send buffer, or 0 if chunking
+    is disabled.
+
+    Batches larger than two chunks are combined through two fixed-size buffer
+    pairs, so the transient no longer grows with the batch; smaller ones need
+    no more memory unchunked. Chunks are a multiple of 16 rows so every chunk's
+    slices keep the pointer alignment of the kernels warm_up_dcp_fallback
+    compiles. CUDA graph capture always takes the unchunked path.
+    """
+    chunk_bytes = envs.VLLM_DCP_A2A_CHUNK_MB << 20
+    if chunk_bytes <= 0:
+        return 0
     row_bytes = world_size * h_per_rank * packed_dim * element_size
-    return max(16, DCP_A2A_CHUNK_BYTES // row_bytes // 16 * 16)
+    return max(16, chunk_bytes // row_bytes // 16 * 16)
 
 
 def _dcp_a2a_lse_reduce_chunked(
