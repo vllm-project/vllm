@@ -45,8 +45,6 @@ VIEW_OPS = frozenset(
     }
 )
 
-_REPEATS = frozenset({torch.Tensor.repeat_interleave, torch.repeat_interleave})
-
 # Calls that need the tensor's values on the host.
 _VALUE_READS = frozenset(
     {
@@ -81,9 +79,7 @@ class TraceTensor(torch.Tensor):
     shape: its offset and strides say which checkpoint element each element of
     this tensor is. It is `None` (and `_lost` says why) once this tensor
     is no longer a view of the checkpoint tensor. `_sink` is the bake that
-    owns the trace. After `repeat_interleave(r, d)`, `_geom` views a virtual
-    contiguous tensor of the repeated shape and `_rep` is (the geometry
-    before the repeat, d, r).
+    owns the trace.
     """
 
     # Declared at class scope so mypy can infer attribute types on instances
@@ -151,8 +147,10 @@ class TraceTensor(torch.Tensor):
         if isinstance(self_, cls):
             if func in VIEW_OPS:
                 return self_._view(func, args[1:], kwargs)
-            if func in _REPEATS and self_._repeatable(args[1:], kwargs):
-                return self_._repeat(*args[1:], **kwargs)
+            if func is torch.Tensor.repeat_interleave:
+                out = self_._repeat(*args[1:], **kwargs)
+                if out is not None:
+                    return out
             if func is torch.Tensor.to and self_._is_noop_to(args[1:], kwargs):
                 return self_
             if func in _VALUE_READS:
@@ -173,23 +171,22 @@ class TraceTensor(torch.Tensor):
             return False
         return dtype is None or dtype == self.dtype
 
-    def _repeatable(self, args: tuple, kwargs: dict) -> bool:
-        """`repeat_interleave(int, int)` of a view not repeated before; any
-        other goes to dispatch."""
-        if self._geom is None or self._rep is not None:
-            return False
-        names = ("repeats", "dim")
-        if len(args) > 2 or set(kwargs) - set(names[len(args) :]):
-            return False
-        repeats, dim = (*args, *(kwargs.get(n) for n in names[len(args) :]))
-        if type(repeats) is not int or type(dim) is not int:
-            return False
-        return repeats >= 0 and -self.dim() <= dim < self.dim()
-
-    def _repeat(self, repeats: int, dim: int) -> "TraceTensor":
-        """Each element `repeats` times along `dim`, as a view of a virtual
-        tensor that `_rep` maps back to this one."""
-        assert self._geom is not None
+    def _repeat(
+        self, repeats: Any = None, dim: Any = None, *rest: Any, **kwargs: Any
+    ) -> "TraceTensor | None":
+        """`repeat_interleave(int, int)` as a view of a virtual repeated tensor
+        that `_rep` maps back to this one; `None` (dispatch) for any other."""
+        if (
+            rest
+            or kwargs
+            or self._geom is None
+            or self._rep is not None
+            or type(repeats) is not int
+            or type(dim) is not int
+            or repeats < 0
+            or not -self.dim() <= dim < self.dim()
+        ):
+            return None
         if repeats == 1:
             return self
         dim = dim % self.dim()

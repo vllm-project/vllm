@@ -298,14 +298,13 @@ def _writes(
             raise Fallback("copy_ with a reshape that is not a view") from None
     dims = list(zip(copy.shape, geom.stride(), copy.stride))
     if src._rep is None:
-        parts = [box_and_region(shape, geom.storage_offset(), dims)]
-        return [
-            Write(box, target.module, target.tensor, Region(rel // size, *dst), cast)
-            for box, *dst in parts
-        ]
+        box, *dst = box_and_region(shape, geom.storage_offset(), dims)
+        parts = [(box, 0, *dst)]
+    else:
+        parts = _unrepeat(src._rep, shape, geom.storage_offset(), dims)
     return [
         Write(box, target.module, target.tensor, Region(rel // size + at, *dst), cast)
-        for box, at, *dst in _unrepeat(src._rep, shape, geom.storage_offset(), dims)
+        for box, at, *dst in parts
     ]
 
 
@@ -315,10 +314,8 @@ def _unrepeat(
     offset: int,
     dims: list[tuple[int, int, int]],
 ) -> list[tuple[Box, int, tuple[int, ...], tuple[int, ...]]]:
-    """(box, destination offset, shape, strides) of a copy from a view of
-    `repeat_interleave(r, d)` of `inner` (`rep`) at `offset` with `dims`:
-    one per residue mod r of the copied range of dim d, so each reads every
-    element of its box once."""
+    """(box, destination offset, shape, strides) per residue mod r of a copy
+    from a `repeat_interleave`."""
     inner, d, r = rep
     virtual = list(inner.shape)
     virtual[d] *= r
