@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable
+from collections import defaultdict
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
@@ -89,6 +91,7 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+    _loaded_experts: dict[str, set[int]] | None = None
 
     def __init__(
         self,
@@ -1027,9 +1030,45 @@ class RoutedExperts(PluggableLayer):
                 expert_data=expert_data,
                 tp_rank=self.moe_config.tp_rank,
             )
+            if self._loaded_experts is not None:
+                slots = self._loaded_experts[shard_id]
+                if full_load:
+                    slots.update(range(loaded_weight.shape[0]))
+                else:
+                    slots.add(expert_id)
             return True if return_success else None
 
         return False if return_success else None
+
+    @contextmanager
+    def track_expert_shards(self) -> Generator[None]:
+        """Record local slots filled by each projection for one checkpoint load."""
+        if isinstance(self.quant_method, UnquantizedFusedMoEMethod):
+            self._loaded_experts = defaultdict(set)
+        try:
+            yield
+        finally:
+            self._loaded_experts = None
+
+    def missing_expert_shards(
+        self, prefix: str, loaded_weights: set[str]
+    ) -> Iterable[str]:
+        loaded = self._loaded_experts
+        if loaded is None:
+            return
+        w13 = ("w1", "w3") if self.moe_config.is_act_and_mul else ("w1",)
+        for name, shards in (("w13_weight", w13), ("w2_weight", ("w2",))):
+            full_name = f"{prefix}.{name}" if prefix else name
+            # Some models copy a whole packed parameter without calling weight_loader.
+            if full_name in loaded_weights and loaded.keys().isdisjoint(shards):
+                continue
+            for shard in shards:
+                slots = loaded.get(shard, ())
+                if len(slots) == self.local_num_experts:
+                    continue
+                for expert in range(self.local_num_experts):
+                    if expert not in slots:
+                        yield f"{full_name}.local_expert_{expert}.{shard}"
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
