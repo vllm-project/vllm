@@ -49,7 +49,7 @@ except (ImportError, AttributeError):  # pragma: no cover - optional FlashInfer 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import ignore_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -58,7 +58,9 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear.mmrs import MMRSFactory, MMRSKernel
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
@@ -1075,8 +1077,8 @@ class MuseSparkAttention(nn.Module):
         super().__init__()
         self.layer_idx = extract_layer_index(prefix)
         self.hidden_size = config.hidden_size
-        self.is_draft = is_draft = isinstance(config, MuseSparkDSparkConfig)
-        if self.is_draft:
+        is_draft = isinstance(config, MuseSparkDSparkConfig)
+        if is_draft:
             self.use_rope = config.use_rope
             self.count_backward_layer_id = self.layer_idx
             if config.every_n_layers_nope is not None:
@@ -1197,15 +1199,22 @@ class MuseSparkAttention(nn.Module):
             output_size=self.hidden_size,
             bias=False,
             quant_config=quant_config,
-            # Sequence-parallel output: the layer owns the reduce-scatter,
-            # fused through the bound MMRS kernel when it accepts the
-            # forward; the replicated small-batch path all-reduces instead.
+            # Sequence-parallel output: the projection returns its partial
+            # output; _project_output reduce-scatters it, fused through the
+            # model-side MMRS kernel when the kernel accepts the forward.
             reduce_results=not is_sequence_parallel_output,
-            fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.o_proj",
         )
         self.is_sequence_parallel_output = is_sequence_parallel_output
         self.sp_min_tokens = sp_min_tokens
+        # The MMRS kernel is held model-side, not bound into the layer; the
+        # standard factory selects it (MuseSparkMMRSKernel registered for
+        # muse_spark_text shares one GEMM-RS workspace across these layers).
+        self.mmrs_kernel: MMRSKernel | None = None
+        if fused_gemm_comms and self.o_proj.tp_size > 1:
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None:
+                self.mmrs_kernel = MMRSFactory.create(self.o_proj, vllm_config)
 
         # get_rope caches by key, so target layers share one fp32 table.
         self.rotary_emb: RotaryEmbedding | None = None
@@ -1426,13 +1435,14 @@ class MuseSparkAttention(nn.Module):
             self.is_sequence_parallel_output, attn_output.shape[0], self.sp_min_tokens
         )
         if sp_active:
+            kernel = self.mmrs_kernel
+            if kernel is not None and kernel.should_run(
+                attn_output, get_forward_context()
+            ):
+                return kernel(attn_output, self.o_proj)
             output, _ = self.o_proj(attn_output)
-            # Draft layers did not opt into fused comms, so their o_proj
-            # returns the partial output; reduce-scatter it explicitly. The
-            # opted-in layers already reduce-scattered inside the layer
-            # (fused through the bound kernel, explicit otherwise).
-            if self.is_draft:
-                output = sp_reduce_scatter(output)
+            # o_proj is unfused; reduce-scatter its partial output explicitly.
+            output = sp_reduce_scatter(output)
             return output
         # Below the SP token threshold the batch stays replicated, so the
         # projection all-reduces instead of reduce-scattering.
