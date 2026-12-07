@@ -885,10 +885,7 @@ def test_mxfp4_marlin_moe_runs_w4a4_as_w4a16_unless_strict(monkeypatch, strict):
     monkeypatch.setattr(
         MarlinExperts, "_supports_current_device", staticmethod(lambda: True)
     )
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
-    monkeypatch.setattr(
-        mxfp4_oracle, "_user_moe_activation_override_is_set", lambda: False
-    )
+    monkeypatch.setattr(mxfp4_oracle, "moe_activation_override", lambda: (None, False))
     config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
     config.moe_backend = "marlin"
 
@@ -964,9 +961,9 @@ def test_wna16_dispatches_on_moe_activation(
     VLLM_STRICT_QUANT_SCHEME forbids it."""
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     moe_args = None if activation is None else QuantSpec(activation=activation)
+    # The shared resolver reads the current vLLM config lazily from `vllm.config`.
     monkeypatch.setattr(
-        int_wna16_oracle,
-        "get_current_vllm_config_or_none",
+        "vllm.config.get_current_vllm_config_or_none",
         lambda: SimpleNamespace(
             model_config=SimpleNamespace(
                 quantization_config=QuantizationConfigArgs(moe=moe_args)

@@ -9,6 +9,7 @@ from dataclasses import field
 from typing import Annotated, Any, cast
 
 import regex as re
+import torch
 from pydantic import (
     Field,
     GetPydanticSchema,
@@ -428,10 +429,31 @@ _layer_target_spec: ContextVar[QuantSpec | None] = ContextVar(
 )
 
 
+# The `targets` spec of a pre-quantized layer, carried on the layer itself so
+# that the weight-loading paths can re-enter the scope around
+# `process_weights_after_loading` and `get_fused_moe_quant_config`.
+_LAYER_TARGET_SPEC_ATTR = "_quantization_target_spec"
+
+
+def set_layer_target_spec(layer: Any, spec: "QuantSpec | None") -> None:
+    """Record the `targets` spec `layer` was resolved with."""
+    if spec is not None:
+        setattr(layer, _LAYER_TARGET_SPEC_ATTR, spec)
+
+
 @contextmanager
-def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
-    """Apply a layer's `targets` spec to `user_activation_override`."""
-    token = _layer_target_spec.set(spec)
+def layer_target_spec_scope(
+    target: "QuantSpec | torch.nn.Module | None",
+) -> Generator[None]:
+    """Apply a layer's `targets` spec to `user_activation_override`.
+
+    Takes the spec itself, or a layer resolved with one. The latter lets the
+    weight-loading paths re-enter the scope: a checkpoint method picks its
+    kernels again while it processes weights, after the method was built.
+    """
+    if isinstance(target, torch.nn.Module):
+        target = getattr(target, _LAYER_TARGET_SPEC_ATTR, None)
+    token = _layer_target_spec.set(target)
     try:
         yield
     finally:

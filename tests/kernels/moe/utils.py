@@ -39,11 +39,43 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     ref_nvfp4_quant,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
+    kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
+    kInt8DynamicTokenSym,
+    kInt8StaticChannelSym,
+)
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import per_block_cast_to_fp8
 from vllm.utils.math_utils import round_up
 
 DEVICE = current_platform.device_type
+
+
+def _quant_keys(
+    quant_dtype: torch.dtype | None,
+    per_act_token_quant: bool,
+    block_shape: list[int] | None,
+) -> dict:
+    """Quant keys matching this file's flag-based knobs."""
+    if block_shape is not None:
+        return {
+            "activation_quant_key": kFp8Dynamic128Sym,
+            "weight_quant_key": kFp8Static128BlockSym,
+        }
+    if per_act_token_quant:
+        if quant_dtype == torch.int8:
+            return {
+                "activation_quant_key": kInt8DynamicTokenSym,
+                "weight_quant_key": kInt8StaticChannelSym,
+            }
+        return {
+            "activation_quant_key": kFp8DynamicTokenSym,
+            "weight_quant_key": kFp8StaticChannelSym,
+        }
+    return {}
 
 
 def shuffle_weight(w: torch.Tensor) -> torch.Tensor:
@@ -114,9 +146,7 @@ def triton_moe(
 ) -> torch.Tensor:
     quant_config = FusedMoEQuantConfig.make(
         quant_dtype,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_act_token_quant,
-        block_shape=block_shape,
+        **_quant_keys(quant_dtype, per_act_token_quant, block_shape),
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         a1_scale=a1_scale,
@@ -145,9 +175,7 @@ def batched_moe(
 
     quant_config = FusedMoEQuantConfig.make(
         quant_dtype,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_act_token_quant,
-        block_shape=block_shape,
+        **_quant_keys(quant_dtype, per_act_token_quant, block_shape),
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         a1_scale=a1_scale,
@@ -200,9 +228,7 @@ def naive_batched_moe(
 
     quant_config = FusedMoEQuantConfig.make(
         quant_dtype,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_act_token_quant,
-        block_shape=block_shape,
+        **_quant_keys(quant_dtype, per_act_token_quant, block_shape),
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         a1_scale=a1_scale,
@@ -489,9 +515,7 @@ def make_test_quant_config(
         w2,
         FusedMoEQuantConfig.make(
             quant_dtype,
-            per_act_token_quant=per_act_token_quant,
-            per_out_ch_quant=per_act_token_quant,
-            block_shape=block_shape,
+            **_quant_keys(quant_dtype, per_act_token_quant, block_shape),
             w1_scale=w1_s,
             w2_scale=w2_s,
             a1_gscale=a1_gscale,

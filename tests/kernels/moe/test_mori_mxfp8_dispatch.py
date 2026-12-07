@@ -92,12 +92,12 @@ def _w4a16_moe():
 
 
 def _w4a16_quant(
-    deferred_activation_key=None,
+    activation_quant_key=None,
 ) -> FusedMoEQuantConfig:
     # Scales are never read here: nothing in this file runs an expert.
     return dataclasses.replace(
         mxfp4_w4a16_moe_quant_config(w1_scale=None, w2_scale=None),
-        deferred_activation_key=deferred_activation_key,
+        activation_quant_key=activation_quant_key,
     )
 
 
@@ -190,7 +190,10 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     monkeypatch.setattr(
         dsv41_quant_config, "get_current_vllm_config", lambda: vllm_config
     )
-    monkeypatch.setattr(mxfp4_oracle, "get_current_vllm_config", lambda: vllm_config)
+    # The shared activation-key resolver reads the config lazily from `vllm.config`.
+    monkeypatch.setattr(
+        "vllm.config.get_current_vllm_config_or_none", lambda: vllm_config
+    )
     monkeypatch.setattr(
         mxfp4_oracle, "get_current_vllm_config_or_none", lambda: vllm_config
     )
@@ -273,7 +276,7 @@ def test_dsv41_flash_no_prequantized_input_without_mori_epv1(
     assert not moe.use_mori_epv1_kernels
     quant_config = _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, moe=moe)
 
-    assert quant_config.deferred_activation_key is None
+    assert quant_config.activation_quant_key is None
     assert "q_dtype_a" not in mxfp4_w4a16_extra_kwargs(quant_config, moe)
 
 
@@ -294,7 +297,7 @@ def test_dsv41_flash_a4w4_dispatch_stays_bf16(aiter_moe_env, monkeypatch, moe_sp
     quant_config = _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=True)
     prepare_finalize, args = _make_mori_dispatch(quant_config)
 
-    assert quant_config.deferred_activation_key is None
+    assert quant_config.activation_quant_key is None
     assert args["quant_dtype"] == torch.bfloat16
     assert not prepare_finalize.use_mxfp8_dispatch
 
@@ -345,12 +348,10 @@ def test_mori_buffers_carry_fp8_tokens_and_byte_scales(aiter_moe_env):
 
 @requires_aiter_on_gfx950
 @requires_mori
-@pytest.mark.parametrize("deferred_activation_key", [None, kMxfp4Dynamic])
-def test_mori_buffers_stay_bf16_without_mxfp8_key(
-    aiter_moe_env, deferred_activation_key
-):
+@pytest.mark.parametrize("activation_quant_key", [None, kMxfp4Dynamic])
+def test_mori_buffers_stay_bf16_without_mxfp8_key(aiter_moe_env, activation_quant_key):
     """Without MXFP8 experts nothing is pre-quantized, so no scales are carried."""
-    prepare_finalize, args = _make_mori_dispatch(_w4a16_quant(deferred_activation_key))
+    prepare_finalize, args = _make_mori_dispatch(_w4a16_quant(activation_quant_key))
 
     assert not prepare_finalize.use_mxfp8_dispatch
     assert args["quant_dtype"] == torch.bfloat16

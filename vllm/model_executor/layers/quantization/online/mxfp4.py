@@ -22,7 +22,6 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
-    _backend_activation_key,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -158,7 +157,6 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
     mxfp4_backend: Mxfp4MoeBackend
     experts_cls: "type[mk.FusedMoEExperts] | None"
     activation_quant_key: "QuantKey | None" = kMxfp4Dynamic
-    accepts_activation_override = True
 
     def __init__(
         self,
@@ -166,10 +164,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         moe: FusedMoEConfig,
         activation_quant_key: "QuantKey | None" = kMxfp4Dynamic,
     ):
-        super().__init__(moe)
-        self.activation_quant_key = self.resolve_activation_quant_key(
-            activation_quant_key, explicit=True
-        )
+        super().__init__(moe, activation_quant_key)
         self.weight_block_size: list[int] = [1, MXFP4_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
         # Set in `_setup_kernel` for Triton backends.
@@ -179,22 +174,6 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # The oracle may fall back to a backend computing another activation
-        # format (EMULATION computes MXFP4): reject an override it cannot honour.
-        backend_key = (
-            kMxfp4Dynamic
-            if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(self.mxfp4_backend)
-        )
-        if (
-            self.activation_quant_key != kMxfp4Dynamic
-            and self.activation_quant_key != backend_key
-        ):
-            raise NotImplementedError(
-                f"online MXFP4 MoE backend '{self.mxfp4_backend}' cannot honour "
-                f"activation={self.activation_quant_key}; it computes "
-                f"activation={backend_key}."
-            )
 
     def maybe_roundup_sizes(
         self,

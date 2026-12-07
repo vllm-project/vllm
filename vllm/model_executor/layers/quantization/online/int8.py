@@ -26,6 +26,7 @@ from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     amax_for_moe_weight_quant,
     kInt8DynamicTokenSym,
     kInt8Static32Sym,
@@ -47,16 +48,19 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
     Loads fp16/bf16 weights and quantizes them per-row to int8 during loading.
     """
 
+    activation_quant_key: QuantKey | None = kInt8DynamicTokenSym
+
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
+        activation_quant_key: QuantKey | None = kInt8DynamicTokenSym,
     ):
-        super().__init__(moe)
+        super().__init__(moe, activation_quant_key)
         self.int8_backend, self.experts_cls = select_int8_moe_backend(
             config=self.moe,
             weight_key=kInt8StaticChannelSym,
-            activation_key=kInt8DynamicTokenSym,
+            activation_key=self.activation_quant_key,
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
@@ -150,7 +154,8 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
             w2_scale=getattr(layer, "w2_scale", None),
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
-            per_out_ch_quant=True,
+            activation_quant_key=self.activation_quant_key,
+            weight_quant_key=kInt8StaticChannelSym,
             layer=layer,
         )
 

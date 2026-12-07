@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import triton_weight
 from vllm.model_executor.layers.quantization.online.requantization import (
     OnlineRequantizationMixin,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.model_loader.reload.layerwise import (
     initialize_online_processing,
 )
@@ -26,12 +27,30 @@ from vllm.model_executor.utils import set_weight_attrs
 class OnlineMoEMethodBase(OnlineRequantizationMixin, FusedMoEMethodBase):
     """Base for MoE methods that load full-precision weights on meta device
     and quantize them after loading via the QeRL layerwise processing system.
+
+    Which activation quantization a layer runs is not decided here: the MoE
+    oracle applies and validates `quantization_config.moe.activation` while it
+    selects a backend, for online and pre-quantized methods alike. The key is
+    only carried for the quant config, and an online method calibrates no
+    static activation scales, so it cannot run a static key at all.
     """
 
     uses_meta_device: bool = True
 
-    def __init__(self, moe: FusedMoEConfig):
+    def __init__(
+        self,
+        moe: FusedMoEConfig,
+        activation_quant_key: QuantKey | None = None,
+    ):
         super().__init__(moe)
+        if activation_quant_key is not None and activation_quant_key.scale.static:
+            raise NotImplementedError(
+                f"online {type(self).__name__} cannot honour "
+                f"activation={activation_quant_key}: static activation scales "
+                "are not supported. Use a dynamic activation key, or "
+                "'activation: null'."
+            )
+        self.activation_quant_key = activation_quant_key
 
     def create_weights(
         self,

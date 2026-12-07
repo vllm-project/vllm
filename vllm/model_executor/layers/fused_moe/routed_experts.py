@@ -293,9 +293,12 @@ class RoutedExperts(PluggableLayer):
         if self.quant_method.moe_quant_config is None:
             # Note: the moe_quant_config can't be constructed until after
             # weight loading post processing.
-            self.quant_method.moe_quant_config = (
-                self.quant_method.get_fused_moe_quant_config(self)
-            )
+            from vllm.config.quantization import layer_target_spec_scope
+
+            with layer_target_spec_scope(self):
+                self.quant_method.moe_quant_config = (
+                    self.quant_method.get_fused_moe_quant_config(self)
+                )
 
     @property
     def use_ep(self) -> bool:

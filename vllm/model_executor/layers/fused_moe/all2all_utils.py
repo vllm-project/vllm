@@ -374,12 +374,14 @@ def maybe_make_prepare_finalize(
         # block scales, which the experts consume without re-quantizing.
         use_fp4_dispatch = quant_config.use_mxfp4_w4a4
         # Experts that quantize their BF16 input to group-32 MXFP8 themselves
-        # say so in the quant config. Doing that in prepare() instead means a
-        # token is quantized once by the rank that owns it rather than once
-        # per rank it was replicated to, and halves the dispatch payload.
+        # say so through the activation key of a config whose `_a1` is still
+        # unquantized. Doing that in prepare() instead means a token is
+        # quantized once by the rank that owns it rather than once per rank it
+        # was replicated to, and halves the dispatch payload.
         use_mxfp8_dispatch = (
             not use_fp4_dispatch
-            and quant_config.deferred_activation_key == kMxfp8Dynamic
+            and quant_config.is_deferred_activation_quant
+            and quant_config.activation_quant_key == kMxfp8Dynamic
         )
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.
