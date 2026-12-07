@@ -3,6 +3,7 @@
 
 import dataclasses
 from collections.abc import Iterable
+from typing import cast
 
 import torch
 from torch import nn
@@ -26,6 +27,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     DCP_GATHER_PAGE_BYTES,
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
+    SdsaAttentionImpl,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
 )
@@ -60,6 +62,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     write_index_qk,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -74,6 +77,37 @@ from vllm.v1.worker.workspace import current_workspace_manager
 E4M3 = torch.float8_e4m3fn
 # DCP's decode Top-K launch shapes compiled in this process (SdsaAttention).
 _DCP_TOP_K_COMPILED: set[tuple] = set()
+
+
+@triton.jit(do_not_specialize_on_alignment=["dense_lens", "fused_lens"])
+def _include_mtp_draft_token(
+    topk_indices,
+    dense_lens,
+    fused_lens,
+    ROW_STRIDE: tl.constexpr,
+    ROWS_PER_REQUEST: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    """Insert each row's causal input position into int32 `[rows, K]` logical keys.
+
+    Fill -1 slots first, otherwise replace the oldest selected logical position.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    request = row // ROWS_PER_REQUEST
+    length = tl.full((), 0, tl.int32)
+    if dense_lens is not None:
+        length += tl.load(dense_lens + request)
+    if fused_lens is not None:
+        length += tl.load(fused_lens + request)
+    position = length - ROWS_PER_REQUEST + row % ROWS_PER_REQUEST
+    if position >= 0:
+        indices = topk_indices + row * ROW_STRIDE
+        keys = tl.load(indices + tl.arange(0, TOP_K))
+        present = tl.sum((keys == position).to(tl.int32), 0) > 0
+        if not present:
+            # -1 slots precede every valid logical position in the reduction.
+            slot = tl.argmin(keys, 0, tie_break_left=True)
+            tl.store(indices + slot, position)
 
 
 class SdsaIndexerCache(DeepseekV32IndexerCache):
@@ -107,22 +141,55 @@ _DECODE_SCORE_BYTES = 2 << 30
 
 @eager_break_during_capture
 def nemotron_shortcut_sdsa_indexer(
-    query: torch.Tensor,
-    key: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor | None,
     topk_indices: torch.Tensor,
     valid_counts: torch.Tensor,
+    prefill_topk: torch.Tensor | None,
     layer_name: LayerNameType,
+    hidden_states: torch.Tensor | None = None,
 ) -> None:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    if layer.skip_topk:
+        if layer.sdsa_config.mtp_include_draft_tokens:
+            attn_metadata = get_forward_context().attn_metadata
+            if attn_metadata is not None:
+                assert isinstance(attn_metadata, dict)
+                metadata = attn_metadata[layer.indexer_cache.prefix]
+                assert isinstance(metadata, SdsaIndexerMetadata)
+                rows = min(
+                    metadata.num_actual_tokens,
+                    metadata.num_decodes * metadata.decode_rows,
+                )
+                if rows:
+                    _include_mtp_draft_token[(rows,)](
+                        topk_indices,
+                        metadata.dense_lens,
+                        metadata.fused_lens,
+                        topk_indices.stride(0),
+                        metadata.decode_rows,
+                        topk_indices.shape[1],
+                    )
+        return
+    # TODO: Move indexer projections outside the custom op while preserving
+    # runtime skipping when compile guards are disabled.
+    if hidden_states is not None:
+        assert layer.indexer_projections is not None
+        q_proj, k_proj = layer.indexer_projections
+        query, _ = q_proj(hidden_states)
+        key, _ = k_proj(hidden_states)
+    assert query is not None and key is not None
     layer.select(query, key)
 
 
 def nemotron_shortcut_sdsa_indexer_fake(
-    query: torch.Tensor,
-    key: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor | None,
     topk_indices: torch.Tensor,
     valid_counts: torch.Tensor,
+    prefill_topk: torch.Tensor | None,
     layer_name: LayerNameType,
+    hidden_states: torch.Tensor | None = None,
 ) -> None:
     return
 
@@ -130,7 +197,7 @@ def nemotron_shortcut_sdsa_indexer_fake(
 direct_register_custom_op(
     op_name="nemotron_shortcut_sdsa_indexer",
     op_func=nemotron_shortcut_sdsa_indexer,
-    mutates_args=["topk_indices", "valid_counts"],
+    mutates_args=["topk_indices", "valid_counts", "prefill_topk"],
     fake_impl=nemotron_shortcut_sdsa_indexer_fake,
 )
 
@@ -194,6 +261,8 @@ class SdsaAttention(nn.Module):
     as key positions, prefill tokens' as their groups' unions of core cache
     slots (SdsaPrefillPlan.run); the core attends to them."""
 
+    topk_indices: torch.Tensor
+
     def __init__(
         self,
         *,
@@ -224,6 +293,9 @@ class SdsaAttention(nn.Module):
         tp = get_tp_group().world_size
         self.decode_rows = 1 + vllm_config.num_speculative_tokens
         self.register_buffer("topk_indices", buffers.topk_indices, persistent=False)
+        self.register_buffer("prefill_topk_indices", None, persistent=False)
+        self.skip_topk = False
+        self.indexer_projections: tuple[nn.Module, nn.Module] | None = None
         self.register_buffer(
             "valid_counts",
             torch.empty(max_tokens, dtype=torch.int32),
@@ -302,13 +374,27 @@ class SdsaAttention(nn.Module):
             sdsa_config, indexer_cache_name, cache_config
         )
 
+    def enable_mtp_index_sharing(self) -> None:
+        """Keep logical selections separate from the prefill core's unions."""
+        self.prefill_topk_indices = self.topk_indices
+        rows = (
+            len(self.valid_counts) + (get_tp_group().world_size - 1) * self.decode_rows
+        )
+        self.topk_indices = torch.zeros_like(self.topk_indices[:rows])
+        cast(SdsaAttentionImpl, self.core.impl).topk_indices_buffer = self.topk_indices
+
+    def compact_topk_indices(self, token_indices: torch.Tensor) -> None:
+        assert self.prefill_topk_indices is not None
+        self.topk_indices[: len(token_indices)] = self.topk_indices[token_indices]
+
     def forward(
         self,
-        indexer_query: torch.Tensor,
-        indexer_key: torch.Tensor,
+        indexer_query: torch.Tensor | None,
+        indexer_key: torch.Tensor | None,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        hidden_states: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if query.shape[0] == 0:
             return torch.empty_like(query)
@@ -317,7 +403,9 @@ class SdsaAttention(nn.Module):
             indexer_key,
             self.topk_indices,
             self.valid_counts,
+            self.prefill_topk_indices,
             _encode_layer_name(self.layer_name),
+            hidden_states,
         )
         input_shape = query.shape
         output = self.core(query.reshape(input_shape[0], -1), key, value)
@@ -532,15 +620,23 @@ class SdsaAttention(nn.Module):
                 gathered = sp_all_gather(own.view(torch.float32))[:num_decode_rows]
                 self.topk_indices[:num_decode_rows] = gathered.view(torch.int32)
         if prefill is not None:
+            prefill_topk = self.prefill_topk_indices
             prefill.run(
                 packed_query[num_decode_rows:],
                 _rows(query_scales, slice(num_decode_rows, None)),
                 key_cache,
                 key_scales,
-                out=self.topk_indices[num_decode_rows:],
+                out=(prefill_topk if prefill_topk is not None else self.topk_indices)[
+                    num_decode_rows:
+                ],
                 valid_counts=self.valid_counts,
                 mask=self.mask,
                 topk_workspace=topk_workspace,
+                logical_topk=(
+                    self.topk_indices[num_decode_rows:]
+                    if prefill_topk is not None
+                    else None
+                ),
             )
 
     def _select_dcp(

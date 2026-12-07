@@ -576,12 +576,8 @@ class Gemma4Config(VerifyAndUpdateConfig):
         Gemma4 uses different head dimensions for sliding window vs full attention
         layers. The default FA3 on Hopper cannot handle head_dim > 256.
 
-        On SM90 with FP8 KV cache, use FA3 for supported layers and let the generic
-        FlashAttention selector upgrade larger head dimensions to FA4.
-        The multimodal-prefix composite routes image masks to Triton and causal
-        requests to this per-layer FA3/FA4 selection. For other configurations,
-        force FA4 for all layers to avoid the mixed
-        FA3+FA4 penalty.
+        Use FA4 for all layers by default, including SM90 with FP8 KV cache, to
+        avoid the mixed FA3+FA4 penalty.
         When FA4 is not available, fall back to Triton, or to FlashInfer for a
         plain Gemma4 with an NVFP4 KV cache, which Triton cannot read.
         """
@@ -612,22 +608,12 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 and vllm_config.attention_config.backend
                 in (None, AttentionBackendEnum.FLASH_ATTN)
             ):
-                use_per_layer_fa = current_platform.is_device_capability_family(
-                    90
-                ) and vllm_config.cache_config.cache_dtype.startswith("fp8")
-                if use_per_layer_fa:
-                    logger.info(
-                        "Gemma4 model has heterogeneous head dimensions %s. Using "
-                        "per-layer FA3/FA4 selection for FP8 KV cache on SM90.",
-                        head_dims,
-                    )
-                else:
-                    vllm_config.attention_config.flash_attn_version = 4
-                    logger.info(
-                        "Gemma4 model has heterogeneous head dimensions %s. Using FA4 "
-                        "for all layers to avoid mixed FA3/FA4 penalty.",
-                        head_dims,
-                    )
+                vllm_config.attention_config.flash_attn_version = 4
+                logger.info(
+                    "Gemma4 model has heterogeneous head dimensions %s. Using FA4 "
+                    "for all layers to avoid mixed FA3/FA4 penalty.",
+                    head_dims,
+                )
         elif current_platform.is_xpu():
             logger.info(
                 "Gemma4 model has heterogeneous head dimensions %s. Leaving the "
@@ -1365,6 +1351,13 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
 
+        if cache_config.prefix_cache_retention_interval not in (0, None):
+            raise ValueError(
+                f"prefix_cache_retention_interval "
+                f"({cache_config.prefix_cache_retention_interval}) "
+                "must be 0 or None for Mamba and hybrid Mamba models."
+            )
+
         if cache_config.enable_prefix_caching:
             # By default, mamba block size will be set to max_model_len (see
             # below). When enabling prefix caching, we align mamba block size
@@ -2073,6 +2066,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen4ExpForCausalLM": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
