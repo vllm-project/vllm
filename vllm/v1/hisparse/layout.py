@@ -128,6 +128,15 @@ def get_state_group_layers(vllm_config: VllmConfig, num_sparse_layers: int) -> i
     return num_sparse_layers
 
 
+def num_state_groups(num_state_layers: int, target_layers: int) -> int:
+    """How many groups `_split_regular_groups` makes of `num_state_layers`: one
+    when there are fewer than 1.5 times `target_layers` of them, else
+    `cdiv(num_state_layers, target_layers)`."""
+    if num_state_layers < target_layers * 1.5:
+        return 1
+    return cdiv(num_state_layers, target_layers)
+
+
 def _split_regular_groups(
     regular_groups: list[KVCacheGroup],
     layer_configs: dict[str, KVCacheLayerConfig],
@@ -141,7 +150,7 @@ def _split_regular_groups(
     block, so the sparse groups would use a small part of every block they take.
     Size the groups as the default hybrid grouping does, by the smallest layer
     count among the types: here the sparse sources (`target_layers`, see
-    get_state_group_layers). A group at most 1.5 times that
+    get_state_group_layers). A group of fewer than 1.5 times that
     stays whole, so a few extra layers don't leave a small group. Layers are
     dealt out round robin, as the default does.
     """
@@ -158,7 +167,7 @@ def _split_regular_groups(
     split: list[KVCacheGroup] = []
     for group in regular_groups:
         layers = group.layer_names
-        num_groups = cdiv(len(layers), target_layers)
+        num_groups = num_state_groups(len(layers), target_layers)
         if num_groups == 1:
             split.append(group)
             continue

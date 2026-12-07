@@ -1258,10 +1258,6 @@ class SdsaAttentionImpl(AttentionImpl):
         hisparse = self.index_group is not None
         # Under HiSparse the core's rows are the resolver's, not the indexer's pages.
         decode_table = None if hisparse else core_decode_table(attn_metadata, indexer)
-        if hisparse and prefill is not None:
-            # The indexer built the unions in the resident cache's rows (see
-            # SdsaAttention._hisparse_core_pages).
-            assert self.index_group is not None
         block_scales = None
         if hisparse:
             # The hot cache's token rows [K | V]; the resolver's row ids index it.
@@ -1560,8 +1556,9 @@ class SdsaAttentionImpl(AttentionImpl):
             if hisparse:
                 # K and V lists are the same rows; rows past a token's count
                 # are -1 and the kernel may still load them, so point them at
-                # the token's own first row: valid memory, never another
-                # request's (possibly uninitialized, NaN) hot rows.
+                # the token's own first row. A real decode token has a valid
+                # first row; only a padding token (no request state, count 0)
+                # has none, and it reads hot row 0, whose output is discarded.
                 rows = physical[start:stop]
                 rows = torch.where(rows < 0, rows[:, :1], rows).clamp_min(0)
                 block_tables[:num_rows].view(stop - start, split, 2, top_k).copy_(
