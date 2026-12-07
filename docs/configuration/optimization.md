@@ -247,6 +247,8 @@ the same order as the GPU indices.
 `--numa-bind-cpus` takes one `numactl` CPU list per visible GPU, in the same
 order as the GPU indices. Each CPU list must use
 `numactl --physcpubind` syntax such as `0-3`, `0,2,4-7`, or `16-31,48-63`.
+When combining `--data-parallel-multi-port-external-lb` with `--device-ids`,
+order both lists to match `--device-ids`. See [External Load Balancing](../serving/data_parallel_deployment.md#external-load-balancing).
 
 ```bash
 # Require binding, auto-detecting NUMA nodes for visible GPUs

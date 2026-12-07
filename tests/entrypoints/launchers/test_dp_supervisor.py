@@ -206,6 +206,19 @@ def test_build_multi_port_external_lb_child_args_preserves_gpu_numa_bindings(
     assert args.numa_bind_nodes == [0, 0, 1, 1, 2, 2, 3, 3]
 
 
+def test_gpu_numa_bindings_follow_device_ids_order():
+    args = _make_unit_args(
+        device_ids=[2, 3, 0, 1],
+        numa_bind_nodes=[1, 1, 0, 0],
+        numa_bind_cpus=["8-11", "12-15", "0-3", "4-7"],
+    )
+    child = _build_vllm_dp_server_args(args, local_rank=2)
+
+    assert child.device_ids == [0]
+    assert child.numa_bind_nodes == [0]
+    assert child.numa_bind_cpus == ["0-3"]
+
+
 @pytest.mark.parametrize("binding", ["numa_bind_nodes", "numa_bind_cpus"])
 def test_build_multi_port_external_lb_child_args_rejects_incomplete_numa_bindings(
     binding,
