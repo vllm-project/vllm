@@ -263,6 +263,7 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/tokenize` - Tokenize text (not gated by `--enable-scale-out`)
 - `/detokenize` - Detokenize tokens
 - `/health` - Health check
+- `/ready` - Readiness check (may run a dummy forward pass when the engine is idle)
 - `/health_generate` - Generation readiness check (runs a GPU probe on idle engines)
 - `/ping` - SageMaker health check
 - `/version` - Version information

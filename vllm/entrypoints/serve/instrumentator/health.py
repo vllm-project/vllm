@@ -65,3 +65,18 @@ async def health_generate(
             **e.details,
         }
     return JSONResponse(status_code=503, content=content)
+
+
+@router.get("/ready", response_class=Response)
+async def health_ready(raw_request: Request) -> Response:
+    """Return 503 when the engine cannot serve generation requests."""
+    client = engine_client(raw_request)
+    if client is None:
+        return Response(status_code=200)
+    try:
+        ready = await client.check_health_gpu()
+    except NotImplementedError:
+        return await health(raw_request)
+    except EngineDeadError:
+        ready = False
+    return Response(status_code=200 if ready else 503)
