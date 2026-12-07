@@ -918,7 +918,7 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
-    local_cache_dir: str = field(default=None, init=False)  # type: ignore
+    local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
     fast_moe_cold_start: bool | None = None
@@ -1325,7 +1325,7 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
-        self.compile_sizes = computed_compile_sizes  # type: ignore
+        self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
         self.cudagraph_capture_sizes.sort()
