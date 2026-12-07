@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import regex as re
@@ -14,21 +16,52 @@ import regex as re
 def estimate_weight_bytes(config: dict[str, Any]) -> tuple[int, str]:
     """Read concrete safetensors file sizes without downloading model weights.
 
-    Model-file metadata is read through the configured HF revision. Only an
-    unambiguous standard weight set is accepted. Quantization is reflected in
-    actual file sizes rather than a guessed bytes/parameter ratio.
+    Prefer the standard safetensors index when present. Only metadata and the
+    index JSON are fetched, never the weights. File sizes reflect quantization
+    rather than a guessed bytes/parameter ratio.
     """
     from vllm.transformers_utils.repo_utils import hf_api
 
     model = config.get("model")
     if not isinstance(model, str) or not model:
         raise ValueError("Model ID is missing")
+    if config.get("load-format") not in (None, "auto", "safetensors"):
+        raise ValueError("Unsupported load format for safetensors weight estimate")
+    if config.get("model-loader-extra-config"):
+        raise ValueError("Custom model loader configuration is not estimated")
     revision = config.get("revision")
-    info = hf_api().model_info(model, revision=revision, files_metadata=True)
+    api = hf_api()
+    info = api.model_info(model, revision=revision, files_metadata=True)
     siblings = {f.rfilename: f.size for f in info.siblings or []}
+    index_name = "model.safetensors.index.json"
     files = [name for name in siblings if name.endswith(".safetensors")]
-    # Ignore non-weight auxiliary files, but reject alternate weight sets.
-    if files == ["model.safetensors"]:
+    # The standard index identifies the active weights, even when an alternate
+    # checkpoint is present. Pin the index to the same revision as its metadata.
+    selected: list[str] | set[str]
+    if index_name in siblings:
+        if config.get("load-format", "auto") in (None, "auto") and any(
+            name.startswith("consolidated") for name in files
+        ):
+            raise ValueError("Cannot infer the active loader from alternate weights")
+        index_path = api.hf_hub_download(
+            repo_id=model, filename=index_name, revision=info.sha or revision
+        )
+        index = json.loads(Path(index_path).read_text(encoding="utf-8"))
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError("Invalid or empty safetensors weight_map")
+        selected = set()
+        for name in weight_map.values():
+            if (
+                not isinstance(name, str)
+                or not name.endswith(".safetensors")
+                or PurePosixPath(name).is_absolute()
+                or ".." in PurePosixPath(name).parts
+                or name not in siblings
+            ):
+                raise ValueError("Invalid or missing safetensors shard in index")
+            selected.add(name)
+    elif files == ["model.safetensors"]:
         selected = files
     else:
         indexed = [
@@ -49,7 +82,10 @@ def estimate_weight_bytes(config: dict[str, Any]) -> tuple[int, str]:
         raise ValueError(
             "Hub file metadata does not contain reliable safetensors sizes"
         )
-    return sum(sizes), "Hugging Face safetensors file metadata"
+    evidence = "Hugging Face safetensors file metadata"
+    if index_name in siblings:
+        evidence += " (indexed weight set)"
+    return sum(sizes), evidence
 
 
 def estimate_kv_bytes(config: dict[str, Any], tp: int) -> int:

@@ -532,6 +532,9 @@ def _write_run_script(
         )
 
     bench_cmd = " ".join(bench_parts)
+    sweep_command = "vllm bench sweep serve"
+    if experiment_name == "parallel-layout":
+        sweep_command = 'python3 "${SCRIPT_DIR}/isolated_parallel_sweep.py"'
     prepare_config = ""
     if prepare_config_rel is not None:
         prepare_config = f"""
@@ -592,7 +595,7 @@ fi
 SWEEP_RETRY_COUNT="${{VLLM_RECIPE_SWEEP_RETRY_COUNT:-0}}"
 MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-0}}"
 
-{prepare_config}vllm bench sweep serve \
+{prepare_config}{sweep_command} \
   --serve-cmd "vllm serve --config '${{CONFIG_PATH}}' --port ${{SWEEP_PORT}}" \
   --bench-cmd "{bench_cmd} --port ${{SWEEP_PORT}}" \
   --serve-params "${{SCRIPT_DIR}}/{serve_params_name}" \
@@ -967,6 +970,13 @@ def write_parallel_layout_sweep_files(
     _write_json(parallel_params, parallel_candidates)
     _write_json(parallel_skips, skipped_candidates)
     _write_json(bench_params, build_bench_params(workload))
+    isolated_runner = directory / "isolated_parallel_sweep.py"
+    isolated_runner.write_text(
+        Path(__file__)
+        .with_name("isolated_parallel_sweep.py")
+        .read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     _write_run_script(
         run_parallel,
         config_rel=benchmark_config_rel,
@@ -1057,6 +1067,7 @@ concurrency and scheduler tuning should follow automatically.
         parallel_skips,
         bench_params,
         run_parallel,
+        isolated_runner,
         recommend_parallel,
         guide,
         *analysis_files,
@@ -1349,6 +1360,18 @@ has_stage() {{ [[ ",$STAGES," == *",$1,"* ]]; }}
 # arguments pass through multiple generated wrapper scripts.
 export VLLM_RECIPE_SERVER_READY_TIMEOUT="${{SERVER_READY_TIMEOUT}}"
 
+# Preserve the original sweep status even when reporting fails. Generate a
+# partial report on early termination as well as on successful completion.
+report_on_exit() {{
+  local rc=$?
+  trap - EXIT
+  if ! "${{SCRIPT_DIR}}/report.py" "${{RECOMMEND_SLA_ARGS[@]}}"; then
+    echo "Warning: HTML report generation failed." >&2
+  fi
+  exit "$rc"
+}}
+trap report_on_exit EXIT
+
 # Check dependencies before starting any benchmarks.
 if has_stage scheduler && ! has_stage concurrency &&
    [[ ! -f "${{SCRIPT_DIR}}/concurrency-recommendation.json" ]]; then
@@ -1380,9 +1403,6 @@ if has_stage scheduler; then
   fi
 fi
 
-if ! "${{SCRIPT_DIR}}/report.py" "${{RECOMMEND_SLA_ARGS[@]}}"; then
-  echo "Warning: sweep completed, but HTML report generation failed." >&2
-fi
 """
     path.write_text(script, encoding="utf-8")
     path.chmod(path.stat().st_mode | 0o111)

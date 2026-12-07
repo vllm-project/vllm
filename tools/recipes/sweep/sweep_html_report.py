@@ -484,9 +484,6 @@ def generate_report(
     tpot_sla_ms: float | None = None,
 ) -> None:
     reports = {stage: _read_object(root / filename) for stage, _, filename in STAGES}
-    if not any(reports.values()):
-        names = ", ".join(filename for _, _, filename in STAGES)
-        raise ValueError(f"No recommendation files found under {root}: {names}")
 
     ttft_sla_ms = _resolve_sla(reports, "ttft_ms", ttft_sla_ms)
     tpot_sla_ms = _resolve_sla(reports, "tpot_ms", tpot_sla_ms)
@@ -495,6 +492,34 @@ def generate_report(
     runs = {stage: _summary_runs(root / "results" / stage) for stage, _, _ in STAGES}
     meta = _metadata(runs)
     observations = _observations(reports, runs)
+    if not any(reports.values()):
+        observations.append(
+            ("warning", "No recommendation is available; the sweep is incomplete.")
+        )
+    for stage, label, _ in STAGES:
+        if reports[stage] is None:
+            observations.append(("warning", f"{label}: recommendation not available."))
+        failure_dir = root / "results" / stage / "candidate-failures"
+        for path in sorted(failure_dir.glob("*.json")):
+            failure = _read_object(path) or {}
+            observations.append(
+                (
+                    "warning",
+                    (
+                        f"{label}: candidate attempt failed: "
+                        f"{failure.get('serve_overrides', {})}; "
+                        f"{failure.get('error', 'unknown error')}; "
+                        f"exit={failure.get('returncode')}. Evidence: "
+                        f"{path.relative_to(root)}"
+                    ),
+                )
+            )
+    if any(level == "warning" for level, _ in observations):
+        observations = [
+            item
+            for item in observations
+            if item[1] != "No automatic coverage or SLA warnings were detected."
+        ]
     concurrency = reports["concurrency-tuning"] or {}
     scheduler = reports["runtime-tuning"] or {}
     measured = scheduler.get("measured") or concurrency.get("measured") or {}
