@@ -44,6 +44,7 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
+from vllm.v1.core.kv_cache_coordinator import UnitaryKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -57,6 +58,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.pending_tree import PendingTree
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
@@ -65,7 +67,10 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -467,11 +472,26 @@ class Scheduler(SchedulerInterface):
             self.policy == SchedulingPolicy.PEEK_LPM
             and self.cache_config.enable_prefix_caching
         )
+        self.pending_tree: PendingTree | None = None
+        # Whether one walk of the pending tree gives get_num_cached_tokens:
+        # a single full-attention group hashed at its own block size.
+        self.pending_tree_hits = False
         if self.policy == SchedulingPolicy.PEEK_LPM:
             if not self.peek_lpm:
                 logger.warning(
                     "Scheduling policy 'peek-lpm' needs prefix caching; "
                     "falling back to arrival (fcfs) order."
+                )
+            else:
+                self.pending_tree = PendingTree(self.policy.value)
+                coordinator = self.kv_cache_manager.coordinator
+                self.pending_tree_hits = (
+                    isinstance(coordinator, UnitaryKVCacheCoordinator)
+                    and type(coordinator.single_type_managers[0])
+                    is FullAttentionManager
+                    and coordinator.dcp_world_size == 1
+                    and coordinator.group_block_size
+                    == coordinator.block_pool.hash_block_size
                 )
             if self.scheduler_config.cache_aware_admission_window:
                 logger.warning(
@@ -3199,7 +3219,9 @@ class Scheduler(SchedulerInterface):
 
         Deepest cached prefix first, arrival order breaking ties. Only plain,
         not-yet-computed WAITING requests move; others keep their exact
-        position.
+        position. The waiting requests are held in a pending tree, so where
+        the cache layout allows, one walk of the tree gives every request's
+        cached prefix, checking each shared block once.
         """
         waiting = self.waiting
         if len(waiting) < 2:
@@ -3214,13 +3236,10 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
         reqs = [head[i] for i in slots]
-        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-
-        def rank(j: int) -> tuple[int, float, int]:
-            request = reqs[j]
-            return (-get_num_cached(request), request.arrival_time, j)
-
-        order = sorted(range(len(reqs)), key=rank)
+        hits = self._peek_cached_tokens(reqs)
+        order = sorted(
+            range(len(reqs)), key=lambda j: (-hits[j], reqs[j].arrival_time, j)
+        )
         if order == list(range(len(reqs))):
             return
         reordered = list(head)
@@ -3230,6 +3249,26 @@ class Scheduler(SchedulerInterface):
         waiting.remove_requests(head)
         for request in reversed(reordered):
             waiting.prepend_request(request)
+
+    def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
+        """Each request's cached prefix, as `get_num_cached_tokens` gives it."""
+        tree = self.pending_tree
+        assert tree is not None
+        tree.sync(reqs)
+        kv_cache_manager = self.kv_cache_manager
+        if not self.pending_tree_hits:
+            return [kv_cache_manager.get_num_cached_tokens(r) for r in reqs]
+        block_size = kv_cache_manager.block_pool.hash_block_size
+        cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
+        lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
+        # The last token is always recomputed, as in get_num_cached_tokens.
+        return [
+            min(cached_blocks[tree.tree_id(r)], (r.num_tokens - 1) // block_size)
+            * block_size
+            if lookup_enabled(r)
+            else 0
+            for r in reqs
+        ]
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""

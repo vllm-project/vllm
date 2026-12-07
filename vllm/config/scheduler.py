@@ -212,8 +212,11 @@ class SchedulerConfig:
       while cached ones keep arriving. Unlike `cache_aware_admission_window`,
       it ignores `cache_aware_admission_threshold`. Requests that hold KV
       blocks, or that may load KV asynchronously while async KV load limits
-      are set, are queued separately and not reordered. Needs prefix caching;
-      without it, runs as fcfs."""
+      are set, are queued separately and not reordered. The waiting queue is
+      kept as a radix tree of block hashes, so with a single full-attention
+      KV cache group one walk of it gives every request's cached prefix,
+      checking each shared block once. Needs prefix caching (without it, runs
+      as fcfs) and the optional `peek-kv` package (`pip install vllm[peek]`)."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to

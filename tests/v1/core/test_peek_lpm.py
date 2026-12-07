@@ -2,14 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for --scheduling-policy peek-lpm (longest-prefix-match reorder).
 
-The reorder reads cached-prefix depth from kv_cache_manager.get_num_cached_tokens;
-the tests stub it with known values so they assert ordering deterministically
-without having to populate the KV cache.
+Most tests stub kv_cache_manager.get_num_cached_tokens with known values, and
+turn off the pending tree's walk so the stub is used, to assert ordering
+deterministically without populating the KV cache. The walk itself is checked
+against get_num_cached_tokens on a populated cache.
 """
 
+import random
+
+import pytest
+
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+from vllm.v1.core.sched import pending_tree
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from .utils import create_requests, create_scheduler
 
@@ -33,6 +41,7 @@ def _record_probes(scheduler):
         return 0
 
     scheduler.kv_cache_manager.get_num_cached_tokens = probe
+    scheduler.pending_tree_hits = False
     return probed
 
 
@@ -41,6 +50,32 @@ def _stub_hits(scheduler, hits_by_id):
     scheduler.kv_cache_manager.get_num_cached_tokens = lambda req: hits_by_id.get(
         req.request_id, 0
     )
+    scheduler.pending_tree_hits = False
+
+
+def _prompt_requests(prompts, block_size=16):
+    """Requests with the given prompts and real block hashes, in order."""
+    params = create_requests(num_requests=1)[0].sampling_params
+    hasher = get_request_block_hasher(block_size, sha256)
+    return [
+        Request(
+            request_id=f"p{i}",
+            prompt_token_ids=prompt,
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+        for i, prompt in enumerate(prompts)
+    ]
+
+
+def _cache(scheduler, requests):
+    """Compute and free `requests`, leaving their full blocks cached."""
+    manager = scheduler.kv_cache_manager
+    for request in requests:
+        assert manager.allocate_slots(request, request.num_tokens) is not None
+        request.num_computed_tokens = request.num_tokens
+        manager.free(request)
 
 
 def test_policy_registered_and_queue_is_fcfs_style():
@@ -205,3 +240,54 @@ def test_schedule_skips_reorder_while_paused_for_new_requests():
     probed = _record_probes(scheduler)
     scheduler.schedule()
     assert probed == []
+
+
+def test_requires_peek_kv(monkeypatch):
+    monkeypatch.setattr(pending_tree, "_PendingTree", None)
+    with pytest.raises(ImportError, match="peek-kv"):
+        _peek_scheduler()
+
+
+def test_pending_tree_walk_matches_get_num_cached_tokens():
+    # One walk of the pending tree gives every waiting request exactly the
+    # cached prefix get_num_cached_tokens finds for it.
+    scheduler = _peek_scheduler()
+    assert scheduler.pending_tree_hits
+    rng = random.Random(0)
+    bases = [[rng.randrange(1000) for _ in range(96)] for _ in range(4)]
+    _cache(scheduler, _prompt_requests([b[:64] for b in bases[:3]]))
+    prompts = [
+        rng.choice(bases)[: rng.randrange(1, 96)] + [rng.randrange(1000)] * 5
+        for _ in range(40)
+    ]
+    # Fully cached prompts: the last token is still recomputed.
+    prompts += [bases[0][:64], bases[1][:70], bases[2][:70]]
+    waiting = _prompt_requests(prompts)
+    waiting[-1].prefix_cache_hit_limit = 0  # lookup disabled
+    for r in waiting:
+        scheduler.add_request(r)
+    expected = [scheduler.kv_cache_manager.get_num_cached_tokens(r) for r in waiting]
+    assert any(expected) and not all(expected)
+    assert scheduler._peek_cached_tokens(waiting) == expected
+    scheduler._reorder_waiting_peek_lpm()
+    order = _order(scheduler)
+    hit_of = {r.request_id: h for r, h in zip(waiting, expected)}
+    assert [hit_of[i] for i in order] == sorted(expected, reverse=True)
+
+
+def test_pending_tree_follows_the_waiting_queue():
+    # Requests leave the tree, and their interned block hashes are freed,
+    # once they leave the waiting queue.
+    scheduler = _peek_scheduler()
+    shared = list(range(48))
+    reqs = _prompt_requests([shared + [i] * 20 for i in range(4)])
+    for r in reqs:
+        scheduler.add_request(r)
+    scheduler._reorder_waiting_peek_lpm()
+    tree = scheduler.pending_tree
+    assert len(tree.tree) == 4
+    scheduler.finish_requests(["p0", "p1"], RequestStatus.FINISHED_ABORTED)
+    scheduler._reorder_waiting_peek_lpm()
+    assert len(tree.tree) == 2
+    assert tree.sync([]) == 2
+    assert len(tree.tree) == 0 and not tree._block_id
