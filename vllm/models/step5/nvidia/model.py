@@ -104,8 +104,7 @@ logger = init_logger(__name__)
 
 def _can_fuse_decode_aux(metadata, runtime_mode: CUDAGraphMode) -> bool:
     # BCG prefill reuses captured projections/norms. Keep decode-only state
-    # mutations out of those PIECEWISE segments. MRV2 captures FULL graphs
-    # with runtime_mode=NONE, which is also the eager/warmup mode.
+    # mutations out of those PIECEWISE segments.
     return (
         runtime_mode != CUDAGraphMode.PIECEWISE
         and metadata is not None
@@ -1221,7 +1220,7 @@ class Step5Attention(nn.Module):
             # The sparse indexer uses weighted ReLU instead of scalable softmax,
             # so this checkpoint tensor is intentionally unused. Keep it
             # registered so weight loading accounts for every model parameter.
-            self.ssmax_s = Parameter(
+            self.ssmax_s = Parameter(  # unref: ignore[unused-attribute]
                 torch.zeros(self.total_num_heads, dtype=torch.float32),
                 requires_grad=False,
             )

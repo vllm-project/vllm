@@ -46,15 +46,44 @@ class LogprobsLists(NamedTuple):
     # different for each request.
     cu_num_generated_tokens: list[int] | None = None
 
-    def slice_request(self, req_idx: int, num_positions: int):
-        if self.cu_num_generated_tokens is not None:
-            req_idx = self.cu_num_generated_tokens[req_idx]
-        end_idx = req_idx + num_positions
+    def slice_request(self, req_idx: int, num_positions: int | None = None):
+        cu = self.cu_num_generated_tokens
+        start_idx = req_idx if cu is None else cu[req_idx]
+        if num_positions is not None:
+            end_idx = start_idx + num_positions
+        else:
+            assert cu is not None
+            end_idx = cu[req_idx + 1] if req_idx + 1 < len(cu) else len(self.logprobs)
         return LogprobsLists(
-            self.logprob_token_ids[req_idx:end_idx],
-            self.logprobs[req_idx:end_idx],
-            self.sampled_token_ranks[req_idx:end_idx],
+            self.logprob_token_ids[start_idx:end_idx],
+            self.logprobs[start_idx:end_idx],
+            self.sampled_token_ranks[start_idx:end_idx],
             None,
+        )
+
+    def gather_requests(
+        self, requests: list[tuple[int, int, int]], num_outputs: int
+    ) -> "LogprobsLists":
+        """Gather `requests`, `(output_idx, req_idx, num_positions)` in output
+        order, into one batch for `num_outputs` outputs, with each output's
+        first row in `cu_num_generated_tokens`; unlisted outputs get no rows."""
+        cu = self.cu_num_generated_tokens
+        rows: list[int] = []
+        starts: list[int] = []
+        for output_idx, req_idx, num_positions in requests:
+            starts.extend([len(rows)] * (output_idx + 1 - len(starts)))
+            start = req_idx if cu is None else cu[req_idx]
+            if num_positions == 1:
+                rows.append(start)
+            else:
+                rows.extend(range(start, start + num_positions))
+        starts.extend([len(rows)] * (num_outputs - len(starts)))
+        idx = np.array(rows, dtype=np.intp)
+        return LogprobsLists(
+            self.logprob_token_ids[idx],
+            self.logprobs[idx],
+            self.sampled_token_ranks[idx],
+            starts,
         )
 
 
@@ -227,6 +256,10 @@ class KVConnectorOutput:
     # Receive failures keyed by request identity. This remains unambiguous for
     # hybrid/multi-pool cache layouts where numeric block IDs overlap.
     failed_recving: set[str] = field(default_factory=set)
+    # req_id -> M-RoPE position delta of the prompt, for requests a KV producer
+    # added this step. The scheduler forwards it in kv_transfer_params so a
+    # decode instance without the multimodal inputs can still place its tokens.
+    mrope_position_deltas: dict[str, int] | None = None
     # Configuration describing how many finished sending/receiving
     # notifications should be expected for each request. This allows
     # handshake-based connectors like Nixl to update the KVOutputAggregator.
@@ -243,6 +276,7 @@ class KVConnectorOutput:
             and not self.invalid_block_ids
             and not self.failed_recving
             and not self.kv_connector_worker_meta
+            and not self.mrope_position_deltas
         )
 
 
@@ -314,6 +348,7 @@ class ModelRunnerOutput:
     num_verified_tokens_per_req: list[int] | None = None
 
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
+    aux_dropped_objects: list[str] | None = None
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
