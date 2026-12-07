@@ -2169,7 +2169,8 @@ def test_modelopt_fp8_wo_selects_from_the_w8a16_kernels(monkeypatch):
 
     spec, _, _ = m.resolve("FP8_WO", None, "model.layers.0.mlp.down_proj")
     m.select_linear_kernel(spec, MagicMock(), rt, weight_shape=(256, 512))
-    assert w8a16[0]["weight_quant_key"] == m.kFp8StaticTensorSym
+    # The kernel gets the per-channel key: the scales are expanded after loading.
+    assert w8a16[0]["weight_quant_key"] == m.kFp8StaticChannelSym
     assert "force_kernel" not in w8a16[0]
 
     fp8 = QuantSpec(weight=m.kFp8StaticTensorSym, activation=m.kFp8StaticTensorSym)
@@ -2178,29 +2179,22 @@ def test_modelopt_fp8_wo_selects_from_the_w8a16_kernels(monkeypatch):
     assert len(w8a16) == 1
 
 
-@pytest.mark.parametrize(
-    ("quant_algo", "keeps_shard_scales"), [("FP8_WO", True), ("FP8", False)]
-)
-def test_modelopt_fp8_marlin_keeps_shard_scales_only_when_weight_only(
-    monkeypatch, dist_init, quant_algo, keeps_shard_scales
-):
-    """On FP8 Marlin, a weight-only layer keeps one scale per fused shard and
-    its FP8 codes. A W8A8 FP8 layer is still requantized to the largest scale."""
-    from vllm.model_executor.kernels.linear.scaled_mm.marlin import (
-        MarlinFP8ScaledMMLinearKernel,
-    )
+@pytest.mark.parametrize("quant_algo", ["FP8_WO", "FP8"])
+def test_modelopt_fp8_wo_keeps_fused_shard_scales(monkeypatch, dist_init, quant_algo):
+    """A weight-only layer keeps its FP8 codes and each fused shard's scale, as
+    one scale per channel. A W8A8 FP8 layer is requantized to the largest scale."""
     from vllm.model_executor.layers.quantization import modelopt as m
+    from vllm.platforms import current_platform
 
-    kernel = object.__new__(MarlinFP8ScaledMMLinearKernel)
-    monkeypatch.setattr(m, "select_linear_kernel", lambda *args, **kwargs: kernel)
+    if current_platform.is_fp8_fnuz():
+        pytest.skip("FNUZ platforms rescale the weights first.")
+    monkeypatch.setattr(m, "select_linear_kernel", lambda *args, **kwargs: None)
     monkeypatch.setattr(m, "expose_input_quant_key", lambda layer, kernel: None)
     spec, ctx, fmt = m.resolve(quant_algo, None, "model.layers.0.mlp.gate_up_proj")
     layer = torch.nn.Module()
     ModelOptLinearMethod(spec, ctx, fmt).create_weights(
         layer, 4, [2, 4], 4, 6, torch.bfloat16, weight_loader=lambda *args: None
     )
-    assert layer.fp8_shard_scales is keeps_shard_scales
-
     requantized = []
 
     def requantize(weight, weight_scale, logical_widths):
@@ -2214,9 +2208,10 @@ def test_modelopt_fp8_marlin_keeps_shard_scales_only_when_weight_only(
     layer.weight_scale.data.copy_(torch.tensor([0.5, 2.0]))
     m.KFp8StaticTensor().process(layer, m.WEIGHT)
     assert torch.equal(layer.weight.view(torch.uint8), weight.t().view(torch.uint8))
-    if keeps_shard_scales:
+    if quant_algo == "FP8_WO":
         assert requantized == []
-        assert torch.equal(layer.weight_scale, torch.tensor([0.5, 2.0]))
+        expected = torch.tensor([0.5, 0.5, 2.0, 2.0, 2.0, 2.0])
+        assert torch.equal(layer.weight_scale.flatten(), expected)
     else:
         assert requantized == [[2, 4]]
         assert layer.weight_scale.item() == 2.0

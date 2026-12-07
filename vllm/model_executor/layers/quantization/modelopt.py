@@ -30,9 +30,6 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.marlin import (
-    MarlinFP8ScaledMMLinearKernel,
-)
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
@@ -131,6 +128,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    convert_to_channelwise,
     normalize_e4m3fn_to_e4m3fnuz,
     requantize_with_max_scale,
 )
@@ -2803,9 +2801,13 @@ class KFp8StaticTensor(QuantKeyScheme):
                 )
                 if input_scale is not None:
                     replace_parameter(layer, "input_scale", input_scale)
-            # Weight-only FP8 Marlin takes one scale per fused shard. The other
-            # kernels take one scale, so shards that differ are requantized.
-            if not getattr(layer, "fp8_shard_scales", False):
+            if getattr(layer, "fp8_weight_only", False):
+                # The W8A16 kernels take one scale per output channel, so
+                # fused shards keep their scales and are not requantized.
+                weight_scale = convert_to_channelwise(
+                    weight_scale, layer.logical_widths
+                )
+            else:
                 max_w_scale = weight_scale.max()
                 if not (weight_scale == weight_scale[0]).all():
                     max_w_scale, weight = requantize_with_max_scale(
@@ -3146,7 +3148,8 @@ def select_linear_kernel(
         # FP8_WO (W8A16): a weight-only FP8 kernel (Humming, FP8 Marlin), which
         # expands the FP8 weights in the GEMM and takes 16-bit activations.
         return init_wfp8_a16_linear_kernel(
-            weight_quant_key=w,
+            # KFp8StaticTensor.process expands the scales to one per channel.
+            weight_quant_key=kFp8StaticChannelSym,
             # The FP8 kernel base class needs an activation key; the W8A16
             # kernels do not quantize activations (they execute none).
             activation_quant_key=kFp8DynamicTensorSym,
@@ -3374,9 +3377,8 @@ class ModelOptLinearMethod(LinearMethodBase):
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
         expose_input_quant_key(layer, self.kernel)
-        # Weight-only FP8 on Marlin keeps one weight scale per fused shard.
-        layer.fp8_shard_scales = self.spec.activation is None and isinstance(
-            self.kernel, MarlinFP8ScaledMMLinearKernel
+        layer.fp8_weight_only = (
+            self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
         )
 
     def process_weights_after_loading(self, layer) -> None:
