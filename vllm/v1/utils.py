@@ -308,6 +308,7 @@ _RUST_FRONTEND_ENV_ARGS = {
     "video_loader_backend": "VLLM_VIDEO_LOADER_BACKEND",
     "media_connector": "VLLM_MEDIA_CONNECTOR",
     "max_media_preprocessing_bytes": "VLLM_MAX_MEDIA_PREPROCESSING_BYTES",
+    "engine_ready_timeout_secs": "VLLM_ENGINE_READY_TIMEOUT_S",
 }
 
 
@@ -382,10 +383,8 @@ def rust_frontend_args(
     # The Rust `frontend` subcommand parses --args-json via serde_json,
     # which bypasses clap and therefore ignores any `#[arg(env = ...)]`
     # declarations on SharedRuntimeArgs fields. Forward the env-driven
-    # values explicitly so VLLM_ENGINE_READY_TIMEOUT_S and
-    # VLLM_HTTP_TIMEOUT_KEEP_ALIVE behave the same on both Python and Rust
-    # frontends.
-    args_dict["engine_ready_timeout_secs"] = envs.VLLM_ENGINE_READY_TIMEOUT_S
+    # value explicitly so VLLM_HTTP_TIMEOUT_KEEP_ALIVE behaves the same on
+    # both Python and Rust frontends.
     args_dict["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
     if resolve_skip_model_name_validation(args.skip_model_name_validation):
         args_dict["skip_model_name_validation"] = True
