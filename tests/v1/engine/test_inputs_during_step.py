@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -19,6 +20,7 @@ from vllm.utils.wait_slice import DeadlineSlice, slice_seconds
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as engine_core
 from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.metrics.stats import SchedulerStats
 
 ADD = EngineCoreRequestType.ADD
 ABORT = EngineCoreRequestType.ABORT
@@ -361,6 +363,9 @@ def make_idle_engine(wakeup_events: bool, idle_until_wakeup: bool):
     engine.step_fn = lambda: ({}, False)
     engine.output_queue = queue.Queue()
     engine.post_step = lambda model_executed: None
+    engine.vllm_config = SimpleNamespace(
+        observability_config=SimpleNamespace(enable_logging_iteration_details=False)
+    )
     return engine
 
 
@@ -375,6 +380,28 @@ def test_idle_engine_sleeps_until_an_input_arrives():
     # Handled at the next _process_input_queue(), after earlier deferred inputs.
     assert list(engine._deferred_inputs) == [(WAKEUP, None)]
     assert engine.input_queue.empty()
+
+
+@pytest.mark.parametrize("details", [True, False])
+def test_idle_engine_reports_its_sleep_and_its_resume(details):
+    """With --enable-logging-iteration-details, a sleep until an input arrives
+    is reported as idle, and the next input loop reports the resume, as for a
+    streaming session that waits for input. Without the flag nothing is sent."""
+    engine = make_idle_engine(wakeup_events=True, idle_until_wakeup=True)
+    engine.vllm_config.observability_config.enable_logging_iteration_details = details
+    engine.scheduler.make_stats = SchedulerStats
+    engine.has_work = lambda: True
+    engine.input_queue.put((WAKEUP, None))
+    with mock.patch.object(
+        engine.input_queue, "get", wraps=engine.input_queue.get
+    ) as get:
+        assert engine._process_engine_step() is False
+    get.assert_called_once_with()
+    sleeping = [o.scheduler_stats.engine_idle for _, o in engine.output_queue.queue]
+    engine._process_input_queue()
+    reports = [o.scheduler_stats.engine_idle for _, o in engine.output_queue.queue]
+    assert sleeping == ([True] if details else [])
+    assert reports == ([True, False] if details else [])
 
 
 def test_idle_engine_does_not_sleep_with_a_deferred_input():
