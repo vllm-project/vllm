@@ -234,6 +234,193 @@ def test_remove_remote_peer_swallows_exceptions():
     t.remove_remote_peer("agent-x")  # must not raise
 
 
+def test_remove_remote_peer_defers_until_active_reads_settle():
+    """remove_remote_peer() must not remove remote NIXL metadata while READs to
+    that peer remain unsettled (NIXL 1.5.2 fails check_xfer_state with
+    NOT_FOUND once the remote agent is removed)."""
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88, 99])
+    removed_agents: set[str] = set()
+    handle_states: dict[int, str] = {101: "PROC", 102: "PROC"}
+    nixl.make_prepped_xfer.side_effect = [101, 102]
+
+    def check_state(handle):
+        if "remote-agent-1" in removed_agents:
+            raise RuntimeError("NIXL_ERR_NOT_FOUND")
+        return handle_states[handle]
+
+    def remove_agent(name):
+        removed_agents.add(name)
+
+    nixl.check_xfer_state.side_effect = check_state
+    nixl.remove_remote_agent.side_effect = remove_agent
+
+    t = _make_transport(nixl)
+    mem_desc = serialize_region_layout((0, 4, 64, 0))
+    agent = t.add_remote_peer(b"meta", mem_desc)
+    h1 = t.post_read([0], agent, [0], notif_msg=b"s:1:a")
+    h2 = t.post_read([1], agent, [1], notif_msg=b"s:2:b")
+
+    # Peer goes down while both READs are still in progress.
+    t.remove_remote_peer(agent)
+    assert agent not in removed_agents
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Settling h1 leaves h2 active, so remote metadata must stay registered.
+    handle_states[h1] = "DONE"
+    t.release_xfer_handle(h1)
+    assert agent not in removed_agents
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Attempting to release h2 while PROC parks it without removing the peer.
+    t.release_xfer_handle(h2)
+    assert t.xfer_in_flight(h2)
+    assert agent not in removed_agents
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Once h2 finishes and unparks, deferred remove_remote_agent finally runs.
+    handle_states[h2] = "DONE"
+    assert not t.xfer_in_flight(h2)
+    assert agent in removed_agents
+    nixl.remove_remote_agent.assert_called_once_with(agent)
+
+
+def test_re_adding_peer_cancels_deferred_removal():
+    """If a peer re-registers under the same agent_name before an old handle
+    settles, settling that old handle must not remove the live peer."""
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88, 99])
+    nixl.make_prepped_xfer.return_value = 101
+    nixl.check_xfer_state.return_value = "PROC"
+    t = _make_transport(nixl)
+    mem_desc = serialize_region_layout((0, 4, 64, 0))
+
+    agent = t.add_remote_peer(b"meta-1", mem_desc)
+    h1 = t.post_read([0], agent, [0], notif_msg=b"s:1:a")
+    t.remove_remote_peer(agent)
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Same agent_name re-registers before h1 finishes.
+    assert t.add_remote_peer(b"meta-2", mem_desc) == agent
+    nixl.check_xfer_state.return_value = "DONE"
+    t.release_xfer_handle(h1)
+    nixl.remove_remote_agent.assert_not_called()
+
+
+def test_same_name_restart_errors_preserve_deferred_removal():
+    """If add_remote_agent fails while an old READ is draining (NIXL 1.5.2
+    rejecting changed metadata under the same name), raise
+    PeerRemovalPendingError and keep deferred removal active. If
+    prep_xfer_dlist fails after add_remote_agent succeeds, deferred removal
+    must likewise remain active."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+        PeerRemovalPendingError,
+    )
+
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88, RuntimeError("bad dlist"), 99])
+    nixl.make_prepped_xfer.return_value = 101
+    nixl.check_xfer_state.return_value = "PROC"
+    t = _make_transport(nixl)
+    mem_desc = serialize_region_layout((0, 4, 64, 0))
+
+    agent = t.add_remote_peer(b"meta-1", mem_desc)
+    h1 = t.post_read([0], agent, [0], notif_msg=b"s:1:a")
+    t.remove_remote_peer(agent)
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Case 1: NIXL rejects add_remote_agent while old READ is still draining.
+    nixl.add_remote_agent.side_effect = RuntimeError("NIXL_ERR_INVALID_PARAM")
+    with pytest.raises(PeerRemovalPendingError):
+        t.add_remote_peer(b"meta-2", mem_desc)
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Case 2: add_remote_agent succeeds, but prep_xfer_dlist fails -> deferred
+    # removal must NOT be canceled.
+    nixl.add_remote_agent.side_effect = None
+    nixl.add_remote_agent.return_value = agent
+    with pytest.raises(RuntimeError, match="bad dlist"):
+        t.add_remote_peer(b"meta-2", mem_desc)
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Once h1 settles, deferred remove_remote_agent still runs, allowing a
+    # fresh registration afterwards.
+    nixl.check_xfer_state.return_value = "DONE"
+    t.release_xfer_handle(h1)
+    nixl.remove_remote_agent.assert_called_once_with(agent)
+    assert t.add_remote_peer(b"meta-2", mem_desc) == agent
+
+
+def test_post_read_transfer_failure_parks_partial_handle_and_deregister_defers():
+    """If NIXL transfer() raises after posting partial descriptors, NIXL 1.5.2
+    caches the error on subsequent check_xfer_state() calls; post_read() must
+    fail closed by parking the handle and raising PartialTransferError so
+    target blocks, peer metadata, and registered memory stay protected.
+    Separately, deregister() must defer deregister_memory() while any tracked
+    unparked READ still reports 'PROC'."""
+    import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as nixl_mod
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+        PartialTransferError,
+    )
+
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88])
+    nixl.make_prepped_xfer.side_effect = [201, 202]
+    states: dict[int, str | Exception] = {
+        201: RuntimeError("NIXL_ERR_BACKEND"),
+        202: "PROC",
+    }
+
+    def check_state(h):
+        val = states[h]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    nixl.check_xfer_state.side_effect = check_state
+    t = _make_transport(nixl)
+    mem_desc = serialize_region_layout((0, 4, 64, 0))
+    agent = t.add_remote_peer(b"meta", mem_desc)
+
+    try:
+        # Case 1: transfer() raises and check_xfer_state() keeps raising the
+        # cached backend error (NIXL 1.5.2 behavior) -> fails closed, keeping
+        # handle 201 parked so blocks and registered memory cannot be reused.
+        nixl.transfer.side_effect = RuntimeError("partial ucx failure")
+        with pytest.raises(PartialTransferError) as exc_info:
+            t.post_read([0], agent, [0], notif_msg=b"s:1:a")
+        assert exc_info.value.handle == 201
+        assert t.xfer_in_flight(201)
+        assert t.region_in_use()
+
+        # Case 2: normal post_read succeeds (unparked active handle 202).
+        nixl.transfer.side_effect = None
+        h2 = t.post_read([1], agent, [1], notif_msg=b"s:2:b")
+        assert h2 == 202
+        t.remove_remote_peer(agent)
+        nixl.remove_remote_agent.assert_not_called()
+
+        # deregister() with unparked handle 202 still PROC must park & defer.
+        t.deregister()
+        nixl.deregister_memory.assert_not_called()
+        assert t.region_in_use()
+        assert t.xfer_in_flight(202)
+
+        # Even after handle 202 settles, cached error on 201 keeps failing
+        # closed (peer removal and deregistration remain deferred).
+        states[202] = "DONE"
+        assert not t.xfer_in_flight(202)
+        assert t.xfer_in_flight(201)
+        assert t.region_in_use()
+        nixl.remove_remote_agent.assert_not_called()
+        nixl.deregister_memory.assert_not_called()
+
+        # Once a terminal state is confirmed for 201, cleanup finishes.
+        states[201] = "DONE"
+        assert not t.region_in_use()
+        nixl.remove_remote_agent.assert_called_once_with(agent)
+        nixl.deregister_memory.assert_called_once()
+    finally:
+        if t in nixl_mod._UNSETTLED:
+            nixl_mod._UNSETTLED.remove(t)
+
+
 # ── post_read ─────────────────────────────────────────────────────────────────
 
 

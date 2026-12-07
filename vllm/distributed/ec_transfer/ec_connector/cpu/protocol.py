@@ -40,9 +40,14 @@ EXPECTED_NACKS = RETRYABLE_NACKS | {XferStatus.NACK_MISSING}
 class XferReq(  # type: ignore[call-arg]
     msgspec.Struct,
     tag="req",
-    omit_defaults=True,
 ):
-    """Consumer → Producer: I want to READ mm_hash; pin it and tell me where."""
+    """Consumer → Producer: I want to READ mm_hash; pin it and tell me where.
+
+    omit_defaults is intentionally left off so connector_version is always
+    serialized on the wire; otherwise a pre-v4 producer decoding an omitted
+    connector_version would assume its own default (v3) instead of returning
+    NACK_VERSION.
+    """
 
     mm_hash: str
     compatibility_hash: str

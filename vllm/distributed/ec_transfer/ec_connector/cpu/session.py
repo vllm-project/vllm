@@ -41,6 +41,8 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq import (
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
+    PartialTransferError,
+    PeerRemovalPendingError,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
     EC_CONNECTOR_VERSION,
@@ -234,6 +236,11 @@ class ConsumerXfer:
         """Stop waiting for this READ; its blocks stay held until it settles."""
         self._quarantined = True
         self.deadline = now + _CONSUMER_QUARANTINE_TIMEOUT_S
+
+    def quarantine_released(self, handle: Any) -> None:
+        """Hold blocks for a released handle that may still have DMA in flight."""
+        self._quarantined = True
+        self._released_handle = handle
 
     def _poll_quarantined(self, now: float) -> XferState:
         if self.transfer_handle is None:
@@ -609,8 +616,9 @@ class ConsumerSession:
                 continue
             self._dispatch_ack(ack, now)
 
+        poll_now = max(now, time.monotonic())
         for mm_hash, xfer in list(self._xfers.items()):
-            state = xfer.poll(now)
+            state = xfer.poll(poll_now)
             if state == XferState.DONE:
                 self._completed.add(mm_hash)
                 del self._xfers[mm_hash]
@@ -634,17 +642,26 @@ class ConsumerSession:
                 self._newly_quarantined.add(mm_hash)
                 del self._xfers[mm_hash]
 
-        self._drain_quarantine(now)
+        self._drain_quarantine(poll_now)
 
     def _dispatch_ack(self, ack: XferAck, now: float | None = None) -> None:
         xfer = self._xfers.get(ack.mm_hash)
         if xfer is None or xfer.transfer_handle is not None:
             return  # unknown mm_hash or duplicate ack
 
-        if ack.request_id != xfer.request_id or ack.session_id != self._session_id:
+        is_legacy_nack = (
+            ack.status != XferStatus.OK
+            and ack.request_id == 0
+            and ack.session_id in ("", self._session_id)
+        )
+        if not is_legacy_nack and (
+            ack.request_id != xfer.request_id or ack.session_id != self._session_id
+        ):
             # Drop stale ACK/NACK replies from earlier timed-out attempts (or
             # mismatched sessions) so they cannot start a READ or tombstone a
-            # newer retry.
+            # newer retry. Pre-v4 producers omit session_id/request_id on NACKs
+            # (including NACK_VERSION), so accept NACKs with request_id == 0
+            # while still requiring exact correlation for OK replies.
             logger.debug(
                 "EC consumer: ignoring stale XferAck (%s) for mm_hash=%s from "
                 "%s:%d (got req=%d, expected req=%d)",
@@ -657,8 +674,11 @@ class ConsumerSession:
             )
             return
 
-        if now is None:
-            now = time.monotonic()
+        # Sample the monotonic clock per reply rather than trusting only the
+        # batch-level timestamp: handling an earlier ACK in the same batch can
+        # stall past a later reply's ACK deadline or producer pin lease.
+        current_now = time.monotonic()
+        now = current_now if now is None else max(now, current_now)
         if now >= xfer.deadline:
             # The attempt has already reached its ACK deadline; let poll()
             # transition it to ACK_TIMEOUT rather than posting a READ or
@@ -709,6 +729,17 @@ class ConsumerSession:
 
         try:
             agent_name = self._ensure_registered(ack.agent_metadata, ack.mem_descriptor)
+        except PeerRemovalPendingError:
+            logger.warning(
+                "EC Connector: deferring re-registration of peer %s:%d for "
+                "mm_hash=%s while orphaned READs drain; will re-request",
+                self._addr[0],
+                self._addr[1],
+                ack.mm_hash,
+            )
+            del self._xfers[ack.mm_hash]
+            self._retryable.add(ack.mm_hash)
+            return
         except Exception:
             logger.exception(
                 "EC Connector: failed to register peer %s:%d for mm_hash=%s",
@@ -721,7 +752,8 @@ class ConsumerSession:
             return
 
         # Re-check the monotonic clock immediately before posting the READ in
-        # case peer registration stalled across the producer's pin lease.
+        # case peer registration stalled across the producer's pin lease or
+        # this attempt's ACK deadline.
         now_after_reg = max(now, time.monotonic())
         if now_after_reg >= xfer.lease_deadline:
             logger.warning(
@@ -734,8 +766,45 @@ class ConsumerSession:
             del self._xfers[ack.mm_hash]
             self._retryable.add(ack.mm_hash)
             return
+        if now_after_reg >= xfer.deadline:
+            logger.warning(
+                "EC consumer: ACK deadline expired during peer registration "
+                "for mm_hash=%s from %s:%d; will re-request",
+                ack.mm_hash,
+                self._addr[0],
+                self._addr[1],
+            )
+            del self._xfers[ack.mm_hash]
+            self._retryable.add(ack.mm_hash)
+            return
 
-        if not xfer.handle_ack(ack, agent_name, now=now_after_reg):
+        try:
+            started = xfer.handle_ack(ack, agent_name, now=now_after_reg)
+        except PartialTransferError as exc:
+            logger.exception(
+                "EC Connector: partial READ failure for mm_hash=%s from %s:%d; "
+                "quarantining blocks until transfer settles",
+                ack.mm_hash,
+                self._addr[0],
+                self._addr[1],
+            )
+            xfer.quarantine_released(exc.handle)
+            self._quarantined.append(xfer)
+            self._newly_quarantined.add(ack.mm_hash)
+            del self._xfers[ack.mm_hash]
+            return
+        except Exception:
+            logger.exception(
+                "EC Connector: failed to post READ for mm_hash=%s from %s:%d",
+                ack.mm_hash,
+                self._addr[0],
+                self._addr[1],
+            )
+            del self._xfers[ack.mm_hash]
+            self._tombstoned.add(ack.mm_hash)
+            return
+
+        if not started:
             del self._xfers[ack.mm_hash]
             if time.monotonic() >= xfer.lease_deadline:
                 logger.warning(
@@ -760,6 +829,8 @@ class ConsumerSession:
                 self._addr[1],
             )
             self._data.remove_remote_peer(self._nixl_agent_name)
+            self._nixl_agent_name = None
+            self._nixl_metadata_bytes = None
         agent_name = self._data.add_remote_peer(metadata, mem_descriptor)
         self._nixl_agent_name = agent_name
         self._nixl_metadata_bytes = metadata

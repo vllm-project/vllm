@@ -1025,3 +1025,248 @@ def test_consumer_xfer_rechecks_lease_after_observing_done(monkeypatch):
     clock[0] = poll_ts
     assert x.poll(poll_ts) == XferState.READ_FAILED
     data.release_xfer_handle.assert_called_once_with(99)
+
+
+def test_consumer_session_accepts_legacy_nack_without_request_id(caplog):
+    """During a rolling upgrade against a pre-v4 producer, NACK replies omit
+    session_id and request_id (decoding as '' and 0). ConsumerSession must
+    still act on them (logging NACK_VERSION at WARNING and tombstoning) while
+    continuing to drop uncorrelatable OK replies and wrong-session NACKs."""
+    import logging
+
+    import msgspec
+
+    data = _make_data(xfer_state="DONE")
+    data.add_remote_peer.return_value = "agent-1"
+    s = _make_consumer_session(data)
+    now = time.monotonic()
+
+    # Uncorrelatable OK (request_id=0, session_id="") must still be ignored.
+    s.start_xfer("h1", [0, 1], deadline=now + 10.0)
+    legacy_ok = msgspec.msgpack.encode(
+        XferAck(
+            mm_hash="h1",
+            status=XferStatus.OK,
+            src_block_indices=[5, 6],
+            agent_metadata=b"meta",
+            mem_descriptor=b"desc",
+        )
+    )
+    wrong_session_nack = msgspec.msgpack.encode(
+        XferAck(
+            mm_hash="h1",
+            status=XferStatus.NACK_VERSION,
+            session_id="other-session",
+            request_id=0,
+        )
+    )
+    s.poll([legacy_ok, wrong_session_nack], now)
+    data.post_read.assert_not_called()
+    r = s.take_results()
+    assert not r.completed and not r.tombstoned and not r.retryable
+    assert s.has_in_flight()
+
+    # Pre-v4 NACK_VERSION (request_id=0, session_id="") tombstones immediately
+    # and logs at WARNING.
+    legacy_version_nack = msgspec.msgpack.encode(
+        XferAck(mm_hash="h1", status=XferStatus.NACK_VERSION)
+    )
+    with caplog.at_level(logging.WARNING):
+        s.poll([legacy_version_nack], now)
+    r = s.take_results()
+    assert "h1" in r.tombstoned
+    assert not r.retryable
+    assert not s.has_in_flight()
+    assert any(
+        rec.levelno >= logging.WARNING and "NACK_VERSION" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Pre-v4 NACK_NOT_READY remains retryable.
+    s.start_xfer("h2", [2, 3], deadline=now + 10.0)
+    legacy_not_ready = msgspec.msgpack.encode(
+        XferAck(mm_hash="h2", status=XferStatus.NACK_NOT_READY)
+    )
+    s.poll([legacy_not_ready], now)
+    r = s.take_results()
+    assert "h2" in r.retryable
+    assert not r.tombstoned
+
+
+def test_consumer_session_batch_ack_deadline_expires_during_dispatch(monkeypatch):
+    """If handling an earlier ACK in a poll() batch advances the monotonic
+    clock past a later reply's ACK deadline (even while its pin lease is still
+    valid), the later OK must not post a READ and must transition to retryable
+    in the same poll() call."""
+    import msgspec
+
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    data = _make_data(xfer_state="DONE")
+    data.add_remote_peer.return_value = "agent-1"
+    posted: list[bytes] = []
+
+    def slow_post_read(local_idx, agent, remote_idx, *, notif_msg, deadline=None):
+        posted.append(notif_msg)
+        # Processing h1 stalls past h2's ACK deadline (1005.0), while h2's
+        # producer pin lease (1030.0) is still well in the future.
+        clock[0] = 1005.5
+        return 99
+
+    data.post_read.side_effect = slow_post_read
+    s = _make_consumer_session(data)
+
+    # Both attempts have a 5s ACK deadline (< 30s PRODUCER_PIN_LEASE_S).
+    s.start_xfer("h1", [0, 1], deadline=clock[0] + 5.0)
+    s.start_xfer("h2", [2, 3], deadline=clock[0] + 5.0)
+
+    poll_ts = 1004.5
+    clock[0] = poll_ts
+    ack1 = msgspec.msgpack.encode(
+        _ok_ack(mm_hash="h1", session_id=s._session_id, request_id=1)
+    )
+    ack2 = msgspec.msgpack.encode(
+        _ok_ack(mm_hash="h2", session_id=s._session_id, request_id=2)
+    )
+
+    s.poll([ack1, ack2], poll_ts)
+
+    assert len(posted) == 1
+    assert posted[0] == f"{s._session_id}:1:h1".encode()
+    results = s.take_results()
+    assert "h1" in results.completed
+    assert "h2" in results.retryable
+    assert "h2" not in results.completed
+    assert "h2" not in results.tombstoned
+    assert not s.has_in_flight()
+
+
+def test_consumer_session_rechecks_ack_deadline_after_peer_registration(monkeypatch):
+    """If peer registration stalls past an attempt's ACK deadline while the
+    producer pin lease is still valid, _dispatch_ack must not post a READ."""
+    import msgspec
+
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    data = _make_data(xfer_state="DONE")
+
+    def slow_register(_meta, _desc):
+        clock[0] = 1005.5  # past 5s ACK deadline, before 30s pin lease
+        return "agent-1"
+
+    data.add_remote_peer.side_effect = slow_register
+    s = _make_consumer_session(data)
+    s.start_xfer("h1", [0, 1], deadline=clock[0] + 5.0)
+
+    poll_ts = 1004.5
+    clock[0] = poll_ts
+    raw_ack = msgspec.msgpack.encode(
+        _ok_ack(mm_hash="h1", session_id=s._session_id, request_id=1)
+    )
+    s.poll([raw_ack], poll_ts)
+
+    data.post_read.assert_not_called()
+    results = s.take_results()
+    assert "h1" in results.retryable
+    assert not results.completed
+    assert not s.has_in_flight()
+
+
+def test_consumer_session_v4_to_v3_rolling_upgrade_handshake(caplog):
+    """End-to-end wire check: a v4 ConsumerSession.start_xfer() payload must
+    cause a v3 decoder (default connector_version=3) to emit NACK_VERSION
+    without session_id/request_id, and the v4 consumer must tombstone and log
+    at WARNING immediately."""
+    import logging
+
+    import msgspec
+
+    class _V3XferReq(msgspec.Struct, tag="req", omit_defaults=True):
+        mm_hash: str
+        compatibility_hash: str
+        session_id: str = ""
+        connector_version: int = 3
+
+    class _V3XferAck(msgspec.Struct, tag="ack", omit_defaults=True):
+        mm_hash: str
+        status: XferStatus
+
+    data = _make_data(xfer_state="DONE")
+    s = _make_consumer_session(data)
+    now = time.monotonic()
+    s.start_xfer("h1", [0, 1], deadline=now + 10.0)
+
+    # Decode the exact wire bytes sent by start_xfer() with a pre-v4 schema.
+    raw_req = s._zmq.send.call_args[0][0]
+    v3_req = msgspec.msgpack.decode(raw_req, type=_V3XferReq)
+    assert v3_req.connector_version != 3
+
+    v3_nack = msgspec.msgpack.encode(
+        _V3XferAck(mm_hash=v3_req.mm_hash, status=XferStatus.NACK_VERSION)
+    )
+    with caplog.at_level(logging.WARNING):
+        s.poll([v3_nack], now)
+
+    results = s.take_results()
+    assert "h1" in results.tombstoned
+    assert not results.retryable
+    assert not results.completed
+    data.post_read.assert_not_called()
+    assert any(
+        rec.levelno >= logging.WARNING and "NACK_VERSION" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_consumer_session_retries_pending_peer_removal_and_quarantines_partial_read():
+    """PeerRemovalPendingError during peer re-registration must mark the
+    attempt retryable (not tombstoned), and PartialTransferError during
+    post_read must quarantine blocks until the handle settles."""
+    import msgspec
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+        PartialTransferError,
+        PeerRemovalPendingError,
+    )
+
+    data = _make_data(xfer_state="PROC")
+    s = _make_consumer_session(data)
+    now = time.monotonic()
+
+    # Case 1: same-name peer still draining orphaned READ -> retryable.
+    data.add_remote_peer.side_effect = PeerRemovalPendingError("draining")
+    s.start_xfer("h1", [0, 1], deadline=now + 10.0)
+    raw_ack1 = msgspec.msgpack.encode(
+        _ok_ack(mm_hash="h1", session_id=s._session_id, request_id=1)
+    )
+    s.poll([raw_ack1], now)
+    r = s.take_results()
+    assert "h1" in r.retryable
+    assert "h1" not in r.tombstoned
+
+    # Case 2: transfer() raises after posting partial UCX descriptors ->
+    # quarantine blocks until xfer_in_flight(handle) clears.
+    data.add_remote_peer.side_effect = None
+    data.add_remote_peer.return_value = "agent-1"
+    data.post_read.side_effect = PartialTransferError("partial", handle=555)
+    data.xfer_in_flight.return_value = True
+
+    s.start_xfer("h2", [2, 3], deadline=now + 10.0)
+    raw_ack2 = msgspec.msgpack.encode(
+        _ok_ack(mm_hash="h2", session_id=s._session_id, request_id=2)
+    )
+    s.poll([raw_ack2], now)
+    r = s.take_results()
+    assert "h2" in r.quarantined
+    assert "h2" not in r.tombstoned
+    assert not r.settled
+    assert s.has_in_flight()
+
+    # Once the partial handle settles, the quarantined xfer clears its blocks.
+    data.xfer_in_flight.return_value = False
+    s.poll([], now + 1.0)
+    r = s.take_results()
+    assert r.settled == [("h2", [2, 3])]
+    assert not s.has_in_flight()

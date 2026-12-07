@@ -7,6 +7,8 @@ from typing import Any
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
+    PartialTransferError,
+    PeerRemovalPendingError,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
     build_block_descs_array,
@@ -59,6 +61,12 @@ class NixlDataTransport(DataTransport):
         self._region = region
         # agent_name → remote dlist handle (from add_remote_peer, used by post_read)
         self._peer_handles: dict[str, int] = {}
+        # Active/unsettled READ handle → remote agent_name. Used to defer
+        # remove_remote_agent() while orphaned READs remain in flight so NIXL
+        # does not fail check_xfer_state() with NOT_FOUND before UCX finishes.
+        self._handle_peers: dict[Any, str] = {}
+        # Remote agents whose removal was deferred until their READs settle.
+        self._deferred_peer_removals: set[str] = set()
         # Transfer handles that could not be safely released while still in
         # flight (or whose state could not be verified terminal). Kept so
         # xfer_in_flight() / region_in_use() hold their target blocks and
@@ -120,24 +128,66 @@ class NixlDataTransport(DataTransport):
 
         Returns agent_name for use in post_read() and remove_remote_peer().
         """
-        agent_name = self._nixl.add_remote_agent(metadata)
-        remote_blocks = build_block_descs_array(
-            *deserialize_region_layout(mem_descriptor)
-        )
-        remote_xfer_descs = self._nixl.get_xfer_descs(remote_blocks, _NIXL_DRAM)
-        self._peer_handles[agent_name] = self._nixl.prep_xfer_dlist(
-            agent_name, remote_xfer_descs
-        )
+        # Drain any already-settled parked handles first so a peer that just
+        # finished draining can be re-registered immediately.
+        self._reap_parked()
+        try:
+            agent_name = self._nixl.add_remote_agent(metadata)
+        except Exception as exc:
+            if self._deferred_peer_removals:
+                raise PeerRemovalPendingError(
+                    "EC: cannot register remote peer while deferred peer "
+                    "removal is still draining in-flight READs"
+                ) from exc
+            raise
+        try:
+            remote_blocks = build_block_descs_array(
+                *deserialize_region_layout(mem_descriptor)
+            )
+            remote_xfer_descs = self._nixl.get_xfer_descs(remote_blocks, _NIXL_DRAM)
+            self._peer_handles[agent_name] = self._nixl.prep_xfer_dlist(
+                agent_name, remote_xfer_descs
+            )
+        except Exception:
+            if agent_name not in self._peer_handles:
+                self.remove_remote_peer(agent_name)
+            raise
+        self._deferred_peer_removals.discard(agent_name)
         return agent_name
 
-    def remove_remote_peer(self, agent_name: str) -> None:
-        self._peer_handles.pop(agent_name, None)
+    def _has_active_handles(self, agent_name: str) -> bool:
+        return any(peer == agent_name for peer in self._handle_peers.values())
+
+    def _remove_remote_agent(self, agent_name: str) -> None:
         try:
             self._nixl.remove_remote_agent(agent_name)
         except Exception:
             logger.warning(
                 "EC: remove_remote_peer failed for %s", agent_name, exc_info=True
             )
+
+    def _clear_handle_peer(self, handle: Any) -> None:
+        agent_name = self._handle_peers.pop(handle, None)
+        if (
+            agent_name is not None
+            and agent_name in self._deferred_peer_removals
+            and not self._has_active_handles(agent_name)
+        ):
+            self._deferred_peer_removals.discard(agent_name)
+            self._remove_remote_agent(agent_name)
+
+    def remove_remote_peer(self, agent_name: str) -> None:
+        self._peer_handles.pop(agent_name, None)
+        if self._has_active_handles(agent_name):
+            self._deferred_peer_removals.add(agent_name)
+            logger.debug(
+                "EC: deferring remove_remote_peer for %s while READ(s) remain "
+                "in flight",
+                agent_name,
+            )
+            return
+        self._deferred_peer_removals.discard(agent_name)
+        self._remove_remote_agent(agent_name)
 
     def post_read(
         self,
@@ -172,7 +222,23 @@ class NixlDataTransport(DataTransport):
                     exc_info=True,
                 )
             return None
-        self._nixl.transfer(handle)
+        self._handle_peers[handle] = agent_name
+        try:
+            self._nixl.transfer(handle)
+        except Exception as exc:
+            # NIXL/UCX transfer() can raise after posting part of the request,
+            # and NIXL 1.5.2 caches that error on subsequent check_xfer_state()
+            # calls. release_xfer_handle() fails closed by parking the handle so
+            # target blocks and registered memory cannot be reused while partial
+            # RDMA writes may still be in flight.
+            self.release_xfer_handle(handle)
+            if self.xfer_in_flight(handle):
+                raise PartialTransferError(
+                    f"EC: NIXL transfer() failed with READ still in flight "
+                    f"for {agent_name}",
+                    handle=handle,
+                ) from exc
+            raise
         return handle
 
     def get_new_notifs(self) -> dict[str, list[bytes]]:
@@ -229,8 +295,10 @@ class NixlDataTransport(DataTransport):
                 self._park_handle(handle)
             else:
                 self._unpark_handle(handle)
+                self._clear_handle_peer(handle)
             return
         self._unpark_handle(handle)
+        self._clear_handle_peer(handle)
 
     def _poll_parked_handle(self, handle: Any) -> bool:
         """Return True while *handle* may still write into local memory.
@@ -258,6 +326,7 @@ class NixlDataTransport(DataTransport):
                 exc_info=True,
             )
         self._unpark_handle(handle)
+        self._clear_handle_peer(handle)
         return False
 
     def xfer_in_flight(self, handle: Any) -> bool:
@@ -274,14 +343,21 @@ class NixlDataTransport(DataTransport):
         # If deregister() previously deferred deregister_memory() because reads
         # were in flight, and those reads have since settled, finish
         # deregistering before telling the caller it is safe to unmap.
-        if not self._parked and self._deregister_deferred:
+        if not self._parked and not self._handle_peers and self._deregister_deferred:
             self.deregister()
-        return bool(self._parked) or self._deregister_deferred
+        return (
+            bool(self._parked) or bool(self._handle_peers) or self._deregister_deferred
+        )
 
     def deregister(self) -> None:
         if self._reg_descs is None:
             self._deregister_deferred = False
             return
+        # Ensure any still-tracked unparked READs are either released or parked
+        # before deciding whether local memory can be deregistered safely.
+        for handle in list(self._handle_peers):
+            if handle not in self._parked:
+                self.release_xfer_handle(handle)
         self._reap_parked()
         if self._parked:
             self._deregister_deferred = True

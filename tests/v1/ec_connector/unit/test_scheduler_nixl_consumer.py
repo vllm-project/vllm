@@ -556,3 +556,114 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._cache.get("h1") is None
     assert s._orphaned_xfers == []
     s.shutdown()
+
+
+def test_peer_down_reclaims_blocks_with_nixl_deferred_agent_removal(monkeypatch):
+    """On peer-down, closing the ConsumerSession must not remove the remote
+    NIXL agent while an orphaned READ is still in flight; otherwise NIXL 1.5.2
+    raises NOT_FOUND on check_xfer_state() and strands the target blocks in
+    quarantine indefinitely."""
+    from unittest.mock import MagicMock, patch
+
+    import msgspec
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+        NixlDataTransport,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+        XferAck,
+        XferStatus,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+        ConsumerSession,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+        serialize_region_layout,
+    )
+
+    nixl_path = "vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl"
+    nixl = MagicMock()
+    nixl.get_agent_metadata.return_value = b"consumer-meta"
+    nixl.get_reg_descs.return_value = MagicMock()
+    nixl.get_xfer_descs.return_value = MagicMock()
+    nixl.prep_xfer_dlist.side_effect = [11, 22]
+    nixl.add_remote_agent.return_value = "producer-agent"
+    nixl.make_prepped_xfer.return_value = 77
+
+    removed_agents: set[str] = set()
+    xfer_state = ["PROC"]
+
+    def check_state(handle):
+        if "producer-agent" in removed_agents:
+            raise RuntimeError("NIXL_ERR_NOT_FOUND")
+        return xfer_state[0]
+
+    def remove_agent(name):
+        removed_agents.add(name)
+
+    nixl.check_xfer_state.side_effect = check_state
+    nixl.remove_remote_agent.side_effect = remove_agent
+
+    with (
+        patch(f"{nixl_path}.NixlWrapper", return_value=nixl),
+        patch(f"{nixl_path}.nixl_agent_config", return_value=MagicMock()),
+    ):
+        data = NixlDataTransport("consumer", 0, _N, _BS, _N * _BS)
+    data._nixl = nixl
+
+    s = _consumer_sched(monkeypatch)
+    s._data = data
+    s._transport.remove = MagicMock()
+    entry = s._cache.alloc("h1", 2, (1, _HID))
+    assert entry is not None
+
+    session = ConsumerSession(
+        addr=("h", 1),
+        zmq_conn=MagicMock(),
+        transport=s._transport,
+        data=data,
+        compat_hash="c",
+    )
+    session.start_xfer("h1", list(entry.block_ids), deadline=time.monotonic() + 60)
+    raw_ack = msgspec.msgpack.encode(
+        XferAck(
+            mm_hash="h1",
+            status=XferStatus.OK,
+            session_id=session._session_id,
+            request_id=1,
+            src_block_indices=[0, 1],
+            agent_metadata=b"producer-meta",
+            mem_descriptor=serialize_region_layout((0, _N, _BS, 0)),
+        )
+    )
+    session.poll([raw_ack], time.monotonic())
+    nixl.transfer.assert_called_once_with(77)
+
+    s._sessions[("h", 1)] = session
+    s._in_flight.add("h1")
+
+    # Producer goes down: session quarantines the READ, scheduler adopts it as
+    # an orphan, and session.close() calls remove_remote_peer().
+    s._on_peer_down(("h", 1))
+    assert ("h", 1) not in s._sessions
+    assert len(s._orphaned_xfers) == 1
+    assert "producer-agent" not in removed_agents
+    nixl.remove_remote_agent.assert_not_called()
+
+    # While still PROC, polling succeeds (no NOT_FOUND) and blocks stay held.
+    s._poll_step()
+    assert s._cache.get("h1") is not None
+    assert len(s._orphaned_xfers) == 1
+    assert s._cache.alloc("fill", _N) is None
+
+    # Once the orphaned READ finishes, blocks are reclaimed and the deferred
+    # remote-agent removal runs.
+    xfer_state[0] = "DONE"
+    s._poll_step()
+    assert s._orphaned_xfers == []
+    assert s._cache.get("h1") is None
+    nixl.release_xfer_handle.assert_called_once_with(77)
+    nixl.remove_remote_agent.assert_called_once_with("producer-agent")
+    # All blocks are back in the free pool.
+    assert s._cache.alloc("reclaimed", _N) is not None
+    s.shutdown()
