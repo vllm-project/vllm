@@ -333,6 +333,23 @@ class TestReloadEqualsColdStart:
 
 
 class TestUnsent:
+    def test_draft_update_only_requires_its_own_parameters(self):
+        target = _cold_start(_checkpoint())
+        draft = _cold_start(_checkpoint())
+        # Sharing happens after both cold starts. This weight keeps its layout.
+        draft.attn.kv_b = target.attn.kv_b
+        before = _state(target)
+        updated = _checkpoint(1.01)
+        del updated["attn.kv_b.weight"]
+        _reload(draft, updated)
+        _assert_same(_state(target), before, addresses=True)
+        _assert_same(
+            _state(draft), _state(_cold_start(_checkpoint(1.01))), names=["proj.weight"]
+        )
+        del updated["proj.weight"]
+        with pytest.raises(RuntimeError, match=r"did not load 1 .*proj\.weight"):
+            _reload(draft, updated)
+
     def test_missing_parameter_raises_before_post_processing(self):
         model = _cold_start(_checkpoint())
         before = _state(model)
@@ -778,10 +795,11 @@ _IPC = SimpleNamespace(backend="ipc")
     "overrides,expected",
     [
         ({"weight_transfer_config": _IPC}, True),
-        ({}, False),
+        ({}, True),
         ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
+        ({"lora_config": object()}, False),
     ],
-    ids=["updates", "no-updates", "lora"],
+    ids=["updates", "no-weight-transfer-config", "lora-with-updates", "lora"],
 )
 def test_direct_reload_enabled(monkeypatch, overrides, expected):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
