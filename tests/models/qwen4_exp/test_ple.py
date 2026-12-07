@@ -1106,12 +1106,28 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     )
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only allocation")
-def test_rocm_pinned_table_is_pinned_at_its_exact_size() -> None:
-    """The table must not pin a power-of-two block through torch's allocator."""
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
+)
+@pytest.mark.parametrize("use_thp", [False, True])
+@pytest.mark.parametrize("register_fails", [False, True])
+def test_pinned_table_follows_use_thp(monkeypatch, register_fails, use_thp) -> None:
+    """With use_thp, and always on ROCm, the table is pinned at its exact size.
+    Otherwise, or if registration fails, it goes through torch's allocator."""
+    monkeypatch.setattr(
+        ngram_embedding_module,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(
+            engram_config=EngramConfig(dp_shared_memory=False, use_thp=use_thp)
+        ),
+        raising=False,
+    )
+    if register_fails:
+        monkeypatch.setattr(
+            torch.cuda.cudart(), "cudaHostRegister", lambda *_: SimpleNamespace(value=1)
+        )
     # 64 MiB + 4 KiB of BF16: torch's caching host allocator would pin 128 MiB.
     num_embeddings, embedding_dim = (32 << 10) + 2, 1024
-    nbytes = num_embeddings * embedding_dim * torch.bfloat16.itemsize
     embedding = Qwen4ExpPLEPinnedHostEmbedding.__new__(Qwen4ExpPLEPinnedHostEmbedding)
     before = torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
 
@@ -1119,11 +1135,13 @@ def test_rocm_pinned_table_is_pinned_at_its_exact_size() -> None:
         num_embeddings, embedding_dim, torch.bfloat16
     )
 
+    after = torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
     assert weight.shape == (num_embeddings, embedding_dim)
     assert weight.dtype == torch.bfloat16
     assert weight.is_pinned()
-    assert weight.untyped_storage().nbytes() == nbytes
-    assert torch.cuda.host_memory_stats().get("allocated_bytes.current", 0) == before
+    exact = (use_thp or current_platform.is_rocm()) and not register_fails
+    # Exact-size storage stays outside torch's caching host allocator.
+    assert (after == before) == exact
     source = torch.randn(num_embeddings, embedding_dim, device="cuda:0")
     weight.copy_(source.to(torch.bfloat16))
     assert torch.equal(weight.to("cuda:0"), source.to(torch.bfloat16))
