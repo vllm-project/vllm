@@ -1381,12 +1381,16 @@ pub enum DecisionsReadStrategyArg {
     #[serde(rename = "NextTokenStrategy")]
     #[value(name = "NextTokenStrategy")]
     NextToken,
+    #[serde(rename = "LiquidStrategy")]
+    #[value(name = "LiquidStrategy")]
+    Liquid,
 }
 
 impl From<DecisionsReadStrategyArg> for DecisionsReadStrategy {
     fn from(strategy: DecisionsReadStrategyArg) -> Self {
         match strategy {
             DecisionsReadStrategyArg::NextToken => Self::NextToken,
+            DecisionsReadStrategyArg::Liquid => Self::Liquid,
         }
     }
 }

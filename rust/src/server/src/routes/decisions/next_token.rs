@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use futures::future;
 use serde_json::Value;
@@ -19,6 +20,7 @@ use vllm_text::tokenizer::Tokenizer;
 use vllm_text::{FinishReason, Prompt, TextDecodeOptions, TextOutputStreamExt as _};
 
 use super::questions::{Question, QuestionType, label_softmax};
+use crate::DecisionsReadStrategy;
 use crate::error::{
     ApiError, bail_invalid_request, chat_request_error, engine_error, text_request_error,
 };
@@ -31,10 +33,32 @@ pub(super) const MAX_QUESTIONS: usize = 64;
 /// as the first token of the reply. Probed once at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NextTokenReads {
+    pub(super) strategy: DecisionsReadStrategy,
     /// The generation prompt's token IDs after its last added token.
     tail: Vec<u32>,
     /// The reply's first token for each label of every question type.
     label_ids: HashMap<&'static str, u32>,
+}
+
+/// Flat engine token IDs. When options admit aliases, each range is one option.
+#[derive(Default)]
+pub(super) struct LabelTokens {
+    pub ids: Vec<u32>,
+    pub groups: Vec<Range<usize>>,
+}
+
+impl LabelTokens {
+    fn probabilities(&self, logprobs: &[f64]) -> Vec<f64> {
+        if self.groups.is_empty() {
+            return label_softmax(logprobs);
+        }
+        let best: Vec<_> = self
+            .groups
+            .iter()
+            .map(|g| logprobs[g.clone()].iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            .collect();
+        label_softmax(&best)
+    }
 }
 
 /// One question's answer distribution and token usage.
@@ -66,7 +90,7 @@ impl NextTokenReads {
     /// Probe the chat template: every label of every question type must be
     /// one token, distinct within its type, as the first token of the reply.
     /// Fails otherwise, and the decision endpoints stay off.
-    pub(crate) fn probe(chat: &ChatLlm) -> Result<Self, String> {
+    pub(crate) fn probe(chat: &ChatLlm, strategy: DecisionsReadStrategy) -> Result<Self, String> {
         let request = chat_request(
             "decisions-probe".to_owned(),
             vec![ChatMessage::text(ChatRole::User, "x")],
@@ -105,7 +129,11 @@ impl NextTokenReads {
                 }
             }
         }
-        Ok(Self { tail, label_ids })
+        Ok(Self {
+            strategy,
+            tail,
+            label_ids,
+        })
     }
 
     /// Read each question as one request: the state, then the question, as a
@@ -132,13 +160,25 @@ impl NextTokenReads {
         let mut prepared = Vec::with_capacity(questions.len());
         let mut question_label_ids = Vec::with_capacity(questions.len());
         for (index, question) in questions.iter().enumerate() {
-            let label_ids: Vec<u32> =
-                (question.labels().iter()).map(|label| self.label_ids[label]).collect();
+            let (content, labels) = match self.strategy {
+                DecisionsReadStrategy::NextToken => {
+                    let ids = question.labels().iter().map(|label| self.label_ids[label]).collect();
+                    (
+                        format!("{state}\n\n{}", question.prompt()),
+                        LabelTokens {
+                            ids,
+                            ..Default::default()
+                        },
+                    )
+                }
+                DecisionsReadStrategy::Liquid => {
+                    super::liquid::prepare(&*text.tokenizer(), state, question)?
+                }
+            };
             let mut messages = Vec::with_capacity(2);
             if let Some(instructions) = instructions.filter(|i| !i.is_empty()) {
                 messages.push(ChatMessage::text(ChatRole::System, instructions));
             }
-            let content = format!("{state}\n\n{}", question.prompt());
             messages.push(ChatMessage::text(ChatRole::User, content));
             let mut request = chat_request(
                 format!("{}-{index}", options.request_id),
@@ -146,7 +186,7 @@ impl NextTokenReads {
                 template_kwargs.clone(),
                 &options,
             );
-            request.sampling_params = sampling_params(&label_ids);
+            request.sampling_params = sampling_params(&labels.ids);
 
             let mut text_request = (chat.request_processor().prepare_for_tokenization(request))
                 .await
@@ -164,7 +204,7 @@ impl NextTokenReads {
                     text_request_error("failed to prepare a decision read", error)
                 })?,
             );
-            question_label_ids.push(label_ids);
+            question_label_ids.push(labels);
         }
 
         // TODO: on hybrid models with prefix caching, prefill the prompts'
@@ -184,17 +224,17 @@ impl NextTokenReads {
         .await?;
 
         let mut reads = Vec::with_capacity(outputs.len());
-        for (index, (output, label_ids)) in outputs.iter().zip(&question_label_ids).enumerate() {
+        for (index, (output, labels)) in outputs.iter().zip(&question_label_ids).enumerate() {
             // Like Python, an engine error fails the whole decision.
             if let FinishReason::Error(error) = &output.finish_reason {
                 return Err(engine_error(error.as_deref()));
             }
-            let logprobs = label_logprobs(output, label_ids, index)?;
+            let logprobs = label_logprobs(output, &labels.ids, index)?;
             let usage = &output.usage;
             let argmax_is_label =
-                (output.token_ids.first()).is_some_and(|id| label_ids.contains(id));
+                (output.token_ids.first()).is_some_and(|id| labels.ids.contains(id));
             reads.push(QuestionRead {
-                probs: label_softmax(&logprobs),
+                probs: labels.probabilities(&logprobs),
                 label_mass: logprobs.iter().map(|logprob| logprob.exp()).sum(),
                 input_tokens: usage.prompt_token_count,
                 output_tokens: usage.output_token_count,
@@ -286,4 +326,22 @@ fn prompt_tail(tokenizer: &dyn Tokenizer, prompt: &[u32]) -> Vec<u32> {
         .rposition(|token_id| added.iter().any(|(_, id)| id == token_id))
         .map_or(0, |position| position + 1);
     prompt[start..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_aliases_use_the_best_logprob_per_option() {
+        let labels = LabelTokens {
+            ids: vec![1, 2, 3],
+            groups: vec![0..2, 2..3],
+        };
+        let logprobs = [0.2_f64.ln(), 0.3_f64.ln(), 0.4_f64.ln()];
+        assert_eq!(
+            labels.probabilities(&logprobs),
+            label_softmax(&logprobs[1..])
+        );
+    }
 }

@@ -5,10 +5,10 @@
 //! probability of each answer to questions about a text, read from the
 //! next-token logprobs of the option labels.
 //!
-//! Only the next-token read strategy is implemented. The Python launcher
-//! passes the strategy Python's `select_read_strategy` picks for the model
-//! ([`crate::DecisionsReadStrategy`]); without one, this answers 501.
+//! The Python launcher passes the model's selected [`crate::DecisionsReadStrategy`].
+//! Without one, both endpoints answer 501.
 
+mod liquid;
 mod next_token;
 mod questions;
 mod structured;
@@ -122,7 +122,7 @@ pub async fn systemone(
         priority: request.priority,
         cache_salt: request.cache_salt.clone(),
     };
-    let state_text = request.state_text();
+    let state_text = request.state_text(reads.strategy);
     let instructions = request.instructions.as_deref();
     let reads = (reads.read(&state.chat, &questions, instructions, &state_text, options))
         .instrument(span)

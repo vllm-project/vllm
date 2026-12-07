@@ -64,7 +64,8 @@ fn chatml_backend(with_yes_no: bool) -> Arc<FakeChatBackend> {
 
 /// A state serving `/v1/decisions` with the probed reads.
 fn with_probed_decisions(state: AppState) -> AppState {
-    let reads = NextTokenReads::probe(&state.chat).expect("probe the chat template");
+    let reads = NextTokenReads::probe(&state.chat, crate::DecisionsReadStrategy::NextToken)
+        .expect("probe the chat template");
     state.with_decisions(Some(reads))
 }
 
@@ -352,7 +353,8 @@ async fn decisions_need_every_label_to_be_one_token() {
         no_engine_requests,
     )
     .await;
-    let error = NextTokenReads::probe(&state.chat).unwrap_err();
+    let error =
+        NextTokenReads::probe(&state.chat, crate::DecisionsReadStrategy::NextToken).unwrap_err();
     engine_task.finish().await;
     expect_test::expect!["label 'yes' is not one distinct token after this model's chat prompt"]
         .assert_eq(&error);
