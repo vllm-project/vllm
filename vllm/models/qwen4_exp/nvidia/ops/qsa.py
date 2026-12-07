@@ -73,6 +73,9 @@ def _is_sm90() -> bool:
     return current_platform.get_device_capability() == (9, 0)
 
 
+_H20_NUM_SMS = 78
+
+
 @lru_cache(maxsize=1)
 def _is_h20() -> bool:
     if (
@@ -81,7 +84,7 @@ def _is_h20() -> bool:
     ):
         return False
     device = torch.accelerator.current_device_index()
-    return current_platform.num_compute_units(device) == 78
+    return current_platform.num_compute_units(device) == _H20_NUM_SMS
 
 
 @lru_cache(maxsize=1)
@@ -691,14 +694,6 @@ def _select_config(
         BLOCK_N, target_splits, num_warps = _select_sm90_config(
             base_programs, use_prefill_config, is_fp8
         )
-        if (
-            is_fp8
-            and num_kv_heads == 1
-            and 1 <= num_rows < 8
-            and qsa_shape == (6, 256, 1600)
-            and _is_h20()
-        ):
-            num_warps = 8
     elif _is_sm100():
         BLOCK_N, target_splits, num_warps = _select_sm100_config(
             base_programs, use_prefill_config, is_fp8
@@ -728,6 +723,16 @@ def _select_config(
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
+    if (
+        is_fp8
+        and num_kv_heads == 1
+        and qsa_shape == (6, 256, 1600)
+        and _is_h20()
+        and base_programs <= 24
+        and num_rows * num_splits <= _H20_NUM_SMS
+    ):
+        # Eight warps win only while the (rows, splits) grid fits one H20 wave.
+        num_warps = 8
     return BLOCK_N, num_warps, num_tiles, num_splits
 
 

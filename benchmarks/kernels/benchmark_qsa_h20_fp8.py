@@ -65,15 +65,21 @@ def main():
     }.items():
         path = Path(module.__file__)
         result["sources"][label] = hashlib.sha256(path.read_bytes()).hexdigest()
+    # Attention (block_topk, rows): 33 splits give 33/66/99 CTAs and 9 splits
+    # give 72/81 CTAs, on both sides of the 78-CTA eight-warp boundary.
+    cases = {
+        "attention": ((512, 1), (512, 2), (512, 3), (128, 8), (128, 9)),
+        "indexer": ((None, 1), (None, 127), (None, 4096)),
+    }
     try:
-        for family in ("attention", "indexer"):
-            for rows in (1, 7, 8) if family == "attention" else (1, 127, 4096):
+        for family, family_cases in cases.items():
+            for block_topk, rows in family_cases:
                 for seed in (617, 20261125):
                     torch.manual_seed(seed)
                     if family == "attention":
                         query = torch.randn(
                             rows, 6, 256, device="cuda", dtype=torch.bfloat16
-                        )
+                        ).to(torch.float8_e4m3fn)
                         keys = arena.as_strided(
                             (blocks, 1600, 1, 256), (args.block_stride, 512, 512, 1)
                         )
@@ -85,16 +91,17 @@ def main():
                         table = torch.tensor(
                             [[blocks - 2, blocks - 1]], device="cuda", dtype=torch.int32
                         )
-                        indices = torch.empty(
-                            rows, 2049, device="cuda", dtype=torch.int32
+                        # Block IDs below 800 keep every selected token inside
+                        # the two filled pages.
+                        block_ids = torch.empty(
+                            rows, block_topk, device="cuda", dtype=torch.int32
                         )
-                        indices[:, :2048] = torch.randperm(3200, device="cuda")[:2048]
-                        indices[:, -1] = 2048
+                        block_ids[:] = torch.randperm(800, device="cuda")[:block_topk]
                         inputs = dict(
                             q=query,
                             k_cache=keys,
                             v_cache=values,
-                            indices=indices,
+                            indices=block_ids,
                             block_table=table,
                             token_to_req=torch.zeros(
                                 rows, device="cuda", dtype=torch.int32
@@ -102,9 +109,17 @@ def main():
                             use_prefill_config=False,
                             k_scale=0.5,
                             v_scale=2.0,
-                            output_gate=torch.randn_like(query),
+                            output_gate=torch.randn(
+                                rows, 6, 256, device="cuda", dtype=torch.bfloat16
+                            ),
+                            positions=torch.full(
+                                (rows,), 2050, device="cuda", dtype=torch.int64
+                            ),
+                            compress_ratio=4,
                         )
-                        output = torch.empty_like(query)
+                        output = torch.empty(
+                            rows, 6, 256, device="cuda", dtype=torch.bfloat16
+                        )
                         functions = {
                             "baseline": partial(
                                 base[family].qsa_sparse_paged_attention,
@@ -182,13 +197,17 @@ def main():
                                 "fall" in str(w.message).lower()
                                 or "disabled" in str(w.message).lower()
                                 for w in caught
-                            ), caught
+                            ), [str(w.message) for w in caught]
                             assert len(times) == 31 and all(
                                 math.isfinite(float(x)) and x > 0 for x in times
                             )
                             samples[label].extend(float(x) * 1000 for x in times)
                     row = dict(
-                        family=family, query_rows=rows, seed=seed, samples_us=samples
+                        family=family,
+                        block_topk=block_topk,
+                        query_rows=rows,
+                        seed=seed,
+                        samples_us=samples,
                     )
                     for label in functions:
                         row[label + "_us"] = statistics.median(samples[label])

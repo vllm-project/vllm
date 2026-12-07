@@ -3025,28 +3025,104 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("fp8", [False, True])
-def test_qsa_short_query_graph_ignores_stale_selection_tail(fp8: bool) -> None:
-    """Warmup covers the H20 launch; shrinking graph counts ignores old indices."""
+def test_qsa_short_query_fp8_launch_is_warmed() -> None:
+    """Warmup compiles the short-row H20 FP8 config; runtime reuses it."""
     from vllm.triton_utils import triton
+
+    if not current_platform.has_device_capability(89):
+        pytest.skip("Native FP8 pointers require sm_89 or newer")
 
     torch.manual_seed(617)
     q = torch.randn(3, 6, 256, device="cuda", dtype=torch.bfloat16)
     gate = torch.randn_like(q)
-    packed = torch.randn(2, 1600, 1, 512, device="cuda", dtype=q.dtype)
-    if fp8:
-        packed = packed.to(torch.float8_e4m3fn)
-    keys, values = packed.split(256, dim=-1)
-    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    q = q.to(torch.float8_e4m3fn)
+    cache = torch.randn(2, 1600, 1, 512, device="cuda", dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    )
+    keys, values = cache.split(256, dim=-1)
+    block_table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
     requests = torch.zeros(3, device="cuda", dtype=torch.int32)
-    indices = torch.empty((3, 66), device="cuda", dtype=torch.int32)
-    indices[:, :-1] = torch.arange(65, device="cuda")
-    indices[:, -1] = 65
-    out = torch.empty_like(q)
-    k_scale, v_scale = (0.5, 2.0) if fp8 else (1.0, 1.0)
-    warm_cache = packed.view(torch.uint8) if fp8 else packed
+    block_ids = torch.full((3, 8), -1, device="cuda", dtype=torch.int32)
+    block_ids[:, :4] = torch.arange(4, device="cuda", dtype=torch.int32)
+    positions = torch.full((3,), 15, device="cuda", dtype=torch.int64)
+    expanded = torch.full((3, 35), -1, device="cuda", dtype=torch.int32)
+    expanded[:, :16] = torch.arange(16, device="cuda", dtype=torch.int32)
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        keys,
+        values,
+        expanded,
+        block_table,
+        requests,
+        256**-0.5,
+        k_scale=0.5,
+        v_scale=2.0,
+    ) * torch.sigmoid(gate)
+
     qsa_ops.warmup_qsa_sparse_paged_attention(
-        warm_cache.transpose(1, 2), table, num_query_heads=6, selection_width=65
+        cache.view(torch.uint8).transpose(1, 2),
+        block_table,
+        num_query_heads=6,
+        block_topk=8,
+        compress_ratio=4,
+    )
+
+    def fail_compile(**kwargs):
+        pytest.fail(f"QSA compiled after warmup: {kwargs.get('fn')}")
+
+    out = torch.empty(3, 6, 256, device="cuda", dtype=torch.bfloat16)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
+        actual = qsa_ops.qsa_sparse_paged_attention(
+            q,
+            keys,
+            values,
+            block_ids,
+            block_table,
+            requests,
+            use_prefill_config=False,
+            out=out,
+            k_scale=0.5,
+            v_scale=2.0,
+            output_gate=gate,
+            positions=positions,
+            compress_ratio=4,
+        )
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("fp8", [False, True])
+def test_qsa_short_query_graph_ignores_stale_selection_tail(fp8: bool) -> None:
+    """Graph replay with a smaller live count skips stale physical rows."""
+    from vllm.triton_utils import triton
+
+    if fp8 and not current_platform.has_device_capability(89):
+        pytest.skip("Native FP8 pointers require sm_89 or newer")
+
+    torch.manual_seed(617)
+    q = torch.randn(3, 6, 256, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn_like(q)
+    cache = torch.randn(2, 1600, 1, 512, device="cuda", dtype=torch.bfloat16)
+    if fp8:
+        q = q.to(torch.float8_e4m3fn)
+        cache = cache.to(torch.float8_e4m3fn)
+    keys, values = cache.split(256, dim=-1)
+    block_table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    requests = torch.zeros(3, device="cuda", dtype=torch.int32)
+    # Rows past the live count keep the entries of an earlier, longer selection.
+    physical_rows = torch.arange(65, device="cuda", dtype=torch.int32).repeat(3, 1)
+    counts = torch.full((3,), 65, device="cuda", dtype=torch.int32)
+    out = torch.empty(3, 6, 256, device="cuda", dtype=torch.bfloat16)
+    k_scale, v_scale = (0.5, 2.0) if fp8 else (1.0, 1.0)
+    warm_cache = cache.view(torch.uint8) if fp8 else cache
+    qsa_ops.warmup_qsa_sparse_paged_attention(
+        warm_cache.transpose(1, 2),
+        block_table,
+        num_query_heads=6,
+        block_topk=32,
+        compress_ratio=2,
+        physical_indices=True,
     )
 
     def invoke():
@@ -3054,14 +3130,15 @@ def test_qsa_short_query_graph_ignores_stale_selection_tail(fp8: bool) -> None:
             q,
             keys,
             values,
-            indices,
-            table,
+            physical_rows,
+            block_table,
             requests,
             use_prefill_config=False,
             out=out,
+            k_scale=k_scale if fp8 else None,
+            v_scale=v_scale if fp8 else None,
             output_gate=gate,
-            k_scale=k_scale,
-            v_scale=v_scale,
+            valid_counts=counts,
         )
 
     def fail_compile(**kwargs):
@@ -3073,19 +3150,19 @@ def test_qsa_short_query_graph_ignores_stale_selection_tail(fp8: bool) -> None:
         with torch.cuda.graph(graph):
             invoke()
         for count in (65, 17, 0, 65):
-            indices[:, -1] = count
-            wanted_indices = indices[:, :-1].clone()
-            wanted_indices[:, count:] = -1
+            counts.fill_(count)
+            wanted_rows = physical_rows.clone()
+            wanted_rows[:, count:] = -1
             expected = _qsa_sparse_paged_attention_reference(
                 q,
                 keys,
                 values,
-                wanted_indices,
-                table,
+                wanted_rows,
+                block_table,
                 requests,
                 256**-0.5,
-                k_scale,
-                v_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
             ) * torch.sigmoid(gate.float())
             graph.replay()
             torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
