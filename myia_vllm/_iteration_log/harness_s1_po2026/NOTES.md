@@ -655,3 +655,68 @@ One gain is real: `registre` is now chosen (`#5057`, 4 of 6 arms, gold `registre
 v14 changes the **selection and the wording** of the pause signals, not the vocabulary: a signal is shown only when the sentence states a pause **in effect** (first person or a dated state), never when it offers one as an option (`(b)`, `(c)`, `ou`) or asks another lane to record one (`consigner`, `je te demande`); and each signal is shown with its **position and age** (`C119 of 134, 2 j`) so the model can weigh the latest state rather than the first match. Replayed on BL it will be **in sample** — the next validation needs a third blind corpus, from a third repository or from artifacts created after this record.
 
 Tests: `48 passed` (47 on the staged state of v13b alone), including the fleet's relance forms, the prefix rule and the `registre` branch read both ways.
+
+## v14: the model reads the end of the thread and a rule decides (2026-12-07)
+
+**The candidate stated at the end of the v13 section was not run.** Two measurements made on BL before any new model call changed the diagnosis:
+
+1. **The marker the head asserts is noisy and incomplete.** `open_pause` — the read of a pause *in effect*: a marked sentence, not hypothetical, not closed as expired or met — opens on **7 of 24** units: gold `relancer` on 4 (#3188, #2191, #3476, #4816), `pause` on 3 (#3412, #2406, #5124). It **misses 3 of the 6 gold pauses**: #4149 (4 marks, all read as expired or met), #1357 and #4981 (no mark). Selecting or rewording signals could act on 7 units at most, and would still show none on three real pauses.
+2. **The gold reads the latest state of the thread.** The last comment of all 24 units read beside the gold: in **22** the decision follows from it — an unanswered demand (`relancer`), a named obstacle, a statu quo or a dated wait (`pause`), a decision handed back to the user (`registre`). Exceptions: #2406 (gold `pause`, low confidence, arguable) and #5057 (gold `registre`, read from an unchecked box of the body, not from the last comment).
+
+So v14 changes what the producer is asked, not the signals. It reads **the end of the thread only** (the last 8 000 characters of passages, 2 to 8 comments, the last message whole; about 3.5 K prompt tokens per call instead of 17 K) and names the state: `end` ∈ {demande, attente, reponse}, `who` the thread waits for, the `date` the last message fixes, the resume `condition`, 1 to 3 `evidence_ids`. **The decision is a rule over that answer**: `reponse` → `relancer`; a wait for the user → `registre` where admissible, else `pause`; `attente` → `pause`, or `relancer` when the date has passed; `demande` → `relancer`, or `session_deep` when relances already end the thread. Proof, repair ask, record and scorer are those of `s1_stagnation.py`.
+
+### v14-x on BL-24 (in sample: the design is derived from this corpus)
+
+| pass | agreement (24) | delivered, agreement on delivered | evidence on the gold passage | relance delivered on a gold pause/RAS |
+|---|---|---|---|---|
+| v14-x s43 | 15 = 62.5 % | 16, 11 = 68.8 % | 5/16 | 1 (#4981) |
+| v14-x greedy | **18 = 75.0 %** | 12, 10 = 83.3 % | 4/12 | **0** |
+
+The baseline (always relance) is 16/24 = 66.7 %; the best v13 pass is 14/24.
+
+- **Gold pauses**: greedy gets **5 of 6** right, and **4 of the 5 long ones that every v13 arm answered `relancer`** (#4149, #3412, #1357, #2406). The fifth, #4981, is still answered `relancer`.
+- **Confusions, greedy**: `relancer` → `pause` 3 (#5139, #5140, #5141), `relancer` → `registre` 1 (#2450), `pause` → `relancer` 1 (#4981), `registre` → `relancer` 1 (#5057).
+- **Gates**: gate 1 is met by greedy only (s43 delivers one relance on the gold pause #4981). Gate 2 fails: 75.0 % against 80 %. Gate 3 fails: 33.3 % against 50 %.
+- **Operating point**: 75.0 % greedy, 62.5 % at the protocol's sampled point. One greedy pass above the baseline is not a fixed point (the v9 and v10 lesson).
+- **Cost**: 12 min per pass with 4 workers; 3.5 K prompt tokens per call; 8.2 K (greedy) and 8.9 K (s43) completion tokens per unit with thinking; the slowest call 219 s (greedy) and 331 s (s43).
+
+**A defect of the experiment runner is disclosed.** A conditional written inside a `return` parsed as a 3-tuple, and the record formatting raised `TypeError`: three answers were lost in the live run (s43: #1357, #5085; greedy: #5085). The runner is fixed; the three were replayed **offline from the stored raw text, with no model call**, and flagged `error_repaired` in the result files. Agreement before the replay: 14 and 17.
+
+### What the six greedy errors are
+
+- **`who = user` on four demands that are not to the user.** #2450: the demand goes to Maintenance and a user decision is mentioned for later → `registre` delivered instead of `relancer`. #5139: proposals « si retenu » submitted to the owner lane → read as a wait for the user → `pause`. #5140 and #5141: a bot asks the repo maintainers to add labels → `user`; `registre` is not admissible there → `pause`.
+- **`reponse` on a statu quo.** #4981 (« [DÉCISION] … (c) statu quo ») → `relancer` on a gold pause. The form check held it.
+- **A `registre` read from the body.** #5057: the last comment is a census; nothing in the end of the thread shows the unchecked « User decision » box.
+
+Two fields did not earn their place:
+
+- **`asked_user`** answered « oui » on 3 units, none with a user decision (#2450, #5140, #5141), and « non » on the one gold `registre` that needed it (#5057). #4150 (gold `registre`) reaches `registre` through `who = user`, not through it.
+- **The copied `date`** is the date of a state line (#3188: `2026-12-05`) or of a report (#5085: `2026-12-06`), and a past date ends a wait. On #5085 the `relancer` that followed is right by accident; on #1357 (s43) it turned a gold pause into a `relancer`, which the form check held.
+
+### Gate 3, read two ways
+
+The gold passage was **in view** for 12 of 12 delivered greedy units (14 of 16 for s43) and cited on 4 (5). Read the other way round — the cited passage lies inside the gold quote — it is 5 (7): #2190 and #3188 gain, because the model cites the « GO » line and the gold quote spans two passages. So the gate as coded under-counts by two here, **and it fails even read this way: 41.7 % and 43.8 %.** The gate stays as coded.
+
+The 8 greedy misses: 3 cite the latest restatement of a pause instead of its declaration (#1357 `C80` against `C79.11`, #2406 `C38` against `C35.3`, #3412 `C88` against `C87.3`), 2 the decision instead of the demand or the reverse (#1666, #2450), 1 the head of the message that carries the demand (#3476), 2 the neighbouring line (#2190, #3188).
+
+### Two signals measured and not taken (no model call)
+
+- **An unchecked box of the body that puts a decision on the user.** The strict read fires on 2 of 59 gold units across the three corpora: #5057 (gold `registre`) and #4737 (gold `pause`). It finds 1 of the 5 gold `registre`. Too little to decide by, too little to measure a prompt line on. The loose read (any unchecked box naming the user) fires on 5 units and is right on 1.
+- **A deadline read in the last message.** A deadline phrase introducing a date in the thread's last message, with every such date behind us, is true on #3476 only (gold `relancer`) and on no gold pause. Measured before arm y uses it.
+
+### State
+
+**S1 is not bound.** One greedy pass is above the baseline and below the 80 % and 50 % bars, on the corpus this design was derived from. **BL-24 is in sample from here**; a third blind corpus is required before any deliverability claim.
+
+Reproduction: the runner is kept beside this record, `end_run.py` (arm `x`):
+
+```bash
+python -I myia_vllm/_iteration_log/harness_s1_po2026/end_run.py myia_vllm/scripts/testing/s1_stagnation.py \
+    run <units.jsonl> --arm x --base-url <url> --model <served-name> --env-file <env> --env-name <VAR> \
+    --now 2026-12-07T18:30:00Z --repairs 1 --thinking --max-tokens 16384 --temperature 0 --seed 42 \
+    --workers 4 --out <results.jsonl>
+python -I myia_vllm/_iteration_log/harness_s1_po2026/end_run.py myia_vllm/scripts/testing/s1_stagnation.py \
+    score <results.jsonl> --gold <gold.jsonl>
+```
+
+No test covers this runner: it is an experiment, kept so that the measurements can be replayed. It moves into `s1_stagnation.py`, with tests, only if it wins out of sample. The file also carries arm `y`, the changes the six errors above ask for; it has no measured result at this commit.
