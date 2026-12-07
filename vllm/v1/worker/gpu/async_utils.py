@@ -128,7 +128,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
-        activation_scores: tuple[torch.Tensor, torch.Tensor] | None = None,
+        activation_scores: tuple[torch.Tensor, np.ndarray] | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -180,11 +180,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             self.activation_scores_np: tuple[np.ndarray, np.ndarray] | None = None
             if activation_scores is not None:
-                scores, cu_num_logits = activation_scores
-                self.activation_scores_np = (
-                    async_copy_to_np(scores),
-                    async_copy_to_np(cu_num_logits),
-                )
+                scores, cu_num_logits_np = activation_scores
+                self.activation_scores_np = (async_copy_to_np(scores), cu_num_logits_np)
             self.prompt_logprobs_dict = {
                 k: v.to_cpu_nonblocking() if v is not None else None
                 for k, v in self.model_runner_output.prompt_logprobs_dict.items()

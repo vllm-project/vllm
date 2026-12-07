@@ -913,7 +913,7 @@ def test_runner_scores_logits_rows_of_opted_in_batches(tmp_path):
     scores, cu_num_logits = scored_rows
     expected = runner.monitor([h[batch.logits_indices] for h in aux_hidden_states])
     torch.testing.assert_close(scores, expected, atol=0, rtol=0)
-    torch.testing.assert_close(cu_num_logits, batch.cu_num_logits)
+    assert cu_num_logits is batch.cu_num_logits_np
 
     runner.remove_request(scored)
     assert runner.score(aux_hidden_states, batch) is None
@@ -1009,7 +1009,7 @@ def _speculative_config(tmp_path, method, **kwargs):
     ("method", "kwargs", "match"),
     [
         ("ngram", {}, None),
-        # Not yet validated, even for speculators that read no aux states.
+        # Rejected even for speculators that read no aux states.
         ("ngram", {"enable_adaptive_verification": True}, "adaptive verification"),
         (
             "extract_hidden_states",

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import cast
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -52,9 +53,9 @@ class ActivationMonitorRunner:
 
     def score(
         self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Return `[num_logits, num_outputs]` scores and their `cu_num_logits`,
-        or None when no request in the batch opted in."""
+    ) -> tuple[torch.Tensor, np.ndarray] | None:
+        """Return `[num_logits, num_outputs]` scores and their host
+        `cu_num_logits`, or None when no request in the batch opted in."""
         if not self.scored_req_ids or not any(
             req_id in self.scored_req_ids for req_id in input_batch.req_ids
         ):
@@ -62,7 +63,7 @@ class ActivationMonitorRunner:
         scores = self.monitor(
             [h[input_batch.logits_indices] for h in aux_hidden_states]
         )
-        return scores, input_batch.cu_num_logits.clone()
+        return scores, input_batch.cu_num_logits_np
 
 
 def init_activation_monitor(
