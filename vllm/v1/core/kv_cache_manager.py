@@ -187,6 +187,7 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        self.slab_pool = self.block_pool.slab_pool
         self.reclaim_blocks: Callable[[str, int, int, int, int], bool] | None = None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
@@ -587,7 +588,6 @@ class KVCacheManager:
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
-        slab_pool = self.block_pool.slab_pool
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
@@ -606,7 +606,7 @@ class KVCacheManager:
                 num_prompt_tokens=request.num_prompt_tokens,
             )
             full_sequence_shortfall = (
-                slabs_needed + watermark_blocks - slab_pool.get_num_free_slabs()
+                slabs_needed + watermark_blocks - self.slab_pool.get_num_free_slabs()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
@@ -645,7 +645,7 @@ class KVCacheManager:
             prefill_end=prefill_end,
             num_prompt_tokens=request.num_prompt_tokens,
         )
-        available_slabs = slab_pool.get_num_free_slabs() - headroom
+        available_slabs = self.slab_pool.get_num_free_slabs() - headroom
         deficit = max(slabs_needed - available_slabs, full_sequence_shortfall)
         if deficit > 0 and (
             self.reclaim_blocks is None
