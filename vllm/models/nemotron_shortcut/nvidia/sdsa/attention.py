@@ -546,6 +546,7 @@ class SdsaAttention(nn.Module):
                 mask=self.mask,
                 topk_workspace=topk_workspace,
                 core_table=core.block_table,
+                keep_positions=self.core.kv_cache_dtype == "nvfp4",
             )
 
     def _select_dcp(
@@ -599,6 +600,7 @@ class SdsaAttention(nn.Module):
                     mask=self.mask[round_.first_token :],
                     topk_workspace=topk_workspace,
                     core_table=plan.block_table,  # both caches paged alike
+                    keep_positions=False,  # BF16 K/V under DCP
                 )
                 union_row += cdiv(plan.unions.numel(), self.sdsa_config.top_k)
         if num_decode_rows == 0:

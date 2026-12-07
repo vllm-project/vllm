@@ -41,6 +41,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
 from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
     SdsaCoreSpec,
     SdsaIndexerSpec,
+    sdsa_core_cache_dtypes,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
@@ -296,6 +297,10 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
+        # The step's prefill core serves every SDSA layer, an MTP head's too:
+        # if any core is NVFP4, the token core, the one NVFP4 takes.
+        core_dtypes = sdsa_core_cache_dtypes(config)
+        self.prefill_dtype = "nvfp4" if "nvfp4" in core_dtypes else core_dtypes[0]
         # Decode context parallelism (sdsa/dcp.py): see SdsaPagesMetadataBuilder.
         if self.dcp_world > 1:
             if self.sdsa_config.fused("decode") is not False:
@@ -325,7 +330,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             heads=self.heads,
             context=PAGE,
             rows=PAGE,
-            kv_cache_dtype=config.cache_config.cache_dtype,
+            kv_cache_dtype=self.prefill_dtype,
         )
         if small_step_core == "union":
             group = union_group(self.heads)
@@ -405,7 +410,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 sample_offsets=self.sample_offsets,
                 heads=self.heads,
                 config=self.sdsa_config,
-                kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                kv_cache_dtype=self.prefill_dtype,
             )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
@@ -531,7 +536,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                     sample_offsets=self.sample_offsets,
                     heads=self.heads,
                     config=self.sdsa_config,
-                    kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                    kv_cache_dtype=self.prefill_dtype,
                 )
                 first_token = int(query_start[requests.start]) - num_decode_tokens
                 dcp_rounds.append(
@@ -1286,8 +1291,9 @@ class SdsaAttentionImpl(AttentionImpl):
             from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
 
             # The step's plan, made by its first layer: each request's selected
-            # keys once, its tokens' rows holding key positions.
-            assert prefill.keep_positions
+            # keys once, its tokens' rows holding key positions (the token core;
+            # this layer's `prefill.run` kept positions).
+            assert prefill.core == "token"
             if prefill.nvfp4_launches is None:
                 launches, groups = _nvfp4_prefill_launches(
                     prefill.query_lens,

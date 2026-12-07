@@ -821,9 +821,6 @@ class SdsaPrefillPlan:
         )
         self.group = union_group(heads) if self.core == "union" else 1
         self.union_requests = tile_requests.repeat_interleave(128 // self.group)
-        # NVFP4 cores convert by key position: each token's row of `unions`
-        # then holds its Top-K key positions, not slots.
-        self.keep_positions = kv_cache_dtype == "nvfp4"
         # The core's NVFP4 conversion launches for this step, set by its first
         # layer (SdsaAttentionImpl).
         self.nvfp4_launches: list | None = None
@@ -846,6 +843,7 @@ class SdsaPrefillPlan:
         mask: torch.Tensor,
         topk_workspace: torch.Tensor,
         core_table: torch.Tensor,
+        keep_positions: bool,
     ) -> None:
         """Select each row's Top-K keys, given the query in tiled rows (row r
         is query query_rows[r]) and the keys, both in the config's indexer
@@ -860,6 +858,9 @@ class SdsaPrefillPlan:
         slots (key positions if keep_positions), in Top-K order, -1 last.
         `topk_workspace` is gvr_2's zeroed scratch, shared with the decode rows.
         `core_table` is the core's own block table (`core_pages`).
+        `keep_positions` is the layer's: an NVFP4 core converts by key position,
+        so its tokens' rows of `unions` hold their Top-K key positions, not
+        slots. The plan's core is then the token core (`kv_cache_dtype`).
 
         Initial and cached prefill are one pipeline: cached context is just
         more keys before the row's causal end. Panels of whole 128-row query
@@ -952,7 +953,7 @@ class SdsaPrefillPlan:
                     core_pages,
                     self.unions,
                     valid_counts,
-                    keep_positions=self.keep_positions,
+                    keep_positions=keep_positions,
                 )
                 continue
             # Each group's union of its rows' Top-K keys, and their bitmasks.
