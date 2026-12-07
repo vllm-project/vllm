@@ -427,6 +427,10 @@ sampling, so a first bundle does not hold those. AITER's own JIT modules
 (`AITER_JIT_DIR`) are not shared either: an image that prebuilds them ships
 them with the installation, and a source install rebuilds them on each node.
 
+Only dense models have been measured. The daemon sweeps the GEMM shapes as a
+profile pass, so its dummy tokens reach the experts, which an engine's own
+warmup does not do; the two can compile different kernels on a MoE model.
+
 Prefer the `standalone-store` topology for this use case. In `embedded` mode
 every daemon contributes `global_segment_size` of host memory to the pool,
 which is hard to justify for kilobyte-sized JSON artifacts. Compiled bundles
