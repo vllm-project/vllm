@@ -372,11 +372,19 @@ def create_kv_cache_views(
     num_layers = len(kv_cache_tensor.layers)
     layer_stride = kv_cache_tensor.layer_stride
     block_stride = kv_cache_tensor.block_stride
+    offset = kv_cache_tensor.offset
     shape_bytes = compute_layer_kv_cache_shape_bytes(
         spec, num_blocks, kernel_block_size
     )
     ratio = shape_bytes[0] // num_blocks
-    if ratio > 1:
+    if ratio > 1 and kv_cache_tensor.chunk_offset is not None:
+        base = kv_cache_tensor.chunk_offset
+        assert (offset - base) % ratio == 0
+        assert layer_stride % ratio == 0 and block_stride % ratio == 0
+        offset = base + (offset - base) // ratio
+        layer_stride //= ratio
+        block_stride //= ratio
+    elif ratio > 1:
         # Distribute page padding evenly among the kernel blocks. Other
         # layers must not sit between consecutive pages of this layer.
         page_size = getattr(spec, "page_size_padded", None) or prod(
@@ -412,7 +420,7 @@ def create_kv_cache_views(
         raw,
         size=logical_shape,
         stride=strides,
-        storage_offset=raw.storage_offset() + kv_cache_tensor.offset,
+        storage_offset=raw.storage_offset() + offset,
     )
 
     views = []
@@ -647,6 +655,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    chunk_offset: int | None = None
 
 
 class KVCacheGroupRole(StrEnum):

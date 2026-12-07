@@ -566,7 +566,29 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             sum(len(plan_sizes) for plan_sizes in sizes),
             sum(sum(plan_sizes) for plan_sizes in sizes),
         )
-        results = self.client.batch_get_ranges_into_ptr(keys, pointers, sizes, offsets)
+        _pipe_chunk = int(os.environ.get("UMBP_LOAD_PIPE_CHUNK", "128"))
+        _pipe_workers = int(os.environ.get("UMBP_LOAD_PIPE_WORKERS", "2"))
+        if _pipe_workers > 1 and _pipe_chunk > 0 and len(keys) > _pipe_chunk:
+            _pool = getattr(self, "_pipe_executor", None)
+            if _pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _pool = ThreadPoolExecutor(max_workers=_pipe_workers, thread_name_prefix="umbp-pipe")
+                self._pipe_executor = _pool
+            _futs = [
+                _pool.submit(
+                    self.client.batch_get_ranges_into_ptr,
+                    keys[i : i + _pipe_chunk],
+                    pointers[i : i + _pipe_chunk],
+                    sizes[i : i + _pipe_chunk],
+                    offsets[i : i + _pipe_chunk],
+                )
+                for i in range(0, len(keys), _pipe_chunk)
+            ]
+            results = []
+            for _f in _futs:
+                results.extend(_f.result())
+        else:
+            results = self.client.batch_get_ranges_into_ptr(keys, pointers, sizes, offsets)
         logger.debug(
             "MORI UMBP range load returned request=%s plans=%d elapsed=%.3fs",
             request_id,

@@ -275,6 +275,7 @@ if TYPE_CHECKING:
         | None
     ) = None
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
+    VLLM_KV_CACHE_LAYER_CHUNK: int = 0
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
@@ -2029,6 +2030,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # - SD: (state_len, dim) — dim contiguous (default)
     # - DS: (dim, state_len) — TP-sharded dim on dim1,
     #   consistent with SSM temporal state and LBHNC KV cache layout.
+    "VLLM_KV_CACHE_LAYER_CHUNK": lambda: int(
+        os.getenv("VLLM_KV_CACHE_LAYER_CHUNK", "0")
+    ),
     "VLLM_SSM_CONV_STATE_LAYOUT": env_with_choices(
         "VLLM_SSM_CONV_STATE_LAYOUT", None, ["SD", "DS"]
     ),

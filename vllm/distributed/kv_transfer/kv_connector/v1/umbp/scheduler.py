@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -69,6 +70,8 @@ logger = init_logger(__name__)
 _LAZY_RETRY_INITIAL_S = 0.1
 _LAZY_RETRY_MAX_S = 5.0
 _LAZY_RECHECK_S = 1.0
+_TOUCH_RECENT_MAX = 65536
+_TOUCH_LOG_INTERVAL_S = 60.0
 
 
 @lru_cache(maxsize=8192)
@@ -414,6 +417,23 @@ class UMBPStoreConnectorScheduler:
             )
         )
         self._store_event_counter = 0
+        self._touch_gpu_hits = bool(extra.get("touch_gpu_hits", False))
+        self._touch_dedup_s = float(extra.get("touch_dedup_s", 5.0))
+        self._touch_max_pending = int(extra.get("touch_max_pending_keys", 65536))
+        self._touch_batch_keys = int(extra.get("touch_batch_keys", 16384))
+        self._touch_local: dict[str, int] = {}
+        self._touch_pending: list[str] = []
+        self._touch_recent: OrderedDict[tuple[int, bytes], float] = OrderedDict()
+        self._touch_future: Future | None = None
+        self._touch_supported: bool | None = None
+        self._touch_last_log = float("-inf")
+        self._prefetch_on_enqueue = bool(extra.get("prefetch_on_enqueue", False))
+        self._prefetch_max_pending = int(extra.get("prefetch_max_pending_keys", 65536))
+        self._prefetch_batch_keys = int(extra.get("prefetch_batch_keys", 4096))
+        self._prefetch_pending: list[str] = []
+        self._prefetch_future: Future | None = None
+        self._prefetch_supported: bool | None = None
+        self._prefetch_last_log = float("-inf")
 
     @staticmethod
     def _estimate_lazy_target_blocks(
@@ -456,8 +476,193 @@ class UMBPStoreConnectorScheduler:
     ) -> None:
         self.runtime = runtime
         self.codec = codec
+        self._touch_supported = None
+        self._prefetch_supported = None
+
+    def on_new_request(self, request: Request) -> None:
+        if not self._prefetch_on_enqueue or self._prefetch_supported is False:
+            return
+        if self.runtime is None or self.codec is None or not self.enable_lookup:
+            return
+        try:
+            hashes = tuple(request.block_hashes)
+            align = (
+                self.hash_block_size if self.enable_partial_hash_hits else self.block_size
+            )
+            if not hashes or request.num_tokens < align:
+                return
+            keys = self._build_lookup_context(request, 0, hashes).keys
+            if not keys:
+                return
+            self._prefetch_pending.extend(keys)
+            overflow = len(self._prefetch_pending) - self._prefetch_max_pending
+            if overflow > 0:
+                del self._prefetch_pending[:overflow]
+        except Exception as exc:
+            now = time.monotonic()
+            if now - self._prefetch_last_log >= _TOUCH_LOG_INTERVAL_S:
+                self._prefetch_last_log = now
+                logger.warning(
+                    "UMBP prefetch_on_enqueue: no keys for request %s: %s",
+                    request.request_id,
+                    exc,
+                )
+
+    def _prefetch_runtime_supported(self) -> bool:
+        if self._prefetch_supported is None:
+            runtime = self.runtime
+            reason = None
+            if not callable(getattr(runtime, "prefetch_async", None)):
+                reason = f"the {type(runtime).__name__} runtime cannot prefetch"
+            else:
+                supports = getattr(runtime, "supports_prefetch", None)
+                if callable(supports) and not supports():
+                    reason = "the MORI client has no batch_prefetch"
+            self._prefetch_supported = reason is None
+            if reason is not None:
+                self._prefetch_pending.clear()
+                logger.warning("UMBP prefetch_on_enqueue disabled: %s", reason)
+            else:
+                logger.info("UMBP prefetch_on_enqueue: pool supports BatchPrefetch")
+        return self._prefetch_supported
+
+    def _flush_prefetch(self) -> None:
+        try:
+            future = self._prefetch_future
+            if future is not None:
+                if not future.done():
+                    return
+                self._prefetch_future = None
+                try:
+                    future.result()
+                except Exception as exc:
+                    now = time.monotonic()
+                    if now - self._prefetch_last_log >= _TOUCH_LOG_INTERVAL_S:
+                        self._prefetch_last_log = now
+                        logger.warning("UMBP prefetch hint failed: %s", exc)
+            if not self._prefetch_pending or self.runtime is None:
+                return
+            if not self._prefetch_runtime_supported():
+                return
+            keys, self._prefetch_pending = self._prefetch_pending, []
+            self._prefetch_future = self.runtime.prefetch_async(
+                keys, self._prefetch_batch_keys
+            )
+        except Exception as exc:
+            logger.warning("UMBP prefetch hint not sent: %s", exc)
+
+    def _touch_runtime_supported(self) -> bool:
+        if self._touch_supported is None:
+            runtime = self.runtime
+            reason = None
+            if not callable(getattr(runtime, "touch_async", None)):
+                reason = f"the {type(runtime).__name__} runtime cannot touch"
+            else:
+                supports = getattr(runtime, "supports_touch", None)
+                if callable(supports) and not supports():
+                    reason = "the MORI client has no batch_touch"
+            self._touch_supported = reason is None
+            if reason is not None:
+                self._touch_local.clear()
+                self._touch_pending.clear()
+                self._touch_recent.clear()
+                logger.warning("UMBP touch_gpu_hits disabled: %s", reason)
+            else:
+                logger.info("UMBP touch_gpu_hits: pool supports BatchTouch")
+        return self._touch_supported
+
+    def _queue_gpu_hit_touch(
+        self, request: Request, local_tokens: int, block_groups: Sequence[list[int]]
+    ) -> None:
+        if self._touch_supported is False or self.codec is None:
+            return
+        try:
+            now = time.monotonic()
+            local = local_tokens // self.hash_block_size * self.hash_block_size
+            hashes = request.block_hashes
+            dedup_s = self._touch_dedup_s
+            recent = self._touch_recent
+            while recent and now - next(iter(recent.values())) >= dedup_s:
+                recent.popitem(last=False)
+            keys: list[str] = []
+            for group_id, block_ids in zip(
+                self.kv_cache_config.prefix_cacheable_group_ids, block_groups
+            ):
+                if group_id in self._boundary_handoff_groups:
+                    continue
+                group_block_size = self.group_block_sizes[group_id]
+                num_blocks = min(
+                    local // group_block_size,
+                    len(block_ids),
+                    len(hashes) * self.hash_block_size // group_block_size,
+                )
+                if num_blocks <= 0:
+                    continue
+                indices = range(num_blocks)
+                mask = self._store_mask(request, group_id, indices)
+                for index in reversed(indices):
+                    if block_ids[index] == NULL_BLOCK_ID or (
+                        mask is not None and not mask[index]
+                    ):
+                        continue
+                    block_hash = self._object_hash_at_token_end(
+                        hashes, (index + 1) * group_block_size
+                    )
+                    if dedup_s > 0:
+                        identity = (group_id, block_hash)
+                        if identity in recent:
+                            continue
+                        recent[identity] = now
+                    keys.extend(_rank_keys(self.codec, self.topology, block_hash, group_id))
+            while len(recent) > _TOUCH_RECENT_MAX:
+                recent.popitem(last=False)
+            if keys:
+                self._touch_pending.extend(keys)
+                overflow = len(self._touch_pending) - self._touch_max_pending
+                if overflow > 0:
+                    del self._touch_pending[:overflow]
+        except Exception as exc:
+            now = time.monotonic()
+            if now - self._touch_last_log >= _TOUCH_LOG_INTERVAL_S:
+                self._touch_last_log = now
+                logger.warning("UMBP touch_gpu_hits error for %s: %s", request.request_id, exc)
+
+    def _flush_touches(self) -> None:
+        try:
+            future = self._touch_future
+            if future is not None:
+                if not future.done():
+                    return
+                self._touch_future = None
+                try:
+                    future.result()
+                except Exception as exc:
+                    now = time.monotonic()
+                    if now - self._touch_last_log >= _TOUCH_LOG_INTERVAL_S:
+                        self._touch_last_log = now
+                        logger.warning("UMBP touch failed: %s", exc)
+            if not self._touch_pending or self.runtime is None:
+                return
+            if not self._touch_runtime_supported():
+                return
+            keys, self._touch_pending = self._touch_pending, []
+            self._touch_future = self.runtime.touch_async(
+                keys, self._touch_batch_keys
+            )
+        except Exception as exc:
+            logger.warning("UMBP touch not sent: %s", exc)
 
     def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        if self._touch_gpu_hits:
+            if num_computed_tokens > 0:
+                self._touch_local[request.request_id] = num_computed_tokens
+            else:
+                self._touch_local.pop(request.request_id, None)
+        return self._get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def _get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         if not self.enable_lookup:
@@ -726,11 +931,18 @@ class UMBPStoreConnectorScheduler:
         num_external_tokens: int,
     ) -> None:
         self._requests[request.request_id] = request
+        local_hit = (
+            self._touch_local.pop(request.request_id, 0)
+            if self._touch_gpu_hits
+            else 0
+        )
         block_groups = blocks.get_block_ids(
             group_ids=self.kv_cache_config.prefix_cacheable_group_ids
         )
         if not block_groups:
             return
+        if local_hit:
+            self._queue_gpu_hit_touch(request, local_hit, block_groups)
         tracker = self._tracker_for_request(request.request_id)
         # Core passes the request's whole table on every admission. A request
         # whose load failed is recomputed into newly allocated blocks.
@@ -759,6 +971,17 @@ class UMBPStoreConnectorScheduler:
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UMBPConnectorMetadata:
+        try:
+            return self._build_connector_meta(scheduler_output)
+        finally:
+            if self._touch_gpu_hits:
+                self._flush_touches()
+            if self._prefetch_on_enqueue:
+                self._flush_prefetch()
+
+    def _build_connector_meta(
+        self, scheduler_output: SchedulerOutput
+    ) -> UMBPConnectorMetadata:
         meta = UMBPConnectorMetadata(async_load=self.load_async)
         reserved_store_keys = {
             key for event in self._store_events.values() for key in event.iter_keys()
@@ -768,6 +991,7 @@ class UMBPStoreConnectorScheduler:
             self._load_specs.pop(request_id, None)
             self._request_trackers.pop(request_id, None)
             self._requests.pop(request_id, None)
+            self._touch_local.pop(request_id, None)
             pending = self._pending_lookups.pop(request_id, None)
             if pending is not None:
                 pending.future.cancel()
@@ -1640,6 +1864,7 @@ class UMBPStoreConnectorScheduler:
         self._pending_loads.pop(request.request_id, None)
         self._load_specs.pop(request.request_id, None)
         self._requests.pop(request.request_id, None)
+        self._touch_local.pop(request.request_id, None)
         pending = self._pending_lookups.pop(request.request_id, None)
         if pending is not None:
             pending.future.cancel()
@@ -2070,6 +2295,9 @@ class UMBPStoreConnectorScheduler:
         self._lazy_prefix_chains_by_block.clear()
         cleared = True if self.runtime is None else self.runtime.clear()
         if cleared:
+            self._touch_pending.clear()
+            self._touch_recent.clear()
+            self._prefetch_pending.clear()
             self._event_objects.clear()
             self._pending_event_objects.clear()
             if self._event_lookup is not None:

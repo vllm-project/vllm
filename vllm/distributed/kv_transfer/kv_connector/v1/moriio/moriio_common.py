@@ -623,6 +623,8 @@ class ReqMeta:
     multi_pod_hosts: list[str] = field(default_factory=list)
     # Per-pod DP size; 0 means fallback to remote_dp_size.
     remote_dp_size_local: int = 0
+    # Remote pipeline parallel size (>1 for PP prefill -> PP1 decode READ).
+    remote_pp_size: int = 1
 
     transfer_state: WriteTransferState | None = None
 
@@ -763,6 +765,7 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
             remote_dp_rank=kv_transfer_params.get("remote_dp_rank", 0),
             multi_pod_hosts=_pod_hosts,
             remote_dp_size_local=_remote_dp_size_local,
+            remote_pp_size=int(kv_transfer_params.get("remote_pp_size") or 1),
         )
         if write_mode:
             self.reqs_to_save[request_id] = _req

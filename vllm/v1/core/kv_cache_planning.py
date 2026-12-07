@@ -3,6 +3,9 @@
 """KV cache planning: grouping, sizing, and memory-fit logic."""
 
 import math
+import re
+
+import vllm.envs as envs
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
@@ -437,6 +440,69 @@ def _get_kv_cache_bytes_per_block(
     return round_up(bytes_per_block, math.lcm(*alignments))
 
 
+_LAYER_INDEX_RE = re.compile(r"^(.*?)(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def _layer_chunk_kv_cache_tensors(
+    kv_cache_groups: list[KVCacheGroup],
+    layout: KVCacheLayout,
+    num_blocks: int,
+    size: int,
+    chunk: int,
+) -> list[KVCacheTensor]:
+    """Pack layers [c * chunk, (c + 1) * chunk) block-outer, chunk by chunk."""
+    if len(kv_cache_groups) != 1 or layout != KVCacheLayout.LBHNC:
+        raise ValueError(
+            "VLLM_KV_CACHE_LAYER_CHUNK needs one KV cache group and the LBHNC "
+            f"layout, got {len(kv_cache_groups)} groups and {layout.name}."
+        )
+    (group,) = kv_cache_groups
+    chunks: defaultdict[tuple[str, int], list[tuple[int, str]]] = defaultdict(list)
+    for layer_name in group.layer_names:
+        match = _LAYER_INDEX_RE.search(layer_name)
+        if match is None:
+            raise ValueError(f"No layer index in KV cache layer {layer_name!r}.")
+        prefix = match.group(1)
+        layer_idx = int(match.group(2))
+        chunks[(prefix, layer_idx // chunk)].append((layer_idx, layer_name))
+    kv_cache_tensors: list[KVCacheTensor] = []
+    chunk_offset = 0
+    for chunk_key in sorted(chunks):
+        layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
+        for _, layer_name in sorted(chunks[chunk_key]):
+            spec = group.kv_cache_specs[layer_name]
+            if not spec.has_layer_views or getattr(spec, "page_size_padded", None):
+                raise ValueError(
+                    f"VLLM_KV_CACHE_LAYER_CHUNK cannot pack layer {layer_name!r} "
+                    f"({type(spec).__name__})."
+                )
+            layers_by_spec[spec].append(layer_name)
+        chunk_bytes = sum(
+            spec.page_size_bytes * len(names) for spec, names in layers_by_spec.items()
+        )
+        page_offset = 0
+        for spec, layer_names in layers_by_spec.items():
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=size,
+                    layers=layer_names,
+                    layer_stride=spec.page_size_bytes,
+                    block_stride=chunk_bytes,
+                    offset=chunk_offset + page_offset,
+                    chunk_offset=chunk_offset,
+                )
+            )
+            page_offset += len(layer_names) * spec.page_size_bytes
+        chunk_offset += chunk_bytes * num_blocks
+    assert chunk_offset <= size
+    logger.info(
+        "KV cache: %d layer chunks of up to %d layers, block-outer within a chunk.",
+        len(chunks),
+        chunk,
+    )
+    return kv_cache_tensors
+
+
 def _group_layers_by_spec(group: KVCacheGroup) -> dict[KVCacheSpec, list[str]]:
     """The group's layers by spec, in the order its spec regions are placed.
 
@@ -551,6 +617,23 @@ def get_kv_cache_config_from_groups(
     # layer-outer (overlaid layers must have equal block strides):
     # group 0: | A [ blk 0 | blk 1 | ... ] | B [ blk 0 | blk 1 | ... ] |
     # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
+
+    if envs.VLLM_KV_CACHE_LAYER_CHUNK > 0:
+        kv_cache_tensors = _layer_chunk_kv_cache_tensors(
+            kv_cache_groups,
+            layout,
+            num_blocks,
+            size,
+            envs.VLLM_KV_CACHE_LAYER_CHUNK,
+        )
+        return KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=kv_cache_tensors,
+            kv_cache_groups=kv_cache_groups,
+            prefix_cache_retention_interval=(
+                vllm_config.cache_config.prefix_cache_retention_interval
+            ),
+        )
 
     kv_cache_tensors = []
     for group in kv_cache_groups:

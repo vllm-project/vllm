@@ -14,6 +14,7 @@ query it directly instead of going through a worker-side bridge.
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -22,6 +23,7 @@ from concurrent.futures import Executor, Future
 from concurrent.futures import wait as wait_futures
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
@@ -36,7 +38,11 @@ from ..data import (
     TransferJobStatus,
 )
 from .base import IUMBPRuntime, UMBPSchedulerHandle, UMBPWorkerHandle
-from .embedded import _MoriWorkerHandle, _resolve_embedded_options
+from .embedded import (
+    _BlockLoadLayout,
+    _MoriWorkerHandle,
+    _resolve_embedded_options,
+)
 from .factory import UMBPRuntimeConfig
 
 logger = init_logger(__name__)
@@ -47,6 +53,36 @@ _FAILURE_LOG_INTERVAL_S = 30.0
 # Registered KV storages of a client left open at shutdown. The service may
 # still read or write them once it resumes, so they live until process exit.
 _ABANDONED_STORAGES: list[torch.UntypedStorage] = []
+
+
+def coalesce_block_layout(layout: _BlockLoadLayout) -> _BlockLoadLayout:
+    """Merge regions that are adjacent on the GPU for every block and in the object."""
+    bases = [int(x) for x in layout.bases]
+    strides = [int(x) for x in layout.strides]
+    out_b, out_st = bases[:1], strides[:1]
+    out_sz, out_off = list(layout.sizes[:1]), list(layout.offsets[:1])
+    for base, stride, size, offset in zip(
+        bases[1:], strides[1:], layout.sizes[1:], layout.offsets[1:]
+    ):
+        if (
+            stride == out_st[-1]
+            and out_b[-1] + out_sz[-1] == base
+            and out_off[-1] + out_sz[-1] == offset
+        ):
+            out_sz[-1] += size
+            continue
+        out_b.append(base)
+        out_st.append(stride)
+        out_sz.append(size)
+        out_off.append(offset)
+    return _BlockLoadLayout(
+        np.asarray(out_b, dtype=np.uint64),
+        np.asarray(out_st, dtype=np.uint64),
+        out_sz,
+        out_off,
+        layout.num_blocks,
+        layout.num_bytes,
+    )
 
 
 class _DaemonTransferPool(Executor):
@@ -233,6 +269,10 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         self._call_lock = threading.Lock()
         self._unanswered: Future | None = None
         self._last_failure_log = float("-inf")
+        self._touches: _DaemonTransferPool | None = None
+        self._touch_inflight: Future | None = None
+        self._prefetches: _DaemonTransferPool | None = None
+        self._prefetch_inflight: Future | None = None
 
     def _call(self, method: str, *args: Any) -> Any:
         with self._call_lock:
@@ -265,6 +305,56 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
+    def supports_touch(self) -> bool:
+        return callable(getattr(self._client, "batch_touch", None))
+
+    def touch_async(
+        self, keys: Sequence[str], chunk_keys: int = 16384
+    ) -> Future[tuple[int, float]]:
+        client = self._client
+        if client is None:
+            raise RuntimeError("UMBP standalone scheduler client is closed")
+        batch_touch = client.batch_touch
+        keys = list(keys)
+
+        def run() -> tuple[int, float]:
+            start = time.monotonic()
+            moved = 0
+            for offset in range(0, len(keys), chunk_keys):
+                moved += int(batch_touch(keys[offset : offset + chunk_keys]))
+            return moved, time.monotonic() - start
+
+        if self._touches is None:
+            self._touches = _DaemonTransferPool(1, "umbp-standalone-touch")
+        future = self._touches.submit(run)
+        self._touch_inflight = future
+        return future
+
+    def supports_prefetch(self) -> bool:
+        return callable(getattr(self._client, "batch_prefetch", None))
+
+    def prefetch_async(
+        self, keys: Sequence[str], chunk_keys: int = 4096
+    ) -> Future[tuple[int, float]]:
+        client = self._client
+        if client is None:
+            raise RuntimeError("UMBP standalone scheduler client is closed")
+        batch_prefetch = client.batch_prefetch
+        keys = list(keys)
+
+        def run() -> tuple[int, float]:
+            start = time.monotonic()
+            admitted = 0
+            for offset in range(0, len(keys), chunk_keys):
+                admitted += int(batch_prefetch(keys[offset : offset + chunk_keys]))
+            return admitted, time.monotonic() - start
+
+        if self._prefetches is None:
+            self._prefetches = _DaemonTransferPool(1, "umbp-standalone-prefetch")
+        future = self._prefetches.submit(run)
+        self._prefetch_inflight = future
+        return future
+
     def clear(self) -> bool:
         try:
             cleared = bool(self._call("clear"))
@@ -289,6 +379,22 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             # MORI's close() waits for every in-flight call.
             self._leave_open("a call to the server never returned")
             return
+        if self._touches is not None:
+            self._touches.shutdown(wait=False, cancel_futures=True)
+            touch = self._touch_inflight
+            if touch is not None:
+                wait_futures([touch], timeout=min(1.0, self._close_timeout_s))
+                if not touch.done():
+                    self._leave_open("a touch of the pool never returned")
+                    return
+        if self._prefetches is not None:
+            self._prefetches.shutdown(wait=False, cancel_futures=True)
+            prefetch = self._prefetch_inflight
+            if prefetch is not None:
+                wait_futures([prefetch], timeout=min(1.0, self._close_timeout_s))
+                if not prefetch.done():
+                    self._leave_open("a prefetch hint to the pool never returned")
+                    return
         release = threading.Thread(
             target=self._release_client, name="umbp-standalone-close", daemon=True
         )
@@ -354,6 +460,19 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
         for cache in kv_caches.values():
             storage = cache.untyped_storage()
             self._storages.setdefault(storage.data_ptr(), storage)
+        if os.environ.get("UMBP_COALESCE_RANGES", "1") != "0":
+            for group_id, layout in list(self._load_layouts.items()):
+                merged = coalesce_block_layout(layout)
+                self._load_layouts[group_id] = merged
+                logger.info(
+                    "UMBP coalesce_block_layout: group %d ranges/block %d -> %d "
+                    "(%d bytes/block, strides=%s)",
+                    group_id,
+                    len(layout.sizes),
+                    len(merged.sizes),
+                    layout.num_bytes,
+                    sorted({int(s) for s in merged.strides}),
+                )
 
     def _blocked_transfers(self) -> int:
         now = time.monotonic()

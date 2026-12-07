@@ -20,6 +20,8 @@ from typing import Any, NamedTuple, overload
 
 import torch
 
+import vllm.envs as envs
+
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
@@ -274,6 +276,11 @@ class UMBPNamespace:
             "cache_layout": getattr(kv_cache_config, "kv_cache_layout", None),
             "groups": [
                 {
+                    "block_size": group.block_size,
+                    "kind": repr(group.manager_config),
+                }
+                if parallel_config.pipeline_parallel_size > 1
+                else {
                     "layers": group.layer_names,
                     "block_size": group.block_size,
                     "kind": repr(group.manager_config),
@@ -293,6 +300,8 @@ class UMBPNamespace:
         if speculative is not None:
             # Added only when set, so namespaces without a drafter are unchanged.
             fields["speculative"] = speculative
+        if envs.VLLM_KV_CACHE_LAYER_CHUNK > 0:
+            fields["layer_chunk"] = envs.VLLM_KV_CACHE_LAYER_CHUNK
         if _engine_may_load_foreign_kv(vllm_config):
             # Bytes another connector loaded can be stored here too. Keep them
             # out of the namespace that UMBP-only engines restore as canonical

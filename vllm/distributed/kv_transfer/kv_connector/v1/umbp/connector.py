@@ -138,7 +138,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         runtime_config = UMBPRuntimeConfig.from_vllm(
             vllm_config
         ).resolve_for_rank_count(topology.rank_count)
-        if topology.pp_size > 1:
+        if topology.pp_size > 1 and runtime_config.mode != "standalone":
             raise NotImplementedError(
                 f"{runtime_config.mode} UMBP does not support pipeline parallelism"
             )
@@ -213,6 +213,13 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return UMBPHandshakeMetadata(
             self._namespace.value, tuple(sorted(self._replicated_groups))
+        )
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        self.set_xfer_handshake_metadata(
+            {i: meta for i, (_, meta) in enumerate(sorted(metadata.items()))}
         )
 
     def set_xfer_handshake_metadata(

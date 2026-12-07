@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -59,6 +60,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     get_moriio_mode,
     get_peer_zmq_from_request_id,
     get_port_offset,
+    get_pp_port_stride,
     get_role,
     parse_moriio_zmq_address,
     pod_index,
@@ -100,6 +102,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping impor
     DCPWriteRuns,
     MoRIIOWriteTPMapping,
     WriteTarget,
+    _rank_heads,
     compute_write_tp_mapping,
     validate_peer_dcp_layout,
 )
@@ -330,9 +333,9 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self.mode = get_moriio_mode(self.kv_transfer_config)
         parallel_config = vllm_config.parallel_config
-        if parallel_config.pipeline_parallel_size > 1 and (
-            self.mode != MoRIIOMode.WRITE
-            or self.kv_transfer_config.kv_role != "kv_producer"
+        if (
+            parallel_config.pipeline_parallel_size > 1
+            and self.kv_transfer_config.kv_role != "kv_producer"
         ):
             raise NotImplementedError(
                 "MoRIIOConnector supports pipeline_parallel_size > 1 only on "
@@ -924,7 +927,9 @@ class MoRIIOConnectorScheduler:
         # arrived. False keeps the wait on this side: the forward runs in the
         # same step, and the connector blocks in start_load_kv, before the
         # forward, until the KV is really there.
-        return max(num_external_tokens - 1, 0), False
+        n_ext = max(num_external_tokens - 1, 0)
+        async_read = os.environ.get("MORIIO_ASYNC_READ", "0") == "1"
+        return n_ext, (n_ext > 0 if async_read else False)
 
     def on_new_request(self, request: "Request") -> None:
         """Scheduler hook fired when a request is admitted.
@@ -1126,7 +1131,10 @@ class MoRIIOConnectorScheduler:
         self.map_request_id(request_id, transfer_id)
         if (
             not self.is_producer
-            and self.mode == MoRIIOMode.WRITE
+            and (
+                self.mode == MoRIIOMode.WRITE
+                or (self.mode == MoRIIOMode.READ and os.environ.get("MORIIO_ASYNC_READ", "0") == "1")
+            )
             and params.get("do_remote_prefill")
             and num_external_tokens > 0
         ):
@@ -1237,20 +1245,35 @@ class MoRIIOConnectorScheduler:
                                 local_block_ids = self.get_exchange_clipped_blocks(
                                     blocks.get_block_ids()
                                 )
+                                async_read = os.environ.get("MORIIO_ASYNC_READ", "0") == "1"
+                                skip_local = os.environ.get("MORIIO_SKIP_LOCAL_HIT_READ", "1") != "0"
                                 adjusted_remote_block_ids = []
                                 aligned_local_block_ids: list[list[int]] = []
-                                for local_group, remote_group in zip(
-                                    local_block_ids,
-                                    remote_block_ids,
-                                    strict=True,
+                                for g_idx, (local_group, remote_group) in enumerate(
+                                    zip(local_block_ids, remote_block_ids, strict=True)
                                 ):
-                                    aligned_local, aligned_remote = (
-                                        self._align_read_blocks(
-                                            local_group,
-                                            remote_group,
-                                            self._max_decode_tail_blocks,
+                                    if skip_local and not self._is_hma_required:
+                                        bs = self.kv_cache_config.kv_cache_groups[g_idx].block_size
+                                        n_needed = cdiv(max(request.num_prompt_tokens - 1, 0), bs)
+                                        n_local_tok = max(request.num_prompt_tokens - 1 - num_external_tokens, 0)
+                                        n_skip = n_local_tok // bs
+                                        if async_read:
+                                            remote_g = list(remote_group)[:n_needed]
+                                            local_g = list(local_group)[:n_needed]
+                                        else:
+                                            remote_g = list(remote_group)
+                                            local_g = list(local_group)
+                                        n_copy = min(len(local_g), len(remote_g))
+                                        aligned_local = local_g[n_skip:n_copy]
+                                        aligned_remote = remote_g[n_skip:n_copy]
+                                    else:
+                                        aligned_local, aligned_remote = (
+                                            self._align_read_blocks(
+                                                local_group,
+                                                remote_group,
+                                                self._max_decode_tail_blocks,
+                                            )
                                         )
-                                    )
                                     aligned_local_block_ids.append(aligned_local)
                                     adjusted_remote_block_ids.append(aligned_remote)
                                 local_block_ids = aligned_local_block_ids
@@ -1268,6 +1291,8 @@ class MoRIIOConnectorScheduler:
                         saved_params = dict(params)
                         if num_external_tokens > 0:
                             saved_params["remote_block_ids"] = adjusted_remote_block_ids
+                        elif os.environ.get("MORIIO_ASYNC_READ", "0") == "1":
+                            saved_params["remote_block_ids"] = [[] for _ in remote_block_ids]
                         self._req_kv_params[request.request_id] = saved_params
                     else:
                         logger.warning(
@@ -1621,6 +1646,7 @@ class MoRIIOConnectorScheduler:
             if not self._is_final_prefill_chunk(req, scheduler_output):
                 self._reqs_need_pending_save[req_id] = (req, block_ids)
                 continue
+            self._reqs_need_pending_save.pop(req_id, None)
             save_block_ids = self._get_write_blocks(req, block_ids, scheduler_output)
             meta.add_new_req(
                 request_id=req_id,
@@ -1939,6 +1965,7 @@ class MoRIIOConnectorScheduler:
                 self.vllm_config.parallel_config.data_parallel_size_local
             ),
             tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
+            remote_pp_size=self.vllm_config.parallel_config.pipeline_parallel_size,
             transfer_id=params["transfer_id"],
         )
 
@@ -2391,6 +2418,46 @@ class MoRIIOConnectorWorker:
         )
         self._writer.schedule_write(task)
 
+    def _get_built_stage_sessions(self, remote_engine_id):
+        if not hasattr(self, "built_stage_sessions"):
+            self.built_stage_sessions = {}
+        if remote_engine_id not in self.built_stage_sessions:
+            remote_layer_map = self.layer_name_to_remote_kv_cache_metadata[
+                remote_engine_id
+            ]
+            stage_sessions: dict[str, list[Any]] = {}
+            session_cache: dict[tuple[bytes, bytes], Any] = {}
+            for ln, local_metas in self.layer_name_to_local_kv_cache_metadata.items():
+                if ln not in remote_layer_map:
+                    continue
+                remote_metas = remote_layer_map[ln]
+                if len(remote_metas) != len(local_metas):
+                    raise MoRIIOError(
+                        f"peer {remote_engine_id} registered {len(remote_metas)} "
+                        f"region(s) for layer {ln}, local has {len(local_metas)}"
+                    )
+                layer_sess: list[Any] = []
+                for local_meta, remote_meta in zip(local_metas, remote_metas):
+                    key = (local_meta, remote_meta)
+                    session = session_cache.get(key)
+                    if session is None:
+                        unpacked_local = self.moriio_wrapper.get_unpack_memory_metadata(local_meta)
+                        unpacked_remote = self.moriio_wrapper.get_unpack_memory_metadata(remote_meta)
+                        session = self.moriio_wrapper.build_session(unpacked_local, unpacked_remote)
+                        if session is None:
+                            raise MoRIIOError(
+                                f"MoRI could not open stage session for layer {ln} "
+                                f"to peer {remote_engine_id}"
+                            )
+                        session_cache[key] = session
+                    layer_sess.append(session)
+                stage_sessions[ln] = layer_sess
+            self.built_stage_sessions[remote_engine_id] = stage_sessions
+        return (
+            self.built_stage_sessions[remote_engine_id],
+            self.remote_moriio_metadata[remote_engine_id],
+        )
+
     def _get_built_session(self, remote_engine_id):
         if remote_engine_id not in self.built_write_session:
             remote_layer_map = self.layer_name_to_remote_kv_cache_metadata[
@@ -2539,6 +2606,8 @@ class MoRIIOConnectorWorker:
         expected_engine_id: str,
         remote_dp_rank: int = 0,
         remote_tp_rank: int | None = None,
+        remote_pp_rank: int = 0,
+        remote_pp_stride: int = 0,
     ) -> set[str]:
         """Do a MoRIIO handshake with a remote instance.
 
@@ -2559,7 +2628,13 @@ class MoRIIOConnectorWorker:
             if remote_tp_rank is None
             else int(remote_tp_rank)
         )
-        port_offset = get_port_offset(remote_dp_rank, dial_tp_rank, remote_tp_size)
+        port_offset = get_port_offset(
+            remote_dp_rank,
+            dial_tp_rank,
+            remote_tp_size,
+            pp_rank=remote_pp_rank,
+            pp_stride=remote_pp_stride,
+        )
         path = make_zmq_path("tcp", host, port + port_offset)
         logger.debug("handshake Querying metadata on path: %s", path)
 
@@ -3274,7 +3349,10 @@ class MoRIIOConnectorWorker:
                 # side and clean up internal state, but we must NOT report
                 # these as done_recving because the scheduler doesn't
                 # expect a finished_recving signal for RUNNING requests.
-                self._pop_done_transfers()
+                if os.environ.get("MORIIO_ASYNC_READ", "0") == "1":
+                    done_recving = self._pop_done_transfers()
+                else:
+                    self._pop_done_transfers()
 
         done_recving = {
             self.transfer_id_to_request_id[id]
@@ -3319,6 +3397,10 @@ class MoRIIOConnectorWorker:
         done_req_ids: set[str] = set()
         _xfer_timeout = self.moriio_config.recv_abort_timeout
         with self.moriio_wrapper.lock:
+            imm = getattr(self, "_immediate_done_recvs", None)
+            if imm:
+                done_req_ids.update(imm)
+                imm.clear()
             to_remove = []
             for req_id, status_by_layer in self._recving_transfers.items():
                 # Every layer's read must land before the request is complete,
@@ -3558,6 +3640,9 @@ class MoRIIOConnectorWorker:
         # rank and spread reads across them; other configs keep the DP-only key.
         return f"{engine_name}_dp{dp_rank}_tp{tp_rank}"
 
+    def get_engine_name_with_dp_pp(self, engine_name, dp_rank, pp_rank):
+        return f"{engine_name}_dp{dp_rank}_pp{pp_rank}"
+
     def _eager_handshake_all_dp_ranks(
         self, metadata: MoRIIOConnectorMetadata
     ) -> set[str]:
@@ -3609,6 +3694,8 @@ class MoRIIOConnectorWorker:
                 continue
 
             remote_dp_size = int(meta.remote_dp_size)
+            remote_dp_size_local = int(meta.remote_dp_size_local) or remote_dp_size
+            remote_pp_size = int(getattr(meta, 'remote_pp_size', 1) or 1)
             port = int(meta.remote_handshake_port)
             tp_size = int(meta.tp_size)
 
@@ -3627,16 +3714,29 @@ class MoRIIOConnectorWorker:
             )
             # (engine_id, dp_rank, tp_rank_or_None); tp_rank is None on the legacy
             # path so _moriio_handshake falls back to its _remote_tp_rank mapping.
-            targets: list[tuple[Any, int, int | None]]
-            if flexible:
+            pp_stride = get_pp_port_stride(max(1, tp_size), remote_dp_size_local)
+            targets: list[tuple[Any, int, int | None, int, int]]
+            if remote_pp_size > 1:
                 targets = [
-                    (self.get_engine_name_with_dp_tp(remote_engine_id, dp, tp), dp, tp)
+                    (
+                        self.get_engine_name_with_dp_pp(remote_engine_id, dp, pp),
+                        dp,
+                        None,
+                        pp,
+                        pp_stride,
+                    )
+                    for dp in range(remote_dp_size)
+                    for pp in range(remote_pp_size)
+                ]
+            elif flexible:
+                targets = [
+                    (self.get_engine_name_with_dp_tp(remote_engine_id, dp, tp), dp, tp, 0, 0)
                     for dp in range(remote_dp_size)
                     for tp in range(max(1, tp_size))
                 ]
             else:
                 targets = [
-                    (self.get_engine_name_with_dp(remote_engine_id, dp), dp, None)
+                    (self.get_engine_name_with_dp(remote_engine_id, dp), dp, None, 0, 0)
                     for dp in range(remote_dp_size)
                 ]
 
@@ -3647,7 +3747,7 @@ class MoRIIOConnectorWorker:
             # layer metadata is half-handshaked and would KeyError at read time.
             futures: list[tuple[str, Future[set[str]]]] = []
             with self._handshake_lock:
-                for eid, cur_dp_rank, cur_tp_rank in targets:
+                for eid, cur_dp_rank, cur_tp_rank, cur_pp_rank, cur_pp_stride in targets:
                     if (
                         eid in self._remote_agents
                         and eid in self.layer_name_to_remote_kv_cache_metadata
@@ -3661,6 +3761,8 @@ class MoRIIOConnectorWorker:
                         eid,
                         cur_dp_rank,
                         cur_tp_rank,
+                        cur_pp_rank,
+                        cur_pp_stride,
                     )
                     futures.append((eid, fut))
 
@@ -3805,7 +3907,10 @@ class MoRIIOConnectorWorker:
         # Start transfers for requests whose handshakes have now finished.
 
         if remote_engine_id is None and not wait_handshake_readd_req:
-            self._await_reads_issued_this_step()
+            if os.environ.get("MORIIO_ASYNC_READ", "0") == "1":
+                self._reads_issued_this_step.clear()
+            else:
+                self._await_reads_issued_this_step()
             return
         _deadline = time.monotonic() + self.moriio_config.transfer_timeout
         while True:
@@ -3832,7 +3937,10 @@ class MoRIIOConnectorWorker:
             else:
                 break
 
-        self._await_reads_issued_this_step()
+        if os.environ.get("MORIIO_ASYNC_READ", "0") == "1":
+            self._reads_issued_this_step.clear()
+        else:
+            self._await_reads_issued_this_step()
         self._reqs_to_send.update(metadata.reqs_to_send)
 
     def wait_for_save(self, metadata: MoRIIOConnectorMetadata):
@@ -3910,6 +4018,7 @@ class MoRIIOConnectorWorker:
             remote_dp_rank=meta.remote_dp_rank,
             chosen_tp=chosen_tp,
             flexible=flexible,
+            remote_pp_size=int(getattr(meta, 'remote_pp_size', 1) or 1),
         )
 
     def _layer_total_num_kv_heads(self, layer_name: str | None = None) -> int:
@@ -4278,7 +4387,38 @@ class MoRIIOConnectorWorker:
         remote_layout = HeadLayout.from_wire(
             remote_moriio_meta.kv_head_layouts[layer_name]
         )
-        if remote_layout.num_heads != local_layout.num_heads:
+        nvfp4_split = get_nvfp4_page_split(self.layer_to_spec.get(layer_name))
+        slots_per_head = 1 if nvfp4_split is None else 2
+        local_kv_heads = local_layout.num_heads // slots_per_head
+        remote_kv_heads = remote_layout.num_heads // slots_per_head
+        if remote_kv_heads == local_kv_heads:
+            src_head_offset = 0
+            dst_head_offset = 0
+            num_heads = local_kv_heads
+        elif (
+            remote_tp_size < self.world_size
+            and self.world_size % remote_tp_size == 0
+            and remote_kv_heads > local_kv_heads
+        ):
+            total_kv_heads = self._layer_total_num_kv_heads(layer_name)
+            eff_tp = self._remote_tp_rank(remote_tp_size)
+            remote_heads = _rank_heads(eff_tp, remote_tp_size, total_kv_heads)
+            local_heads = _rank_heads(self.tp_rank, self.world_size, total_kv_heads)
+            if (
+                len(remote_heads) != remote_kv_heads
+                or len(local_heads) != local_kv_heads
+                or local_heads.start < remote_heads.start
+                or local_heads.stop > remote_heads.stop
+            ):
+                raise MoRIIOError(
+                    f"Layer {layer_name} head slice mismatch: "
+                    f"remote tp={eff_tp}/{remote_tp_size} heads={remote_heads} ({remote_kv_heads}), "
+                    f"local tp={self.tp_rank}/{self.world_size} heads={local_heads} ({local_kv_heads})"
+                )
+            src_head_offset = local_heads.start - remote_heads.start
+            dst_head_offset = 0
+            num_heads = len(local_heads)
+        else:
             raise MoRIIOError(
                 f"Layer {layer_name} holds {local_layout.num_heads} KV heads per "
                 f"rank here and {remote_layout.num_heads} on the peer"
@@ -4295,12 +4435,13 @@ class MoRIIOConnectorWorker:
             local_layout,
             list(remote_block_ids[: len(local_block_ids)]),
             list(local_block_ids),
-            0,
-            0,
-            local_layout.num_heads,
+            src_head_offset,
+            dst_head_offset,
+            num_heads,
             merge_fn=lambda src, dst, sizes: self.merge_contiguous_blocks(
                 src, dst, sizes, assume_sorted=False
             ),
+            nvfp4_split=nvfp4_split,
         )
         return self._apply_layer_mr_offsets(
             layer_name,
@@ -4592,6 +4733,7 @@ class MoRIIOConnectorWorker:
         remote_dp_rank: int = 0,
         chosen_tp: int | None = None,
         flexible: bool = False,
+        remote_pp_size: int = 1,
     ) -> None:
         if self.mode == MoRIIOMode.WRITE:
             return
@@ -4635,6 +4777,11 @@ class MoRIIOConnectorWorker:
             # so release the producer blocks without building sessions or
             # posting RDMA reads.
             self._send_read_release(transfer_id, remote_host, notify_ports)
+            if os.environ.get("MORIIO_ASYNC_READ", "0") == "1" and any(remote_block_ids):
+                with self.moriio_wrapper.lock:
+                    if not hasattr(self, "_immediate_done_recvs"):
+                        self._immediate_done_recvs = set()
+                    self._immediate_done_recvs.add(transfer_id)
             return
 
         if self._has_mamba:
@@ -4655,6 +4802,121 @@ class MoRIIOConnectorWorker:
         else:
             local_attn = remote_attn = []
 
+        if remote_pp_size > 1:
+            _sq_deadline = time.monotonic() + self.moriio_config.transfer_timeout
+            covered: set[str] = set()
+            failed_recv_blocks = [
+                block_id for group in local_block_ids for block_id in group
+            ]
+            for pp_rank in range(remote_pp_size):
+                stage_eid = self.get_engine_name_with_dp_pp(
+                    dst_engine_id, int(remote_dp_rank), pp_rank
+                )
+                stage_sessions, stage_meta = self._get_built_stage_sessions(stage_eid)
+                stage_layers = [
+                    ln for ln in self.layer_name_to_local_kv_cache_metadata if ln in stage_sessions
+                ]
+                if not stage_layers:
+                    continue
+                covered.update(stage_layers)
+                stage_lmap = self.layer_name_to_remote_kv_cache_metadata[stage_eid]
+                local_mrs = {self.layer_name_to_local_kv_cache_metadata[ln][0] for ln in stage_layers}
+                remote_mrs = {stage_lmap[ln][0] for ln in stage_layers}
+                if (
+                    self.kv_layer_mr_offset
+                    and not self._has_mamba
+                    and len(local_mrs) == 1
+                    and len(remote_mrs) == 1
+                    and os.environ.get("MORIIO_COALESCE_LAYERS", "1") != "0"
+                ):
+                    all_local: list[int] = []
+                    all_remote: list[int] = []
+                    all_sizes: list[int] = []
+                    for ln in stage_layers:
+                        group_idx = self.layer_to_group[ln]
+                        offs = self._compute_read_attention_offsets(
+                            ln,
+                            local_block_ids[group_idx],
+                            remote_block_ids[group_idx],
+                            stage_meta,
+                            remote_tp_size,
+                            stage_eid,
+                        )
+                        all_local.extend(offs[0])
+                        all_remote.extend(offs[1])
+                        all_sizes.extend(offs[2])
+                    raw_n = len(all_sizes)
+                    m_local, m_remote, m_sizes = self.merge_contiguous_blocks(
+                        all_local, all_remote, all_sizes, assume_sorted=False
+                    )
+                    if not getattr(self, f"_logged_pp_read_{pp_rank}", False):
+                        setattr(self, f"_logged_pp_read_{pp_rank}", True)
+                        logger.info(
+                            "MoRIIO PP-READ stage pp%d/%d (remote_tp=%d -> local_tp=%d): "
+                            "%d layers, %d raw -> %d merged descs (%d bytes, avg %.1f KB/desc)",
+                            pp_rank,
+                            remote_pp_size,
+                            remote_tp_size,
+                            self.world_size,
+                            len(stage_layers),
+                            raw_n,
+                            len(m_sizes),
+                            sum(m_sizes),
+                            (sum(m_sizes) / max(1, len(m_sizes))) / 1024.0,
+                        )
+                    first_ln = stage_layers[0]
+                    statuses = [
+                        self._post_read_with_backoff(
+                            stage_sessions[first_ln][0],
+                            m_sizes,
+                            m_local,
+                            m_remote,
+                            request_id,
+                            f"pp{pp_rank}:{first_ln}",
+                            _sq_deadline,
+                        )
+                    ]
+                    with self.moriio_wrapper.lock:
+                        self._recving_transfers[request_id][f"pp{pp_rank}"] = statuses
+                        self._reads_issued_this_step.extend(statuses)
+                else:
+                    for ln in stage_layers:
+                        group_idx = self.layer_to_group[ln]
+                        offs = self._compute_read_attention_offsets(
+                            ln,
+                            local_block_ids[group_idx],
+                            remote_block_ids[group_idx],
+                            stage_meta,
+                            remote_tp_size,
+                            stage_eid,
+                        )
+                        st = self._post_read_with_backoff(
+                            stage_sessions[ln][0],
+                            offs[2],
+                            offs[0],
+                            offs[1],
+                            request_id,
+                            ln,
+                            _sq_deadline,
+                        )
+                        with self.moriio_wrapper.lock:
+                            self._recving_transfers[request_id][ln] = [st]
+                            self._reads_issued_this_step.append(st)
+            missing = set(self.layer_name_to_local_kv_cache_metadata) - covered
+            if missing:
+                raise MoRIIOError(
+                    f"MoRIIO PP-READ missing {len(missing)} layer(s) across "
+                    f"{remote_pp_size} remote stages: {sorted(missing)[:4]}"
+                )
+            with self.moriio_wrapper.lock:
+                self._recving_transfers_start.setdefault(request_id, time.monotonic())
+                self._recving_local_blocks.setdefault(request_id, list(failed_recv_blocks))
+                self._recving_transfers_callback_addr[request_id] = (
+                    remote_host,
+                    notify_ports,
+                    transfer_id,
+                )
+            return
         if flexible:
             remote_dp_engine_id = self.get_engine_name_with_dp_tp(
                 dst_engine_id, int(remote_dp_rank), eff_tp
@@ -4667,6 +4929,80 @@ class MoRIIOConnectorWorker:
 
         # SQ-full backpressure deadline, shared across this request's layers.
         _sq_deadline = time.monotonic() + self.moriio_config.transfer_timeout
+        # Coalesce adjacent layers/blocks when both peers share one backing MR
+        # (e.g. VLLM_KV_CACHE_LAYER_CHUNK=15: 125 layers -> 5 chunk reads/block).
+        if (
+            self.kv_layer_mr_offset
+            and not self._has_mamba
+            and len(self.layer_name_to_local_kv_cache_metadata) > 1
+            and os.environ.get("MORIIO_COALESCE_LAYERS", "1") != "0"
+        ):
+            remote_lmap = self.layer_name_to_remote_kv_cache_metadata[remote_dp_engine_id]
+            local_mrs = {
+                m[0] for m in self.layer_name_to_local_kv_cache_metadata.values()
+            }
+            remote_mrs = {m[0] for m in remote_lmap.values()}
+            if len(local_mrs) == 1 and len(remote_mrs) == 1:
+                all_local: list[int] = []
+                all_remote: list[int] = []
+                all_sizes: list[int] = []
+                first_layer = next(iter(self.layer_name_to_local_kv_cache_metadata))
+                for layer_name in self.layer_name_to_local_kv_cache_metadata:
+                    group_idx = self.layer_to_group[layer_name]
+                    offs = self._compute_read_attention_offsets(
+                        layer_name,
+                        local_block_ids[group_idx],
+                        remote_block_ids[group_idx],
+                        remote_moriio_meta,
+                        remote_tp_size,
+                        remote_dp_engine_id,
+                    )
+                    all_local.extend(offs[0])
+                    all_remote.extend(offs[1])
+                    all_sizes.extend(offs[2])
+                raw_n = len(all_sizes)
+                m_local, m_remote, m_sizes = self.merge_contiguous_blocks(
+                    all_local, all_remote, all_sizes, assume_sorted=False
+                )
+                if not getattr(self, "_logged_coalesced_read", False):
+                    self._logged_coalesced_read = True
+                    logger.info(
+                        "MoRIIO coalesced READ: %d raw descs -> %d merged descs "
+                        "(%d total bytes, avg %.1f KB/desc)",
+                        raw_n,
+                        len(m_sizes),
+                        sum(m_sizes),
+                        (sum(m_sizes) / max(1, len(m_sizes))) / 1024.0,
+                    )
+                statuses = [
+                    self._post_read_with_backoff(
+                        sessions[0],
+                        m_sizes,
+                        m_local,
+                        m_remote,
+                        request_id,
+                        first_layer,
+                        _sq_deadline,
+                    )
+                ]
+                with self.moriio_wrapper.lock:
+                    self._recving_transfers[request_id][first_layer] = statuses
+                    self._recving_transfers_start.setdefault(
+                        request_id, time.monotonic()
+                    )
+                    failed_recv_blocks = [
+                        block_id for group in local_block_ids for block_id in group
+                    ]
+                    self._recving_local_blocks.setdefault(
+                        request_id, list(failed_recv_blocks)
+                    )
+                    self._reads_issued_this_step.extend(statuses)
+                    self._recving_transfers_callback_addr[request_id] = (
+                        remote_host,
+                        notify_ports,
+                        transfer_id,
+                    )
+                return
         # TODO: apply multi-session batch-read when MoRIIO supports it.
         for layer_name in self.layer_name_to_local_kv_cache_metadata:
             region_sessions = self._region_session_indices(layer_name)
