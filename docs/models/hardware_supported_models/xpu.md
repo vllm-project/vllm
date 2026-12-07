@@ -68,8 +68,9 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 Qwen3.5 models on XPU use eager execution. MoE decode fusion is opt-in; see the
 [configuration and supported deployments](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen3_5/xpu/specialized_decode/README.md).
 
-Qwen4 on XPU is tested on 4x Arc Pro B60 with the FP8 checkpoint (`--tensor-parallel-size 4`)
-and a BF16, FP8 or NVFP4 KV cache (`--kv-cache-dtype auto`, `fp8` or `nvfp4`).
+Qwen4 on XPU is tested with the FP8 checkpoint on 4x Arc Pro B60 (`--tensor-parallel-size 4`)
+and 2x Arc Pro B70 (`--tensor-parallel-size 2`), with a BF16 (`--kv-cache-dtype auto` or
+`bfloat16`), FP8 (`fp8`) or NVFP4 (`nvfp4`) KV cache.
 
 ### Embedding and Reranker Language Models
 
