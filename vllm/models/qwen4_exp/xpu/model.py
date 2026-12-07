@@ -81,7 +81,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
-from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -192,10 +191,6 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         )
         if self.defer_shared_add:
             assert self.shared_expert is not None
-            self._shared_stream = (
-                None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
-            )
-            self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
             # SP then slices the result to avoid summing shared outputs again via RS.
@@ -211,7 +206,6 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             and self.ep_size == 1
             and not self.is_sequence_parallel
             and vllm_config.parallel_config.data_parallel_size == 1
-            # One event pair; the MoE runner keeps one per DBO ubatch.
             and not vllm_config.parallel_config.use_ubatching
             and not is_hc_sequence_parallel_enabled(vllm_config)
             and vllm_config.model_config.hf_text_config.shared_expert_intermediate_size
@@ -238,22 +232,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         if not self.defer_shared_add:
             return super().forward(hidden_states, already_sequence_parallel)
 
-        stream = self._shared_stream
-        if hidden_states.shape[0] > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
-            stream = None
-        if stream is not None:
-            main = current_stream()
-            input_ready, output_ready = self._shared_events
-            input_ready.record(main)
-            with torch.cuda.stream(stream):
-                input_ready.wait(stream)
-                shared, shared_gate = self._ungated_shared_expert(hidden_states)
-                output_ready.record(stream)
-        else:
-            shared, shared_gate = self._ungated_shared_expert(hidden_states)
+        shared, shared_gate = self._ungated_shared_expert(hidden_states)
         routed = self.experts(hidden_states=hidden_states, router_logits=hidden_states)
-        if stream is not None:
-            output_ready.wait(main)
         return GatedSharedMoEOutput(routed, shared, shared_gate)
 
 
@@ -306,7 +286,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
                 reduce_results=not self.use_hc_sequence_parallel,
-                overlap_ba_proj=True,
+                overlap_ba_proj=False,
             )
         elif layer_type in _QSA_LAYER_TYPES:
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
