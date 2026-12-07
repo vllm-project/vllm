@@ -247,6 +247,14 @@ def load_activation_monitor(
                 f"Activation monitor tensor {name!r} has dtype {tensor.dtype}; "
                 "expected float16, bfloat16, float32 or float64"
             )
+        if (
+            spec.weights_dtype is not None
+            and tensor.dtype != STR_DTYPE_TO_TORCH_DTYPE[spec.weights_dtype]
+        ):
+            raise ValueError(
+                f"Activation monitor tensor {name!r} has dtype {tensor.dtype}, but "
+                f"its config.json declares weights_dtype {spec.weights_dtype}"
+            )
         if not torch.isfinite(tensor).all():
             raise ValueError(f"Activation monitor tensor {name!r} is not finite")
 
