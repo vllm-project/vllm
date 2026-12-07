@@ -97,8 +97,7 @@ if TYPE_CHECKING:
 
 
 def _uses_solospec(vllm_config: VllmConfig) -> bool:
-    """Whether the SoloSpec speculator drafts with this model. Its attention
-    layers are then built for the draft pass too."""
+    """Whether the SoloSpec speculator drafts with this model."""
     speculative_config = vllm_config.speculative_config
     return speculative_config is not None and speculative_config.method == "solospec"
 

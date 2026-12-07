@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The SoloSpec draft pass of a Nemotron-H target.
 
-The method is described in `vllm/v1/worker/gpu/spec_decode/solospec/`. With
-SoloSpec, Nemotron-H gives its attention layers the SoloSpec FlashInfer backend
-(`model.py`). This module builds the rest from the adapter folder: the draft
-model with the adapter's LoRA factors (`solospec_draft.py`) and the metadata of
-the Mamba layers' read-only pass.
+The method is described in `vllm/v1/worker/gpu/spec_decode/solospec/`. This
+module builds the draft pass from the adapter folder: the draft model with the
+adapter's LoRA factors (`solospec_draft.py`) and the metadata of the Mamba
+layers' read-only pass.
 """
 
 from collections.abc import Sequence

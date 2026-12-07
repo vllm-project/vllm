@@ -46,8 +46,7 @@ maps these steps to the code. `lora.py` in the same folder loads the adapter
 and adds its low-rank product `(x Aᵀ) Bᵀ` to each adapted linear layer. The
 draft model runs copies of the target's decoder layers that share the
 target's weights and forward, with the adapted linear layers wrapped. The
-Nemotron-H draft pass is in `vllm/models/nemotron_h/`: with SoloSpec, the
-model builds an attention backend for the draft pass, and its draft model names
+Nemotron-H draft pass is in `vllm/models/nemotron_h/`: its draft model names
 the layers that an adapter can adapt. `MambaMixer2` runs the read-only pass when
 the layer's metadata sets `read_only_state_indices_d`. Nothing in the target
 changes at run time, and verification runs the target's own layers.
