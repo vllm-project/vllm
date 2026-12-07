@@ -3,13 +3,14 @@
 """Adapted from vllm/model_executor/kernels/linear/cute_dsl/ll_bf16.py.
 
 Fused Qwen4Exp mHC down projection + SiLU epilogue, where
-columns < lora_rank get ``silu(bf16(acc) / hc_count)``, the hc_count
-injection-logit columns pass through as ``bf16(acc)``, and the pad columns
+columns < lora_rank get `silu(bf16(acc) / hc_count)`, the hc_count
+injection-logit columns pass through as `bf16(acc)`, and the pad columns
 are never computed. Output is bf16 (ll_bf16's fp32-output bonus is given up
 to preserve the production rounding boundary).
 
 The GEMM uses an FMA backend for M <= 4 and a split-K MMA backend beyond,
-both with PDL. The model uses its Linear module above M=48.
+both with PDL. Above M=48 the model runs the SM100 tcgen05 down+inject+SiLU
+kernel (`hc_down_silu_sm100`); elsewhere it uses its Linear module.
 """
 
 import logging
@@ -191,7 +192,7 @@ def hc_down_silu(
         LoRA activations [M, rank] and injection logits [M, hc].
 
     """
-    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] == 1)
+    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] <= 3)
     output = kernel(x, weight)
     return output[:, :rank], output[:, rank : rank + hc]
 
@@ -212,9 +213,10 @@ def request_hc_down_silu_warmup(
     if not current_platform.has_device_capability(90) or k % 8 != 0:
         return
     m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}
-    # M=1 dispatches to the weight-prefetching PDL variant.
-    _get_kernel(rank, hc, k, True).request_warmup(m_set & {1})
-    _get_kernel(rank, hc, k).request_warmup(m_set - {1})
+    # M <= 3 dispatches to the weight-prefetching PDL variant.
+    prefetch_ms = {1, 2, 3}
+    _get_kernel(rank, hc, k, True).request_warmup(m_set & prefetch_ms)
+    _get_kernel(rank, hc, k, False).request_warmup(m_set - prefetch_ms)
 
 
 __all__ = [
