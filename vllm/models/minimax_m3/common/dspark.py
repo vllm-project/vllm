@@ -17,7 +17,10 @@ from transformers import MiniMaxM3VLTextConfig
 from vllm import _custom_ops as ops
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
-from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.attention import (
+    Attention,
+    get_attention_context,
+)
 from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -46,6 +49,7 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
 
 _CHECKPOINT_PREFIX = "language_model.model.dspark."
 
@@ -79,6 +83,27 @@ def _gemma_rms_norm(hidden_size: int, eps: float) -> nn.Module:
     return MiniMAXGemmaRMSNorm(hidden_size, eps=eps)
 
 
+def _reads_fused_kv_insert(attn: Attention) -> bool:
+    """Whether the backend reads the draft tokens' k/v where the fused kernel
+    stores them: K then V in the content dim of each KV head's token.
+
+    A backend that publishes its own page reads other bytes, and nothing checks
+    the two against each other: ROCM_ATTN's K and V slots take the fused insert
+    without an error and then attend over K/V that were never stored.
+    """
+    spec = attn.attn_backend.customize_spec(
+        AttentionSpec(
+            block_size=1,
+            num_kv_heads=attn.num_kv_heads,
+            head_size=attn.head_size,
+            head_size_v=attn.head_size_v,
+            dtype=attn.kv_cache_torch_dtype,
+            kv_quant_mode=get_kv_quant_mode(attn.kv_cache_dtype),
+        )
+    )
+    return spec.num_head_slots is None and spec.state_content_bytes is None
+
+
 def dspark_qknorm_rope_kv_insert(
     qkv: torch.Tensor,
     q_norm_weight: torch.Tensor,
@@ -92,7 +117,8 @@ def dspark_qknorm_rope_kv_insert(
     q_fp8_out: torch.Tensor | None,
     layer_name: LayerNameType,
 ) -> None:
-    """The fused QK-norm/RoPE on `qkv`, also storing the draft tokens' k/v.
+    """The fused QK-norm/RoPE on `qkv`, also storing the draft tokens' k/v
+    when the backend reads them from there.
 
     A custom op so the slot mapping is read when it runs: read in the compiled
     forward, it is fixed at trace time, when the draft layers have none.
@@ -100,7 +126,7 @@ def dspark_qknorm_rope_kv_insert(
     _, layer, kv_cache, slot_mapping = get_attention_context(
         _resolve_layer_name(layer_name)
     )
-    insert = slot_mapping is not None
+    insert = layer.kv_cache_update_bypass and slot_mapping is not None
     ops.fused_minimax_m3_qknorm_rope_kv_insert(
         qkv,
         q_norm_weight,
@@ -177,10 +203,15 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
         )
         self.q_norm = _gemma_rms_norm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = _gemma_rms_norm(self.head_dim, eps=config.rms_norm_eps)
-        # With an FP8 KV cache the backend wants an FP8 query, and the fused
-        # kernel below can write one. Producing it there instead of letting the
-        # attention layer quantize afterwards saves a pass over q.
-        self._emit_fp8_query = query_pre_quantized
+        self._fused_kv_insert = _reads_fused_kv_insert(self.attn)
+        self.attn.kv_cache_update_bypass = self._fused_kv_insert
+        # With an FP8 draft cache the fused kernel below can write the FP8
+        # query. A backend that reads the kernel's k/v takes it; one that is
+        # handed k/v gets it only if it declares that it takes a quantized
+        # query (ROCM_ATTN keeps the query in full precision).
+        self._emit_fp8_query = query_pre_quantized and (
+            self._fused_kv_insert or self.attn.impl.supports_quant_query_input
+        )
         # FLASHINFER_TS writes an FP8 query's output as FP16 (FA4 only bf16);
         # an MXFP8 o_proj quantizes FP16 as readily and writes the model dtype.
         self._attn_output_dtype = (
@@ -210,7 +241,6 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
             if self._emit_fp8_query
             else None
         )
-        # Also stores the draft tokens' k/v, so the attention layer gets q alone.
         torch.ops.vllm.minimax_m3_dspark_qknorm_rope_kv_insert(
             qkv,
             self.q_norm.weight,
@@ -225,10 +255,14 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
             _encode_layer_name(self.attn.layer_name),
         )
         q = qkv[:, : self.q_size] if q_fp8 is None else q_fp8
+        # The backend gets q alone when the kernel stored the draft tokens' k/v.
+        k = v = None
+        if not self._fused_kv_insert:
+            k, v = qkv[:, self.q_size :].split(self.kv_size, dim=-1)
         # output_dtype must be stated: it otherwise follows the query, which
         # may be FP8.
         attn_output = self.attn(
-            q, None, None, output_dtype=self._attn_output_dtype or hidden_states.dtype
+            q, k, v, output_dtype=self._attn_output_dtype or hidden_states.dtype
         )
         output, _ = self.o_proj(attn_output)
         return output
@@ -287,8 +321,8 @@ class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
             raise NotImplementedError("MiniMax DSpark supports dense FFN drafts only.")
         self.hidden_size = config.hidden_size
         sliding_window, causal = _resolve_layer_attention(config, layer_idx)
-        # An FP8 draft cache means the backend reads an FP8 query, which the
-        # fused QK-norm/RoPE kernel emits directly.
+        # With an FP8 draft cache the fused QK-norm/RoPE kernel can emit the
+        # FP8 query directly.
         kv_cache_dtype = getattr(cache_config, "cache_dtype", "auto")
         self.self_attn = MiniMaxM3DSparkAttention(
             config,

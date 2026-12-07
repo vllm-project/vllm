@@ -44,6 +44,7 @@ def test_draft_attention_stores_kv_after_compile(
 
     from vllm.compilation.decorators import support_torch_compile
     from vllm.config import (
+        AttentionConfig,
         CompilationConfig,
         CompilationMode,
         CUDAGraphMode,
@@ -52,6 +53,8 @@ def test_draft_attention_stores_kv_after_compile(
     )
     from vllm.forward_context import set_forward_context
     from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkAttention
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
     config = MiniMaxM3VLTextConfig(
@@ -81,10 +84,15 @@ def test_draft_attention_stores_kv_after_compile(
         ) -> torch.Tensor:
             return self.self_attn(positions, hidden_states)
 
+    # The layer stores the draft tokens' k/v itself only for a backend that
+    # reads them where the fused kernel puts them; the ROCm default, ROCM_ATTN,
+    # keeps its own page.
+    backend = AttentionBackendEnum.TRITON_ATTN if current_platform.is_rocm() else None
     vllm_config = VllmConfig(
+        attention_config=AttentionConfig(backend=backend),
         compilation_config=CompilationConfig(
             mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.NONE
-        )
+        ),
     )
     torch.manual_seed(0)
     with (
