@@ -123,6 +123,7 @@ class LoRAKernelMeta:
 
         # Check and record no-lora case.
         slot_counts = Counter(host_mapping) if host_mapping is not None else None
+        no_lora: bool | torch.Tensor
         if slot_counts is None:
             no_lora = torch.all(token_lora_mapping == -1)
         else:
