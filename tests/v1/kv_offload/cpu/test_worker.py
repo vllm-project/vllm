@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import logging
 import random
 import time
@@ -26,7 +27,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine
+from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -142,6 +143,136 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is ops.swap_blocks_batch
+
+
+@pytest.mark.parametrize("confidential", [False, True])
+def test_cuda_runtime_times_with_globaltimer_only_under_cc(
+    monkeypatch: pytest.MonkeyPatch, confidential: bool
+) -> None:
+    """CUDA event timing is unreliable under NVIDIA Confidential Computing, so
+    only there are transfers timed with %globaltimer."""
+    platform = MagicMock()
+    platform.is_confidential_compute.return_value = confidential
+    monkeypatch.setattr(cuda_module, "current_platform", platform)
+    monkeypatch.setattr(cuda_module, "HAS_TRITON", True)
+
+    engine = CudaRuntime().create_copy_engine(
+        device_to_cpu=True,
+        host_memory_is_pinned=True,
+        page_sizes=(512,),
+    )
+
+    assert isinstance(engine, TorchCopyEngine)
+    expected = cuda_module.record_globaltimer if confidential else None
+    assert engine.config.timestamp_fn is expected
+    assert engine.timestamp_fn is expected
+
+
+def _stamping_engine(
+    monkeypatch: pytest.MonkeyPatch, calls: list[str], timestamp_fn
+) -> TorchCopyEngine:
+    """Torch engine on a fake device module that logs events, copy and stamps."""
+
+    class LoggingEvent:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record(self, stream) -> None:
+            calls.append(self.name)
+
+        def elapsed_time(self, other) -> float:
+            return 4.0
+
+    names = iter(["start_event", "end_event"] * 4)
+    monkeypatch.setattr(torch, "Event", lambda **kwargs: LoggingEvent(next(names)))
+    # Keep the stamp buffer on the host so the test needs no device.
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
+    )
+    device_module = MagicMock()
+    device_module.stream.return_value = contextlib.nullcontext()
+    config = TorchEngineConfig(
+        device_module=device_module,
+        copy_fn=lambda *args, **kwargs: calls.append("copy"),
+        timestamp_fn=timestamp_fn,
+    )
+    return TorchCopyEngine(config, device_to_cpu=True)
+
+
+def _host_batch() -> CopyBatch:
+    src, dst, sizes = (torch.zeros(1, dtype=torch.int64) for _ in range(3))
+    return CopyBatch(
+        src_ptrs=src.numpy().view(np.uint64),
+        dst_ptrs=dst.numpy().view(np.uint64),
+        sizes=sizes.numpy(),
+        payload=(src, dst, sizes),
+    )
+
+
+def test_torch_stream_stamps_device_clock_around_the_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stamped transfer is bracketed by device clock stamps on its stream, the
+    end stamp before the end event so a completed transfer covers it, and its
+    time comes from the stamps (ns)."""
+    calls: list[str] = []
+    stamps: list[torch.Tensor] = []
+
+    def stamp(out: torch.Tensor) -> None:
+        stamps.append(out)
+        calls.append(f"stamp[{len(stamps) - 1}]")
+
+    engine = _stamping_engine(monkeypatch, calls, stamp)
+    stream = engine.new_stream()
+
+    stream.submit(_host_batch(), 1)
+
+    assert calls == ["start_event", "stamp[0]", "copy", "stamp[1]", "end_event"]
+    stamps[0].fill_(1_000)
+    stamps[1].fill_(2_501_000)
+    assert stream.elapsed_seconds() == pytest.approx(0.0025)
+
+
+def test_torch_stream_falls_back_to_events_when_stamping_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stamping failure never fails the copy: the engine stops stamping and
+    the transfer is timed with events."""
+    calls: list[str] = []
+
+    def broken_stamp(out: torch.Tensor) -> None:
+        raise RuntimeError("no Triton")
+
+    engine = _stamping_engine(monkeypatch, calls, broken_stamp)
+    stream = engine.new_stream()
+
+    stream.submit(_host_batch(), 1)
+
+    assert calls == ["start_event", "copy", "end_event"]
+    assert engine.timestamp_fn is None
+    assert stream.elapsed_seconds() == pytest.approx(0.004)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="%globaltimer is an NVIDIA GPU register",
+)
+def test_record_globaltimer_measures_gpu_time() -> None:
+    """Stamps around a fixed GPU sleep increase by about the sleep time."""
+    stamps = torch.zeros(2, dtype=torch.int64, device="cuda")
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    cuda_module.record_globaltimer(stamps[0:1])
+    start.record()
+    torch.cuda._sleep(10_000_000)
+    end.record()
+    cuda_module.record_globaltimer(stamps[1:2])
+    torch.accelerator.synchronize()
+
+    start_ns, end_ns = stamps.tolist()
+    globaltimer_ms = (end_ns - start_ns) / 1e6
+    assert globaltimer_ms > 0
+    assert globaltimer_ms >= 0.9 * start.elapsed_time(end)
 
 
 def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
@@ -411,6 +542,37 @@ def test_get_finished_reports_failure_when_poll_raises() -> None:
     results = handler.get_finished()
 
     assert [(r.job_id, r.success) for r in results] == [(3, False), (4, True)]
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert handler._stream_pool == [ready.stream]
+    assert handler._buffer_pool == [ready.batch]
+
+
+def test_get_finished_succeeds_when_transfer_timing_is_unavailable() -> None:
+    """A completed transfer stays successful when only its timing fails.
+
+    The elapsed time only feeds metrics. Under NVIDIA Confidential Computing,
+    vLLM replaces torch.Event (conf_compute_utils.install) and elapsed_time
+    raises, which used to mark every completed transfer as failed and drop the
+    offloaded blocks.
+    """
+    handler = _bare_handler()
+    ready = MagicMock()
+    ready.job_id = 4
+    ready.failed = False
+    ready.stream.done.return_value = True
+    ready.stream.elapsed_seconds.side_effect = RuntimeError(
+        "expected other to be a torch.Event object"
+    )
+    ready.num_bytes = 512
+    handler._transfers.append(ready)
+    handler._job_transfers = {4: ready}
+
+    results = handler.get_finished()
+
+    assert [(r.job_id, r.success, r.transfer_time) for r in results] == [
+        (4, True, None)
+    ]
     assert not handler._transfers
     assert not handler._job_transfers
     assert handler._stream_pool == [ready.stream]

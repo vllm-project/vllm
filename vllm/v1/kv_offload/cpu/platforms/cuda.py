@@ -15,6 +15,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
@@ -92,6 +93,27 @@ def swap_blocks_batch(
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
     )
+
+
+@triton.jit
+def _globaltimer_kernel(out_ptr):
+    # The asm needs an operand to take its shape from.
+    x = tl.load(out_ptr)
+    t = tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;",
+        "=l,l",
+        [x],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+    tl.store(out_ptr, t)
+
+
+def record_globaltimer(out: torch.Tensor) -> None:
+    """Enqueue a write of %globaltimer (ns) into `out`, a one-element int64
+    device tensor, on the current stream."""
+    _globaltimer_kernel[(1,)](out)
 
 
 def _clear_pending_device_error() -> None:
@@ -195,6 +217,15 @@ class CudaRuntime(DeviceRuntime):
         chunk = min(triton.next_power_of_2(max(page_sizes)), 8192)
         return functools.partial(swap_blocks_batch, bytes_per_chunk=chunk)
 
+    def _select_timestamp_fn(self) -> Callable[[torch.Tensor], None] | None:
+        # CUDA event timing is unreliable under NVIDIA Confidential Computing
+        # (and vLLM's CC stream handling replaces torch.Event), so time
+        # transfers with %globaltimer there, like the TensorRT-LLM and
+        # FlashInfer autotuners do.
+        if HAS_TRITON and current_platform.is_confidential_compute():
+            return record_globaltimer
+        return None
+
     def create_copy_engine(
         self,
         *,
@@ -210,6 +241,7 @@ class CudaRuntime(DeviceRuntime):
                     device_to_cpu, host_memory_is_pinned, page_sizes
                 ),
                 clear_error=_clear_pending_device_error,
+                timestamp_fn=self._select_timestamp_fn(),
             ),
             device_to_cpu=device_to_cpu,
         )
