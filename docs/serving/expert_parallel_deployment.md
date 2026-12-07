@@ -129,7 +129,7 @@ VLLM_ROCM_USE_AITER=1 \
   vllm serve Amazon-FMR/Ergo \
   --tensor-parallel-size 1 --data-parallel-size 8 --enable-expert-parallel \
   --moe-backend aiter --all2all-backend allgather_reducescatter \
-  --attention-backend ROCM_AITER_UNIFIED_ATTN --max-model-len 65536 \
+  --attention-backend ROCM_AITER_UNIFIED_ATTN --max-model-len 1M \
   --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
