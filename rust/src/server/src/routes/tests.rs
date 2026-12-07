@@ -17,6 +17,8 @@ use std::{fmt, fs};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use rmpv::Value;
 use serde_json::json;
@@ -36,7 +38,9 @@ use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
 };
 use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue, MmModality};
+use vllm_engine_core_client::protocol::multimodal::{
+    MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem, MmModality,
+};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
     StopReason, UtilityCallOutput,
@@ -56,6 +60,7 @@ use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, Llm, LlmFingerprint, LlmInfo,
 };
 use vllm_metrics::METRICS;
+use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextBackend, TextLlm, TextRequestProcessor};
 use vllm_tokenizer::test_utils::TestTokenizer;
@@ -75,6 +80,8 @@ use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod anthropic;
+mod decisions;
 mod responses;
 
 fn request_output(
@@ -463,6 +470,8 @@ struct FakeChatBackend {
     /// A model's own renderer replacing the fake chat format.
     chat_renderer: Option<DynChatRenderer>,
     parsers: ResolvedParsers,
+    /// A tokenizer replacing [`fake_chat_tokenizer`].
+    tokenizer: Option<Arc<TestTokenizer>>,
 }
 
 /// Synthetic BOS id used when `add_special_tokens` is true in tests.
@@ -511,6 +520,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )
         .unwrap();
         Self {
@@ -520,6 +530,7 @@ impl FakeChatBackend {
             skip_tokenizer_init: false,
             chat_renderer: None,
             parsers,
+            tokenizer: None,
         }
     }
 
@@ -533,6 +544,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &tool_call_parser,
             &reasoning_parser,
+            &crate::builtin_registry(),
         )
         .unwrap();
         self
@@ -564,6 +576,9 @@ impl TextBackend for FakeChatBackend {
     fn tokenizer(&self) -> DynTokenizer {
         if self.skip_tokenizer_init {
             return Arc::new(UnavailableTokenizer::new(1024));
+        }
+        if let Some(tokenizer) = &self.tokenizer {
+            return tokenizer.clone();
         }
         Arc::new(fake_chat_tokenizer())
     }
@@ -699,6 +714,7 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -756,6 +772,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("step5_vl multimodal info is registered");
@@ -770,13 +787,31 @@ async fn test_models_with_engine_outputs_and_backend_inner(
     check_request: impl FnOnce(&EngineCoreRequest) + Send + 'static,
     backend: Arc<dyn ChatTextBackend>,
 ) -> (ChatLlm, MockEngineTask) {
+    test_models_with_ready_engine_outputs_and_backend(
+        engine_id,
+        default_ready_response(),
+        outputs,
+        check_request,
+        backend,
+    )
+    .await
+}
+
+async fn test_models_with_ready_engine_outputs_and_backend(
+    engine_id: impl Into<EngineId>,
+    ready_response: EngineCoreReadyResponse,
+    outputs: impl FnOnce(&str) -> EngineCoreOutputs + Send + 'static,
+    check_request: impl FnOnce(&EngineCoreRequest) + Send + 'static,
+    backend: Arc<dyn ChatTextBackend>,
+) -> (ChatLlm, MockEngineTask) {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = engine_id.into();
 
-    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
         handshake_address.clone(),
         engine_id.clone(),
+        ready_response,
         move |dealer, push| {
             boxed_test_future(async move {
                 let add = recv_engine_message(dealer).await;
@@ -1137,11 +1172,7 @@ async fn unimplemented_python_routes_return_not_implemented() {
     let (app, _engine_task) = test_app().await;
 
     for (method, uri) in [
-        ("POST", "/v1/messages"),
-        ("POST", "/v1/messages/count_tokens"),
         ("POST", "/v1/chat/completions/batch"),
-        ("POST", "/v1/decisions"),
-        ("POST", "/v1/systemone"),
         ("POST", "/scale_elastic_ep"),
         ("POST", "/is_scaling_elastic_ep"),
     ] {
@@ -1164,6 +1195,9 @@ fn generative_scoring_script(
                 received.push(decode_add_request(&recv_engine_message(dealer).await));
             }
             received.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+            // Like the engine, every row in the step has the step's widest
+            // width, padded with token 0 at -inf.
+            let width = label_logprobs.iter().map(Vec::len).max().unwrap_or(0);
             let outputs = received
                 .iter()
                 .zip(&label_logprobs)
@@ -1176,6 +1210,10 @@ fn generative_scoring_script(
                     // The sampled token first, then the requested ones.
                     let entries = std::iter::once((labels[0], logprobs[0]))
                         .chain(labels.iter().copied().zip(logprobs.iter().copied()))
+                        .chain(std::iter::repeat_n(
+                            (0, f32::NEG_INFINITY),
+                            width - logprobs.len(),
+                        ))
                         .map(|(token_id, logprob)| TokenLogprob {
                             token_id,
                             logprob,
@@ -1561,9 +1599,11 @@ async fn scale_out_abort_requests_validates_body() {
     engine_task.abort_and_join().await;
 }
 
-/// An abort by the request ID that `/inference/v1/generate` returned finishes
-/// its stream with `finish_reason: "abort"`. An empty `request_ids` list or an
-/// unknown ID aborts nothing, unlike the dev-mode `/abort_requests`.
+/// An abort by the request ID that `/inference/v1/generate` returned, the
+/// `X-Request-Id` header (which wins over the body `request_id`) with Python's
+/// `generate-tokens-` prefix, finishes its stream with `finish_reason: "abort"`.
+/// An empty `request_ids` list, an unknown ID, or the caller's unprefixed ID
+/// aborts nothing, unlike the dev-mode `/abort_requests`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn scale_out_abort_requests_finishes_generate_stream() {
@@ -1602,9 +1642,10 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
                 .method("POST")
                 .uri("/inference/v1/generate")
                 .header("content-type", "application/json")
+                .header("X-Request-Id", "abort-me")
                 .body(Body::from(
                     json!({
-                        "request_id": "abort-me",
+                        "request_id": "body-id",
                         "token_ids": [11, 22],
                         "stream": true,
                         "sampling_params": {"max_tokens": 16},
@@ -1645,10 +1686,12 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
     chunks.extend(sse_json_payloads(&first));
     abort(r#"{"request_ids": []}"#).await;
     abort(r#"{"request_ids": ["unknown"]}"#).await;
+    abort(r#"{"request_ids": ["abort-me"]}"#).await;
+    abort(r#"{"request_ids": ["generate-tokens-body-id"]}"#).await;
     resume_tx.send(()).expect("resume engine");
     let second = next_chunk().await.expect("second chunk");
     chunks.extend(sse_json_payloads(&second));
-    abort(r#"{"request_ids": ["abort-me"]}"#).await;
+    abort(r#"{"request_ids": ["generate-tokens-abort-me"]}"#).await;
     while let Some(rest) = next_chunk().await {
         chunks.extend(sse_json_payloads(&rest));
     }
@@ -1658,21 +1701,23 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
         .iter()
         .map(|chunk| {
             let choice = &chunk["choices"][0];
-            format!("{} {}", choice["token_ids"], choice["finish_reason"])
+            format!(
+                "{} {} {}",
+                chunk["request_id"], choice["token_ids"], choice["finish_reason"]
+            )
         })
         .collect::<Vec<_>>();
     expect_test::expect![[r#"
-        [7] null
-        [8] null
-        [] "abort""#]]
+        "generate-tokens-abort-me" [7] null
+        "generate-tokens-abort-me" [8] null
+        "generate-tokens-abort-me" [] "abort""#]]
     .assert_eq(&choices.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
-        "/v1/messages/render",
+    const ROUTES: [&str; 3] = [
         "/v1/responses/render",
         "/v1/chat/completions/derender",
         "/v1/completions/derender",
@@ -1974,9 +2019,9 @@ fn add_lora_script(
     }
 }
 
-/// With scale-out enabled, the engine-backed server renders chat and
-/// completions with its own processors, so the engine's context window bounds
-/// the output budget; with scale-out disabled both routes answer 403.
+/// With scale-out enabled, the engine-backed server renders chat, completions
+/// and Messages with its own processors, so the engine's context window bounds
+/// the output budget; with scale-out disabled the routes answer 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn scale_out_render_routes_follow_scale_out_gate() {
@@ -2031,8 +2076,30 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "max_tokens");
 
+    let messages = json!({"model": "model", "messages": [{"role": "user", "content": "hello"}]});
+    let mut body = messages.clone();
+    body["max_tokens"] = json!(8);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["request_id"].as_str().unwrap().starts_with("chatcmpl-"),
+        "{json}"
+    );
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let mut body = messages;
+    body["max_tokens"] = json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_tokens");
+
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/messages/render",
+    ] {
         let response = disabled
             .clone()
             .call(
@@ -2137,33 +2204,32 @@ async fn static_lora_module_loads_and_lists_with_parent() {
     assert_eq!(json["data"][1]["parent"], "base-model");
 }
 
-/// Like Python, a chat request that names no adapter takes the
-/// `--default-mm-loras` adapter of the modality it carries and reports it as
-/// the response `model`; a text-only request stays on the base model.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn chat_with_media_uses_default_mm_lora() {
+async fn test_app_with_default_image_lora<const N: usize>(
+    expected_loras: [Option<&'static str>; N],
+    check_request: impl Fn(&EngineCoreRequest) + Send + 'static,
+) -> (axum::Router, MockEngineTask) {
     let mut ready = default_ready_response();
     ready.supports_lora = true;
     ready.max_loras = 4;
-    let (state, _engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         ready,
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
         |state| state.with_default_mm_lora_modalities(vec![MmModality::Image]),
-        |dealer, push| {
+        move |dealer, push| {
             boxed_test_future(async move {
                 add_lora_script(true, |lora| assert_eq!(lora[0], Value::from("image")))(
                     dealer, push,
                 )
                 .await;
-                for expected_lora in [Some("image"), None] {
+                for expected_lora in expected_loras {
                     let add = recv_engine_message(dealer).await;
                     assert_eq!(add[0].as_ref(), &[0x00]);
                     let request = decode_add_request(&add);
                     let lora = request.lora_request.as_ref().map(|lora| lora.lora_name.as_str());
                     assert_eq!(lora, expected_lora);
+                    check_request(&request);
                     send_outputs(
                         push,
                         engine_outputs_for_request(
@@ -2184,7 +2250,20 @@ async fn chat_with_media_uses_default_mm_lora() {
         is_3d_lora_weight: false,
     };
     state.load_static_lora(&module).await.expect("load default mm lora");
-    let mut app = build_router_with_gates(state, RouteGates::default());
+    (
+        build_router_with_gates(state, RouteGates::default()),
+        engine_task,
+    )
+}
+
+/// Like Python, a chat request that names no adapter takes the
+/// `--default-mm-loras` adapter of the modality it carries and reports it as
+/// the response `model`; a text-only request stays on the base model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_with_media_uses_default_mm_lora() {
+    let (mut app, engine_task) =
+        test_app_with_default_image_lora([Some("image"), None], |_| {}).await;
 
     let image_content = json!([
         {"type": "text", "text": "describe "},
@@ -2217,6 +2296,7 @@ async fn chat_with_media_uses_default_mm_lora() {
         let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
         assert_eq!(json["model"], expected_model);
     }
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3135,11 +3215,12 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             files,
             "glm-test".into(),
             vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Glm5Next,
+                renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
                 language_model_only: true,
                 ..Default::default()
             },
             Arc::new(tokenizer.clone()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     );
@@ -3926,6 +4007,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 hwm: 100_000,
                 max_queue_size: 100_000,
                 topic: "kv".to_string(),
+                frontend_endpoint: Some("ipc:///tmp/vllm-rs-i-kv0".to_string()),
             },
         ),
         ..default_ready_response()
@@ -3956,6 +4038,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "hwm": 100000,
                 "max_queue_size": 100000,
                 "topic": "kv",
+                "_frontend_endpoint": null,
             }
         })
     );
@@ -5331,6 +5414,64 @@ async fn chat_structured_outputs_use_configured_backend() {
     }
 }
 
+/// A JSON schema xgrammar would enforce only in part is rejected with the same
+/// error whether it stays on its own field (no tools) or a parser composes it
+/// into the output grammar (with tools).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-composed-schema-check",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new().with_parser_selections(
+            ParserSelection::Explicit("qwen3_coder".to_string()),
+            ParserSelection::Auto,
+        )),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+
+    let mut errors = Vec::new();
+    for with_tools in [false, true] {
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "array", "uniqueItems": true},
+                },
+            },
+        });
+        if with_tools {
+            body["tools"] = json!([{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}, "strict": true},
+            }]);
+        }
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "with_tools={with_tools}: {json}"
+        );
+        errors.push(json["error"].clone());
+    }
+    assert_eq!(errors[0], errors[1]);
+    expect_test::expect![[r#"
+        {
+          "message": "invalid structured outputs params: The provided JSON schema contains features not supported by xgrammar.",
+          "type": "BadRequestError",
+          "param": "structured_outputs",
+          "code": 400
+        }"#]].assert_eq(&serde_json::to_string_pretty(&errors[0]).unwrap());
+}
+
 /// `allowed_tools` restricts the calls the grammar admits to the allowed
 /// subset, in both modes, while plain `required` admits every tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6553,7 +6694,296 @@ async fn render_chat_mm_payload_none_returns_layout_only() {
     let features = &render_json["features"];
     assert_eq!(features["mm_hashes"], json!({"image": ["uuid:image-1"]}));
     assert!(features["mm_placeholders"]["image"][0]["length"].as_u64().unwrap() > 1);
-    assert!(features.get("kwargs_data").is_none(), "{features}");
+    assert_eq!(
+        features.get("kwargs_data"),
+        Some(&json!(null)),
+        "{features}"
+    );
+    assert_eq!(
+        features.get("mm_metadata"),
+        Some(&json!(null)),
+        "{features}"
+    );
+}
+
+fn decode_feature_item(item: &serde_json::Value) -> MmKwargsItem {
+    let bytes = BASE64.decode(item.as_str().expect("base64 item")).expect("base64");
+    crate::mm_wire::decode_kwargs(&bytes).expect("kwargs item")
+}
+
+#[tokio::test]
+async fn render_chat_mm_payload_metadata_returns_metadata_without_tensors() {
+    let decode = |body: axum::body::Bytes| -> serde_json::Value {
+        serde_json::from_slice(&body).expect("decode json")
+    };
+    let metadata = decode(render_image_chat(Some("metadata"), Some("image-1")).await);
+    let tensors = decode(render_image_chat(Some("tensors"), Some("image-1")).await);
+
+    let features = &metadata["features"];
+    assert_eq!(
+        features.get("kwargs_data"),
+        Some(&json!(null)),
+        "{features}"
+    );
+    for key in ["mm_hashes", "mm_placeholders", "mm_metadata"] {
+        assert_eq!(features[key], tensors["features"][key], "{key}");
+    }
+    let item = decode_feature_item(&features["mm_metadata"]["image"][0]);
+    assert_eq!(item.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+    assert!(item["image_grid_thw"].field.keep_on_cpu());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_metadata_only_features_without_transfer_params() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-without-transfer",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |_| {},
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+    let mut app = multimodal_generate_app(chat);
+
+    // Like Python, only a JSON `true` requests remote prefill.
+    for kv_transfer_params in [
+        None,
+        Some(json!({"do_remote_prefill": false})),
+        Some(json!({"do_remote_prefill": "true"})),
+    ] {
+        let mut request = rendered.clone();
+        if let Some(kv_transfer_params) = kv_transfer_params {
+            request["kv_transfer_params"] = kv_transfer_params;
+        }
+        let (status, json) = post_json(&mut app, "/inference/v1/generate", request).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"]["param"], "ec_transfer_params");
+        assert_eq!(
+            json["error"]["message"],
+            "metadata-only multimodal items require ec_transfer_params or kv_transfer_params with do_remote_prefill=true"
+        );
+    }
+}
+
+/// Remote prefill KV covers metadata-only items only on an engine that both
+/// receives KV and accepts missing embeddings. An EC-only consumer accepts
+/// missing embeddings but receives no KV; a language-model-only KV consumer
+/// receives KV but does not accept missing embeddings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_remote_prefill_metadata_only_features_without_a_multimodal_kv_consumer() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
+
+    for (engine_id, allow_missing_mm_embeddings, is_kv_consumer) in [
+        ("engine-generate-metadata-only-ec-consumer", true, false),
+        (
+            "engine-generate-metadata-only-text-kv-consumer",
+            false,
+            true,
+        ),
+        ("engine-generate-metadata-only-no-consumer", false, false),
+    ] {
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = allow_missing_mm_embeddings;
+        ready.is_kv_consumer = is_kv_consumer;
+        let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            engine_id.as_bytes().to_vec(),
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            |_| {},
+            Arc::new(FakeChatBackend::with_multimodal_model_info(
+                qwen_multimodal_model_info(),
+            )),
+        )
+        .await;
+
+        let (status, json) = post_json(
+            &mut multimodal_generate_app(chat),
+            "/inference/v1/generate",
+            rendered.clone(),
+        )
+        .await;
+
+        let case = format!("{allow_missing_mm_embeddings} {is_kv_consumer}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {json}");
+        assert_eq!(json["error"]["param"], "kv_transfer_params", "{case}");
+        assert_eq!(
+            json["error"]["message"],
+            "Metadata-only remote prefill requires a multimodal KV consumer.",
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_metadata_only_features_with_remote_prefill_on_a_kv_consumer() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    let kv_transfer_params = json!({"do_remote_prefill": true, "remote_block_ids": [1, 2]});
+    rendered["kv_transfer_params"] = kv_transfer_params.clone();
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-remote-prefill",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        move |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert!(features[0].is_metadata_only);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert_eq!(data.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+            let extra_args = request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.extra_args.as_ref())
+                .expect("extra args");
+            assert_eq!(extra_args["kv_transfer_params"], kv_transfer_params);
+            assert!(!extra_args.contains_key("ec_transfer_params"));
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    let ec_transfer_params = json!({"do_remote_encode": false});
+    rendered["ec_transfer_params"] = ec_transfer_params.clone();
+    let placeholder = rendered["features"]["mm_placeholders"]["image"][0].clone();
+
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-generate-metadata-only-with-ec",
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        move |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert_eq!(features[0].identifier, "uuid:image-1");
+            assert_eq!(
+                features[0].mm_position.offset as u64,
+                placeholder["offset"].as_u64().unwrap()
+            );
+            assert!(features[0].is_metadata_only);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert_eq!(data.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+            let extra_args = request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.extra_args.as_ref())
+                .expect("extra args");
+            assert_eq!(extra_args["ec_transfer_params"], ec_transfer_params);
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+/// A language-model-only decode server has no multimodal processor; on a
+/// KV consumer it still takes items whose embeddings arrive by transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_remote_prefill_metadata_only_features_without_a_processor() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-language-model-only",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert!(features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+/// Without a processor, an engine that does not accept missing embeddings
+/// still rejects metadata-only features, even with EC transfer params.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_metadata_only_features_without_a_processor_or_consumer_role() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["ec_transfer_params"] = json!({"do_remote_encode": false});
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-no-processor",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "features");
 }
 
 /// A client `uuid` spelled like another item's content hash gets a different
@@ -6576,6 +7006,74 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     // A `uuid` that already carries a tag is tagged again, never trusted.
     let uuid_key = image_key(render_image_chat(Some("none"), Some(&content_key)).await);
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
+}
+
+/// Render on the engine-backed server returns tensors even with the shm
+/// processor cache: its handles are only readable by the engine's workers,
+/// and nothing would consume them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_bypasses_shm_processor_cache() {
+    use base64::Engine as _;
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 64 << 20,
+            max_object_size: 16 << 20,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        |_, _| boxed_test_future(async {}),
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let (status, rendered) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": "image-1"}
+            ]}],
+            "max_completion_tokens": 8
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    let kwargs_data = rendered["features"]["kwargs_data"]["image"][0]
+        .as_str()
+        .expect("kwargs_data string");
+    let item = crate::mm_wire::decode_kwargs(
+        &base64::engine::general_purpose::STANDARD.decode(kwargs_data).expect("base64"),
+    )
+    .expect("decode kwargs");
+    assert!(item.contains_key("pixel_values"), "{:?}", item.keys());
+    assert_eq!(
+        cache.cached_len(),
+        0,
+        "render must not put into the shm cache"
+    );
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6700,6 +7198,85 @@ async fn non_stream_chat_rejects_invalid_media_as_bad_request() {
         400 BadRequestError: image decode error: The image format could not be determined
         400 BadRequestError: unsupported media scheme: file"#]]
     .assert_eq(&rendered.join("\n"));
+}
+
+/// Renders like [`FakeChatBackend`] but leaves media out, as a chat template
+/// that renders only text does.
+struct MediaDroppingChatRenderer;
+
+impl ChatRenderer for MediaDroppingChatRenderer {
+    fn render(&self, request: &ChatRequest) -> vllm_chat::Result<vllm_chat::RenderedPrompt> {
+        let mut prompt = String::new();
+        for message in &request.messages {
+            prompt.push_str(&render_fake_message_content(message, "")?);
+        }
+        Ok(vllm_chat::RenderedPrompt {
+            prompt: Prompt::Text(prompt),
+            media_order: None,
+            effective_template_kwargs: request.chat_options.template_kwargs.clone(),
+        })
+    }
+}
+
+/// An image whose placeholder the rendered prompt leaves out is the request's
+/// error on chat and render, whichever template rendered it, as in Python
+/// (`PromptUpdateMismatchError`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_rejects_media_the_template_renders_no_placeholder_for() {
+    let backend = Arc::new(FakeChatBackend {
+        chat_renderer: Some(Arc::new(MediaDroppingChatRenderer)),
+        multimodal_model_info: Some(qwen_multimodal_model_info()),
+        ..FakeChatBackend::new()
+    });
+    // The request fails before submission, so the mock engine task is never
+    // awaited.
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-openai-missing-placeholder",
+        default_stream_output_specs(),
+        backend.clone(),
+    )
+    .await;
+    let chat_app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+    let render_app = build_render_router(Arc::new(RenderState {
+        text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        ..test_render_state(None)
+    }));
+
+    let mut rendered = Vec::new();
+    for (mut app, uri, model) in [
+        (chat_app, "/v1/chat/completions", "Qwen/Qwen1.5-0.5B-Chat"),
+        (render_app, "/v1/chat/completions/render", "render-model"),
+    ] {
+        let (status, json) = post_json(
+            &mut app,
+            uri,
+            json!({
+                "model": model,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe "},
+                        {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}
+                    ]
+                }]
+            }),
+        )
+        .await;
+        rendered.push(format!(
+            "{uri} {} {}: {}",
+            status.as_u16(),
+            json["error"]["type"].as_str().unwrap_or_default(),
+            json["error"]["message"].as_str().unwrap_or_default()
+        ));
+    }
+    expect_test::expect![[r#"
+        /v1/chat/completions 400 BadRequestError: placeholder token `<|image_pad|>` was not found in tokenized prompt for 1 remaining `image` item(s)
+        /v1/chat/completions/render 400 BadRequestError: placeholder token `<|image_pad|>` was not found in tokenized prompt for 1 remaining `image` item(s)"#]].assert_eq(&rendered.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7624,6 +8201,211 @@ async fn health_endpoint_returns_503_after_engine_core_dead_sentinel() {
     engine_task.await.expect("mock engine task");
 }
 
+/// The status and JSON body of a `/health_generate` call; `None` for an empty
+/// body.
+async fn health_generate(
+    app: &axum::Router,
+    query: &str,
+) -> (StatusCode, Option<serde_json::Value>) {
+    let response = app
+        .clone()
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/health_generate{query}"))
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let body = (!body.is_empty()).then(|| serde_json::from_slice(&body).expect("json body"));
+    (status, body)
+}
+
+/// Receive one `check_health_generate` utility call and return its call ID.
+async fn recv_health_generate_call(dealer: &mut DealerSocket) -> u64 {
+    let utility = recv_engine_message(dealer).await;
+    let payload = decode_value(&utility[1]).expect("decode utility payload");
+    let array = payload.as_array().expect("utility payload array");
+    assert_eq!(array[2], Value::from("check_health_generate"));
+    assert_eq!(array[3], Value::Array(vec![]));
+    array[1].as_u64().expect("call id")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_returns_ok_when_the_engine_can_run_the_model() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            for state in ["ok", "busy"] {
+                let call_id = recv_health_generate_call(dealer).await;
+                send_outputs(push, utility_outputs(call_id, utility_result_value(state))).await;
+            }
+        })
+    })
+    .await;
+
+    for _ in 0..2 {
+        assert_eq!(health_generate(&app, "").await, (StatusCode::OK, None));
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_sleeping_engine() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let call_id = recv_health_generate_call(dealer).await;
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value("sleeping")),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    assert_eq!(
+        health_generate(&app, "").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({
+                "status": "not_ready",
+                "reason": "sleeping",
+                "message": "Engine is sleeping or paused (engine ranks: [0])",
+                "engine_ranks": [0],
+            }))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_failed_probe() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let call_id = recv_health_generate_call(dealer).await;
+            let output = UtilityCallOutput {
+                output: UtilityOutput {
+                    call_id: call_id.into(),
+                    failure_message: Some("Forward probe failed on worker 0".to_owned()),
+                    result: None,
+                },
+                ..Default::default()
+            };
+            send_outputs(push, output.into()).await;
+        })
+    })
+    .await;
+
+    let (status, body) = health_generate(&app, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = body.expect("json body");
+    assert_eq!(body["reason"], "probe_failed");
+    assert_eq!(body["message"], "Health check failed (engine ranks: [0])");
+    assert_eq!(body["engine_ranks"], json!([0]));
+    let error = body["error"].as_str().expect("error string");
+    assert!(
+        error.contains("Forward probe failed on worker 0"),
+        "{error}"
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_probe_timeout() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
+        boxed_test_future(async move {
+            // Never answered.
+            recv_health_generate_call(dealer).await;
+        })
+    })
+    .await;
+
+    assert_eq!(
+        health_generate(&app, "?timeout_s=0.05").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({
+                "status": "not_ready",
+                "reason": "probe_timeout",
+                "message": "Health check timed out after 0.05s (engine ranks: [0])",
+                "engine_ranks": [0],
+                "timeout_s": 0.05,
+            }))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_rejects_a_non_positive_timeout() {
+    let (app, engine_task) =
+        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
+
+    for timeout in ["0", "-1", "nan"] {
+        let (status, body) = health_generate(&app, &format!("?timeout_s={timeout}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{timeout}");
+        assert_eq!(
+            body.expect("json body")["error"]["param"],
+            "query.timeout_s",
+            "{timeout}"
+        );
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test]
+async fn render_server_health_generate_is_ready_and_validates_its_query() {
+    let app = test_render_app();
+    assert_eq!(
+        health_generate(&app, "?timeout_s=1").await,
+        (StatusCode::OK, None)
+    );
+    let (status, body) = health_generate(&app, "?timeout_s=0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body.expect("json body")["error"]["param"],
+        "query.timeout_s"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_dead_engine() {
+    let (app, state, engine_task) = test_health_app_with_engine_script(|push| {
+        boxed_test_future(async move {
+            push.send(ZmqMessage::from(ENGINE_CORE_DEAD_SENTINEL.to_vec()))
+                .await
+                .expect("send sentinel");
+        })
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.engine_core_client().is_healthy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait for unhealthy client");
+
+    assert_eq!(
+        health_generate(&app, "").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({"status": "not_ready", "reason": "engine_dead"}))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn load_endpoint_resets_when_stream_response_is_dropped() {
@@ -7769,15 +8551,26 @@ async fn engine_request_errors_map_to_http_status() {
         message: "Invalid structured outputs: Grammar error: bad".to_string(),
         retryable: false,
     };
-    for (error, status, error_type) in [
+    for (error, status, openai_error_type, anthropic_error_type) in [
         (
             paused,
             StatusCode::SERVICE_UNAVAILABLE,
             "ServiceUnavailableError",
+            "overloaded_error",
         ),
-        (invalid, StatusCode::BAD_REQUEST, "BadRequestError"),
+        (
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "BadRequestError",
+            "invalid_request_error",
+        ),
     ] {
         let cases = [
+            (
+                "/v1/messages",
+                json!({"model": model, "messages": messages, "max_tokens": 10}),
+                status,
+            ),
             (
                 "/v1/completions",
                 json!({"model": model, "prompt": "hello"}),
@@ -7877,12 +8670,20 @@ async fn engine_request_errors_map_to_http_status() {
             let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
             engine_task.await.expect("mock engine task");
             let text = String::from_utf8(body.to_vec()).expect("utf8 body");
-            assert!(
-                text.contains(&format!("\"type\":\"{error_type}\""))
-                    && text.contains(&format!("\"code\":{}", status.as_u16()))
-                    && text.contains(&error.message),
-                "{uri} {request}: {text}"
-            );
+            if uri == "/v1/messages" {
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    body,
+                    json!({"type": "error", "error": {"type": anthropic_error_type, "message": error.message}})
+                );
+            } else {
+                assert!(
+                    text.contains(&format!("\"type\":\"{openai_error_type}\""))
+                        && text.contains(&format!("\"code\":{}", status.as_u16()))
+                        && text.contains(&error.message),
+                    "{uri} {request}: {text}"
+                );
+            }
             // Like Python, an echoed prompt does not precede the error of the
             // update it belongs to.
             if uri == "/v1/completions" && request["stream"] == true {
@@ -9380,9 +10181,12 @@ async fn non_stream_raw_generate_returns_token_output_envelope() {
                     decode_prompt_token_ids(&request).as_deref(),
                     Some(&[11, 22][..])
                 );
-                assert_eq!(request.external_req_id.as_deref(), Some("raw-req"));
-                assert!(request.request_id.starts_with("raw-req-"));
-                assert_ne!(request.request_id, "raw-req");
+                assert_eq!(
+                    request.external_req_id.as_deref(),
+                    Some("generate-tokens-raw-req")
+                );
+                assert!(request.request_id.starts_with("generate-tokens-raw-req-"));
+                assert_ne!(request.request_id, "generate-tokens-raw-req");
 
                 send_outputs(
                     push,
@@ -9470,7 +10274,7 @@ async fn non_stream_raw_generate_returns_token_output_envelope() {
     engine_task.await.expect("mock engine task");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
 
-    assert_eq!(json["request_id"], "raw-req");
+    assert_eq!(json["request_id"], "generate-tokens-raw-req");
     // Like Python's `model_dump()`, the envelope always carries the response
     // level, the served model name, the creation time and usage.
     assert_eq!(json["output_mode"], "tokens");
@@ -9530,7 +10334,10 @@ async fn stream_raw_generate_returns_sse_chunks_and_usage() {
                     decode_prompt_token_ids(&request).as_deref(),
                     Some(&[11, 22][..])
                 );
-                assert_eq!(request.external_req_id.as_deref(), Some("raw-stream"));
+                assert_eq!(
+                    request.external_req_id.as_deref(),
+                    Some("generate-tokens-raw-stream")
+                );
 
                 send_outputs(
                     push,
@@ -9626,7 +10433,7 @@ async fn stream_raw_generate_returns_sse_chunks_and_usage() {
     assert_eq!(payloads.len(), 4, "{text}");
 
     let first: serde_json::Value = serde_json::from_str(payloads[0]).expect("first chunk json");
-    assert_eq!(first["request_id"], "raw-stream");
+    assert_eq!(first["request_id"], "generate-tokens-raw-stream");
     assert_eq!(first["choices"][0]["index"], 0);
     assert_eq!(first["choices"][0]["token_ids"], json!([33]));
     assert_eq!(
@@ -9945,12 +10752,20 @@ async fn raw_generate_n_returns_one_choice_per_sample() {
     assert_eq!(
         children,
         [
-            ("0_raw-n".to_string(), Some("raw-n".to_string()), Some(7)),
-            ("1_raw-n".to_string(), Some("raw-n".to_string()), Some(8)),
+            (
+                "0_generate-tokens-raw-n".to_string(),
+                Some("generate-tokens-raw-n".to_string()),
+                Some(7)
+            ),
+            (
+                "1_generate-tokens-raw-n".to_string(),
+                Some("generate-tokens-raw-n".to_string()),
+                Some(8)
+            ),
         ]
     );
 
-    assert_eq!(json["request_id"], "raw-n");
+    assert_eq!(json["request_id"], "generate-tokens-raw-n");
     let choices = json["choices"]
         .as_array()
         .expect("choices")
@@ -11380,6 +12195,105 @@ async fn reset_mm_cache_route_sends_expected_utility_call() {
     engine_task.await.expect("mock engine task");
 }
 
+/// `/reset_mm_cache` must also clear the frontend-side (P0) shm cache, so
+/// both sides of the cache stay in sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn reset_mm_cache_route_clears_shm_processor_cache() {
+    use llm_multimodal::{Modality, PromptReplacement};
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 1 << 20,
+            max_object_size: 1 << 17,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let item: MmKwargsItem = [(
+        "image_grid_thw".to_string(),
+        MmFieldElem {
+            data: Some(MmKwargValue::List(vec![
+                MmKwargValue::Int(1),
+                MmKwargValue::Int(2),
+                MmKwargValue::Int(3),
+            ])),
+            field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let replacement = Arc::new(PromptReplacement::repeated(
+        Modality::Image,
+        "<image>",
+        1,
+        2,
+    ));
+    let cached_replacement = Arc::downgrade(&replacement);
+    let (stored, _) = cache.put_or_inline(
+        "mm-hash-0",
+        (item, replacement),
+        std::num::NonZeroUsize::MIN,
+    );
+    assert!(
+        stored.contains_key("address"),
+        "item should be stored in shm"
+    );
+    assert!(cache.is_cached("mm-hash-0"));
+
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        |dealer, push| {
+            boxed_test_future(async move {
+                let utility = recv_engine_message(dealer).await;
+                assert_eq!(utility[0].as_ref(), &[0x03]);
+
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                let call_id = array[1].as_u64().expect("call id");
+
+                assert_eq!(array[2], Value::from("reset_mm_cache"));
+                assert_eq!(array[3], Value::Array(Vec::new()));
+
+                send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
+            })
+        },
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            dev_mode: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/reset_mm_cache")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(!cache.is_cached("mm-hash-0"), "shm cache should be cleared");
+    assert!(cached_replacement.upgrade().is_none());
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn reset_encoder_cache_route_sends_expected_utility_call() {
@@ -12534,21 +13448,7 @@ struct UnavailableLlm {
 impl UnavailableLlm {
     fn new() -> Self {
         Self {
-            info: LlmInfo {
-                max_model_len: 4096,
-                model_dtype: None,
-                supports_lora: true,
-                allow_missing_mm_embeddings: false,
-                vllm_version: "test".to_string(),
-                fingerprint: LlmFingerprint {
-                    vllm_version: "test".to_string(),
-                    config_hash: None,
-                    tensor_parallel_size: 1,
-                    pipeline_parallel_size: 1,
-                    data_parallel_size: 1,
-                    enable_expert_parallel: false,
-                },
-            },
+            info: test_llm_info(),
             health: Arc::new(tokio::sync::watch::channel(true).0),
             readiness: tokio::sync::watch::channel(false).0,
         }
@@ -12574,6 +13474,16 @@ impl Llm for UnavailableLlm {
         self.readiness.subscribe()
     }
 
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Err(vllm_llm::NotReady::ProbeFailed {
+            engine_ranks: vec![0],
+            error: "no engine can take the request".to_string(),
+        })
+    }
+
     async fn generate_n(
         &self,
         _request: GenerateRequest,
@@ -12591,6 +13501,198 @@ impl Llm for UnavailableLlm {
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
         Ok(())
     }
+}
+
+/// The facts of a test `Llm` without an engine-core client.
+fn test_llm_info() -> LlmInfo {
+    LlmInfo {
+        max_model_len: 4096,
+        model_dtype: None,
+        supports_lora: true,
+        allow_missing_mm_embeddings: false,
+        is_kv_consumer: false,
+        vllm_version: "test".to_string(),
+        fingerprint: Some(LlmFingerprint {
+            vllm_version: "test".to_string(),
+            config_hash: None,
+            tensor_parallel_size: 1,
+            pipeline_parallel_size: 1,
+            data_parallel_size: 1,
+            enable_expert_parallel: false,
+        }),
+    }
+}
+
+/// Builds the error a [`StreamErrorLlm`] fails each output stream with.
+type MakeLlmError = fn() -> vllm_llm::Error;
+
+/// An `Llm` that takes every request and then fails its output stream with
+/// `error`, standing in for a remote engine lost or rejecting mid-request.
+struct StreamErrorLlm {
+    info: LlmInfo,
+    health: tokio::sync::watch::Sender<bool>,
+    error: MakeLlmError,
+}
+
+impl StreamErrorLlm {
+    fn new(error: MakeLlmError) -> Self {
+        Self {
+            info: test_llm_info(),
+            health: tokio::sync::watch::channel(true).0,
+            error,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Llm for StreamErrorLlm {
+    fn info(&self) -> &LlmInfo {
+        &self.info
+    }
+
+    fn subscribe_health(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.health.subscribe()
+    }
+
+    fn subscribe_readiness(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.health.subscribe()
+    }
+
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Ok(())
+    }
+
+    async fn generate_n(
+        &self,
+        _request: GenerateRequest,
+        n: NonZeroU32,
+    ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
+        Ok((0..n.get())
+            .map(|_| {
+                futures::StreamExt::boxed(futures::stream::once(std::future::ready(Err((self
+                    .error)(
+                )))))
+            })
+            .collect())
+    }
+
+    async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
+        Ok(())
+    }
+}
+
+/// An output stream that fails after submission is classified like a failed
+/// submission, on every generation route: a lost remote engine is a
+/// retryable 503, a late rejection of the request a 400, anything else a 500.
+/// Streaming responses already sent their 200, so the error object carries
+/// the classification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn output_stream_errors_are_classified_like_submit_errors() {
+    let errors: [(&str, MakeLlmError); 3] = [
+        ("unavailable", || vllm_llm::Error::Unavailable {
+            message: "the remote engine went away".to_string(),
+        }),
+        ("remote invalid request", || {
+            vllm_llm::Error::RemoteInvalidRequest {
+                message: "the remote engine rejected the request".to_string(),
+            }
+        }),
+        ("remote", || vllm_llm::Error::Remote {
+            message: "the remote engine failed".to_string(),
+        }),
+    ];
+    let routes = [
+        (
+            "/v1/completions",
+            json!({ "model": "test-model", "prompt": "hello" }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({ "model": "test-model", "messages": [{ "role": "user", "content": "hello" }] }),
+        ),
+        (
+            "/v1/responses",
+            json!({ "model": "test-model", "input": "hello" }),
+        ),
+        (
+            "/inference/v1/generate",
+            json!({ "token_ids": [11, 22], "output_mode": "text", "sampling_params": {} }),
+        ),
+        (
+            "/generative_scoring",
+            json!({ "model": "test-model", "query": [1, 2], "items": [[3]], "label_token_ids": [1] }),
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (name, error) in errors {
+        let chat = ChatLlm::from_shared_backend(
+            StreamErrorLlm::new(error),
+            Arc::new(FakeChatBackend::new()),
+        );
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+        for (uri, body) in &routes {
+            let (status, response) = post_json(&mut app, uri, body.clone()).await;
+            lines.push(format!(
+                "{name} {uri}: {status} {} {}",
+                response["error"]["type"], response["error"]["message"]
+            ));
+        }
+        for (uri, body) in [&routes[0], &routes[1], &routes[3]] {
+            let mut body = body.clone();
+            body["stream"] = json!(true);
+            let (status, response) = post_json(&mut app, uri, body).await;
+            let raw = response["raw"].as_str().expect("SSE body");
+            let error = (raw.lines())
+                .filter_map(|line| line.strip_prefix("data: "))
+                .find_map(|data| {
+                    serde_json::from_str::<serde_json::Value>(data).ok()?.get("error").cloned()
+                })
+                .expect("an error event");
+            lines.push(format!(
+                "{name} {uri} (stream): {status} {} {}",
+                error["type"], error["message"]
+            ));
+        }
+    }
+    expect_test::expect![[r#"
+        unavailable /v1/completions: 503 Service Unavailable "ServiceUnavailableError" "unavailable: the remote engine went away"
+        unavailable /v1/chat/completions: 503 Service Unavailable "ServiceUnavailableError" "unavailable: the remote engine went away"
+        unavailable /v1/responses: 503 Service Unavailable "ServiceUnavailableError" "unavailable: the remote engine went away"
+        unavailable /inference/v1/generate: 503 Service Unavailable "ServiceUnavailableError" "unavailable: the remote engine went away"
+        unavailable /generative_scoring: 503 Service Unavailable "ServiceUnavailableError" "unavailable: the remote engine went away"
+        unavailable /v1/completions (stream): 200 OK "ServiceUnavailableError" "unavailable: the remote engine went away"
+        unavailable /v1/chat/completions (stream): 200 OK "ServiceUnavailableError" "unavailable: the remote engine went away"
+        unavailable /inference/v1/generate (stream): 200 OK "ServiceUnavailableError" "unavailable: the remote engine went away"
+        remote invalid request /v1/completions: 400 Bad Request "BadRequestError" "the remote engine rejected the request"
+        remote invalid request /v1/chat/completions: 400 Bad Request "BadRequestError" "the remote engine rejected the request"
+        remote invalid request /v1/responses: 400 Bad Request "BadRequestError" "the remote engine rejected the request"
+        remote invalid request /inference/v1/generate: 400 Bad Request "BadRequestError" "the remote engine rejected the request"
+        remote invalid request /generative_scoring: 400 Bad Request "BadRequestError" "the remote engine rejected the request"
+        remote invalid request /v1/completions (stream): 200 OK "BadRequestError" "the remote engine rejected the request"
+        remote invalid request /v1/chat/completions (stream): 200 OK "BadRequestError" "the remote engine rejected the request"
+        remote invalid request /inference/v1/generate (stream): 200 OK "BadRequestError" "the remote engine rejected the request"
+        remote /v1/completions: 500 Internal Server Error "InternalServerError" "completion stream failed: remote error: the remote engine failed"
+        remote /v1/chat/completions: 500 Internal Server Error "InternalServerError" "failed to collect chat completion response: remote error: the remote engine failed"
+        remote /v1/responses: 500 Internal Server Error "InternalServerError" "failed to collect responses result: remote error: the remote engine failed"
+        remote /inference/v1/generate: 500 Internal Server Error "InternalServerError" "failed to collect raw generate response: remote error: the remote engine failed"
+        remote /generative_scoring: 500 Internal Server Error "InternalServerError" "failed to collect generative scoring response: remote error: the remote engine failed"
+        remote /v1/completions (stream): 200 OK "InternalServerError" "completion stream failed: remote error: the remote engine failed"
+        remote /v1/chat/completions (stream): 200 OK "InternalServerError" "chat stream failed: remote error: the remote engine failed"
+        remote /inference/v1/generate (stream): 200 OK "InternalServerError" "raw generate stream failed: remote error: the remote engine failed""#]].assert_eq(&lines.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12636,6 +13738,12 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         .await
         .expect("call app");
     assert_eq!(response.status(), StatusCode::OK);
+
+    // Generation readiness is the `Llm`'s to answer.
+    let (status, body) = health_generate(&app, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = body.expect("json body");
+    assert_eq!(body["reason"], "probe_failed");
 
     // Generation goes through the `Llm`, and its unavailability maps to 503.
     let (status, body) = post_json(
@@ -13365,6 +14473,8 @@ async fn tokenize_selects_chat_by_a_messages_list() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("expected `wav` or `mp3`"), "{message}");
 
     for messages in [serde_json::Value::Null, json!(17)] {
         let (status, json) = post_json(&mut app, "/tokenize", request(messages)).await;
@@ -13373,10 +14483,35 @@ async fn tokenize_selects_chat_by_a_messages_list() {
     }
 }
 
-/// A Responses `input_audio` part without `format` is rejected.
+/// A malformed chat content part reports its own error rather than serde's
+/// generic untagged-enum message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn responses_input_audio_requires_format() {
+async fn chat_malformed_content_part_names_its_error() {
+    let (mut app, _engine_task) = test_app().await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {}}],
+            }],
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("missing field `url`"), "{message}");
+}
+
+/// A Responses `input_audio` part without `format` names the missing field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_input_audio_without_format_names_the_field() {
     let (mut app, _engine_task) = test_app().await;
 
     let (status, json) = post_json(
@@ -13393,6 +14528,49 @@ async fn responses_input_audio_requires_format() {
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["error"]["message"].as_str().expect("error message");
+    assert!(message.contains("missing field `format`"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_accepts_loaded_lora_models() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.max_loras = 4;
+    let (state, _engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, add_lora_script(true, |_| {})).await;
+    let adapter = LoraModulePath {
+        name: "alice".to_string(),
+        path: "/adapters/alice".to_string(),
+        base_model_name: None,
+        is_3d_lora_weight: false,
+    };
+    state.load_static_lora(&adapter).await.expect("load static lora");
+    let mut app = build_router(state);
+
+    // Python checks the adapter name and still tokenizes with the base
+    // model's tokenizer, so each response equals the base-model one.
+    let requests = [
+        ("/tokenize", json!({ "prompt": "hello" })),
+        (
+            "/tokenize",
+            json!({ "messages": [{ "role": "user", "content": "hello" }] }),
+        ),
+        ("/detokenize", json!({ "tokens": [72] })),
+    ];
+    for (uri, body) in requests {
+        let (base_status, base_json) = post_json(&mut app, uri, body.clone()).await;
+        let mut lora_body = body;
+        lora_body["model"] = json!("alice");
+        let (lora_status, lora_json) = post_json(&mut app, uri, lora_body).await;
+        assert_eq!(
+            (base_status, lora_status),
+            (StatusCode::OK, StatusCode::OK),
+            "{uri}"
+        );
+        assert_eq!(lora_json, base_json, "{uri}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13628,12 +14806,13 @@ async fn tokenize_allows_prompts_at_or_above_max_model_len() {
     assert_eq!(chat_json["max_model_len"], 4);
 }
 
-/// Like Python's `TokenizeParams` check, chat and completions reject a
-/// requested output budget above the context window before submitting. The
-/// mock engine answers the first request, so a submitted one returns 200.
+/// Like Python's `TokenizeParams` check, chat, completions and responses
+/// reject a requested output budget above the context window before
+/// submitting. The mock engine answers the first request, so a submitted one
+/// returns 200.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
+async fn openai_routes_reject_max_tokens_above_max_model_len() {
     let (mut app, _engine_task) = test_app_with_engine_handle().await;
     let max_tokens = DEFAULT_MOCK_MAX_MODEL_LEN + 1;
 
@@ -13659,6 +14838,10 @@ async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
             "/v1/completions",
             json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello", "max_tokens": max_tokens}),
         ),
+        (
+            "/v1/responses",
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "input": "hello", "max_output_tokens": max_tokens}),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
@@ -13667,7 +14850,8 @@ async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
     expect_test::expect![[r#"
         {"error":{"message":"max_completion_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_completion_tokens","code":400}}
         {"error":{"message":"max_completion_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_completion_tokens","code":400}}
-        {"error":{"message":"max_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_tokens","code":400}}"#]].assert_eq(&errors.join("\n"));
+        {"error":{"message":"max_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_tokens","code":400}}
+        {"error":{"message":"max_output_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_output_tokens","code":400}}"#]].assert_eq(&errors.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14522,7 +15706,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
     }
 }
 
-/// Send one good and two bad requests, and return what got logged.
+/// Send successful and failed requests and return what got logged.
 async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -14555,6 +15739,10 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .expect("build request"),
         chat(r#"{"model":"missing","messages":[{"role":"user","content":"hi"}]}"#),
         chat("{not json"),
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from("{not json"))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -14573,6 +15761,7 @@ async fn log_error_stack_logs_error_responses() {
         [
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }
@@ -15475,6 +16664,81 @@ async fn n_is_checked_like_python_sampling_params() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
         assert_eq!(json["error"]["message"], expected_message, "{uri} {body}");
     }
+}
+
+/// Like Python's `VLLM_MAX_COMPLETION_PROMPTS` check, a completions batch of more
+/// prompts than the server allows is a 400 before anything is submitted. A
+/// single prompt, a flat token-ID list included, is never counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn completions_prompt_batch_follows_max_completion_prompts_option() {
+    // Each mock engine answers one request; a bounded wait turns a batch that
+    // reaches it by mistake into a failure instead of a hang.
+    async fn post(
+        app: &mut axum::Router,
+        uri: &str,
+        prompt: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt});
+        tokio::time::timeout(Duration::from_secs(10), post_json(app, uri, body))
+            .await
+            .expect("the request completes")
+    }
+    async fn app_with_limit(max_completion_prompts: i64) -> (axum::Router, MockEngineTask) {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+            format!("engine-openai-max-completion-prompts-{max_completion_prompts}").into_bytes(),
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let app = build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(ApiServerOptions {
+                    max_completion_prompts,
+                    enable_scale_out: true,
+                    ..Default::default()
+                }),
+        ));
+        (app, engine_task)
+    }
+
+    let (mut app, _engine_task) = test_app().await;
+    let (status, json) = post(&mut app, "/v1/completions", json!(vec!["hi"; 1025])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    expect_test::expect![[r#"{"error":{"message":"prompt list length 1025 exceeds the maximum allowed count of 1024. To increase this limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable.","type":"BadRequestError","param":"prompt","code":400}}"#]].assert_eq(&json.to_string());
+
+    let (mut app, _engine_task) = app_with_limit(1).await;
+    for prompt in [json!(["hello", "world"]), json!([[104, 105], [33]])] {
+        let (status, json) = post(&mut app, "/v1/completions", prompt.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{prompt}");
+        assert_eq!(json["error"]["param"], "prompt", "{prompt}");
+        assert_eq!(
+            json["error"]["message"],
+            "prompt list length 2 exceeds the maximum allowed count of 1. To increase this \
+             limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable.",
+            "{prompt}"
+        );
+    }
+    // Render leaves the bound to `/v1/completions`, which fans the prompts out
+    // to the engine; each rendered request carries one prompt.
+    let (status, json) = post(
+        &mut app,
+        "/v1/completions/render",
+        json!(["hello", "world"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json.as_array().map(Vec::len), Some(2), "{json}");
+    // A batch at the limit is served.
+    let (status, json) = post(&mut app, "/v1/completions", json!(["hello"])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+
+    // Like Python, a limit of 0 rejects every batch but no single prompt.
+    let (mut app, _engine_task) = app_with_limit(0).await;
+    let (status, json) = post(&mut app, "/v1/completions", json!(["hello"])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let (status, json) = post(&mut app, "/v1/completions", json!([104, 105, 33])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

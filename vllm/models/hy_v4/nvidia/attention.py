@@ -296,6 +296,7 @@ class HYV4MLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         layer_idx: int = 0,
         reduce_results: bool = True,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -520,6 +521,8 @@ class HYV4MLAAttention(nn.Module):
             indexer=self.indexer,
             topk_indices_buffer=topk_indices_buffer,
             attn_backend=sink_backend,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            writes_shared_kv_cache=True,
             **extra_impl_args,
         )
         self.post_proj_norm = (
@@ -594,6 +597,11 @@ class HYV4MLAAttention(nn.Module):
 
         if selected_cls.supports_sink():
             return selected_cls
+        if selected_cls.get_name() == "FLASHINFER_MLA_SPARSE_SM120":
+            # Capability 12: the same FlashInfer kernel takes a per-head sink.
+            from vllm.models.hy_v4_flash.nvidia.sm120 import FlashSM120SparseBackend
+
+            return FlashSM120SparseBackend
 
         from .flashmla_sparse import HYV4FlashMLASparseBackend
 

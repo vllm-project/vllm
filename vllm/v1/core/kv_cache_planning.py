@@ -246,7 +246,8 @@ def unify_kv_cache_spec_page_size(
         layer_spec = layer_config.spec
         if layer_spec.page_size_bytes == max_page_size:
             new_layer_configs[layer_name] = layer_config
-        elif isinstance(layer_spec, MambaSpec):
+            continue
+        if isinstance(layer_spec, MambaSpec):
             # MambaSpec's page size is determined by its state shapes and does
             # not scale with block_size, so pad the page instead. This is the
             # same padding mechanism the platform uses to align Mamba pages
@@ -254,8 +255,28 @@ def unify_kv_cache_spec_page_size(
             # when another layer (e.g. from a draft model) has a larger page
             # than the already-aligned Mamba page.
             new_spec: KVCacheSpec = replace(layer_spec, page_size_padded=max_page_size)
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        elif isinstance(layer_spec, AttentionSpec) and not isinstance(
+            layer_spec, MLAAttentionSpec
+        ):
+            # Re-evaluate from the unpadded page first so prior page_size_padded
+            # alignment neither blocks integer scaling nor amplifies waste.
+            unpadded_page_size = layer_spec.unpadded_page_size_bytes
+            if max_page_size % unpadded_page_size == 0:
+                ratio = max_page_size // unpadded_page_size
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=None,
+                )
+            elif max_page_size % layer_spec.page_size_bytes == 0:
+                ratio = max_page_size // layer_spec.page_size_bytes
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=max_page_size,
+                )
+            else:
+                new_spec = replace(layer_spec, page_size_padded=max_page_size)
         else:
             layer_page_size = layer_spec.page_size_bytes
             new_spec = None
@@ -271,23 +292,17 @@ def unify_kv_cache_spec_page_size(
                 if candidate.page_size_bytes == max_page_size:
                     new_spec = candidate
             if new_spec is None:
-                if isinstance(layer_spec, AttentionSpec) and not isinstance(
-                    layer_spec, MLAAttentionSpec
-                ):
-                    # Unequal AttentionSpec pages that cannot unify via
-                    # block_size: always pad physical page to group max.
-                    new_spec = replace(layer_spec, page_size_padded=max_page_size)
-                else:
-                    raise NotImplementedError(
-                        f"Layer {layer_name}: page size is not divisible by the "
-                        "maximum page size and cannot be padded. Padding is only "
-                        "supported for non-MLA attention layers."
-                    )
-            assert new_spec.page_size_bytes == max_page_size, (
-                f"Layer {layer_name}: failed to unify page_size_bytes "
-                f"({new_spec.page_size_bytes}) to max ({max_page_size})"
-            )
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+                # Non-MLA AttentionSpec layers are handled by the dedicated
+                # branch above (which pads); anything reaching here cannot
+                # be padded, so fail with the catchable error
+                # `get_kv_cache_groups` expects instead of the assert below.
+                raise NotImplementedError(
+                    f"Layer {layer_name}: page size is not divisible by the "
+                    "maximum page size and cannot be padded. Padding is only "
+                    "supported for non-MLA attention layers."
+                )
+        assert new_spec.page_size_bytes == max_page_size
+        new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
     return new_layer_configs
 
 
