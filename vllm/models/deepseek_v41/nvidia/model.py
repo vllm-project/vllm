@@ -1585,10 +1585,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         draft_window = getattr(draft_hf_config, "sliding_window", None)
         draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
         window = self.config.sliding_window
-        if self.start_layer > cut or self.end_layer < self.config.num_hidden_layers:
+        if self.start_layer >= cut or self.end_layer < self.config.num_hidden_layers:
             reason = (
                 "the pipeline stage holding the last KV source layer must also "
-                "hold every layer after it"
+                "hold the layer before it and every layer after it"
             )
         elif self.use_sequence_parallel or parallel_config.use_ubatching:
             reason = (
