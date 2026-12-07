@@ -691,7 +691,7 @@ def _consolidate_system_messages(
 
 _CONTENT_FORMATS_MAXSIZE = 32
 _CONTENT_FORMATS = dict[
-    tuple[str | None, bool, str, str | None, str | None, bool],
+    tuple[str | None, bool, bool, str, str | None, str | None, bool],
     "ChatTemplateContentFormat",
 ]()
 """
@@ -714,6 +714,7 @@ def _resolve_chat_template_content_format(
 ) -> ChatTemplateContentFormat:
     cache_key = (
         chat_template,
+        isinstance(chat_template, LiteralChatTemplate),
         tools is None,
         tokenizer.name_or_path,
         model_config.revision,

@@ -37,7 +37,9 @@ def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
         tokenizer: TokenizersBackend | None = None,
     ) -> HfRenderer:
         model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
-        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=tokenizer)
+        renderer = HfRenderer(
+            VllmConfig(model_config=model_config), tokenizer=tokenizer
+        )
         if chat_template_config is not None:
             renderer.set_chat_template_config(chat_template_config)
         if mm_request_policy is not None:
@@ -178,16 +180,20 @@ class TestOfflineTemplateResolution:
         config = _make_config(chat_template=str(path) if as_string else path)
         if copy_config:
             config = replace(config, default_chat_template_kwargs={"test": True})
+        named_template = (
+            "{% for message in messages %}{% for part in message.content %}"
+            "{{ part.text }}{% endfor %}{% endfor %}"
+        )
         tokenizer = TokenizersBackend(
             tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
             unk_token="[UNK]",
-            chat_template={name: "named template"},
+            chat_template={name: named_template},
         )
         renderer = make_renderer(tokenizer=tokenizer)
         messages: list[ChatCompletionMessageParam] = [{"role": "user", "content": "hi"}]
         for template, expected in (
             (config.resolve_offline_template(), name),
-            (name, "named template"),
+            (name, "hi"),
         ):
             _, prompt = renderer.render_messages(
                 messages,
