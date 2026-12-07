@@ -4,12 +4,13 @@
 
 import math
 import sys
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm._custom_ops import (
+from vllm._cpu_ops import (
+    CPUActMethod,
     CPUQuantAlgo,
     CPUQuantMethod,
     convert_weight_packed_scale_zp,
@@ -50,7 +51,18 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.math_utils import round_up
 
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
 logger = init_logger(__name__)
+
+_CPU_ACT_METHODS = {
+    MoEActivation.SILU: CPUActMethod.SILU_AND_MUL,
+    MoEActivation.GELU: CPUActMethod.GELU_AND_MUL,
+    MoEActivation.GELU_TANH: CPUActMethod.GELU_TANH_AND_MUL,
+    MoEActivation.SWIGLUOAI: CPUActMethod.SWIGLU,
+}
+
 # ===========================================================================
 # Weight layout
 # ===========================================================================
@@ -62,8 +74,8 @@ def swigluoai_w13_interleave_perm(
     two_i: int,
     device: torch.device,
 ) -> torch.Tensor | None:
-    """Index taking a half-split w13 ``[gate | up]`` to the interleaved order
-    ZenDNN's ``swiglu_oai_mul`` expects, or None when no reorder is needed.
+    """Index taking a half-split w13 `[gate | up]` to the interleaved order
+    ZenDNN's `swiglu_oai_mul` expects, or None when no reorder is needed.
     Callers apply it along whichever axis holds their output channels."""
     if not getattr(experts_cls, "requires_interleaved_w13", False):
         return None
@@ -82,7 +94,70 @@ def swigluoai_w13_interleave_perm(
 # ===========================================================================
 
 
-class CPUUnquantizedExperts(mk.FusedMoEExpertsModular):
+class _CPUPaddedIntermediateMixin:
+    """Zero-pads the per-partition MoE intermediate dim to the kernel's
+    alignment before prepacking."""
+
+    moe_config: FusedMoEConfig
+    output_alignment: int
+    reduction_alignment: int
+
+    @classmethod
+    def _intermediate_alignment(cls) -> int:
+        return math.lcm(cls.output_alignment, cls.reduction_alignment)
+
+    @classmethod
+    def _padded_intermediate_size(cls, moe_config: FusedMoEConfig) -> int:
+        intermediate_size = moe_config.intermediate_size_per_partition
+        if moe_config.activation == MoEActivation.SWIGLUOAI:
+            return intermediate_size
+        return round_up(intermediate_size, cls._intermediate_alignment())
+
+    def _pad_moe_intermediate(self, layer: torch.nn.Module) -> None:
+        """Zero-pad the per-partition MoE intermediate dim of both weights and
+        the expert bias and w13 scale, see `_padded_intermediate_size`."""
+        intermediate_size = self.moe_config.intermediate_size_per_partition
+        padded_size = self._padded_intermediate_size(self.moe_config)
+        if padded_size == intermediate_size:
+            return
+
+        num_experts, _, hidden_size = layer.w13_weight.shape
+
+        new_w13 = layer.w13_weight.new_zeros(num_experts, 2 * padded_size, hidden_size)
+        new_w13[:, :intermediate_size] = layer.w13_weight[:, :intermediate_size]
+        new_w13[:, padded_size : padded_size + intermediate_size] = layer.w13_weight[
+            :, intermediate_size:
+        ]
+        replace_parameter(layer, "w13_weight", new_w13)
+
+        new_w2 = layer.w2_weight.new_zeros(num_experts, hidden_size, padded_size)
+        new_w2[:, :, :intermediate_size] = layer.w2_weight
+        replace_parameter(layer, "w2_weight", new_w2)
+
+        # Assign through .data rather than replacing the Parameter: the quant
+        # config is built before this runs and holds a reference to these very
+        # objects, which is what feeds self.w1_bias / self.w1_scale in apply().
+        if hasattr(layer, "w13_bias"):
+            new_bias = layer.w13_bias.new_zeros(num_experts, 2 * padded_size)
+            new_bias[:, :intermediate_size] = layer.w13_bias[:, :intermediate_size]
+            new_bias[:, padded_size : padded_size + intermediate_size] = layer.w13_bias[
+                :, intermediate_size:
+            ]
+            layer.w13_bias.data = new_bias
+
+        for name in ("w13_weight_scale", "w13_scale"):
+            scale = getattr(layer, name, None)
+            if scale is None:
+                continue
+            new_scale = scale.new_ones(num_experts, 2 * padded_size, *scale.shape[2:])
+            new_scale[:, :intermediate_size] = scale[:, :intermediate_size]
+            new_scale[:, padded_size : padded_size + intermediate_size] = scale[
+                :, intermediate_size:
+            ]
+            scale.data = new_scale
+
+
+class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
     """Portable vector grouped-gemm unquantized MoE experts."""
 
     isa = "vec"
@@ -96,17 +171,6 @@ class CPUUnquantizedExperts(mk.FusedMoEExpertsModular):
     ):
         super().__init__(moe_config, quant_config)
         self._use_zentorch = False
-
-    @classmethod
-    def _intermediate_alignment(cls) -> int:
-        return math.lcm(cls.output_alignment, cls.reduction_alignment)
-
-    @classmethod
-    def _padded_intermediate_size(cls, moe_config: FusedMoEConfig) -> int:
-        intermediate_size = moe_config.intermediate_size_per_partition
-        if moe_config.activation == MoEActivation.SWIGLUOAI:
-            return intermediate_size
-        return round_up(intermediate_size, cls._intermediate_alignment())
 
     @classmethod
     def _supports_grouped_gemm(
@@ -216,38 +280,6 @@ class CPUUnquantizedExperts(mk.FusedMoEExpertsModular):
         replace_parameter(
             layer, "w2_weight", cpu_prepack_moe_weight(layer.w2_weight, self.isa)
         )
-
-    def _pad_moe_intermediate(self, layer: torch.nn.Module) -> None:
-        """Zero-pad the per-partition MoE intermediate dim of both weights and
-        the expert bias, see `_padded_intermediate_size`."""
-        intermediate_size = self.moe_config.intermediate_size_per_partition
-        padded_size = self._padded_intermediate_size(self.moe_config)
-        if padded_size == intermediate_size:
-            return
-
-        num_experts, _, hidden_size = layer.w13_weight.shape
-
-        new_w13 = layer.w13_weight.new_zeros(num_experts, 2 * padded_size, hidden_size)
-        new_w13[:, :intermediate_size] = layer.w13_weight[:, :intermediate_size]
-        new_w13[:, padded_size : padded_size + intermediate_size] = layer.w13_weight[
-            :, intermediate_size:
-        ]
-        replace_parameter(layer, "w13_weight", new_w13)
-
-        new_w2 = layer.w2_weight.new_zeros(num_experts, hidden_size, padded_size)
-        new_w2[:, :, :intermediate_size] = layer.w2_weight
-        replace_parameter(layer, "w2_weight", new_w2)
-
-        if hasattr(layer, "w13_bias"):
-            new_bias = layer.w13_bias.new_zeros(num_experts, 2 * padded_size)
-            new_bias[:, :intermediate_size] = layer.w13_bias[:, :intermediate_size]
-            new_bias[:, padded_size : padded_size + intermediate_size] = layer.w13_bias[
-                :, intermediate_size:
-            ]
-            # Assign through .data rather than replacing the Parameter: the
-            # quant config is built before this runs and holds a reference to
-            # this very object, which is what feeds self.w1_bias in apply().
-            layer.w13_bias.data = new_bias
 
     def workspace_shapes(
         self,
@@ -434,6 +466,19 @@ def prepare_fp8_moe_layer_for_cpu(
 class CPUExpertsFp8(mk.FusedMoEExpertsModular):
     """CPU FP8 W8A16 block-quantized modular MoE experts."""
 
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        w13, w2 = prepare_fp8_moe_layer_for_cpu(w13, w2)
+        return w13, w2, w13_scale, w2_scale
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -466,7 +511,12 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.SILU
+        # No SWIGLUOAI: apply() below does not pass gemm1_alpha/limit.
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.GELU,
+            MoEActivation.GELU_TANH,
+        )
 
     @staticmethod
     def _supports_parallel_config(
@@ -475,12 +525,19 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
         return True
 
     @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        return None
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
         SUPPORTED_W_A = [
-            (kFp8Static128BlockSym, kFp8Dynamic128Sym),
+            (kFp8Static128BlockSym, None),
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
 
@@ -577,6 +634,8 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
             None,  # alpha
             None,  # limit
             True,  # is_vnni
+            None,  # a1_scale
+            _CPU_ACT_METHODS[activation],
         )
 
 
@@ -634,7 +693,12 @@ class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI)
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.GELU,
+            MoEActivation.GELU_TANH,
+        )
 
     @staticmethod
     def _supports_parallel_config(
@@ -662,6 +726,7 @@ class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
             RoutingMethodType.DeepseekV4,
         ]
 
@@ -739,6 +804,8 @@ class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
             alpha,
             limit,
             True,  # is_vnni
+            None,  # a1_scale
+            _CPU_ACT_METHODS[activation],
         )
 
 
@@ -850,7 +917,7 @@ class CPUExpertsInt4(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.SILU
+        return activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
 
     @staticmethod
     def _supports_parallel_config(
@@ -874,10 +941,13 @@ class CPUExpertsInt4(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        # Routing is done by CPURouter before apply(), so the scoring doesn't
+        # matter here.
         return routing_method in [
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
         ]
 
     @staticmethod
@@ -970,40 +1040,17 @@ class CPUExpertsInt4(mk.FusedMoEExpertsModular):
             None,  # alpha
             None,  # limit
             True,  # is_vnni
+            None,  # a1_scale
+            _CPU_ACT_METHODS[activation],
         )
 
 
-# ===========================================================================
-# INT8 W8A8 MoE
-# ===========================================================================
-
-
-def prepare_int8_moe_layer_for_cpu(
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Prepack INT8 MoE weights for the current CPU architecture."""
-    # SMMLA packing for AArch64
-    if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
-        return (
-            cpu_prepack_moe_weight_int8(w13, "neon"),
-            cpu_prepack_moe_weight_int8(w2, "neon"),
-        )
-    # VSX packing for POWER
-    if current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC:
-        return (
-            cpu_prepack_moe_weight_int8(w13, "vsx"),
-            cpu_prepack_moe_weight_int8(w2, "vsx"),
-        )
-    # VNNI packing for x86
-    packed_w13 = torch.ops._C.convert_weight_packed(w13)
-    packed_w2 = torch.ops._C.convert_weight_packed(w2)
-    return packed_w13, packed_w2
-
-
-class CPUExpertsInt8(mk.FusedMoEExpertsModular):
+class CPUExpertsInt8(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
     """CPU INT8 W8A8 per-channel weight / dynamic per-token activation
     modular MoE experts."""
+
+    output_alignment = 32
+    reduction_alignment = 32
 
     def __init__(
         self,
@@ -1048,15 +1095,10 @@ class CPUExpertsInt8(mk.FusedMoEExpertsModular):
         )
         if not supported:
             return supported, reason
-        # convert_weight_packed (shared VNNI prepack) requires the w13
-        # OC/IC and w2 OC/IC to be multiples of TILE_N=16/TILE_K=32; the
-        # w1 gate-up kernel additionally requires the intermediate size
-        # itself (not 2x) to be a multiple of 32 (moe_int8.cpp), which
-        # dominates. Net effect: both dims must be multiples of 32.
+        # convert_weight_packed (shared VNNI prepack) and moe_int8.cpp need the
+        # hidden dim and the (padded) intermediate dim to be multiples of 32.
         if moe_config.hidden_dim % 32 != 0:
             return False, "kernel requires hidden dim divisible by 32"
-        if moe_config.intermediate_size_per_partition % 32 != 0:
-            return False, "kernel requires intermediate dim divisible by 32"
         return True, None
 
     @staticmethod
@@ -1065,7 +1107,7 @@ class CPUExpertsInt8(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.SILU
+        return activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
 
     @staticmethod
     def _supports_parallel_config(
@@ -1089,10 +1131,13 @@ class CPUExpertsInt8(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        # Routing is done by CPURouter before apply(), so the scoring doesn't
+        # matter here.
         return routing_method in [
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
         ]
 
     @staticmethod
@@ -1107,6 +1152,7 @@ class CPUExpertsInt8(mk.FusedMoEExpertsModular):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """VNNI-prepack INT8 MoE weights for CPU kernel."""
+        self._pad_moe_intermediate(layer)
         w13 = torch.ops._C.convert_weight_packed(layer.w13_weight)
         w2 = torch.ops._C.convert_weight_packed(layer.w2_weight)
         replace_parameter(layer, "w13_weight", w13)
@@ -1173,6 +1219,8 @@ class CPUExpertsInt8(mk.FusedMoEExpertsModular):
             None,  # alpha
             None,  # limit
             True,  # is_vnni
+            None,  # a1_scale
+            _CPU_ACT_METHODS[activation],
         )
 
 
@@ -1571,10 +1619,13 @@ class ZenCPUExpertsInt8(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        # Routing is done by CPURouter before apply(), so the scoring doesn't
+        # matter here.
         return routing_method in [
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
         ]
 
     @staticmethod
@@ -1586,6 +1637,20 @@ class ZenCPUExpertsInt8(mk.FusedMoEExpertsModular):
 
     def supports_expert_map(self) -> bool:
         return False
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """ZenDNN reorders the experts in place and needs room for an N * 4 byte
+        compensation row after each one; without that slack it falls back to
+        duplicating every expert."""
+        if not has_zentorch_op(["zentorch_preprocess_weights"]):
+            return
+
+        for name in ("w13_weight", "w2_weight"):
+            weight = getattr(layer, name).data
+            padded = torch.ops.zentorch.zentorch_preprocess_weights(weight)
+            # The op hands back its input when the weight is not eligible.
+            if padded.data_ptr() != weight.data_ptr():
+                replace_parameter(layer, name, padded)
 
     def workspace_shapes(
         self,
@@ -1687,6 +1752,21 @@ def prepare_fp8_w8a8_moe_layer_for_cpu(
 class CPUExpertsFp8W8A8(mk.FusedMoEExpertsModular):
     """CPU FP8 W8A8 block-quantized modular MoE experts."""
 
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        w13, w13_scale, w2, w2_scale = prepare_fp8_w8a8_moe_layer_for_cpu(
+            w13, w2, w13_scale, w2_scale
+        )
+        return w13, w2, w13_scale, w2_scale
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1714,7 +1794,7 @@ class CPUExpertsFp8W8A8(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation == MoEActivation.SILU
+        return activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
 
     @staticmethod
     def _supports_parallel_config(
@@ -1856,4 +1936,5 @@ class CPUExpertsFp8W8A8(mk.FusedMoEExpertsModular):
             None,  # limit
             True,  # is_vnni
             x_scales,  # a1_scale: per-token FP8 activation scales
+            _CPU_ACT_METHODS[activation],
         )

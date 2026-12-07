@@ -3,15 +3,15 @@
 """Cross-API HF render-input parity tests.
 
 Drives the real Chat Completions and Responses prep paths and captures the
-arguments each passes to ``BaseRenderer.render_chat_async`` (via shared
-``OnlineRenderer.preprocess_chat``):
+arguments each passes to `BaseRenderer.render_chat_async` (via shared
+`OnlineRenderer.preprocess_chat`):
 
   - conversation messages
   - ChatParams fields that affect the HF template / media path
     (template, content format, template kwargs including tools,
      media_io_kwargs, mm_processor_kwargs)
 
-``TokenizeParams``, ``prompt_extras``, Harmony / GPT-OSS, prefill / continue,
+`TokenizeParams`, `prompt_extras`, Harmony / GPT-OSS, prefill / continue,
 prompt cache salt, and truncation are out of scope for this file.
 """
 
@@ -29,10 +29,11 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
+from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
 _MODEL = "test-model"
 _USER = [{"role": "user", "content": "Hello"}]
@@ -60,16 +61,17 @@ _RESPONSES_WEATHER_TOOL = {
 }
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "llama"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockModelConfig:
     task = "generate"
     runner_type = "generate"
     model = _MODEL
+    served_model_name = _MODEL
     tokenizer = _MODEL
     trust_remote_code = False
     tokenizer_mode = "auto"
@@ -97,18 +99,20 @@ class MockModelConfig:
         return self.diff_sampling_param or {}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CapturedRenderInputs:
-    """Args observed at ``render_chat_async`` (HF render boundary)."""
+    """Args observed at `render_chat_async` (HF render boundary)."""
 
     messages: list[Any]
     chat_params: ChatParams
 
 
 class RenderCapture:
-    """Install a ``render_chat_async`` stub and record its HF-bound inputs."""
+    """Install a `render_chat_async` stub and record its HF-bound inputs."""
 
-    def __init__(self, online_renderer: OnlineRenderer) -> None:
+    def __init__(
+        self, online_renderer: OnlineRenderer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         self.online_renderer = online_renderer
         self.captured: CapturedRenderInputs | None = None
 
@@ -129,7 +133,9 @@ class RenderCapture:
                 tokens_input(prompt_token_ids=[0]),
             ]
 
-        online_renderer.renderer.render_chat_async = fake_render_chat_async
+        monkeypatch.setattr(
+            online_renderer.renderer, "render_chat_async", fake_render_chat_async
+        )
 
     def take(self) -> CapturedRenderInputs:
         assert self.captured is not None
@@ -141,8 +147,9 @@ class RenderCapture:
 async def _capture_chat(
     online_renderer: OnlineRenderer,
     request: ChatCompletionRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> CapturedRenderInputs:
-    capture = RenderCapture(online_renderer)
+    capture = RenderCapture(online_renderer, monkeypatch)
     result = await online_renderer.render_chat(request)
     assert not isinstance(result, ErrorResponse), result
     return capture.take()
@@ -151,8 +158,9 @@ async def _capture_chat(
 async def _capture_responses(
     serving: OpenAIServingResponses,
     request: ResponsesRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> CapturedRenderInputs:
-    capture = RenderCapture(serving.online_renderer)
+    capture = RenderCapture(serving.online_renderer, monkeypatch)
     result = await serving.online_renderer.render_responses(request)
     assert not isinstance(result, ErrorResponse), result
     return capture.take()
@@ -161,6 +169,7 @@ async def _capture_responses(
 async def _assert_parity(
     online_renderer: OnlineRenderer,
     serving: OpenAIServingResponses,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     chat_kwargs: dict[str, Any],
     responses_kwargs: dict[str, Any],
@@ -168,8 +177,8 @@ async def _assert_parity(
     """Build paired requests, capture HF render inputs, and assert equality."""
     chat_req = ChatCompletionRequest(model=_MODEL, **chat_kwargs)
     responses_req = ResponsesRequest(model=_MODEL, **responses_kwargs)
-    chat = await _capture_chat(online_renderer, chat_req)
-    responses = await _capture_responses(serving, responses_req)
+    chat = await _capture_chat(online_renderer, chat_req, monkeypatch)
+    responses = await _capture_responses(serving, responses_req, monkeypatch)
 
     assert chat.messages == responses.messages
 
@@ -219,21 +228,24 @@ def model_config() -> MockModelConfig:
 @pytest.fixture
 def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
     exclude_tools_when_tool_choice_none = getattr(request, "param", False)
-    renderer = MagicMock()
-    # Non-Mistral stub; only needed so render_chat / preprocess_chat can
-    # inspect tokenizer type before render_chat_async is mocked.
-    renderer.tokenizer = MagicMock()
+    renderer = MagicMock(
+        is_mistral_tokenizer=False,
+        tokenizer=MagicMock(),
+        chat_template_config=ChatTemplateConfig(),
+        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True),
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.resolve_responses_chat_params = (
+        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
+    )
 
     return OnlineRenderer(
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         enable_auto_tools=True,
         tool_parser="openai",
         exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,
-        trust_request_mm_kwargs=True,
     )
 
 
@@ -253,8 +265,6 @@ def serving_responses(
         models=MagicMock(),
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=online_renderer.chat_template,
-        chat_template_content_format=online_renderer.chat_template_content_format,
         enable_auto_tools=True,
         tool_parser="openai",
     )
@@ -262,11 +272,14 @@ def serving_responses(
 
 @pytest.mark.asyncio
 class TestConversationRenderParity:
-    async def test_multiturn_tool_calling(self, online_renderer, serving_responses):
+    async def test_multiturn_tool_calling(
+        self, online_renderer, serving_responses, monkeypatch
+    ):
         """System/instructions, tool-call turn, and a follow-up user message."""
         await _assert_parity(
             online_renderer,
             serving_responses,
+            monkeypatch,
             chat_kwargs={
                 "messages": [
                     {"role": "system", "content": "Be helpful."},
@@ -337,11 +350,13 @@ class TestToolsRenderParity:
         serving_responses,
         chat_tool_choice,
         responses_tool_choice,
+        monkeypatch,
     ):
         chat_tools, responses_tools = _weather_tools()
         await _assert_parity(
             online_renderer,
             serving_responses,
+            monkeypatch,
             chat_kwargs={
                 "messages": _USER,
                 "tools": chat_tools,
@@ -361,12 +376,13 @@ class TestToolsRenderParity:
         ids=["include_tools", "exclude_tools"],
     )
     async def test_tools_with_tool_choice_none(
-        self, online_renderer, serving_responses
+        self, online_renderer, serving_responses, monkeypatch
     ):
         chat_tools, responses_tools = _weather_tools()
         await _assert_parity(
             online_renderer,
             serving_responses,
+            monkeypatch,
             chat_kwargs={
                 "messages": _USER,
                 "tools": chat_tools,
@@ -380,7 +396,7 @@ class TestToolsRenderParity:
         )
 
     async def test_function_tool_optional_fields(
-        self, online_renderer, serving_responses
+        self, online_renderer, serving_responses, monkeypatch
     ):
         """Optional FunctionDefinition fields dump the same on both APIs."""
         chat_tools, responses_tools = _weather_tools(
@@ -393,6 +409,7 @@ class TestToolsRenderParity:
         await _assert_parity(
             online_renderer,
             serving_responses,
+            monkeypatch,
             chat_kwargs={
                 "messages": _USER,
                 "tools": chat_tools,
@@ -407,70 +424,49 @@ class TestToolsRenderParity:
 
 
 @pytest.mark.asyncio
-class TestReasoningRenderParity:
-    @pytest.mark.parametrize(
-        "effort",
-        ["none", "minimal", "low", "medium", "high", "xhigh"],
-    )
-    async def test_reasoning_effort(
-        self, online_renderer, serving_responses, effort: str
-    ):
-        await _assert_parity(
-            online_renderer,
-            serving_responses,
-            chat_kwargs={
-                "messages": _USER,
-                "reasoning_effort": effort,
-                "tool_choice": "none",
-            },
-            responses_kwargs={
-                "input": _USER,
-                "reasoning": Reasoning(effort=effort),
-                "tool_choice": "none",
-            },
-        )
-
-    async def test_reasoning_effort_none_rejected_by_harmony(self, online_renderer):
-        """Harmony rejects reasoning_effort="none" as invalid user input."""
-        request = ChatCompletionRequest(
-            model=_MODEL,
-            messages=_USER,
-            reasoning_effort="none",
-        )
-        with pytest.raises(
-            VLLMValidationError, match="Harmony does not support"
-        ) as exc_info:
-            online_renderer._make_request_with_harmony(request)
-        assert exc_info.value.parameter == "reasoning_effort"
-
-    async def test_explicit_enable_thinking_not_overridden(
-        self, online_renderer, serving_responses
-    ):
-        await _assert_parity(
-            online_renderer,
-            serving_responses,
-            chat_kwargs={
-                "messages": _USER,
-                "reasoning_effort": "high",
-                "chat_template_kwargs": {"enable_thinking": False},
-                "tool_choice": "none",
-            },
-            responses_kwargs={
-                "input": _USER,
-                "reasoning": Reasoning(effort="high"),
-                "chat_template_kwargs": {"enable_thinking": False},
-                "tool_choice": "none",
-            },
-        )
-
-
-@pytest.mark.asyncio
 class TestTemplateKwargsRenderParity:
-    async def test_passthrough_fields(self, online_renderer, serving_responses):
+    async def test_unset_template_values_preserve_defaults(
+        self, online_renderer, serving_responses, monkeypatch
+    ):
+        """Null and auto inherit server defaults; explicit false overrides them."""
+        online_renderer.chat_template_config.default_chat_template_kwargs = {
+            "reasoning_effort": "medium",
+            "mode": "strict",
+            "enable_thinking": True,
+        }
+        overrides = {
+            "reasoning_effort": None,
+            "mode": "auto",
+            "enable_thinking": False,
+        }
+        chat = await _capture_chat(
+            online_renderer,
+            ChatCompletionRequest(
+                model=_MODEL, messages=_USER, chat_template_kwargs=overrides
+            ),
+            monkeypatch,
+        )
+        responses = await _capture_responses(
+            serving_responses,
+            ResponsesRequest(model=_MODEL, input=_USER, chat_template_kwargs=overrides),
+            monkeypatch,
+        )
+        for captured in (chat, responses):
+            actual = captured.chat_params.chat_template_kwargs
+            assert {key: actual[key] for key in overrides} == {
+                "reasoning_effort": "medium",
+                "mode": "strict",
+                "enable_thinking": False,
+            }
+
+    async def test_passthrough_fields(
+        self, online_renderer, serving_responses, monkeypatch
+    ):
         """chat_template_kwargs / media_io_kwargs / mm_processor_kwargs parity."""
         await _assert_parity(
             online_renderer,
             serving_responses,
+            monkeypatch,
             chat_kwargs={
                 "messages": [
                     {"role": "system", "content": "Be helpful."},

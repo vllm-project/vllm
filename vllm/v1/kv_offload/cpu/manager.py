@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from collections import OrderedDict
-from collections.abc import Collection, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from time import monotonic
 
 from typing_extensions import override
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
     Medium,
@@ -19,29 +23,41 @@ from vllm.v1.kv_offload.base import (
     PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
+    ScheduleEndContext,
+    StepEndContext,
+    StepResult,
+    StoreTrigger,
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import (
     CPULoadStoreSpec,
+    CPUOffloadingInfo,
     CPUOffloadingMetrics,
 )
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
+from vllm.v1.kv_offload.cpu.retention import RetentionLeases
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+logger = init_logger(__name__)
+
+# How many finished req_ids to remember for detecting late accesses.
+_MAX_RECENTLY_FINISHED_REQ_IDS = 1024
 
 
 @dataclass(slots=True)
 class _RequestCacheAccess:
     """Cache keys observed by one request, grouped in prefix order."""
 
-    owner: object
-    cache_generation: int
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
     reused_keys: set[OffloadKey] = field(default_factory=set)
     store_miss_keys: set[OffloadKey] = field(default_factory=set)
-    finished: bool = False
+    # Keys this request has counted toward store_threshold. Each counts once
+    # per request: a retry of a failed offer, or a re-offer after preemption,
+    # is not another use of the content.
+    counted_keys: set[OffloadKey] = field(default_factory=set)
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -63,9 +79,13 @@ class CPUOffloadingManager(OffloadingManager):
         enable_events: bool = False,
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
+        info: CPUOffloadingInfo | None = None,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
+        self._config_info: ConfigInfoMapping = (
+            info.as_config_info() if info is not None else {}
+        )
         self._num_allocated_chunks: int = 0
         self._free_list: list[int] = []
         self.events: list[OffloadingEvent] | None = [] if enable_events else None
@@ -82,7 +102,15 @@ class CPUOffloadingManager(OffloadingManager):
         self.max_tracker_size: int = max_tracker_size
         self.stores_skipped_in_current_batch: int = 0
         self.allocation_sizes_in_current_batch: list[int] = []
-        self._cache_generation = 0
+        # Unfinished requests' cache accesses, by req_id. Dropped when the
+        # request finishes or the cache is reset. A req_id is assumed unique
+        # for the lifetime of its request.
+        self._request_accesses: dict[str, _RequestCacheAccess] = {}
+        # Recently finished req_ids, oldest first.
+        self._finished_req_ids: OrderedDict[str, None] = OrderedDict()
+        self._chunk_stats = OffloadingConnectorStats()
+
+        self._retention = RetentionLeases(self._policy)
 
         # Number of chunk references. It is ordered so can evict the LRU entry in O(1).
         self.counts: OrderedDict[OffloadKey, int] | None = (
@@ -110,7 +138,8 @@ class CPUOffloadingManager(OffloadingManager):
             chunks.append(ChunkStatus(self._free_list.pop()))
         return chunks
 
-    def _free_chunk(self, chunk: ChunkStatus) -> None:
+    def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        self._retention.on_chunk_evicted(key)
         self._free_list.append(chunk.chunk_id)
 
     def _get_load_store_spec(
@@ -120,14 +149,21 @@ class CPUOffloadingManager(OffloadingManager):
     ) -> CPULoadStoreSpec:
         return CPULoadStoreSpec([chunk.chunk_id for chunk in chunks])
 
-    def _record_accesses(self, keys: Collection[OffloadKey]) -> None:
-        """Record an offer without evicting its tracked candidates."""
+    def _record_accesses(
+        self, keys: Collection[OffloadKey], counted: Collection[OffloadKey]
+    ) -> None:
+        """Record an offer without evicting its tracked candidates.
+
+        Keys in `counted` were counted by an earlier offer of the same request:
+        they stay tracked but don't count again.
+        """
         assert self.counts is not None
         protected: set[OffloadKey] = set()
         for key in keys:
             if key in self.counts:
                 self.counts.move_to_end(key)
-                self.counts[key] += 1
+                if key not in counted:
+                    self.counts[key] += 1
                 protected.add(key)
 
         num_unprotected = len(self.counts) - len(protected)
@@ -142,16 +178,17 @@ class CPUOffloadingManager(OffloadingManager):
             self.counts[key] = 1
 
     def _get_request_cache_access(self, req_context: ReqContext) -> _RequestCacheAccess:
-        state = req_context.get_state(_RequestCacheAccess)
-        if (
-            state is None
-            or state.owner is not self
-            or state.cache_generation != self._cache_generation
-        ):
-            state = _RequestCacheAccess(
-                owner=self, cache_generation=self._cache_generation
-            )
-            req_context.set_state(state)
+        state = self._request_accesses.get(req_context.req_id)
+        if state is None:
+            if req_context.req_id in self._finished_req_ids:
+                del self._finished_req_ids[req_context.req_id]
+                logger.warning(
+                    "Request %s used the CPU offload cache after it finished; "
+                    "tracking it as a new request.",
+                    req_context.req_id,
+                )
+            state = _RequestCacheAccess()
+            self._request_accesses[req_context.req_id] = state
         return state
 
     def _record_request_cache_access(
@@ -162,15 +199,16 @@ class CPUOffloadingManager(OffloadingManager):
         reused_keys: Iterable[OffloadKey] = (),
     ) -> None:
         state = self._get_request_cache_access(req_context)
+        new_keys = []
         for key in keys:
             if key in state.seen_keys:
                 continue
-            assert not state.finished, (
-                "New cache keys observed after request finalization"
-            )
             group_idx = get_offload_group_idx(key)
             state.key_groups.setdefault(group_idx, []).append(key)
             state.seen_keys.add(key)
+            new_keys.append(key)
+        if new_keys:
+            self._policy.on_request_access(new_keys, req_context)
         state.inserted_keys.update(inserted_keys)
         # Re-reading a chunk inserted by this request is an internal transfer
         # (for example, a tiering cascade), not a second cache access.
@@ -178,11 +216,44 @@ class CPUOffloadingManager(OffloadingManager):
             key for key in reused_keys if key not in state.inserted_keys
         )
 
+    def _mark_demand(self, chunk: ChunkStatus, at: float) -> None:
+        if not chunk.ever_used:
+            chunk.ever_used = True
+            self._chunk_stats.observe_histogram(
+                CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND,
+                at - chunk.ready_time,
+            )
+        chunk.last_demand_time = max(chunk.last_demand_time, at)
+
+    def on_demand(self, keys: Iterable[OffloadKey], at: float) -> None:
+        """Record that a consumer demanded these keys at monotonic time `at`.
+
+        Keys that are no longer cached, or were stored again since, are skipped.
+        """
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is not None and chunk.is_ready and at >= chunk.ready_time:
+                self._mark_demand(chunk, at)
+
+    # --- CPUOffloadingManager interface ---
+
+    def get_num_available_chunks(self) -> int:
+        """Chunks allocatable now: free plus idle (evictable) cached chunks."""
+        return self._get_num_free_chunks() + self._num_evictable_cache_chunks
+
+    def is_evictable(self, key: OffloadKey) -> bool | None:
+        chunk = self._policy.get(key)
+        if chunk is None:
+            return None
+        return chunk.ref_cnt == 0
+
     # --- OffloadingManager interface ---
 
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+        self._finished_req_ids.pop(req_context.req_id, None)
         self._get_request_cache_access(req_context)
+        self._retention.on_new_request(req_context)
         return RequestOffloadingContext()
 
     @override
@@ -195,10 +266,15 @@ class CPUOffloadingManager(OffloadingManager):
         return LookupResult.HIT
 
     @override
-    def get_load_source(
-        self, key: OffloadKey, req_context: ReqContext
-    ) -> CacheHitSource:
-        return CacheHitSource.HOST
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        # No pins yet: a present key is committable, even while still pending.
+        if not keys or any(
+            self.lookup(key, req_context) is LookupResult.MISS for key in keys
+        ):
+            return None
+        return dict.fromkeys(keys, CacheHitSource.HOST)
 
     @override
     def prepare_load(
@@ -220,6 +296,8 @@ class CPUOffloadingManager(OffloadingManager):
             chunk = self._policy.get(key)
             assert chunk is not None, f"Chunk {key!r} not found in cache"
             assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
+            if record_access:
+                self._mark_demand(chunk, monotonic())
             if chunk.ref_cnt == 0:
                 self._policy.mark_non_evictable(key)
                 self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
@@ -230,11 +308,6 @@ class CPUOffloadingManager(OffloadingManager):
             self._record_request_cache_access(keys, req_context, reused_keys=keys)
         return self._get_load_store_spec(keys, chunks)
 
-    @override
-    def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
-        self._policy.touch(keys, req_context)
-
-    @override
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
@@ -252,15 +325,31 @@ class CPUOffloadingManager(OffloadingManager):
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
+        *,
+        trigger: StoreTrigger,
+    ) -> PrepareStoreOutput | None:
+        return self._prepare_store(keys, req_context, allow_partial=True)
+
+    def _prepare_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        allow_partial: bool = False,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
+        # Expire elapsed leases before eviction and re-insert, even when an idle
+        # engine has not run on_schedule_end.
+        self._retention.sweep_expired()
+        state = self._get_request_cache_access(req_context)
         if self.counts is not None:
-            self._record_accesses(keys)
+            self._record_accesses(keys, state.counted_keys)
         # Partition the original offer before admission filtering. Ready
         # resident chunks are request reuses even if their tracker entry was
         # aged out; the threshold applies only to new store candidates.
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
+        evictable_existing_keys: set[OffloadKey] = set()
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None:
@@ -268,19 +357,19 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 if chunk.is_ready:
                     ready_existing_keys.append(key)
+                if chunk.ref_cnt == 0:
+                    evictable_existing_keys.add(key)
 
         if self.counts is not None:
-            num_store_candidates = len(keys_to_store)
-            keys_to_store = [
-                key
-                for key in keys_to_store
-                if self.counts.get(key, 0) >= self.store_threshold
-            ]
-            self.stores_skipped_in_current_batch += num_store_candidates - len(
-                keys_to_store
-            )
+            admitted_keys: list[OffloadKey] = []
+            for key in keys_to_store:
+                if self.counts.get(key, 0) >= self.store_threshold:
+                    admitted_keys.append(key)
+                elif key not in state.counted_keys:
+                    self.stores_skipped_in_current_batch += 1
+            keys_to_store = admitted_keys
+            state.counted_keys.update(keys)
 
-        state = self._get_request_cache_access(req_context)
         new_store_misses = [
             key for key in keys_to_store if key not in state.store_miss_keys
         ]
@@ -307,6 +396,48 @@ class CPUOffloadingManager(OffloadingManager):
                 evicted_keys=[],
             )
 
+        keys_to_retry: list[OffloadKey] = []
+        if allow_partial:
+            # Offered chunks are not evicted, so they are not room for the offer.
+            num_storable_keys = (
+                self._get_num_free_chunks()
+                + self._num_evictable_cache_chunks
+                - len(evictable_existing_keys)
+            )
+            if len(keys_to_store) > num_storable_keys:
+                # Store the lowest positions, so that the groups stay aligned.
+                order = {
+                    key: (
+                        math.inf
+                        if (position := req_context.get_offload_key_position(key))
+                        is None
+                        else position,
+                        offer_idx,
+                    )
+                    for offer_idx, key in enumerate(keys)
+                }
+                keys_by_position = sorted(keys_to_store, key=order.__getitem__)
+                # Retry each group from its first key that does not fit, resident
+                # keys included, as the connector offers all of them again.
+                group_cuts: dict[int, tuple[float, int]] = {}
+                for key in keys_by_position[num_storable_keys:]:
+                    group_cuts.setdefault(get_offload_group_idx(key), order[key])
+                keys_to_retry = [
+                    key
+                    for key in keys
+                    if (cut := group_cuts.get(get_offload_group_idx(key))) is not None
+                    and order[key] >= cut
+                ]
+                retried_keys = set(keys_to_retry)
+                keys_to_store = [k for k in keys_to_store if k not in retried_keys]
+                if not keys_to_store:
+                    return PrepareStoreOutput(
+                        keys_to_store=[],
+                        store_spec=self._get_load_store_spec([], []),
+                        evicted_keys=[],
+                        keys_to_retry=keys_to_retry,
+                    )
+
         self.allocation_sizes_in_current_batch.append(len(keys_to_store))
         num_chunks_to_evict = len(keys_to_store) - self._get_num_free_chunks()
 
@@ -329,8 +460,21 @@ class CPUOffloadingManager(OffloadingManager):
             self._num_evictable_cache_chunks -= len(evicted)
             assert self._num_evictable_cache_chunks >= 0
 
+            now = monotonic()
             for key, chunk in evicted:
-                self._free_chunk(chunk)
+                self._chunk_stats.observe_histogram(
+                    CPUOffloadingMetrics.CPU_CHUNK_LIFETIME, now - chunk.ready_time
+                )
+                if chunk.ever_used:
+                    self._chunk_stats.observe_histogram(
+                        CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT,
+                        now - chunk.last_demand_time,
+                    )
+                self._chunk_stats.increase_counter(
+                    CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
+                    labelvalues=("true" if chunk.ever_used else "false",),
+                )
+                self._free_chunk(key, chunk)
                 to_evict.append(key)
 
         if to_evict and self.events is not None:
@@ -348,7 +492,8 @@ class CPUOffloadingManager(OffloadingManager):
         )
 
         for key, chunk in zip(keys_to_store, chunks):
-            self._policy.insert(key, chunk)
+            self._retention.on_key_inserted(key, chunk)
+            self._policy.insert(key, chunk, req_context)
         self._num_write_pending_chunks += len(keys_to_store)
         state.inserted_keys.update(keys_to_store)
 
@@ -359,22 +504,35 @@ class CPUOffloadingManager(OffloadingManager):
             keys_to_store=keys_to_store,
             store_spec=store_spec,
             evicted_keys=to_evict,
+            keys_to_retry=keys_to_retry,
         )
 
-    @override
     def complete_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        trigger: StoreTrigger,
+        success: bool = True,
+    ) -> None:
+        self._complete_store(keys, req_context, success)
+
+    def _complete_store(
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
         success: bool = True,
     ) -> None:
         stored_keys: list[OffloadKey] = []
+        removed_keys: list[OffloadKey] = []
 
         if success:
+            now = monotonic()
             for key in keys:
                 chunk = self._policy.get(key)
                 if chunk is not None and not chunk.is_ready:
                     chunk.ref_cnt = 0
+                    chunk.ready_time = chunk.last_demand_time = now
                     self._num_write_pending_chunks -= 1
                     self._num_evictable_cache_chunks += 1
                     self._policy.mark_evictable(key)
@@ -385,7 +543,18 @@ class CPUOffloadingManager(OffloadingManager):
                 if chunk is not None and not chunk.is_ready:
                     self._num_write_pending_chunks -= 1
                     self._policy.remove(key)
-                    self._free_chunk(chunk)
+                    self._free_chunk(key, chunk)
+                    removed_keys.append(key)
+
+        if removed_keys and self.events is not None:
+            self.events.append(
+                OffloadingEvent(
+                    keys=removed_keys,
+                    medium=self.medium,
+                    removed=True,
+                    metadata_only=True,
+                )
+            )
 
         if stored_keys and self.events is not None:
             self.events.append(
@@ -393,20 +562,30 @@ class CPUOffloadingManager(OffloadingManager):
                     keys=stored_keys,
                     medium=self.medium,
                     removed=False,
+                    removal_expected=True,
+                    req_context=req_context,
                 )
             )
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
-        state = req_context.get_state(_RequestCacheAccess)
-        if (
-            state is None
-            or state.owner is not self
-            or state.cache_generation != self._cache_generation
-            or state.finished
-        ):
-            return
-        state.finished = True
+        state = self._finalize_request_access(req_context)
+        # After policy finalization and all of the request's prepare_store calls.
+        self._retention.on_request_finished(
+            req_context, state.seen_keys if state is not None else ()
+        )
+
+    def _finalize_request_access(
+        self, req_context: ReqContext
+    ) -> _RequestCacheAccess | None:
+        """Report the request's accesses to the policy and return its state."""
+        state = self._request_accesses.pop(req_context.req_id, None)
+        self._finished_req_ids[req_context.req_id] = None
+        self._finished_req_ids.move_to_end(req_context.req_id)
+        if len(self._finished_req_ids) > _MAX_RECENTLY_FINISHED_REQ_IDS:
+            self._finished_req_ids.popitem(last=False)
+        if state is None:
+            return None
         key_groups = []
         for group_idx in sorted(state.key_groups):
             keys = state.key_groups[group_idx]
@@ -424,6 +603,12 @@ class CPUOffloadingManager(OffloadingManager):
             state.reused_keys,
             req_context,
         )
+        return state
+
+    @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        self._retention.sweep_expired()
+        return False
 
     @override
     def reset_cache(self) -> None:
@@ -433,7 +618,9 @@ class CPUOffloadingManager(OffloadingManager):
         # flushes in-flight load job IDs to the workers before any new stores
         # can begin, preventing a cross-direction data race on reused offload chunk IDs.
         self._policy.clear()
-        self._cache_generation += 1
+        self._request_accesses.clear()
+        self._finished_req_ids.clear()
+        self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
@@ -441,13 +628,41 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_allocated_chunks = 0
 
     @override
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        for transfer in context.transfers:
+            if transfer.trigger is None:
+                self.complete_load(transfer.keys, transfer.req_context)
+            else:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success,
+                )
+        return StepResult(events=list(self.take_events()), stats=self.get_stats())
+
     def take_events(self) -> Iterable[OffloadingEvent]:
-        if self.events is not None:
-            yield from self.events
-            self.events.clear()
+        if self.events is None:
+            return
+        # Detach the batch up front so a partially consumed drain cannot
+        # replay cleanup against a key a retry has since re-allocated.
+        events, self.events = self.events, []
+        for event in events:
+            if event.metadata_only:
+                # A retry may already own this key before cleanup is drained.
+                keys = [key for key in event.keys if self._policy.get(key) is None]
+                if not keys:
+                    continue
+                event = replace(event, keys=keys)
+            yield event
+
+    @override
+    def config_info(self) -> Sequence[ConfigInfoMapping]:
+        """Report the CPU cache facts of the one cache this manager holds."""
+        return [self._config_info]
 
     def get_stats(self) -> OffloadingConnectorStats | None:
-        stats = OffloadingConnectorStats()
+        stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
 
         # Compute cache usage.
         num_used = (
@@ -472,6 +687,20 @@ class CPUOffloadingManager(OffloadingManager):
         read_usage = max(usage - write_usage, 0.0)
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC, write_usage)
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC, read_usage)
+
+        # `usage` counts chunks in flight, not chunks resident: a ready chunk
+        # with no readers is evictable and is subtracted there. The share an
+        # operator needs is how much of the pool holds KV at all, so this
+        # reports the resident set and the part of it under a lease. The
+        # resident set also covers write-pending chunks -- a lease outliving an
+        # eviction can retain one before its write completes.
+        resident = self._num_allocated_chunks - len(self._free_list)
+        retained = self._retention.resident_retained
+        assert retained <= resident
+        retained_perc = retained / self._num_chunks if self._num_chunks > 0 else 0.0
+        resident_perc = resident / self._num_chunks if self._num_chunks > 0 else 0.0
+        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC, retained_perc)
+        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC, resident_perc)
 
         if self.store_threshold >= 2:
             stats.increase_counter(

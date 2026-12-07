@@ -39,7 +39,7 @@ Encoder engines should be launched with the following flags:
 
 - `--enforce-eager` **(required)** – The current EPD implementation is only compatible with encoder instances running in this mode.
 
-- `--no-enable-prefix-caching` **(required)** – Encoder instances do not consume KV cache; prefix caching is disabled to avoid conflicts with other features.
+- `--disable-prefix-caching` **(required)** – Encoder instances do not consume KV cache; prefix caching is disabled to avoid conflicts with other features.
 
 - `--max-num-batched-tokens=<large value>` **(default: 2048)** – This flag controls the token scheduling budget per decoding step and is irrelevant to encoder-only instances. **Set it to a very high value (effectively unlimited) to bypass scheduler limitations.** The actual token budget is managed by the encoder cache manager.
 
@@ -111,7 +111,18 @@ If you enable prefill instance (`--prefill-servers-urls` not disabled), you will
 | `--decode-servers-urls` | Comma-separated list of decode endpoints. Non-stream and stream paths both round-robin over this list. |
 | `--ec-consumer-zmq-addrs` | Mooncake EC consumer control addresses, aligned with `--decode-servers-urls`. Required for `ECMooncakeConnector`. Supported only in E+PD mode (`--prefill-servers-urls disable`). |
 | `--ec-consumer-dp-size` | Data-parallel replicas per EC consumer (default 1). |
+| `--enable-per-video-kwargs-slicing` | Enable processor-side partitioning of request-level per-video kwargs. Requires compatible encoder processors and EC consumer cache hashing. Defaults to off. |
 | `--host`, `--port` | Bind address for the proxy itself (defaults: `0.0.0.0:8000`). |
+
+When using `--enable-per-video-kwargs-slicing`, partitioning is applied only to
+requests with non-empty `mm_processor_kwargs`. Processors declare the fields they
+can partition. Other kwargs pass through, while explicit lists for known per-video
+fields that a processor does not support are rejected. For audio extracted from
+video, put per-video `fps` or `num_frames` lists inside
+`mm_processor_kwargs.videos_kwargs` so the audio cache keys match across stages.
+
+For streaming requests, encoder errors are returned as HTTP errors before the
+proxy starts the SSE response.
 
 ### Dynamic registration
 
