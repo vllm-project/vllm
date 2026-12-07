@@ -293,13 +293,10 @@ def _write(
             "(e.g. its loader re-viewed it in another dtype)"
         )
     target = containing[0]
-    # A strided tensor's span can hold another's bytes, so nesting is checked
-    # only between dense tensors.
+    # A strided tensor's span can hold another's bytes, so several containing
+    # tensors must each be dense.
     if len(containing) > 1 and any(
-        t.byte_stop - t.byte_offset != t.real.nbytes
-        or t.byte_offset > target.byte_offset
-        or target.byte_stop > t.byte_stop
-        for t in containing
+        t.byte_stop - t.byte_offset != t.real.nbytes for t in containing
     ):
         raise Fallback("copies into tensors that interleave in one storage")
     size = (cast or dtype).itemsize

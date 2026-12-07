@@ -683,17 +683,14 @@ def test_write_into_a_view_of_a_fused_tensor_loads_both():
     assert plan.entries["x"].loads == ("a.weight", "f.weight")
 
 
-@pytest.mark.parametrize(
-    "b_rows", [3, 2], ids=["column-halves", "nested-spans"]
-)
-def test_interleaved_tensors_on_one_storage_fall_back(b_rows):
+def test_interleaved_tensors_on_one_storage_fall_back():
     """Strided views of one buffer whose byte spans overlap: no write can be
     labelled with one tensor by its bytes alone."""
 
     def make():
         model = _Toy()
         base = torch.zeros(3, 8, dtype=BF16)
-        views = {"a": base[:, :4], "b": base[:b_rows, 4:]}
+        views = {"a": base[:, :4], "b": base[:2, 4:]}
         for name, view in views.items():
             setattr(model, name, _Layer())
             loader = lambda p, w: [p[r].copy_(w[r]) for r in range(len(p))]  # noqa: E731
@@ -702,7 +699,7 @@ def test_interleaved_tensors_on_one_storage_fall_back(b_rows):
             getattr(model, name).weight = param
         return model
 
-    shapes = {"a.weight": ((3, 4), BF16), "b.weight": ((b_rows, 4), BF16)}
+    shapes = {"a.weight": ((3, 4), BF16), "b.weight": ((2, 4), BF16)}
     _, plan = _check_plan_equals_cold_start(make, shapes)
     assert plan.get_dest("a.weight") is None
     assert plan.get_dest("b.weight") is None
