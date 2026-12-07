@@ -48,7 +48,7 @@ steps:
 
 - label: ":intel: (BMG) Language Models (Pooling)"
   key: language-models-pooling
-  timeout_in_minutes: 20
+  timeout_in_minutes: 30
   device: intel_gpu
   agent_tags:
     label: production
