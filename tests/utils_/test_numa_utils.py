@@ -5,12 +5,12 @@ import ctypes
 import errno
 import multiprocessing
 import os
-import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -1042,234 +1042,144 @@ def test_auto_numa_checks_cpu_affinity(monkeypatch, affinity):
     ) is (affinity == [3, 2, 1, 0])
 
 
-class _StopBeforeWorkerStart(Exception):
-    pass
+@pytest.mark.parametrize(
+    "start_error,restore_error,probe,error",
+    [
+        (False, False, False, None),
+        (True, False, False, ValueError),
+        (False, True, False, None),
+        (True, True, False, ValueError),
+        (False, True, True, RuntimeError),
+    ],
+)
+def test_bind_worker_thread_restores_policy(
+    monkeypatch, start_error, restore_error, probe, error, caplog
+):
+    affinity, policy = {0, 1, 2}, (1, 4)
 
-
-def _worker_start_mode(monkeypatch, vllm_config):
-    """Stop at worker launch and return whether it would run concurrently."""
-    from vllm.v1.executor import multiproc_executor
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
-
-    parallel_config = vllm_config.parallel_config
-    parallel_config.world_size = parallel_config.local_world_size
-    parallel_config.node_rank_within_dp = 1  # headless: no broadcast queue
-    monkeypatch.setattr(
-        multiproc_executor, "set_multiprocessing_worker_envs", lambda n: None
-    )
-
-    def stop_concurrent(*args):
-        raise _StopBeforeWorkerStart(True)
-
-    def stop_serial(**kwargs):
-        raise _StopBeforeWorkerStart(False)
-
-    monkeypatch.setattr(
-        MultiprocExecutor, "_start_workers_concurrently", stop_concurrent
-    )
-    monkeypatch.setattr(WorkerProc, "make_worker_process", staticmethod(stop_serial))
-    executor = object.__new__(MultiprocExecutor)
-    executor.vllm_config = vllm_config
-    executor.parallel_config = parallel_config
-    with pytest.raises(_StopBeforeWorkerStart) as exc_info:
-        executor._init_executor()
-    return exc_info.value.args[0]
-
-
-class _NumaHost:
-    """Linux affinity and libnuma state, with independent state per thread."""
-
-    available = True
-    max_node = 2
-    read_policy = True
-    original_cpus = frozenset(range(8))
-    original_memory = (1, 4)
-
-    def __init__(self):
-        self.state = threading.local()
-        self.rejected_cpus = set()
-        self.rejected_policies = set()
-        self.affinity_writes = []
-        self.policy_writes = []
-
-    def get_affinity(self, pid):
-        return getattr(self.state, "cpus", self.original_cpus)
-
-    def set_affinity(self, pid, cpus):
-        cpus = frozenset(cpus)
-        self.affinity_writes.append(cpus)
-        if cpus in self.rejected_cpus:
-            raise OSError(errno.EPERM, "CPU affinity rejected")
-        self.state.cpus = cpus
-
-    def numa_available(self):
-        return 0 if self.available else -1
-
-    def numa_max_node(self):
-        assert self.available
-        return self.max_node
-
-    def memory(self):
-        return getattr(self.state, "memory", self.original_memory)
-
-    def get_mempolicy(self, mode, mask, *_):
-        if not self.read_policy:
-            return -1
-        saved_mode, saved_mask = self.memory()
-        ctypes.cast(mode, ctypes.POINTER(ctypes.c_int)).contents.value = saved_mode
-        if mask is not None:
-            ctypes.cast(
-                mask, ctypes.POINTER(ctypes.c_ulong)
-            ).contents.value = saved_mask
+    def get_policy(mode, mask, *_):
+        mode._obj.value, mask._obj.value = policy
         return 0
 
-    def set_mempolicy(self, mode, mask, *_):
-        policy = mode, ctypes.cast(mask, ctypes.POINTER(ctypes.c_ulong)).contents.value
-        self.policy_writes.append(policy)
-        if policy in self.rejected_policies:
+    def set_policy(mode, mask, *_):
+        nonlocal policy
+        if restore_error and mode == 1:
             ctypes.set_errno(errno.EPERM)
             return -1
-        self.state.memory = policy
+        policy = mode, mask._obj.value
         return 0
 
-
-@pytest.fixture
-def numa_host(monkeypatch):
-    host = _NumaHost()
-    monkeypatch.setattr(numa_utils, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(
-        numa_utils, "_sched_getaffinity", host.get_affinity, raising=False
+        os, "sched_getaffinity", lambda pid: affinity.copy(), raising=False
     )
-    monkeypatch.setattr(
-        numa_utils, "_sched_setaffinity", host.set_affinity, raising=False
+
+    def set_affinity(pid, cpus):
+        affinity.clear()
+        affinity.update(cpus)
+
+    monkeypatch.setattr(os, "sched_setaffinity", set_affinity, raising=False)
+    libnuma = SimpleNamespace(
+        numa_available=lambda: 0, get_mempolicy=get_policy, set_mempolicy=set_policy
     )
-    monkeypatch.setattr(numa_utils, "get_libnuma", lambda: host)
-    monkeypatch.setattr(numa_utils, "get_memory_affinity", lambda: [0, 1, 2])
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/numactl")
-    return host
-
-
-@pytest.mark.parametrize("failure", [None, "start", "restore", "both"])
-def test_bind_worker_thread_restores_policy(numa_host, failure, caplog):
+    monkeypatch.setattr(numa_utils, "get_libnuma", lambda: libnuma)
     binding = numa_utils.WorkerNumaBinding((0, 1), 2, 1)
-    if failure in ("restore", "both"):
-        numa_host.rejected_policies.add(numa_host.original_memory)
-
-    def start():
-        with numa_utils.bind_worker_thread(binding):
-            assert numa_host.get_affinity(0) == {0, 1}
-            assert numa_host.memory() == (2, 2)
-            if failure in ("start", "both"):
-                raise ValueError("start failed")
-
-    if failure in ("start", "both"):
-        with pytest.raises(ValueError, match="start failed"):
-            start()
-    elif failure == "restore":
-        with pytest.raises(OSError, match="Operation not permitted"):
-            start()
-    else:
-        start()
-    assert numa_host.get_affinity(0) == numa_host.original_cpus
-    assert numa_host.policy_writes == [(2, 2), numa_host.original_memory]
-    if failure in ("restore", "both"):
-        assert numa_host.memory() == (2, 2)
-    else:
-        assert numa_host.memory() == numa_host.original_memory
-    if failure == "both":
-        assert "Could not restore" in caplog.text
-
-
-@pytest.mark.parametrize("memory_rejected", [False, True])
-@pytest.mark.parametrize("explicit_cpus", [False, True])
-def test_prepare_worker_bindings_probes_each_binding_once(
-    numa_host, monkeypatch, memory_rejected, explicit_cpus
-):
-    nodes_read = []
-
-    def read_cpulist(node):
-        nodes_read.append(node)
-        return "0-1"
-
-    monkeypatch.setattr(numa_utils, "_read_node_cpulist", read_cpulist)
-    config = ParallelConfig(
-        tensor_parallel_size=4,
-        distributed_executor_backend="mp",
-        numa_bind_nodes=[1] * 4,
-        numa_bind_cpus=["0-1"] * 4 if explicit_cpus else None,
-    )
-    if memory_rejected:
-        numa_host.rejected_policies.add((2, 2))
-        numa_host.read_policy = False
-    expected = (
-        numa_utils.WorkerNumaBinding((0, 1))
-        if memory_rejected
-        else numa_utils.WorkerNumaBinding((0, 1), 2, 1)
-    )
-    assert numa_utils.get_worker_thread_bindings(config) == [expected] * 4
-    assert numa_host.affinity_writes == [{0, 1}]
-    assert numa_host.policy_writes == [(2, 2)]
-    assert nodes_read == ([] if explicit_cpus else [1])
-    assert numa_host.get_affinity(0) == numa_host.original_cpus
-    assert numa_host.memory() == numa_host.original_memory
+    with (
+        pytest.raises(error) if error else nullcontext(),
+        numa_utils.bind_worker_thread(binding, probe=probe),
+    ):
+        assert affinity == {0, 1} and policy == (2, 2)
+        if start_error:
+            raise ValueError("start failed")
+    assert affinity == {0, 1, 2}
+    assert policy == ((2, 2) if restore_error else (1, 4))
+    assert ("Could not restore" in caplog.text) is (restore_error and not probe)
 
 
 @pytest.mark.parametrize(
-    "reason", ["platform", "libnuma", "kernel", "wide", "unreadable"]
+    "case",
+    [
+        "bound",
+        "cpu-only",
+        "unbound",
+        "late-failure",
+        "no-numactl",
+        "platform",
+        "libnuma",
+        "kernel",
+        "wide",
+        "unreadable",
+    ],
 )
-def test_prepare_worker_bindings_requires_supported_policy(
-    numa_host, monkeypatch, reason
-):
-    config = ParallelConfig(numa_bind_nodes=[1], numa_bind_cpus=["0-1"])
-    if reason == "platform":
-        monkeypatch.setattr(numa_utils.sys, "platform", "darwin")
-    elif reason == "libnuma":
-        monkeypatch.setattr(numa_utils, "get_libnuma", lambda: None)
-    elif reason == "kernel":
-        numa_host.available = False
-    elif reason == "wide":
-        numa_host.max_node = numa_utils._NODE_MASK_BITS
-    else:
-        numa_host.read_policy = False
-    assert numa_utils.get_worker_thread_bindings(config) is None
-    if reason != "unreadable":
-        assert numa_host.policy_writes == []
+def test_prepare_worker_bindings(monkeypatch, case):
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
+    original_cpus = {0, 1, 2, 3}
 
-@pytest.mark.parametrize("rejected_node", [None, 0, 1])
-def test_auto_numa_worker_start_keeps_concurrency(
-    monkeypatch, numa_host, rejected_node
-):
-    _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 0, 1, 1], visible_gpus=4)
-    monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
-    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
-    vllm_config.parallel_config.numa_bind_cpus = ["0-1", "0-1", "2-3", "2-3"]
-    if rejected_node is not None:
-        numa_host.rejected_cpus.add(frozenset((0, 1) if rejected_node == 0 else (2, 3)))
+    def apply_cpu(pid, cpus):
+        if case == "unbound" or (case == "late-failure" and cpus == (2, 3)):
+            raise PermissionError("CPU affinity denied")
 
-    assert _worker_start_mode(monkeypatch, vllm_config)
-    assert vllm_config.parallel_config.numa_bind is (rejected_node is None)
-    assert vllm_config.parallel_config._numa_bind_auto is (rejected_node is None)
-    assert (
-        numa_host.policy_writes
-        == {
-            None: [(1, 1), (1, 2)],
-            0: [],
-            1: [(1, 1)],
-        }[rejected_node]
+    def apply_policy(mode, mask):
+        if case == "cpu-only" and mask == 2:
+            raise PermissionError("memory node denied")
+
+    cpu, memory = Mock(side_effect=apply_cpu), Mock(side_effect=apply_policy)
+    cpulist = Mock(side_effect=["0-1", "2-3"] * 2)
+    libnuma = SimpleNamespace(
+        numa_available=lambda: -1 if case == "kernel" else 0,
+        numa_max_node=Mock(
+            return_value=numa_utils._NODE_MASK_BITS if case == "wide" else 1
+        ),
+        get_mempolicy=lambda *args: -1 if case == "unreadable" else 0,
     )
-
-
-def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    monkeypatch.setattr("shutil.which", lambda name: None)  # no numactl
+    _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 0, 1, 1], visible_gpus=4)
+    if case == "no-numactl":
+        monkeypatch.setattr("shutil.which", lambda name: None)
     monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
-    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+    monkeypatch.setattr(
+        numa_utils,
+        "sys",
+        SimpleNamespace(platform="darwin" if case == "platform" else "linux"),
+    )
+    monkeypatch.setattr(
+        numa_utils, "get_libnuma", lambda: None if case == "libnuma" else libnuma
+    )
+    monkeypatch.setattr(numa_utils, "_set_mempolicy", memory)
+    monkeypatch.setattr(os, "sched_setaffinity", cpu, raising=False)
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: original_cpus, raising=False
+    )
+    monkeypatch.setattr(numa_utils.Path, "read_text", cpulist)
+    config = _make_config(numa_bind=None, tensor_parallel_size=4).parallel_config
+    executor: Any = SimpleNamespace(parallel_config=config, local_world_size=4)
 
-    concurrent = _worker_start_mode(monkeypatch, vllm_config)
-
-    assert vllm_config.parallel_config.numa_bind is False
-    assert concurrent
+    binding = numa_utils.WorkerNumaBinding
+    first, second = binding((0, 1), 1, 0), binding((2, 3), 1, 1)
+    plan = MultiprocExecutor._concurrent_worker_bindings(executor, "spawn")
+    assert plan == {
+        "bound": [first, first, second, second],
+        "cpu-only": [first, first, second._replace(mode=0), second._replace(mode=0)],
+        "unbound": [],
+        "late-failure": [],
+        "no-numactl": [],
+    }.get(case)
+    assert config.numa_bind is (case not in {"unbound", "late-failure", "no-numactl"})
+    if case == "kernel":
+        libnuma.numa_max_node.assert_not_called()
+    if case in {"bound", "cpu-only"}:
+        assert cpulist.call_count == 4  # Topology detection and one probe per node.
+        assert cpu.call_args_list == [
+            call(0, (0, 1)),
+            call(0, original_cpus),
+            call(0, (2, 3)),
+            call(0, original_cpus),
+        ]
+        expected = [call(1, 1), call(0, 0), call(1, 2)]
+        assert memory.call_args_list == expected + (
+            [call(0, 0)] if case == "bound" else []
+        )
+    if case == "late-failure":
+        assert cpu.call_args_list[-2:] == [call(0, original_cpus), call(0, (2, 3))]
 
 
 def _report_worker_start_context(ready_pipe, **kwargs):
@@ -1284,11 +1194,9 @@ def test_worker_process_inherits_selected_numa_context(monkeypatch, thread_bindi
 
     @contextmanager
     def record_context(label, *args):
-        monkeypatch.setenv("VLLM_TEST_NUMA_CONTEXT", label)
-        try:
+        with monkeypatch.context() as scoped:
+            scoped.setenv("VLLM_TEST_NUMA_CONTEXT", label)
             yield
-        finally:
-            monkeypatch.delenv("VLLM_TEST_NUMA_CONTEXT")
 
     ctx = multiprocessing.get_context("spawn")
     monkeypatch.setattr(multiproc_executor, "get_mp_context", lambda: ctx)
@@ -1311,7 +1219,9 @@ def test_worker_process_inherits_selected_numa_context(monkeypatch, thread_bindi
         None,
         shared_lock,
         True,
-        numa_binding=numa_utils.WorkerNumaBinding((0,)) if thread_binding else None,
+        numa_binding=numa_utils.WorkerNumaBinding((0,), 0, 0)
+        if thread_binding
+        else None,
     )
     try:
         assert "VLLM_TEST_NUMA_CONTEXT" not in os.environ

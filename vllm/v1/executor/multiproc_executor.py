@@ -228,16 +228,9 @@ class MultiprocExecutor(Executor):
             # For CPU backend only, to setup OpenMP threads affinity
             cpu_omp_manager = OMPProcessManager(self.vllm_config)
 
-            # Resolve automatic binding before any thread can start a worker.
-            numa_utils.resolve_numa_bind(self.parallel_config)
-            concurrent = self._can_start_workers_concurrently(inherited_fds)
-            thread_bindings = None
-            if concurrent and self.parallel_config.numa_bind:
-                if context.get_start_method() == "spawn":
-                    thread_bindings = numa_utils.get_worker_thread_bindings(
-                        self.parallel_config
-                    )
-                concurrent = thread_bindings is not None
+            thread_bindings = self._concurrent_worker_bindings(
+                context.get_start_method()
+            )
 
             def start_worker(local_rank: int) -> UnreadyWorkerProcHandle:
                 global_rank = global_start_rank + local_rank
@@ -254,13 +247,11 @@ class MultiprocExecutor(Executor):
                         is_driver_worker=self._is_driver_worker(global_rank),
                         inherited_fds=inherited_fds,
                         numa_binding=(
-                            thread_bindings[local_rank]
-                            if thread_bindings is not None
-                            else None
+                            thread_bindings[local_rank] if thread_bindings else None
                         ),
                     )
 
-            if concurrent:
+            if thread_bindings is not None:
                 # Start workers in parallel to overlap their slow spawn imports.
                 self._start_workers_concurrently(start_worker, unready_workers)
             else:
@@ -361,13 +352,21 @@ class MultiprocExecutor(Executor):
     def _is_driver_worker(self, rank: int) -> bool:
         return rank % self.parallel_config.tensor_parallel_size == 0
 
-    def _can_start_workers_concurrently(self, inherited_fds: list[int] | None) -> bool:
-        """Check the constraints from fork's fd tracking and CPU OpenMP setup."""
-        return (
-            inherited_fds is None
-            and self.local_world_size > 1
-            and not current_platform.is_cpu()
-        )
+    def _concurrent_worker_bindings(
+        self, start_method: str
+    ) -> list[numa_utils.WorkerNumaBinding] | None:
+        """Return bindings, an empty list for unbound spawn, or None for serial."""
+        numa_bound = numa_utils.resolve_numa_bind(self.parallel_config)
+        if (
+            start_method != "spawn"
+            or self.local_world_size == 1
+            or current_platform.is_cpu()
+        ):
+            return None
+        if not numa_bound:
+            return []
+        bindings = numa_utils.get_worker_thread_bindings(self.parallel_config)
+        return bindings if self.parallel_config.numa_bind else []
 
     def _start_workers_concurrently(
         self,
@@ -941,25 +940,18 @@ class WorkerProc:
             daemon=True,
         )
 
-        if numa_binding is not None:
+        if numa_binding is None:
+            numa_context = numa_utils.configure_subprocess(vllm_config, local_rank)
+        else:
             logger.info(
-                "Launching worker rank %d with NUMA binding %s", rank, numa_binding
+                "Worker %d CPU NUMA node %d, memory policy %d",
+                rank,
+                numa_binding.node,
+                numa_binding.mode,
             )
-        numa_context = (
-            numa_utils.bind_worker_thread(numa_binding)
-            if numa_binding is not None
-            else numa_utils.configure_subprocess(vllm_config, local_rank)
-        )
-        try:
-            with numa_context:
-                proc.start()
-        except BaseException:
-            # Restoration can fail after start(), before the executor owns the handle.
-            if proc.pid is not None:
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                proc.join()
-            raise
+            numa_context = numa_utils.bind_worker_thread(numa_binding)
+        with numa_context:
+            proc.start()
 
         # Close child ends of pipes here in the parent
         ready_writer.close()
