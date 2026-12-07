@@ -4,19 +4,18 @@
 
 `moe_fp8_block_decode_rdna4` consumes the TritonExperts 128x128 block-FP8
 tensors and the per-token-group-128 quantized activations of the modular
-kernel. It is checked against:
-  - a torch fp32 reference on the same dequantized weights and the same
-    quantized activations (tight tolerance), and
-  - the Triton block-FP8 `fused_experts` path on the same tensors (loose
-    tolerance: Triton re-quantizes the SiLU-and-mul output to FP8, the HIP
-    kernel keeps it in fp32), which also pins the layout.
+kernel, and re-quantizes the SiLU-and-mul output per 128 values as
+`silu_and_mul_per_block_quant` does. It is checked against:
+  - a torch fp32 model of the Triton block-FP8 experts' math on the same
+    tensors, and
+  - `TritonExperts` itself on the same tensors, which also pins the layout.
+Both agree with the kernel up to summation order.
 
 Run `pytest tests/kernels/quantization/test_rdna4_fp8_block_moe_decode.py`.
 """
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from vllm.platforms import current_platform
 
@@ -44,9 +43,6 @@ from vllm.model_executor.layers.fused_moe.experts.rdna4_fp8_moe import (  # noqa
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (  # noqa: E402
     TritonExperts,
-)
-from vllm.model_executor.layers.fused_moe.fused_moe import (  # noqa: E402
-    fused_experts,
 )
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (  # noqa: E402
     Fp8MoeBackend,
@@ -131,19 +127,25 @@ def _quantize_input(x: torch.Tensor):
     return aq, a_scale
 
 
-def _reference(x, ids, wts, w13_deq, w2_deq):
-    """fp32 MoE on the same quantized activations; h is not re-quantized."""
+def _reference(x, ids, wts, w13_deq, w2_deq, dtype=torch.bfloat16):
+    """The Triton block-FP8 experts' math in fp32: activations quantized per
+    128 values, gate_up output rounded to `dtype`, SiLU-and-mul re-quantized
+    per 128 values (`silu_and_mul_per_block_quant`), each slot's weighted
+    down output rounded to `dtype` and the slots summed in fp32."""
     aq, a_scale = _quantize_input(x)
     xq = aq.float() * a_scale.repeat_interleave(BLOCK, dim=-1)
-    E, two_i, _ = w13_deq.shape
-    inter = two_i // 2
+    E = w13_deq.size(0)
     out = torch.zeros(x.size(0), w2_deq.size(1), device=device)
     for m, (row_ids, row_w) in enumerate(zip(ids.tolist(), wts.tolist())):
         for e, weight in zip(row_ids, row_w):
             if e < 0 or e >= E:
                 continue
-            gu = w13_deq[e] @ xq[m]
-            out[m] += weight * (w2_deq[e] @ (F.silu(gu[:inter]) * gu[inter:]))
+            gu = (w13_deq[e] @ xq[m]).to(dtype)
+            hq, h_scale = ops.silu_and_mul_per_block_quant(
+                gu[None], group_size=BLOCK, quant_dtype=FP8
+            )
+            h = hq[0].float() * h_scale[0].repeat_interleave(BLOCK)
+            out[m] += ((w2_deq[e] @ h) * weight).to(dtype).float()
     return out
 
 
@@ -153,6 +155,12 @@ def _routing(M, E, top_k, gen):
     ).to(torch.int32)
     logits = torch.randn(M, top_k, device=device, generator=gen)
     return ids, torch.softmax(logits, dim=-1)
+
+
+# Relative L2 error of the kernel against the fp32 model and TritonExperts:
+# summation order only. (Without the SiLU-and-mul re-quantization it is
+# ~2e-2.)
+TOL = 5e-3
 
 
 def _rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -186,7 +194,7 @@ def _run(x, ids, wts, w, expert_map=None, out_dtype=torch.bfloat16, workspace=No
     return out
 
 
-def _deq(w):
+def _deq(w) -> tuple[torch.Tensor, torch.Tensor]:
     return _dequant(w[0], w[1]), _dequant(w[2], w[3])
 
 
@@ -197,24 +205,18 @@ def test_matches_fp32_reference(E, K, inter, top_k, M, dtype):
     x, ids, wts, w = _setup(E, K, inter, top_k, M)
     out = _run(x, ids, wts, w, out_dtype=dtype)
     assert out.dtype == dtype
-    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < 1e-2
+    assert _rel_err(out, _reference(x, ids, wts, *_deq(w), dtype)) < TOL
 
 
 @pytest.mark.parametrize("E,K,inter,top_k", SHAPES)
 @pytest.mark.parametrize("M", [1, RDNA4_FP8_DECODE_MAX_TOKENS])
-def test_close_to_triton_block_fp8(E, K, inter, top_k, M):
-    """Same weight tensors through the Triton block-FP8 path (bf16 input,
-    quantized inside)."""
+def test_matches_triton_block_fp8(E, K, inter, top_k, M):
+    """Same tensors through `TritonExperts`, the path the kernel replaces:
+    the same quantization points, so only summation order differs."""
     x, ids, wts, w = _setup(E, K, inter, top_k, M)
     out = _run(x, ids, wts, w)
-    quant_config = fp8_w8a8_moe_quant_config(
-        w1_scale=w[1], w2_scale=w[3], block_shape=[BLOCK, BLOCK]
-    )
-    ref = fused_experts(x, w[0], w[2], wts, ids, quant_config=quant_config)
-    assert _rel_err(out, ref) < 5e-2
-    # Not less accurate than Triton, which re-quantizes h to FP8.
-    exact = _reference(x, ids, wts, *_deq(w))
-    assert _rel_err(out, exact) <= _rel_err(ref, exact) + 1e-3
+    ref = _apply(_experts(TritonExperts, E, K, inter, top_k, w), x, w, ids, wts)
+    assert _rel_err(out, ref) < TOL
 
 
 def test_masked_slots_are_skipped():
@@ -225,7 +227,7 @@ def test_masked_slots_are_skipped():
     ids[3, 3] = E
     out = _run(x, ids, wts, w)
     assert torch.all(out[2] == 0)
-    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < 1e-2
+    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < TOL
 
 
 def test_repeated_expert_and_zero_input():
@@ -233,7 +235,7 @@ def test_repeated_expert_and_zero_input():
     x, ids, wts, w = _setup(E, K, inter, top_k, 2)
     ids[:] = 3
     out = _run(x, ids, wts, w)
-    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < 1e-2
+    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < TOL
     assert torch.all(_run(torch.zeros_like(x), ids, wts, w) == 0)
 
 
@@ -248,7 +250,7 @@ def test_top_k_up_to_16():
     E, K, inter, top_k = 32, 512, 256, 16
     x, ids, wts, w = _setup(E, K, inter, top_k, 2)
     out = _run(x, ids, wts, w)
-    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < 1e-2
+    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < TOL
 
 
 def test_int64_topk_ids():
@@ -268,7 +270,7 @@ def test_expert_map():
     sel = local.nonzero().flatten()
     out = _run(x, ids, wts, tuple(t[sel] for t in w), expert_map=expert_map)
     masked = torch.where(local[ids.long()], ids, torch.full_like(ids, -1))
-    assert _rel_err(out, _reference(x, masked, wts, *_deq(w))) < 1e-2
+    assert _rel_err(out, _reference(x, masked, wts, *_deq(w))) < TOL
 
 
 def test_workspace_too_small_is_rejected():
@@ -388,8 +390,8 @@ def test_apply_decodes_and_matches_triton(decode_calls, E, K, inter, top_k, M):
     )
     assert len(decode_calls) == 1
     ref = _apply(_experts(TritonExperts, E, K, inter, top_k, w), x, w, ids, wts)
-    assert _rel_err(out, ref) < 5e-2
-    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < 1e-2
+    assert _rel_err(out, ref) < TOL
+    assert _rel_err(out, _reference(x, ids, wts, *_deq(w))) < TOL
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -401,8 +403,8 @@ def test_apply_output_dtype(decode_calls, dtype):
         _experts(Rdna4Fp8BlockDecodeExperts, E, K, inter, top_k, w), x, w, ids, wts
     )
     assert out.dtype == dtype and len(decode_calls) == 1
-    ref = _reference(x, ids, wts, *_deq(w))
-    assert _rel_err(out, ref) < 1e-2
+    ref = _reference(x, ids, wts, *_deq(w), dtype)
+    assert _rel_err(out, ref) < TOL
 
 
 def test_apply_falls_back_to_triton_above_max_tokens(decode_calls):
@@ -469,7 +471,7 @@ def test_apply_expert_map(decode_calls):
         x, w_local, ids, wts, **kwargs,
     )  # fmt: skip
     assert len(decode_calls) == 1
-    assert _rel_err(out, ref) < 5e-2
+    assert _rel_err(out, ref) < TOL
 
 
 def test_apply_fused_shared_expert(decode_calls):
@@ -484,7 +486,7 @@ def test_apply_fused_shared_expert(decode_calls):
     )
     ref = _apply(_experts(TritonExperts, E, K, inter, top_k, w), x, w, ids, wts)
     assert len(decode_calls) == 1
-    assert _rel_err(out, ref) < 5e-2
+    assert _rel_err(out, ref) < TOL
 
 
 @pytest.mark.usefixtures("workspace_init")
@@ -511,7 +513,7 @@ def test_modular_kernel_end_to_end(decode_calls):
             x, w[0], w[2], wts, ids, MoEActivation.SILU, E, None, False
         )
     assert len(decode_calls) == 1
-    assert _rel_err(outs[Rdna4Fp8BlockDecodeExperts], outs[TritonExperts]) < 5e-2
+    assert _rel_err(outs[Rdna4Fp8BlockDecodeExperts], outs[TritonExperts]) < TOL
 
 
 # ------------------------------------------------------------- support checks
