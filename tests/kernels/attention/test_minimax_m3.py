@@ -1038,12 +1038,14 @@ def test_msa_indexer_impl_matches_triton(topk, index_dtype, monkeypatch):
     # MSA's return is vestigial; the attend reads its buffer directly.
     assert msa_decode is None and msa_prefill is None
     assert tri_decode is not None and tri_prefill is not None
+    msa_topk = msa_impl.topk_indices_buffer
+    triton_topk = triton_impl.topk_indices_buffer
+    assert msa_topk is not None and triton_topk is not None
     _assert_topk_indices_equal_unordered(
-        msa_impl.topk_indices_buffer[:num_tokens],
-        triton_impl.topk_indices_buffer[:num_tokens],
+        msa_topk[:num_tokens], triton_topk[:num_tokens]
     )
     # Triton's decode/prefill outputs are views into its persistent buffer.
-    buf_htk = triton_impl.topk_indices_buffer.transpose(0, 1)
+    buf_htk = triton_topk.transpose(0, 1)
     assert tri_decode.data_ptr() == buf_htk[:, :nd, :].data_ptr()
     assert tri_prefill.data_ptr() == buf_htk[:, nd:, :].data_ptr()
 
@@ -1813,8 +1815,10 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
             seq_lens[req] - decode_query_len, seq_lens[req], device=device
         )
         lengths[rows] = positions // BLOCK_SIZE + 1
+    topk = impl.topk_indices_buffer
+    assert topk is not None
     _assert_forced_tail_topk(
-        impl.topk_indices_buffer[:num_real].view(-1, TOPK),
+        topk[:num_real].view(-1, TOPK),
         scores.view(-1, max_blocks),
         lengths.repeat_interleave(num_idx_heads),
     )
