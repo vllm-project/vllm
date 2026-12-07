@@ -32,7 +32,7 @@ def zephyr_lora_files():
     """Download zephyr LoRA files once per test session."""
     from vllm.transformers_utils.repo_utils import hf_api
 
-    return hf_api().snapshot_download(repo_id="vllm-project/zephyr-7b-beta-lora")
+    return hf_api().snapshot_download(repo_id="vllm/zephyr-7b-beta-lora")
 
 
 @pytest.fixture(scope="module")
@@ -1083,13 +1083,10 @@ def test_chat_completion_request_accepts_model_specific_reasoning_effort():
         reasoning_effort="max",
     )
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert request.reasoning_effort == "max"
-    assert chat_params.chat_template_kwargs["reasoning_effort"] == "max"
+    assert chat_params.reasoning_effort == "max"
 
 
 def test_chat_completion_request_rejects_unknown_reasoning_effort():
