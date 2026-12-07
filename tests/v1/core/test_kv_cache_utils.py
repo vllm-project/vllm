@@ -57,7 +57,7 @@ from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
-    _pool_bytes_per_block,
+    _pool_bytes_per_slab,
     get_kv_cache_groups,
 )
 from vllm.v1.core.kv_cache_utils import (
@@ -284,12 +284,12 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     )
     config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
     config.attention_config.hisparse_config = HiSparseConfig()
+    config.cache_config.kv_cache_layout = "BLHNC"
     config.model_config.hf_text_config.index_topk = 128
 
-    groups = get_hisparse_kv_cache_groups(
+    groups = get_kv_cache_groups(
         config, {name: full_layer(spec) for name, spec in specs.items()}
     )
-    assert groups is not None
     hot_groups = [g for g in groups if issubclass(g.manager_cls, HiSparseHotManager)]
     assert len(hot_groups) == 1
     assert len(hot_groups[0].layer_names) == 2
@@ -298,15 +298,17 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
-    assert (indexer_group.block_size, indexer_group.blocks_per_slab) == (64, 32)
+    assert indexer_group.block_size == 64
+    assert indexer_group.blocks_per_slab == 32
 
 
 @pytest.mark.parametrize(
-    ("kv_cache_layout", "blocks_per_slab"), [(None, 64), ("BLHNC", 36)]
+    ("kv_cache_layout", "blocks_per_slab"), [(None, 1), ("BLHNC", 64)]
 )
-def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, blocks_per_slab):
-    """A block-outer pool block is whole hot rows, and indexer kernel pages
-    spread out to divide it when growing it to whole pages costs more."""
+def test_hisparse_indexer_pages_divide_pool_block(
+    kv_cache_layout, blocks_per_slab, monkeypatch
+):
+    """Device groups share one aligned slab after layout resolution."""
     mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
     specs: dict[str, KVCacheSpec] = {
         "model.layers.0.self_attn": MLAAttentionSpec(
@@ -330,10 +332,9 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, blocks_per_sl
     config.cache_config.kv_cache_layout = kv_cache_layout
     config.model_config.hf_text_config.index_topk = 128
 
-    groups = get_hisparse_kv_cache_groups(
+    groups = get_kv_cache_groups(
         config, {name: full_layer(spec) for name, spec in specs.items()}
     )
-    assert groups is not None
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
@@ -342,7 +343,35 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, blocks_per_sl
         blocks_per_slab,
     )
     if kv_cache_layout is not None:
-        assert _pool_bytes_per_block(config, groups) == 1_049_472
+        monkeypatch.setattr(
+            current_platform,
+            "get_hisparse_backend_cls",
+            lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+        )
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 1 / 64},
+        )
+        cache = kv_cache_planning.get_kv_cache_config_from_groups(config, groups, 7)
+        slab_bytes = _pool_bytes_per_slab(config, groups)
+        assert slab_bytes == 1_050_624
+        assert all(
+            t.size == 7 * slab_bytes
+            for t in cache.kv_cache_tensors
+            if not t.host_resident
+        )
+        host = next(t for t in cache.kv_cache_tensors if t.host_resident)
+        assert host.blocks_per_slab == 1
+        indexer = next(
+            t for t in cache.kv_cache_tensors if t.layers == indexer_group.layer_names
+        )
+        assert indexer.block_stride == slab_bytes // blocks_per_slab
+        assert indexer.block_stride % 16 == 0
+        hot = next(
+            t for t in cache.kv_cache_tensors if t.layers[0].endswith(".hisparse_hot")
+        )
+        assert hot.block_stride % (576 * 2) == 0
 
 
 def test_hisparse_rejects_deepseek_v4():

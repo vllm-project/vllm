@@ -936,11 +936,11 @@ class KVCacheManager:
         """Drain pending copies and return their retained endpoints."""
         copies: list[KVCacheBlockCopy] = []
         retained_blocks: list[KVCacheBlock] = []
-        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+        for mgr in self.coordinator.single_type_managers:
             for source_block, cow_block in mgr.take_pending_cow_copies():
                 copies.append(
                     KVCacheBlockCopy(
-                        source_block.block_id, cow_block.block_id, group_id
+                        source_block.block_id, cow_block.block_id, mgr.kv_cache_group_id
                     )
                 )
                 retained_blocks += (source_block, cow_block)

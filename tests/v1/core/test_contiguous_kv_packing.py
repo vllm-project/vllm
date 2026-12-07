@@ -24,8 +24,8 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
-    _get_kv_cache_bytes_per_block,
-    _pool_bytes_per_block,
+    _get_kv_cache_bytes_per_slab,
+    _pool_bytes_per_slab,
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
@@ -100,7 +100,7 @@ def test_packed_alignment_preserves_hot_rows_and_generic_stride():
         new_kv_cache_group(["hot"], hot_layer),
     ]
     alignment = lcm(1152, hot.page_size_bytes // hot.block_size)
-    stride = _pool_bytes_per_block(_mock_vllm_config("BLHNC"), groups)
+    stride = _pool_bytes_per_slab(_mock_vllm_config("BLHNC"), groups)
     assert stride == 2 * alignment
     layout = KVCacheLayout.BLHNC
     tensors = _build_hisparse_kv_cache_tensors(groups, 3, 3 * stride, layout, stride)
@@ -424,7 +424,7 @@ class TestCSALinearGrouping:
     def test_every_group_fits_one_packed_block(self):
         config = _shared_layout_config()
         groups = get_kv_cache_groups(config, _make_csa_linear_specs())
-        bytes_per_block = _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC)
+        bytes_per_block = _get_kv_cache_bytes_per_slab(groups, KVCacheLayout.BLHNC)
 
         pages = _pages(groups)
         for group in groups:
@@ -542,7 +542,7 @@ class TestCSALinearGrouping:
 class TestDensePacking:
     def test_bytes_per_block_is_largest_group(self):
         groups, g1, g2 = _mixed_page_groups()
-        assert _get_kv_cache_bytes_per_block(
+        assert _get_kv_cache_bytes_per_slab(
             groups, KVCacheLayout.BLHNC
         ) == _expected_bytes_per_block(groups)
 
@@ -650,7 +650,7 @@ class TestDensePacking:
         assert {t.size for t in config.kv_cache_tensors} == {
             _expected_bytes_per_block(groups) * NUM_BLOCKS
         }
-        assert _pool_bytes_per_block(
+        assert _pool_bytes_per_slab(
             _mock_vllm_config(layout), groups
         ) == _expected_bytes_per_block(groups)
 

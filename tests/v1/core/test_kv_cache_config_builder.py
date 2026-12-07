@@ -224,8 +224,8 @@ class TestBytesPerBlockProbe:
         from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
         from vllm.v1.core.kv_cache_planning import (
             DefaultKVCacheConfigBuilder,
-            _pool_bytes_per_block,
-            _pool_bytes_per_block_from_builder,
+            _pool_bytes_per_slab,
+            _pool_bytes_per_slab_from_builder,
         )
 
         spec = AttentionSpec(
@@ -238,14 +238,14 @@ class TestBytesPerBlockProbe:
         resolve_kv_cache_layout(vc, [["BLHNC"]], [full_layer(spec)])
         groups = [new_kv_cache_group([name], spec) for name in "ab"]
 
-        pure_c = _pool_bytes_per_block(vc, groups)
+        pure_c = _pool_bytes_per_slab(vc, groups)
         vc.cache_config.num_gpu_blocks_override = 500
         builder = DefaultKVCacheConfigBuilder()
         assert (
             builder.get_kv_cache_config_from_groups(vc, groups, num_blocks=1).num_blocks
             == 1
         )
-        probed_c = _pool_bytes_per_block_from_builder(builder, vc, groups)
+        probed_c = _pool_bytes_per_slab_from_builder(builder, vc, groups)
         assert probed_c == pure_c
         assert vc.cache_config.num_gpu_blocks_override == 500
 
@@ -255,7 +255,7 @@ class TestBytesPerBlockProbe:
     ):
         """A placement with one allocation per group cannot be sized from one
         backing; the builder must declare its per-block bytes."""
-        from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+        from vllm.v1.core.kv_cache_planning import _pool_bytes_per_slab_from_builder
         from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
         class PerGroupAllocationBuilder(DefaultKVCacheConfigBuilder):
@@ -279,7 +279,7 @@ class TestBytesPerBlockProbe:
         groups = [new_kv_cache_group([name], new_kv_cache_spec()) for name in "ab"]
         builder = PerGroupAllocationBuilder()
         if declares_pool_bytes:
-            assert _pool_bytes_per_block_from_builder(builder, vc, groups) == 96
+            assert _pool_bytes_per_slab_from_builder(builder, vc, groups) == 96
         else:
             with pytest.raises(ValueError, match="_get_pool_bytes_per_block"):
-                _pool_bytes_per_block_from_builder(builder, vc, groups)
+                _pool_bytes_per_slab_from_builder(builder, vc, groups)

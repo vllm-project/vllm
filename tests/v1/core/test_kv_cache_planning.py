@@ -1470,7 +1470,7 @@ def test_packed_groups_glm5_like_hybrid():
     slabs = {
         t.block_stride * t.blocks_per_slab for t in kv_cache_config.kv_cache_tensors
     }
-    assert slabs == {kv_cache_planning._pool_bytes_per_block(vllm_config, groups)}
+    assert slabs == {kv_cache_planning._pool_bytes_per_slab(vllm_config, groups)}
     assert attn[0].blocks_per_slab == 3
     # Blocks sit a whole number of 32-row MLA pages and 64-state indexer pages
     # apart so both caches can be re-paged for their kernels.

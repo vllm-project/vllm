@@ -147,24 +147,24 @@ def can_share_block_table(layer_configs: dict[str, KVCacheLayerConfig]) -> bool:
     )
 
 
-def _pool_bytes_per_block(
+def _pool_bytes_per_slab(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
 ) -> int:
-    """Bytes consumed by one block in the worker's shared device KV cache pool."""
-    return _get_kv_cache_bytes_per_block(
+    """Bytes consumed by one slab in the worker's shared device KV cache pool."""
+    return _get_kv_cache_bytes_per_slab(
         [group for group in kv_cache_groups if not group.host_resident],
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
     )
 
 
-def _pool_bytes_per_block_from_builder(
+def _pool_bytes_per_slab_from_builder(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
 ) -> int:
-    """Bytes consumed by one block in the worker's device KV cache pool.
+    """Bytes consumed by one slab in the worker's device KV cache pool.
 
-    Core places one block with the builder and reads the size of its single
+    Core places one slab with the builder and reads the size of its single
     device backing. A placement with several device allocations declares the
     value through `KVCacheConfigBuilder._get_pool_bytes_per_block`. HiSparse
     keeps the pure computation, since probing its placement would check the host
@@ -173,7 +173,7 @@ def _pool_bytes_per_block_from_builder(
     if not kv_cache_groups:
         return 0
     if vllm_config.attention_config.hisparse_config is not None:
-        return _pool_bytes_per_block(vllm_config, kv_cache_groups)
+        return _pool_bytes_per_slab(vllm_config, kv_cache_groups)
     pool_bytes = builder._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
     if pool_bytes is not None:
         return pool_bytes
@@ -201,28 +201,16 @@ def _get_layer_block_stride(spec: KVCacheSpec) -> int:
 def _get_region_widths(
     kv_cache_groups: list[KVCacheGroup], layout: KVCacheLayout
 ) -> list[int]:
-    """Bytes of each region of a slab.
-
-    A block-outermost slab is one region holding whole blocks. A layer-outermost
-    slab has a region per layer, holding that layer's blocks. Every group fills
-    the regions from the first one, `blocks_per_slab` blocks side by side in
-    each. So a region is as wide as the widest blocks a group puts in it, and
-    the regions that the layers of one spec take have one width.
-    """
-    # (first region, end region, bytes, block stride alignment) of each spec.
+    """Return the padded bytes per slab for each region. Their sum is the slab size."""
     spans = []
     for group in kv_cache_groups:
-        specs = group.kv_cache_specs.values()
-        runs = (
-            [
-                (
-                    1,
-                    group.page_size_bytes,
-                    math.lcm(*(spec.get_block_stride_alignment() for spec in specs)),
-                )
-            ]
-            if layout.is_block_outermost
-            else [
+        if layout.is_block_outermost:
+            specs = group.kv_cache_specs.values()
+            alignment = math.lcm(*(spec.get_block_stride_alignment() for spec in specs))
+            runs = [(1, group.page_size_bytes, alignment)]
+        else:
+            # Layers of the same spec use the same padded width.
+            runs = [
                 (
                     len(layer_names),
                     _get_layer_block_stride(spec),
@@ -230,21 +218,15 @@ def _get_region_widths(
                 )
                 for spec, layer_names in _group_layers_by_spec(group).items()
             ]
-        )
+
         start = 0
+        k = group.blocks_per_slab
         for num_regions, block_bytes, alignment in runs:
-            spans.append(
-                (
-                    start,
-                    start + num_regions,
-                    group.blocks_per_slab * block_bytes,
-                    # A padded block stays as aligned as its bytes, up to the 16
-                    # that TMA loads need.
-                    group.blocks_per_slab
-                    * math.lcm(alignment, math.gcd(block_bytes, 16)),
-                )
-            )
-            start += num_regions
+            end = start + num_regions
+            # Preserve the block's alignment up to the 16 bytes needed by TMA loads.
+            slab_alignment = k * math.lcm(alignment, math.gcd(block_bytes, 16))
+            spans.append((start, end, k * block_bytes, slab_alignment))
+            start = end
 
     widths: list[int] = []
     end, width, alignment = 0, 0, 1
@@ -261,7 +243,7 @@ def _get_region_widths(
 # A slab holds at most this many blocks of the group with the largest block.
 _MAX_SLAB_BLOCKS = 4
 # Layers that could share a block table are split into at most this many groups.
-_MAX_GROUPS_PER_BLOCK_TABLE = 8
+_MAX_GROUPS_PER_BUCKET = 8
 
 
 def _assign_slabs(
@@ -303,7 +285,7 @@ def _assign_slabs(
 
     def cost(width: int) -> tuple[Fraction, int]:
         groups = assign(width)
-        slab_bytes = _get_kv_cache_bytes_per_block(groups, layout)
+        slab_bytes = _get_kv_cache_bytes_per_slab(groups, layout)
         slabs = sum(
             (Fraction(n, group.blocks_per_slab) for n, group in zip(held, groups)),
             Fraction(),
@@ -321,7 +303,7 @@ def _assign_slabs(
     return cost(width)[0], assign(width)
 
 
-def _get_kv_cache_bytes_per_block(
+def _get_kv_cache_bytes_per_slab(
     kv_cache_groups: list[KVCacheGroup], layout: KVCacheLayout
 ) -> int:
     """Return the bytes of one slab, the unit every group allocates in."""
@@ -376,8 +358,7 @@ def get_kv_cache_config_from_groups(
     kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
 ) -> KVCacheConfig:
-    """Materialize KV cache tensors for `kv_cache_groups` and exactly
-    `num_blocks` blocks."""
+    """Materialize KV cache tensors for a device pool of `num_blocks` slabs."""
     if len(kv_cache_groups) == 0:
         # Attention free models do not have KV cache.
         # Return num_blocks=1 as BlockPool always needs a null_block.
@@ -575,7 +556,11 @@ def get_kv_cache_groups(
         return []
 
     if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
-        return hisparse_groups
+        source, *device_groups = hisparse_groups
+        if vllm_config.cache_config.kv_cache_layout is None:
+            return hisparse_groups
+        _, device_groups = _assign_slabs(vllm_config, device_groups)
+        return [source, *device_groups]
 
     if can_share_block_table(layer_configs):
         # All layers need the same number of token slots (e.g., all layers are
@@ -608,12 +593,12 @@ def get_kv_cache_groups(
         sizes |= {
             cdiv(len(bucket), num_groups)
             for bucket in buckets
-            for num_groups in range(1, _MAX_GROUPS_PER_BLOCK_TABLE + 1)
+            for num_groups in range(1, _MAX_GROUPS_PER_BUCKET + 1)
         }
     candidates = []
     for size in sorted(sizes, reverse=True):
         num_groups = [cdiv(len(bucket), size) for bucket in buckets]
-        if max(num_groups) > _MAX_GROUPS_PER_BLOCK_TABLE:
+        if max(num_groups) > _MAX_GROUPS_PER_BUCKET:
             continue
         candidates.append(
             _assign_slabs(
@@ -689,14 +674,13 @@ def _max_memory_usage_bytes_from_groups(
     model has 8 full attention layers and 9 sliding window layers, they will
     be padded to 9 full + 9 sliding window for uniform group sizes.
 
-    Each group independently claims blocks from the shared pool, so a request consumes
-    the sum of the per-group block counts, i.e. `bytes_per_block * total_blocks`.
+    Round each group's block demand up to whole slabs before summing its bytes.
     """
     kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
     if not kv_cache_groups:
         return 0
 
-    bytes_per_block = _pool_bytes_per_block_from_builder(
+    bytes_per_slab = _pool_bytes_per_slab_from_builder(
         builder, vllm_config, kv_cache_groups
     )
     total_slabs = sum(
@@ -704,7 +688,7 @@ def _max_memory_usage_bytes_from_groups(
         for group in kv_cache_groups
     )
 
-    return bytes_per_block * total_slabs
+    return bytes_per_slab * total_slabs
 
 
 def _estimate_max_model_len_from_groups(
@@ -726,7 +710,7 @@ def _estimate_max_model_len_from_groups(
         vllm_config.model_config.max_model_len = model_len
         if hisparse_enabled:
             try:
-                num_blocks = available_memory // _pool_bytes_per_block_from_builder(
+                num_blocks = available_memory // _pool_bytes_per_slab_from_builder(
                     builder, vllm_config, kv_cache_groups
                 )
                 builder.get_kv_cache_config_from_groups(
@@ -941,7 +925,7 @@ def get_pipeline_stages(
     builder = get_kv_cache_config_builder(vllm_config)
     return tuple(
         KVCacheStage(
-            bytes_per_block=_pool_bytes_per_block_from_builder(
+            bytes_per_block=_pool_bytes_per_slab_from_builder(
                 builder, vllm_config, config.kv_cache_groups
             )
         )
@@ -1009,15 +993,15 @@ def get_kv_cache_configs(
             if not groups:
                 adjusted_memory.append(avail_mem)
                 continue
-            bytes_per_block = _pool_bytes_per_block_from_builder(
+            bytes_per_slab = _pool_bytes_per_slab_from_builder(
                 builder, vllm_config, groups
             )
             logger.info(
                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
-                avail_mem // bytes_per_block,
+                avail_mem // bytes_per_slab,
                 override,
             )
-            adjusted_memory.append(override * bytes_per_block)
+            adjusted_memory.append(override * bytes_per_slab)
         available_memory = adjusted_memory
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
@@ -1025,7 +1009,7 @@ def get_kv_cache_configs(
     # still uses the full memory.
     check_memory = [
         (
-            avail_mem - _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+            avail_mem - _pool_bytes_per_slab_from_builder(builder, vllm_config, groups)
             if groups
             else avail_mem
         )
@@ -1050,11 +1034,11 @@ def get_kv_cache_configs(
         assert sum(len(group.layer_names) for group in projected_groups) == len(
             layer_configs_one_worker
         ), "Some layers are not assigned to any group."
-        bytes_per_block = _pool_bytes_per_block_from_builder(
+        bytes_per_slab = _pool_bytes_per_slab_from_builder(
             builder, vllm_config, projected_groups
         )
         num_blocks = (
-            available_memory_one_worker // bytes_per_block if projected_groups else 1
+            available_memory_one_worker // bytes_per_slab if projected_groups else 1
         )
         kv_cache_configs.append(
             builder.get_kv_cache_config_from_groups(
@@ -1250,7 +1234,7 @@ def shrink_kv_cache_configs(
                 vllm_config,
                 groups,
                 (num_blocks - 1)
-                * _pool_bytes_per_block_from_builder(builder, vllm_config, groups),
+                * _pool_bytes_per_slab_from_builder(builder, vllm_config, groups),
                 after_warmup=True,
             )
         kv_cache_config.num_blocks = num_blocks
@@ -1284,7 +1268,7 @@ def finalize_extensible_kv_cache(
         groups_per_worker = [config.kv_cache_groups for config in kv_cache_configs]
         available_memory = [
             (num_blocks - 1)
-            * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+            * _pool_bytes_per_slab_from_builder(builder, vllm_config, groups)
             if groups
             else 0
             for groups in groups_per_worker

@@ -895,8 +895,7 @@ class KVCacheStage:
     """The KV cache of one pipeline stage."""
 
     bytes_per_block: int
-    """Bytes one block takes in the device KV cache of each worker of the
-    stage: the size the engine core plans that worker's `num_blocks` with."""
+    """Device bytes per slab on a worker of this stage."""
 
 
 @dataclass
@@ -904,7 +903,7 @@ class KVCacheConfig:
     """The KV cache configuration of a model."""
 
     num_blocks: int
-    """The number of KV cache blocks"""
+    """Number of device slabs. Each group has `num_blocks * blocks_per_slab` blocks."""
     kv_cache_tensors: list[KVCacheTensor]
     """How should model runner initialize the KV cache tensors for each layer"""
     kv_cache_groups: list[KVCacheGroup]
