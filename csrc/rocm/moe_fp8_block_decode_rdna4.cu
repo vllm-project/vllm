@@ -290,6 +290,10 @@ __global__ void __launch_bounds__(kMaxTopK* kWave)
 #endif
 }
 
+// `ki` is chunks-per-lane. Lane group 32 supports {1,2,3,4,6,8}; lane
+// groups 16 and 8 support {1,3,5} (mirrors `_CHUNKS_PER_LANE_GROUP` in
+// rdna4_fp8_moe.py). The two sets only share {1,3}, so the LPR == 32 arms
+// below must not accept 5 and the others must not accept 2/4/6/8.
 template <int LPR, typename F>
 bool dispatch_ki(int64_t ki, F&& f) {
   using L = std::integral_constant<int, LPR>;
@@ -298,20 +302,38 @@ bool dispatch_ki(int64_t ki, F&& f) {
       f(L{}, std::integral_constant<int, 1>{});
       return true;
     case 2:
-      f(L{}, std::integral_constant<int, 2>{});
-      return true;
+      if constexpr (LPR == 32) {
+        f(L{}, std::integral_constant<int, 2>{});
+        return true;
+      }
+      return false;
     case 3:
       f(L{}, std::integral_constant<int, 3>{});
       return true;
     case 4:
-      f(L{}, std::integral_constant<int, 4>{});
-      return true;
+      if constexpr (LPR == 32) {
+        f(L{}, std::integral_constant<int, 4>{});
+        return true;
+      }
+      return false;
+    case 5:
+      if constexpr (LPR != 32) {
+        f(L{}, std::integral_constant<int, 5>{});
+        return true;
+      }
+      return false;
     case 6:
-      f(L{}, std::integral_constant<int, 6>{});
-      return true;
+      if constexpr (LPR == 32) {
+        f(L{}, std::integral_constant<int, 6>{});
+        return true;
+      }
+      return false;
     case 8:
-      f(L{}, std::integral_constant<int, 8>{});
-      return true;
+      if constexpr (LPR == 32) {
+        f(L{}, std::integral_constant<int, 8>{});
+        return true;
+      }
+      return false;
     default:
       return false;
   }
