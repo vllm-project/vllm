@@ -47,12 +47,17 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
+)
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    cutlass_fp8_supported,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -365,6 +370,60 @@ def test_modelopt_mixed_precision_dispatches_every_linear_algo(algo):
     )
 
     assert isinstance(method, ModelOptLinearMethod), (algo, type(method).__name__)
+
+
+@pytest.mark.skipif(
+    current_platform.is_rocm() or not cutlass_fp8_supported(),
+    reason="Requires CUDA with CUTLASS FP8 support",
+)
+def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config):
+    """FP8_PER_CHANNEL_PER_TOKEN uses kFp8StaticChannelSym end-to-end across
+    resolve, SCHEME_FOR, pre-processed CUTLASS support, and weight-dims setup.
+    """
+    from vllm.config import KernelConfig
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.kernels.linear.scaled_mm import (
+        CutlassFP8ScaledMMLinearKernel,
+    )
+    from vllm.model_executor.layers.quantization import modelopt as m
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticTokenSym,
+    )
+    from vllm.model_executor.utils import weights_already_processed
+
+    cfg = ModelOptFp8Config(
+        quant_method="FP8_PER_CHANNEL_PER_TOKEN",
+        is_checkpoint_fp8_serialized=True,
+        kv_cache_quant_method=None,
+        exclude_modules=[],
+    )
+    spec, ctx, fmt = m.resolve(
+        "FP8_PER_CHANNEL_PER_TOKEN", cfg, "model.layers.0.mlp.down_proj"
+    )
+    assert spec == QuantSpec(
+        weight=kFp8StaticChannelSym, activation=kFp8DynamicTokenSym
+    )
+    assert fmt is None
+    assert m.KFp8StaticChannel.key == kFp8StaticChannelSym
+    assert isinstance(m.SCHEME_FOR[kFp8StaticChannelSym], m.KFp8StaticChannel)
+    assert kFp8StaticTokenSym not in m.SCHEME_FOR
+
+    default_vllm_config.kernel_config = KernelConfig(linear_backend="cutlass")
+    method = ModelOptLinearMethod(spec, ctx, fmt)
+    layer = torch.nn.Module()
+    method.kernel = m.select_linear_kernel(
+        spec,
+        layer,
+        m.RuntimeDtypes(torch.bfloat16, torch.bfloat16),
+        weight_shape=(64, 32),
+        ctx=ctx,
+    )
+
+    assert isinstance(method.kernel, CutlassFP8ScaledMMLinearKernel)
+    assert method.supports_pre_processed_weights is True
+    with weights_already_processed():
+        method.process_weights_after_loading(layer)
+    assert layer.processed_weight_dims == (0, 1)
 
 
 @pytest.mark.parametrize("algo", ["FP8_PB_WO", "FP8_BLOCK_SCALES"])
@@ -1216,12 +1275,12 @@ def test_modelopt_mixed_dspark_checkpoint(tmp_path, monkeypatch, vllm_runner):
     def check_draft(worker):
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
             kFp8DynamicTokenSym,
-            kFp8StaticTokenSym,
+            kFp8StaticChannelSym,
         )
 
         model = worker.get_draft_model().model
         for layer, weight_key, activation_key in (
-            (model.fc, kFp8StaticTokenSym, kFp8DynamicTokenSym),
+            (model.fc, kFp8StaticChannelSym, kFp8DynamicTokenSym),
             (model.markov_head.markov_w2, kFp8StaticTensorSym, kFp8StaticTensorSym),
             (model.layers[0].mlp.down_proj, kFp8StaticTensorSym, kFp8StaticTensorSym),
         ):
@@ -1281,7 +1340,7 @@ def test_modelopt_mixed_dspark_checkpoint(tmp_path, monkeypatch, vllm_runner):
 )
 def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_init):
     """Test ModelOpt FP8_PER_CHANNEL_PER_TOKEN checkpoint setup."""
-    model_id = "vllm-project/qwen2.5-0.5b-modelopt-fp8-pc-pt"
+    model_id = "vllm/qwen2.5-0.5b-modelopt-fp8-pc-pt"
     model_path = _snapshot_download_or_skip(model_id)
 
     model, vllm_config = load_model_without_vllm_runner(
@@ -1308,9 +1367,10 @@ def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_i
 
     # Per-channel scales; activations are dynamically scaled per token.
     for projection in (qkv_proj, o_proj, gate_up_proj, down_proj):
+        assert projection.quant_method.spec.weight == kFp8StaticChannelSym
         assert hasattr(projection, "weight_scale")
         assert projection.weight_scale.dtype == torch.float32
-        assert projection.weight_scale.dim() == 1
+        assert projection.weight_scale.numel() == projection.output_size_per_partition
         assert not hasattr(projection, "input_scale")
 
     monkeypatch.setattr(Attention, "forward", lambda _, q, k, v: q.contiguous())
@@ -1331,7 +1391,7 @@ def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_i
 )
 def test_modelopt_fp8_pb_wo_checkpoint_setup(monkeypatch, dist_init, workspace_init):
     """Test ModelOpt FP8_PB_WO checkpoint setup."""
-    model_id = "vllm-project/qwen2.5-0.5b-modelopt-fp8-pb-wo"
+    model_id = "vllm/qwen2.5-0.5b-modelopt-fp8-pb-wo"
     model_path = _snapshot_download_or_skip(model_id)
 
     model, vllm_config = load_model_without_vllm_runner(
@@ -2110,6 +2170,17 @@ def _nvfp4_config_with_fused_layers(exclude_modules: list[str]) -> ModelOptNvFp4
         (["*qkv_proj", "*gate_up_proj"], True),
         (["layers.0"], True),
         (["lm_head"], False),
+        # Every shard excluded, but in different ways or by legacy substrings.
+        (
+            ["model.layers.0.self_attn.q_proj", "*.k_proj", "*.v_proj"]
+            + ["model.layers.0.mlp.gate_proj", "*.up_proj"],
+            True,
+        ),
+        (
+            [f"self_attn.{shard}" for shard in ALL_SHARDS[:3]]
+            + [f"mlp.{shard}" for shard in ALL_SHARDS[3:]],
+            True,
+        ),
     ],
 )
 def test_modelopt_exclusions_of_non_mamba_fused_layers(exclude_modules, excluded):
@@ -2125,3 +2196,32 @@ def test_modelopt_exact_partial_fused_layer_exclusion_still_raises():
     config = _nvfp4_config_with_fused_layers(["model.layers.0.self_attn.q_proj"])
     with pytest.raises(ValueError, match="some but not all shards"):
         config.is_layer_excluded(QKV)
+
+
+def test_modelopt_mixed_precision_mamba2_group_of_excluded_and_absent_slices():
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba2_in_proj_groups
+
+    # Layer 0 quantizes z and x. Layer 1 excludes z, leaves x out of
+    # quantized_layers and quantizes B, C and dt. Both layers run z and x as
+    # z_x_proj, which layer 0's mixer registers in packed_modules_mapping.
+    nvfp4 = {"quant_algo": "NVFP4"}
+    config = _mixed_precision_config(
+        {
+            "model.layers.0.mixer.z_proj": nvfp4,
+            "model.layers.0.mixer.x_proj": nvfp4,
+            **{f"model.layers.1.mixer.{s}_proj": nvfp4 for s in ("B", "C", "dt")},
+        }
+    )
+    config.exclude_modules = ["model.layers.1.mixer.z_proj"]
+    for layer in (0, 1):
+        groups = mamba2_in_proj_groups(config, f"model.layers.{layer}.mixer")
+        assert groups == [("z", "x"), ("B", "C", "dt")]
+    config.packed_modules_mapping = {"z_x_proj": ["z_proj", "x_proj"]}
+
+    linear = MagicMock(spec=LinearBase)
+    method = config.get_quant_method(linear, "model.layers.0.mixer.z_x_proj")
+    assert isinstance(method, ModelOptLinearMethod)
+    assert method.spec.weight is kNvfp4Static
+    method = config.get_quant_method(linear, "model.layers.1.mixer.z_x_proj")
+    assert isinstance(method, UnquantizedLinearMethod)

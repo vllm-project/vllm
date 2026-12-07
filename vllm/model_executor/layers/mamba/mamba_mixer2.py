@@ -32,8 +32,8 @@ from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointEx
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    create_conv_temporal_state_spec,
     is_conv_state_dim_first,
-    mamba_state_alignment,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
@@ -77,6 +77,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import MambaSpec
 
 logger = init_logger(__name__)
 
@@ -661,7 +662,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.mamba_config = vllm_config.mamba_config
         self.use_flashinfer_replayssm = vllm_config.use_flashinfer_replayssm
         self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
-        self.state_alignment = mamba_state_alignment(vllm_config)
         self.use_flashinfer_prefill = (
             self.mamba_config.prefill_backend == MambaBackendEnum.FLASHINFER
         )
@@ -682,15 +682,14 @@ class MambaMixer2(MambaBase, PluggableLayer):
             raise ValueError(
                 "--use-replayssm requires tensor-parallel heads to divide evenly"
             )
-        # ReplaySSM appends x/dt/B rings to (conv_state, ssm_state).
-        _n_state = 5 if self.use_replayssm else 2
+        # ReplaySSM appends the x/B/dt rings and the int32 ring trackers
+        # (ring_start, num_committed) to (conv_state, ssm_state).
+        _n_state = 6 if self.use_replayssm else 2
         self.kv_cache = tuple(torch.tensor([]) for _ in range(_n_state))
-        self._replayssm_ring_start = torch.empty(0, dtype=torch.int32)
-        self._replayssm_prev_num_accepted = torch.empty(0, dtype=torch.int32)
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
         # Stochastic-rounding seed slot, bound by
-        # initialize_replayssm_ring_trackers(); the first layer also
+        # assign_replayssm_decode_planners(); the first layer also
         # holds the whole buffer and refreshes it once per step.
         self._replayssm_rand_seed: torch.Tensor | None = None
         self._replayssm_rand_seeds: torch.Tensor | None = None
@@ -745,8 +744,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 prefix=f"{prefix}.{name}",
             )
         else:
-            # The quant config resolves the group through its slices, unless it
-            # gives the group's own name the slices' format (a fused checkpoint).
+            # When the config gives the group's name a different format from its
+            # slices, register the group so the config resolves it through them;
+            # a fused checkpoint's own in_proj entry still resolves by name.
             if quant_config is not None and quant_config.get_linear_format(
                 f"{prefix}.{name}"
             ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):
@@ -1027,7 +1027,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
             ssm_state = self.kv_cache[1]
             if self.use_replayssm:
-                x_cache, dt_cache, B_cache = self.kv_cache[2:5]
+                x_cache, B_cache, dt_cache = self.kv_cache[2:5]
                 ring_start = self._replayssm_ring_start
                 if self.use_replayssm_trackers:
                     prev_num_accepted = self._replayssm_prev_num_accepted
@@ -1410,7 +1410,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     is_blackwell=self.is_blackwell,
                 )
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         # The block-boundary state can be exported from inside one forward
         # pass, so the scheduler need not split the prefill; every reader
         # acts on this only with prefix caching. The metadata builder puts a chunk
@@ -1454,6 +1454,17 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 num_speculative_tokens=self.num_spec,
             )
         return base_shape
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if len(spec.shapes) != 2:
+            return spec
+        # The conv state is `x | B | C`, with `x` as long as the
+        # `[heads, head_dim, state]` temporal state's heads.
+        conv, temporal = spec.shapes
+        x = temporal[0] * temporal[1]
+        groups = (conv[0 if is_conv_state_dim_first() else 1] - x) // 2
+        return create_conv_temporal_state_spec(spec, {"x": x, "B": groups, "C": groups})
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:

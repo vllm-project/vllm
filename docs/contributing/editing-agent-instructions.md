@@ -14,7 +14,7 @@ Before writing a new rule, ask whether it is actually needed:
 
 - **Agents already do it.** Test with a prompt first. If the agent behaves correctly without the rule, don't add it.
 - **One-off incident.** Prefer a code-level fix (lint rule, CI check, test assertion) over a new doc rule.
-- **Hardcoded paths.** File paths change; use "search for X" patterns instead.
+- **Hardcoded paths.** File paths change; use "search for X" patterns instead. The core file list in `AGENTS.md` is the exception: its entries are links, so the pre-commit check fails when one moves.
 - **Upstream docs.** Don't reproduce pytest, ruff, or other tool docs — link to them.
 - **Contradicts an existing rule.** Search all linked guides before adding. If two rules conflict, consolidate into one.
 - **Already covered elsewhere.** Search `AGENTS.md` and every linked guide for overlapping guidance.
@@ -27,13 +27,14 @@ The goal is a lean `AGENTS.md` plus rich domain guides that teach agents what th
 
 | Scope | File |
 | ----- | ---- |
-| Project-wide invariants (contribution policy, env setup, test/lint commands, commit conventions) | `AGENTS.md` |
+| Design principles, core files, contribution policy | `AGENTS.md` |
+| Project-wide mechanics (env setup, test/lint commands, commit and PR conventions) | [`agent-workflow.md`](agent-workflow.md) |
 | Area-specific knowledge (model patterns, format details, deprecation timelines) | Domain guide |
 
 **Rules of thumb:**
 
 - If it only matters for one area, put it in a domain guide.
-- If it matters for all areas, consider `AGENTS.md` — but first verify agents don't already do it.
+- If it matters for all areas, consider `AGENTS.md` — but first verify agents don't already do it. Keep `AGENTS.md` focused on design principles; mechanics go in `agent-workflow.md`.
 - Create a new domain guide when you have 5 or more non-obvious instructions sharing a coherent scope.
 
 ## What Makes a Good Domain Guide
@@ -43,6 +44,10 @@ conventions that differ from standard patterns, correct approaches that require
 cross-file context, and fixes for repeated mistakes.
 Each entry should be short, specific, and actionable — e.g., which files to
 touch, what order to change them in, and which tests to run.
+
+## CLAUDE.md Stubs
+
+Every `AGENTS.md` needs a sibling `CLAUDE.md` containing only `@AGENTS.md`. Claude Code skips `AGENTS.md` files when a contributor has their own `CLAUDE.md` or `CLAUDE.local.md` at or above the working directory, but always loads `CLAUDE.md` files and their imports. Put all content in `AGENTS.md`; pre-commit creates a missing stub for you to `git add`.
 
 ## Skills
 
