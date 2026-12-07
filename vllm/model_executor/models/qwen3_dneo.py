@@ -179,9 +179,6 @@ class DNeoQwen3Model(DFlashQwen3Model):
     def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
         return context_states
 
-    def context_kv_modules(self) -> list[nn.Module]:
-        return [self.fc, *(layer.self_attn for layer in self.layers)]
-
 
 class DNeoQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     speculator_config_class = DNeoSpeculatorConfig
