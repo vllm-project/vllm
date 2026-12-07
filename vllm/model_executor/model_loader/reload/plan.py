@@ -260,9 +260,9 @@ def _entry(meta: "ParamMeta", traced: Traced, targets: Targets) -> Entry:
 def _write(
     copy: Copy, shape: tuple[int, ...], dtype: torch.dtype, targets: Targets
 ) -> tuple[Write | None, tuple[str, ...]]:
-    """`copy` as a box and region, labelled with the smallest tensor that
-    contains it, and every tensor that contains it; `None` if it copies
-    nothing.
+    """`copy` as a box and region labelled with the smallest tensor that
+    contains it, and every tensor that contains it; `(None, ())` if it
+    copies nothing.
 
     Raises:
         Fallback: it is not a copy of checkpoint elements.
@@ -299,9 +299,13 @@ def _write(
     if not containing:
         raise Fallback("copies outside the bytes of any one checkpoint tensor")
     target = containing[0]
-    if any(
-        t.byte_offset > target.byte_offset or target.byte_stop > t.byte_stop
-        for t in containing[1:]
+    # A strided tensor's span can hold another's bytes, so nesting is checked
+    # only between dense tensors.
+    if len(containing) > 1 and any(
+        t.byte_stop - t.byte_offset != t.real.nbytes
+        or t.byte_offset > target.byte_offset
+        or target.byte_stop > t.byte_stop
+        for t in containing
     ):
         raise Fallback("copies into tensors that interleave in one storage")
     size = (cast or dtype).itemsize
