@@ -1774,6 +1774,10 @@ class VllmConfig:
             self.lora_config.verify_with_kernel_config(self.kernel_config)
             self.lora_config.verify_with_model_config(self.model_config)
             self.lora_config.verify_with_parallel_config(self.parallel_config)
+            if self.speculative_config is not None:
+                self.lora_config.verify_with_speculative_config(
+                    self.speculative_config, self.scheduler_config
+                )
 
         if (
             self.mamba_config.enable_stochastic_rounding

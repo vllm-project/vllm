@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.config.cache import CacheConfig
     from vllm.config.parallel import ParallelConfig
+    from vllm.config.scheduler import SchedulerConfig
+    from vllm.config.speculative import SpeculativeConfig
     from vllm.sampling_params import SamplingParams
 else:
     ModelConfig = Any
@@ -200,6 +202,20 @@ class LoRAConfig:
             raise ValueError(
                 "`--enable-batch-sharded-sampling` is incompatible with lm_head LoRA "
                 "because it skips the TP logits gather required by the LoRA delta."
+            )
+
+    def verify_with_speculative_config(
+        self,
+        speculative_config: "SpeculativeConfig",
+        scheduler_config: "SchedulerConfig",
+    ) -> None:
+        if scheduler_config.max_num_batched_tokens < (
+            scheduler_config.max_num_seqs
+            * (speculative_config.num_speculative_tokens + 1)
+        ):
+            raise ValueError(
+                "Consider increasing max_num_batched_tokens or "
+                "decreasing num_speculative_tokens"
             )
 
     def verify_with_model_config(self, model_config: ModelConfig):
