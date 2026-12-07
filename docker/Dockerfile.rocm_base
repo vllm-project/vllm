@@ -14,7 +14,7 @@ ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.2.5"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
 ARG ROCM_SYSTEMS_REPO="https://github.com/ROCm/rocm-systems.git"
-ARG ROCM_RUNTIME_COMMIT="9221159f8f9320e96dd718f6027594ff88db4af0" # release/therock-10.3: the commit 10.3.0rc0 was built from, which already carries the edge and completion signal work
+ARG ROCM_RUNTIME_COMMIT="e695de63c4e10754a8c11a88257929cb4bc85747" # users/mattwong/develop-1205-vllm-patch: rocm-systems develop plus DEBUG_CLR_FORCE_*DEV_SIGNALS and the ROCr InterceptQueue fixes
 
 # TheRock configuration
 ARG SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
@@ -242,9 +242,9 @@ ARG ROCM_RUNTIME_COMMIT
 RUN apt-get update \
     && apt-get install -y --no-install-recommends g++ libdw-dev xxd libgl-dev libglx-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir CppHeaderParser
-# projects/hrr: clr (10.2 and later) includes hrr/hrr_api_args.h from it.
-# runtimes/api-headers: clr (10.3 and later) includes the ABCE headers from it.
+RUN pip install --no-cache-dir cxxheaderparser
+# projects/hrr: clr includes hrr/hrr_api_args.h from it.
+# runtimes/api-headers: clr includes the ABCE headers from it.
 RUN git init -q /src && cd /src \
     && git remote add origin ${ROCM_SYSTEMS_REPO} \
     && git config core.sparseCheckout true \
@@ -320,7 +320,9 @@ LABEL ai.vllm.rocm.variant=rocm103
 # torch 2.13 implicitly attaches rocprofiler-sdk; its queue interposition hangs at HSA
 # teardown, so disable it. TODO: drop once ROCm's stock rocprofiler carries the fix.
 ENV ROCPROFILER_QUEUE_INTERPOSITION=0
-ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=2
+# CLR turns device-memory signals off when a profiler tool is attached; keep them on.
+ENV DEBUG_CLR_FORCE_DEV_SIGNALS=1 \
+    DEBUG_CLR_FORCE_GRAPH_DEV_SIGNALS=1
 
 COPY --from=build_rocm_runtime /staging/lib/ ${SDK_DEV}/lib/
 # Hard link the patched library onto every stock file name, in both SDK trees, so that the
