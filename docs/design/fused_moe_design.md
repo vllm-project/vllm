@@ -358,16 +358,20 @@ oracle/{quant_type}.py
 
 The target interface includes `backend_enum_cls`, `get_priority_backends`, `backend_to_kernel_cls`, `map_backend`, `select_backend`, `make_kernel`, `convert_to_kernel_format`, and `make_quant_config`. During the incremental migration, these methods are declared by the base class but are not all enforced with `@abstractmethod`.
 
-## Key Design Decisions
+## Motivation and Design Decisions
 
-1. **Factory pattern over constructor**: `FusedMoEFactory()` is a function, not a class. This avoids deep inheritance hierarchies and allows the factory to select different `MoERunner` / `RoutedExperts` subclasses via `runner_cls` / `routed_experts_cls`.
+vLLM needs to support new routing methods, communication backends, quantization schemes, and experts kernels while sharing the same layer execution flow across models and deployments.
 
-2. **Separation of routing from execution**: `FusedMoERouter` is decoupled from `RoutedExperts`. Modular kernels consume external expert selection; monolithic kernels normally select experts internally, with an optional precomputed-routing path for DP padding.
+1. **Separate layer execution from routing, communication, and compute.** `MoERunner` coordinates the forward pass, shared expert scheduling, and output reduction. Modular kernels receive expert selections from `FusedMoERouter`, use a prepare/finalize adapter for dispatch and combine, and delegate computation to an experts kernel. Monolithic kernels generally route internally and can accept precomputed routing in supported DP-padding cases.
 
-3. **Weights live on RoutedExperts, orchestration on MoERunner**: This separates concerns — `RoutedExperts` handles weight lifecycle (creation, loading, quantization) while `MoERunner` handles the forward pass orchestration (dispatch, shared experts, all-reduce).
+2. **Keep weight handling with the routed experts.** `RoutedExperts` owns the expert parameters and their loading. The quantization method implements scheme-specific weight creation, post-load conversion, and kernel execution. This lets the same runner support unquantized and quantized experts.
 
-4. **Quant method as strategy**: `FusedMoEMethodBase` encapsulates all quantization-specific logic, allowing the same `RoutedExperts` / `MoERunner` code to work with FP8, INT4, unquantized, etc.
+3. **Assemble pluggable components through a factory.** `FusedMoEFactory()` wires the components together and supports specialized implementations through `runner_cls` and `routed_experts_cls`. A new router, experts kernel, or communication backend implements the relevant interface and connects to its construction or selection path.
 
-5. **SharedExperts as wrapper**: Rather than embedding shared expert logic into the runner, `SharedExperts` wraps a model-provided `nn.Module` and adds stream overlap / DBO concerns. The model controls what the shared expert *is*; the MoE subsystem controls *when/how* it runs.
+4. **Compose dispatch and combine with compatible experts.** In the modular path, one prepare/finalize adapter can serve multiple experts kernels, and one experts kernel can work with multiple adapters. Each pairing must agree on activation layout, input quantization ownership, and supported parallel configurations. This lets new compute kernels reuse existing communication backends and new backends reuse existing compute kernels.
 
-6. **Custom ops for CUDA graph compatibility**. The MoE forward custom ops look up the runner by layer name through the forward context.
+5. **Select kernels automatically from declared capabilities.** Oracles consider candidates in priority order and use `is_supported_config()` to check each candidate against the model, device, quantization scheme, and deployment configuration. A new kernel participates by declaring its capabilities and joining the relevant oracle’s candidate list.
+
+6. **Wrap shared experts to coordinate overlap.** `SharedExperts` wraps a model-provided `nn.Module` and manages stream scheduling and dual batch overlap. The model defines the shared expert computation, and the MoE layer schedules it alongside routed experts.
+
+7. **Use custom forward ops for compilation and CUDA graphs.** The MoE forward custom ops resolve the runner by layer name through the forward context.
