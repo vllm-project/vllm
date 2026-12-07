@@ -141,7 +141,7 @@ class WorkerSentinel:
         round_key = params["recovery_round"]
         store = get_cached_tcp_store_client(master_ip, params["recovery_store_port"])
         self._clean_worker_state()
-        reset_eplb_async_state(self.worker.model_runner)
+        reset_eplb_async_state(self.worker.model_runner.eplb_state)
         if self.worker.parallel_config.data_parallel_size > 1:
             get_ep_all2all_manager().clean_buffers()
             world_size = self.worker.parallel_config.world_size

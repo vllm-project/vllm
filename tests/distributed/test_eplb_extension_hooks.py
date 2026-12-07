@@ -10,7 +10,6 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -649,7 +648,7 @@ def _complete_rearrangement(state, model_state):
     _wait_for(lambda: model_state.pending_result is not None)
     state.step()
     torch.testing.assert_close(model_state.physical_to_logical_map, placement.flip(-1))
-    torch.testing.assert_close(model_state.model.weight, weights.flip(0))
+    assert torch.equal(model_state.model.weight, weights.flip(0))
 
 
 def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb):
@@ -665,7 +664,7 @@ def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb)
         state.step()
     assert exc_info.value.__cause__ is failure
 
-    reset_eplb_async_state(SimpleNamespace(eplb_state=state))
+    reset_eplb_async_state(state)
     assert state.async_worker_recoverable_error is None
     _complete_rearrangement(state, model_state)
 
@@ -688,7 +687,7 @@ def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycl
     state.step()
     try:
         assert blocked.wait(60)
-        reset_eplb_async_state(SimpleNamespace(eplb_state=state))
+        reset_eplb_async_state(state)
     finally:
         release.set()
 
@@ -708,7 +707,7 @@ def test_fault_tolerance_reset_keeps_the_error_that_ended_the_async_eplb_worker(
     state, _ = ft_async_eplb
     state.step()
     _wait_for(lambda: state.async_worker_fatal_error is not None)
-    reset_eplb_async_state(SimpleNamespace(eplb_state=state))
+    reset_eplb_async_state(state)
     state.step()
     with pytest.raises(RuntimeError) as exc_info:
         state.step()

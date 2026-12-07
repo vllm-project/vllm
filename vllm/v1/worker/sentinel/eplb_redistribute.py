@@ -23,7 +23,7 @@ from vllm.logger import init_logger
 from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.distributed.eplb.eplb_state import EplbState
 
 logger = init_logger(__name__)
 
@@ -264,9 +264,8 @@ def reload_experts_from_disk(
     )
 
 
-def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
+def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
     """Clear stale EPLB async state after fault or scale-down."""
-    eplb_state = model_runner.eplb_state
     if eplb_state is None:
         return
 
