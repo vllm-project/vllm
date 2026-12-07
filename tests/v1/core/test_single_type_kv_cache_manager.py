@@ -1502,9 +1502,7 @@ def test_slab_admission_counts_slabs_beyond_the_free_blocks_held():
     assert num_slabs(18, 10) == 1
 
 
-@pytest.mark.parametrize(
-    ("sharing", "expected"), [("exclusive", 2), ("shared", 1), ("prefer-exclusive", 1)]
-)
+@pytest.mark.parametrize(("sharing", "expected"), [("exclusive", 2), ("shared", 1)])
 def test_slab_admission_counts_hit_blocks_of_a_free_slab_once(sharing, expected):
     (manager,) = new_slab_managers(
         new_slab_group(blocks_per_slab=4), slab_sharing=sharing
@@ -1534,14 +1532,10 @@ def test_slab_admission_counts_hit_blocks_of_a_free_slab_once(sharing, expected)
     [
         ("exclusive", [[4], [8, 9], [12, 13], None]),
         ("shared", [[4], [5, 6], [7, 8], [9, 10, 11]]),
-        ("prefer-exclusive", [[4], [8, 9], [12, 13], [10, 11, 14]]),
     ],
 )
 def test_slab_sharing_picks_free_blocks_by_mode(slab_sharing, expected):
-    """New requests take 1, 2, 2 and 3 blocks of three slabs: "shared"
-    fills held slabs fullest first, the others take new slabs, and only
-    "prefer-exclusive" takes other requests' free blocks, once no slab is
-    free. Admission lets exactly the allocations that succeed through."""
+    """Admission accounts for which open slabs the sharing mode can use."""
     (manager,) = new_slab_managers(
         new_slab_group(blocks_per_slab=4), num_slabs=4, slab_sharing=slab_sharing
     )
@@ -1606,7 +1600,7 @@ def test_slab_admission_is_exact_for_groups_sharing_a_pool(slab_sharing, expecte
     pool = coordinator.single_type_managers[0].block_pool
     for num_tokens, expected_num_slabs in zip(range(2, 12, 2), expected):
         num_free_slabs = pool.get_num_free_blocks()
-        num_slabs = coordinator.get_num_blocks_to_allocate(
+        num_slabs = coordinator.get_num_slabs_to_allocate(
             "a", num_tokens, ([], []), 0, num_tokens - 2, 0, num_tokens
         )
         coordinator.allocate_new_blocks("a", num_tokens, num_tokens)
@@ -1652,12 +1646,12 @@ def test_slab_admission_counts_each_free_prefix_block_once():
     assert block_ids(pool.get_new_blocks(2)) == [6, 7]
 
 
-def test_slab_prefer_exclusive_borrows_from_multiple_pools_when_exhausted():
+def test_slab_shared_borrows_from_multiple_pools_when_exhausted():
     (first, second) = new_slab_managers(
         new_slab_group(blocks_per_slab=4),
         new_slab_group(blocks_per_slab=2),
         num_slabs=3,
-        slab_sharing="prefer-exclusive",
+        slab_sharing="shared",
     )
     pools = (first.block_pool, second.block_pool)
     for pool in pools:

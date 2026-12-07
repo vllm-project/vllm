@@ -981,7 +981,7 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
         num_resident_groups=num_resident_groups,
     )
     if packed_indexer:
-        config.slab_sharing = "prefer-exclusive"
+        config.slab_sharing = "shared"
         config.kv_cache_groups[1] = replace(
             config.kv_cache_groups[1], blocks_per_slab=4
         )
@@ -1254,7 +1254,7 @@ def test_hisparse_inflight_host_import_reserves_remaining_gpu_pages():
     imported_tokens = 4 * HISPARSE_BLOCK_SIZE
 
     assert allocate_external_prefix(manager, request, imported_tokens) is not None
-    required = manager.coordinator.get_num_blocks_to_allocate(
+    required = manager.coordinator.get_num_slabs_to_allocate(
         request_id=request.request_id,
         num_tokens=request.num_tokens,
         new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
@@ -1708,7 +1708,7 @@ def test_hisparse_capacity_query_does_not_require_hot_blocks():
         [],
     )
 
-    manager.coordinator.get_num_blocks_to_allocate(
+    manager.coordinator.get_num_slabs_to_allocate(
         request_id="query-only",
         num_tokens=HISPARSE_BLOCK_SIZE,
         new_computed_blocks=computed,
@@ -7709,9 +7709,9 @@ def test_slab_admission_admits_blocks_the_request_already_holds():
     assert blocks is not None and blocks.get_block_ids() == ([9, 10, 11],)
 
 
-def test_slab_prefer_exclusive_preserves_reserved_headroom():
+def test_slab_shared_preserves_reserved_headroom():
     config = make_kv_cache_config(16, 3)
-    config.slab_sharing = "prefer-exclusive"
+    config.slab_sharing = "shared"
     config.kv_cache_groups = [
         replace(group, blocks_per_slab=4) for group in config.kv_cache_groups
     ]
@@ -7729,9 +7729,9 @@ def test_slab_prefer_exclusive_preserves_reserved_headroom():
     assert manager.block_pool.get_num_free_blocks() == 1
 
 
-def test_slab_prefer_exclusive_leaves_each_pool_its_minimum():
+def test_slab_shared_leaves_each_pool_its_minimum():
     config = make_kv_cache_config(16, 4)
-    config.slab_sharing = "prefer-exclusive"
+    config.slab_sharing = "shared"
     (group,) = config.kv_cache_groups
     config.kv_cache_groups = [
         replace(group, blocks_per_slab=4),

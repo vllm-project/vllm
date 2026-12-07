@@ -506,10 +506,10 @@ class HiSparseCoordinator:
         available: int,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
-    ) -> int | None:
-        """Return how many planned slabs Hot fulfilled, or None if it can't fit."""
+    ) -> bool:
+        """Preallocate Hot if reclaimable pages cover the shortfall."""
         if not self.resident_managers:
-            return None
+            return False
         upfront = 0
         fulfilled = 0
         for manager in self.hot_managers:
@@ -520,14 +520,14 @@ class HiSparseCoordinator:
             ):
                 fulfilled += missing
         if not upfront or upfront > available:
-            return None
+            return False
         shortfall += upfront - fulfilled
         if self.get_num_reclaimable_blocks(request_id) < shortfall:
-            return None
+            return False
         for manager in self.hot_managers:
             manager.preallocate(request_id)
         self.update_residency(request_id)
-        return fulfilled
+        return True
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
