@@ -232,16 +232,20 @@ path. Those are window facts, and the profile keeps them as first-boot knobs
 - [x] image pulled **by digest** and probed: architecture in its registry, `qwen4`
       parsers present, vLLM version, quant methods available for `qwen4_moe` — **done
       2026-12-04, §7** (one flag corrected: `--no-enable-extensible-kv-cache`)
-- [ ] candidate revision pinned (sha above) and its README read (base, calibration set,
-      tool) — a community quant is not evidence by itself
-- [ ] bench items sha256 match the reference set; venv with `openai` + `datasets`
+- [x] candidate revision pinned (sha above) and its README read (base, calibration set,
+      tool) — a community quant is not evidence by itself — **done 2026-12-06**
+- [x] bench items sha256 match the reference set; venv with `openai` + `datasets`
+      — **done 2026-12-06** (`.tmp/inkling_bench`, Swift reference in `results/swift`)
 - [ ] capacity gate and logit-KL gate floors re-measured **on the new engine**
       (`myia_vllm/scripts/adoption/swift_capacity_gate.py`,
       `myia_vllm/scripts/testing/logit_kl_gate.py`)
-- [ ] window announced on `global` with start time + expected duration **before** the
+- [x] window announced on `global` with start time + expected duration **before** the
       prod container is stopped (standing rule); rollback = the prod profile, untouched
+      — **done 2026-12-06 23:35Z, preflight 2026-12-07 05:32Z**
 - [ ] acceptance order: boots -> decodes -> tool call OK (both paths) -> read KV ->
-      capability bench -> paired compare against the Swift reference
+      capability bench -> paired compare against the Swift reference — **stopped at
+      "decodes" on 2026-12-07, §14** (boots and KV measured; the first real request
+      kills the engine)
 
 ## 9. Watch items (criteria, no plan)
 
@@ -317,3 +321,60 @@ window is short, it is the first item dropped.
 Unlike the Tech2wild candidate it names its tool. It would go through vLLM's
 auto-round/GPTQ-Marlin path rather than compressed-tensors. Not downloaded and not
 probed in the pinned image. It is the fallback if Tech2wild fails gate 2 of §8.
+
+## 14. Window 1 (2026-12-07 05:35:35Z → 06:02:48Z): boots, then dies on its first real request
+
+Q87, user GO relayed by po-2027:roo-extensions; announced on `global` 2026-12-06
+23:35Z, confirmed by the preflight at 05:32Z. Prod (Swift, GPUs 0/1) was swapped for
+`eval-qwen4-35b-a3b.yml` with the Tech2wild candidate at `ee8dacf40c`; runbook in
+`.tmp/qwen4-window-runbook.md`. Prod outage **27 min 03 s** (down complete 05:35:45Z,
+first in-stack `OK health=200 decode=200` at 06:02:48Z), inside the 06:20Z deadline.
+Restored engine: KV 793,516, `RC=0`, 3 containers, `[shm-orphan purge]` at boot.
+
+| Gate (§8 order) | Result |
+|---|---|
+| boots | **yes** — container started 05:38:08Z, `/health` 200 at 05:42:06Z (3 min 58 s), on a fresh compile-cache volume |
+| KV | **1,236,560 tokens** (fp8, gpu-util 0.90, MAXLEN 131,072, TP=2, `--max-num-seqs 32`), 9.43x the window; **+55.9 %** against Swift's 793,516 |
+| decodes | **no** — the first `POST /v1/chat/completions` (05:43:00Z) killed both TP workers: `EngineDeadError`, HTTP 500 |
+| tool call, capability bench, paired compare | not run |
+
+Boot figures: model loading 12.05 GiB per GPU in 51.7 s; `Available KV cache memory:
+7.68 GiB` per GPU; `kv cache group sizes (2112, 2112, 2112, 2112, 4, 2112)`; VRAM
+23,057 / 22,174 MiB; `--attention-config.indexer_kv_dtype fp8` accepted; no
+`PROD-TIER-PRESENT`.
+
+The failure, verbatim path (both workers, `multiproc_executor.py:1226`):
+`vllm/models/qwen4_exp/nvidia/model_state.py:115 prepare_inputs` →
+`ngram_embedding.py:786 stage_host_rows` → `host_staged_embedding.py:88 copy_ids_to_host`
+→ `:85 dst.copy_(src)` → `torch.AcceleratorError: CUDA error: an illegal memory access
+was encountered`, driver message `Returning 700 (CUDA_ERROR_ILLEGAL_ADDRESS) from
+cuMemcpyDtoHAsync_v2`. The message itself warns that the error may be asynchronous, so
+the faulty kernel may precede the copy. The trace is not kept in the repo.
+
+Read in the image afterwards: `host_staged_embedding.py:54-55` sets
+`self._pin_memory = device.type == "cuda" and current_platform.is_pin_memory_available()`
+and builds its host buffers with that flag. **Hypothesis, not measured:** the same WSL2
+pinned-memory boundary as the KV offload tier (CLAUDE.md, `VLLM_WSL2_ENABLE_PIN_MEMORY`).
+Not established either way: SM89 alone, WSL2 alone, or these weights.
+
+Consequences:
+
+- The crash sits in the **PLE host-staging code**, which the candidate of §13 shares
+  (`…-FP8PLE`): it is a fallback for the weights, **supposed** not for this crash.
+- The container restarted on its own policy (05:43:46Z, `RestartCount` 0 → 1). No second
+  attempt: 12 minutes elapsed between two tool calls (05:44Z → 05:57Z), not attributed,
+  and the hard stop was 06:08Z.
+- `health=200` proves nothing here: the engine answered for about a minute and passed
+  every boot check. The first **real completion** is the gate, as CLAUDE.md already
+  says of image switches.
+- No LoRA test (§12): it comes after the acceptance order.
+- Tooling defect found on the way, fixed in this commit: `capability_bench/run_bench.py`
+  resolved the IFEval checker at `ROOT.parents[2] / "qwen3_benchmark" / …`, which with
+  `CAPABILITY_BENCH_ROOT=D:/vllm/.tmp/inkling_bench` is `D:\qwen3_benchmark\…` — the
+  script died at import (`FileNotFoundError`). The capability-bench gate could not have
+  run as the runbook wrote it. It now resolves from the script's own location.
+
+Next cheap reads, no window: whether `VLLM_WSL2_ENABLE_PIN_MEMORY` changes the failing
+path (it only toggles `pin_memory` on the host buffers — read the file first), and
+whether upstream has a report of `stage_host_rows` / `cuMemcpyDtoHAsync_v2` illegal
+address on `qwen4_exp`.
