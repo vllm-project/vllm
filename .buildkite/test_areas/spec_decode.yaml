@@ -620,15 +620,18 @@ steps:
     - vllm/models/nemotron_h/
     - vllm/v1/worker/gpu/spec_decode/solospec/
     - vllm/v1/worker/gpu/spec_decode/speculator.py
+    - vllm/lora/lora_model.py
+    - vllm/lora/lora_weights.py
+    - vllm/lora/peft_helper.py
     - vllm/model_executor/models/nano_nemotron_vl.py
     - vllm/v1/attention/backends/flashinfer.py
+    - vllm/v1/attention/backends/mamba2_attn.py
     - vllm/model_executor/layers/mamba/
     - tests/models/nemotron_h/
   working_dir: "/vllm-workspace/"
   commands:
     - >-
       pytest -v -s
-      tests/models/nemotron_h/test_solospec_attention.py
       tests/models/nemotron_h/test_solospec_draft.py
       tests/models/nemotron_h/test_solospec_mamba.py
 

@@ -127,6 +127,12 @@ class Mamba2AttentionMetadata(BaseMambaAttentionMetadata):
     checkpoint_chunk_idx: torch.Tensor | None = None
     checkpoint_meta: MambaPrefillCheckpointMetadata | None = None
 
+    # Set for a read-only pass over speculative decode rows (a drafter that
+    # runs the target's own layers): the SSM state destinations of the rows,
+    # all the null block, which the kernels skip. The layer reads its state
+    # and stores no conv or SSM state. None in a normal step.
+    read_only_state_indices_d: torch.Tensor | None = None
+
 
 class Mamba2AttentionMetadataBuilder(
     BaseMambaAttentionMetadataBuilder[Mamba2AttentionMetadata]
