@@ -130,6 +130,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.v1.worker.gpu.pcp_manager import uses_qwen35_hybrid_pcp
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 from .ops.fused_allreduce_norm_quant import fused_allreduce_gemma_rms_norm_quant
@@ -323,8 +324,19 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             self.use_attn_reduce_scatter_for_moe or self.use_fused_allreduce_norm
         )
 
+        gdn_cls = QwenGatedDeltaNetAttention
+        attn_backend = None
+        if uses_qwen35_hybrid_pcp(vllm_config):
+            from .pcp import (
+                Qwen35PCPFlashAttentionBackend,
+                Qwen35PCPGatedDeltaNetAttention,
+            )
+
+            gdn_cls = Qwen35PCPGatedDeltaNetAttention
+            attn_backend = Qwen35PCPFlashAttentionBackend
+
         if self.layer_type == "linear_attention":
-            self.linear_attn = QwenGatedDeltaNetAttention(
+            self.linear_attn = gdn_cls(
                 config=config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
@@ -345,6 +357,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=reduce_results,
                 mrope_positions_factor=mrope_positions_factor(vllm_config),
+                attn_backend=attn_backend,
             )
             self.self_attn.use_fused_output_gate = True
         else:
