@@ -18,6 +18,7 @@ from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import batched_tensors_equal
 from vllm.multimodal.video import DynamicVideoBackend, VideoBackend
 
+from ....multimodal.utils import create_long_gop_video
 from ...utils import build_model_context
 
 
@@ -151,10 +152,12 @@ def test_processor_override(
 @pytest.mark.parametrize("model_id", ["zai-org/GLM-4.1V-9B-Thinking"])
 @pytest.mark.parametrize("fps", [2])
 @pytest.mark.parametrize("backend", ["opencv"])
+@pytest.mark.parametrize("short_clip", [False, True])
 def test_video_loader_consistency(
     model_id: str,
     fps: int,
     backend: str,
+    short_clip: bool,
 ):
     """Ensure dynamic video loader (pre-sampled by loader) and normal video
     loader (post-sampled by processor) produce same video processing outputs.
@@ -170,9 +173,13 @@ def test_video_loader_consistency(
     # Build the image str / prompt based on the number of images we pass
     prompt = "<|begin_of_video|><|video|><|end_of_video|>"
 
-    video_path = VideoAsset(name="baby_reading", num_frames=-1).video_path
-    with open(video_path, "rb") as f:
-        video_bytes = f.read()
+    if short_clip:
+        # 0.4 s, shorter than one sampling interval at fps=2
+        video_bytes = create_long_gop_video(num_frames=12, fps=30)
+    else:
+        video_path = VideoAsset(name="baby_reading", num_frames=-1).video_path
+        with open(video_path, "rb") as f:
+            video_bytes = f.read()
 
     static_video, static_metadata = VideoBackend.load_bytes(
         video_bytes, backend=backend
