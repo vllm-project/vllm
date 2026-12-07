@@ -62,8 +62,12 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self._weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
         self._layer: RoutedExperts | None = None
         self._lora_ones = torch.empty(0)
-        is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
-        self._expects_unquantized_inputs = is_xe2_or_xe3
+        from vllm._xpu_ops import xpu_ops
+
+        # Like the kernels' C++ dispatch: only the Xe3P grouped GEMM takes
+        # pre-quantized activations; every other device runs the xe_2 kernel,
+        # which needs 16-bit activations.
+        self._expects_unquantized_inputs = not xpu_ops.supports_fp8_compute()
 
     @property
     def expects_unquantized_inputs(self) -> bool:
