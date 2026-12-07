@@ -162,10 +162,9 @@ def _kernel_scratch(elf: bytes, target: str, keep: str) -> dict[str, int]:
     return out
 
 
-@pytest.mark.skipif(ARCH is None, reason="ROCm only")
 def test_kernels_have_no_scratch():
-    """A spill to scratch has produced NaN output on gfx11, and it only shows
-    up per target, so check the Octave kernels of every built target that
+    """Scratch spills slow the Octave kernels down and depend on the target and
+    the compiler, so check the Octave kernels of every built target that
     ROCM_OCTAVE runs on. Other targets of a multi-arch build carry them unused."""
     import vllm._C
 
@@ -192,7 +191,10 @@ def test_kernels_have_no_scratch():
             elf = data[pos + off : pos + off + size]
             scratch.update(_kernel_scratch(elf, target, keep))
         pos = data.find(magic, pos + 1)
-    assert scratch, "no Octave kernels found in vllm/_C"
+    assert scratch, (
+        "no Octave kernels found in vllm/_C; compressed offload bundles "
+        "(--offload-compress) are not supported by this check"
+    )
     spills = {k: v for k, v in scratch.items() if v}
     assert not spills, f"Octave kernels with scratch (bytes/lane): {spills}"
 
