@@ -16,7 +16,7 @@ from vllm.model_executor.models.glm4_1v import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import batched_tensors_equal
-from vllm.multimodal.video import DynamicVideoBackend, VideoBackend
+from vllm.multimodal.video import DynamicVideoBackend, GLM46VVideoBackend, VideoBackend
 
 from ....multimodal.utils import create_long_gop_video
 from ...utils import build_model_context
@@ -149,12 +149,19 @@ def test_processor_override(
     assert video_tok_count == expected_toks_per_frame * grid_t
 
 
-@pytest.mark.parametrize("model_id", ["zai-org/GLM-4.1V-9B-Thinking"])
+@pytest.mark.parametrize(
+    ("model_id", "loader"),
+    [
+        ("zai-org/GLM-4.1V-9B-Thinking", DynamicVideoBackend),
+        ("zai-org/GLM-4.6V-Flash", GLM46VVideoBackend),
+    ],
+)
 @pytest.mark.parametrize("fps", [2])
 @pytest.mark.parametrize("backend", ["opencv"])
 @pytest.mark.parametrize("short_clip", [False, True])
 def test_video_loader_consistency(
     model_id: str,
+    loader: type[VideoBackend],
     fps: int,
     backend: str,
     short_clip: bool,
@@ -174,7 +181,7 @@ def test_video_loader_consistency(
     prompt = "<|begin_of_video|><|video|><|end_of_video|>"
 
     if short_clip:
-        # 0.4 s, shorter than one sampling interval at fps=2
+        # 0.4 s, so both loaders sample only the first frame
         video_bytes = create_long_gop_video(num_frames=12, fps=30)
     else:
         video_path = VideoAsset(name="baby_reading", num_frames=-1).video_path
@@ -184,7 +191,7 @@ def test_video_loader_consistency(
     static_video, static_metadata = VideoBackend.load_bytes(
         video_bytes, backend=backend
     )
-    dynamic_video, dynamic_metadata = DynamicVideoBackend.load_bytes(
+    dynamic_video, dynamic_metadata = loader.load_bytes(
         video_bytes, fps=fps, backend=backend
     )
 

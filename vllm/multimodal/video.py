@@ -41,6 +41,17 @@ def _frame_nbytes(frames: DecodedFrames) -> int:
     return frames[0].nbytes
 
 
+def _repeat_single_frame(frames: DecodedFrames) -> DecodedFrames:
+    """Repeat a lone frame. GLM video processors reject a single frame; HF's
+    `sample_frames` avoids it by padding to an even count, but the decoders
+    drop repeated indices. Longer odd-length videos are padded by the processor.
+    """
+    if len(frames) != 1:
+        return frames
+    charge_frame_copies(1, _frame_nbytes(frames))
+    return frames[[0, 0]]
+
+
 class VideoLoaderRegistry(ExtensionManager):
     def __init__(self) -> None:
         super().__init__()
@@ -743,8 +754,7 @@ class DynamicVideoBackend(VideoBackend):
         # https://github.com/huggingface/transformers/blob/v4.55.4/src/transformers/models/glm4v/video_processing_glm4v.py#L103-L140
         frame_indices_list: list[int]
         if duration <= max_duration:
-            # Sample at least one frame, as HF does, so clips shorter than one
-            # sampling interval don't come back empty.
+            # Sample at least one frame, as HF does.
             n = max(int(math.floor(duration * fps)), 1)
             frame_indices_list = sorted(
                 {
@@ -787,13 +797,7 @@ class DynamicVideoBackend(VideoBackend):
             backend=backend,
             **kwargs,
         )
-        # HF's sample_frames pads to an even frame count. The processor pads
-        # longer odd-length videos itself but rejects a single frame, so
-        # repeat it here (the decoders drop repeated indices).
-        if len(frames) == 1:
-            charge_frame_copies(1, _frame_nbytes(frames))
-            frames = frames[[0, 0]]
-        return frames, metadata
+        return _repeat_single_frame(frames), metadata
 
 
 @VIDEO_LOADER_REGISTRY.register(
@@ -910,7 +914,7 @@ class GLM46VVideoBackend(VideoBackend):
         backend: VideoDecoderBackend = "opencv",
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
-        return super().load_bytes(
+        frames, metadata = super().load_bytes(
             data,
             num_frames=num_frames,
             fps=fps,
@@ -919,6 +923,7 @@ class GLM46VVideoBackend(VideoBackend):
             backend=backend,
             **kwargs,
         )
+        return _repeat_single_frame(frames), metadata
 
 
 @VIDEO_LOADER_REGISTRY.register(
