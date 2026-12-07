@@ -10,14 +10,14 @@ use expect_test::{expect, expect_file};
 use serde_json::json;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContentPart, ChatMessage, ChatRenderer, ChatTool,
-    EffortValue, GenerationPromptMode,
+    EffortValue, GenerationPromptMode, RendererContext,
 };
 use vllm_text::Prompt;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_tokenizer::Tokenizer;
 use vllm_tokenizer::test_utils::TestTokenizer;
 
-use super::{KimiK3ChatRenderer, KimiK3Variant};
+use super::{KIMI_K31_MODEL_TYPE, KimiK3ChatRenderer, KimiK3Variant};
 use crate::kimi::renderer::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, OPEN, SEP};
 use crate::test_utils::{FixtureRequestOptions, fixture_chat_request};
 
@@ -604,10 +604,15 @@ fn k31_accepts_medium_reasoning_effort() {
     request.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
     let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
 
-    let rendered =
-        KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K31)
-            .render(&request)
-            .unwrap();
+    // The variant follows the checkpoint's model type.
+    let rendered = KimiK3ChatRenderer::create(RendererContext {
+        model_type: KIMI_K31_MODEL_TYPE,
+        tokenizer: tokenizer.clone(),
+        default_chat_template_kwargs: Default::default(),
+    })
+    .unwrap()
+    .render(&request)
+    .unwrap();
 
     assert_eq!(
         rendered.effective_template_kwargs["thinking_effort"],

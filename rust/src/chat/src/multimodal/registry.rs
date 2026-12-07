@@ -67,6 +67,26 @@ impl MultimodalRegistry {
         self
     }
 
+    /// The registered specs, in the order they are consulted.
+    pub fn specs(&self) -> impl Iterator<Item = &'static dyn ModelProcessorSpec> {
+        self.specs.iter().copied()
+    }
+
+    /// The model type aliases and the model types whose specs they reuse, in
+    /// no particular order.
+    pub fn model_type_aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.model_type_aliases.iter())
+            .map(|(model_type, target)| (model_type.as_str(), target.as_str()))
+    }
+
+    /// The default item limits by model type and modality, in no particular
+    /// order.
+    pub fn default_item_limits(&self) -> impl Iterator<Item = (&str, MmModality, usize)> {
+        self.default_item_limits.iter().flat_map(|(model_type, limits)| {
+            (limits.iter()).map(|(&modality, &limit)| (model_type.as_str(), modality, limit))
+        })
+    }
+
     /// Every repeated model type alias or default item limit.
     pub(crate) fn duplicates(&self) -> impl Iterator<Item = &RegistryKey> {
         self.duplicates.iter()

@@ -25,6 +25,7 @@ bytes.workspace = true
 expect-test.workspace = true
 futures.workspace = true
 half.workspace = true
+itertools.workspace = true
 paste.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serial_test.workspace = true

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tempfile::tempdir;
 use thiserror_ext::AsReport as _;
 use vllm_chat::{
-    ChatBackend, ChatContent, ChatMessage, ChatRequest, EffortValue, HfChatBackend,
-    LoadModelBackendsOptions, NewChatOutputProcessorOptions, ParserSelection, RendererSelection,
+    ChatBackend, ChatContent, ChatMessage, ChatRequest, HfChatBackend, LoadModelBackendsOptions,
+    ParserSelection, RendererSelection,
 };
 use vllm_text::Prompt;
 use vllm_text::tokenizer::DynTokenizer;
@@ -48,8 +48,7 @@ fn resolved_files(
 }
 
 /// A test tokenizer with the special tokens of the native `deepseek_v4`
-/// renderer (which fails to load without them) and of the Harmony
-/// `gpt_oss` renderer and parser.
+/// renderer (which fails to load without them).
 fn test_tokenizer() -> DynTokenizer {
     let tokens = [
         "<｜begin▁of▁sentence｜>",
@@ -69,22 +68,10 @@ fn test_tokenizer() -> DynTokenizer {
         "<｜/polygon｜>",
     ];
     Arc::new(
-        (tokens.into_iter().zip(1000..)).fold(harmony_tokenizer(), |tokenizer, (token, id)| {
+        (tokens.into_iter().zip(1000..)).fold(TestTokenizer::new(), |tokenizer, (token, id)| {
             tokenizer.with_special_token(token, id)
         }),
     )
-}
-
-/// A tokenizer with the Harmony formatting tokens, which the `gpt_oss`
-/// renderer and parser resolve at construction.
-fn harmony_tokenizer() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_special_token("<|return|>", 200002)
-        .with_special_token("<|channel|>", 200005)
-        .with_special_token("<|start|>", 200006)
-        .with_special_token("<|end|>", 200007)
-        .with_special_token("<|message|>", 200008)
-        .with_special_token("<|call|>", 200012)
 }
 
 fn backend_for_selection(
@@ -144,39 +131,6 @@ fn render_prompt(
         .prompt
         .into_text()
         .expect("renderer should return text prompt")
-}
-
-#[test]
-fn auto_uses_deepseek_renderer_for_deepseek_v32_model_type() {
-    let prompt = render_prompt(
-        RendererSelection::Auto,
-        r#"{"model_type":"deepseek_v32"}"#,
-        r#"{}"#,
-    );
-
-    assert_eq!(
-        prompt,
-        "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>"
-    );
-}
-
-#[test]
-fn auto_uses_kimi_k3_renderer_with_k31_efforts_for_kimi_k31_model_type() {
-    let backend = backend_for_selection(
-        RendererSelection::Auto,
-        r#"{"model_type":"kimi_k31"}"#,
-        r#"{}"#,
-    );
-    let mut request = request_with_user_text("hello");
-    request.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
-
-    let rendered = backend.chat_renderer().render(&request).unwrap();
-
-    assert!(matches!(rendered.prompt, Prompt::TokenIds(_)));
-    assert_eq!(
-        rendered.effective_template_kwargs["thinking_effort"],
-        "medium"
-    );
 }
 
 #[test]
@@ -503,41 +457,6 @@ fn parser_selections_are_resolved_and_built_at_load() {
             ),
         ]
     "#]].assert_debug_eq(&results);
-}
-
-#[test]
-fn auto_uses_harmony_renderer_and_parser_for_gpt_oss_model_type() {
-    let backend = HfChatBackend::from_resolved_model_files(
-        resolved_files(
-            r#"{"model_type":"gpt_oss"}"#,
-            r#"{"chat_template":"{{ messages[0].content }}"}"#,
-        ),
-        "openai/gpt-oss-20b".to_string(),
-        LoadModelBackendsOptions {
-            language_model_only: true,
-            ..Default::default()
-        },
-        test_tokenizer(),
-        &crate::registry(),
-    )
-    .unwrap();
-
-    let prompt = backend.chat_renderer().render(&request_with_user_text("hello")).unwrap().prompt;
-    assert!(matches!(prompt, Prompt::TokenIds(_)));
-
-    let mut request = request_with_user_text("hello");
-    backend
-        .new_chat_output_processor(
-            &mut request,
-            NewChatOutputProcessorOptions {
-                tool_strict_level: None,
-            },
-        )
-        .unwrap();
-    // The parser matches Harmony markers by token identity.
-    assert_eq!(request.decode_options.skip_special_tokens, Some(false));
-    assert_eq!(backend.tool_call_parser_name(), Some("openai_gptoss"));
-    assert_eq!(backend.reasoning_parser_name(), Some("openai_gptoss"));
 }
 
 #[test]

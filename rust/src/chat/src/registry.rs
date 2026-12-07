@@ -113,6 +113,27 @@ impl<C> Registry<C> {
         names
     }
 
+    /// The registered names, in no particular order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.creators.keys().map(String::as_str)
+    }
+
+    /// The aliases and the names they stand for, in no particular order.
+    pub fn aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.aliases.iter()).map(|(alias, name)| (alias.as_str(), name.as_str()))
+    }
+
+    /// The `auto` rules by config `model_type`, in no particular order.
+    pub fn model_type_rules(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.model_types.iter()).map(|(model_type, name)| (model_type.as_str(), name.as_str()))
+    }
+
+    /// The `auto` rules by lowercased model-ID substring, in the order they
+    /// are tried.
+    pub fn model_id_rules(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.model_ids.iter()).map(|(substring, name)| (substring.as_str(), name.as_str()))
+    }
+
     /// Get the creator registered as `name` or the name it aliases.
     pub fn get(&self, name: &str) -> Option<&C> {
         self.creators.get(self.canonical_name(name))
@@ -397,12 +418,18 @@ mod tests {
             .renderers
             .auto_by_model_type("other_model_type", "missing_renderer")
             // Repeats of a name and a model-type rule, reported once each.
-            .register("test_renderer", |_| Ok(TestChatRenderer))
-            .register("test_renderer", |_| Ok(TestChatRenderer))
+            .register("test_renderer", |_| {
+                Ok(std::sync::Arc::new(TestChatRenderer))
+            })
+            .register("test_renderer", |_| {
+                Ok(std::sync::Arc::new(TestChatRenderer))
+            })
             .auto_by_model_type("test_model_type", "test_renderer")
             // An alias registered before the name it hides.
             .alias("test_renderer_v2", "test_renderer")
-            .register("test_renderer_v2", |_| Ok(TestChatRenderer));
+            .register("test_renderer_v2", |_| {
+                Ok(std::sync::Arc::new(TestChatRenderer))
+            });
         registry
             .tool_parsers
             .register("test_tool_v2", vllm_parser::tool::HermesToolParser::create)

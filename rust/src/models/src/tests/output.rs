@@ -369,21 +369,6 @@ fn equal_explicit_gemma4_uses_unified_parser() {
 }
 
 #[test]
-fn auto_auto_gemma4_model_uses_unified_parser() {
-    let mut request = ChatRequest::for_test();
-
-    new_processor(
-        &mut request,
-        "google/gemma-4-27b-it",
-        tokenizer(),
-        &ParserSelection::Auto,
-        &ParserSelection::Auto,
-        None,
-    )
-    .unwrap();
-}
-
-#[test]
 fn auto_and_explicit_gemma4_selections_use_unified_parser() {
     let explicit = ParserSelection::Explicit("gemma4".to_string());
     for (tool, reasoning) in [
@@ -509,36 +494,6 @@ fn qwen4_reasoning_keeps_special_tokens() {
 }
 
 #[test]
-fn auto_selects_qwen4_parsers() {
-    let auto = ParserSelection::Auto;
-    assert_eq!(
-        crate::registry().resolve_tool_parser(&auto, "Qwen/Qwen4-35B-A3B"),
-        Some("qwen4")
-    );
-    assert_eq!(
-        crate::registry().resolve_reasoning_parser(&auto, "Qwen/Qwen4-35B-A3B"),
-        Some("qwen4")
-    );
-
-    let mut request = ChatRequest::for_test();
-    new_processor_with_template(
-        &mut request,
-        "Qwen/Qwen4-35B-A3B",
-        Arc::new(
-            TestTokenizer::new()
-                .with_special_token("<think>", 256)
-                .with_special_token("</think>", 257),
-        ),
-        &Err(HfTemplateError::Missing),
-        &auto,
-        &auto,
-        None,
-    )
-    .unwrap();
-    assert_eq!(request.decode_options.skip_special_tokens, Some(false));
-}
-
-#[test]
 fn mistral_reasoning_keeps_special_tokens() {
     let mut request = ChatRequest::for_test();
     new_processor_with_template(
@@ -556,21 +511,4 @@ fn mistral_reasoning_keeps_special_tokens() {
     )
     .unwrap();
     assert_eq!(request.decode_options.skip_special_tokens, Some(false));
-}
-
-#[test]
-fn auto_selects_no_reasoning_parser_for_mistral_models() {
-    // Most Mistral tokenizers have no `[THINK]` token, so `mistral` stays
-    // opt-in rather than failing every request under `auto`.
-    let mut request = ChatRequest::for_test();
-    new_processor_with_template(
-        &mut request,
-        "mistralai/Mistral-7B-Instruct-v0.3",
-        Arc::new(TestTokenizer::new()),
-        &Err(HfTemplateError::Missing),
-        &ParserSelection::Auto,
-        &ParserSelection::Auto,
-        None,
-    )
-    .unwrap();
 }
