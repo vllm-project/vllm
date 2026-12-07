@@ -183,6 +183,9 @@ class EngineCoreReadyResponse:
     # VllmConfig (the Rust frontend). False under --kv-sharing-fast-prefill,
     # which skips prompt tokens in some layers.
     supports_prompt_logprobs: bool = True
+    # Whether the engine returns activation scores, for frontends without a
+    # VllmConfig (the Rust frontend). True when an activation monitor is set.
+    supports_activation_scores: bool = False
     # Whether a disaggregated consumer accepts placeholder metadata without
     # embedding tensors.
     allow_missing_mm_embeddings: bool = False
@@ -198,9 +201,6 @@ class EngineCoreReadyResponse:
     device_type: str | None = None
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
-    # Whether the engine returns activation scores, for frontends without a
-    # VllmConfig (the Rust frontend). True when an activation monitor is set.
-    supports_activation_scores: bool = False
 
 
 class EngineCoreRequest(

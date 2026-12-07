@@ -210,7 +210,8 @@ pub enum ChatEvent {
         /// Number of generated tokens attributed to this delta, when available.
         token_count: Option<usize>,
     },
-    /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
+    /// Per-decoded-update sample metadata: logprobs, output token IDs and/or
+    /// activation scores.
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,

@@ -555,12 +555,8 @@ async fn chat_completion_chunk_stream(
                     if let Some(chunk) = pending_chunk.take_chunk(&envelope) {
                         yield_chunk!(chunk);
                     }
-                } else if openai_logprobs.is_some() || openai_activation_scores.is_some() {
-                    yield_chunk!(metadata_only_chunk(
-                        &envelope,
-                        openai_logprobs,
-                        openai_activation_scores
-                    ));
+                } else if let Some(logprobs) = openai_logprobs {
+                    yield_chunk!(logprobs_only_chunk(&envelope, logprobs));
                 }
             }
             Ok(ChatEvent::BlockStart { kind, .. }) => {
@@ -935,15 +931,13 @@ fn tool_call_arguments_chunk(
     chunk
 }
 
-fn metadata_only_chunk(
+fn logprobs_only_chunk(
     envelope: &Arc<StreamResponseEnvelope>,
-    logprobs: Option<ChatLogProbs>,
-    activation_scores: Option<Vec<Vec<f32>>>,
+    logprobs: ChatLogProbs,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
     chunk.choices.push(ChatCompletionStreamChoice {
-        logprobs,
-        activation_scores,
+        logprobs: Some(logprobs),
         ..Default::default()
     });
     chunk

@@ -587,11 +587,11 @@ class EngineCoreReadyResponse:
     config_hash: str | None = None
     enable_expert_parallel: bool = False
     supports_prompt_logprobs: bool = True
+    supports_activation_scores: bool = False
     allow_missing_mm_embeddings: bool = False
     is_kv_consumer: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
-    supports_activation_scores: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -612,7 +612,6 @@ ready_response = EngineCoreReadyResponse(
     instance_id="test-instance",
     supports_lora=True,
     max_loras=8,
-    supports_activation_scores=True,
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,
@@ -643,6 +642,7 @@ ready_response = EngineCoreReadyResponse(
     config_hash="0123456789",
     enable_expert_parallel=True,
     supports_prompt_logprobs=False,
+    supports_activation_scores=True,
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
     max_mm_embeds_per_request=16384,

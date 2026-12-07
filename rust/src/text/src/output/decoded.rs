@@ -127,10 +127,10 @@ pub struct Finished {
 
 /// Sample metadata emitted by one engine output update.
 ///
-/// Token IDs, logprobs and sampling-mask rows share the engine-update clock and
-/// align by generated token position. They may arrive before the corresponding
-/// decoded text is visible or alongside decoded text attributed to earlier
-/// updates.
+/// Token IDs, logprobs, sampling-mask rows and activation-score rows share the
+/// engine-update clock and align by generated token position. They may arrive
+/// before the corresponding decoded text is visible or alongside decoded text
+/// attributed to earlier updates.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SampledDelta {
     /// Engine output-batch timestamp, on the same clock as `RequestTimestamps`.
@@ -337,10 +337,11 @@ pub async fn decoded_text_event_stream(
 
         // Trim tokens and logprobs if we matched stop string.
         if let Some(num_tokens) = truncate_tokens_to {
-            new_activation_scores.drop_trailing(new_token_ids.len() - num_tokens)?;
-            // Like Python's `_trim_surplus_tokens`, drop the routed-expert
-            // rows of the cut tokens from the end of this output's rows.
+            // Like Python's `_trim_surplus_tokens`, drop the routed-expert and
+            // activation-score rows of the cut tokens from the end of this
+            // output's rows.
             new_routed_experts.drop_trailing(new_token_ids.len() - num_tokens)?;
+            new_activation_scores.drop_trailing(new_token_ids.len() - num_tokens)?;
             new_weight_versions.drop_trailing(new_token_ids.len() - num_tokens);
             new_token_ids.truncate(num_tokens);
             if let Some(logprobs) = &mut new_logprobs {

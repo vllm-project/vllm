@@ -91,11 +91,12 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
         );
     }
 
-    // TODO: return the scores on the generate API too.
+    // TODO: return the scores on the generate API too. Render validates the
+    // request it returns here as well.
     if request.sampling_params.inner.return_activation_scores {
         bail_invalid_request!(
-            param = "sampling_params",
-            "`return_activation_scores` is not supported on the generate API."
+            param = "return_activation_scores",
+            "`return_activation_scores` is not supported on the generate and render APIs."
         );
     }
 

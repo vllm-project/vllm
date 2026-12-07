@@ -6181,7 +6181,7 @@ async fn activation_scores_request(
 /// never use activation monitors get the response shape they had before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn openai_responses_omit_activation_fields_when_absent() {
+async fn openai_omits_activation_fields_when_absent() {
     for (endpoint, stream) in [
         ("/v1/completions", false),
         ("/v1/completions", true),
