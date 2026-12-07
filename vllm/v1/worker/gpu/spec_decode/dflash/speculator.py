@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import copy
 from typing import Any
 
 import torch
@@ -41,15 +40,8 @@ class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        parallel_config = vllm_config.parallel_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
-        vllm_config = copy.copy(vllm_config)
-        vllm_config.parallel_config = replace(
-            parallel_config,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
-        )
         super().__init__(vllm_config, device)
 
         # See SpeculativeConfig.prefill_context_kv_only.

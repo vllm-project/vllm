@@ -787,6 +787,7 @@ def sparse_attn_indexer(
     # raise ValueError for an empty list.
     has_prefill = prefill_metadata is not None and bool(prefill_metadata.chunks)
     num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+    pcp_partitioned = attn_metadata_narrowed.pcp_partitioned
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
     # folds the Q scale into `weights` inside fused_indexer_q_rope_quant.
@@ -801,8 +802,8 @@ def sparse_attn_indexer(
     # Keep PCP padding so every rank contributes the same all-gather shape.
     num_tokens = slot_mapping.shape[0]
     if k is not None:
-        # MTP draft decodes are replicated and use an unexpanded slot mapping.
-        if use_pcp and num_tokens > k.shape[0]:
+        # A partitioned slot mapping covers every PCP rank's rows.
+        if pcp_partitioned:
             num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
 
@@ -812,7 +813,7 @@ def sparse_attn_indexer(
             k,
             slot_mapping,
             num_decode_tokens,
-            use_pcp,
+            pcp_partitioned,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
         )
         # scale_fmt can be None, but the function expects str

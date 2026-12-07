@@ -453,6 +453,54 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
     assert attn_metadata == {"target": "Target"}
 
 
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_build_attn_metadata_carries_pcp_layout(pcp_partitioned):
+    """Builders read the forward's PCP layout from the common metadata instead
+    of inferring it from slot-mapping lengths."""
+    seen = []
+
+    def build_metadata(common, _idx):
+        seen.append(common)
+        return "metadata"
+
+    group: Any = SimpleNamespace(
+        metadata_builders=[object()],
+        layer_names=["attn"],
+        kv_cache_spec=None,
+        get_metadata_builder=lambda _idx: SimpleNamespace(
+            supports_update_block_table=False
+        ),
+        build_metadata=build_metadata,
+    )
+    spec = new_kv_cache_spec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["attn"], spec)],
+    )
+    query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+
+    attn_metadata = attn_utils.build_attn_metadata(
+        [[group]],
+        num_reqs=1,
+        num_tokens=4,
+        query_start_loc_gpu=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        max_query_len=4,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        max_seq_len=4,
+        block_tables=[torch.zeros(1, 4, dtype=torch.int32)],
+        slot_mappings=torch.zeros(1, 8, dtype=torch.int64),
+        kv_cache_config=kv_cache_config,
+        pcp_partitioned=pcp_partitioned,
+    )
+
+    assert attn_metadata == {"attn": "metadata"}
+    assert [common.pcp_partitioned for common in seen] == [pcp_partitioned]
+
+
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
     """ALWAYS passes without a bound, other builders need one at least as wide as
     the requested length, and NEVER fails whatever bound a builder reports."""

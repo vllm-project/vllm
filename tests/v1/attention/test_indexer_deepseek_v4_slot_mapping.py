@@ -617,6 +617,7 @@ def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypat
         block_table_tensor=torch.tensor([[0]], dtype=torch.int32),
         slot_mapping=torch.tensor([11, 22, 33, 44], dtype=torch.int64),
         causal=True,
+        pcp_partitioned=True,
     )
 
     metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)

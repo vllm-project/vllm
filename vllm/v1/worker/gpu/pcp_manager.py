@@ -28,14 +28,20 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
-    """Per-step metadata of a PCP rank-local batch."""
+    """Per-step metadata of a PCP-partitioned batch.
+
+    Presence on `InputBatch.pcp` marks the batch as PCP-partitioned (see
+    `CommonAttentionMetadata.pcp_partitioned`). Global-batch fields are
+    populated on scheduled batches and left `None` on capture/profiling
+    dummy batches.
+    """
 
     # Unpadded token count before PCP partitioning. Under adaptive verification,
     # this can be smaller than the sum of global_query_lens_np.
-    global_num_tokens: int
+    global_num_tokens: int | None = None
     # [num_reqs], aligned with local request segments; requests may repeat.
-    global_query_lens_np: np.ndarray
-    global_seq_lens_cpu_upper_bound_np: np.ndarray
+    global_query_lens_np: np.ndarray | None = None
+    global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
 
@@ -729,12 +735,17 @@ class PCPManager:
     def prepare_inputs_for_capture_or_profile(
         self, input_batch: InputBatch
     ) -> InputBatch:
-        """Stage a capture or dummy batch in persistent PCP input buffers."""
+        """Stage a capture or dummy batch in persistent PCP input buffers.
+
+        The batch is marked partitioned: its slot mappings come from
+        get_dummy_slot_mappings, which covers every PCP rank's rows.
+        """
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
+            pcp=PCPBatchMetadata(),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
