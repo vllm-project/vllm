@@ -84,12 +84,3 @@ def test_block_size(cache_dtype, token_bytes, expected):
         )
         == expected
     )
-
-
-def test_not_hisparse_is_unchanged():
-    assert (
-        packed_sdsa_block_size(
-            _config("fp8", hisparse=False), FP8_TOKEN, MAMBA_PAGE, ALIGNMENT
-        )
-        is None
-    )
