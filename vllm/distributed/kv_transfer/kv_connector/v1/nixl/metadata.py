@@ -208,6 +208,8 @@ def compute_nixl_compatibility_hash(
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
         # Model architecture - affects KV cache shape
         "model": model_config.model,
+        "revision": model_config.revision,
+        "code_revision": model_config.code_revision,
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),

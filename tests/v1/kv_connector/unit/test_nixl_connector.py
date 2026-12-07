@@ -5024,6 +5024,35 @@ def test_transfer_mode_changes_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("field", "local_val", "remote_val", "should_match"),
+    [
+        ("revision", None, None, True),
+        ("revision", "rev-a", "rev-a", True),
+        ("revision", "rev-a", "rev-b", False),
+        ("revision", None, "rev-a", False),
+        ("code_revision", "code-a", "code-a", True),
+        ("code_revision", "code-a", "code-b", False),
+        ("code_revision", None, "code-a", False),
+    ],
+)
+def test_model_revision_changes_compatibility_hash(
+    field: str, local_val: str | None, remote_val: str | None, should_match: bool
+):
+    # Regression for #70675: P and D instances serving different revisions of
+    # the same model ID must not share a compatibility hash.
+    local_config = create_vllm_config()
+    remote_config = create_vllm_config()
+    setattr(local_config.model_config, field, local_val)
+    setattr(remote_config.model_config, field, remote_val)
+
+    local_hash = compute_nixl_compatibility_hash(local_config, "FLASH_ATTN")
+    remote_hash = compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN")
+
+    assert (local_hash == remote_hash) is should_match
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
 def test_mamba_checkpoint_backoff_compatibility_hash(mode):
     # Push mode registers D's blocks at the cut D mirrors before P computes, so
