@@ -30,8 +30,8 @@ launch's: every position needs a word from every rank.
 
 All `T` CTAs must be resident at once (they wait for each other): `T <= the
 CUs`, one CTA a CU is enough. The poll is bounded: a launch that never gets its
-words (a rank that did not launch) sets `ShardedMarkovHead.error` and returns
-garbage ids, so the GPU cannot hang forever.
+words (a rank that did not launch) returns garbage ids, so the GPU cannot hang
+forever.
 
 Numerics: the base logits are the lm_head shard's GEMM output, the same bits as
 the slice of vLLM's all-gathered logits. The bias is a sum of 256 exact bf16
@@ -142,7 +142,6 @@ def _markov_head_kernel(
     p7,
     epoch_ptr,  # [1] int32, moved on by the last CTA
     done_ptr,  # [1] int32, CTAs finished
-    err_ptr,  # [1] int32, set by a CTA whose poll timed out
     rank,
     vstart,  # the shard's first token id
     nvalid,  # the shard's token ids that are in the vocabulary
@@ -241,8 +240,6 @@ def _markov_head_kernel(
             got = tl.load(at, cache_modifier=".cv", volatile=True)
             pending = tl.sum(((got >> 33) != tag).to(tl.int32))
             polls += 1
-        if pending > 0:
-            tl.store(err_ptr, 1)
         payload = got & ((1 << 33) - 1)
         win = tl.max(payload, axis=0)
         # the polled lanes are fewer than the MFMA's columns: spread them
@@ -300,7 +297,6 @@ class ShardedMarkovHead:
         self.mail.zero_()
         self.epoch = torch.zeros(1, dtype=torch.int32, device=device)
         self.done = torch.zeros(1, dtype=torch.int32, device=device)
-        self.error = torch.zeros(1, dtype=torch.int32, device=device)
         # nobody may launch before every rank zeroed its mailbox
         torch.accelerator.synchronize()
         tp_agree(True, group)
@@ -331,7 +327,6 @@ class ShardedMarkovHead:
             *self.addresses,
             self.epoch,
             self.done,
-            self.error,
             self.rank,
             self.vocab_start,
             self.nvalid,
