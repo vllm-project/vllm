@@ -2046,11 +2046,19 @@ class RowParallelLinear(LinearBase):
         must be None on success: with reduce_results=False a fused bias add
         is rejected in __init__.
 
+        A layer flipped back to `reduce_results=True` (all-reduce mode)
+        never fuses, so models can toggle the fused path at runtime through
+        `reduce_results` alone.
+
         Subclasses overriding `forward` should call this method (or
         `super().forward()`) so the fused path is not bypassed.
         """
         kernel = self._mmrs_kernel
-        if kernel is None or not kernel.should_run(input_parallel, forward_context):
+        if (
+            kernel is None
+            or self.reduce_results
+            or not kernel.should_run(input_parallel, forward_context)
+        ):
             return None
         return kernel(input_parallel, self)
 

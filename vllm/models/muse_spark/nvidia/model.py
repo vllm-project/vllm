@@ -1076,8 +1076,8 @@ class MuseSparkAttention(nn.Module):
         super().__init__()
         self.layer_idx = extract_layer_index(prefix)
         self.hidden_size = config.hidden_size
-        is_draft = isinstance(config, MuseSparkDSparkConfig)
-        if is_draft:
+        self.is_draft = is_draft = isinstance(config, MuseSparkDSparkConfig)
+        if self.is_draft:
             self.use_rope = config.use_rope
             self.count_backward_layer_id = self.layer_idx
             if config.every_n_layers_nope is not None:
@@ -1433,10 +1433,10 @@ class MuseSparkAttention(nn.Module):
             if fused is not None:
                 return fused
             output, _ = self.o_proj(attn_output)
-            # Layers that did not opt in (draft layers) reduce-scatter
-            # explicitly; the opted-in fallback already did inside the
-            # layer.
-            if not self.o_proj._fused_gemm_comms:
+            # Draft layers did not opt into fused comms, so they
+            # reduce-scatter explicitly; the opted-in fallback already did
+            # inside the layer.
+            if self.is_draft:
                 output = sp_reduce_scatter(output)
             return output
         # Below the SP token threshold the batch stays replicated, so the
@@ -1787,12 +1787,9 @@ class MuseSparkModel(LlamaModel):
         first.is_sequence_parallel_input = False
         first.is_sequence_parallel = False
         first.self_attn.is_sequence_parallel_output = False
+        # reduce_results=True is the runtime off-switch: the layer
+        # all-reduces and its bound MMRS kernel never fires.
         first.self_attn.o_proj.reduce_results = True
-        # The o_proj no longer owns a collective; drop the fused-comms opt-in
-        # and the bound MMRS kernel so a later fused-RS lookup cannot fire on
-        # the replicated path.
-        first.self_attn.o_proj._fused_gemm_comms = False
-        first.self_attn.o_proj._mmrs_kernel = None
         first.feed_forward.is_sequence_parallel = False
         second.is_sequence_parallel_input = False
 

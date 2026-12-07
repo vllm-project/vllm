@@ -373,6 +373,18 @@ def test_row_common_entry_returns_none_without_kernel():
     assert layer.try_fused_gemm_comm(torch.zeros(4, 1), None) is None
 
 
+def test_row_bound_kernel_never_fuses_in_all_reduce_mode():
+    """reduce_results=True is the runtime off-switch for the bound kernel."""
+    kernel = Mock()
+    kernel.should_run.return_value = True
+    layer = _row_layer()
+    layer._mmrs_kernel = kernel
+    layer.reduce_results = True
+
+    assert layer.try_fused_gemm_comm(torch.zeros(4, 1), None) is None
+    kernel.should_run.assert_not_called()
+
+
 def test_row_reduce_results_keeps_all_reduce(monkeypatch):
     """reduce_results=True always all-reduces, even when opted in."""
     output_parallel = torch.arange(4, dtype=torch.float32).view(2, 2)
