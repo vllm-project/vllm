@@ -1051,7 +1051,7 @@ class RoutedExperts(PluggableLayer):
                         f"{bias.shape} for {self.layer_name}"
                     )
                 # Routing simulation uses a zero, non-persistent buffer.
-                if not isinstance(bias, torch.nn.Buffer):
+                if not (isinstance(bias, torch.nn.Buffer) and not bias.persistent):
                     copy_weight_(bias, loaded_weight)
                 yield expert_name
                 continue
