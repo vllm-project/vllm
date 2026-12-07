@@ -26,5 +26,5 @@ target "test-ci-arm64" {
   ]
   cache-to = CACHE_TO == "" ? [] : ["type=registry,ref=${CACHE_TO},mode=max,compression=zstd,ignore-error=true"]
   tags     = [IMAGE_TAG]
-  output   = ["type=registry,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true"]
+  output   = ["type=registry,compression=zstd,compression-level=6,force-compression=true,oci-mediatypes=true"]
 }
