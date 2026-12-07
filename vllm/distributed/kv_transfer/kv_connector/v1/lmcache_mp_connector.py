@@ -16,7 +16,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -1357,14 +1357,24 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
 
         return self.scheduler_adapter.reset_cache()
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
-        """Bind GPU block pool so that we can touch blocks during stores.
-        Called by Scheduler after kv_cache_manager is ready."""
-        if self.role == KVConnectorRole.SCHEDULER:
-            logger.info("Bind GPU block pool in LMCacheMPConnector scheduler")
-            self._gpu_block_pool = gpu_block_pool
+    def bind_gpu_block_pools(self, gpu_block_pools: Sequence["BlockPool"]) -> None:
+        if self.role != KVConnectorRole.SCHEDULER:
+            return
+        if self.lazy_offload:
+            pools = set(gpu_block_pools)
+        elif self._save_unfull_chunk:
+            pools = {gpu_block_pools[group] for group in self._boundary_state_groups}
+        else:
+            return
+        if len(pools) > 1:
+            raise ValueError(
+                "LMCache MP lazy offload and boundary-state stores require "
+                "a shared GPU block pool for the groups they pin."
+            )
+        if pools:
+            self._gpu_block_pool = pools.pop()
             if self.lazy_offload:
-                self._lazy_offload_manager.bind_block_pool(gpu_block_pool)
+                self._lazy_offload_manager.bind_block_pool(self._gpu_block_pool)
 
     def get_num_new_matched_tokens(
         self,
