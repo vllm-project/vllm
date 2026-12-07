@@ -11,6 +11,12 @@ someone else's figure, not re-measured here; **SUPPOSÉ** = inference.
 
 ## Verdict
 
+- **Swift alone scores 82/83 on the verified items — exactly the ceiling of the two local
+  models together — and its only miss is `t05`, the item neither local model passes.** So on
+  this bench the collaboration of the two local models does not beat the verifier used alone:
+  the best achievable selector reaches 82/83, the two deployable selectors (verifier montage,
+  Voltron routing) reach 80/83, and Swift is 82. The case for the local pair is cost and
+  availability, not accuracy, and neither is measured here. Detail in "Results — Swift alone".
 - **The two models fail on different items.** On the 91-item bench, MiniCPM5 (vLLM) alone
   scores 86 and Mellum alone 82–85; taken together they get 88–90 items right at least
   once. That is the **ceiling of any selector**, not a measured gain: it comes from
@@ -120,6 +126,34 @@ Mellum is the noisier of the two: 14 items flip between passes against 8 for Min
 | MiniCPM5 s42 + Mellum 43 | 33/91 | 0 | 58 | 56 |
 | MiniCPM5 s42 + Mellum 44 | 36/91 | 0 | 55 | 53 |
 | MiniCPM5 s42 + Mellum 45 | 33/91 | 0 | 58 | 55 |
+
+## Results — Swift alone (the reference the montage was missing)
+
+One pass on the 83 items under the coordinator's 8K-token ceiling, 2026-12-07 06:36–07:02Z:
+greedy, one call in flight, the capacity gate read before every call and waited on while red,
+no parallelism, `max_tokens` 8192. **VÉRIFIÉ**, and it ran on the production engine under live
+fleet traffic.
+
+| | score | calls | tokens (prompt + completion) | wall out of gate time |
+|---|:--:|:--:|---|---|
+| **Swift alone** | **82/83** | 83 | 24 063 + 25 871 | 25.7 min |
+| montage (both producers, Swift selects) | 80/83 | 83 | 48 172 + 42 493 | 49.9 min |
+| fixed routing by section / Voltron class | 80/83 | 0 / +3 | — | 60.8 s (Voltron) |
+| best producer alone | 78/83 | 0 | — | — |
+| ceiling (either producer right) | 82/83 | — | — | — |
+
+- **Swift's only miss is `t05`** — the item both local producers also fail. Swift alone attains
+  the two-producer ceiling exactly, and no achievable selector reaches it.
+- **The montage is 2 items behind asking Swift directly**, for the same 83 calls and ~1.9× the
+  tokens: on this bench the collaboration buys no accuracy at all. What it could buy is cost
+  (the producers run on the seat's own card; every verifier call is time on the fleet's only
+  big engine) and availability (when Swift is loaded or absent) — both unmeasured.
+- The verifier is also the slower arm per call: 49.9 min of call time against Swift's 25.7 min
+  on the same engine, because each verifier prompt carries two full candidate answers.
+- Gate readings during the pass: **104 readings, 101 green, 2 yellow, 1 red** (one 120 s wait,
+  at the start), median 6.7 s per reading — the pass never came near the stop thresholds
+  (`waiting ≥ 5`, `kv ≥ 95 %`); `waiting` stayed 0 throughout.
+- Per item: `.tmp/harness/solo-swift.jsonl` (verdict, tokens, seconds, no model text).
 
 ## Results — verifier montage
 
@@ -234,10 +268,10 @@ fallback stage the workshop brief said to stop on.
 
 ## What is not measured
 
-- **Swift alone on the same items.** Without that reference, the montage is only compared
-  with its producers; whether the verifier is worth its calls against "ask Swift directly"
-  is open. The coordinator granted one pass on 2026-12-07 (83 calls, greedy, one call in
-  flight, gate before each): not run at the time of writing.
+- **Cost and availability, the two axes where the local pair could still win.** Swift alone
+  is 2 items ahead for the same 83 calls; the producers cost nothing external. No measurement
+  of tokens per correct answer, of the pair under a loaded Swift, or of the pair when the
+  engine is absent was taken. The bench ranks accuracy only.
 - Montage (d) (MiniCPM5 twice): not run. Montage (e) is measured above. Voltron's service
   refuses judgments by contract (`extract`, `classify`, `numbers`, `diff` only), so it
   cannot replace the verifier: its place is upstream, as a router.
