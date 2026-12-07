@@ -128,6 +128,12 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
         patch.dict(sys.modules, {"mooncake.store": fake_mooncake_store}),
         patch.object(mooncake_store_worker, "MooncakeStoreConfig") as MCfg,
         patch.object(mooncake_store_worker, "LookupKeyServer"),
+        patch.object(mooncake_store_worker, "_probe_master"),
+        patch.object(
+            mooncake_store_worker,
+            "_all_ranks_connected",
+            side_effect=lambda connected: connected,
+        ),
         patch.object(mooncake_store_worker, "get_pp_group"),
         patch(
             "torch.distributed.all_gather_object",

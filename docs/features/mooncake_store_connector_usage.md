@@ -388,13 +388,13 @@ The connector supports the [Process Checkpoint APIs](../serving/online_serving/R
 registrations and master session, and any segment it mounted. Keys in other
 segments stay readable. `/checkpoint/restore` connects again from the restored
 process's address and registers the KV cache when it wakes. Because Mooncake
-retries an unreachable master for minutes, restore first opens a TCP
-connection to a `host:port` master and gives up after 2 seconds.
+retries an unreachable master for minutes, start-up and restore first open a
+TCP connection to a `host:port` master and give up after 2 seconds.
 
-If any rank cannot reach the store at restore, every rank serves without it:
-lookups find nothing, saves skip the store, and `vllm:mooncake_store_connected`
-drops to 0. The engine connects again only at its next restore, so a serving
-process needs a restart to use the store again.
+If any rank cannot reach the store at start-up or restore, every rank serves
+without it: lookups find nothing, saves skip the store, and
+`vllm:mooncake_store_connected` drops to 0. The engine connects again only at
+its next restore, so a serving process needs a restart to use the store again.
 
 Checkpoints are refused with `reuse_pd_transfer_engine`, hisparse, or
 `MOONCAKE_REQUESTER_LOCAL_HOSTNAME` set; the refusal names the option.

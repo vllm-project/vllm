@@ -1806,9 +1806,9 @@ class MooncakeStoreWorker:
         self.store = MooncakeDistributedStore()
         self.store_service = MooncakeStoreService(self.store)
         self._store_config = store_config
-        setup_mooncake_store(
-            self.store, store_config, local_hostname, engine=shared_engine
-        )
+        self._kv_connector_stats_lock = threading.Lock()
+        self.kv_connector_stats = MooncakeStoreConnectorStats()
+        self._connect(local_hostname, engine=shared_engine)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
@@ -1885,8 +1885,6 @@ class MooncakeStoreWorker:
         # Device regions unregistered for sleep and not yet registered again.
         self._released_regions: set[int] = set()
         self.finished_store_req: set[str] = set()
-        self._kv_connector_stats_lock = threading.Lock()
-        self.kv_connector_stats = MooncakeStoreConnectorStats()
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
@@ -2434,7 +2432,7 @@ class MooncakeStoreWorker:
                 seen_storage_ptrs.add(base_addr)
                 region_len = cache_storage.nbytes()
                 if register_kv:
-                    ret = self.store.register_buffer(base_addr, region_len)
+                    ret = self._register_buffer(base_addr, region_len)
                     if ret != 0:
                         logger.error(
                             "register_buffer failed for addr %#x len %d: %d",
@@ -2521,7 +2519,7 @@ class MooncakeStoreWorker:
                 registered_len = registered_buffers.get(base_addr)
                 if registered_len is None:
                     if register_kv:
-                        ret = self.store.register_buffer(base_addr, region_len)
+                        ret = self._register_buffer(base_addr, region_len)
                         if ret != 0:
                             mem_kind = "host" if is_host_resident else "device"
                             raise RuntimeError(
@@ -2627,6 +2625,22 @@ class MooncakeStoreWorker:
         logger.info(
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
+        if not self._connected:
+            self._released_regions.update(self._device_regions)
+
+    def _register_buffer(self, addr: int, length: int) -> int:
+        """Register a KV region with the store; while disconnected, leave it
+        for the next restore.
+
+        Args:
+            addr: The region's start address.
+            length: The region's length in bytes.
+
+        Returns:
+            The store's return code, or 0 while disconnected.
+
+        """
+        return self.store.register_buffer(addr, length) if self._connected else 0
 
     def unregister_kv_caches(self) -> None:
         """Unregister device KV buffers after the engine has drained transfers."""
@@ -2655,14 +2669,28 @@ class MooncakeStoreWorker:
         self._released_regions.update(self._device_regions)
 
     def checkpoint_restore(self) -> None:
-        """Connect from this process's current address. Unless every rank of
+        """Connect from this process's current address."""
+        self._connect(rdma_utils.get_requester_local_hostname(get_ip()))
+
+    def _connect(self, local_hostname: str, engine: Any | None = None) -> None:
+        """Connect to the store, at start-up or restore. Unless every rank of
         the engine connects, all of them serve without the store until the
-        next restore."""
-        local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
+        next restore.
+
+        Args:
+            local_hostname: The address this client registers with the master.
+            engine: An existing TransferEngine to attach to, or None.
+
+        Raises:
+            RuntimeError: A rank that connected could not close its client.
+
+        """
         start = time.perf_counter()
         try:
             _probe_master(self._store_config.master_server_address)
-            setup_mooncake_store(self.store, self._store_config, local_hostname)
+            setup_mooncake_store(
+                self.store, self._store_config, local_hostname, engine=engine
+            )
             connected = True
         except (OSError, RuntimeError):
             logger.exception("Mooncake store unreachable from %s", local_hostname)
@@ -2676,7 +2704,7 @@ class MooncakeStoreWorker:
             status="ok" if self._connected else "error",
         )
         if not self._connected:
-            logger.error("Mooncake store unreachable at restore; serving without it")
+            logger.error("Mooncake store unreachable; serving without it")
             if connected and self.store.close() != 0:
                 raise RuntimeError("Mooncake store close failed")
 

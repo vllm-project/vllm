@@ -608,6 +608,8 @@ def _patch_worker_runtime(
     monkeypatch.setattr(worker, "get_dcp_group", lambda: dcp_group)
     monkeypatch.setattr(worker, "get_ip", lambda: local_ip)
     monkeypatch.setattr(worker, "LookupKeyServer", MagicMock())
+    monkeypatch.setattr(worker, "_probe_master", lambda address: None)
+    monkeypatch.setattr(worker, "_all_ranks_connected", lambda connected: connected)
 
 
 def test_create_mem_pool_returns_none_when_unconfigured():
@@ -6407,6 +6409,62 @@ def test_restore_skips_setup_when_the_master_refuses(monkeypatch):
     store_worker.checkpoint_restore()
     assert store_worker.store.hostname is None
     assert _lookup(store_worker, 32, _hashes(b"a", b"b")).hit_length == 0
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("failure", ["refused", "setup"])
+def test_start_without_store_serves_without_it(monkeypatch, failure):
+    """A worker that cannot reach the master at start-up comes up without
+    the store instead of failing."""
+    store = _FakeConnectingStore()
+    store.reachable = failure != "setup"
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch)
+    monkeypatch.setattr(
+        worker.MooncakeStoreConfig,
+        "load_from_config",
+        staticmethod(lambda: _make_config()),
+    )
+    if failure == "refused":
+
+        def refuse(address: str) -> None:
+            raise ConnectionRefusedError(address)
+
+        monkeypatch.setattr(worker, "_probe_master", refuse)
+
+    store_worker = worker.MooncakeStoreWorker(
+        _make_vllm_config(), _make_kv_cache_config()
+    )
+
+    assert not store_worker._connected
+    assert store.hostname is None
+    stats = store_worker.get_kv_connector_stats()
+    assert stats is not None
+    assert [record["status"] for record in stats.data["connect"]] == ["error"]
+
+
+@pytest.mark.cpu_test
+def test_registration_waits_for_a_connection(monkeypatch):
+    """Without the store, KV regions are left for the restore that connects."""
+    monkeypatch.setattr(worker, "get_ip", lambda: "10.0.0.8")
+    monkeypatch.setattr(worker, "_all_ranks_connected", lambda connected: connected)
+    monkeypatch.setattr(worker, "_probe_master", lambda address: None)
+    store_worker = _make_bare_worker(num_gpu_blocks=2)
+    store_worker.token_dbs[0].store_layout = MagicMock()
+    store_worker.store = _FakeConnectingStore()
+    store_worker._store_config = _make_config()
+    store_worker._connected = False
+    caches = {n: torch.zeros(2, 4) for n in ("layer0", "__cross_layer__")}
+    _register_with_mocked_threads(store_worker, caches)
+    assert store_worker.store.registered == {}
+
+    store_worker.unregister_kv_caches()
+    store_worker.checkpoint_prepare()
+    store_worker.checkpoint_restore()
+    store_worker.restore_kv_caches()
+    assert store_worker.store.registered == {
+        c.data_ptr(): c.nbytes for c in caches.values()
+    }
 
 
 @pytest.mark.cpu_test
