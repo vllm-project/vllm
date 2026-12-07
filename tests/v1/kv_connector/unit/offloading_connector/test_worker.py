@@ -281,7 +281,8 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
 
     assert worker.worker is not None
     worker.worker.submit_store.assert_not_called()
-    worker.worker.wait.assert_called_once_with({10})
+    worker.worker.make_compute_wait.assert_called_once_with({10})
+    worker.worker.wait.assert_not_called()
     assert metadata.store_jobs == {}
     meta = worker.build_connector_worker_meta()
     assert meta is not None
@@ -876,3 +877,92 @@ def test_register_kv_caches_uniform_type(backend):
     assert layer_b_mapping is not None
     assert layer_a_mapping.parallelism_agnostic
     assert not layer_b_mapping.parallelism_agnostic
+
+
+def _cpu_worker(worker, runtime=None):
+    from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
+
+    return CPUOffloadingWorker(
+        worker._kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=NUM_BLOCKS,
+        runtime=runtime,
+    )
+
+
+def test_make_compute_wait_covers_every_direction_handler():
+    """Store, regular load and expedited load leave the host unblocked."""
+    from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker, runtime=MagicMock(spec=DeviceRuntime))
+    handlers = (
+        worker._store_handler,
+        worker._load_handler,
+        worker._expedited_load_handler,
+    )
+    for handler in handlers:
+        handler.make_compute_wait = MagicMock()
+
+    worker.make_compute_wait({3})
+
+    for handler in handlers:
+        handler.make_compute_wait.assert_called_once_with({3})
+
+
+def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _store_metadata(25)
+    metadata.jobs_to_flush = {25}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({25})
+    worker.worker.wait.assert_not_called()
+
+
+def test_a_flushed_load_job_makes_compute_wait():
+    """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _empty_metadata()
+    metadata.jobs_to_flush = {77}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({77})
+    worker.worker.wait.assert_not_called()
+
+
+def test_make_compute_wait_covers_only_the_flush_jobs():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(50))
+    metadata = _store_metadata(51)
+    metadata.jobs_to_flush = {51}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({51})
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
+    """A fresh store makes compute wait without blocking the host."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    device_ptrs = resolve_device_pointers(
+        GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+        connector_worker._kv_caches,
+    )
+    assert worker.submit_store(1, device_ptrs, CPULoadStoreSpec([0]))
+
+    worker.make_compute_wait({1})
+    torch.accelerator.current_stream().synchronize()
+
+    finished = worker.get_finished()
+    assert [(r.job_id, r.success) for r in finished] == [(1, True)]
