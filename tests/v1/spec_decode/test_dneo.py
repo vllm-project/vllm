@@ -26,10 +26,6 @@ def _speculators_config(**overrides) -> dict:
         "conv_kernel_size": 2,
         "conv_group_size": 16,
         "causal_head_rank": 256,
-        "causal_head_folded_rank": 128,
-        "feature_encoder": "mofa",
-        "shared_feature_encoder": True,
-        "feature_source": "attention_input",
         "prefix_only_attention": True,
         "rejection_memory": True,
         "sample_from_anchor": False,
@@ -66,7 +62,6 @@ def test_update_dneo_translates_a_speculators_config():
         "prefix_only_attention": True,
         "rejection_memory": True,
         "causal_head_rank": 256,
-        "causal_head_folded_rank": 128,
     }
     assert hf["block_size"] == 16
 
@@ -74,9 +69,6 @@ def test_update_dneo_translates_a_speculators_config():
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"feature_encoder": "diagonal"},
-        {"shared_feature_encoder": False},
-        {"feature_source": "residual"},
         {"causal_head_rank": 0},
         {"prefix_only_attention": False, "rejection_memory": True},
     ],
@@ -198,7 +190,6 @@ def test_reduced_vocab_checkpoint_loads_and_drafts(monkeypatch, tmp_path):
             draft_vocab_size=draft_vocab,
             conv_group_size=16,
             causal_head_rank=rank,
-            causal_head_folded_rank=rank,
         ),
         pre_trained_config,
     )

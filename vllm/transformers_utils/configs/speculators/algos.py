@@ -123,17 +123,6 @@ def update_dneo(config_dict: dict, pre_trained_config: dict) -> None:
 
     `aux_hidden_state_layer_ids` are used as is: id `i` is layer `i`'s input.
     """
-    encoder = (
-        config_dict.get("feature_encoder", "mofa"),
-        config_dict.get("shared_feature_encoder", True),
-        config_dict.get("feature_source", "attention_input"),
-    )
-    if encoder != ("mofa", True, "attention_input"):
-        raise ValueError(
-            "vLLM serves DNeo with a shared MoFA encoder over the target's "
-            "attention inputs only, got (feature_encoder, shared_feature_encoder, "
-            f"feature_source)={encoder}"
-        )
     if config_dict.get("causal_head_rank", 0) <= 0:
         raise ValueError("vLLM serves DNeo with its causal head only")
     prefix_only = config_dict.get("prefix_only_attention", True)
@@ -158,9 +147,6 @@ def update_dneo(config_dict: dict, pre_trained_config: dict) -> None:
         "prefix_only_attention": prefix_only,
         "rejection_memory": rejection_memory,
         "causal_head_rank": config_dict["causal_head_rank"],
-        "causal_head_folded_rank": config_dict.get(
-            "causal_head_folded_rank", config_dict["causal_head_rank"]
-        ),
     }
 
 

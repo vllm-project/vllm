@@ -70,7 +70,6 @@ class DNeoCausalHead(nn.Module):
         draft_vocab_size: int,
         hidden_size: int,
         rank: int,
-        folded_rank: int,
         block_size: int,
         params_dtype: torch.dtype,
         prefix: str = "",
@@ -78,7 +77,7 @@ class DNeoCausalHead(nn.Module):
         super().__init__()
         # Embeddings are indexed by the previous token, in the target vocabulary.
         self.markov_w1 = VocabParallelEmbedding(
-            vocab_size, folded_rank, prefix=maybe_prefix(prefix, "markov_w1")
+            vocab_size, rank, prefix=maybe_prefix(prefix, "markov_w1")
         )
         self.predecessor_codebook = VocabParallelEmbedding(
             vocab_size, rank, prefix=maybe_prefix(prefix, "predecessor_codebook")
@@ -93,14 +92,14 @@ class DNeoCausalHead(nn.Module):
         )
         self.latent_projection = ReplicatedLinear(
             rank,
-            folded_rank,
+            rank,
             bias=False,
             params_dtype=params_dtype,
             prefix=maybe_prefix(prefix, "latent_projection"),
             return_bias=False,
         )
         self.markov_w2 = ParallelLMHead(
-            draft_vocab_size, folded_rank, prefix=maybe_prefix(prefix, "markov_w2")
+            draft_vocab_size, rank, prefix=maybe_prefix(prefix, "markov_w2")
         )
         self.markov_scale = nn.Parameter(
             torch.ones(block_size, dtype=params_dtype), requires_grad=False
@@ -168,7 +167,6 @@ class DNeoQwen3Model(DFlashQwen3Model):
             or config.vocab_size,
             hidden_size=config.hidden_size,
             rank=int(dneo["causal_head_rank"]),
-            folded_rank=int(dneo["causal_head_folded_rank"]),
             block_size=int(config.block_size),
             params_dtype=dtype,
             prefix=maybe_prefix(prefix, "causal_head"),
