@@ -566,7 +566,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             if marker_source is not None and not marker_source.do_probe:
                 owner_key = (marker_source.peer_id, marker_source.kv_request_id)
                 if owner_key not in self._source_owners:
-                    marker_session = self._sessions.get(marker_source.peer_id)
+                    marker_session = self._get_or_create_session(marker_source.peer_id)
                     if marker_session is not None:
                         marker_session.finish_request(
                             marker_source.kv_request_id, notify_peer=True

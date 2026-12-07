@@ -514,9 +514,11 @@ class TestSourceOwnership:
         ],
     )
     def test_abort_cleanup_only_notifies_prefiller_without_live_owner(
-        self, params_factory, notifies_peer
+        self, monkeypatch, params_factory, notifies_peer
     ):
-        mgr, session = self._manager_with_session()
+        mgr = _make_manager()
+        session = _FakeSession(peer_id="10.0.0.1:8000")
+        monkeypatch.setattr(mgr, "_get_or_create_session", lambda peer_id: session)
         params = params_factory(kv_request_id="shared")
         cleanup = _req_context(
             params,
