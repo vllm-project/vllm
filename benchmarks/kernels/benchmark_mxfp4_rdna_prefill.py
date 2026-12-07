@@ -99,7 +99,7 @@ def main() -> None:
             for k in PIECES:
                 total[k] += c * t[k]
             print(f"  {N:>6} {K:>6}  " + "".join(f"{t[k]:>10.3f}" for k in PIECES))
-            torch.cuda.empty_cache()
+            torch.accelerator.empty_cache()
         print("  model         " + "".join(f"{total[k]:>10.1f}" for k in PIECES))
         f = total["fallback"]
         print(
