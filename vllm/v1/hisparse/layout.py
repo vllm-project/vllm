@@ -111,45 +111,55 @@ def get_hisparse_kv_cache_groups(
     return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
 
 
-# Layers per state group with NVFP4 K/V. The core page is small there (288 B per
-# token and layer against 512 B for FP8), so the packed block is set by the state
-# page and grows with the group size: 10-layer groups give a 1152-token block,
-# 6-layer groups 704, near the FP8 block of 640.
-NVFP4_STATE_GROUP_LAYERS = 6
-
-
 def get_state_group_layers(vllm_config: VllmConfig, num_sparse_layers: int) -> int:
     """Target layers per state group: the number of sparse sources, as the default
-    hybrid grouping does, or fewer with NVFP4 K/V (see NVFP4_STATE_GROUP_LAYERS)."""
-    if vllm_config.cache_config.cache_dtype == "nvfp4":
-        return min(NVFP4_STATE_GROUP_LAYERS, num_sparse_layers)
-    return num_sparse_layers
+    hybrid grouping does, unless the model asks for another size with
+    `get_hisparse_state_group_layers(vllm_config, num_sparse_layers)`."""
+    model_config = vllm_config.model_config
+    model_cls, _ = model_config.registry.resolve_model_cls(
+        model_config.architectures, model_config
+    )
+    hook = getattr(model_cls, "get_hisparse_state_group_layers", None)
+    if hook is None:
+        return num_sparse_layers
+    return hook(vllm_config, num_sparse_layers)
 
 
-def plan_state_groups(
-    vllm_config: VllmConfig, num_sparse_layers: int, num_state_layers: int
-) -> tuple[int, ...]:
+def get_hisparse_kv_cache_layout(vllm_config: VllmConfig) -> str:
+    """The KV cache layout HiSparse asks for: block-outermost, `BLHNC` for a model
+    with one KV head (MLA) and `BLNHC` otherwise, unless the model names its own
+    with `get_hisparse_kv_cache_layout(vllm_config)`."""
+    model_config = vllm_config.model_config
+    model_cls, _ = model_config.registry.resolve_model_cls(
+        model_config.architectures, model_config
+    )
+    hook = getattr(model_cls, "get_hisparse_kv_cache_layout", None)
+    if hook is not None:
+        return hook(vllm_config)
+    return "BLHNC" if model_config.use_mla else "BLNHC"
+
+
+def plan_state_groups(target_layers: int, num_state_layers: int) -> tuple[int, ...]:
     """Layers in each state group, e.g. (6, 6, 6, 6, 6, 5, 5) for 40 state layers
-    and 12 sparse layers with NVFP4 K/V.
+    and a target of 6 (see get_state_group_layers).
 
     The regular layers are grouped without the sparse ones, so a hybrid model's
     state layers would form one group however many there are. A group's page is
     the sum of its layers' pages and the largest group's page sets the pool
     block, so the sparse groups would use a small part of every block they take.
     Size the groups as the default hybrid grouping does, by the smallest layer
-    count among the types: here the sparse sources (see get_state_group_layers).
-    Fewer than 1.5 times that stay one group, so a few extra layers don't leave
-    a small group; more are dealt out evenly, as `_split_regular_groups` does.
+    count among the types: here the sparse sources. Fewer than 1.5 times the
+    target stay one group, so a few extra layers don't leave a small group; more
+    are dealt out evenly, as `_split_regular_groups` does.
 
-    The block size of a model with state layers (`packed_sdsa_block_size`) is
-    sized from the largest group of this plan, so both use it.
+    A model that packs its block rows (`get_packed_hybrid_block_size`) sizes the
+    block from the largest group of this plan, so both use it.
     """
-    target = get_state_group_layers(vllm_config, num_sparse_layers)
     if not num_state_layers:
         return ()
-    if target <= 0 or num_state_layers < target * 1.5:
+    if target_layers <= 0 or num_state_layers < target_layers * 1.5:
         return (num_state_layers,)
-    num_groups = cdiv(num_state_layers, target)
+    num_groups = cdiv(num_state_layers, target_layers)
     base, extra = divmod(num_state_layers, num_groups)
     return tuple(base + (i < extra) for i in range(num_groups))
 
@@ -162,17 +172,18 @@ def _split_regular_groups(
 ) -> list[KVCacheGroup]:
     """Split the state layers into the groups `plan_state_groups` plans. Layers are
     dealt out round robin, as the default grouping does."""
-    # Only state layers outnumber the sparse sources this way in a hybrid model.
+    # Only a hybrid model has state layers; others never ask the model for a size.
     if not any(
         isinstance(spec, MambaSpec)
         for group in regular_groups
         for spec in group.kv_cache_specs.values()
     ):
         return regular_groups
+    target_layers = get_state_group_layers(vllm_config, num_sparse_layers)
     split: list[KVCacheGroup] = []
     for group in regular_groups:
         layers = group.layer_names
-        num_groups = len(plan_state_groups(vllm_config, num_sparse_layers, len(layers)))
+        num_groups = len(plan_state_groups(target_layers, len(layers)))
         if num_groups <= 1:
             split.append(group)
             continue

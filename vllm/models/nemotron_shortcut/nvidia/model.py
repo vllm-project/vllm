@@ -68,6 +68,7 @@ from .sdsa import (
 )
 from .sdsa.sdsa_cache import (
     SDSA_LAYER_TYPES,
+    hisparse_state_group_layers,
     packed_sdsa_block_size,
 )
 
@@ -861,6 +862,17 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
         return packed_sdsa_block_size(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
+
+    @classmethod
+    def get_hisparse_state_group_layers(
+        cls, vllm_config: VllmConfig, num_sparse_layers: int
+    ) -> int:
+        return hisparse_state_group_layers(vllm_config, num_sparse_layers)
+
+    @classmethod
+    def get_hisparse_kv_cache_layout(cls, vllm_config: VllmConfig) -> str:
+        # One KV head but not MLA: the SDSA backends accept only block-outer BLHNC.
+        return "BLHNC"
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(

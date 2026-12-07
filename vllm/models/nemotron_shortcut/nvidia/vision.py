@@ -1396,3 +1396,9 @@ class NemotronShortcutForConditionalGeneration(
     get_packed_hybrid_block_size = (
         NemotronShortcutForCausalLM.get_packed_hybrid_block_size
     )
+    get_hisparse_state_group_layers = (
+        NemotronShortcutForCausalLM.get_hisparse_state_group_layers
+    )
+    get_hisparse_kv_cache_layout = (
+        NemotronShortcutForCausalLM.get_hisparse_kv_cache_layout
+    )
