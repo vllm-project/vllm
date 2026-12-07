@@ -1683,7 +1683,7 @@ class MooncakeStoreWorker:
         # Resolve before connecting so a missing build identity fails fast.
         cache_prefix = _resolve_cache_prefix(vllm_config)
         try:
-            from mooncake.store import (  # type: ignore
+            from mooncake.store import (
                 MooncakeDistributedStore,
                 ReplicateConfig,
             )
@@ -1864,7 +1864,7 @@ class MooncakeStoreWorker:
             and kv_cache_config.has_mamba_layers
             and kv_cache_config.prefix_cache_retention_interval == 0
         ):
-            kv_cache_config.prefix_cache_retention_interval = self.block_size
+            kv_cache_config.prefix_cache_retention_interval = None
         self.coord = MooncakeStoreCoordinator.from_kv_cache_config(
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )

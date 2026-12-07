@@ -24,22 +24,25 @@ pub use event::{
 };
 use futures::{StreamExt, TryStreamExt as _};
 pub use llm_multimodal::MediaContentPart;
-pub use multimodal::{InputAudioFormat, mm_request_span, mm_timing_layer};
+pub use multimodal::{InputAudioFormat, MultimodalRegistry, mm_request_span, mm_timing_layer};
 use output::apply_output_grammar;
 pub use output::{
     ChatOutputProcessor, DefaultChatOutputProcessor, DynChatOutputProcessor, ResolvedParsers,
 };
 pub use parser::reasoning::{
-    ReasoningDelta, ReasoningError, ReasoningParser, ReasoningParserFactory,
+    ReasoningDelta, ReasoningError, ReasoningParser, ReasoningParserRegistry,
 };
-pub use parser::tool::{ToolParser, ToolParserError, ToolParserFactory};
-pub use parser::{ParserSelection, ToolStrictLevel, validate_parser_overrides};
+pub use parser::tool::{ToolParser, ToolParserError, ToolParserRegistry};
+pub use parser::unified::UnifiedParserRegistry;
+pub use parser::{ParserSelection, ToolStrictLevel};
 pub use reasoning::EffortValue;
+pub use registry::{ModelRegistry, Registry, register_builtin_models};
 pub use renderer::hf::ChatTemplateContentFormatOption;
 pub use renderer::{
     ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
     DynChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
-    MediaPartSource, Qwen4ChatRenderer, RenderedPrompt, RendererSelection,
+    MediaPartSource, Qwen4ChatRenderer, RenderedPrompt, RendererContext, RendererRegistry,
+    RendererSelection,
 };
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
@@ -58,6 +61,7 @@ pub mod multimodal;
 mod output;
 mod parser;
 mod reasoning;
+mod registry;
 mod renderer;
 mod request;
 mod stream;
@@ -607,54 +611,60 @@ impl ChatLlm {
 mod tests {
     use thiserror_ext::AsReport;
 
-    use super::{ParserSelection, validate_parser_overrides};
+    use super::ParserSelection;
     use crate::parser::reasoning::names;
+    use crate::registry::{builtin, test_registry};
 
     #[test]
     fn validate_parser_overrides_accepts_registered_names() {
-        validate_parser_overrides(
-            &ParserSelection::Explicit("llama3_json".to_string()),
-            &ParserSelection::Explicit(names::QWEN3.to_string()),
-        )
-        .unwrap();
+        builtin()
+            .validate_parser_overrides(
+                &ParserSelection::Explicit("llama3_json".to_string()),
+                &ParserSelection::Explicit(names::QWEN3.to_string()),
+            )
+            .unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_accepts_explicit_kimi_k3() {
         let selection = ParserSelection::Explicit("kimi_k3".to_string());
-        validate_parser_overrides(&selection, &selection).unwrap();
+        builtin().validate_parser_overrides(&selection, &selection).unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_accepts_explicit_hf() {
         let selection = ParserSelection::Explicit("hf".to_string());
-        validate_parser_overrides(&selection, &selection).unwrap();
+        builtin().validate_parser_overrides(&selection, &selection).unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_accepts_auto_and_none() {
-        validate_parser_overrides(&ParserSelection::Auto, &ParserSelection::None).unwrap();
+        test_registry()
+            .validate_parser_overrides(&ParserSelection::Auto, &ParserSelection::None)
+            .unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_rejects_unknown_tool_parser() {
-        let error = validate_parser_overrides(
-            &ParserSelection::Explicit("definitely_missing_tool_parser".to_string()),
-            &ParserSelection::Auto,
-        )
-        .unwrap_err();
+        let error = test_registry()
+            .validate_parser_overrides(
+                &ParserSelection::Explicit("definitely_missing_tool_parser".to_string()),
+                &ParserSelection::Auto,
+            )
+            .unwrap_err();
 
-        expect_test::expect!["tool parser `definitely_missing_tool_parser` is not registered (choose from: beam, deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, ergo, gemma4, glm45, glm47, granite4, hermes, hf, hy_v3, hy_v4, inkling, internlm, kimi_k2, kimi_k3, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, muse, musespark, openai, openai_gptoss, qwen3_coder, qwen3_json, qwen3_xml, qwen4, seed_oss, step5)"].assert_eq(&error.to_report_string());
+        expect_test::expect!["tool parser `definitely_missing_tool_parser` is not registered (choose from: hf, test_tool, test_tool_alias, test_unified)"].assert_eq(&error.to_report_string());
     }
 
     #[test]
     fn validate_parser_overrides_rejects_unknown_reasoning_parser() {
-        let error = validate_parser_overrides(
-            &ParserSelection::Auto,
-            &ParserSelection::Explicit("definitely_missing_reasoning_parser".to_string()),
-        )
-        .unwrap_err();
+        let error = test_registry()
+            .validate_parser_overrides(
+                &ParserSelection::Auto,
+                &ParserSelection::Explicit("definitely_missing_reasoning_parser".to_string()),
+            )
+            .unwrap_err();
 
-        expect_test::expect!["reasoning parser `definitely_missing_reasoning_parser` is not registered (choose from: beam, cohere_cmd, deepseek_r1, deepseek_v3, deepseek_v4, deepseek_v41, ergo, gemma4, glm45, glm47, hf, hy_v3, hy_v4, inkling, kimi, kimi_k2, kimi_k3, mimo, minimax_m2, minimax_m3, mistral, muse, musespark, nemotron_v3, openai, openai_gptoss, qwen3, qwen4, seed_oss, step3, step3p5, step5)"].assert_eq(&error.to_report_string());
+        expect_test::expect!["reasoning parser `definitely_missing_reasoning_parser` is not registered (choose from: hf, test_reasoning, test_unified)"].assert_eq(&error.to_report_string());
     }
 }
