@@ -14,7 +14,11 @@ Reference: PEEK (Xie et al., 2026), https://arxiv.org/abs/2607.02525
 from collections.abc import Sequence
 
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    BlockHashWithGroupId,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.request import Request
 
 try:
@@ -41,6 +45,8 @@ class PendingTree:
         # with a reference count, and freed ids are reused.
         self._block_id: dict[BlockHash, int] = {}
         self._block_hash: list[BlockHash | None] = []
+        # Each block id's cache key in KV cache group 0, built once.
+        self._cache_key: list[BlockHashWithGroupId | None] = []
         self._refs: list[int] = []
         self._free: list[int] = []
         # request_id -> (tree id, path of block ids, request).
@@ -71,14 +77,13 @@ class PendingTree:
     def cached_blocks(self, block_pool: BlockPool) -> dict[int, int]:
         """Each held request's leading cached blocks, by tree id, from one walk
         of the tree against the cache of KV cache group 0."""
-        get_cached = block_pool.get_cached_block
-        block_hash = self._block_hash
-        group_ids = [0]
+        get_one_block = block_pool.cached_block_hash_to_block.get_one_block
+        cache_key = self._cache_key
 
         def step(cursor: None, edge: list[int]) -> tuple[int, None]:
             matched = 0
             for block_id in edge:
-                if not get_cached(block_hash[block_id], group_ids):  # type: ignore[arg-type]
+                if get_one_block(cache_key[block_id]) is None:  # type: ignore[arg-type]
                     break
                 matched += 1
             return matched, None
@@ -97,10 +102,12 @@ class PendingTree:
             if self._free:
                 block_id = self._free.pop()
                 self._block_hash[block_id] = block_hash
+                self._cache_key[block_id] = make_block_hash_with_group_id(block_hash, 0)
                 self._refs[block_id] = 0
             else:
                 block_id = len(self._block_hash)
                 self._block_hash.append(block_hash)
+                self._cache_key.append(make_block_hash_with_group_id(block_hash, 0))
                 self._refs.append(0)
             self._block_id[block_hash] = block_id
         self._refs[block_id] += 1
@@ -114,4 +121,5 @@ class PendingTree:
                 assert block_hash is not None
                 del self._block_id[block_hash]
                 self._block_hash[block_id] = None
+                self._cache_key[block_id] = None
                 self._free.append(block_id)
