@@ -477,24 +477,20 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def build_connector_meta(self, scheduler_output):
         new_requests = scheduler_output.scheduled_new_reqs
-        # Any cache group can be the next owner of a released physical block.
-        reused = self.pending_reads.intersection(
+        # Block ids are per group: other groups' ids address other memory.
+        new_blocks = [
             block_id
             for request in new_requests
-            for group_blocks in request.block_ids
-            for block_id in group_blocks
-        )
+            for block_id in request.block_ids[self.group_id]
+        ]
+        reused = self.pending_reads.intersection(new_blocks)
         self.pending_reads.difference_update(reused)
+        zeroed = scheduler_output.new_block_ids_to_zero
         return DeferredReadMetadata(
-            snapshot_blocks=[
-                block_id
-                for request in new_requests
-                for block_id in request.block_ids[self.group_id]
-            ],
+            snapshot_blocks=new_blocks,
             reads_to_finish=sorted(reused),
-            checks_page_zeroing=not reused.isdisjoint(
-                scheduler_output.new_block_ids_to_zero or ()
-            ),
+            checks_page_zeroing=zeroed is not None
+            and not reused.isdisjoint(zeroed[self.group_id]),
         )
 
     def start_load_kv(self, forward_context, **kwargs):
