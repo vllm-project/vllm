@@ -38,8 +38,8 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    get_kv_cache_checkpoint_alignment,
     get_mamba_prefill_checkpoint_alignment,
-    get_mamba_prefill_checkpoint_grid,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
@@ -875,6 +875,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.head_k_dim = config.linear_key_head_dim
         self.head_v_dim = config.linear_value_head_dim
         self.conv_kernel_size = config.linear_conv_kernel_dim
+        self.min_prefill_checkpoint_offset = self.conv_kernel_size - 1
         self.key_dim = self.head_k_dim * self.num_k_heads
         self.value_dim = self.head_v_dim * self.num_v_heads
         self.gqa_interleaved_layout = gqa_interleaved_layout
@@ -1011,10 +1012,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if vllm_config.cache_config.enable_prefix_caching:
             if self.gdn_prefill_backend == "flashinfer":
                 self._checkpoint_alignment = FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
-                # FlashInfer emits states at one stride for the whole batch,
-                # the gcd of the offsets; keeping every offset on the
-                # prefix-cache grid bounds the states emitted.
-                self.requires_grid_checkpoint_alignment = True
             elif (
                 self.gdn_prefill_backend in ("triton", "aiter_flydsl")
                 and current_platform.is_cuda_alike()
@@ -1162,16 +1159,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 (self.vllm_config.scheduler_config.max_num_seqs, *state_shape),
                 self.get_state_dtype()[1],
             )
-        # Offsets on the grid emit at most one state per grid step of a batch.
-        # Read lazily: the block size is final only after the model is built.
+        # Each exported state requires at least one aligned stride of inputs.
+        alignment = get_kv_cache_checkpoint_alignment(self.vllm_config)
+        assert alignment is not None
         return (
-            (
-                cdiv(
-                    self._max_num_batched_tokens,
-                    get_mamba_prefill_checkpoint_grid(self.vllm_config),
-                ),
-                *state_shape,
-            ),
+            (cdiv(self._max_num_batched_tokens, alignment), *state_shape),
             torch.float32,
         )
 

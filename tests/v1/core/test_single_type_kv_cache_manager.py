@@ -206,6 +206,13 @@ def test_mamba_checkpoint_admission_matches_allocation(
     computed_tokens = 23040
 
     def estimate(num_tokens, total_computed_tokens, apply_admission_cap):
+        checkpoint = (
+            (num_tokens - 1) // block_size * block_size
+            if num_tokens > total_computed_tokens
+            else 0
+        )
+        if checkpoint <= total_computed_tokens:
+            checkpoint = 0
         return manager.get_num_blocks_to_allocate(
             request_id=request_id,
             num_tokens=num_tokens,
@@ -214,6 +221,7 @@ def test_mamba_checkpoint_admission_matches_allocation(
             num_local_computed_tokens=total_computed_tokens,
             num_tokens_main_model=num_tokens,
             apply_admission_cap=apply_admission_cap,
+            mamba_ckpt_position=checkpoint,
         )
 
     estimate(computed_tokens, 0, False)
@@ -229,6 +237,7 @@ def test_mamba_checkpoint_admission_matches_allocation(
         None,
         computed_tokens,
         prompt_tokens,
+        checkpoint_position=(prompt_tokens - 1) // block_size * block_size,
     )
     allocated = free_before - pool.get_num_free_blocks()
 
@@ -272,10 +281,21 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
     )
 
     def step(start, end):
-        estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
+        checkpoint = (
+            (end - 1) // block_size * block_size
+            if retention_interval is None or end == prompt_tokens
+            else 0
+        )
+        if checkpoint <= start:
+            checkpoint = 0
+        estimate = manager.get_num_blocks_to_allocate(
+            "r", end, [], start, start, end, mamba_ckpt_position=checkpoint
+        )
         free_before = pool.get_num_free_blocks()
         manager.allocate_new_blocks("r", end, end)
-        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
+        ckpt = manager.prepare_prefill_checkpoint(
+            request, start, end, checkpoint_position=checkpoint
+        )
         manager.cache_blocks(
             request,
             end,

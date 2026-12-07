@@ -732,9 +732,8 @@ def is_mamba_prefill_checkpoint_valid(
     assert checkpoint_alignment > 0
 
     return (
-        query_start % hash_block_size == 0
-        and query_start + hash_block_size <= checkpoint_position
-        and checkpoint_position < query_end
+        checkpoint_position % hash_block_size == 0
+        and query_start < checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0
     )
 

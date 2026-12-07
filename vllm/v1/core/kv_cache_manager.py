@@ -4,11 +4,12 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from math import lcm
 from typing import Literal, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -181,10 +182,31 @@ class KVCacheManager:
             enable_mamba_shared_prefix_checkpoint
             and self.coordinator.enable_partial_hash_hits
         )
-        if self.mamba_shared_prefix_checkpoint:
-            for manager in self.coordinator.single_type_managers:
-                if isinstance(manager, MambaManager):
-                    manager.shared_prefix_checkpoint = True
+        self.mamba_managers = tuple(
+            manager
+            for manager in self.coordinator.single_type_managers
+            if isinstance(manager, MambaManager) and manager.prefix_caching
+        )
+        self.mamba_block_size = (
+            self.mamba_managers[0].block_size
+            if self.mamba_managers
+            else scheduler_block_size
+        )
+        for manager in self.mamba_managers:
+            manager.shared_prefix_checkpoint = self.mamba_shared_prefix_checkpoint
+        alignments = [
+            manager.prefill_checkpoint_alignment
+            for manager in self.mamba_managers
+            if manager.has_prefill_checkpoint_blocks
+            and manager.prefill_checkpoint_alignment
+        ]
+        self.mamba_checkpoint_alignment = (
+            lcm(*alignments)
+            if enable_caching
+            and alignments
+            and len(alignments) == len(self.mamba_managers)
+            else None
+        )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
@@ -425,6 +447,58 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def compute_mamba_checkpoint_position(
+        self, request: Request, query_start: int, query_end: int
+    ) -> int:
+        """Choose a writable internal checkpoint for this forward, or zero."""
+        if self.mamba_checkpoint_alignment is None:
+            return 0
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        if not MambaManager._is_prefill_chunk(
+            query_start, query_end, prefill_end, request.num_prompt_tokens
+        ):
+            return 0
+        num_lookahead_tokens = self.block_pool.num_hash_lookahead_tokens
+        checkpoint_limit = get_reusable_prefix_length(
+            min(query_end, request.num_tokens), num_lookahead_tokens
+        )
+        candidate_positions: list[int] = []
+        if query_end < prefill_end and self.mamba_shared_prefix_checkpoint:
+            # Shared-prefix junction takes priority for non-final chunks.
+            junction = request.shared_prefix_boundary
+            if (
+                query_start
+                < junction
+                <= min(checkpoint_limit, request.num_prompt_tokens)
+            ):
+                candidate_positions.append(junction)
+
+        # Prompt's reusable boundary is kept under both sparse and dense retention.
+        prompt_checkpoint = get_reusable_prefix_length(
+            request.num_prompt_tokens,
+            num_lookahead_tokens,
+            self.mamba_managers[0].cache_hit_alignment_tokens,
+        )
+        fallback_positions: list[int] = []
+        if prompt_checkpoint <= checkpoint_limit:
+            fallback_positions.append(prompt_checkpoint)
+        if self.coordinator.retention_interval is None:
+            # Dense retention also exports intermediate Mamba block boundaries.
+            fallback_positions.append(
+                round_down(checkpoint_limit, self.mamba_block_size)
+            )
+        for pos in sorted(set(fallback_positions), reverse=True):
+            if pos not in candidate_positions:
+                candidate_positions.append(pos)
+
+        for position in candidate_positions:
+            if all(
+                manager.can_write_checkpoint(query_start, query_end, position)
+                for manager in self.mamba_managers
+            ):
+                return position
+        return 0
+
     def allocate_slots(
         self,
         request: Request,
@@ -572,10 +646,6 @@ class KVCacheManager:
         ):
             watermark_blocks = self.watermark_blocks
 
-        # Matches the scheduler's own prefill boundary: `num_tokens - 1`
-        # extends it to resumed requests replaying their output tokens.
-        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
-
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
@@ -590,8 +660,9 @@ class KVCacheManager:
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
-                prefill_end=prefill_end,
-                num_prompt_tokens=request.num_prompt_tokens,
+                mamba_ckpt_position=self.compute_mamba_checkpoint_position(
+                    request, total_computed_tokens, full_num_tokens
+                ),
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
@@ -620,6 +691,16 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
+        # An async load does not execute a forward and cannot produce a checkpoint.
+        start = total_computed_tokens
+        end = num_tokens_main_model
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        ckpt_position = (
+            self.compute_mamba_checkpoint_position(request, start, end)
+            if not delay_cache_blocks and num_new_tokens > 0
+            else 0
+        )
+
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
@@ -629,8 +710,7 @@ class KVCacheManager:
             + num_external_computed_tokens,
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
-            prefill_end=prefill_end,
-            num_prompt_tokens=request.num_prompt_tokens,
+            mamba_ckpt_position=ckpt_position,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -679,16 +759,14 @@ class KVCacheManager:
         if delay_cache_blocks:
             return self.create_kv_cache_blocks(new_blocks)
 
-        for mgr in self.coordinator.single_type_managers:
-            if isinstance(mgr, MambaManager):
-                mgr.prepare_prefill_checkpoint(
-                    request=request,
-                    total_computed_tokens=num_local_computed_tokens
-                    + num_external_computed_tokens,
-                    num_tokens_main_model=num_tokens_main_model,
-                    prefill_end=prefill_end,
-                    retention_interval=self.coordinator.retention_interval,
-                )
+        for mgr in self.mamba_managers:
+            mgr.prepare_prefill_checkpoint(
+                request=request,
+                total_computed_tokens=start,
+                num_tokens_main_model=end,
+                checkpoint_position=ckpt_position,
+                prefill_end=prefill_end,
+            )
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
