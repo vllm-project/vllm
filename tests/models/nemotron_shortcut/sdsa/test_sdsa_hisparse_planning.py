@@ -316,9 +316,7 @@ def test_packed_block_size_fits_one_state_group_in_the_core_row(
     """40 GDP layers and 12 SDSA layers: state groups of 10, so a row of 12 core
     pages should hold about 10 state pages (384,000 B each)."""
     config = _hook_config(hisparse=True, layer_types=SUPER_LAYER_TYPES)
-    block = packed_sdsa_block_size(
-        config, bytes_per_token, 384_000, 64
-    )
+    block = packed_sdsa_block_size(config, bytes_per_token, 384_000, 64)
     assert block == expected
     assert block % 64 == 0
     assert 12 * block * bytes_per_token >= 10 * 384_000
@@ -327,10 +325,7 @@ def test_packed_block_size_fits_one_state_group_in_the_core_row(
 @pytest.mark.parametrize("layer_types", [["mlp"] * 4, ["shortcut_moe_attn"] * 4])
 def test_packed_block_size_needs_both_layer_kinds(layer_types):
     config = _hook_config(hisparse=True, layer_types=layer_types)
-    assert (
-        packed_sdsa_block_size(config, 512, 384_000, 64)
-        is None
-    )
+    assert packed_sdsa_block_size(config, 512, 384_000, 64) is None
 
 
 class _KernelSizes:

@@ -403,8 +403,6 @@ def test_hisparse_layout_shares_host_pool_for_tp_replicated_sources(
     assert layout.host_num_blocks == 100
 
 
-
-
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
     "tp_rank, local_world_size, leader_rank, populate_shard",

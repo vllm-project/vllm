@@ -906,7 +906,9 @@ class SdsaPrefillPlan:
 
         tiles = self.tiles
         core_pages = (
-            self.core_pages(core_table) if core_block_table is None else core_block_table
+            self.core_pages(core_table)
+            if core_block_table is None
+            else core_block_table
         )
         mask = self.mask
         num_tiles = len(tiles.tile_requests)

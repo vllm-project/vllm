@@ -37,7 +37,7 @@ def _config(cache_dtype: str, hisparse: bool = True):
             hf_text_config=SimpleNamespace(
                 index_topk=2048,
                 layer_types=[SDSA_LAYER_TYPES[0]] * NUM_SDSA
-                + [GDP_LAYER_TYPES[0]] * NUM_GDP
+                + [GDP_LAYER_TYPES[0]] * NUM_GDP,
             )
         ),
     )
@@ -79,8 +79,6 @@ def test_state_group_layers_never_exceeds_the_sparse_layers():
 )
 def test_block_size(cache_dtype, token_bytes, expected):
     assert (
-        packed_sdsa_block_size(
-            _config(cache_dtype), token_bytes, MAMBA_PAGE, ALIGNMENT
-        )
+        packed_sdsa_block_size(_config(cache_dtype), token_bytes, MAMBA_PAGE, ALIGNMENT)
         == expected
     )
