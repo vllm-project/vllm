@@ -988,12 +988,14 @@ def _executor_calls(core: EngineCoreProc) -> list[str]:
     ]
 
 
-def test_checkpoint_prepare_then_restore_run_in_order():
-    """Preparing drains and releases the KV cache and external state. Restoring
-    suffixes the startup KV engine id, then brings them back. Repeating is a
-    no-op."""
+@pytest.mark.parametrize("release", [None, "offload", "discard"])
+def test_checkpoint_prepare_then_restore_run_in_order(release):
+    """Preparing drains and releases the KV cache, the weights if configured,
+    and external state. Restoring suffixes the startup KV engine id, then
+    brings them back. Repeating is a no-op."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
+    core.vllm_config.model_config.checkpoint_release_weights = release
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1014,10 +1016,14 @@ def test_checkpoint_prepare_then_restore_run_in_order():
         "kv_connector.supports_checkpoint",
         "synchronize_device",
         "discard",
+        *(["sleep"] if release else []),
         "kv_connector.checkpoint_prepare",
         "checkpoint_prepare",
         "synchronize_device",
     ]
+    if release:
+        level = {"offload": 1, "discard": 2}[release]
+        core.model_executor.sleep.assert_called_once_with(level=level)
 
     core.model_executor.reset_mock()
     core.checkpoint_restore()
@@ -1026,9 +1032,13 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     assert _executor_calls(core) == [
         "checkpoint_restore",
         "kv_connector.checkpoint_restore",
+        *(["wake_up"] if release else []),
+        *(["reload_weights"] if release == "discard" else []),
         "wake_up",
         "get_kv_connector_handshake_metadata",
     ]
+    wakes = [c.args[0] for c in core.model_executor.wake_up.call_args_list]
+    assert wakes == [*([["weights"]] if release else []), ["kv_cache"]]
     engine_id = core.vllm_config.kv_transfer_config.engine_id
     assert engine_id.startswith("source_") and len(engine_id) == len("source_") + 16
     core.model_executor.collective_rpc.assert_any_call(

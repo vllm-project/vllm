@@ -1049,6 +1049,8 @@ class EngineCore:
                     self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
+                if release := self.vllm_config.model_config.checkpoint_release_weights:
+                    self.model_executor.sleep(level=1 if release == "offload" else 2)
                 # The scheduler-side connector stops first and restarts last.
                 if (kv_connector := self.scheduler.get_kv_connector()) is not None:
                     kv_connector.checkpoint_prepare()
@@ -2639,6 +2641,10 @@ class EngineCoreProc(EngineCore):
             self.collective_rpc("checkpoint_restore", args=args)
             if (kv_connector := self.scheduler.get_kv_connector()) is not None:
                 kv_connector.checkpoint_restore()
+            if release := self.vllm_config.model_config.checkpoint_release_weights:
+                self.model_executor.wake_up(["weights"])
+                if release == "discard":
+                    self.collective_rpc("reload_weights")
             self.wake_up(["kv_cache"])
         except Exception as e:
             self._fail_checkpoint(e)

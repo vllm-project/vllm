@@ -14,6 +14,7 @@ from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.engine import CheckpointState
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -401,6 +402,55 @@ def test_deep_sleep_async(gpu_memory_cleared):
 
         # cmp output
         assert output.outputs[0].text == output2.outputs[0].text
+
+    asyncio.run(test())
+
+
+def _weights_asleep(worker) -> bool:
+    data = cumem.CuMemAllocator.get_instance().pointer_to_data.values()
+    weights = [d for d in data if d.tag == "weights"]
+    return bool(weights) and all(d.is_asleep for d in weights)
+
+
+@create_new_process_for_each_test()
+@pytest.mark.parametrize("release", ["offload", "discard"])
+def test_checkpoint_release_weights(release, monkeypatch, gpu_memory_cleared):
+    """Preparing for a process checkpoint takes the weights off the GPU, and
+    restoring brings the same weights back: from host memory with `offload`,
+    through the model loader with `discard`."""
+    # Needed for collective_rpc to run a function on the worker.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    async def test():
+        engine_args = AsyncEngineArgs(
+            model="vllm/tiny-random-LlamaForCausalLM",
+            enable_sleep_mode=True,
+            checkpoint_release_weights=release,
+        )
+        llm = AsyncLLMEngine.from_engine_args(engine_args)
+        prompt = "How are you?"
+        sampling_params = SamplingParams(temperature=0, max_tokens=10)
+
+        async def generate(request_id: str) -> str:
+            outputs = llm.generate(prompt, sampling_params, request_id=request_id)
+            async for output in outputs:  # noqa: B007
+                pass
+            return output.outputs[0].text
+
+        expected = await generate("before")
+        checksums = await llm.collective_rpc("compute_weight_checksums")
+        if release == "discard":
+            # Only a reload brings the weights back from here.
+            await llm.collective_rpc("reset_weights")
+        assert await llm.checkpoint_prepare() is None
+        async with asyncio.timeout(60):
+            while (await llm.checkpoint_state())[0] != CheckpointState.PREPARED:
+                await asyncio.sleep(0.1)
+        assert all(await llm.collective_rpc(_weights_asleep))
+
+        await llm.checkpoint_restore()
+        assert await llm.collective_rpc("compute_weight_checksums") == checksums
+        assert await generate("after") == expected
 
     asyncio.run(test())
 
