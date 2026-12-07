@@ -1160,9 +1160,9 @@ def test_no_hisparse_connector_keeps_attention_config_unset(monkeypatch):
     assert config.attention_config.hisparse_config is None
 
 
-def test_rocm_keeps_compiled_deepseek_defaults(monkeypatch):
-    """ROCm keeps the DSA models (DeepSeek V3.2/V4, GLM-5.2) on their compiled
-    paths and off breakable cudagraphs by default."""
+def test_rocm_breakable_cudagraph_architecture_defaults(monkeypatch):
+    """ROCm enables breakable cudagraphs for supported DSA architectures
+    while keeping DeepseekV32ForCausalLM excluded by default."""
     from vllm.config.vllm import default_breakable_cudagraph_architectures
     from vllm.platforms import current_platform
 
@@ -1172,8 +1172,8 @@ def test_rocm_keeps_compiled_deepseek_defaults(monkeypatch):
     try:
         breakable_architectures = default_breakable_cudagraph_architectures()
         assert "DeepseekV32ForCausalLM" not in breakable_architectures
-        assert "DeepseekV32MTPModel" not in breakable_architectures
-        assert "GlmMoeDsaForCausalLM" not in breakable_architectures
+        assert "DeepseekV32MTPModel" in breakable_architectures
+        assert "GlmMoeDsaForCausalLM" in breakable_architectures
         # V4.1 cannot torch.compile and the ROCm sparse SWA backend only
         # supports uniform-batch CUDA graphs, so it must opt in or the
         # default FULL_AND_PIECEWISE serve path cannot start.
@@ -1242,9 +1242,9 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32ForCausalLM", False, True),
         ("DeepseekV32ForCausalLM", True, False),
         ("DeepseekV32MTPModel", False, True),
-        ("DeepseekV32MTPModel", True, False),
+        ("DeepseekV32MTPModel", True, True),
         ("GlmMoeDsaForCausalLM", False, True),
-        ("GlmMoeDsaForCausalLM", True, False),
+        ("GlmMoeDsaForCausalLM", True, True),
         ("Qwen4ExpForCausalLM", False, True),
         ("Qwen4ExpForCausalLM", True, False),
         ("Qwen4ExpForConditionalGeneration", False, True),
@@ -6142,28 +6142,33 @@ def test_layer_range_with_prefill_context_parallel(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("use_mla", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
+    ("attention", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
     [
         # dcp <= pcp: GQA/MQA imposes no restriction on tp_size or head ratio.
-        (False, 32, 8, 1, 4, 4, None),
-        (False, 32, 8, 4, 2, 2, None),
-        (False, 32, 8, 8, 2, 2, None),
-        (False, 16, 8, 2, 4, 4, None),
+        ("gqa", 32, 8, 1, 4, 4, None),
+        ("gqa", 32, 8, 4, 2, 2, None),
+        ("gqa", 32, 8, 8, 2, 2, None),
+        ("gqa", 16, 8, 2, 4, 4, None),
         # dcp > pcp with GQA/MQA: TP-side DCP constraints apply to dcp // pcp.
-        (False, 32, 8, 16, 1, 2, None),
-        (False, 32, 1, 4, 2, 8, None),
-        (False, 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
-        (False, 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
-        (False, 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
-        (False, 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
-        (False, 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        ("gqa", 32, 8, 16, 1, 2, None),
+        ("gqa", 32, 1, 4, 2, 8, None),
+        ("gqa", 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
+        ("gqa", 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
+        ("gqa", 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        ("multi_kv", 32, 8, 16, 1, 8, None),
+        ("multi_kv", 32, 8, 16, 2, 32, None),
+        ("multi_kv", 32, 8, 8, 1, 8, None),
+        ("multi_kv", 48, 8, 24, 1, 4, "multiple of"),
         # MLA is exempt from GQA/MQA head checks even when dcp > pcp.
-        (True, 16, 16, 2, 2, 4, None),
+        ("mla", 16, 16, 2, 2, 4, None),
     ],
 )
 def test_dcp_model_config_gqa_validation(
     tmp_path: Path,
-    use_mla: bool,
+    attention: str,
+    monkeypatch,
     num_q: int,
     num_kv: int,
     tp: int,
@@ -6172,6 +6177,17 @@ def test_dcp_model_config_gqa_validation(
     error: str | None,
 ):
     """GQA/MQA DCP TP/head checks apply only when DCP > PCP."""
+    if attention == "multi_kv":
+        from vllm.model_executor.models.llama import LlamaForCausalLM
+        from vllm.model_executor.models.registry import ModelRegistry
+
+        class MultiKVDCPTestModel(LlamaForCausalLM):
+            supports_multi_kv_head_dcp = True
+
+        monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
+        ModelRegistry.register_model("MultiKVDCPTestModel", MultiKVDCPTestModel)
+
+    use_mla = attention == "mla"
     if use_mla:
         hf_cfg = {
             "model_type": "deepseek_v2",
@@ -6192,7 +6208,9 @@ def test_dcp_model_config_gqa_validation(
     else:
         hf_cfg = {
             "model_type": "llama",
-            "architectures": ["LlamaForCausalLM"],
+            "architectures": [
+                "MultiKVDCPTestModel" if attention == "multi_kv" else "LlamaForCausalLM"
+            ],
             "hidden_size": num_q * 16,
             "intermediate_size": 256,
             "num_hidden_layers": 1,
