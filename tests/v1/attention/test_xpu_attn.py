@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""XPU_ATTN decode/prefill split, run on CPU with a reference paged attention
-standing in for the vllm_xpu_kernels varlen call."""
+"""XPU_ATTN decode/prefill split, with a reference paged attention standing in
+for the vllm_xpu_kernels varlen call."""
 
 from types import SimpleNamespace
 
@@ -9,8 +9,13 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends import xpu_attn
 from vllm.v1.kv_cache_interface import AttentionSpec
+
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_xpu(), reason="XPU_ATTN requires an XPU device"
+)
 
 HQ, HKV, D, BS, NUM_BLOCKS = 8, 2, 64, 16, 64
 LAYER = SimpleNamespace(

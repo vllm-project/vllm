@@ -18,7 +18,6 @@ from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
@@ -57,7 +56,6 @@ if current_platform.is_xpu():
 else:
     xpu_flash_attn_varlen_func = None  # type: ignore[assignment]
 
-logger = init_logger(__name__)
 
 # vllm_xpu_kernels implements the FlashAttention 2 interface.
 _FA_VERSION = 2
@@ -396,7 +394,6 @@ class XpuAttentionImpl(AttentionImpl):
         self.kv_cache_dtype = kv_cache_dtype
         self.logits_soft_cap = 0
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.attn_type = attn_type
         self.sinks = sinks
         # Queries are then quantized in the attention layer.
