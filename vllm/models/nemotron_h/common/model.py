@@ -31,7 +31,6 @@ from vllm.config import (
     CacheConfig,
     ModelConfig,
     VllmConfig,
-    get_current_vllm_config,
 )
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
@@ -492,11 +491,6 @@ class NemotronHAttention(nn.Module):
         # Get per-layer sliding window from config (for heterogeneous models)
         sliding_window = getattr(config, "sliding_window", None)
 
-        attn_backend = None
-        if _uses_solospec(get_current_vllm_config()):
-            from ..nvidia.solospec_attention import SoloSpecFlashInferBackend
-
-            attn_backend = SoloSpecFlashInferBackend
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -506,7 +500,6 @@ class NemotronHAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             per_layer_sliding_window=sliding_window,
-            attn_backend=attn_backend,
         )
 
     def forward(
