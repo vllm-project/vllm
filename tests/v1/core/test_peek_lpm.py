@@ -93,6 +93,18 @@ def test_disabled_without_prefix_caching():
     assert scheduler.peek_lpm is False
 
 
+def test_tree_not_kept_outside_the_walk_scope():
+    # Without the walk, hits come from per-request probes and the pending
+    # tree is not maintained.
+    scheduler = _peek_scheduler()
+    _stub_hits(scheduler, {"p1": 32})
+    for r in _prompt_requests([[i] * 40 for i in range(3)]):
+        scheduler.add_request(r)
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler)[0] == "p1"
+    assert len(scheduler.pending_tree.tree) == 0
+
+
 def test_deepest_cached_prefix_first():
     scheduler = _peek_scheduler()
     reqs = create_requests(num_requests=4, num_tokens=40)
@@ -278,7 +290,7 @@ def test_pending_tree_walk_matches_get_num_cached_tokens():
 
 def test_pending_tree_follows_the_waiting_queue():
     # Requests leave the tree, and their interned block hashes are freed,
-    # once they leave the waiting queue.
+    # once they leave the waiting queue, down to the last one.
     scheduler = _peek_scheduler()
     shared = list(range(48))
     reqs = _prompt_requests([shared + [i] * 20 for i in range(4)])
@@ -290,7 +302,11 @@ def test_pending_tree_follows_the_waiting_queue():
     scheduler.finish_requests(["p0", "p1"], RequestStatus.FINISHED_ABORTED)
     scheduler._reorder_waiting_peek_lpm()
     assert len(tree.tree) == 2
-    assert tree.sync([]) == ["p2", "p3"]
+    scheduler.finish_requests(["p2"], RequestStatus.FINISHED_ABORTED)
+    scheduler._reorder_waiting_peek_lpm()
+    assert len(tree.tree) == 1
+    scheduler.finish_requests(["p3"], RequestStatus.FINISHED_ABORTED)
+    scheduler._reorder_waiting_peek_lpm()
     assert len(tree.tree) == 0 and not tree._block_id
 
 

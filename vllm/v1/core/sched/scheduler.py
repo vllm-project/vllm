@@ -3224,8 +3224,6 @@ class Scheduler(SchedulerInterface):
         cached prefix, checking each shared block once.
         """
         waiting = self.waiting
-        if len(waiting) < 2:
-            return
         head = list(waiting)
         slots = [
             i
@@ -3233,12 +3231,14 @@ class Scheduler(SchedulerInterface):
             if request.status == RequestStatus.WAITING
             and not request.num_computed_tokens
         ]
-        if len(slots) < 2:
-            return
         reqs = [head[i] for i in slots]
-        tree = self.pending_tree
-        assert tree is not None
-        tree.sync(reqs)
+        if self.pending_tree_hits:
+            # Synced before any early return, so requests that left the queue
+            # are released even when nothing is left to reorder.
+            assert self.pending_tree is not None
+            self.pending_tree.sync(reqs)
+        if len(reqs) < 2:
+            return
         hits = self._peek_cached_tokens(reqs)
         order = sorted(
             range(len(reqs)), key=lambda j: (-hits[j], reqs[j].arrival_time, j)
@@ -3255,13 +3255,13 @@ class Scheduler(SchedulerInterface):
 
     def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
         """Each request's cached prefix, as `get_num_cached_tokens` gives it.
-        The pending tree must hold exactly `reqs`."""
+        With `pending_tree_hits`, the pending tree must hold exactly `reqs`."""
         tree = self.pending_tree
-        assert tree is not None
         kv_cache_manager = self.kv_cache_manager
-        # With no shared prefix to check once, the walk saves nothing and
-        # costs a Python callback per request: probe each request instead.
-        if not self.pending_tree_hits or not tree.tree.has_sharing():
+        # Outside the walk's scope, or with no shared prefix to check once
+        # (the walk would then cost a Python callback per request), probe
+        # each request instead.
+        if not self.pending_tree_hits or tree is None or not tree.tree.has_sharing():
             return [kv_cache_manager.get_num_cached_tokens(r) for r in reqs]
         block_size = kv_cache_manager.block_pool.hash_block_size
         cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
