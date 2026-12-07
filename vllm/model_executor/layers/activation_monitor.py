@@ -164,9 +164,8 @@ def _check_tensor_names(
     optional: set[str],
     context: str = "",
 ) -> None:
-    # Like the probe format's reference loader, also reject tensors the probe
-    # would not use: ignoring one, such as `input_norm.weight` without
-    # rms_norm, would silently change the scores.
+    # Also reject tensors the probe would not use: ignoring one, such as
+    # `input_norm.weight` without rms_norm, would silently change the scores.
     missing = sorted(required - tensors.keys())
     unexpected = sorted(tensors.keys() - required - optional)
     problems = [f"missing {missing}"] if missing else []
