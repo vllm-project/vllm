@@ -252,8 +252,8 @@ class KVCacheCoordinator(ABC):
                 hits = manager.blocks_to_touch(
                     new_computed_blocks[i], total_computed_tokens
                 )
-            near = manager.last_block(request_id)
-            demand.setdefault(pool, []).append((num_blocks, near))
+            req_last_block = manager.last_block(request_id)
+            demand.setdefault(pool, []).append((num_blocks, req_last_block))
             hit_blocks.setdefault(pool, []).extend(hits)
         return sum(
             pool.get_num_slabs_to_allocate(pool_demand, hit_blocks[pool])

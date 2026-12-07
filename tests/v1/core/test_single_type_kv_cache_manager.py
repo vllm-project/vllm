@@ -1365,7 +1365,7 @@ def test_slab_request_takes_the_blocks_it_needs_of_whole_slabs():
     assert block_ids(blocks) == [4, 5, 6, 7, 8]
     assert manager.req_to_blocks["a"] == blocks
     assert manager.block_pool.get_num_free_blocks() == num_free_slabs - 2
-    assert manager.block_pool.open_slabs == {2: dict.fromkeys([9, 10, 11])}
+    assert manager.block_pool.free_blocks_by_slab == {2: dict.fromkeys([9, 10, 11])}
 
 
 def test_slab_request_uses_the_blocks_it_holds_before_a_new_slab():
@@ -1569,6 +1569,22 @@ def test_slab_shared_reuses_a_block_that_left_the_sliding_window():
 
     assert pool.get_num_slabs_to_allocate([(1, None)], []) == 0
     assert block_ids(manager.allocate_new_blocks("b", 2, 2)) == [2]
+
+
+@pytest.mark.parametrize(("sharing", "expected"), [("exclusive", 6), ("shared", 2)])
+def test_slab_allocation_with_a_full_last_slab(sharing, expected):
+    (manager,) = new_slab_managers(
+        new_slab_group(blocks_per_slab=2), num_slabs=4, slab_sharing=sharing
+    )
+    pool = manager.block_pool
+    first, _, _, last = pool.get_new_blocks(4)
+    pool.free_blocks([first])
+
+    # The last slab is full. Only shared can use the hole in the first slab.
+    assert pool.get_num_slabs_to_allocate([(1, last)], []) == int(
+        sharing == "exclusive"
+    )
+    assert block_ids(pool.get_new_blocks(1, req_last_block=last)) == [expected]
 
 
 @pytest.mark.parametrize(

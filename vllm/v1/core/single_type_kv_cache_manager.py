@@ -475,7 +475,7 @@ class SingleTypeKVCacheManager(ABC):
         if num_external_computed_tokens <= 0:
             return
 
-        near = self.last_block(request_id)
+        req_last_block = self.last_block(request_id)
         req_blocks = self.req_to_blocks[request_id]
         num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
         # Connectors skip the nulls and load only the backed blocks.
@@ -485,7 +485,9 @@ class SingleTypeKVCacheManager(ABC):
         ) - len(req_blocks)
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
-        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks, near)
+        allocated_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, req_last_block
+        )
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -511,7 +513,7 @@ class SingleTypeKVCacheManager(ABC):
         # A partial hit redirects the shared tail to a private CoW block, taken
         # with the new blocks as get_num_blocks_to_allocate reserved it.
         partial_hit = self._partial_hit_reqs.pop(request_id, None)
-        near = self.last_block(request_id)
+        req_last_block = self.last_block(request_id)
         req_blocks = self.req_to_blocks[request_id]
         # The nulls are new block-table entries the worker must append too.
         null_blocks = [self._null_block] * max(
@@ -524,7 +526,7 @@ class SingleTypeKVCacheManager(ABC):
             num_new_blocks += 1
         if num_new_blocks == 0:
             return null_blocks
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks, near)
+        new_blocks = self.block_pool.get_new_blocks(num_new_blocks, req_last_block)
         if partial_hit is not None:
             self._apply_cow(request_id, *partial_hit, new_blocks[0])
             self.new_block_ids.append(new_blocks[0].block_id)
@@ -2346,7 +2348,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
-            near = self.last_block(request_id)
+            req_last_block = self.last_block(request_id)
             req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
@@ -2406,7 +2408,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 1 if blocks_allocated else 1 + self.num_speculative_blocks
             )
             assert num_table_new_blocks <= max_table_new_blocks
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks, near)
+            new_blocks = self.block_pool.get_new_blocks(num_new_blocks, req_last_block)
             returned_blocks = req_blocks[prev_block_len:]
             if partial_hit is not None:
                 block_idx, source_block = partial_hit
@@ -2493,8 +2495,10 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if ckpt_pos == 0:
             return None
-        near = self.last_block(request.request_id) if request is not None else None
-        block = self.block_pool.get_new_blocks(1, near)[0]
+        req_last_block = (
+            self.last_block(request.request_id) if request is not None else None
+        )
+        block = self.block_pool.get_new_blocks(1, req_last_block)[0]
         offset = ckpt_pos - total_computed_tokens
         if request is not None:
             if (
@@ -3304,13 +3308,13 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
         """Reserve a writable final page; earlier imported pages stay on host."""
         assert num_external_computed_tokens > 0
         num_tokens = num_local_computed_tokens + num_external_computed_tokens
-        near = self.last_block(request_id)
+        req_last_block = self.last_block(request_id)
         blocks = self.req_to_blocks[request_id]
         tail_page = (num_tokens - 1) // self.block_size
         if len(blocks) <= tail_page:
             blocks.extend([self._null_block] * (tail_page + 1 - len(blocks)))
         if self.get_resident_page(request_id, tail_page) is None:
-            blocks[tail_page] = self.block_pool.get_new_blocks(1, near)[0]
+            blocks[tail_page] = self.block_pool.get_new_blocks(1, req_last_block)[0]
 
     def add_local_computed_blocks(
         self,

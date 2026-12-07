@@ -563,9 +563,16 @@ class OffloadingConnectorScheduler:
         }
         if len(device_pool_keys) > 1:
             for key in device_pool_keys & self._offload_pool_keys:
-                gpu_block_pools[key].reclaimed_block_listeners.append(
-                    partial(self._add_write_candidates, key)
+                pool = gpu_block_pools[key]
+                pool.slab_pool.on_slab_reuse.append(
+                    partial(self._add_slab_write_candidates, key, pool.blocks_per_slab)
                 )
+
+    def _add_slab_write_candidates(
+        self, key: int, blocks_per_slab: int, slab: int
+    ) -> None:
+        start = slab * blocks_per_slab
+        self._add_write_candidates(key, range(start, start + blocks_per_slab))
 
     def _add_write_candidates(self, group_idx: int, block_ids: Iterable[int]) -> None:
         """Add blocks of a group that may be written in the current step."""
