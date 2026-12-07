@@ -58,6 +58,66 @@ MODELS = [
 ]
 
 
+@pytest.mark.parametrize("prefix", ["", "model.layers.3.attention."])
+def test_ling_fp8_fused_projection_quant_method(
+    default_vllm_config, dist_init, tmp_path, prefix
+):
+    from transformers import LlamaConfig
+
+    from vllm.model_executor.layers.linear import (
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.model_loader.utils import configure_quant_config
+    from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3ForCausalLM
+
+    LlamaConfig().save_pretrained(tmp_path)
+    default_vllm_config.model_config = ModelConfig(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
+    quant_config = Fp8Config(
+        ignored_layers=[prefix + "q_a_proj", prefix + "kv_a_proj_with_mqa"],
+        weight_block_size=[128, 128],
+    )
+    quant_config.ignored_layers_match_mode = "suffix"
+    configure_quant_config(quant_config, BailingMoeV3ForCausalLM)
+    layer = ReplicatedLinear(1, 1, bias=False)
+    method = quant_config.get_quant_method(
+        layer, "model.layers.3.self_attn.fused_qkv_a_proj"
+    )
+    assert isinstance(method, UnquantizedLinearMethod)
+
+
+def test_ling_fp8_fused_projection_exclusion(vllm_runner, enable_pickle):
+    """Load real MLA weights without quantizing the excluded source projections."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.transformers_utils.utils import maybe_model_redirect
+
+    def check_projection(model):
+        projection = model.model.layers[3].self_attn.fused_qkv_a_proj
+        assert isinstance(projection.quant_method, UnquantizedLinearMethod)
+        assert projection.weight.dtype == torch.bfloat16
+        assert projection.weight.shape == (832, 1536)
+        assert isinstance(
+            model.model.layers[0].mlp.gate_up_proj.quant_method, Fp8LinearMethod
+        )
+
+    with vllm_runner(
+        maybe_model_redirect("inclusionAI/Ling-3.0-tiny-fp8"),
+        trust_remote_code=True,
+        dtype="bfloat16",
+        hf_overrides={"num_hidden_layers": 4},
+        max_model_len=256,
+        max_num_seqs=1,
+        max_num_batched_tokens=256,
+        gpu_memory_utilization=0.1,
+        kv_cache_memory_bytes=256 * 1024 * 1024,
+        enable_prefix_caching=False,
+        compilation_config={"cudagraph_capture_sizes": [1]},
+    ) as model:
+        model.apply_model(check_projection)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
 @pytest.mark.parametrize("block_quant", [False, True])
 def test_humming_fp8_matches_checkpoint_forward(
