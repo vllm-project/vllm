@@ -424,7 +424,8 @@ The bundle is a snapshot of the cache roots, so it holds whatever is in
 an engine sharing the directory compiled earlier. The daemon never compiles
 the kernels only an engine runs, such as attention (it has no KV cache) and
 sampling, so a first bundle does not hold those. AITER's own JIT modules
-(`AITER_JIT_DIR`) ship with the installation and are not shared.
+(`AITER_JIT_DIR`) are not shared either: an image that prebuilds them ships
+them with the installation, and a source install rebuilds them on each node.
 
 Prefer the `standalone-store` topology for this use case. In `embedded` mode
 every daemon contributes `global_segment_size` of host memory to the pool,
