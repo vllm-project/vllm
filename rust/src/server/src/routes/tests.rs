@@ -3149,6 +3149,31 @@ async fn render_chat_accepts_empty_message_content() {
     }
 }
 
+/// Python passes a deprecated `function` role message to the chat template
+/// under its own role, like any custom role.
+#[tokio::test]
+async fn render_chat_passes_function_role_messages_to_the_template() {
+    let mut app = test_render_app();
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "render-model",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "function", "name": "get_weather", "content": "sunny"},
+            ],
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        json["token_ids"],
+        json!(token_ids("user: weather?\nfunction: sunny\nassistant:")),
+    );
+}
+
 /// Python renders an assistant turn with null, missing, or `[]` content and no
 /// tool calls as an empty turn, the same as `content: ""`.
 #[tokio::test]

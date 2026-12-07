@@ -340,9 +340,6 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
             convert_content(content)?,
             tool_call_id,
         )),
-        ChatMessage::Function { .. } => {
-            bail_invalid_request!("Function messages are not supported.")
-        }
         ChatMessage::Developer {
             content,
             tools,
