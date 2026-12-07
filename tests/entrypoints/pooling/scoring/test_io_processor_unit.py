@@ -652,10 +652,27 @@ def test_scoring_uses_current_renderer_config_and_preserves_checkpoint_fallback(
 
 
 @pytest.mark.parametrize(
-    "scoring_chat_template_config",
-    [ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"})],
+    "scoring_chat_template_config,request_kwargs,suffix",
+    [
+        (ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"}), None, "b"),
+        (
+            ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"}),
+            {"suffix": "c"},
+            "c",
+        ),
+        (
+            ChatTemplateConfig(default_chat_template_kwargs={"suffix": None}),
+            None,
+            "None",
+        ),
+        (
+            ChatTemplateConfig(default_chat_template_kwargs={"suffix": "auto"}),
+            None,
+            "auto",
+        ),
+    ],
+    indirect=["scoring_chat_template_config"],
 )
-@pytest.mark.parametrize("request_kwargs,suffix", [(None, "b"), ({"suffix": "c"}, "c")])
 def test_scoring_overrides_checkpoint_template_kwargs(
     multimodal_reranker_processor, request_kwargs, suffix
 ):

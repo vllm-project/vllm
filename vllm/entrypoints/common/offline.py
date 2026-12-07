@@ -3,6 +3,7 @@
 
 import warnings
 from collections.abc import Callable, Iterable, Sequence
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -461,7 +462,7 @@ class OfflineInferenceMixin:
         # output.text for downstream parsing.
         resolved_kwargs = chat_params.chat_template_kwargs
         if resolved_kwargs.get("enable_thinking") or resolved_kwargs.get("tools"):
-            self._adjust_params_for_parsing(seq_params)
+            seq_params = self._adjust_params_for_parsing(seq_params)
 
         return self._render_and_add_requests(
             prompts=(
@@ -481,7 +482,7 @@ class OfflineInferenceMixin:
 
     def _adjust_params_for_parsing(
         self, params: Sequence[SamplingParams | PoolingParams]
-    ) -> None:
+    ) -> Sequence[SamplingParams | PoolingParams]:
         """Set `skip_special_tokens=False` when the model encodes
         structured output syntax as special tokens.
 
@@ -522,9 +523,15 @@ class OfflineInferenceMixin:
                 if tok in vocab
             )
             if needs_special:
-                for sp in params:
-                    if isinstance(sp, SamplingParams) and sp.skip_special_tokens:
-                        sp.skip_special_tokens = False
+                adjusted = list(params)
+                for index, param in enumerate(adjusted):
+                    if isinstance(param, SamplingParams) and param.skip_special_tokens:
+                        param = copy(param)
+                        param.skip_special_tokens = False
+                        adjusted[index] = param
+                return adjusted
+
+        return params
 
     def _render_and_run_requests(
         self,

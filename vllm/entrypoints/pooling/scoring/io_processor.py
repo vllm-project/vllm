@@ -12,7 +12,7 @@ from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.chat_utils import ChatTemplateConfig, ChatTemplateContentFormat
 from vllm.renderers.hf import (
     resolve_chat_template,
@@ -911,9 +911,9 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         return replace(
             config,
             chat_template=checkpoint.chat_template,
-            default_chat_template_kwargs=merge_kwargs(
-                checkpoint.default_chat_template_kwargs,
-                config.default_chat_template_kwargs,
+            default_chat_template_kwargs=(
+                (checkpoint.default_chat_template_kwargs or {})
+                | (config.default_chat_template_kwargs or {})
             ),
         )
 

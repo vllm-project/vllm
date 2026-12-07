@@ -14,7 +14,7 @@ def test_chat_uses_template_config_defaults(vllm_runner, tmp_path):
         "{{ messages[-1].content[0].text }} {{ suffix }}"
         "{% if mode == 'auto' %} auto{% endif %}"
         "{% if marker is none %} none{% endif %}"
-        "{% if add_generation_prompt %} assistant {% endif %}",
+        "{% if add_generation_prompt %} assistant{% endif %}",
         encoding="utf-8",
     )
     config = ChatTemplateConfig(
@@ -73,3 +73,31 @@ def test_chat_uses_template_config_defaults(vllm_runner, tmp_path):
                     chat_template="",
                     continue_final_message=False,
                 )
+
+
+def test_chat_template_thinking_does_not_change_sampling_params(vllm_runner):
+    config = ChatTemplateConfig(default_chat_template_kwargs={"enable_thinking": True})
+    messages = [{"role": "user", "content": "Hi"}]
+
+    with vllm_runner(
+        "google/gemma-4-E2B-it",
+        enforce_eager=True,
+        language_model_only=True,
+        chat_template_config=config,
+    ) as runner:
+        llm = runner.llm
+        marker = "<|channel>"
+        marker_id = llm.get_tokenizer().get_vocab()[marker]
+        params = SamplingParams(
+            max_tokens=1, temperature=0, allowed_token_ids=[marker_id]
+        )
+
+        (with_thinking,) = llm.chat(messages, params)
+        (without_thinking,) = llm.chat(
+            messages, params, chat_template_kwargs={"enable_thinking": False}
+        )
+
+        assert with_thinking.outputs[0].token_ids == [marker_id]
+        assert without_thinking.outputs[0].token_ids == [marker_id]
+        assert marker in with_thinking.outputs[0].text
+        assert without_thinking.outputs[0].text == ""
