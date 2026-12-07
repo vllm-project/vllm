@@ -34,7 +34,7 @@ Under the hood every round is the same **four-phase protocol**, which the traine
 engine drives on your behalf:
 
 1. **Initialization** (`init_weight_transfer_engine`): establishes the communication channel between the trainer and inference workers. Called once, from `trainer_init`, before the training loop begins.
-2. **Start** (`start_weight_update`): prepares the inference engine for a weight update. It raises, with nothing started, while the weights are asleep (wake them with `wake_up(tags=["weights"])`; the KV cache may stay asleep), and on an offline `LLM` also while a request is unfinished.
+2. **Start** (`start_weight_update`): prepares the inference engine for a weight update. It raises, with nothing started, while the weights are asleep (wake them with `wake_up(tags=["weights"])`; the KV cache may stay asleep), and on an offline `LLM` also while a request is unfinished, unless the engine is paused or asleep (`sleep(mode="keep")` keeps requests on purpose).
 3. **Weight Update** (`update_weights`): transfers updated weights. May be called one or more times (e.g. for chunked transfers).
 4. **Finish** (`finish_weight_update`): finalizes the update (e.g. runs post-processing for checkpoint-format weights). Called once after all weights have been transferred.
 

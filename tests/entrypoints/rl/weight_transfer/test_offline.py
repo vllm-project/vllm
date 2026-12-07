@@ -344,7 +344,8 @@ def test_weight_transfer_config_backend(vllm_runner):
 @create_new_process_for_each_test()
 def test_start_weight_update_guards(vllm_runner):
     """`LLM.start_weight_update` refuses, with nothing started, while a request
-    is unfinished or the weights are asleep; asleep KV cache alone is fine."""
+    is unfinished on a running engine or the weights are asleep; requests kept
+    by `sleep(mode="keep")` and an asleep KV cache are fine."""
     if torch.accelerator.device_count() < 1:
         pytest.skip("Need at least 1 GPU for this test")
 
@@ -377,21 +378,21 @@ def test_start_weight_update_guards(vllm_runner):
         def start_called(self):
             return self.weight_transfer_engine.start_called
 
-        # A queued request blocks the update until it is aborted.
+        # A queued request blocks the update on a running engine.
         llm.llm_engine.add_request("pending", "Hello", SamplingParams(max_tokens=4))
         with pytest.raises(RuntimeError, match="requests are unfinished"):
             llm.start_weight_update()
-        llm.llm_engine.abort_request(["pending"])
 
-        # Sleeping weights block it; awake weights with the KV cache still
-        # asleep, as RL colocated with training runs it, do not.
-        llm.sleep(level=1)
+        # Kept across sleep, it no longer blocks; asleep weights still do.
+        llm.sleep(level=1, mode="keep")
         with pytest.raises(RuntimeError, match="weights are asleep"):
             llm.start_weight_update()
         assert not any(llm.collective_rpc(start_called))
 
+        # Awake weights with the KV cache still asleep, as colocated RL runs it.
         llm.wake_up(tags=["weights"])
         llm.start_weight_update()
         assert all(llm.collective_rpc(start_called))
         llm.finish_weight_update()
-        llm.wake_up(tags=["kv_cache"])
+        llm.wake_up()
+        llm.llm_engine.abort_request(["pending"])
