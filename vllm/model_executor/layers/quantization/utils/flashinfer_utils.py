@@ -6,7 +6,10 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-from vllm.model_executor.layers.quantization.utils.quant_utils import gather_rows
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    gather_rows,
+    gather_rows_,
+)
 from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
@@ -521,10 +524,6 @@ def _shuffle_deepseek_fp8_moe_weights(
     return w13_out, w2_out
 
 
-# Scratch bound for in-place expert gathers (at least one expert per chunk).
-_IN_PLACE_GATHER_CHUNK_BYTES = 256 << 20
-
-
 def _shuffle_deepseek_fp8_moe_weights_(
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -532,21 +531,9 @@ def _shuffle_deepseek_fp8_moe_weights_(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`_shuffle_deepseek_fp8_moe_weights` in place, returning BlockMajorK views
     of the inputs' storage; with `swap_w13`, also swaps W13 to W31 first."""
-    block_k = 128
-
-    def shuffle_to_block_major_k(w: torch.Tensor, swap: bool) -> torch.Tensor:
-        num_experts, m, k = w.shape
-        rows = _deepseek_fp8_shuffle_rows(w, swap)
-        chunk = max(1, _IN_PLACE_GATHER_CHUNK_BYTES // (m * k))
-        for start in range(0, num_experts, chunk):
-            part = w[start : start + chunk]
-            part.view(torch.uint8).view(-1).copy_(
-                gather_rows(part, rows, block_k).view(-1)
-            )
-        blocked = w.view(torch.uint8).view(num_experts, k // block_k, m, block_k)
-        return blocked.view(torch.float8_e4m3fn)
-
-    return shuffle_to_block_major_k(w13, swap_w13), shuffle_to_block_major_k(w2, False)
+    w13 = gather_rows_(w13, _deepseek_fp8_shuffle_rows(w13, swap_w13), 128)
+    w2 = gather_rows_(w2, _deepseek_fp8_shuffle_rows(w2, False), 128)
+    return w13.view(torch.float8_e4m3fn), w2.view(torch.float8_e4m3fn)
 
 
 def _shuffle_mxfp8_moe_weights(
