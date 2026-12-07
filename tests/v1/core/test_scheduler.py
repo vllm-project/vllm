@@ -5572,6 +5572,59 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     ]
 
 
+def test_grammar_compile_error_takes_precedence_over_cache_failure():
+    scheduler = create_scheduler(skip_tokenizer_init=True)
+    request = Request(
+        request_id="grammar-error",
+        prompt_token_ids=[0, 1],
+        sampling_params=SamplingParams(
+            max_tokens=16,
+            structured_outputs=StructuredOutputsParams(regex="[0-9]+"),
+        ),
+        pooling_params=None,
+    )
+    grammar_future: Future[StructuredOutputGrammar] = Future()
+    grammar_future.set_exception(RuntimeError("forced grammar compilation error"))
+    assert request.structured_output_request is not None
+    request.structured_output_request.grammar = grammar_future
+
+    (cache_only_request,) = create_requests(num_requests=1, req_ids=["cache-error"])
+    ec_connector = Mock(spec=ECCPUConnector)
+    ec_connector.take_unavailable_requests.return_value = {
+        request.request_id,
+        cache_only_request.request_id,
+    }
+    ec_connector.request_finished.return_value = (False, None)
+    ec_connector.get_ec_connector_stats.return_value = None
+    ec_connector.take_events.return_value = ()
+    scheduler.ec_connector = ec_connector
+
+    scheduler.add_request(request)
+    scheduler.add_request(cache_only_request)
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[cache_only_request.request_id], sampled_token_ids=[[]]
+        ),
+    )
+
+    assert len(outputs[0].outputs) == 2
+    assert all(
+        output.finish_reason == FinishReason.ERROR for output in outputs[0].outputs
+    )
+    errors = {output.request_id: output.error for output in outputs[0].outputs}
+    assert errors[request.request_id] == RequestError(
+        code="validation_error",
+        message="Invalid structured outputs: forced grammar compilation error",
+    )
+    assert errors[cache_only_request.request_id] == RequestError(
+        code="cache_load_failed",
+        message="Cache dependency failed: EC_LOAD_FAILED",
+        retryable=True,
+        reasons=["EC_LOAD_FAILED"],
+    )
+
+
 def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler = object.__new__(Scheduler)
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)

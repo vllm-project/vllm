@@ -2903,16 +2903,13 @@ class Scheduler(SchedulerInterface):
                     "EC_LOAD_FAILED"
                 )
 
-        # Build one terminal error per request, retaining all cache failure reasons.
+        # Build one error per request from its cache failure reasons. Keep any
+        # error already recorded for that request, such as a grammar validation error.
         for req_id, reasons in self.pending_cache_error_reasons.items():
-            error = RequestError.from_cache_errors(reasons)
-            if existing := self.pending_request_errors.get(req_id):
-                error = replace(
-                    existing,
-                    retryable=existing.retryable and error.retryable,
-                    reasons=sorted(set(existing.reasons) | reasons),
+            if req_id not in self.pending_request_errors:
+                self.pending_request_errors[req_id] = RequestError.from_cache_errors(
+                    reasons
                 )
-            self.pending_request_errors[req_id] = error
         self.pending_cache_error_reasons.clear()
         error_req_ids = set(self.pending_request_errors)
 
