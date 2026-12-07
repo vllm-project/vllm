@@ -54,7 +54,11 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
-from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
+from vllm.models.deepseek_v41.common.engram import (
+    DPSharedEngramStorage,
+    _allocate_huge_page_storage,
+)
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -747,6 +751,15 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             return torch.empty(
                 num_embeddings, embedding_dim, dtype=dtype, device="meta"
             )
+        # pin_memory rounds each allocation up to a power of two, which can
+        # nearly double the pinned size of a large table. On ROCm, register
+        # exact-size huge pages instead, as the DeepSeek V4.1 Engram tables do.
+        if current_platform.is_rocm():
+            storage = _allocate_huge_page_storage(
+                num_embeddings * embedding_dim * dtype.itemsize
+            )
+            if storage is not None:
+                return storage.view(dtype).view(num_embeddings, embedding_dim)
         return torch.empty(
             num_embeddings,
             embedding_dim,
