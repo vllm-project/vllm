@@ -7,7 +7,9 @@ samples of the slot's KV. After each forward, the slots the step wrote are
 recorded, then the KV every request of the step attended to (its context before
 the step) is compared with the mirror. A mismatch means bytes changed outside the
 forward's own writes, e.g. a stray RDMA write or a block reused while still
-referenced.
+referenced. Each request's first changed position is added to the step's output,
+for the scheduler to fail the affected requests before they return anything
+computed from it (except with pipeline parallelism, where it is only logged).
 
 Sample positions depend only on a slot's offset within its block, so copying a
 block (copy-on-write) is mirrored by copying its mirror rows. The `K` samples of
@@ -22,6 +24,7 @@ its first step instead of verified.
 """
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -29,6 +32,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
+from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -39,6 +43,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -56,6 +61,7 @@ _MAX_RECORDS = 16
 # row, group, block, token in block, sample, expected, actual
 _RECORD_WIDTH = 7
 _NUM_RESULT_BUFFERS = 4
+_NO_MISMATCH = 2**31 - 1
 
 
 @dataclass
@@ -81,12 +87,21 @@ class KVIntegrityChecker:
         groups: list[_GroupMirror],
         num_samples: int,
         adopt_new_requests: bool,
+        max_num_reqs: int,
+        report_failures: bool,
     ):
         self.base = base
         self.groups = groups
         self.num_samples = num_samples
         self.adopt_new_requests = adopt_new_requests
+        self.report_failures = report_failures
+        tp_group = get_tp_group()
+        self.tp_group = tp_group.device_group if tp_group.world_size > 1 else None
         device = base.device
+        # Per request: the first token position whose KV changed.
+        self.first_bad_pos = torch.empty(max_num_reqs, dtype=torch.int32, device=device)
+        # The last checked step's first_bad_pos on the host, and its requests.
+        self._step_results: tuple[torch.Tensor, list[str]] | None = None
         # [mismatches in the current step, mismatches in total]. The total is
         # never reset, so dropping a step's readback loses only its details.
         self.counts = torch.zeros(2, dtype=torch.int64, device=device)
@@ -115,6 +130,11 @@ class KVIntegrityChecker:
             for has_adopt in {False, self.adopt_new_requests}:
                 self._verify(g, i32.view(1, 2), i32, i32, i32 if has_adopt else None, 1)
             self._record(g, slots, 0)
+        if self.report_failures and self.tp_group is not None:
+            # Set up the communicator outside serving.
+            torch.distributed.all_reduce(
+                self.first_bad_pos[:1], torch.distributed.ReduceOp.MIN, self.tp_group
+            )
         torch.accelerator.synchronize()
 
     def check(
@@ -148,6 +168,7 @@ class KVIntegrityChecker:
             adopt = async_tensor_h2d(adopt_np, device=self.base.device)
 
         self.step_count.zero_()
+        self.first_bad_pos[:num_reqs].fill_(_NO_MISMATCH)
         num_tokens = input_batch.num_tokens_after_padding
         for g in self.groups:
             # Record first: a request's context can include slots another
@@ -162,6 +183,18 @@ class KVIntegrityChecker:
                 num_reqs,
             )
 
+        if self.report_failures:
+            first_bad_pos = self.first_bad_pos[:num_reqs]
+            if self.tp_group is not None:
+                # Each rank samples only its own KV heads.
+                torch.distributed.all_reduce(
+                    first_bad_pos, torch.distributed.ReduceOp.MIN, self.tp_group
+                )
+            self._step_results = (
+                first_bad_pos.to("cpu", non_blocking=True),
+                list(input_batch.req_ids),
+            )
+
         if len(self._pending) == _NUM_RESULT_BUFFERS:
             # Reuse the oldest buffer rather than wait for it.
             self._pending.popleft()
@@ -172,6 +205,28 @@ class KVIntegrityChecker:
         event = torch.cuda.Event()
         event.record()
         self._pending.append((buf, event, list(input_batch.req_ids)))
+
+    def add_results_taker(
+        self, take_results: Callable[[ModelRunnerOutput], None] | None
+    ) -> Callable[[ModelRunnerOutput], None] | None:
+        """Extend the results taker of the last checked step's output, run once
+        the step's GPU work is done, to add the requests whose context changed.
+        """
+        step_results, self._step_results = self._step_results, None
+        if step_results is None:
+            return take_results
+        first_bad_pos, req_ids = step_results
+
+        def take(output: ModelRunnerOutput) -> None:
+            if take_results is not None:
+                take_results(output)
+            positions = first_bad_pos.numpy()
+            if rows := np.flatnonzero(positions != _NO_MISMATCH).tolist():
+                output.corrupted_kv = {
+                    req_ids[row]: int(positions[row]) for row in rows
+                }
+
+        return take
 
     def _verify(
         self,
@@ -198,6 +253,7 @@ class KVIntegrityChecker:
             g.group_id,
             self.counts,
             self.records,
+            self.first_bad_pos,
             MAX_RECORDS=_MAX_RECORDS,
             HAS_ADOPT=adopt is not None,
             K=self.num_samples,
@@ -366,11 +422,19 @@ def maybe_create_kv_integrity_checker(
         skipped,
         mirror_bytes / 2**20,
     )
+    report_failures = parallel_config.pipeline_parallel_size == 1
+    if not report_failures:
+        logger.warning(
+            "KV integrity check: mismatches are only logged with pipeline "
+            "parallelism; the affected requests are not failed."
+        )
     checker = KVIntegrityChecker(
         base,
         groups,
         num_samples,
         adopt_new_requests=vllm_config.kv_transfer_config is not None,
+        max_num_reqs=model_runner.max_num_reqs,
+        report_failures=report_failures,
     )
     checker.warmup()
     return checker
@@ -441,6 +505,7 @@ def _verify_kernel(
     group_id,
     counts_ptr,  # [2]: step, total
     records_ptr,  # [MAX_RECORDS, 7]
+    first_bad_pos_ptr,  # [num_reqs], int32
     MAX_RECORDS: tl.constexpr,
     HAS_ADOPT: tl.constexpr,
     K: tl.constexpr,
@@ -481,6 +546,8 @@ def _verify_kernel(
                 num_bad = tl.sum(bad.to(tl.int64))
                 if num_bad > 0:
                     tl.atomic_add(counts_ptr + 1, num_bad)
+                    first_bad = tl.min(tl.where(bad, pos, 2**31 - 1))
+                    tl.atomic_min(first_bad_pos_ptr + row, first_bad)
                     rec = tl.atomic_add(counts_ptr + 0 * pos, 1, mask=bad)
                     rec_mask = bad & (rec < MAX_RECORDS)
                     rec_ptr = records_ptr + rec * 7

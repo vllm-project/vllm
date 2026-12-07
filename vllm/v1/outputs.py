@@ -344,6 +344,10 @@ class ModelRunnerOutput:
     # req_id -> num_nans_in_logits
     num_nans_in_logits: dict[str, int] | None = None
 
+    # req_id -> first token position whose KV changed after it was written
+    # (VLLM_KV_INTEGRITY_CHECK_SAMPLES).
+    corrupted_kv: dict[str, int] | None = None
+
     # The step's CUDA graph mode and padding. Always set for real steps: it is
     # a few ints, and feeds the always-on Prometheus metrics.
     cudagraph_stats: CUDAGraphStat | None = None

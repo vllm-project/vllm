@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The KV integrity check stays silent on normal serving (prefix-cache hits,
-chunked prefill, decode) and detects KV bytes changed outside the forward."""
+chunked prefill, decode), and fails requests that read KV bytes changed outside
+the forward, evicting that KV from the prefix cache."""
 
 import torch
 
 from vllm import LLM, SamplingParams
 
 PREFIX = "Repeat after me: " + " ".join(f"word{i}" for i in range(150))
-PROMPTS = [PREFIX + f" and then story number {i}." for i in range(5)]
+PROMPTS = [PREFIX + f" and then story number {i}." for i in range(6)]
 
 
 def _num_mismatches(worker) -> int:
@@ -21,7 +22,7 @@ def _corrupt_kv_cache(worker) -> None:
         cache[1:].view(torch.uint8).add_(1)
 
 
-def test_detects_only_corrupted_kv(monkeypatch):
+def test_fails_only_requests_reading_corrupted_kv(monkeypatch):
     monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "4")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     llm = LLM(
@@ -40,5 +41,13 @@ def test_detects_only_corrupted_kv(monkeypatch):
 
     llm.llm_engine.collective_rpc(_corrupt_kv_cache)
     # Reads the corrupted blocks through a prefix-cache hit.
-    llm.generate(PROMPTS[4:], params)
-    assert llm.llm_engine.collective_rpc(_num_mismatches)[0] > 0
+    (output,) = llm.generate(PROMPTS[4:5], params)
+    assert output.outputs[0].finish_reason == "error"
+    assert not output.outputs[0].token_ids
+    (num_mismatches,) = llm.llm_engine.collective_rpc(_num_mismatches)
+    assert num_mismatches > 0
+
+    # The corrupted blocks were evicted, so the prefix is computed again.
+    (output,) = llm.generate(PROMPTS[5:], params)
+    assert output.outputs[0].finish_reason == "length"
+    assert llm.llm_engine.collective_rpc(_num_mismatches) == [num_mismatches]
