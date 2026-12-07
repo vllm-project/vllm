@@ -2771,6 +2771,7 @@ def test_engram_disk_offload_requires_cuda_qwen4exp(
     monkeypatch, architecture, layer_field, rocm, expect_error
 ):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: not rocm)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     model = cast(
         ModelConfig,
         SimpleNamespace(
@@ -4240,6 +4241,34 @@ def test_get_and_verify_max_len_with_nope_layers(
 
     assert actual_max_len == (max_model_len or expected_max_len)
     assert hf_config.rope_parameters["full_attention"] is None
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "expected_max_len"),
+    [(None, 2048), (-1, 2048), (4096, 4096)],
+)
+def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_len):
+    """-1 (auto) resolves like None when the config has no length key."""
+    from transformers import PreTrainedConfig
+
+    from vllm.config.model import _get_and_verify_max_len
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
+    hf_config = PreTrainedConfig()
+    model_arch_config = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
+
+    actual_max_len = _get_and_verify_max_len(
+        hf_config=hf_config,
+        model_arch_config=model_arch_config,
+        tokenizer_config=None,
+        max_model_len=max_model_len,
+        disable_sliding_window=False,
+        sliding_window=None,
+    )
+
+    assert actual_max_len == expected_max_len
 
 
 @pytest.mark.parametrize(
@@ -6113,28 +6142,33 @@ def test_layer_range_with_prefill_context_parallel(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("use_mla", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
+    ("attention", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
     [
         # dcp <= pcp: GQA/MQA imposes no restriction on tp_size or head ratio.
-        (False, 32, 8, 1, 4, 4, None),
-        (False, 32, 8, 4, 2, 2, None),
-        (False, 32, 8, 8, 2, 2, None),
-        (False, 16, 8, 2, 4, 4, None),
+        ("gqa", 32, 8, 1, 4, 4, None),
+        ("gqa", 32, 8, 4, 2, 2, None),
+        ("gqa", 32, 8, 8, 2, 2, None),
+        ("gqa", 16, 8, 2, 4, 4, None),
         # dcp > pcp with GQA/MQA: TP-side DCP constraints apply to dcp // pcp.
-        (False, 32, 8, 16, 1, 2, None),
-        (False, 32, 1, 4, 2, 8, None),
-        (False, 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
-        (False, 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
-        (False, 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
-        (False, 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
-        (False, 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        ("gqa", 32, 8, 16, 1, 2, None),
+        ("gqa", 32, 1, 4, 2, 8, None),
+        ("gqa", 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
+        ("gqa", 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
+        ("gqa", 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        ("multi_kv", 32, 8, 16, 1, 8, None),
+        ("multi_kv", 32, 8, 16, 2, 32, None),
+        ("multi_kv", 32, 8, 8, 1, 8, None),
+        ("multi_kv", 48, 8, 24, 1, 4, "multiple of"),
         # MLA is exempt from GQA/MQA head checks even when dcp > pcp.
-        (True, 16, 16, 2, 2, 4, None),
+        ("mla", 16, 16, 2, 2, 4, None),
     ],
 )
 def test_dcp_model_config_gqa_validation(
     tmp_path: Path,
-    use_mla: bool,
+    attention: str,
+    monkeypatch,
     num_q: int,
     num_kv: int,
     tp: int,
@@ -6143,6 +6177,17 @@ def test_dcp_model_config_gqa_validation(
     error: str | None,
 ):
     """GQA/MQA DCP TP/head checks apply only when DCP > PCP."""
+    if attention == "multi_kv":
+        from vllm.model_executor.models.llama import LlamaForCausalLM
+        from vllm.model_executor.models.registry import ModelRegistry
+
+        class MultiKVDCPTestModel(LlamaForCausalLM):
+            supports_multi_kv_head_dcp = True
+
+        monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
+        ModelRegistry.register_model("MultiKVDCPTestModel", MultiKVDCPTestModel)
+
+    use_mla = attention == "mla"
     if use_mla:
         hf_cfg = {
             "model_type": "deepseek_v2",
@@ -6163,7 +6208,9 @@ def test_dcp_model_config_gqa_validation(
     else:
         hf_cfg = {
             "model_type": "llama",
-            "architectures": ["LlamaForCausalLM"],
+            "architectures": [
+                "MultiKVDCPTestModel" if attention == "multi_kv" else "LlamaForCausalLM"
+            ],
             "hidden_size": num_q * 16,
             "intermediate_size": 256,
             "num_hidden_layers": 1,
@@ -6190,3 +6237,62 @@ def test_dcp_model_config_gqa_validation(
             model.verify_with_parallel_config(parallel)
         return
     model.verify_with_parallel_config(parallel)
+
+
+@pytest.mark.parametrize(
+    "hf_cfg",
+    [
+        pytest.param(
+            {
+                "model_type": "mamba2",
+                "architectures": ["Mamba2ForCausalLM"],
+                "hidden_size": 128,
+                "num_hidden_layers": 2,
+                "num_heads": 8,
+                "head_dim": 32,
+                "state_size": 16,
+                "n_groups": 1,
+                "vocab_size": 64,
+            },
+            id="mamba2",
+        ),
+        pytest.param(
+            {
+                "model_type": "nemotron_h",
+                "architectures": ["NemotronHForCausalLM"],
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "mamba_num_heads": 4,
+                "mamba_head_dim": 32,
+                "ssm_state_size": 16,
+                "n_groups": 1,
+                "conv_kernel": 4,
+                "hybrid_override_pattern": "M*",
+                "max_position_embeddings": 512,
+                "vocab_size": 64,
+            },
+            id="hybrid-mamba",
+        ),
+    ],
+)
+@pytest.mark.parametrize("retention_interval", [None, 0, 16, 64])
+def test_mamba_config_restricts_prefix_cache_retention_interval(
+    tmp_path, hf_cfg, retention_interval
+):
+    """Mamba and hybrid Mamba configs reject non-zero retention intervals."""
+    (tmp_path / "config.json").write_text(json.dumps(hf_cfg))
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=512,
+    )
+    cache_config = CacheConfig(prefix_cache_retention_interval=retention_interval)
+    if retention_interval in (0, None):
+        cfg = VllmConfig(model_config=model_config, cache_config=cache_config)
+        assert cfg.cache_config.prefix_cache_retention_interval == retention_interval
+    else:
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            VllmConfig(model_config=model_config, cache_config=cache_config)
