@@ -45,6 +45,12 @@
   #define __HIP__MI3XX__
 #endif
 
+// gfx1170 and gfx1171 predefine __GFX11__ but have the RDNA4 FP8 dot
+// instruction (v_dot4_f32_fp8_fp8), so wvSplitKQ uses the __GFX12__ path.
+#if defined(__gfx1170__) || defined(__gfx1171__)
+  #define __HIP__GFX117X__
+#endif
+
 // Defined unconditionally: a TU that already has a different LDS_SIZE (e.g.
 // skinny_gemms_int4.cuh, which uses 64 KiB and no gfx950 case) must not
 // silently size these kernels' LDS window from it.
@@ -97,6 +103,16 @@ inline bool on_gfx12() {
   return result;
 }
 
+inline bool on_gfx117x() {
+  static const bool result = [] {
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx1170") != std::string::npos ||
+           device_arch.find("gfx1171") != std::string::npos;
+  }();
+  return result;
+}
+
 inline bool on_gfx120x() {
   static const bool result = [] {
     const auto* dprops = at::cuda::getCurrentDeviceProperties();
@@ -124,6 +140,15 @@ inline bool on_gfx1150_class() {
     return device_arch.find("gfx1150") != std::string::npos ||
            device_arch.find("gfx1152") != std::string::npos ||
            device_arch.find("gfx1153") != std::string::npos;
+  }();
+  return result;
+}
+
+inline bool on_gfx950() {
+  static const bool result = [] {
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const std::string device_arch = dprops->gcnArchName;
+    return device_arch.find("gfx950") != std::string::npos;
   }();
   return result;
 }
@@ -308,7 +333,15 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
   }
 }
 
-#if defined(__HIP__GFX9__) && !defined(__HIP__GFX1X__)
+#if defined(__HIP__GFX1X__) || defined(__gfx950__)
+  // VOP3-P dots; gfx942/gfx90a have no packed bf16 form and widen it below.
+  #define DOT2C(V0, V2, V3)                                                \
+    if constexpr (std::is_same_v<scalar_t, half>) {                        \
+      asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
+    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
+      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
+    }
+#elif defined(__HIP__GFX9__)
   #define DOT2C(V0, V2, V3)                                          \
     if constexpr (std::is_same_v<scalar_t, half>) {                  \
       asm("v_dot2c_f32_f16 %0, %2, %3"                               \
@@ -318,15 +351,6 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
       float2 s = __bfloat1622float2(*((__hip_bfloat162*)(&(V2)))) *  \
                  __bfloat1622float2(*((__hip_bfloat162*)(&(V3))));   \
       V0 += (s.x + s.y);                                             \
-    }
-#elif defined(__HIP__GFX1X__)
-  // gfx1x: v_dot2_f32_f16 and v_dot2_f32_bf16 (VOP3-P, gfx11 and gfx12). The
-  // bf16 dot keeps the weights packed instead of widening them to f32.
-  #define DOT2C(V0, V2, V3)                                                \
-    if constexpr (std::is_same_v<scalar_t, half>) {                        \
-      asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3));  \
-    } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {       \
-      asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(V0) : "v"(V2), "v"(V3)); \
     }
 #endif
 
@@ -989,7 +1013,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                      const scalar_t* __restrict__ BIAS, scalar_t* C,
                      const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  // MI350 uses the packed bf16 dot instead; the MFMA path's floatx4
+  // accumulators spill at YTILE 3/4.
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1225,7 +1251,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                  const scalar_t* __restrict__ BIAS, scalar_t* C,
                  const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1459,7 +1485,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                      const scalar_t* __restrict__ BIAS, scalar_t* C,
                      const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI3XX__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -2301,7 +2327,7 @@ __global__ void wvSplitKrc_(const int actlN, const int K, const int Kap,
 }
 #endif  // defined(__HIP__GFX9__) TODO: Add NAVI support
 
-#if defined(__HIP__MI3XX__) || defined(__GFX12__)
+#if defined(__HIP__MI3XX__) || defined(__GFX12__) || defined(__HIP__GFX117X__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
           int A_CHUNK, int UNRL, int N>
 __global__ void __launch_bounds__(WvPrGrp* THRDS)
@@ -2349,7 +2375,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   float sB = *s_B;
 
   while (m < M) {
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
     // gfx12: per-lane scalar accumulation via v_dot4_f32_fp8_fp8
     float sum[N][YTILE] = {};
   #else
@@ -2387,7 +2413,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   #pragma unroll
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
         for (uint32_t n = 0; n < N; n++) {
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
           // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
           for (int y = 0; y < YTILE; ++y) {
     #pragma unroll
@@ -2411,7 +2437,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     }
 
     // Final reduction
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
     // gfx12 wave32: DPP row_shr within 16-lane rows + cross-row shuffle
     for (int n = 0; n < N; n++) {
       for (int y = 0; y < YTILE; y++) {
@@ -2449,7 +2475,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   #endif
 
     const bool writeback_lane =
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
         threadIdx.x == (THRDS - 1);
   #else
         threadIdx.x == 0;
@@ -2465,7 +2491,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
       for (int n = 0; n < N; n++) {
         for (int y = 0; y < YTILE; y++) {
           if (y + m >= M) break;  // To avoid mem access fault.
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
           float result = sum[n][y] * sA * sB;
   #else
           float result = sum[n][y][0] * sA * sB;
@@ -2483,7 +2509,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     m += CuCount * _WvPrGrp * YTILE;
   }
 }
-#else   // !defined(__HIP__MI3XX__) && !defined(__GFX12__)
+#else   // !__HIP__MI3XX__ && !__GFX12__ && !__HIP__GFX117X__
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
           int A_CHUNK, int UNRL, int N>
 __global__ void wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp,
@@ -2495,9 +2521,9 @@ __global__ void wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp,
                                   const int _WvPrGrp, const int CuCount) {
   UNREACHABLE_CODE;
 }
-#endif  // defined(__HIP__MI3XX__) || defined(__GFX12__)
+#endif  // __HIP__MI3XX__ || __GFX12__ || __HIP__GFX117X__
 
-#if defined(__HIP__MI3XX__) || defined(__GFX12__)
+#if defined(__HIP__MI3XX__) || defined(__GFX12__) || defined(__HIP__GFX117X__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
           int A_CHUNK, int UNRL, int N>
 __global__ void __launch_bounds__(WvPrGrp* THRDS)
@@ -2544,7 +2570,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   float sB = *s_B;
 
   while (m < M) {
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
     // gfx12: per-lane scalar accumulation via v_dot4_f32_fp8_fp8
     float sum[N][YTILE] = {};
   #else
@@ -2584,7 +2610,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   #pragma unroll
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
         for (uint32_t n = 0; n < N; n++) {
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
           // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
           for (int y = 0; y < YTILE; ++y) {
     #pragma unroll
@@ -2608,7 +2634,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     }
 
     // Final reduction
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
     // gfx12 wave32: DPP row_shr within 16-lane rows + cross-row shuffle
     for (int n = 0; n < N; n++) {
       for (int y = 0; y < YTILE; y++) {
@@ -2646,7 +2672,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   #endif
 
     const bool writeback_lane =
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
         threadIdx.x == (THRDS - 1);
   #else
         threadIdx.x == 0;
@@ -2662,7 +2688,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
       for (int n = 0; n < N; n++) {
         for (int y = 0; y < YTILE; y++) {
           if (y + m >= M) break;  // To avoid mem access fault.
-  #ifdef __GFX12__
+  #if defined(__GFX12__) || defined(__HIP__GFX117X__)
           float result = sum[n][y] * sA * sB;
   #else
           float result = sum[n][y][0] * sA * sB;
@@ -2680,7 +2706,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     m += CuCount * _WvPrGrp * YTILE;
   }
 }
-#else   // !defined(__HIP__MI3XX__) && !defined(__GFX12__)
+#else   // !__HIP__MI3XX__ && !__GFX12__ && !__HIP__GFX117X__
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
           int A_CHUNK, int UNRL, int N>
 __global__ void wvSplitKQ_hf_(const int K, const int Kap, const int Kbp,
@@ -2692,7 +2718,7 @@ __global__ void wvSplitKQ_hf_(const int K, const int Kap, const int Kbp,
                               const int CuCount) {
   UNREACHABLE_CODE;
 }
-#endif  // defined(__HIP__MI3XX__) || defined(__GFX12__)
+#endif  // __HIP__MI3XX__ || __GFX12__ || __HIP__GFX117X__
 
 // Do not leak this into the including translation units: skinny_gemms_int4.cuh
 // defines its own LDS_SIZE (64 KiB, no gfx950 case), so a shared TU must
