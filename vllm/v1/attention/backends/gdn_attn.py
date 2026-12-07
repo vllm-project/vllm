@@ -161,7 +161,7 @@ class GDNAttentionMetadata:
     flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
     # Per checkpoint row, the 64-token chunk its checkpoint starts (-1: none),
     # for AITER's fused FlyDSL prefill.
-    checkpoint_chunk_indices: torch.Tensor | None = None
+    aiter_checkpoint_chunk_indices: torch.Tensor | None = None
     has_initial_state: torch.Tensor | None = None
 
     spec_query_start_loc: torch.Tensor | None = None  # shape: [num_spec_decodes + 1,]
@@ -701,7 +701,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             has_initial_state = None
 
         checkpoint: MambaPrefillCheckpointMetadata | None = None
-        checkpoint_chunk_indices: torch.Tensor | None = None
+        aiter_checkpoint_chunk_indices: torch.Tensor | None = None
         if num_prefills > 0:
             request_rows = list(range(m.num_reqs))
             if spec_sequence_masks_cpu is not None:
@@ -722,7 +722,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
                 assert checkpoint.offsets is not None
-                checkpoint_chunk_indices = async_tensor_h2d(
+                aiter_checkpoint_chunk_indices = async_tensor_h2d(
                     [offset // FLA_CHUNK_SIZE or -1 for offset in checkpoint.offsets],
                     query_start_loc.device,
                     torch.int32,
@@ -848,7 +848,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_actual_tokens=m.num_actual_tokens,
             checkpoint=checkpoint,
             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
-            checkpoint_chunk_indices=checkpoint_chunk_indices,
+            aiter_checkpoint_chunk_indices=aiter_checkpoint_chunk_indices,
             has_initial_state=has_initial_state,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,

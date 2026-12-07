@@ -2093,6 +2093,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     0, tokens + 1, FLA_CHUNK_SIZE, dtype=torch.int32, device=device
                 )
                 _run_gdn_fused_prefill(fused_prefill, q, q, v, g, g, pool, cu_seqlens)
+                if (
+                    self._exports_checkpoints
+                    and self.get_state_dtype()[1] == torch.float32
+                ):
+                    # Storing checkpoints is a kernel variant of its own.
+                    (checkpoint_state,) = current_workspace_manager().get_simultaneous(
+                        self._checkpoint_buffer_spec
+                    )
+                    _run_gdn_fused_prefill(
+                        fused_prefill,
+                        q,
+                        q,
+                        v,
+                        g,
+                        g,
+                        pool,
+                        cu_seqlens,
+                        track_state=checkpoint_state[:seqs],
+                        track_chunk_idx=torch.full(
+                            (seqs,), -1, dtype=torch.int32, device=device
+                        ),
+                    )
         except Exception:
             logger.warning(
                 "FlyDSL GDN prefill warm-up failed for layer %s; the first "
@@ -2852,7 +2874,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         prefill checkpoints, stored by the kernel at their chunk starts.
         Returns the output; `pool` holds the final states."""
         checkpoint = attn_metadata.checkpoint
-        chunk_indices = attn_metadata.checkpoint_chunk_indices
+        chunk_indices = attn_metadata.aiter_checkpoint_chunk_indices
         assert checkpoint is not None and chunk_indices is not None
         assert attn_metadata.non_spec_query_start_loc is not None
         assert conv_input is not None

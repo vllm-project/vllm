@@ -556,10 +556,10 @@ def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec):
         num_spec, prefix_match_unit=None, checkpoint_offset=64
     )
     builder.gdn_prefill_backend = "triton"
-    assert builder.build(0, common, **kwargs).checkpoint_chunk_indices is None
+    assert builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices is None
     builder.gdn_prefill_backend = "aiter_flydsl"
 
-    actual = builder.build(0, common, **kwargs).checkpoint_chunk_indices
+    actual = builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices
 
     assert actual is not None and actual.dtype == torch.int32
     assert actual.tolist() == ([1, -1] if num_spec else [-1, 1, -1])
