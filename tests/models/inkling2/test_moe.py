@@ -71,7 +71,6 @@ else:
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
-route = route_module.route
 
 # ROCm runs the experts in the checkpoint's layout (rows not shuffled, weight
 # scales not swizzled), on token tiles of 16 rows or more.
@@ -266,6 +265,7 @@ def test_situ_quantize_matches_separate_quantization(fmt: str, tile: int, n: int
     else:
         ref_values, ref_scales = mxfp8_quantize(y[rows])
     assert torch.equal(values[rows].view(torch.uint8), ref_values.view(torch.uint8))
+    assert scales is not None
     # ROCm's NVFP4 block scales are row-major.
     row_major = _is_rocm and nvfp4
     actual_scales = (
@@ -605,7 +605,9 @@ def _route(
 ):
     gate, experts = moe.gate, moe.experts
     if _is_rocm:
-        return route(
+        from vllm.models.inkling2.amd.ops.moe import route as amd_route
+
+        return amd_route(
             x,
             gate.weight,
             gate.bias,
@@ -618,7 +620,9 @@ def _route(
             is_padding,
             quantize=not experts.nvfp4,
         )
-    return route(
+    from vllm.models.inkling2.nvidia.ops.moe import route as nvidia_route
+
+    return nvidia_route(
         x,
         gate.weight,
         gate.bias,
