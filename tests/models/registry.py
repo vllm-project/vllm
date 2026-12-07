@@ -522,7 +522,10 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "Param2MoEForCausalLM": _HfExamplesInfo(
         "bharatgenai/Param2-17B-A2.4B-Thinking",
-        trust_remote_code=True,
+        min_transformers_version="5.25.0",
+        transformers_version_reason={
+            "vllm": "Needs https://github.com/huggingface/transformers/pull/46395"
+        },
     ),
     "PhiForCausalLM": _HfExamplesInfo("microsoft/phi-2"),
     "Phi3ForCausalLM": _HfExamplesInfo("microsoft/Phi-3-mini-4k-instruct"),
@@ -1511,6 +1514,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "CanaryForConditionalGeneration": _HfExamplesInfo("nvidia/canary-1b-v2"),
     "CohereAsrForConditionalGeneration": _HfExamplesInfo(
         "CohereLabs/cohere-transcribe-03-2026"
+    ),
+    "HybridAsrForConditionalGeneration": _HfExamplesInfo(
+        "AI71ai/Sirocco-ASR-v1",
     ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
