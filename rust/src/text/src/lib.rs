@@ -32,7 +32,7 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBacke
 pub use vllm_llm::FinishReason;
 use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm};
 use vllm_metrics::{METRICS, RenderRequestType};
-use vllm_tokenizer::DynTokenizer;
+use vllm_tokenizer::{DynTokenizer, Tokenizer};
 
 pub mod backend;
 mod error;
@@ -108,6 +108,38 @@ impl TextRequestProcessor {
         self.max_model_len
     }
 
+    /// Reject, or truncate, prompt text that cannot fit the context even at
+    /// the tokenizer's densest packing, before encoding it.
+    ///
+    /// The longest vocabulary token bounds how many bytes of text one token
+    /// can cover, so text longer than `max_model_len * max_token_len` bytes
+    /// cannot fit even with no output tokens. Python's
+    /// `TokenizeParams._text_len_check`; without it, an oversized prompt is
+    /// tokenized in full only to be rejected for its token count.
+    fn bound_prompt_text(
+        &self,
+        text: &mut String,
+        prompt_truncation: Option<PromptTruncation>,
+        tokenizer: &dyn Tokenizer,
+    ) -> Result<()> {
+        let Some(max_token_len) = tokenizer.max_token_len() else {
+            return Ok(());
+        };
+        let max_text_len = (self.max_model_len as usize).saturating_mul(max_token_len.get());
+        if text.len() <= max_text_len {
+            return Ok(());
+        }
+        let Some(prompt_truncation) = prompt_truncation else {
+            return Err(Error::PromptTextTooLong {
+                max_model_len: self.max_model_len,
+                text_len: text.len(),
+                max_text_len,
+            });
+        };
+        prompt_truncation.trim_text(text, max_text_len);
+        Ok(())
+    }
+
     fn prepare_prompt_tokens(
         &self,
         prompt: Prompt,
@@ -116,7 +148,10 @@ impl TextRequestProcessor {
     ) -> Result<Vec<u32>> {
         let tokenizer = self.backend.tokenizer();
         let mut prompt_token_ids = match prompt {
-            Prompt::Text(text) => tokenizer.encode(&text, add_special_tokens)?,
+            Prompt::Text(mut text) => {
+                self.bound_prompt_text(&mut text, prompt_truncation, tokenizer.as_ref())?;
+                tokenizer.encode(&text, add_special_tokens)?
+            }
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
             // and infra workloads bypass chat rendering and tokenizer overhead entirely.
             Prompt::TokenIds(token_ids) => token_ids,
@@ -382,14 +417,115 @@ impl TextLlm {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::num::NonZeroUsize;
+    use std::sync::{Arc, Mutex};
 
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+    use vllm_tokenizer::AddedTokens;
     use vllm_tokenizer::UnavailableTokenizer;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
+
+    /// Backend whose tokenizer records every text it encodes and encodes one
+    /// token per byte, with a one-byte longest token.
+    struct RecordingBackend {
+        encoded: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RecordingBackend {
+        fn new() -> Self {
+            Self {
+                encoded: Arc::default(),
+            }
+        }
+    }
+
+    impl TextBackend for RecordingBackend {
+        fn tokenizer(&self) -> DynTokenizer {
+            Arc::new(RecordingTokenizer(self.encoded.clone()))
+        }
+
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+    }
+
+    struct RecordingTokenizer(Arc<Mutex<Vec<String>>>);
+
+    impl Tokenizer for RecordingTokenizer {
+        fn encode_with(
+            &self,
+            text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> vllm_tokenizer::Result<Vec<u32>> {
+            self.0.lock().unwrap().push(text.to_string());
+            Ok(text.bytes().map(u32::from).collect())
+        }
+
+        fn decode(
+            &self,
+            _token_ids: &[u32],
+            _skip_special_tokens: bool,
+        ) -> vllm_tokenizer::Result<String> {
+            unreachable!("prompt text is never decoded")
+        }
+
+        fn token_to_id(&self, _token: &str) -> Option<u32> {
+            None
+        }
+
+        fn id_to_token(&self, _id: u32) -> Option<String> {
+            None
+        }
+
+        fn max_token_len(&self) -> Option<NonZeroUsize> {
+            NonZeroUsize::new(1)
+        }
+    }
+
+    /// Text that cannot fit the context even at the longest vocabulary token is
+    /// rejected before tokenization runs.
+    #[test]
+    fn oversized_prompt_text_is_rejected_before_encoding() {
+        let backend = Arc::new(RecordingBackend::new());
+        let processor = TextRequestProcessor::new(backend.clone(), 2);
+        let request = TextRequest {
+            prompt: Prompt::Text("abc".to_string()),
+            ..TextRequest::for_test()
+        };
+
+        let error = processor.tokenize(request).expect_err("three bytes cannot fit two tokens");
+        assert!(
+            backend.encoded.lock().unwrap().is_empty(),
+            "prompt was encoded"
+        );
+        assert_eq!(error.kind(), crate::ErrorKind::invalid_param("input_text"));
+        expect_test::expect![["This model's maximum context length is 2 tokens. However, your prompt contains 3 bytes (more than 2 bytes, which is the upper bound for 2 input tokens). Please reduce the length of the input prompt."]]
+            .assert_eq(&error.to_string());
+    }
+
+    /// A truncating request cuts the text to the bound from its configured side
+    /// instead of failing, so the encoder never sees more than the bound.
+    #[test]
+    fn oversized_prompt_text_is_trimmed_before_encoding_when_truncating() {
+        let backend = Arc::new(RecordingBackend::new());
+        let processor = TextRequestProcessor::new(backend.clone(), 4);
+        let request = TextRequest {
+            prompt: Prompt::Text("abcdef".to_string()),
+            prompt_truncation: Some(PromptTruncation {
+                limit: PromptTruncationLimit::Fixed(2),
+                side: TruncationSide::Left,
+            }),
+            ..TextRequest::for_test()
+        };
+
+        let tokens = processor.tokenize(request).unwrap();
+        assert_eq!(*backend.encoded.lock().unwrap(), ["cdef".to_string()]);
+        assert_eq!(tokens, b"ef".map(u32::from));
+    }
 
     #[derive(Debug)]
     struct TestTextBackend;

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use crate::{AddedTokens, DecodedText, IncrementalDecoder, Result, Tokenizer};
 
@@ -286,6 +287,12 @@ impl Tokenizer for TestTokenizer {
         self.vocab_size.unwrap_or_else(|| self.inferred_vocab_size())
     }
 
+    fn max_token_len(&self) -> Option<NonZeroUsize> {
+        // Configured tokens cover their own text; single-byte ids cover one byte.
+        let longest = self.token_to_id.keys().map(|token| token.len()).max().unwrap_or(0);
+        NonZeroUsize::new(longest.max(1))
+    }
+
     fn is_special_id(&self, token_id: u32) -> bool {
         self.id_to_token.get(&token_id).is_some_and(|token| token.kind.is_special())
     }
@@ -360,6 +367,8 @@ impl Tokenizer for PanickingTokenizer {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
 
     #[test]
@@ -372,6 +381,7 @@ mod tests {
         assert_eq!(tokenizer.token_to_id("h"), Some(b'h' as u32));
         assert_eq!(tokenizer.id_to_token(b'h' as u32).as_deref(), Some("h"));
         assert_eq!(tokenizer.vocab_size(), 256);
+        assert_eq!(tokenizer.max_token_len(), NonZeroUsize::new(1));
     }
 
     #[test]
@@ -394,6 +404,10 @@ mod tests {
             Some("<image></image>")
         );
         assert_eq!(tokenizer.vocab_size(), 1001);
+        assert_eq!(
+            tokenizer.max_token_len(),
+            NonZeroUsize::new("<image></image>".len())
+        );
     }
 
     #[test]

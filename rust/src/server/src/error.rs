@@ -317,6 +317,11 @@ mod tests {
             vllm_text::Error::PromptFillsContext {
                 max_model_len: 8192,
             },
+            vllm_text::Error::PromptTextTooLong {
+                max_model_len: 8192,
+                text_len: 1_000_000,
+                max_text_len: 131_072,
+            },
         ];
         let response = errors
             .into_iter()
@@ -328,7 +333,8 @@ mod tests {
             .join("\n");
         expect![[r#"
             {"error":{"message":"This model's maximum context length is 8192 tokens. However, your prompt contains 9000 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.","type":"BadRequestError","param":"input_tokens","code":400}}
-            {"error":{"message":"This model's maximum context length is 8192 tokens. However, your prompt fills it with 8192 input tokens, leaving no room for output tokens. Please reduce the length of the input prompt.","type":"BadRequestError","param":"input_tokens","code":400}}"#]].assert_eq(&response);
+            {"error":{"message":"This model's maximum context length is 8192 tokens. However, your prompt fills it with 8192 input tokens, leaving no room for output tokens. Please reduce the length of the input prompt.","type":"BadRequestError","param":"input_tokens","code":400}}
+            {"error":{"message":"This model's maximum context length is 8192 tokens. However, your prompt contains 1000000 bytes (more than 131072 bytes, which is the upper bound for 8192 input tokens). Please reduce the length of the input prompt.","type":"BadRequestError","param":"input_text","code":400}}"#]].assert_eq(&response);
     }
 
     #[test]

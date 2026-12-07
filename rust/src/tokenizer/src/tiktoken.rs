@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -137,6 +138,9 @@ struct TokenMetadata {
     /// lossy UTF-8, matching decode behavior for byte sequences that are not
     /// valid UTF-8 on their own.
     token_by_id: FxHashMap<u32, String>,
+    /// Byte length of the longest token, bounding how much text one token can
+    /// cover.
+    max_token_len: Option<NonZeroUsize>,
 }
 
 impl TokenMetadata {
@@ -416,6 +420,15 @@ impl LoadedTiktokenConfig {
             token_by_id.insert(id, token.clone());
         }
 
+        let max_token_len = NonZeroUsize::new(
+            encoder
+                .keys()
+                .map(|token_bytes| token_bytes.len())
+                .chain(special_tokens_encoder.keys().map(|token| token.len()))
+                .max()
+                .unwrap_or(0),
+        );
+
         Ok(Self {
             encoder,
             special_tokens_encoder,
@@ -425,6 +438,7 @@ impl LoadedTiktokenConfig {
                 non_special_added_ids,
                 non_special_added_tokens,
                 token_by_id,
+                max_token_len,
             },
         })
     }
@@ -512,6 +526,10 @@ impl Tokenizer for TiktokenTokenizer {
         // tokens plus the registered special/reserved slots), used to range-check
         // `bad_words` token IDs so tiktoken models are not exempt from validation.
         self.metadata.vocab_upper_bound as usize
+    }
+
+    fn max_token_len(&self) -> Option<NonZeroUsize> {
+        self.metadata.max_token_len
     }
 }
 
@@ -633,6 +651,18 @@ mod tests {
         let (backends, _dir) = tiktoken_backends();
         for backend in backends {
             assert_eq!(backend.vocab_size(), 512);
+        }
+    }
+
+    #[test]
+    fn max_token_len_covers_reserved_special_tokens() {
+        let (backends, _dir) = tiktoken_backends();
+        for backend in backends {
+            let longest = backend.max_token_len().expect("vocabulary is not empty");
+            assert_eq!(
+                backend.id_to_token(300).map(|token| token.len()),
+                Some(longest.get())
+            );
         }
     }
 

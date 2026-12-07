@@ -47,6 +47,19 @@ pub enum Error {
          tokens. Please reduce the length of the input prompt."
     )]
     PromptFillsContext { max_model_len: u32 },
+    /// Prompt text too long to fit the context even at the longest vocabulary
+    /// token, rejected before it is tokenized. Python's `TokenizeParams._text_len_check`.
+    #[error(
+        "This model's maximum context length is {max_model_len} tokens. However, your \
+         prompt contains {text_len} bytes (more than {max_text_len} bytes, which is the \
+         upper bound for {max_model_len} input tokens). Please reduce the length of the \
+         input prompt."
+    )]
+    PromptTextTooLong {
+        max_model_len: u32,
+        text_len: usize,
+        max_text_len: usize,
+    },
     #[error(transparent)]
     Logprobs(#[from] LogprobsError),
     #[error(transparent)]
@@ -127,6 +140,7 @@ impl Error {
             Self::PromptTooLong { .. } | Self::PromptFillsContext { .. } => {
                 ErrorKind::invalid_param("input_tokens")
             }
+            Self::PromptTextTooLong { .. } => ErrorKind::invalid_param("input_text"),
             Self::EmptyPromptTokenIds { .. } => ErrorKind::invalid_param("prompt"),
             Self::EmptyStopString { .. }
             | Self::TooManyStopStrings { .. }
