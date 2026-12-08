@@ -27,6 +27,17 @@ class MetricName:
     USED_BLOCKS = "vllm:simple_kv_offload_used_blocks"
     PENDING_STORE_BLOCKS = "vllm:simple_kv_offload_pending_store_blocks"
     INFO = "vllm:simple_kv_offload_info"
+    RESIDENT_BLOCKS = "vllm:simple_kv_offload_cpu_cache_resident_blocks"
+    USABLE_BLOCKS = "vllm:simple_kv_offload_cpu_cache_usable_blocks"
+    RESIDENT_PERC = "vllm:simple_kv_offload_cpu_cache_resident_perc"
+    BLOCK_LIFETIME = "vllm:simple_kv_offload_block_lifetime_seconds"
+    BLOCK_IDLE_BEFORE_EVICT = (
+        "vllm:simple_kv_offload_block_idle_before_evict_seconds"
+    )
+    BLOCK_TIME_TO_FIRST_DEMAND = (
+        "vllm:simple_kv_offload_block_time_to_first_demand_seconds"
+    )
+    BLOCK_EVICTIONS = "vllm:simple_kv_offload_block_evictions"
 
 
 # outcome label value -> BoundaryStoreStats field name.
@@ -43,12 +54,32 @@ OUTCOME_TO_FIELD = {
 
 INFO_LABELS = ["backend", "page_cache", "lazy_offload", "capacity_blocks"]
 
+# Same age buckets as OffloadingConnector CPU chunk lifetime / idle histograms.
+BLOCK_AGE_BUCKETS = (
+    1,
+    5,
+    15,
+    30,
+    60,
+    120,
+    300,
+    600,
+    1800,
+    3600,
+    14400,
+    86400,
+)
+
+# Same buckets as OffloadingConnector CPU_CHUNK_TIME_TO_FIRST_DEMAND.
+BLOCK_TTFD_BUCKETS = (0.1, 0.5, 1, 5, 15, 60, 300, 1800, 3600, 14400)
+
 
 class _MetricType:
     """Type tags embedded in the serialized stats payload."""
 
     COUNTER = "counter"
     GAUGE = "gauge"
+    HISTOGRAM = "histogram"
 
 
 class _StatsKey:
@@ -72,8 +103,8 @@ class SimpleCPUOffloadStats(KVConnectorStats):
         }
 
     Counter values are summed when aggregating, gauge values keep the
-    latest snapshot, and unlabeled metrics use `()` as their
-    labelvalues tuple.
+    latest snapshot, histogram values are lists of samples, and unlabeled
+    metrics use `()` as their labelvalues tuple.
     """
 
     def __post_init__(self):
@@ -105,7 +136,14 @@ class SimpleCPUOffloadStats(KVConnectorStats):
             self._types.setdefault(key, type_str)
             current_label_values = self._values.setdefault(key, {})
             for labelvalues, value in other_label_values.items():
-                if type_str == _MetricType.COUNTER:
+                if type_str == _MetricType.HISTOGRAM:
+                    assert isinstance(value, list)
+                    if labelvalues not in current_label_values:
+                        current_label_values[labelvalues] = list(value)
+                    else:
+                        assert isinstance(current_label_values[labelvalues], list)
+                        current_label_values[labelvalues].extend(value)
+                elif type_str == _MetricType.COUNTER:
                     assert isinstance(value, int | float)
                     current_label_values[labelvalues] = (
                         current_label_values.get(labelvalues, 0) + value
@@ -131,7 +169,11 @@ class SimpleCPUOffloadStats(KVConnectorStats):
                 raise AssertionError(f"Unknown simple KV offload stats key: {key}")
             for labelvalues, value in label_value_map.items():
                 key_with_labels = f"{key}:{labelvalues}" if labelvalues else key
-                if type_str in (_MetricType.COUNTER, _MetricType.GAUGE):
+                if type_str == _MetricType.HISTOGRAM:
+                    assert isinstance(value, list)
+                    return_dict[f"{key_with_labels}_count"] = len(value)
+                    return_dict[f"{key_with_labels}_sum"] = sum(value)
+                elif type_str in (_MetricType.COUNTER, _MetricType.GAUGE):
                     assert isinstance(value, int | float)
                     return_dict[key_with_labels] = value
                 else:
@@ -166,6 +208,17 @@ class SimpleCPUOffloadStats(KVConnectorStats):
         self._types.setdefault(gauge_name, _MetricType.GAUGE)
         gauge_values = self._values.setdefault(gauge_name, {})
         gauge_values[labelvalues] = gauge_value
+
+    def observe_histogram(
+        self,
+        histogram_name: str,
+        histogram_value: int | float,
+        labelvalues: tuple[str, ...] = (),
+    ) -> None:
+        """Record a histogram observation on the stats payload."""
+        self._types.setdefault(histogram_name, _MetricType.HISTOGRAM)
+        histogram_values = self._values.setdefault(histogram_name, {})
+        histogram_values.setdefault(labelvalues, []).append(histogram_value)
 
 
 class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
@@ -233,6 +286,80 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             labelnames=self._labelnames + INFO_LABELS,
             multiprocess_mode="mostrecent",
         )
+        self._gauge_resident_blocks = self._gauge_cls(
+            name="vllm:simple_kv_offload_cpu_cache_resident_blocks",
+            documentation=(
+                "Hashed SimpleCPU offload blocks eligible for hits (warm "
+                "occupancy numerator). Unlike "
+                "vllm:simple_kv_offload_used_blocks, this includes evictable "
+                "cached blocks, not only blocks pinned by in-flight "
+                "transfers."
+            ),
+            labelnames=self._labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self._gauge_usable_blocks = self._gauge_cls(
+            name="vllm:simple_kv_offload_cpu_cache_usable_blocks",
+            documentation=(
+                "Usable SimpleCPU offload pool slots (warm occupancy "
+                "denominator): capacity_blocks from "
+                "vllm:simple_kv_offload_info minus the null block."
+            ),
+            labelnames=self._labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self._gauge_resident_perc = self._gauge_cls(
+            name="vllm:simple_kv_offload_cpu_cache_resident_perc",
+            documentation=(
+                "resident_blocks / usable_blocks (0.0 = empty, 1.0 = full). "
+                "Named _perc to mirror "
+                "vllm:kv_offload_cpu_cache_resident_perc."
+            ),
+            labelnames=self._labelnames,
+            multiprocess_mode="mostrecent",
+        )
+        self._histogram_block_lifetime = self._histogram_cls(
+            name="vllm:simple_kv_offload_block_lifetime_seconds",
+            documentation=(
+                "Seconds from SimpleCPU block readiness (store completion / "
+                "hash insert) to capacity eviction. Prefix-cache resets do "
+                "not record observations. Mirrors "
+                "vllm:kv_offload_cpu_chunk_lifetime_seconds."
+            ),
+            labelnames=self._labelnames,
+            buckets=list(BLOCK_AGE_BUCKETS),
+        )
+        self._histogram_block_idle = self._histogram_cls(
+            name="vllm:simple_kv_offload_block_idle_before_evict_seconds",
+            documentation=(
+                "Seconds from the last CPU->GPU load admission of a hashed "
+                "block to its capacity eviction. Observed only for "
+                "ever_used blocks. Mirrors "
+                "vllm:kv_offload_cpu_chunk_idle_before_evict_seconds."
+            ),
+            labelnames=self._labelnames,
+            buckets=list(BLOCK_AGE_BUCKETS),
+        )
+        self._histogram_block_ttfd = self._histogram_cls(
+            name="vllm:simple_kv_offload_block_time_to_first_demand_seconds",
+            documentation=(
+                "Seconds from SimpleCPU block readiness to its first "
+                "CPU->GPU load admission. Mirrors "
+                "vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds."
+            ),
+            labelnames=self._labelnames,
+            buckets=list(BLOCK_TTFD_BUCKETS),
+        )
+        self._counter_block_evictions = self._counter_cls(
+            name="vllm:simple_kv_offload_block_evictions",
+            documentation=(
+                "Capacity evictions of hashed SimpleCPU blocks, labeled by "
+                "whether a CPU->GPU load ever admitted the block "
+                "(ever_used). Lookup-only pins do not count. Mirrors "
+                "vllm:kv_offload_cpu_chunk_evictions."
+            ),
+            labelnames=self._labelnames + ["ever_used"],
+        )
 
         self._defs: dict[str, PromMetricT] = {
             MetricName.SAVE_OUTCOMES: self._counter_save_outcomes,
@@ -240,6 +367,13 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             MetricName.USED_BLOCKS: self._gauge_used_blocks,
             MetricName.PENDING_STORE_BLOCKS: self._gauge_pending_store_blocks,
             MetricName.INFO: self._gauge_info,
+            MetricName.RESIDENT_BLOCKS: self._gauge_resident_blocks,
+            MetricName.USABLE_BLOCKS: self._gauge_usable_blocks,
+            MetricName.RESIDENT_PERC: self._gauge_resident_perc,
+            MetricName.BLOCK_LIFETIME: self._histogram_block_lifetime,
+            MetricName.BLOCK_IDLE_BEFORE_EVICT: self._histogram_block_idle,
+            MetricName.BLOCK_TIME_TO_FIRST_DEMAND: self._histogram_block_ttfd,
+            MetricName.BLOCK_EVICTIONS: self._counter_block_evictions,
         }
         self._num_label_values: dict[str, int] = {
             MetricName.SAVE_OUTCOMES: 1,
@@ -247,6 +381,13 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             MetricName.USED_BLOCKS: 0,
             MetricName.PENDING_STORE_BLOCKS: 0,
             MetricName.INFO: len(INFO_LABELS),
+            MetricName.RESIDENT_BLOCKS: 0,
+            MetricName.USABLE_BLOCKS: 0,
+            MetricName.RESIDENT_PERC: 0,
+            MetricName.BLOCK_LIFETIME: 0,
+            MetricName.BLOCK_IDLE_BEFORE_EVICT: 0,
+            MetricName.BLOCK_TIME_TO_FIRST_DEMAND: 0,
+            MetricName.BLOCK_EVICTIONS: 1,
         }
 
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
@@ -278,6 +419,11 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
                 elif type_str == _MetricType.GAUGE:
                     assert isinstance(value, int | float)
                     child.set(value)
+                elif type_str == _MetricType.HISTOGRAM:
+                    assert isinstance(value, list)
+                    for observation in value:
+                        assert isinstance(observation, int | float)
+                        child.observe(observation)
                 else:
                     raise AssertionError(
                         f"Unknown metric type '{type_str}' for key: {key}"

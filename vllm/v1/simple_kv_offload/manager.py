@@ -3,10 +3,11 @@
 """Scheduler-side manager for SimpleCPUOffloadConnector."""
 
 import contextlib
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
@@ -24,6 +25,7 @@ from vllm.v1.core.kv_cache_coordinator import (
     KVCacheCoordinator,
     get_kv_cache_coordinator,
 )
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     ExternalBlockHash,
@@ -63,6 +65,107 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+@dataclass(slots=True)
+class _ReadyBlockState:
+    """Lifecycle state for a hashed SimpleCPU offload block."""
+
+    ready_time: float
+    last_demand_time: float
+    ever_used: bool = False
+
+
+@dataclass(slots=True)
+class _LifecycleInterval:
+    lifetimes: list[float]
+    idle_before_evict: list[float]
+    time_to_first_demand: list[float]
+    evictions: dict[bool, int]
+
+
+class _SimpleCPUBlockLifecycleTracker:
+    """Tracks hashed CPU blocks for warm occupancy and lifetime metrics.
+
+    Plugs into ``BlockPool.metrics_collector`` so capacity eviction updates
+    residency state. Lifetime / idle / TTFD mirror OffloadingConnector CPU
+    chunk lifecycle metrics. Prefix-cache resets clear state without emitting
+    observations.
+
+    Not a ``KVCacheMetricsCollector`` subclass: that class samples ~1% of
+    blocks and drains ``KVCacheEvictionEvent``s for the GPU logger path.
+    SimpleCPU needs every hashed eviction, different labels, and its own
+    drain into connector stats.
+
+    ``ever_used`` / demand times are set only via ``mark_used`` at load
+    admission, not on every ``BlockPool.touch``. Lookup pins in
+    ``get_num_new_matched_tokens`` must not count as demand if the request
+    never loads.
+    """
+
+    def __init__(self) -> None:
+        self._ready: dict[int, _ReadyBlockState] = {}
+        self._interval_lifetimes: list[float] = []
+        self._interval_idle: list[float] = []
+        self._interval_ttfd: list[float] = []
+        self._interval_evictions: dict[bool, int] = {False: 0, True: 0}
+
+    def on_block_allocated(self, block: "KVCacheBlock") -> None:
+        return
+
+    def on_block_accessed(self, block: "KVCacheBlock") -> None:
+        # Intentionally ignored: touch() is used for temporary lookup pins
+        # and LRU requeue, which are not load demands. See mark_used().
+        return
+
+    def on_block_evicted(self, block: "KVCacheBlock") -> None:
+        state = self._ready.pop(block.block_id, None)
+        if state is None:
+            return
+        now = time.monotonic()
+        self._interval_lifetimes.append(now - state.ready_time)
+        if state.ever_used:
+            self._interval_idle.append(now - state.last_demand_time)
+        self._interval_evictions[state.ever_used] += 1
+
+    def reset(self) -> None:
+        """Drop residency without recording lifetime (prefix-cache reset)."""
+        self._ready.clear()
+
+    def mark_ready(self, block_id: int) -> None:
+        if block_id not in self._ready:
+            now = time.monotonic()
+            self._ready[block_id] = _ReadyBlockState(
+                ready_time=now, last_demand_time=now
+            )
+
+    def mark_used(self, block_id: int) -> None:
+        """Record that a hashed block was admitted for a CPU->GPU load."""
+        state = self._ready.get(block_id)
+        if state is None:
+            return
+        now = time.monotonic()
+        if not state.ever_used:
+            state.ever_used = True
+            self._interval_ttfd.append(now - state.ready_time)
+        state.last_demand_time = max(state.last_demand_time, now)
+
+    def drain_interval(self) -> _LifecycleInterval:
+        interval = _LifecycleInterval(
+            lifetimes=self._interval_lifetimes,
+            idle_before_evict=self._interval_idle,
+            time_to_first_demand=self._interval_ttfd,
+            evictions=self._interval_evictions,
+        )
+        self._interval_lifetimes = []
+        self._interval_idle = []
+        self._interval_ttfd = []
+        self._interval_evictions = {False: 0, True: 0}
+        return interval
+
+    @property
+    def num_resident(self) -> int:
+        return len(self._ready)
 
 
 @dataclass(slots=True)
@@ -207,6 +310,10 @@ class SimpleCPUOffloadScheduler:
         )
 
         num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        # Warm occupancy + lifetime for hashed CPU blocks (see MetricName).
+        # Cast: coordinator/BlockPool are typed to KVCacheMetricsCollector;
+        # this tracker is duck-typed for the same hooks (see class docstring).
+        self._block_lifecycle = _SimpleCPUBlockLifecycleTracker()
         self.cpu_coordinator: KVCacheCoordinator = get_kv_cache_coordinator(
             kv_cache_config=self.cpu_kv_cache_config,
             max_model_len=vllm_config.model_config.max_model_len,
@@ -216,6 +323,7 @@ class SimpleCPUOffloadScheduler:
             dcp_world_size=dcp_world_size,
             scheduler_block_size=self.block_size,
             hash_block_size=self.hash_block_size,
+            metrics_collector=cast(KVCacheMetricsCollector, self._block_lifecycle),
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         self.group_block_sizes = self.cpu_coordinator.group_block_sizes
@@ -541,6 +649,8 @@ class SimpleCPUOffloadScheduler:
 
         # Touch CPU blocks to prevent eviction during async load.
         self.cpu_block_pool.touch(cpu_blocks_to_touch)
+        for cpu_blk in cpu_blocks_to_touch:
+            self._block_lifecycle.mark_used(cpu_blk.block_id)
         # Release the temporary pin held since get_num_new_matched_tokens().
         self._free_pending_cpu_hit(pending)
 
@@ -1063,6 +1173,29 @@ class SimpleCPUOffloadScheduler:
         )
         stats.set_gauge(MetricName.PENDING_STORE_BLOCKS, pending)
         stats.set_gauge(MetricName.INFO, 1, self._info_labelvalues)
+        # Exclude the null block: it occupies a pool slot but is never hashed.
+        resident_blocks = self._block_lifecycle.num_resident
+        usable_blocks = max(self.num_cpu_blocks - 1, 0)
+        stats.set_gauge(MetricName.RESIDENT_BLOCKS, resident_blocks)
+        stats.set_gauge(MetricName.USABLE_BLOCKS, usable_blocks)
+        stats.set_gauge(
+            MetricName.RESIDENT_PERC,
+            (resident_blocks / usable_blocks) if usable_blocks > 0 else 0.0,
+        )
+        interval = self._block_lifecycle.drain_interval()
+        for lifetime in interval.lifetimes:
+            stats.observe_histogram(MetricName.BLOCK_LIFETIME, lifetime)
+        for idle in interval.idle_before_evict:
+            stats.observe_histogram(MetricName.BLOCK_IDLE_BEFORE_EVICT, idle)
+        for ttfd in interval.time_to_first_demand:
+            stats.observe_histogram(MetricName.BLOCK_TIME_TO_FIRST_DEMAND, ttfd)
+        for ever_used, count in interval.evictions.items():
+            if count:
+                stats.increase_counter(
+                    MetricName.BLOCK_EVICTIONS,
+                    count,
+                    ("true" if ever_used else "false",),
+                )
         return stats
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -1152,6 +1285,8 @@ class SimpleCPUOffloadScheduler:
                 cpu_block,
                 num_tokens=gpu_block.block_hash_num_tokens,
             )
+            # Ready for hits once the primary hash is published.
+            self._block_lifecycle.mark_ready(cpu_block.block_id)
             secondary_hashes = self._gpu_block_pool.cached_block_hashes_by_block.get(
                 gpu_block_id, ()
             )

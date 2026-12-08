@@ -1476,6 +1476,130 @@ def test_lru_eviction_order() -> None:
         assert cached is not None, f"req_c block {i} should still be cached"
 
 
+@pytest.mark.cpu_test
+def test_warm_occupancy_and_lifetime_metrics(monkeypatch) -> None:
+    """Resident %, lifetime, and eviction counters track hashed CPU blocks."""
+    import vllm.v1.simple_kv_offload.manager as manager_module
+    from vllm.v1.simple_kv_offload.metrics import MetricName
+
+    class _FakeClock:
+        def __init__(self) -> None:
+            self.now = 100.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    clock = _FakeClock()
+    monkeypatch.setattr(manager_module, "time", clock)
+
+    fix = make_scheduler(num_cpu_blocks=5, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+
+    req_a = make_request(num_blocks=2)
+    req_b = make_request(num_blocks=2)
+    kv_a = _alloc_and_register(fix, req_a, 2)
+    kv_b = _alloc_and_register(fix, req_b, 2)
+    sched.update_state_after_alloc(req_a, kv_a, num_external_tokens=0)
+    sched.update_state_after_alloc(req_b, kv_b, num_external_tokens=0)
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {
+                req_a.request_id: 2 * BLOCK_SIZE,
+                req_b.request_id: 2 * BLOCK_SIZE,
+            },
+            new_reqs={
+                req_a.request_id: kv_a.get_block_ids(),
+                req_b.request_id: kv_b.get_block_ids(),
+            },
+        )
+    )
+    simulate_store_completion(sched, meta.store_event)
+
+    stats = sched.get_stats()
+    values = stats.data["data"]
+    # 4 hashed residents / 4 usable slots (null block excluded).
+    assert values[MetricName.RESIDENT_BLOCKS][()] == 4
+    assert values[MetricName.USABLE_BLOCKS][()] == 4
+    assert values[MetricName.RESIDENT_PERC][()] == pytest.approx(1.0)
+    assert MetricName.BLOCK_LIFETIME not in values
+    assert MetricName.BLOCK_EVICTIONS not in values
+
+    def _cpu_blocks_for(req: Request, n: int) -> list[KVCacheBlock]:
+        blocks = []
+        for bhash in req.block_hashes[:n]:
+            block = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+                make_block_hash_with_group_id(bhash, 0)
+            )
+            assert block is not None
+            blocks.append(block)
+        return blocks
+
+    # Lookup touch alone must not set ever_used.
+    req_a_blocks = _cpu_blocks_for(req_a, 2)
+    sched.cpu_block_pool.touch(req_a_blocks)
+    sched.cpu_block_pool.free_blocks(reversed(req_a_blocks))
+    for block in req_a_blocks:
+        assert not sched._block_lifecycle._ready[block.block_id].ever_used
+
+    # Restore LRU so req_a is oldest: refresh req_b after the probe above.
+    req_b_blocks = _cpu_blocks_for(req_b, 2)
+    sched.cpu_block_pool.touch(req_b_blocks)
+    sched.cpu_block_pool.free_blocks(reversed(req_b_blocks))
+
+    # Load admission marks demand; req_a is LRU and will be evicted next.
+    clock.now = 110.0
+    for block in req_a_blocks:
+        sched._block_lifecycle.mark_used(block.block_id)
+
+    clock.now = 130.0
+    req_c = make_request(num_blocks=2)
+    kv_c = _alloc_and_register(fix, req_c, 2)
+    sched.update_state_after_alloc(req_c, kv_c, num_external_tokens=0)
+    meta2 = sched.build_connector_meta(
+        make_scheduler_output(
+            {req_c.request_id: 2 * BLOCK_SIZE},
+            new_reqs={req_c.request_id: kv_c.get_block_ids()},
+        )
+    )
+    simulate_store_completion(sched, meta2.store_event)
+
+    stats = sched.get_stats()
+    values = stats.data["data"]
+    assert values[MetricName.RESIDENT_BLOCKS][()] == 4
+    assert values[MetricName.USABLE_BLOCKS][()] == 4
+    assert values[MetricName.RESIDENT_PERC][()] == pytest.approx(1.0)
+    assert values[MetricName.BLOCK_LIFETIME][()] == [30.0, 30.0]
+    assert values[MetricName.BLOCK_IDLE_BEFORE_EVICT][()] == [20.0, 20.0]
+    assert values[MetricName.BLOCK_TIME_TO_FIRST_DEMAND][()] == [10.0, 10.0]
+    assert values[MetricName.BLOCK_EVICTIONS] == {("true",): 2}
+
+    # Unused eviction path: refill pressure without mark_used (evicts req_b).
+    clock.now = 160.0
+    req_d = make_request(num_blocks=2)
+    kv_d = _alloc_and_register(fix, req_d, 2)
+    sched.update_state_after_alloc(req_d, kv_d, num_external_tokens=0)
+    meta3 = sched.build_connector_meta(
+        make_scheduler_output(
+            {req_d.request_id: 2 * BLOCK_SIZE},
+            new_reqs={req_d.request_id: kv_d.get_block_ids()},
+        )
+    )
+    simulate_store_completion(sched, meta3.store_event)
+    stats = sched.get_stats()
+    values = stats.data["data"]
+    assert values[MetricName.BLOCK_LIFETIME][()] == [60.0, 60.0]
+    assert values[MetricName.BLOCK_EVICTIONS] == {("false",): 2}
+
+    # Prefix-cache reset clears residency without recording lifetimes.
+    assert sched.reset()
+    stats = sched.get_stats()
+    values = stats.data["data"]
+    assert values[MetricName.RESIDENT_BLOCKS][()] == 0
+    assert values[MetricName.USABLE_BLOCKS][()] == 4
+    assert values[MetricName.RESIDENT_PERC][()] == 0.0
+    assert MetricName.BLOCK_LIFETIME not in values
+
+
 # ---------------------------------------------------------------------------
 # Test 4: Touched blocks survive eviction
 # ---------------------------------------------------------------------------
