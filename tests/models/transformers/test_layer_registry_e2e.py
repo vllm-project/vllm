@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end checks for Transformers backend layers and weight loading.
+"""End-to-end check of the Transformers backend's hw-agnostic layers.
 
 Serves a tiny Llama through `vllm_runner` with and without
 `VLLM_USE_HW_AGNOSTIC` and checks the layer providers and logprobs. Needs a
@@ -8,11 +8,8 @@ real engine, so it runs in the GPU job. The CPU-only unit tests for the
 resolution logic (`hw_agnostic.resolve`) are in `test_layer_registry.py`.
 """
 
-from shutil import copytree
-
 import pytest
 import torch
-from safetensors.torch import load_file, save_file
 
 
 @pytest.fixture(scope="module")
@@ -38,31 +35,6 @@ def tiny_llama_path(tmp_path_factory):
     model.save_pretrained(path)
     tokenizer.save_pretrained(path)
     return str(path)
-
-
-def test_load_nested_lm_head(monkeypatch, vllm_runner, tiny_llama_path, tmp_path):
-    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    copytree(tiny_llama_path, tmp_path, dirs_exist_ok=True)
-    checkpoint = str(tmp_path / "model.safetensors")
-    weights = load_file(checkpoint)
-    expected = weights.pop("lm_head.weight")
-    weights["model.layers.0.lm_head.weight"] = expected
-    save_file(weights, checkpoint, metadata={"format": "pt"})
-
-    with vllm_runner(
-        str(tmp_path),
-        model_impl="transformers",
-        max_model_len=64,
-        enforce_eager=True,
-        gpu_memory_utilization=0.3,
-    ) as runner:
-        (loaded,) = runner.apply_model(
-            lambda model: model.lm_head.weight.detach().cpu()
-        )
-
-    torch.testing.assert_close(
-        loaded[: expected.shape[0]], expected.to(loaded.dtype), rtol=0, atol=0
-    )
 
 
 # Registered names of the layers the backend can

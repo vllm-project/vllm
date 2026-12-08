@@ -469,7 +469,7 @@ class Base(
         # Handle weights saved as direct children of self.model which no longer are
         unexpected_bmp_pattern = re.compile(rf"^(model\.)((?!{model_children}).+)")
         orig_to_new_regex[unexpected_bmp_pattern] = r"\2"
-        # A single optional prefix can span all nested layers.
+        # Handle lm_head which was saved inside the base model
         nested_lm_head_pattern = re.compile(r"^model\.(.+\.)?(lm_head.+)")
         orig_to_new_regex[nested_lm_head_pattern] = r"\2"
 
