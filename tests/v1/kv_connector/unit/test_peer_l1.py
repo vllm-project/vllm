@@ -496,6 +496,48 @@ def test_publication_waits_for_gpu_watermark_and_ignores_partial_keys(
     assert channel.acquire_exact([full]) is None
 
 
+@pytest.mark.parametrize("intermediate", [False, True])
+def test_publication_preserves_row_order_across_watermarks(
+    scheduler_resources, intermediate
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
+        PeerWorkerMetadata,
+    )
+    from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+    from vllm.v1.outputs import KVConnectorOutput
+
+    peer, manager, channel = scheduler_resources
+    first, second, discarded = manager.block_pool.get_new_blocks(3)
+    a, b, c = [
+        make_block_hash_with_group_id(BlockHash(bytes([i]) * 32), 0) for i in range(3)
+    ]
+
+    def complete(step):
+        peer.update(
+            KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(step))
+        )
+
+    peer.on_cached(first, a, num_tokens=16)
+    peer.on_cached(second, b, num_tokens=16)
+    peer.on_cached(discarded, c, num_tokens=16)
+    peer.build()
+    peer.on_cached(first, a, num_tokens=16)
+    peer.on_cached(first, b, num_tokens=16)
+    peer.on_uncached(discarded, popped=False)
+    peer.build()
+    if intermediate:
+        complete(1)
+        assert channel.acquire_exact([peer_key(a)]) is None
+    complete(2)
+    assert channel.acquire_exact([peer_key(c)]) is None
+    grant = channel.acquire_exact([peer_key(a), peer_key(b)])
+    assert grant.rows == (
+        first.block_id,
+        second.block_id if intermediate else first.block_id,
+    )
+    channel.cancel_unsubmitted(grant.sequence)
+
+
 @pytest.mark.parametrize("single_layer", [False, True])
 @pytest.mark.parametrize(
     "layout_name", ["LHBNC", "BHLNC", "BLHNC", "LBNHC", "LBHNC", "BLNHC"]

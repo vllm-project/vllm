@@ -171,7 +171,10 @@ class PeerScheduler:
         self._decode_order: DecodeCacheOrder | None = None
         self._reserve = 0
         self._published: memoryview | None = None
-        self._pending: dict[int, dict[BlockHashWithGroupId, int]] = {}
+        # Rows stay in first-staged order. Most have a single full-block key.
+        self._pending: dict[
+            int, tuple[int, BlockHashWithGroupId | dict[BlockHashWithGroupId, int]]
+        ] = {}
         self._quarantined: dict[str, tuple[KVCacheBlock, ...]] = {}
         self._quarantine_rows = 0
         self._rdma_disabled = False
@@ -438,7 +441,16 @@ class PeerScheduler:
             or num_tokens % self.cache.kv_cache_groups[group].block_size
         ):
             return
-        self._pending.setdefault(block.block_id, {})[key] = self.step + 1
+        row, step = block.block_id, self.step + 1
+        entry = self._pending.get(row)
+        if entry is None:
+            self._pending[row] = step, key
+        else:
+            first_step, aliases = entry
+            if not isinstance(aliases, dict):
+                aliases = {aliases: first_step}
+                self._pending[row] = first_step, aliases
+            aliases[key] = step
 
     def on_uncached(self, block: KVCacheBlock, *, popped: bool) -> bool:
         """Remove aliases before reuse; return whether external pins prevent reuse.
@@ -1246,17 +1258,29 @@ class PeerScheduler:
         self._rdma_disabled = disabled
         self._rdma_health_metrics()
         assert self._owner is not None
-        keys, rows = [], []
-        for row, pending in list(self._pending.items()):
-            for key, step in list(pending.items()):
-                if step <= meta.completed_step:
-                    keys.append(peer_key(key))
-                    rows.append(row)
-                    del pending[key]
-            if not pending:
+        keys, rows, drained = [], [], []
+        for row, (first_step, aliases) in self._pending.items():
+            if first_step > meta.completed_step:
+                break
+            if isinstance(aliases, dict):
+                for key, step in list(aliases.items()):
+                    if step <= meta.completed_step:
+                        keys.append(key)
+                        rows.append(row)
+                        del aliases[key]
+                if aliases:
+                    continue
+            else:
+                keys.append(aliases)
+                rows.append(row)
+            drained.append(row)
+        if len(drained) == len(self._pending):
+            self._pending.clear()
+        else:
+            for row in drained:
                 del self._pending[row]
         if keys:
-            self._owner.publish(keys, rows)
+            self._owner.publish(list(map(peer_key, keys)), rows)
 
     def finished(self, request_id: str) -> None:
         """Cancel unsubmitted grants; submitted copies keep their cleanup state."""
