@@ -279,6 +279,10 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
         None-tolerance already present in slice_lora_b() and the set_lora()
         stacking loop.
         """
+        padding_slice = bool(getattr(self.base_layer, "padding_size", 0))
+        if padding_slice and len(lora_b) == self.n_slices - 1:
+            return [*lora_a, None], [*lora_b, None]
+
         expanded_a: list[torch.Tensor | None] = [None] * self.n_slices
         expanded_b: list[torch.Tensor | None] = [None] * self.n_slices
 
@@ -318,7 +322,6 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             lo, lo_slice = lo + 1, lo_slice + covered
         # Alignment padding has no adapter and must not participate in
         # aligning the last packed group to the end of the real outputs.
-        padding_slice = bool(getattr(self.base_layer, "padding_size", 0))
         hi, hi_slice = len(lora_b), self.n_slices - padding_slice
         while hi > lo and (b_i := lora_b[hi - 1]) is not None:
             remaining = self.output_sizes[lo_slice:hi_slice][::-1]
