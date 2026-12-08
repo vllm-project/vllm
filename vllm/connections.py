@@ -6,7 +6,7 @@ import functools
 import socket
 import threading
 import time
-from collections.abc import Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
@@ -31,6 +31,14 @@ _T = TypeVar("_T")
 # per-attempt timeout and sleeps _RETRY_BACKOFF_FACTOR ** N seconds.
 _RETRY_BACKOFF_FACTOR = 4
 _RESPONSE_READ_CHUNK_SIZE = 64 * KiB_bytes
+
+# Name resolution failures surface as different types per client: `aiohttp`
+# raises `ClientConnectorDNSError`, while `requests`/`urllib3` keep a
+# `socket.gaierror` inside their own wrappers.
+_DNS_ERRORS: tuple[type[BaseException], ...] = (
+    socket.gaierror,
+    aiohttp.ClientConnectorDNSError,
+)
 
 
 class HTTPResponseSizeExceededError(VLLMValidationError):
@@ -276,18 +284,79 @@ async def _async_read_response_bytes(
     return b"".join(chunks)
 
 
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Yield `exc` and every exception it wraps, each one exactly once.
+
+    `aiohttp` raises `ClientConnectorDNSError` and keeps the underlying
+    `socket.gaierror` in `os_error`. `requests` re-raises `urllib3`'s
+    `MaxRetryError` as a positional argument and through `__context__`, while
+    `urllib3` v2 stores a `NameResolutionError` in `reason` and `urllib3` v1
+    keeps the `socket.gaierror` in `__context__`. Every nesting point is
+    walked, and chains that reference each other are visited only once.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        yield cur
+        # `requests` passes the `urllib3` wrapper positionally; the other
+        # clients keep the nested error in an attribute.
+        wrapped = [arg for arg in cur.args if isinstance(arg, BaseException)]
+        wrapped += [
+            value
+            for value in (
+                cur.__cause__,
+                cur.__context__,
+                getattr(cur, "reason", None),
+                getattr(cur, "os_error", None),
+            )
+            if isinstance(value, BaseException)
+        ]
+        stack.extend(wrapped)
+
+
+def _is_dns_error(exc: BaseException) -> bool:
+    """Return True if `exc` or an error it wraps is a DNS resolution failure."""
+    return any(isinstance(cur, _DNS_ERRORS) for cur in _iter_exception_chain(exc))
+
+
+def _is_permanent_dns_error(exc: BaseException) -> bool:
+    """Return True for DNS failures that cannot be fixed by retrying.
+
+    `socket.EAI_AGAIN` only means the resolver is temporarily unable to answer
+    (e.g. a CoreDNS restart), so that case counts as transient and is left to
+    the connection-level rules.
+    """
+    dns_errors = [
+        cur for cur in _iter_exception_chain(exc) if isinstance(cur, _DNS_ERRORS)
+    ]
+    return bool(dns_errors) and not any(
+        getattr(cur, "errno", None) == socket.EAI_AGAIN for cur in dns_errors
+    )
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Return True for transient errors that are worth retrying.
 
     Retryable:
       - Timeouts (aiohttp, requests, stdlib)
-      - Connection-level failures (refused, reset, DNS)
+      - Connection-level failures (refused, reset, temporary DNS EAI_AGAIN)
       - Response-body transfer failures (incomplete or malformed payloads)
       - Server errors (5xx) -- includes S3 503 SlowDown
     Not retryable:
       - Client errors (4xx) -- bad URL, auth, not-found
+      - Permanent DNS resolution failures (e.g. NXDOMAIN / EAI_NONAME)
       - Programming errors (ValueError, TypeError, ...)
     """
+    # A host that does not resolve now will not resolve on the next attempt
+    # either, so retrying only delays the error. A temporary resolver failure
+    # (`EAI_AGAIN`) does not count as permanent and falls through to the
+    # connection-level rules below.
+    if _is_permanent_dns_error(exc):
+        return False
     # Timeouts
     if isinstance(
         exc,
