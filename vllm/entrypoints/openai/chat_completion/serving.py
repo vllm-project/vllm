@@ -266,7 +266,11 @@ class OpenAIServingChat(GenerateBaseServing):
         }
 
     async def render_chat_request(
-        self, request: ChatCompletionRequest, tok_params: TokenizeParams | None = None
+        self,
+        request: ChatCompletionRequest,
+        tok_params: TokenizeParams | None = None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Validate the model and preprocess a chat completion request.
 
@@ -285,7 +289,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
-        return await self.online_renderer.render_chat(request, tok_params=tok_params)
+        return await self.online_renderer.render_chat(
+            request, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
 
     async def create_chat_completion(
         self,

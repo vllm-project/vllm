@@ -6,9 +6,11 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
+from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
 from vllm.config import (
@@ -24,8 +26,8 @@ from vllm.config import (
 )
 from vllm.config.watermarking import WatermarkConfig
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputSchedulerConnector,
     AuxRequestOutput,
+    InlineAuxOutputSchedulerConnector,
     retained_objects,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
@@ -84,6 +86,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_hints.dispatch import KvHintResult
+from vllm.v1.kv_hints.fields import ApplyAt, Location
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
@@ -95,6 +100,7 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
+    LogprobsTensors,
     ModelRunnerOutput,
     SamplingMaskLists,
     make_empty_encoder_model_runner_output,
@@ -511,9 +517,9 @@ def test_add_requests():
         assert len(scheduler.waiting) == i + 1
 
 
-def _aux_output_connector(scheduler: Scheduler) -> AuxOutputSchedulerConnector:
+def _aux_output_connector(scheduler: Scheduler) -> InlineAuxOutputSchedulerConnector:
     manager = scheduler.kv_cache_manager
-    return AuxOutputSchedulerConnector(
+    return InlineAuxOutputSchedulerConnector(
         manager, retained_objects(scheduler.vllm_config, manager.kv_cache_config)[0]
     )
 
@@ -767,6 +773,74 @@ def test_finish_request():
         assert request.request_id not in scheduler.requests
         assert len(scheduler.waiting) == 9 - i
         scheduler.aux_output_connector.request_finished.assert_called_with(request)
+
+
+class _NamedHint(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    apply_at: ApplyAt
+    name: str
+
+
+class _RecordingExecutor:
+    locations: frozenset[Location] = frozenset({"GPU"})
+
+    def __init__(self) -> None:
+        self.applied: list[str] = []
+
+    def apply(self, hints, request) -> list[KvHintResult]:
+        self.applied += [hint.name for hint in hints]
+        return [KvHintResult("applied")] * len(hints)
+
+
+@pytest.mark.parametrize(
+    ("final_status", "runs"),
+    [
+        (RequestStatus.FINISHED_LENGTH_CAPPED, True),
+        (RequestStatus.FINISHED_STOPPED, True),
+        (RequestStatus.FINISHED_ABORTED, False),
+    ],
+)
+def test_kv_hint_hooks_follow_apply_at(final_status, runs):
+    """An admission hint runs in add_request. A completion hint runs only on a
+    stop or length-capped finish, and every finish releases it."""
+    scheduler = create_scheduler(enable_prefix_caching=True, num_blocks=5)
+    executor = _RecordingExecutor()
+    scheduler.kv_hint_dispatcher.register("vllm.test_hint", "1.0", _NamedHint, executor)
+    length_capped = final_status == RequestStatus.FINISHED_LENGTH_CAPPED
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        max_tokens=1 if length_capped else 4,
+        stop_token_ids=[0] if final_status == RequestStatus.FINISHED_STOPPED else None,
+    )
+    request.kv_hints = KvHintsEnvelope(
+        protocol_version="0.1",
+        message_id="router/message",
+        actions=[
+            KvHintAction(
+                f"at-{apply_at}",
+                "vllm.test_hint",
+                "1.0",
+                {"apply_at": apply_at, "name": apply_at},
+            )
+            for apply_at in ("admission", "completion")
+        ],
+    )
+    scheduler.add_request(request)
+
+    assert executor.applied == ["admission"]
+
+    scheduled = scheduler.schedule()
+    if final_status == RequestStatus.FINISHED_ABORTED:
+        scheduler.finish_requests(request.request_id, final_status)
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[0]]),
+    )
+
+    assert request.status == final_status
+    assert executor.applied == (["admission", "completion"] if runs else ["admission"])
+    # The finish released the completion hint, so it cannot run again.
+    assert scheduler.kv_hint_dispatcher.finish(request, successful=True) == []
 
 
 def test_get_num_unfinished_requests():
@@ -3051,7 +3125,7 @@ def test_scheduler_reset_prefix_cache():
         request.num_in_flight_tokens = 0
 
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    scheduler.aux_output_connector.reset.assert_called_once_with()
+    scheduler.aux_output_connector.reset.assert_called_once_with(clear_dropped=True)
 
     # Verify requests moved from running to waiting
     assert len(scheduler.waiting) == len(requests)
@@ -3093,6 +3167,7 @@ def test_kv_cache_release_after_keep_pause_preserves_requests():
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.scheduler = scheduler
+    core.vllm_config = scheduler.vllm_config
     core.model_executor = Mock(is_sleeping=False)
     core.mm_receiver_cache = None
     core.batch_queue = None
@@ -3131,6 +3206,7 @@ def test_pause_that_clears_the_kv_cache_lets_weight_updates_borrow_it(extensible
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.scheduler = create_scheduler()
+    core.vllm_config = core.scheduler.vllm_config
     core.mm_receiver_cache = None
     core.batch_queue = None
     core.model_executor = Mock(
@@ -9481,6 +9557,57 @@ def test_diffusion_scheduler_is_selected_by_default(async_scheduling):
     assert config.get_scheduler_cls() is (
         DiffusionAsyncScheduler if config.async_scheduling else DiffusionScheduler
     )
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_diffusion_prompt_logprobs_arrive_with_first_tokens(async_scheduling, tmp_path):
+    """Prompt scores must not create a token-free first output."""
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = _diffusion_scheduler(
+        async_scheduling=async_scheduling,
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+    )
+    (request,) = create_requests(
+        num_requests=1, num_tokens=8, max_tokens=2, prompt_logprobs=0
+    )
+    scheduler.add_request(request)
+    scores = LogprobsTensors(
+        logprob_token_ids=torch.ones(7, 1, dtype=torch.int64),
+        logprobs=torch.full((7, 1), -1.0),
+        selected_token_ranks=torch.ones(7, dtype=torch.int64),
+    )
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            sampled_token_ids=[[]],
+            prompt_logprobs_dict={request.request_id: scores},
+        ),
+    )
+    assert not any(client.outputs for client in outputs.values())
+    assert request.status == RequestStatus.RUNNING
+
+    scheduler.update_draft_token_ids(DraftTokenIds([request.request_id], [[1] * 8]))
+    first = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[1]]),
+    )
+    (output,) = first[request.client_index].outputs
+    assert output.new_token_ids == [1]
+    assert output.new_prompt_logprobs_tensors is scores
+    assert output.prefill_stats is not None
+    assert output.finish_reason is None
+    scheduler.update_draft_token_ids(DraftTokenIds([request.request_id], [[2] * 8]))
+    final = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[2]]),
+    )
+    (output,) = final[request.client_index].outputs
+    assert output.new_token_ids == [2]
+    assert output.new_prompt_logprobs_tensors is None
+    assert output.prefill_stats is None
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
 
 def test_diffusion_scheduler_narrows_the_canvas_per_request():
