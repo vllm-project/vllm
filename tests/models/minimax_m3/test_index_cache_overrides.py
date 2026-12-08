@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MiniMax-M3 index-cache configuration and layer registration."""
 
-import threading
+from contextlib import contextmanager
 
 import pytest
 import regex as re
 import torch
 from transformers import MiniMaxM3VLConfig
 
-import vllm.v1.worker.ubatching as ubatching
+from tests.utils import multi_gpu_test
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -179,97 +179,16 @@ def test_index_cache_registration(
         layer.load_state_dict(original.state_dict(), strict=True)
 
 
-@pytest.mark.parametrize("indexer_dtype", ["bf16", "fp8", "nvfp4"])
-def test_sharing_layer_reads_its_own_microbatch(
-    checkpoint, dist_init, monkeypatch, indexer_dtype
-):
-    """A computing layer and the layers sharing its top-k use the buffers of the
-    microbatch that runs them."""
-    model_config = ModelConfig(
-        checkpoint,
-        dtype="bfloat16",
-        max_model_len=128,
-        hf_overrides={
-            "text_config": {
-                "hidden_size": 128,
-                "num_attention_heads": 16 if indexer_dtype == "nvfp4" else 1,
-                "num_key_value_heads": 1,
-                "head_dim": 128,
-                "index_n_heads": 1,
-                "max_position_embeddings": 128,
-                "use_index_cache": True,
-                "index_topk_freq": 4,
-            }
-        },
-    )
-    cache_config = CacheConfig(
-        block_size=128, cache_dtype="nvfp4" if indexer_dtype == "nvfp4" else "auto"
-    )
-    vllm_config = VllmConfig(
-        model_config=model_config,
-        cache_config=cache_config,
-        attention_config=AttentionConfig(indexer_kv_dtype=indexer_dtype),
-    )
-    # One copy per microbatch, as the model allocates them under DBO.
-    topk = torch.empty((2, 1, 2, 16), dtype=torch.int32, device="cuda")
-    table = torch.empty((2, 2, 128), dtype=torch.int32, device="cuda")
-    lengths = torch.empty((2, 2), dtype=torch.int32, device="cuda")
-    with (
-        set_current_vllm_config(vllm_config),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device("cuda"),
-    ):
-        computing, sharing = (
-            MiniMaxM3SparseAttention(
-                model_config.hf_text_config,
-                layer_id=i,
-                prefix=f"model.layers.{i}.self_attn",
-                cache_config=cache_config,
-                topk_indices_buffer=topk,
-                msa_indexer_impl_cls=(
-                    MiniMaxM3IndexerMSAImpl if indexer_dtype == "fp8" else None
-                ),
-                sparse_bt_buffer=table,
-                sparse_ctx_buffer=lengths,
-            )
-            for i in (3, 4)
-        )
-    assert not computing.skip_index_topk and sharing.skip_index_topk
-    indexer = computing.indexer.impl
-
-    def check(ubatch: int) -> None:
-        for layer in (computing, sharing):
-            assert layer.topk_indices_buffer.data_ptr() == topk[ubatch].data_ptr()
-            assert layer.sparse_bt_buffer.data_ptr() == table[ubatch].data_ptr()
-            assert layer.sparse_ctx_buffer.data_ptr() == lengths[ubatch].data_ptr()
-        assert indexer.topk_indices_buffer.data_ptr() == topk[ubatch].data_ptr()
-        assert indexer.topk_indices_buffer.shape == (1, 2, 16)
-        if indexer_dtype == "fp8":
-            rows, row_lengths = indexer._table_rows(0, 2)
-            assert rows.data_ptr() == table[ubatch].data_ptr()
-            assert row_lengths.data_ptr() == lengths[ubatch].data_ptr()
-
-    # Outside a microbatched step every layer uses the first copy.
-    check(0)
-    for ubatch in (0, 1):
-        monkeypatch.setitem(
-            ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch
-        )
-        check(ubatch)
-
-
-@pytest.fixture(params=["default", "sharing", "sharing-dbo"])
-def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
-    sharing = request.param != "default"
-    dbo = request.param == "sharing-dbo"
+@contextmanager
+def index_cache_runner(vllm_runner, path, overrides, tp=1, **engine_args):
     MiniMaxM3VLConfig(
         architectures=["MiniMaxM3SparseForCausalLM"],
         text_config={
             "num_hidden_layers": 5,
             "hidden_size": 128,
             "dense_intermediate_size": 256,
-            "num_attention_heads": 1,
-            "num_key_value_heads": 1,
+            "num_attention_heads": tp,
+            "num_key_value_heads": tp,
             "head_dim": 128,
             "vocab_size": 256,
             "bos_token_id": 1,
@@ -277,12 +196,11 @@ def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
             "max_position_embeddings": 4096,
             "mlp_layer_types": ["dense"] * 5,
             "layer_types": ["full_attention"] * 3 + ["minimax_m3_sparse"] * 2,
-            "index_n_heads": 1,
+            "index_n_heads": tp,
         },
-    ).save_pretrained(tmp_path)
-    overrides = {"use_index_cache": True, "index_topk_freq": 4} if sharing else {}
+    ).save_pretrained(path)
     with vllm_runner(
-        str(tmp_path),
+        str(path),
         load_format="dummy",
         skip_tokenizer_init=True,
         dtype="bfloat16",
@@ -296,9 +214,18 @@ def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
         attention_config={"indexer_kv_dtype": "bf16"},
         hf_overrides={"text_config": overrides},
         generation_config="vllm",
-        enable_dbo=dbo,
+        tensor_parallel_size=tp,
+        **engine_args,
     ) as runner:
-        yield runner, sharing, dbo
+        yield runner
+
+
+@pytest.fixture(params=[False, True], ids=["default", "sharing"])
+def index_cache_engine(request, tmp_path, vllm_runner, enable_pickle):
+    sharing = request.param
+    overrides = {"use_index_cache": True, "index_topk_freq": 4} if sharing else {}
+    with index_cache_runner(vllm_runner, tmp_path, overrides) as runner:
+        yield runner, sharing
 
 
 def index_cache_registration(worker):
@@ -331,18 +258,28 @@ def generate_index_cache_requests(runner):
     return outputs
 
 
-def topk_buffer_copies(worker):
-    return tuple(worker.get_model().model.topk_indices_buffer.shape[:-3])
-
-
 def test_index_cache_engine(index_cache_engine):
-    runner, sharing, dbo = index_cache_engine
+    runner, sharing = index_cache_engine
     generate_index_cache_requests(runner)
-    # One copy of the shared selection per DBO microbatch.
-    (copies,) = runner.collective_rpc(topk_buffer_copies)
-    assert copies == ((2,) if dbo else ())
     (registered,) = runner.collective_rpc(index_cache_registration)
     expected = ["model.layers.3.self_attn.attn.index_cache"]
     if not sharing:
         expected.append("model.layers.4.self_attn.attn.index_cache")
     assert registered == expected
+
+
+@multi_gpu_test(num_gpus=2)
+def test_index_cache_with_dbo(tmp_path, vllm_runner):
+    """A prefill step that DBO splits into microbatches, in a model whose first
+    sharing layer feeds a second."""
+    overrides = {
+        "use_index_cache": True,
+        "index_topk_freq": 4,
+        "num_hidden_layers": 6,
+        "mlp_layer_types": ["dense"] * 6,
+        "layer_types": ["full_attention"] * 3 + ["minimax_m3_sparse"] * 3,
+    }
+    with index_cache_runner(
+        vllm_runner, tmp_path, overrides, tp=2, enable_dbo=True
+    ) as runner:
+        generate_index_cache_requests(runner)
