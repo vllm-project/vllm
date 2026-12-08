@@ -683,6 +683,7 @@ class RocmPlatform(Platform):
         "fp8_per_channel",
         "mxfp4_hadamard32",
         "lut_b_moe",
+        "nvfp4_per_token",
         "online",
         "gpt_oss_mxfp4",
         "inkling2",
