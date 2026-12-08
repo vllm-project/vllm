@@ -55,7 +55,7 @@ model:
   base_env: {}
 
 dependencies:
-  - note: "Preload FlashInfer's prebuilt kernels to shorten the first start, which compiles them otherwise"
+  - note: "For Hopper and Blackwell: preload FlashInfer's prebuilt kernels to shorten the first start, which compiles them otherwise"
     command: "flashinfer download-kernels"
     brand: NVIDIA
     optional: true
