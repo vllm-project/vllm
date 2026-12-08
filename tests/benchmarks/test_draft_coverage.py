@@ -95,6 +95,9 @@ def test_coverage_report_token_cost():
         ({}, None),
         ({"speculators_config": {"languages": "en"}}, None),  # malformed
         ({"speculators_config": {"languages": ["en", 3]}}, None),
+        ({"speculators_config": {"languages": []}}, None),  # empty: unknown
+        ({"speculators_config": {"languages": ["en", " "]}}, None),  # blank tag
+        ({"speculators_config": {"languages": [" en "]}}, ["en"]),  # stripped
     ],
 )
 def test_declared_languages(config, expected):

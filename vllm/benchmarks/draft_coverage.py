@@ -118,11 +118,16 @@ def declared_languages(config: dict[str, Any]) -> list[str] | None:
     """The draft's declared training languages, or None if unknown.
 
     Reads `speculators_config.languages`; a missing or malformed field (not a
-    list of strings) means the languages are unknown.
+    non-empty list of non-blank strings) means the languages are unknown.
+    Surrounding whitespace is stripped.
     """
     languages = (config.get("speculators_config") or {}).get("languages")
-    if isinstance(languages, list) and all(isinstance(x, str) for x in languages):
-        return languages
+    if (
+        isinstance(languages, list)
+        and languages
+        and all(isinstance(x, str) and x.strip() for x in languages)
+    ):
+        return [x.strip() for x in languages]
     return None
 
 
