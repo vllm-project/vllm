@@ -11,6 +11,7 @@ use vllm_text::{DynTextBackend, GenerationConfigMode, TextBackend};
 use crate::error::Result;
 use crate::multimodal::{MmLimitPerPrompt, MultimodalModelInfo};
 use crate::output::DynChatOutputProcessor;
+use crate::registry::ModelRegistry;
 use crate::renderer::DynChatRenderer;
 use crate::request::ChatRequest;
 use crate::{ChatTemplateContentFormatOption, ParserSelection, RendererSelection, ToolStrictLevel};
@@ -130,7 +131,8 @@ pub struct LoadedModelBackends {
 pub async fn load_model_backends(
     model_id: &str,
     options: LoadModelBackendsOptions,
+    registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
     // Currently, we only have HuggingFace backends.
-    hf::load_model_backends(model_id, options).await
+    hf::load_model_backends(model_id, options, registry).await
 }

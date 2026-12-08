@@ -148,7 +148,7 @@ fn peer_identity(engine_id: impl Into<EngineId>) -> Result<PeerIdentity> {
 }
 
 /// Wait for an endpoint to accept connections before attempting the ZMQ connect.
-async fn wait_for_endpoint(endpoint: &str, connect_timeout: Duration) -> Result<()> {
+pub(crate) async fn wait_for_endpoint(endpoint: &str, connect_timeout: Duration) -> Result<()> {
     if let Some(socket_path) = endpoint.strip_prefix("ipc://") {
         timeout(connect_timeout, async {
             while tokio::net::UnixStream::connect(socket_path).await.is_err() {

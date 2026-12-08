@@ -159,6 +159,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # HYV4 also runs without torch.compile, preserving runtime-shape
         # kernel selection during graph capture.
         # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
+        # GLM DSA benefits from breakable CUDA graphs on ROCm.
         return (
             frozenset(
                 {
@@ -166,6 +167,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
                     "HYV4MTPModel",
+                    "GlmMoeDsaForCausalLM",
+                    "DeepseekV32MTPModel",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -595,7 +598,14 @@ class VllmConfig:
             "profiler": get_factors(self.profiler_config),
             "observability": get_factors(self.observability_config),
             "compilation": get_factors(self.compilation_config),
-            "kernel": get_factors(self.kernel_config),
+            "kernel": (
+                self.kernel_config.compile_factors(include_ir_impls=False)
+                if self.kernel_config is not None
+                and self.compilation_config is not None
+                and self.compilation_config.mode == CompilationMode.NONE
+                and not self.compilation_config.compile_mm_encoder
+                else get_factors(self.kernel_config)
+            ),
             "kv_transfer": get_factors(self.kv_transfer_config),
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
@@ -704,12 +714,26 @@ class VllmConfig:
         return 0
 
     @property
+    def num_spec_tokens_for_verification(self) -> int:
+        """Draft positions reserved in the target model's state and CUDA graphs."""
+        speculative_config = self.speculative_config
+        if (
+            speculative_config is not None
+            and speculative_config.prefill_skip_draft_verification
+        ):
+            return 0
+        return self.num_speculative_tokens
+
+    @property
     def num_scheduled_spec_tokens(self) -> int:
-        """See `SpeculatorConfig.num_scheduled_spec_tokens`."""
+        """Draft tokens the speculator requests and the target can verify."""
         speculative_config = self.speculative_config
         if speculative_config is None:
             return self.num_speculative_tokens
-        return speculative_config.speculator_config.num_scheduled_spec_tokens
+        return min(
+            self.num_spec_tokens_for_verification,
+            speculative_config.speculator_config.num_scheduled_spec_tokens,
+        )
 
     @property
     def num_lookahead_tokens(self) -> int:
@@ -781,7 +805,7 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
-        return 1 + self.num_speculative_tokens
+        return 1 + self.num_spec_tokens_for_verification
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
         """Map each uniform decode query length of a target-shaped runner, whose
@@ -1326,13 +1350,14 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
+        # DCP shards only the KV cache: every DCP rank routes the full batch, and
+        # rows are keyed by logical token position and DCP-scaled block hashes.
+        # PCP shards the tokens themselves, which the capturer cannot restore.
+        if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
-                "context parallelism (DCP/PCP > 1)."
+                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "does not gather PCP-sharded token rows."
             )
 
     def _verify_direct_reload_compat(self) -> None:
@@ -1457,6 +1482,32 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None or not model_config.enable_trace_replay:
             return
+
+    def _verify_prefill_hold(self) -> None:
+        # Only the DP engine core feeds the hold; anywhere else it never holds.
+        if not self.scheduler_config.enable_prefill_hold:
+            return
+        if self.parallel_config.data_parallel_size == 1 or (
+            self.model_config is not None and not self.model_config.is_moe
+        ):
+            raise ValueError(
+                "enable_prefill_hold requires data parallelism "
+                "(data_parallel_size > 1) on a MoE model."
+            )
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "pipeline_parallel_size > 1."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is not None and (
+            kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
+        ):
+            logger.warning(
+                "enable_prefill_hold has no effect on a prefill-only or "
+                "decode-only instance: it holds prefills only while they would "
+                "stall running decodes."
+            )
 
     def _check_supports_watermarking(
         self,
@@ -1730,6 +1781,7 @@ class VllmConfig:
 
         self._verify_sampling_replay_config()
         self._verify_trace_replay_config()
+        self._verify_prefill_hold()
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
@@ -1751,8 +1803,11 @@ class VllmConfig:
                     "supported for MLA models."
                 )
         if self.lora_config is not None:
+            self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
-            self.lora_config.verify_with_model_config(self.model_config)
+            self.lora_config.verify_with_compilation_config(self.compilation_config)
+            if self.model_config is not None:
+                self.lora_config.verify_with_model_config(self.model_config)
 
         if (
             self.mamba_config.enable_stochastic_rounding
@@ -2391,12 +2446,16 @@ class VllmConfig:
             )
         if (
             self.speculative_config is not None
-            and self.speculative_config.prefill_context_kv_only
+            and (
+                self.speculative_config.prefill_context_kv_only
+                or self.speculative_config.prefill_skip_draft_verification
+            )
             and not (self.kv_transfer_config and self.kv_transfer_config.is_kv_producer)
         ):
             raise ValueError(
-                "prefill_context_kv_only is for a P/D prefill instance: it needs a "
-                "kv_transfer_config that produces KV (kv_producer or kv_both)."
+                "prefill_context_kv_only or prefill_skip_draft_verification "
+                "is for a P/D prefill instance: it needs a kv_transfer_config "
+                "that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
 
