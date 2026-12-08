@@ -1748,7 +1748,7 @@ def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
     conv, `same_step_hits=False`) cannot read blocks another request fills in
     the same step. A copy of a prompt scheduled with it waits one step, then
     takes the full hit, even once it is the only request left: the deferral
-    only reports too few free blocks for this step, it never rejects."""
+    skips it for this step and never rejects it."""
     block_size = 16
     scheduler = create_scheduler(
         enable_prefix_caching=True,
@@ -1788,6 +1788,56 @@ def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
         output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
     )
     assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
+    """A deferred same-step hit on a `same_step_hits=False` group skips only
+    the copy: an independent request queued behind it joins the first step
+    when KV space allows, while the copy waits one step and takes the hit."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    a, c = create_requests(
+        num_requests=2, num_tokens=num_tokens, max_tokens=1, req_ids=["a", "c"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+    scheduler.add_request(c)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a", "c"]
+    assert [r.request_id for r in scheduler.waiting] == ["a_copy"]
+    assert a_copy.status == RequestStatus.WAITING
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a", "c"], sampled_token_ids=[[0], [0]])
+    )
+    assert a.is_finished() and c.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 3 * block_size
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+    assert scheduler.get_request_counts() == (0, 0)
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):

@@ -1329,6 +1329,12 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
+                    if (
+                        num_new_local_computed_tokens > 0
+                        and self.kv_cache_manager.defers_hit(new_computed_blocks)
+                    ):
+                        skip_request(request_queue)
+                        continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue

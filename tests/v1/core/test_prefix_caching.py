@@ -3153,6 +3153,95 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
         )
 
 
+def test_sliding_window_same_step_duplicate_keeps_warm_hit():
+    """Deferral tracks physical block_ids, not hashes: if a request skips cache
+    reads and publishes a same-step duplicate with the same hash as an older
+    warm block, a hit on the warm block still proceeds while a hit on the
+    same-step duplicate waits a step."""
+    block_size = 16
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=40,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["attn"], spec),
+            new_kv_cache_group(
+                ["conv"],
+                sliding_window_layer(spec, 4, same_step_hits=False),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prompt = list(range(3 * block_size + 5))
+
+    # Step 1: publish a warm block.
+    warm = make_request("warm", prompt, block_size, sha256)
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(warm)
+    assert manager.allocate_slots(warm, len(prompt), num_computed, blocks)
+    warm_conv_block = manager.get_blocks(warm.request_id).blocks[1][2]
+    assert warm_conv_block.block_hash is not None
+
+    # Step 2: a request that skips cache reads publishes a duplicate physical
+    # block under the same hash.
+    manager.new_step_starts()
+    skip_read = make_request(
+        "skip_read",
+        prompt,
+        block_size,
+        sha256,
+        sampling_params=SamplingParams(skip_reading_prefix_cache=True),
+    )
+    blocks, num_computed, _ = manager.get_computed_blocks(skip_read)
+    assert num_computed == 0
+    assert manager.allocate_slots(skip_read, len(prompt), num_computed, blocks)
+    dup_conv_block = manager.get_blocks(skip_read.request_id).blocks[1][2]
+    assert dup_conv_block.block_id != warm_conv_block.block_id
+    assert dup_conv_block.block_hash == warm_conv_block.block_hash
+
+    # A reader hitting the original warm block is not deferred.
+    reader = make_request("reader", prompt, block_size, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(reader)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == warm_conv_block.block_id
+    assert (
+        manager.allocate_slots(reader, len(prompt) - num_computed, num_computed, blocks)
+        is not None
+    )
+
+    # Evicting the warm block exposes the same-step duplicate, which must wait.
+    manager.evict_blocks({warm_conv_block.block_id})
+    deferred = make_request("deferred", prompt, block_size, sha256)
+    blocks, num_computed, _ = manager.get_computed_blocks(deferred)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == dup_conv_block.block_id
+    assert (
+        manager.allocate_slots(
+            deferred, len(prompt) - num_computed, num_computed, blocks
+        )
+        is None
+    )
+
+    # Step 3: once the duplicate has been computed, it is safe to hit.
+    manager.new_step_starts()
+    blocks, num_computed, _ = manager.get_computed_blocks(deferred)
+    assert num_computed == 3 * block_size
+    assert blocks.blocks[1][-1].block_id == dup_conv_block.block_id
+    assert (
+        manager.allocate_slots(
+            deferred, len(prompt) - num_computed, num_computed, blocks
+        )
+        is not None
+    )
+
+
 def test_hybrid_cache_mamba_align_shared_prefix_detection():
     """Test shared prefix detection heuristic for mamba align cache mode
 

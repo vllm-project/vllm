@@ -869,6 +869,11 @@ class SingleTypeKVCacheManager(ABC):
     def new_step_starts(self) -> None:
         return None
 
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        """Whether a hit must wait a step because this step's forward fills
+        a block this group cannot read in the same step."""
+        return False
+
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
@@ -1155,7 +1160,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         assert isinstance(params, SlidingWindowManager.Params)
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
         self.same_step_hits = params.same_step_hits
-        self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
+        self.cached_block_ids_this_step: set[int] = set()
 
     def cache_blocks(
         self,
@@ -1175,10 +1180,22 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         if self.same_step_hits:
             return
         num_cached_after = self.num_cached_block.get(request.request_id, 0)
+        if num_cached_after <= num_cached_before:
+            return
         blocks = self.req_to_blocks[request.request_id]
         for block in blocks[num_cached_before:num_cached_after]:
-            if block.block_hash is not None:
-                self.cached_blocks_this_step.add(block.block_hash)
+            if not block.is_null and block.block_hash is not None:
+                self.cached_block_ids_this_step.add(block.block_id)
+
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        if not self.cached_block_ids_this_step or not new_computed_blocks:
+            return False
+        for block in reversed(new_computed_blocks):
+            if block.is_null:
+                break
+            if block.block_id in self.cached_block_ids_this_step:
+                return True
+        return False
 
     def get_num_blocks_to_allocate(
         self,
@@ -1191,13 +1208,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
     ) -> int:
-        if (
-            len(new_computed_blocks) > 0
-            and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
-        ):
-            # The hit's last block, which the request's first window reads, is
-            # filled in this step's forward (see `same_step_hits`): report too
-            # few free blocks so the request is scheduled next step.
+        if self.defers_hit(new_computed_blocks):
+            # Backstop for direct allocate_slots callers that bypass the
+            # scheduler's defers_hit check.
             return self.block_pool.num_gpu_blocks + 1
         return super().get_num_blocks_to_allocate(
             request_id,
@@ -1211,7 +1224,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         )
 
     def new_step_starts(self) -> None:
-        self.cached_blocks_this_step.clear()
+        self.cached_block_ids_this_step.clear()
 
     @classmethod
     def find_longest_cache_hit(

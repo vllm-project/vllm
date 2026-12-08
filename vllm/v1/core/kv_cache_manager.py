@@ -1025,3 +1025,7 @@ class KVCacheManager:
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
+
+    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
+        """Whether any group must wait a step to take this prefix-cache hit."""
+        return self.coordinator.defers_hit(new_computed_blocks.blocks)
