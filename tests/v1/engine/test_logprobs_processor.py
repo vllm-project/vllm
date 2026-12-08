@@ -16,11 +16,14 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.logger import _print_warning_once
 from vllm.logprobs import (
     FlatLogprobs,
+    LogprobsArrays,
     create_prompt_logprobs,
     create_sample_logprobs,
 )
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreOutput
 from vllm.v1.engine.logprobs import LogprobsProcessor
@@ -151,6 +154,48 @@ def test_flat_rows_match_list_logprobs(num_logprobs, width):
     np.testing.assert_array_equal(
         ranks, np.concatenate([s.sampled_token_ranks for s in steps])
     )
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("num_logprobs,width", [(0, 1), (3, 6)])
+def test_arrays_output(num_logprobs, width, alias, caplog_vllm):
+    """logprobs_format="arrays" (or its deprecated alias flat_logprobs): DELTA
+    holds the step's positions, merged by RequestOutput.add into the
+    FINAL_ONLY arrays of the raw engine rows."""
+    _print_warning_once.cache_clear()
+    fmt = {"flat_logprobs": True} if alias else {"logprobs_format": "arrays"}
+    params = SamplingParams(logprobs=num_logprobs, **fmt)
+    assert ("flat_logprobs is deprecated" in caplog_vllm.text) == alias
+    processor = LogprobsProcessor.from_new_request(
+        None, SimpleNamespace(sampling_params=params)
+    )
+
+    def output(logprobs):
+        completion = CompletionOutput(0, "", [], None, logprobs)
+        return RequestOutput("r", None, [1], None, [completion], False)
+
+    first = processor.output_logprobs(0)
+    assert isinstance(first, LogprobsArrays)
+    assert first.sampled.shape == (0,) and first.token_ids.shape == (0, num_logprobs)
+    merged = output(first)
+    steps = _engine_steps(5, width, 6)
+    for step in steps:
+        processor._update_sample_logprobs(step)
+        merged.add(output(processor.output_logprobs(len(step.logprobs))), True)
+
+    slots = num_logprobs + 1
+    token_ids = np.concatenate([s.logprob_token_ids[:, :slots] for s in steps])
+    logprobs = np.concatenate([s.logprobs[:, :slots] for s in steps])
+    final = processor.output_logprobs()
+    assert isinstance(final, LogprobsArrays)
+    assert final.sampled.base is None  # a copy, not a view of the storage
+    for arrays in (final, merged.outputs[0].logprobs):
+        assert isinstance(arrays, LogprobsArrays)
+        np.testing.assert_array_equal(arrays.sampled, logprobs[:, 0])
+        np.testing.assert_array_equal(arrays.token_ids, token_ids[:, 1:])
+        np.testing.assert_array_equal(arrays.logprobs, logprobs[:, 1:])
+        assert arrays.token_ids.dtype == np.int32
+        assert arrays.logprobs.dtype == np.float32
 
 
 def test_flat_irregular_rows_have_no_engine_rows():

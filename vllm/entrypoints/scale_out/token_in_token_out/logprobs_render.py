@@ -15,9 +15,7 @@ from typing import Any
 import numpy as np
 import orjson
 
-from vllm.exceptions import GenerationError
 from vllm.logprobs import FlatLogprobs
-from vllm.utils.serial_utils import numpy2base64
 
 # Logprob entries rendered between yields to the event loop (about 2 ms).
 RENDER_BLOCK_ENTRIES = 1 << 13
@@ -173,29 +171,6 @@ async def _render_tokens_logprobs(
     parts[-1] = parts[-1][:-1]  # the last row has no separator
     parts.append(b"]}")
     return parts
-
-
-def render_npy_logprobs(container: Any, num_tokens: int, k: int) -> list[bytes]:
-    """The `logprobs_format="npy"` `GenerateLogProbs` JSON of one choice: slots
-    `1..k` of the rows as base64 `.npy`. Raises GenerationError if the rows do
-    not fit `[num_tokens, k + 1]`."""
-    rows = container.rows() if isinstance(container, FlatLogprobs) else None
-    if (
-        rows is None
-        or len(rows[0]) != num_tokens
-        or (num_tokens and rows[0].shape[1] != k + 1)
-    ):
-        raise GenerationError("npy logprobs are unavailable for this request")
-    token_ids, logprobs, _ = rows
-    if not num_tokens:
-        token_ids, logprobs = np.empty((0, k + 1), "<i4"), np.empty((0, k + 1), "<f4")
-    return [
-        b'{"content":null,"npy":{"token_ids":"',
-        numpy2base64(token_ids[:, 1:]).encode(),
-        b'","logprobs":"',
-        numpy2base64(logprobs[:, 1:]).encode(),
-        b'"}}',
-    ]
 
 
 def _dumps(content: Any) -> bytes:

@@ -4,6 +4,7 @@
 import gc
 import math
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -21,7 +22,7 @@ from tests.v1.engine.utils import (
 from vllm import PoolingParams
 from vllm.config.watermarking import WatermarkConfig
 from vllm.exceptions import RetryableRequestError, VLLMValidationError
-from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
+from vllm.logprobs import FlatLogprobs, PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
     CompletionOutput,
@@ -41,6 +42,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     FinishReason,
 )
+from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.output_processor import (
     OutputProcessor,
     RequestOutputCollector,
@@ -56,22 +58,28 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
-from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
 def test_delta_output_without_new_tokens_returns_empty_logprobs(
     flat_logprobs: bool,
 ) -> None:
-    accumulated = FlatLogprobs() if flat_logprobs else []
-    accumulated.append({1: Logprob(logprob=-0.5, rank=1)})
+    params = SamplingParams(logprobs=0)
+    params._flat_logprobs = flat_logprobs
+    processor = LogprobsProcessor.from_new_request(
+        None, SimpleNamespace(sampling_params=params)
+    )
+    processor._update_sample_logprobs(
+        LogprobsLists(
+            np.array([[1]], np.int32), np.array([[-0.5]], np.float32), np.array([1])
+        )
+    )
 
     state = RequestState.__new__(RequestState)
     state.detokenizer = MagicMock()
     state.detokenizer.get_next_output_text.return_value = ""
-    state.logprobs_processor = MagicMock()
-    state.logprobs_processor.logprobs = accumulated
-    state.logprobs_processor.cumulative_logprob = -0.5
+    state.logprobs_processor = processor
     state.output_kind = RequestOutputKind.DELTA
     state.request_index = 0
     state.sampling_mask_chunks = []
