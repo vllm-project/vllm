@@ -137,11 +137,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     def _is_video_model(self) -> bool:
         if not hasattr(self.get_hf_processor(), "video_processor"):
             return False
-        try:
-            Base.check_version("5.18.0", "video inputs")
-        except ImportError as e:
-            logger.info_once("%s, so video inputs are disabled.", e)
-            return False
         num_frames = self._get_min_video_frames()
         side = _MIN_DUMMY_SIDE
         # TODO: Drop the except branch once every video processor can count, see
@@ -1525,7 +1520,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
         # The flat `get_*_embeddings` return all items' rows in one tensor. Models
-        # without them (Transformers < 5.26) only have the `get_*_features`
+        # without them (Transformers < 5.27) only have the `get_*_features`
         names = (f"get_{modality}_embeddings", f"get_{modality}_features")
         return getattr_iter(self.model, names)
 
