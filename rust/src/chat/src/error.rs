@@ -5,8 +5,6 @@ use thiserror::Error;
 use thiserror_ext::{Construct, Macro};
 pub use vllm_text::ErrorKind;
 
-use crate::RendererSelection;
-
 pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Error, Construct, Macro)]
@@ -58,7 +56,15 @@ pub enum Error {
     #[error(
         "--chat-template is not supported by the `{renderer}` renderer; use --tokenizer-mode hf to render a Jinja chat template"
     )]
-    UnsupportedChatTemplateOption { renderer: RendererSelection },
+    UnsupportedChatTemplateOption { renderer: String },
+    #[error(
+        "unknown renderer `{name}` (expected one of: {})",
+        .available_names.join(", ")
+    )]
+    RendererUnavailableByName {
+        name: String,
+        available_names: Vec<String>,
+    },
     #[error("multimodal input is not supported by this chat renderer")]
     UnsupportedMultimodalRenderer,
     #[error("unsupported multimodal content: {0}")]
@@ -88,6 +94,10 @@ pub enum Error {
         remaining: usize,
         modality: llm_multimodal::Modality,
     },
+    #[error(
+        "`{modality}` features without encoder inputs require an engine that consumes encoder outputs from an EC or KV transfer"
+    )]
+    MissingEncoderInput { modality: String },
     #[error(
         "failed to prepare media after the last preprocessed feature range, ending at offset {offset}"
     )]
@@ -180,6 +190,12 @@ pub enum Error {
         #[source]
         error: BoxedError,
     },
+    #[error(
+        "Tool calling that constrains output is not supported with beam search: \
+         `tool_choice` `required` or a named function, strict tools or \
+         `--tool-strict-level`, or a tool parser that always constrains output."
+    )]
+    OutputGrammarWithBeamSearch { param: Option<&'static str> },
     #[error(transparent)]
     Text(#[from] vllm_text::Error),
     #[error(transparent)]
@@ -206,6 +222,9 @@ impl Error {
                 ErrorKind::invalid_param("continue_final_message")
             }
             Self::InvalidReasoningEffort(_) => ErrorKind::invalid_param("reasoning_effort"),
+            Self::OutputGrammarWithBeamSearch { param } => {
+                ErrorKind::InvalidRequest { param: *param }
+            }
             Self::DuplicateToolName { .. } | Self::AllToolsDeferred => {
                 ErrorKind::invalid_param("tools")
             }
@@ -230,6 +249,7 @@ impl Error {
             | Self::MmLimitExceeded { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
+            | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
             }
@@ -245,6 +265,7 @@ impl Error {
             Self::MissingChatTemplate
             | Self::ChatTemplate(_)
             | Self::UnsupportedChatTemplateOption { .. }
+            | Self::RendererUnavailableByName { .. }
             | Self::MultimodalModelUnsupported { .. }
             | Self::Multimodal(_)
             | Self::IncompatibleParserSelections { .. }
