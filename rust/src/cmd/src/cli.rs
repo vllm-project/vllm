@@ -16,7 +16,8 @@ mod unsupported;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::os::unix::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -1955,13 +1956,37 @@ fn effective_engine_reasoning_parser(
     registry.resolve_reasoning_parser(selection, model).map(str::to_owned)
 }
 
+fn ipc_base_path(preferred_base_path: &Path, names: &[&str]) -> PathBuf {
+    let all_paths_fit = names.iter().all(|name| {
+        let path = preferred_base_path.join(name);
+        SocketAddr::from_pathname(path.to_string_lossy().as_ref()).is_ok()
+    });
+    if all_paths_fit {
+        return preferred_base_path.to_path_buf();
+    }
+
+    let fallback_base_path = PathBuf::from("/tmp");
+    tracing::warn!(
+        preferred_base_path = %preferred_base_path.display(),
+        fallback_base_path = %fallback_base_path.display(),
+        "IPC socket path exceeds the platform limit; using a shorter directory"
+    );
+    fallback_base_path
+}
+
 /// Allocate a fresh IPC handshake endpoint for a frontend that serves only its
 /// node's engines (hybrid or external DP LB).
 pub fn frontend_ipc_handshake_address() -> String {
     let preferred_base_path = std::env::var_os("VLLM_RPC_BASE_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let handshake = preferred_base_path.join(format!("vllm-rs-h-{}", Uuid::new_v4().simple()));
+    frontend_ipc_handshake_address_with_base(&preferred_base_path)
+}
+
+fn frontend_ipc_handshake_address_with_base(preferred_base_path: &Path) -> String {
+    let handshake_name = format!("vllm-rs-h-{}", Uuid::new_v4().simple());
+    let base_path = ipc_base_path(preferred_base_path, &[&handshake_name]);
+    let handshake = base_path.join(handshake_name);
     format!("ipc://{}", handshake.to_string_lossy())
 }
 
@@ -1970,11 +1995,16 @@ fn frontend_ipc_addresses() -> (String, String) {
     let preferred_base_path = std::env::var_os("VLLM_RPC_BASE_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
+    frontend_ipc_addresses_with_base(&preferred_base_path)
+}
+
+fn frontend_ipc_addresses_with_base(preferred_base_path: &Path) -> (String, String) {
     let input_name = format!("vllm-rs-i-{}", Uuid::new_v4().simple());
     let output_name = format!("vllm-rs-o-{}", Uuid::new_v4().simple());
+    let base_path = ipc_base_path(preferred_base_path, &[&input_name, &output_name]);
 
-    let input = preferred_base_path.join(input_name);
-    let output = preferred_base_path.join(output_name);
+    let input = base_path.join(input_name);
+    let output = base_path.join(output_name);
 
     (
         format!("ipc://{}", input.to_string_lossy()),
