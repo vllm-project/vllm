@@ -224,13 +224,12 @@ def _split_at_indexer(vllm_config) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class SdsaBuffers:
-    """The selection buffers that the SDSA layers of a model share: each query
-    row's Top-K slots (`topk_indices`) and the union core's mask rows (`mask`).
-    They are zeroed: trtllm-gen loads the slots past a prefill union's size in
-    its last key tile (masked), so they must never point outside the KV cache."""
+    """The selection buffer that the SDSA layers of a model share: each query
+    row's Top-K slots (`topk_indices`). They are zeroed: trtllm-gen loads the
+    slots past a prefill union's size in its last key tile (masked), so they
+    must never point outside the KV cache."""
 
     topk_indices: torch.Tensor
-    mask: torch.Tensor
 
 
 def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
@@ -243,7 +242,6 @@ def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
     group = union_group(
         model_config.get_num_attention_heads(vllm_config.parallel_config)
     )
-    columns = union_columns(group, top_k, model_config.max_model_len)
     max_tokens = scheduler.max_num_batched_tokens
     decode_rows = 1 + vllm_config.num_speculative_tokens
     spare = (get_tp_group().world_size - 1) * decode_rows
@@ -251,7 +249,6 @@ def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
     device = current_platform.device_type
     return SdsaBuffers(
         topk_indices=torch.zeros(rows, top_k, dtype=torch.int32, device=device),
-        mask=torch.zeros(max_tokens, columns // 32, dtype=torch.int32, device=device),
     )
 
 
@@ -301,7 +298,6 @@ class SdsaAttention(nn.Module):
             torch.empty(max_tokens, dtype=torch.int32),
             persistent=False,
         )
-        self.mask = buffers.mask
         # A chunk of a TP rank's decode score rows, each padded to a multiple of
         # 4 floats because gvr_2 loads them as float4: whole requests' rows, at
         # most _DECODE_SCORE_BYTES and at most the rank's rows of a step.
@@ -630,7 +626,6 @@ class SdsaAttention(nn.Module):
                     num_decode_rows:
                 ],
                 valid_counts=self.valid_counts,
-                mask=self.mask,
                 topk_workspace=topk_workspace,
                 logical_topk=(
                     self.topk_indices[num_decode_rows:]
@@ -687,7 +682,6 @@ class SdsaAttention(nn.Module):
                     scales,
                     out=self.topk_indices[union_row:],
                     valid_counts=self.valid_counts[first:],
-                    mask=self.mask[round_.first_token :],
                     topk_workspace=topk_workspace,
                 )
                 union_row += cdiv(plan.unions.numel(), self.sdsa_config.top_k)
