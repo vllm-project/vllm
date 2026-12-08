@@ -1097,6 +1097,18 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        max_loras = self.lora_config.max_loras if self.lora_config else 0
+
+        def waiting_lora_blocked(request: Request) -> bool:
+            return (
+                request.lora_request is not None
+                and len(scheduled_loras) == max_loras
+                and request.lora_request.lora_int_id not in scheduled_loras
+            )
+
+        if self.lora_config and self.ec_connector is not None:
+            self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
+
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
@@ -1172,14 +1184,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
-                if (
-                    self.lora_config
-                    and request.lora_request
-                    and (
-                        len(scheduled_loras) == self.lora_config.max_loras
-                        and request.lora_request.lora_int_id not in scheduled_loras
-                    )
-                ):
+                if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue

@@ -96,6 +96,10 @@ stay protected while the request needs them. If the required encodings exceed th
 entire CPU region, the consumer falls back when local input is available or fails
 the request when it only has placeholder metadata.
 
+Capacity waiters keep their FIFO positions. A waiting request can pass an earlier
+waiter when the scheduler's current LoRA slots prevent that earlier waiter from
+being scheduled.
+
 A running request that loses a GPU encoder-cache hit can reclaim reservations from
 waiting requests. In-flight READs and H2D copies retain their blocks until their
 existing completion paths release them.

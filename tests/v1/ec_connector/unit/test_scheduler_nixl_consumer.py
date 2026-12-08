@@ -9,6 +9,7 @@ import torch
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.config import LoRAConfig
 from vllm.config.ec_transfer import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
@@ -21,6 +22,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUSchedul
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldElem,
@@ -33,10 +35,7 @@ from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.request import RequestStatus
 
 
-def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
-    """A waiting READ owner must not block the only running request."""
-    session = _FakeSession()
-
+def _create_ec_scheduler(monkeypatch, session, **kwargs):
     def setup_transport(connector, config):
         connector._transport = _FakeTransport()
         connector._sessions["h", 1] = session
@@ -47,16 +46,26 @@ def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
         lambda config: ECSharedRegion(str(uuid.uuid4()), _N, _BS),
     )
     monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_transport)
-    scheduler = create_scheduler(
+    return create_scheduler(
         use_ec_connector=ECTransferConfig(
             ec_connector="ECCPUConnector",
             ec_role="ec_consumer",
             ec_connector_extra_config={"ec_enable_p2p": True},
         ),
         skip_tokenizer_init=True,
+        max_model_len=64,
+        **kwargs,
+    )
+
+
+def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
+    """A waiting READ owner must not block the only running request."""
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(
+        monkeypatch,
+        session,
         max_num_seqs=1,
         max_num_batched_tokens=4,
-        max_model_len=64,
     )
     connector = scheduler.get_ec_connector()
     assert connector is not None
@@ -123,6 +132,47 @@ def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
         assert restarted and set(restarted) <= {"waiting1", "waiting2"}
         session._results.completed.update(restarted)
         assert scheduler.schedule().num_scheduled_tokens == {waiting.request_id: 4}
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("occupy_lora_slot", [False, True])
+def test_ec_fifo_head_checks_current_lora_eligibility(monkeypatch, occupy_lora_slot):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(
+        monkeypatch,
+        session,
+        scheduling_policy="priority",
+        lora_config=LoRAConfig(max_loras=1),
+    )
+    names = ("holder", "head", "newcomer")
+    sizes = (12, 12, 4)
+    holder, head, newcomer = create_requests(
+        num_requests=3,
+        num_tokens=16,
+        mm_hashes_list=[[name] for name in names],
+        mm_positions=[[PlaceholderRange(offset=0, length=size)] for size in sizes],
+    )
+    for request, name, size in zip((holder, head, newcomer), names, sizes):
+        request.ec_transfer_params = _params(name, size)
+    head.lora_request = LoRARequest("a", 1, "/path/a")
+    newcomer.lora_request = LoRARequest("b", 2, "/path/b")
+    newcomer.priority = -1
+    try:
+        scheduler.add_request(holder)
+        scheduler.add_request(head)
+        scheduler.schedule()
+        assert session.started == ["holder"]
+
+        if occupy_lora_slot:
+            (text_request,) = create_requests(num_requests=1, req_ids=["text"])
+            text_request.lora_request = newcomer.lora_request
+            text_request.priority = -2
+            scheduler.add_request(text_request)
+        scheduler.add_request(newcomer)
+        scheduler.schedule()
+        expected_reads = ["holder", "newcomer"] if occupy_lora_slot else ["holder"]
+        assert session.started == expected_reads
     finally:
         scheduler.shutdown()
 
@@ -794,6 +844,34 @@ def test_capacity_wait_is_fifo_and_does_not_spend_transfer_timeout(monkeypatch):
         s.shutdown()
 
 
+def test_running_readmission_blocks_smaller_waiter_after_repeated_failures(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    names = ("holder", "running", "smaller")
+    sizes = (12, 12, 4)
+    holder, running, smaller = create_requests(
+        num_requests=3,
+        num_tokens=16,
+        mm_hashes_list=[[name] for name in names],
+        mm_positions=[[PlaceholderRange(offset=0, length=blocks)] for blocks in sizes],
+    )
+    for request, name, blocks in zip((holder, running, smaller), names, sizes):
+        request.ec_transfer_params = _params(name, blocks)
+    holder.status = running.status = RequestStatus.RUNNING
+
+    try:
+        assert not s.ensure_cache_available(holder, 0)
+        assert not s.ensure_cache_available(running, 0)
+        s.build_connector_meta(scheduler_output=None)
+
+        assert not s.ensure_cache_available(running, 0)
+        assert not s.ensure_cache_available(smaller, 0)
+        assert session.started == ["holder"]
+    finally:
+        s.shutdown()
+
+
 def test_scheduler_skipped_waiter_lets_eligible_requests_pass(monkeypatch):
     # max_loras-style skip: when the scheduler skips the FIFO head (an
     # earlier eligibility check stops it), an eligible later request passes
@@ -824,6 +902,7 @@ def test_scheduler_skipped_waiter_lets_eligible_requests_pass(monkeypatch):
         # Next pass: the scheduler skips head and reaches follower, which
         # passes the skipped head and starts its read.
         s.build_connector_meta(scheduler_output=None)
+        s.set_waiting_lora_blocked(lambda request: request is head)
         assert not s.ensure_cache_available(follower, 0)  # pending, but started
         assert session.started == ["holder", "follower"]
         assert next(iter(s._capacity_waiters)) == "head"  # place preserved
@@ -863,6 +942,7 @@ def test_eligible_waiter_behind_a_skipped_head_still_blocks_newcomers(monkeypatc
         # Next pass: the scheduler skips `skipped` but re-attempts `active`,
         # which still cannot fit and stays ahead of any newcomer.
         s.build_connector_meta(scheduler_output=None)
+        s.set_waiting_lora_blocked(lambda request: request is skipped)
         assert not s.ensure_cache_available(active, 0)
         assert not s.ensure_cache_available(newcomer, 0)
         assert session.started == ["holder"]

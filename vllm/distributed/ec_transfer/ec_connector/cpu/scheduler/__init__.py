@@ -8,7 +8,7 @@ for the ECCPUConnector.
 """
 
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -140,13 +140,9 @@ class ECCPUScheduler:
         self._step_completed: set[str] = set()
         self._enable_admission_reservations = enable_admission_reservations
         self._admission_claims: dict[Request, set[str]] = {}
-        # FIFO of requests waiting for CPU capacity, insertion-ordered. The
-        # value is the admission pass in which the waiter last reached the
-        # admission point: a waiter skipped by an earlier scheduler
-        # eligibility check keeps an older stamp and must not block requests
-        # the scheduler does find eligible (see `_reserve_admission`).
-        self._capacity_waiters: dict[str, int] = {}
-        self._admission_pass = 0
+        self._capacity_waiters: OrderedDict[str, Request] = OrderedDict()
+        self._eligible_capacity_waiters: OrderedDict[str, Request] | None = None
+        self._waiting_lora_blocked: Callable[[Request], bool] | None = None
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[tuple[str, str], float] = {}
         # Requests needing a remote encoding that will not arrive. Drained by
@@ -468,62 +464,87 @@ class ECCPUScheduler:
             self._cache.release_reservation(key)
             claims.remove(key)
         extra = {key: blocks for key, blocks in required.items() if key not in claims}
-        # FIFO with a liveness exception. A waiter ahead that reached the
-        # admission point this pass is still actively competing for the same
-        # space, so FIFO order holds. A waiter ahead with an older stamp was
-        # skipped by an earlier scheduler eligibility check (e.g. max_loras
-        # while another adapter is active) and may never become eligible, so
-        # it must not block this request; it keeps its place for when the
-        # scheduler picks it up again.
-        waiters = list(self._capacity_waiters)
-        position = waiters.index(request_id) if request_id in waiters else len(waiters)
-        active_ahead = any(
-            self._capacity_waiters[waiter] == self._admission_pass
-            for waiter in waiters[:position]
-        )
         running = request.status == RequestStatus.RUNNING
-        can_claim = bool(claims) or not active_ahead or running
+        can_claim = (
+            bool(claims)
+            or running
+            or not extra
+            or self._first_capacity_waiter() in (None, request_id)
+        )
         reserved = not extra or (can_claim and self._cache.reserve(extra))
         if not reserved and running:
             reserved = self._reclaim_waiting_admissions(extra)
         if reserved:
             claims.update(extra)
             self._admission_claims[request] = claims
-            self._capacity_waiters.pop(request_id, None)
+            self._remove_capacity_waiter(request_id)
             return True
 
         # A runner hit can disappear after admission. If the request cannot
         # extend its claim, let existing owners drain before trying again.
         self._release_admission(request, leave_queue=True)
-        if running:
-            # Keep waiting requests from reacquiring the space before the
-            # running request can retry after in-flight copies settle.
-            self._capacity_waiters = {request_id: self._admission_pass} | (
-                self._capacity_waiters
-            )
-        else:
-            self._capacity_waiters[request_id] = self._admission_pass
+        # Running requests retry ahead of waiting requests after copies settle.
+        self._enqueue_capacity_waiter(request, first=running)
         return False
+
+    def set_waiting_lora_blocked(
+        self, is_blocked: Callable[["Request"], bool] | None
+    ) -> None:
+        self._waiting_lora_blocked = is_blocked
+        self._eligible_capacity_waiters = None
+
+    def _first_capacity_waiter(self) -> str | None:
+        eligible = self._eligible_capacity_waiters
+        waiters = self._capacity_waiters if eligible is None else eligible
+        while waiters:
+            request_id, request = next(iter(waiters.items()))
+            if (
+                self._waiting_lora_blocked is None
+                or request.status == RequestStatus.RUNNING
+                or not self._waiting_lora_blocked(request)
+            ):
+                return request_id
+            # During the waiting phase adapters can only be added. A blocked
+            # waiter stays blocked this step, but keeps its place in the FIFO.
+            if eligible is None:
+                eligible = waiters.copy()
+                self._eligible_capacity_waiters = waiters = eligible
+            waiters.popitem(last=False)
+        return None
+
+    def _enqueue_capacity_waiter(
+        self, request: "Request", *, first: bool = False
+    ) -> None:
+        request_id = request.request_id
+        self._capacity_waiters[request_id] = request
+        eligible = self._eligible_capacity_waiters
+        if eligible is not None:
+            eligible[request_id] = request
+        if first:
+            self._capacity_waiters.move_to_end(request_id, last=False)
+            if eligible is not None:
+                eligible.move_to_end(request_id, last=False)
+
+    def _remove_capacity_waiter(self, request_id: str) -> None:
+        self._capacity_waiters.pop(request_id, None)
+        if self._eligible_capacity_waiters is not None:
+            self._eligible_capacity_waiters.pop(request_id, None)
 
     def _reclaim_waiting_admissions(self, extra: dict[str, int]) -> bool:
         # A waiting owner may need a scheduler slot held by the running
         # request. Revoke its admission claims while copies retain their pins.
-        revoked: list[str] = []
+        revoked: list[Request] = []
         reserved = False
         for owner in tuple(self._admission_claims):
             if owner.status == RequestStatus.RUNNING:
                 continue
             self._release_admission(owner)
-            revoked.append(owner.request_id)
+            revoked.append(owner)
             if self._cache.reserve(extra):
                 reserved = True
                 break
-        if revoked:
-            # Re-stamp for this pass so later applicants do not overtake a
-            # revoked owner before it can re-reserve on its next attempt.
-            self._capacity_waiters = (
-                dict.fromkeys(revoked, self._admission_pass) | self._capacity_waiters
-            )
+        for owner in reversed(revoked):
+            self._enqueue_capacity_waiter(owner, first=True)
         return reserved
 
     def _release_admission(
@@ -536,7 +557,7 @@ class ECCPUScheduler:
         # tenure: it survives a reclaim and is cleared when the item
         # resolves or the request finishes.
         if not leave_queue:
-            self._capacity_waiters.pop(request_id, None)
+            self._remove_capacity_waiter(request_id)
 
     def _runner_has_encoding(self, request: "Request", input_id: int) -> bool:
         return self._encoder_cache_query is not None and self._encoder_cache_query(
@@ -923,9 +944,7 @@ class ECCPUScheduler:
             self._pending_loads = {}
         if self._nixl_enabled:
             self._first_in_batch = True
-            # Advance the admission pass: a waiter that is not re-stamped
-            # during the next scheduling round is one the scheduler skipped.
-            self._admission_pass += 1
+        self.set_waiting_lora_blocked(None)
         return meta
 
     def update_connector_output(self, connector_output: "ECConnectorOutput") -> None:
@@ -1058,6 +1077,7 @@ class ECCPUScheduler:
         for request in list(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self.set_waiting_lora_blocked(None)
         self._cache.reset()
         # Publication pins have no in-flight copy to protect after invalidation.
         for pins in self._publication_pins.values():
@@ -1070,6 +1090,7 @@ class ECCPUScheduler:
         for request in tuple(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self.set_waiting_lora_blocked(None)
         self._pending_saves.clear()
         self._publication_pins.clear()
         self._publication_rows.clear()
