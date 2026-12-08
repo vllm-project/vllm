@@ -277,20 +277,25 @@ __global__ void dynamic_scaled_int8_azp_quant_kernel(
   }
   __syncthreads();
 
-  const float inv_s = 1.f / scale_sh;
   const double wide_inv_s = wide_inv_s_sh;
   const azp_t azp = azp_sh;
+  if (wide_inv_s != 0.0) {
+    vectorize_with_alignment<16>(
+        row_in, row_out, hidden_size, tid, stride,
+        [=] __device__(int8_t& dst, const scalar_t& src) {
+          const float v = static_cast<float>(src);
+          const double code = nearbyint(v * wide_inv_s) + azp;
+          dst = float_to_int8_rn(static_cast<float>(code));
+        });
+    return;
+  }
 
+  const float inv_s = 1.f / scale_sh;
   vectorize_with_alignment<16>(
       row_in, row_out, hidden_size, tid, stride,
       [=] __device__(int8_t& dst, const scalar_t& src) {
-        const float v = static_cast<float>(src);
-        if (wide_inv_s != 0.0) {
-          const double code = nearbyint(v * wide_inv_s) + azp;
-          dst = float_to_int8_rn(static_cast<float>(code));
-        } else {
-          dst = int32_to_int8(float_to_int32_rn(v * inv_s) + azp);
-        }
+        const auto v = static_cast<float>(src) * inv_s;
+        dst = int32_to_int8(float_to_int32_rn(v) + azp);
       });
 }
 
