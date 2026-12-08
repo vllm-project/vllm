@@ -960,6 +960,8 @@ steps:
   - vllm/v1/executor/
   - vllm/v1/core/kv_cache_planning.py
   - vllm/v1/core/kv_cache_utils.py
+  - vllm/v1/core/sched/async_scheduler.py
+  - vllm/v1/core/sched/scheduler.py
   - vllm/v1/kv_cache_interface.py
   - vllm/model_executor/models/
   - vllm/v1/worker/gpu/
@@ -991,6 +993,8 @@ steps:
       - vllm/v1/executor/
       - vllm/v1/core/kv_cache_planning.py
       - vllm/v1/core/kv_cache_utils.py
+      - vllm/v1/core/sched/async_scheduler.py
+      - vllm/v1/core/sched/scheduler.py
       - vllm/v1/kv_cache_interface.py
       - vllm/model_executor/models/
       - vllm/model_executor/layers/

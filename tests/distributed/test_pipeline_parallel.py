@@ -494,6 +494,56 @@ def test_pp_granite4_vision_deepstack(num_gpus_available):
     )
 
 
+@multi_gpu_only(num_gpus=3)
+def test_sync_pp_decode_uses_previous_sampled_token(vllm_runner, tmp_path):
+    import torch
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from vllm import SamplingParams
+
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+    )
+    model = LlamaForCausalLM(config)
+    # With identity residuals and one-hot embeddings, token i predicts i+1.
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        eye = torch.eye(config.vocab_size)
+        model.model.embed_tokens.weight[:, : config.vocab_size].copy_(eye)
+        model.model.norm.weight.fill_(1)
+        model.lm_head.weight[:, : config.vocab_size].copy_(eye.roll(1, dims=0))
+    model.save_pretrained(tmp_path)
+
+    with vllm_runner(
+        str(tmp_path),
+        pipeline_parallel_size=3,
+        distributed_executor_backend="mp",
+        async_scheduling=False,
+        enforce_eager=True,
+        skip_tokenizer_init=True,
+        max_model_len=64,
+        max_num_seqs=8,
+        max_num_batched_tokens=64,
+        kv_cache_memory_bytes=32 * 1024**2,
+    ) as runner:
+        (output,) = runner.get_llm().generate(
+            {"prompt_token_ids": [3, 4, 5]},
+            SamplingParams(
+                temperature=0, max_tokens=8, ignore_eos=True, detokenize=False
+            ),
+            use_tqdm=False,
+        )
+
+    assert list(output.outputs[0].token_ids) == list(range(6, 14))
+
+
 @multi_gpu_only(num_gpus=2)
 @pytest.mark.parametrize(
     ("model_id", "model_kwargs"),

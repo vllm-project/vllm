@@ -186,8 +186,7 @@ class Request:
         # optimistically.
         self.num_in_flight_tokens = 0
 
-        # V2+PP+async: Enforces `pp_size` cadence between same-request decode steps
-        # so the worker's broadcast slot ring stays consistent.
+        # Earliest scheduler step that can use the previous decode's output.
         self.next_decode_eligible_step = 0
 
         # Seq of the most recent step this request was scheduled in; fences

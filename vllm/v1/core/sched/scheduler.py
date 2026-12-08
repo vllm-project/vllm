@@ -8,6 +8,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -38,6 +39,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -418,6 +420,13 @@ class Scheduler(SchedulerInterface):
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+        self.decode_stagger = 0
+        if self.scheduler_config.async_scheduling or (
+            self.use_pp and self.num_sampled_tokens_per_step > 0
+        ):
+            self.decode_stagger = self.parallel_config.pipeline_parallel_size
+            if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
+                self.decode_stagger = 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
         self.skip_idle_steps = (
             self.use_pp and self.parallel_config.data_parallel_size == 1
@@ -425,7 +434,7 @@ class Scheduler(SchedulerInterface):
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
-        # Scheduler iteration counter. Drives the PP+async decode-throttle
+        # Scheduler iteration counter. Drives the PP decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
         # DP prefill balancing: Flag to track whether the last cadence-aligned
@@ -829,8 +838,6 @@ class Scheduler(SchedulerInterface):
                 continue
 
             if self.current_step < request.next_decode_eligible_step:
-                # PP+async: enforce `pp_size` steps between same-req decodes
-                # to match worker-side sampled-tokens broadcast slot ring cadence.
                 req_index += 1
                 continue
 
@@ -2028,6 +2035,11 @@ class Scheduler(SchedulerInterface):
             # Drop from the in-flight-prefill set once it's no longer prefilling.
             if not request.is_prefill_chunk:
                 self._inflight_prefills.discard(request)
+                # Earlier PP ranks consume this step's sampled token at T + PP.
+                if self.decode_stagger:
+                    request.next_decode_eligible_step = (
+                        self.current_step + self.decode_stagger
+                    )
             # Safe before the step runs: a freed entry stays in the worker's
             # cache until a later step evicts it, and the worker runs steps
             # in order.
