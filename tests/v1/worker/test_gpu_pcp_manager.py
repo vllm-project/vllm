@@ -38,7 +38,6 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
             dcp_comm_backend="ag_rs",
         ),
         model_config=SimpleNamespace(
-            architecture="DeepseekV32ForCausalLM",
             use_mla=True,
             is_encoder_decoder=False,
             hf_text_config=SimpleNamespace(),
