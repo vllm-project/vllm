@@ -42,6 +42,7 @@ from vllm.sequence import IntermediateTensors
 
 from ..configs import ErgoConfig
 from .attention import ErgoAttention
+from .hybrid_moe import ErgoHybridMoE, trtllm_max_tokens
 from .mega_moe import ErgoMegaMoE
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
@@ -103,15 +104,19 @@ class ErgoDecoderLayer(nn.Module):
                 prefix=f"{prefix}.feed_forward",
                 sequence_parallel=sequence_parallel,
             )
-        elif vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
-            self.feed_forward = ErgoMegaMoE(
-                vllm_config, config, prefix=f"{prefix}.feed_forward"
-            )
-        else:
+        elif vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe":
             self.feed_forward = ErgoMoE(
                 vllm_config,
                 config,
                 prefix=f"{prefix}.feed_forward",
+            )
+        elif sequence_parallel and trtllm_max_tokens(vllm_config):
+            self.feed_forward = ErgoHybridMoE(
+                vllm_config, config, prefix=f"{prefix}.feed_forward"
+            )
+        else:
+            self.feed_forward = ErgoMegaMoE(
+                vllm_config, config, prefix=f"{prefix}.feed_forward"
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
@@ -122,12 +127,13 @@ class ErgoDecoderLayer(nn.Module):
         residual: torch.Tensor,
         attention_input: torch.Tensor,
         next_norm: RMSNorm,
+        sequence_parallel: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head); all
         three are token shards under sequence parallelism."""
         residual, ffn_input = residual_norm(
-            self.attention(positions, attention_input),
+            self.attention(positions, attention_input, sequence_parallel),
             residual,
             self.post_attention_norm.weight,
             self.post_attention_residual.branch_coefficient,
@@ -136,11 +142,16 @@ class ErgoDecoderLayer(nn.Module):
             self.post_attention_norm.variance_epsilon,
         )
         shared = shared_scale = None
-        if isinstance(self.feed_forward, ErgoMoE):
+        if isinstance(self.feed_forward, ErgoHybridMoE):
+            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
+        elif isinstance(self.feed_forward, ErgoMoE):
             ffn_output, shared = self.feed_forward(ffn_input)
-            shared_scale = self.feed_forward.shared_expert_output_norm.scale
+        elif isinstance(self.feed_forward, ErgoMLP):
+            ffn_output = self.feed_forward(ffn_input, sequence_parallel)
         else:
             ffn_output = self.feed_forward(ffn_input)
+        if shared is not None:
+            shared_scale = self.feed_forward.shared_expert_output_norm.scale
         return residual_norm(
             ffn_output,
             residual,
@@ -163,6 +174,10 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
         self.sequence_parallel = use_sequence_parallel(vllm_config)
+        # Steps up to this many tokens keep the tokens replicated (hybrid MoE).
+        self.replicated_max_tokens = (
+            trtllm_max_tokens(vllm_config) if self.sequence_parallel else 0
+        )
         gemm_rs = self.sequence_parallel and envs.VLLM_ENABLE_GEMM_RS
         if gemm_rs:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
@@ -205,9 +220,9 @@ class ErgoModel(nn.Module, EagleModelMixin):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
-        if not self.sequence_parallel:
-            return self._forward_layers(positions, inputs_embeds)
         num_tokens = positions.shape[0]
+        if not self.sequence_parallel or num_tokens <= self.replicated_max_tokens:
+            return self._forward_layers(positions, inputs_embeds, False)
         # MegaMoE reads the padding mask of the rows it routes: this shard's.
         forward_context = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -218,7 +233,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 inputs_embeds,
             )
         try:
-            output = self._forward_layers(positions, sp_shard(inputs_embeds))
+            output = self._forward_layers(positions, sp_shard(inputs_embeds), True)
         finally:
             if forward_context is not None:
                 forward_context.is_padding = is_padding
@@ -230,7 +245,10 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return sp_all_gather(output)[:num_tokens]
 
     def _forward_layers(
-        self, positions: torch.Tensor, inputs_embeds: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor,
+        sequence_parallel: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         residual = inputs_embeds.float()
         hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
@@ -245,7 +263,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 else self.norm
             )
             residual, hidden_states = layer(
-                positions, residual, hidden_states, next_norm
+                positions, residual, hidden_states, next_norm, sequence_parallel
             )
         if aux_hidden_states:
             return hidden_states, aux_hidden_states

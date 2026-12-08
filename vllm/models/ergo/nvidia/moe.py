@@ -92,13 +92,20 @@ class ErgoMLP(nn.Module):
         )
         self.act_fn = ReLUSquaredActivation()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
         """Under sequence parallelism `x` and the output are token shards."""
-        if self.sequence_parallel:
+        if sequence_parallel:
             x = sp_all_gather(x)
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
-        return sp_reduce_scatter(output) if self.sequence_parallel else output
+        if sequence_parallel:
+            return sp_reduce_scatter(output)
+        # `down` leaves the reduction to us when sequence parallelism may run.
+        return (
+            tensor_model_parallel_all_reduce(output)
+            if self.sequence_parallel
+            else output
+        )
 
 
 class ErgoMoE(nn.Module):
