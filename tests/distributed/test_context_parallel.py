@@ -546,6 +546,237 @@ def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
     )
 
 
+def _qwen35_gdn_shard(model: torch.nn.Module) -> tuple[int, int, int, int]:
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    gdn = next(m for m in model.modules() if isinstance(m, QwenGatedDeltaNetAttention))
+    return (
+        gdn.tp_rank,
+        gdn.conv1d.weight.shape[0],
+        gdn.A_log.numel(),
+        gdn.kv_cache[1].shape[1],
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Qwen3.5 PCP uses CUDA")
+@pytest.mark.usefixtures("enable_pickle")
+@multi_gpu_test(num_gpus=2)
+def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
+    """Check rank-local GDN shards and generation across PCP chunks."""
+    model = HF_EXAMPLE_MODELS.get_hf_info("Qwen3_5ForConditionalGeneration").default
+    rng = np.random.default_rng(42)
+    batches = [
+        [
+            TokensPrompt(prompt_token_ids=rng.integers(100, 25000, length).tolist())
+            for length in lengths
+        ]
+        for lengths in ((1,), (7, 181, 93))
+    ]
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = []
+    layouts = []
+    for pcp_size in (1, 2):
+        with vllm_runner(
+            model,
+            language_model_only=True,
+            attention_config={"backend": "FLASH_ATTN"},
+            prefill_context_parallel_size=pcp_size,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            max_model_len=512,
+            max_num_seqs=3,
+            max_num_batched_tokens=64,
+            kv_cache_memory_bytes=128 * 1024 * 1024,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+        ) as runner:
+            layouts.append(runner.llm.apply_model(_qwen35_gdn_shard))
+            completions = []
+            for prompts in batches:
+                for output in runner.llm.generate(prompts, params, use_tqdm=False):
+                    completion = output.outputs[0]
+                    assert len(completion.token_ids) == params.max_tokens
+                    assert completion.logprobs is not None
+                    completions.append(
+                        (
+                            list(completion.token_ids),
+                            completion.text,
+                            completion.logprobs,
+                        )
+                    )
+            results.append(completions)
+
+    [(rank, conv_channels, value_heads, state_heads)] = layouts[0]
+    assert rank == 0
+    assert state_heads == value_heads
+    assert sorted(layouts[1]) == [
+        (rank, conv_channels // 2, value_heads // 2, state_heads // 2)
+        for rank in range(2)
+    ]
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="PCP1",
+        name_1="PCP2",
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Qwen3.5 PCP uses CUDA")
+@multi_gpu_test(num_gpus=2)
+def test_qwen35_hybrid_pcp_prefix_cache(vllm_runner):
+    """A warm shared prefix must resume the same GDN state with and without PCP."""
+    model = HF_EXAMPLE_MODELS.get_hf_info("Qwen3_5ForConditionalGeneration").default
+    block_size = 640
+    prefix = np.random.default_rng(42).integers(100, 25000, 2 * block_size).tolist()
+    seed_prompt = TokensPrompt(prompt_token_ids=[*prefix, 100])
+    # A one-token continuation can leave a PCP rank without local query rows.
+    probe = TokensPrompt(prompt_token_ids=[*prefix, 101])
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = []
+    for pcp_size in (1, 2):
+        with vllm_runner(
+            model,
+            language_model_only=True,
+            attention_config={"backend": "FLASH_ATTN"},
+            prefill_context_parallel_size=pcp_size,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            block_size=block_size,
+            max_model_len=2048,
+            max_num_seqs=2,
+            max_num_batched_tokens=block_size,
+            kv_cache_memory_bytes=256 * 1024 * 1024,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            enforce_eager=True,
+        ) as runner:
+            llm = runner.llm
+            cold = llm.generate([probe], params, use_tqdm=False)[0]
+            assert cold.num_cached_tokens == 0
+            assert llm.reset_prefix_cache()
+            llm.generate([seed_prompt], params, use_tqdm=False)
+            warm = llm.generate([probe], params, use_tqdm=False)[0]
+            assert warm.num_cached_tokens == len(prefix)
+
+            completions = []
+            for output in (cold, warm):
+                completion = output.outputs[0]
+                assert len(completion.token_ids) == params.max_tokens
+                assert completion.logprobs is not None
+                completions.append(
+                    (list(completion.token_ids), completion.text, completion.logprobs)
+                )
+            check_logprobs_close(
+                outputs_0_lst=completions[:1],
+                outputs_1_lst=completions[1:],
+                name_0=f"PCP{pcp_size} cold",
+                name_1=f"PCP{pcp_size} warm",
+            )
+            results.append(completions[1])
+
+    check_logprobs_close(
+        outputs_0_lst=results[:1],
+        outputs_1_lst=results[1:],
+        name_0="PCP1 warm",
+        name_1="PCP2 warm",
+    )
+
+
+def _qwen35_expert_shard(model: torch.nn.Module) -> tuple[int, int, int]:
+    from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
+
+    moe = next(m for m in model.modules() if isinstance(m, Qwen3NextSparseMoeBlock))
+    config = moe.experts.moe_config
+    return config.ep_rank, config.ep_size, config.num_local_experts
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Qwen3.5 PCP uses CUDA")
+@pytest.mark.usefixtures("enable_pickle")
+@multi_gpu_test(num_gpus=2)
+def test_qwen35_moe_pcp_expert_parallel(vllm_runner, tmp_path):
+    """Check that PCP preserves MoE generation with either expert layout."""
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+
+    # Save once so both parallel layouts load the same weights.
+    config = Qwen3_5MoeTextConfig(
+        vocab_size=256,
+        hidden_size=256,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        Qwen3_5MoeForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+
+    rng = np.random.default_rng(42)
+    batches = [
+        [
+            TokensPrompt(prompt_token_ids=rng.integers(3, 256, length).tolist())
+            for length in lengths
+        ]
+        for lengths in ((1,), (7, 181, 93))
+    ]
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = []
+    for pcp_size, use_ep in ((1, False), (2, False), (2, True)):
+        with vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            attention_config={"backend": "FLASH_ATTN"},
+            prefill_context_parallel_size=pcp_size,
+            enable_expert_parallel=use_ep,
+            all2all_backend="allgather_reducescatter",
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            max_model_len=512,
+            max_num_seqs=3,
+            max_num_batched_tokens=64,
+            kv_cache_memory_bytes=64 * 1024 * 1024,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+        ) as runner:
+            if use_ep:
+                assert sorted(runner.llm.apply_model(_qwen35_expert_shard)) == [
+                    (0, 2, 4),
+                    (1, 2, 4),
+                ]
+            outputs = [
+                request.outputs[0]
+                for prompts in batches
+                for request in runner.llm.generate(prompts, params, use_tqdm=False)
+            ]
+            assert all(len(output.token_ids) == params.max_tokens for output in outputs)
+            results.append(
+                [(output.token_ids, output.text, output.logprobs) for output in outputs]
+            )
+
+    for name, actual in zip(("PCP2", "PCP2+EP"), results[1:], strict=True):
+        check_logprobs_close(
+            outputs_0_lst=results[0],
+            outputs_1_lst=actual,
+            name_0="PCP1",
+            name_1=name,
+        )
+
+
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:
     """Return the cold rows after checking prefix-cache and CPU-reload rows."""
     max_tokens = 4
