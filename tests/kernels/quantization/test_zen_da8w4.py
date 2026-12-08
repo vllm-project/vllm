@@ -145,6 +145,10 @@ def mock_zentorch_ops():
     lib_def = torch.library.Library("zentorch", "DEF")
     lib_def.define("zentorch_woq_repack_weight(Tensor unpacked_weight) -> Tensor")
     lib_def.define(
+        "zentorch_woq_linear(Tensor input, Tensor weight, Tensor weight_scales, "
+        "Tensor? weight_zero_point, Tensor? bias) -> Tensor"
+    )
+    lib_def.define(
         "zentorch_dynamic_qlinear(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? bias=None, *, "
         "str zentorch_op_name='zentorch::zentorch_dynamic_qlinear') -> Tensor"
@@ -311,6 +315,11 @@ def test_da8w4_apply_weights_matches_dequantized_reference(
 
 def test_da8w4_falls_back_to_w4a16_when_op_missing(monkeypatch):
     """Without zentorch_dynamic_qlinear the layer must not take the DA8W4 path."""
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mixed_precision.zentorch."
+        "current_platform.is_zen_cpu",
+        lambda: True,
+    )
     monkeypatch.setattr(
         "vllm.model_executor.kernels.linear.mixed_precision.zentorch.has_zentorch_op",
         lambda ops: "zentorch_dynamic_qlinear" not in ops,
