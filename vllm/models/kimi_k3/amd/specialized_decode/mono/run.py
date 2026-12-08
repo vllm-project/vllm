@@ -454,8 +454,10 @@ class RunBuild:
     # many poll them, a 64 B line a writer (the architect's XRDY finding,
     # m2a.md "Flags of several CTAs in one 64 B line"). Bits: 1 K1's XRDY (a
     # slice's flag), 2 K2's XRDY, 4 K1's WGT (a token's source weights), 8
-    # K2's WGT. The regions are the run's own (``k1s_layout``); the same words
-    xpad: int = 0
+    # K2's WGT. The regions are the run's own (``k1s_layout``); the same words.
+    # -1 (default): 15 when ``lean`` has its four load-step bits (the build
+    # that is measured and checked at 2 .. 16 rows), else 0
+    xpad: int = -1
     # loads issued ahead of the poll or barrier they sat behind (the prober's
     # ``layer.OPT_WAITS``, statement order only). Bits: 1 the K2 body's (the
     # mix's in-norm weight, the route bias before the parts' poll, up's SHP
@@ -477,6 +479,10 @@ class RunBuild:
             object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
         if self.waits < 0:
             object.__setattr__(self, "waits", 1 if self.opt & k2.OPT_WAITS else 0)
+        if self.xpad < 0:
+            # with the lean load steps (the combination measured and checked at
+            # 2 .. 16 rows: jobs es4, ln3, bx7a / b / c), else today's layout
+            object.__setattr__(self, "xpad", 15 if self.lean & 15 == 15 else 0)
 
 
 ABI = KernelAbi(
