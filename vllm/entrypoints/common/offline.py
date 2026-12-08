@@ -399,8 +399,8 @@ class OfflineInferenceMixin:
                     ),
                 ),
             ),
-            mm_processor_kwargs=mm_processor_kwargs,
         )
+        chat_params = replace(chat_params, mm_processor_kwargs=mm_processor_kwargs)
         template_kwargs = chat_params.chat_template_kwargs
         if template_kwargs.get("enable_thinking") or template_kwargs.get("tools"):
             seq_params = self._adjust_params_for_parsing(seq_params)

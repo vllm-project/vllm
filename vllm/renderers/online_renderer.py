@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -873,6 +873,11 @@ class OnlineRenderer:
             template_kwargs={"tools": tool_dicts},
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+        # Online tokenization is owned by the renderer.
+        if "tokenize" in chat_params.chat_template_kwargs:
+            template_kwargs = dict(chat_params.chat_template_kwargs)
+            del template_kwargs["tokenize"]
+            chat_params = replace(chat_params, chat_template_kwargs=template_kwargs)
 
         reuse_ids = _reused_prompt_token_ids(
             request,

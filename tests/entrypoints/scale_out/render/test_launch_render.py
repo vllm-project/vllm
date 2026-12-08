@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
+from tokenizers.processors import TemplateProcessing
 from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
@@ -34,6 +35,9 @@ def local_chat_model(tmp_path):
     ).save_pretrained(tmp_path)
     backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
     backend.add_special_tokens(["<think>", "</think>"])
+    backend.post_processor = TemplateProcessing(
+        single="<s> $A", special_tokens=[("<s>", 1)]
+    )
     tokenizer = TokenizersBackend(
         tokenizer_object=backend,
         unk_token="[UNK]",
@@ -88,6 +92,29 @@ def test_chat_render_reserves_hf_tokenizer_output_options(local_chat_model, key,
         error = rejected.json()["error"]
         assert error["param"] == "chat_template_kwargs"
         assert key in error["message"]
+
+
+def test_chat_render_applies_requested_special_tokens(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model,
+        [
+            "--tokenizer-mode",
+            "hf",
+            "--default-chat-template-kwargs",
+            '{"tokenize": true}',
+        ],
+    ) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/render"),
+            json={
+                "messages": [{"role": "user", "content": "Hello"}],
+                "add_special_tokens": True,
+            },
+            timeout=10,
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["token_ids"] == [1, 3]
 
 
 @pytest.mark.parametrize(
