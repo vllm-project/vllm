@@ -827,3 +827,42 @@ def test_owners_of_reads_owner_table_or_batch_position():
     assert sharded_owners is sharded.shard_mapping
     assert replicated_owners_np.tolist() == [0, 1, 2, 3, 0]
     assert replicated_owners is None
+
+
+def test_batch_sharded_sampling_enabled_checks_delegated_language_model():
+    """A VLM wrapper delegating compute_logits_local must expose it on
+    language_model."""
+
+    def _make_mod(
+        *,
+        has_local: bool,
+        has_head: bool,
+        lm: torch.nn.Module | None = None,
+    ) -> torch.nn.Module:
+        mod = torch.nn.Module()
+        if has_head:
+            setattr(mod, "lm_head", torch.nn.Linear(4, 8))
+        if has_local:
+            setattr(mod, "compute_logits_local", lambda x: x)
+        if lm is not None:
+            setattr(mod, "language_model", lm)
+        return mod
+
+    cfg_on = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_batch_sharded_sampling=True)
+    )
+    cfg_off = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_batch_sharded_sampling=False)
+    )
+    text_ok = _make_mod(has_local=True, has_head=True)
+    text_no = _make_mod(has_local=False, has_head=True)
+    vlm_ok = _make_mod(has_local=True, has_head=False, lm=text_ok)
+    vlm_broken = _make_mod(has_local=True, has_head=False, lm=text_no)
+    vlm_direct = _make_mod(has_local=True, has_head=True, lm=text_no)
+
+    assert batch_shard.batch_sharded_sampling_enabled(cfg_on, text_ok) is True
+    assert batch_shard.batch_sharded_sampling_enabled(cfg_off, text_ok) is False
+    assert batch_shard.batch_sharded_sampling_enabled(cfg_on, text_no) is False
+    assert batch_shard.batch_sharded_sampling_enabled(cfg_on, vlm_ok) is True
+    assert batch_shard.batch_sharded_sampling_enabled(cfg_on, vlm_broken) is False
+    assert batch_shard.batch_sharded_sampling_enabled(cfg_on, vlm_direct) is True
