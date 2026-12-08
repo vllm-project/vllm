@@ -217,6 +217,7 @@ class StockLayer:
         from vllm.utils.torch_utils import set_default_torch_dtype
 
         self.w = w
+        self.fp8_kernel = ""
 
         def fp8_linear(codes, scale):
             n, k = codes.shape
@@ -278,14 +279,14 @@ class StockLayer:
     def __call__(self, attn, og, stream0) -> dict:
         from vllm.distributed import tensor_model_parallel_all_reduce
         from vllm.model_executor.layers.fused_moe import fused_experts
+        from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+            fused_post_expert_finalize,
+        )
         from vllm.models.muse_spark.amd.model import _ROUTER_BF16X3_MIN_TOKENS
         from vllm.models.muse_spark.amd.ops.router_bf16x3 import router_bf16x3_gemm
         from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
             EXPERTS,
             TOPK,
-        )
-        from vllm.models.muse_spark.common.ops.fused_finalize import (
-            fused_post_expert_finalize,
         )
         from vllm.models.muse_spark.common.ops.fused_rmsnorm import (
             fused_norm_residual_norm_fwd,

@@ -324,7 +324,7 @@ class Gemm(TraceInvariant):
         acc = [list(r) for r in acc]
         ops = operands(0)
         for t in range(self.tiles):
-            ahead = operands(t + 1) if t + 1 < self.tiles else None
+            ahead = operands(t + 1) if t + 1 < self.tiles else ops
             for m in range(self.slices):
                 for mt in range(self.mtiles):
                     acc[mt][t] = mma(
@@ -399,7 +399,7 @@ class Gemm(TraceInvariant):
         CTA's next unit, whose first group's weights the last group issues
         (masked by `live`); returns `(acc, those loads)`, the next `run`'s
         `pending`."""
-        pre = list(pending or ())
+        pre: list = list(pending or ())
         pre += [None] * (count - len(pre))
         if const_expr(self.grouped):
             assert count % self.depth == 0, "grouped: whole groups"
@@ -540,6 +540,7 @@ def _grouped_loop(
     buf = i32((groups - 1) % 2)
     if const_expr(ahead is None):
         return multiply(acc, slots, buf)
+    assert ahead is not None
     w2, rows2, live = ahead
     nxt = []
     for j in range_constexpr(depth):
@@ -613,6 +614,7 @@ def _gemm_unit(
 ):
     group, split, firsts, rows = unit_rows(plan, unit, gemm.tid)
     if const_expr(before is not None):
+        assert before is not None
         before(group, split)
     acc = gemm.run(source, weights, rows, split * i32(plan.per), plan.per, pending)
     for mt in range_constexpr(plan.mtiles):
@@ -756,6 +758,7 @@ def fold(g, gemm, plan, part, counter0, finish, done=None):
                         acc.append(fx.Vector.from_elements(total, fx.Float32))
             finish(group, first, lane, acc)
         if const_expr(done is not None):
+            assert done is not None
             done(group)
 
     @traced

@@ -171,6 +171,7 @@ class Exchange(TraceInvariant):
     def dests(self, group):
         """`(base, live)` of every rank this rank pushes `group` to."""
         if const_expr(self.mode == "scatter"):
+            assert self.owner is not None
             own = self.owner(group)
             return [(b, own == fx.Int32(r)) for r, b in enumerate(self.bases)]
         return [(b, None) for b in self.bases]
@@ -214,6 +215,7 @@ class Exchange(TraceInvariant):
         """The ranks a reader takes `group` from: every rank (sum, scatter at
         the owner) or the owner (gather) -- as Int32 values."""
         if const_expr(self.mode == "gather"):
+            assert self.owner is not None
             return [self.owner(group)]
         return [fx.Int32(r) for r in range(self.tp)]
 
