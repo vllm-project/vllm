@@ -8,6 +8,7 @@ use thiserror::Error;
 use thiserror_ext::Macro;
 
 use crate::protocol::utility::UtilityCallId;
+use crate::transport::EngineId;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -38,6 +39,8 @@ pub enum Error {
     ZmqRuntimeTask(#[from] tokio::task::JoinError),
     #[error("engine core reported fatal failure")]
     EngineCoreDead,
+    #[error("engine core {engine_id:?} disconnected")]
+    EngineDisconnected { engine_id: EngineId },
     #[error("startup handshake timed out while waiting for {stage} after {timeout:?}")]
     HandshakeTimeout {
         stage: &'static str,
@@ -64,6 +67,8 @@ pub enum Error {
         context: &'static str,
         field: &'static str,
     },
+    #[error("unexpected KV event message: {message}")]
+    UnexpectedKvEventMessage { message: String },
     #[error("request `{request_id}` is already in flight")]
     DuplicateRequestId { request_id: String },
     #[error(
@@ -73,6 +78,8 @@ pub enum Error {
         rank: u32,
         connected_ranks: Vec<u32>,
     },
+    #[error("the engine of data parallel rank {rank} does not publish KV cache events")]
+    KvEventsNotPublished { rank: u32 },
     #[error("engine-core output dispatcher closed: {message}")]
     DispatcherClosed { message: String },
     #[error("engine-core client is closed: {message}")]
