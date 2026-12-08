@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-SUPPORTED_PROTOCOLS = ("rdma", "tcp")
+SUPPORTED_PROTOCOLS = ("rdma", "tcp", "memfabric")
 
 # TENT installs these by itself depending on how it was built, so a deployment
 # that asked for one transport would still serve the others. NVLink stays
@@ -27,7 +27,7 @@ def build_tent_config(
     if protocol not in SUPPORTED_PROTOCOLS:
         raise RuntimeError(
             "The TENT transfer engine supports "
-            f"{' and '.join(SUPPORTED_PROTOCOLS)}, got protocol {protocol!r}."
+            f"{', '.join(SUPPORTED_PROTOCOLS)}, got protocol {protocol!r}."
         )
     disabled = set(DISABLED_TRANSPORTS)
     if protocol != "rdma" or enable_sleep_mode:
@@ -40,8 +40,7 @@ def build_tent_config(
         "rpc_server_hostname": hostname,
         "transports": {
             **{name: {"enable": False} for name in disabled},
-            "tcp": {"enable": protocol == "tcp"},
-            "rdma": {"enable": protocol == "rdma"},
+            **{name: {"enable": protocol == name} for name in SUPPORTED_PROTOCOLS},
         },
         "metrics": {"enabled": False, "http_port": 0},
     }

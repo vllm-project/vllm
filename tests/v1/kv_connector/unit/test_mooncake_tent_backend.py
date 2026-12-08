@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory impo
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
     TentTransferBackend,
+    _import_tent_module,
 )
 
 
@@ -130,6 +131,7 @@ def fake_tent_module(engine_cls: type[Engine] = Engine) -> Any:
 def engine(monkeypatch) -> None:
     Engine.instances = []
     Engine.next_available = True
+    monkeypatch.delitem(sys.modules, "mooncake.tent", raising=False)
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module())
 
 
@@ -451,8 +453,10 @@ def test_nvlink_follows_the_rdma_protocol(engine) -> None:
         transfer_timeout_s=5.0,
     )
     assert "nvlink" not in rdma._engine.config["transports"]
+    assert rdma._engine.config["transports"]["memfabric"] == {"enable": False}
     tcp = make_backend()
     assert tcp._engine.config["transports"]["nvlink"] == {"enable": False}
+    assert tcp._engine.config["transports"]["memfabric"] == {"enable": False}
     sleeping = TentTransferBackend(
         hostname="127.0.0.1",
         protocol="rdma",
@@ -460,6 +464,71 @@ def test_nvlink_follows_the_rdma_protocol(engine) -> None:
         enable_sleep_mode=True,
     )
     assert sleeping._engine.config["transports"]["nvlink"] == {"enable": False}
+
+
+def test_memfabric_protocol_config_and_validation(engine) -> None:
+    memfabric = TentTransferBackend(
+        hostname="127.0.0.1",
+        protocol="memfabric",
+        device_name="",
+    )
+    transports = memfabric._engine.config["transports"]
+    assert transports["memfabric"] == {"enable": True}
+    assert transports["rdma"] == {"enable": False}
+    assert transports["tcp"] == {"enable": False}
+    assert transports["nvlink"] == {"enable": False}
+
+    with pytest.raises(RuntimeError, match="rdma, tcp, memfabric"):
+        TentTransferBackend(
+            hostname="127.0.0.1",
+            protocol="bogus",
+            device_name="",
+        )
+
+
+def test_import_tent_module_prefers_mooncake_wheel_and_falls_back(monkeypatch) -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer import tent
+
+    wheel_mod = fake_tent_module()
+    source_mod = fake_tent_module()
+    monkeypatch.setitem(sys.modules, "mooncake.tent", wheel_mod)
+    monkeypatch.setitem(sys.modules, "tent", source_mod)
+    assert _import_tent_module() is wheel_mod
+
+    monkeypatch.delitem(sys.modules, "mooncake.tent")
+    monkeypatch.delitem(sys.modules, "tent")
+
+    imported: list[str] = []
+
+    def fake_import(name: str):
+        imported.append(name)
+        return wheel_mod if name == "mooncake.tent" else source_mod
+
+    monkeypatch.setattr(tent.importlib, "import_module", fake_import)
+    monkeypatch.setattr(
+        tent.importlib.util,
+        "find_spec",
+        lambda name: object() if name in ("mooncake.tent", "tent") else None,
+    )
+    assert _import_tent_module() is wheel_mod
+    assert imported == ["mooncake.tent"]
+
+    imported.clear()
+
+    def fake_find_spec(name: str):
+        if name == "mooncake.tent":
+            raise ModuleNotFoundError("No module named 'mooncake'", name="mooncake")
+        if name == "tent":
+            return object()
+        return None
+
+    monkeypatch.setattr(tent.importlib.util, "find_spec", fake_find_spec)
+    assert _import_tent_module() is source_mod
+    assert imported == ["tent"]
+
+    monkeypatch.setattr(tent.importlib.util, "find_spec", lambda _name: None)
+    with pytest.raises(RuntimeError, match="mooncake\\.tent.*tent"):
+        _import_tent_module()
 
 
 def test_short_status_list_fails_every_range(engine) -> None:

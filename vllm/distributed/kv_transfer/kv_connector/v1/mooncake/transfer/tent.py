@@ -40,10 +40,11 @@ DEFAULT_TRANSFER_TIMEOUT_S = 60.0
 
 # Both errors below report a missing or outdated TENT build, so they share the fix.
 _TENT_BUILD_HINT = (
-    "Build Mooncake from source with -DUSE_TENT=ON at commit e136fcf "
-    "(kvcache-ai/Mooncake#5882) or later; the PyPI wheels ship no "
-    "top-level 'tent' module."
+    "Install a Mooncake wheel that provides 'mooncake.tent', or build "
+    "Mooncake from source with -DUSE_TENT=ON at commit e136fcf "
+    "(kvcache-ai/Mooncake#5882) or later for the top-level 'tent' module."
 )
+_TENT_MODULE_NAMES = ("mooncake.tent", "tent")
 
 SHUTDOWN_TIMEOUT_S = 5.0
 
@@ -347,13 +348,29 @@ def _write_config_file(config: Mapping[str, Any]) -> str:
     return config_file.name
 
 
+def _find_module_spec(name: str) -> Any:
+    if name in sys.modules:
+        return None
+    try:
+        return importlib.util.find_spec(name)
+    except ValueError:
+        return None
+    except ModuleNotFoundError as error:
+        if error.name in (name, name.partition(".")[0]):
+            return None
+        raise
+
+
 def _import_tent_module() -> Any:
-    module = sys.modules.get("tent")
-    if module is not None:
-        return module
-    if importlib.util.find_spec("tent") is not None:
-        return importlib.import_module("tent")
+    for name in _TENT_MODULE_NAMES:
+        module = sys.modules.get(name)
+        if module is not None:
+            return module
+    for name in _TENT_MODULE_NAMES:
+        if _find_module_spec(name) is not None:
+            return importlib.import_module(name)
     raise RuntimeError(
-        "transfer_engine='tent' requires the 'tent' Python module. "
-        f"{_TENT_BUILD_HINT} Alternatively, select transfer_engine='te'."
+        "transfer_engine='tent' requires the 'mooncake.tent' or 'tent' "
+        f"Python module. {_TENT_BUILD_HINT} Alternatively, select "
+        "transfer_engine='te'."
     )
