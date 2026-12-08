@@ -40,7 +40,8 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_managed_engine::ManagedEngineConfig;
 use vllm_managed_engine::cli::{
-    ManagedEngineArgs, parse_human_readable_int, repartition_managed_engine_args,
+    ManagedEngineArgs, normalize_python_long_flag_name, parse_human_readable_int,
+    repartition_managed_engine_args,
 };
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
@@ -1846,10 +1847,16 @@ impl ServeArgs {
         });
 
         let mut runtime = self.runtime.clone();
-        let python_args = &self.managed_engine.python_args;
-        runtime.has_prompt_id_reuse_connector = forwarded_kv_transfer_config(python_args)
+        // Arguments after an explicit `--` reach here unnormalized.
+        let python_args: Vec<_> = self
+            .managed_engine
+            .python_args
+            .iter()
+            .map(|arg| normalize_python_long_flag_name(arg).unwrap_or_else(|| arg.clone()))
+            .collect();
+        runtime.has_prompt_id_reuse_connector = forwarded_kv_transfer_config(&python_args)
             .is_some_and(|config| reuses_prompt_token_ids(&config));
-        runtime.has_kv_offloading_size = forwards_python_arg(python_args, "--kv-offloading-size");
+        runtime.has_kv_offloading_size = forwards_python_arg(&python_args, "--kv-offloading-size");
         runtime.server_config(listener_mode, grpc_listener_mode)
     }
 

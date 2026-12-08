@@ -323,7 +323,7 @@ fn normalize_python_arg_aliases(args: &[OsString]) -> Vec<OsString> {
 /// Python's `FlexibleArgumentParser` accepts underscores in long flag names
 /// (`--served_model_name`), replacing them with dashes up to the first `.` or
 /// `=`, so keys of dotted config forms keep their underscores.
-fn normalize_python_long_flag_name(arg: &str) -> Option<String> {
+pub fn normalize_python_long_flag_name(arg: &str) -> Option<String> {
     let rest = arg.strip_prefix("--")?;
     let (name, tail) = rest.split_at(rest.find(['.', '=']).unwrap_or(rest.len()));
     name.contains('_').then(|| format!("--{}{tail}", name.replace('_', "-")))

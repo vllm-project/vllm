@@ -470,6 +470,9 @@ impl ChatRenderer for InklingChatRenderer {
     }
 
     fn template_kwargs(&self, request: &ChatRequest) -> Result<HashMap<String, Value>> {
+        if self.inkling2 {
+            return Ok(request.chat_options.template_kwargs.clone());
+        }
         Ok(self.reasoning(request)?.template_kwargs(request))
     }
 }

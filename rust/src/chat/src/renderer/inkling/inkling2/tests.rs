@@ -12,6 +12,7 @@ use super::super::InklingChatRenderer;
 use super::super::tests::{FixtureTokenizer, render_symbolic_tokens};
 use super::tml_float;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::renderer::test_utils::render_checking_template_kwargs;
 use crate::request::{
     AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext,
@@ -21,7 +22,8 @@ use crate::{ChatOptions, ChatRenderer, EffortValue};
 fn render(request: &ChatRequest) -> String {
     let renderer =
         InklingChatRenderer::new_inkling2(Arc::new(FixtureTokenizer), Default::default()).unwrap();
-    let token_ids = renderer.render(request).unwrap().prompt.into_token_ids().unwrap();
+    let rendered = render_checking_template_kwargs(&renderer, request);
+    let token_ids = rendered.prompt.into_token_ids().unwrap();
     render_symbolic_tokens(&token_ids)
 }
 
@@ -378,6 +380,7 @@ fn ignores_thinking_toggles_and_rejects_invalid_effort() {
     let mut request = ChatRequest::for_test();
     let kwargs = &mut request.chat_options.template_kwargs;
     kwargs.insert("enable_thinking".to_string(), json!(false));
+    kwargs.insert("thinking".to_string(), json!("yes"));
     assert!(render(&request).starts_with(
         "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
     ));

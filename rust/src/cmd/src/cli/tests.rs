@@ -1296,6 +1296,19 @@ fn serve_args_trust_forwarded_prompt_token_ids() {
         "--kv-offloading-size",
         "10"
     ]));
+    // Arguments after an explicit `--` are matched with Python's spelling too.
+    assert!(trusted(&[
+        "--",
+        "--kv_transfer_config",
+        r#"{"kv_connector":"NixlConnector"}"#,
+    ]));
+    assert!(!trusted(&[
+        "--kv-transfer-config",
+        r#"{"kv_connector":"NixlConnector"}"#,
+        "--",
+        "--kv_offloading_size",
+        "10",
+    ]));
 }
 
 /// The Python bootstrap forwards `--enable-prompt-token-ids` and the KV
