@@ -62,6 +62,7 @@ pytestmark = [
 
 # The kernel stages that run at TP8 (registry `tps`), with their largest rows.
 TP8_KERNELS: dict[tuple[str, str], int] = {
+    ("front", ""): 8,
     ("index_score", ""): 64,
     ("page_topk", ""): 64,
     ("sparse_decode", ""): 64,
@@ -377,6 +378,341 @@ def test_sparse_decode_8_heads_bitwise(rows, cl):
 
 
 # ======================================================================================
+# front at TP8 (8 / 1 / 1 heads, 12 head clusters, bucket 8)
+# ======================================================================================
+# The boundary sums the ranks' BF16 partials in rank order (fp32), as FlashInfer's
+# one-shot all-reduce does, so it is checked bit for bit. The QKV GEMV accumulates in
+# another order than any stock GEMM, so the heads are checked against the stock
+# epilogue op (`fused_minimax_m3_qknorm_rope_kv_insert`) run on a float64 projection
+# of the kernel's own boundary output: at most one E4M3 step apart, on a small share
+# of the values (`FRONT_MAX_DIFF`). The same comparator runs at TP4's geometry as a
+# control.
+
+FRONT_ROT, FRONT_PAGE, FRONT_BLOCKS, FRONT_MAX_POS = 64, 128, 6, 4096
+FRONT_EPS, FRONT_Q_SCALE = 1e-6, 0.5
+# Share of E4M3 values that may differ by one step from the float64 reference chain:
+# the kernel's projection differs from the float64 one by its fp32 accumulation order
+# and one BF16 rounding, which moves a value across an E4M3 rounding boundary in a
+# few per mille of the cases (TP4 control and TP8 alike).
+FRONT_MAX_DIFF = 2e-2
+
+
+def _cos_sin():
+    inv = 1.0 / (
+        5_000_000.0
+        ** (
+            torch.arange(0, FRONT_ROT, 2, dtype=torch.float32, device="cuda")
+            / FRONT_ROT
+        )
+    )
+    f = torch.outer(torch.arange(FRONT_MAX_POS, device="cuda").float(), inv)
+    return torch.cat((f.cos(), f.sin()), dim=-1).to(torch.bfloat16)
+
+
+def _front_case(geom: RankGeometry, rows: int, world: int, seed: int) -> dict:
+    """Inputs shared by every rank (the same generator): every rank's partial."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rn(*shape, scale=1.0):
+        x = torch.randn(*shape, generator=g, device="cuda") * scale
+        return x.to(torch.bfloat16)
+
+    n = geom.qkv_heads * 128
+    w = (torch.randn(n, 6144, generator=g, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    sf = torch.randint(118, 122, (n, 6144 // 32), generator=g, device="cuda")
+    slots = torch.randperm(FRONT_BLOCKS * FRONT_PAGE, generator=g, device="cuda")
+    return dict(
+        geom=geom,
+        rows=rows,
+        world=world,
+        partials=[rn(rows, 6144, scale=0.5) for _ in range(world)],
+        residual=rn(rows, 6144, scale=2.0),
+        norm_w=rn(6144, scale=0.1),
+        w=w,
+        sf=sf.to(torch.uint8),
+        wsf=hw.swizzle_128x4(sf.to(torch.uint8)),
+        hw=[rn(128, scale=0.1) for _ in range(4)],
+        cos_sin=_cos_sin(),
+        positions=torch.randint(
+            0, FRONT_MAX_POS, (rows,), generator=g, device="cuda", dtype=torch.int64
+        ),
+        slots=slots[:rows].clone(),
+        islots=slots[rows : 2 * rows].clone(),
+    )
+
+
+def _front_buffers(c: dict) -> dict:
+    geom, rows = c["geom"], c["rows"]
+    return dict(
+        out_residual=torch.empty(rows, 6144, dtype=torch.bfloat16, device="cuda"),
+        kv=torch.zeros(
+            FRONT_BLOCKS, 1, FRONT_PAGE, 256, dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+        index_cache=torch.zeros(
+            FRONT_BLOCKS, FRONT_PAGE, 128, dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+        q=torch.zeros(
+            rows, geom.num_heads * 128, dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+        index_q=torch.zeros(rows, 128, dtype=torch.float8_e4m3fn, device="cuda"),
+    )
+
+
+def _front_call(stage, c: dict, out: dict, x) -> None:
+    stage(
+        c["rows"],
+        residual=c["residual"],
+        norm_w=c["norm_w"],
+        out_residual=out["out_residual"],
+        w=c["w"],
+        wsf=c["wsf"],
+        q_w=c["hw"][0],
+        k_w=c["hw"][1],
+        iq_w=c["hw"][2],
+        ik_w=c["hw"][3],
+        cos_sin=c["cos_sin"],
+        positions=c["positions"],
+        slot_mapping=c["slots"],
+        index_slot_mapping=c["islots"],
+        kv_cache=out["kv"],
+        index_cache=out["index_cache"].view(-1, 128),
+        q_fp8=out["q"],
+        index_q=out["index_q"],
+        x=x,
+    )
+
+
+def _boundary_ref(c: dict) -> torch.Tensor:
+    """Rank-order fp32 sum of the BF16 partials, rounded to BF16, plus the
+    residual, rounded to BF16 (FlashInfer's one-shot all-reduce + norm)."""
+    s = c["partials"][0].float()
+    for p in c["partials"][1:]:
+        s = s + p.float()
+    return (s.to(torch.bfloat16).float() + c["residual"].float()).to(torch.bfloat16)
+
+
+def _front_ref(c: dict, residual_mid: torch.Tensor) -> dict:
+    """The stock epilogue op on a float64 projection of `residual_mid`."""
+    from vllm import _custom_ops as ops
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    geom = c["geom"]
+    x = residual_mid.float()
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + FRONT_EPS)
+    # BF16 normed rows (what the stock all-reduce + norm writes and the stock
+    # MXFP8 linear quantizes; the kernel rounds them alike)
+    normed = (normed * (1.0 + c["norm_w"].float())).to(torch.bfloat16).float()
+    xq, code = hw.mxfp8_quant_rows(normed)
+    xd = hw.mxfp8_dequant(xq, code)
+    qkv = (xd @ hw.mxfp8_dequant(c["w"], c["sf"]).t()).to(torch.bfloat16)
+    ref = _front_buffers(c)
+    ops.fused_minimax_m3_qknorm_rope_kv_insert(
+        qkv,
+        c["hw"][0],
+        c["hw"][1],
+        c["cos_sin"],
+        c["positions"],
+        geom.num_heads,
+        1,
+        FRONT_ROT,
+        FRONT_EPS,
+        c["hw"][2],
+        c["hw"][3],
+        1,
+        c["slots"],
+        c["islots"],
+        ref["kv"].view(torch.uint8),  # the op takes an fp8 KV cache as bytes
+        ref["index_cache"],  # (an fp8 index cache as E4M3: uint8 means NVFP4)
+        FRONT_PAGE,
+        None,
+        ref["index_q"],
+        "fp8",
+        q_fp8_out=ref["q"],
+        q_fp8_scale=FRONT_Q_SCALE,
+        write_qkv=False,
+    )
+    return ref
+
+
+def _e4m3_close(got: torch.Tensor, want: torch.Tensor, what: str) -> float:
+    """At most one E4M3 step apart; returns the share of values that differ."""
+    g, w = got.float().flatten(), want.float().flatten()
+    d = (g - w).abs()
+    bad = d > 0.125 * w.abs() + 2.0**-6
+    share = float((got.view(torch.uint8) != want.view(torch.uint8)).float().mean())
+    i = int(d.argmax())
+    msg = (
+        f"{what}: {int(bad.sum())} of {bad.numel()} beyond one step, "
+        f"{share:.4f} differ; worst at {i}: got {float(g[i])} want {float(w[i])}; "
+        f"got[:6] {g[:6].tolist()} want[:6] {w[:6].tolist()}"
+    )
+    assert not bool(bad.any()) and share <= FRONT_MAX_DIFF, msg
+    return share
+
+
+def _front_check(c: dict, out: dict) -> dict:
+    torch.accelerator.synchronize()
+    want_mid = _boundary_ref(c)
+    assert torch.equal(
+        out["out_residual"].view(torch.int16), want_mid.view(torch.int16)
+    ), "boundary (rank-order all-reduce + residual) differs"
+    ref = _front_ref(c, out["out_residual"])
+    blk, off = c["slots"] // FRONT_PAGE, c["slots"] % FRONT_PAGE
+    iblk, ioff = c["islots"] // FRONT_PAGE, c["islots"] % FRONT_PAGE
+    return {
+        "q": _e4m3_close(out["q"], ref["q"], "q"),
+        "k": _e4m3_close(
+            out["kv"][blk, 0, off, :128], ref["kv"][blk, 0, off, :128], "k"
+        ),
+        "v": _e4m3_close(
+            out["kv"][blk, 0, off, 128:], ref["kv"][blk, 0, off, 128:], "v"
+        ),
+        "index_q": _e4m3_close(out["index_q"], ref["index_q"], "index_q"),
+        "index_k": _e4m3_close(
+            out["index_cache"][iblk, ioff], ref["index_cache"][iblk, ioff], "index_k"
+        ),
+    }
+
+
+class _LocalExchange:
+    """One GPU standing in for `world` ranks: the front pushes only to its own
+    exchange (one destination) and the test writes the other ranks' partials
+    into their slots, as their pushes would land."""
+
+    def __init__(self, world: int, maxt: int = 8):
+        from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import (
+            _comm,
+            _exchange,
+        )
+
+        self.world, self.maxt = world, maxt
+        words = _exchange.exchange_words(world, maxt)
+        self.exch = torch.full(
+            (words,), _exchange.K_EMPTY, dtype=torch.int32, device="cuda"
+        )
+        flags = torch.zeros(maxt * _exchange.CLUSTER, dtype=torch.int32, device="cuda")
+        buf = _comm.PeerBuffer(
+            "tp8.front",
+            words * 4,
+            0,
+            world,
+            self.exch.view(torch.uint8),
+            (self.exch.data_ptr(),) + (0,) * (world - 1),
+        )
+        self.ws = _exchange.PushWorkspace(maxt, buf, flags)
+
+    def parities(self) -> list[int]:
+        """Each row's current exchange parity (the consumer flips a row's flags
+        after every call that has that row)."""
+        from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import (
+            _exchange,
+        )
+
+        return [int(f) & 1 for f in self.ws.flags[:: _exchange.CLUSTER].tolist()]
+
+    def write(self, x: torch.Tensor, rank: int, parities: list[int]) -> None:
+        """Rank `rank`'s BF16 partial rows as its push stores them (BF16 pairs,
+        -0 halves as +0), each row at its parity."""
+        b = x.view(torch.int16).to(torch.int64) & 0xFFFF
+        b = torch.where(b == 0x8000, 0, b)
+        w = b[:, 0::2] | (b[:, 1::2] << 16)
+        w = ((w + 2**31) % 2**32 - 2**31).to(torch.int32)
+        half = self.maxt * self.world * 3072
+        for t in range(x.shape[0]):
+            off = parities[t] * half + (t * self.world + rank) * 3072
+            self.exch[off : off + 3072] = w[t]
+
+
+def _front_stage(geom: RankGeometry, ex: "_LocalExchange", prepushed: bool):
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.front import (
+        QkvFrontStage,
+    )
+
+    return QkvFrontStage(
+        transport=None,
+        nq=geom.num_heads,
+        nkv=geom.num_kv_heads,
+        niq=geom.num_idx_heads,
+        rot=FRONT_ROT,
+        block_size=FRONT_PAGE,
+        prepushed=prepushed,
+        max_rows=8,  # bucket 8 (TP8 holds no other)
+        eps=FRONT_EPS,
+        head_eps=FRONT_EPS,
+        q_scale=FRONT_Q_SCALE,
+        with_step_meta=False,
+        workspace=ex.ws,
+        ndst=1,
+    )
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["landed", "late"])
+@pytest.mark.parametrize("prepushed", [False, True], ids=["x", "prepushed"])
+@pytest.mark.parametrize("tp", [8, 4])
+def test_front_fake_world(tp, prepushed, late):
+    """The kernel front at TP8's geometry and world (TP4 as the control) on one
+    GPU, three calls (both exchange parities): the boundary bit for bit, the
+    heads against the stock epilogue op. `late`: the other ranks' partials
+    land while the front polls (TP8 polls 4 ranks per round trip)."""
+    geom = RankGeometry.for_tp(tp)
+    ex = _LocalExchange(world=tp)
+    stage = _front_stage(geom, ex, prepushed)
+    assert stage.grid == geom.qkv_heads * 4 and stage.max_rows == 8
+    for step, rows in enumerate((8, 1, 5)):
+        c = _front_case(geom, rows, tp, seed=1000 * tp + 10 * step + rows)
+        out = _front_buffers(c)
+        parity = ex.parities()
+        peers = range(0 if prepushed else 1, tp)
+
+        def land(c=c, parity=parity, peers=peers):
+            for r in peers:
+                ex.write(c["partials"][r], r, parity)
+
+        if late:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                torch.cuda._sleep(20_000_000)
+                land()
+        else:
+            land()
+        _front_call(stage, c, out, None if prepushed else c["partials"][0])
+        shares = _front_check(c, out)
+        now = ex.parities()
+        assert all(now[t] != parity[t] for t in range(rows))
+        assert now[rows:] == parity[rows:]
+        print(f"tp{tp} rows {rows}: differing E4M3 shares {shares}")
+
+
+def test_front_tp8_rows_capped():
+    """TP8's 12 head clusters hold bucket 8; a bucket-16 build is refused."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.front import (
+        QkvFrontStage,
+    )
+
+    ex = _LocalExchange(world=8, maxt=16)
+    with pytest.raises(ValueError, match="clusters"):
+        QkvFrontStage(
+            transport=None,
+            nq=8,
+            nkv=1,
+            niq=1,
+            rot=FRONT_ROT,
+            block_size=FRONT_PAGE,
+            max_rows=16,
+            with_step_meta=False,
+            workspace=ex.ws,
+            ndst=1,
+        )
+
+
+# ======================================================================================
 # 8 ranks: the peer transport and the peer logits
 # ======================================================================================
 
@@ -468,3 +804,63 @@ def test_peer_logits_fallback_world8(tp8, monkeypatch):
     h = torch.zeros(8, 256, dtype=torch.bfloat16, device="cuda")
     assert peer(h) is None
     tp8.barrier()
+
+
+@pytest.mark.parametrize("multicast", [False, True], ids=["unicast", "multicast"])
+def test_front_world8(tp8, multicast):
+    """The kernel front on 8 ranks (two trays: symmetric memory), each pushing
+    its own partial: every rank's boundary is the rank-order sum, bit for
+    bit and the same on every rank; the heads match the stock epilogue op.
+    Unicast is the default push at TP8; multicast is the opt-in mode."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import (
+        _comm,
+        _exchange,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.front import (
+        QkvFrontStage,
+    )
+
+    rank = tp8.rank_in_group
+    t = _comm.make_transport(
+        "auto",
+        group=tp8.device_group,
+        cpu_group=tp8.cpu_group,
+        rank=rank,
+        world=WORLD,
+        capacity=4 * _exchange.exchange_words(WORLD, 8) + 4096,
+    )
+    if multicast and not t.multicast_ptr:
+        t.close()
+        pytest.skip(f"the {t.kind} transport has no multicast address")
+    assert _exchange.multicast_policy(WORLD, 8, True, opted_in=False) is False
+    ws = _exchange.push_workspace(t, 8, "front", multicast=multicast)
+    assert ws.ndst == (1 if multicast else WORLD)
+    geom = RankGeometry.for_tp(WORLD)
+    stage = QkvFrontStage(
+        transport=t,
+        nq=geom.num_heads,
+        nkv=geom.num_kv_heads,
+        niq=geom.num_idx_heads,
+        rot=FRONT_ROT,
+        block_size=FRONT_PAGE,
+        prepushed=False,
+        max_rows=8,
+        eps=FRONT_EPS,
+        head_eps=FRONT_EPS,
+        q_scale=FRONT_Q_SCALE,
+        with_step_meta=False,
+        workspace=ws,
+    )
+    for step, rows in enumerate((8, 1, 5, 8)):
+        c = _front_case(geom, rows, WORLD, seed=7000 + 10 * step + rows)
+        out = _front_buffers(c)
+        _front_call(stage, c, out, c["partials"][rank])
+        shares = _front_check(c, out)
+        mids = [torch.empty_like(out["out_residual"]) for _ in range(WORLD)]
+        torch.distributed.all_gather(mids, out["out_residual"], group=tp8.device_group)
+        assert all(torch.equal(m, mids[0]) for m in mids)
+        if rank == 0:
+            mode = "multicast" if multicast else "unicast"
+            print(f"world8 {mode} rows {rows}: {shares}")
+    torch.accelerator.synchronize()
+    t.barrier()

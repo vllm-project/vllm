@@ -593,6 +593,33 @@ def poll_empty(addr, w0, w1, w2, w3, pred, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def poll_empty_n(addrs, firsts, pred, *, loc=None, ip=None):
+    """Re-poll n <= 4 16-byte exchange items concurrently (first loads `firsts`, one 4-word list per item, at
+    `addrs`) while pred and any of their words is EMPTY: every round re-issues the load of every still-empty
+    item before checking any (one L2 round trip per round, not one per item); traps after SPIN_CAP rounds."""
+    n = len(addrs)
+    assert 1 <= n <= 4 and len(firsts) == n
+    o = 4 * n  # outputs $0 .. $(4n - 1); then n addresses, 4n first words, pred
+    pa = o + n + 4 * n
+    text = "{\n\t.reg .pred p, q, a;\n\t.reg .b64 sp;\n\t"
+    text += "".join(f"mov.b32 ${i}, ${o + n + i};\n\t" for i in range(o))
+    text += f"setp.ne.b32 a, ${pa}, 0;\n\t@!a bra PND;\n\tmov.b64 sp, 0;\n\tPNL:\n\tsetp.ne.b32 q, ${pa}, ${pa};\n\t"
+    for r in range(n):
+        w = [f"${4 * r + j}" for j in range(4)]
+        text += (
+            f"setp.eq.b32 p, {w[0]}, 0x80000000;\n\tsetp.eq.or.b32 p, {w[1]}, 0x80000000, p;\n\t"
+            f"setp.eq.or.b32 p, {w[2]}, 0x80000000, p;\n\tsetp.eq.or.b32 p, {w[3]}, 0x80000000, p;\n\t"
+            f"@p ld.volatile.global.v4.s32 {{{w[0]}, {w[1]}, {w[2]}, {w[3]}}}, [${o + r}];\n\tor.pred q, q, p;\n\t"
+        )
+    text += "@!q bra PND;\n\tadd.s64 sp, sp, 1;\n\tsetp.gt.s64 p, sp, 2147483648;\n\t@p trap;\n\tbra PNL;\n\tPND:\n\t}"
+    cons = ",".join(["=r"] * o + ["l"] * n + ["r"] * (4 * n) + ["r"])
+    args = [I64(a) for a in addrs] + [I32(w) for f in firsts for w in f] + [I32(pred)]
+    out = _asm(_struct(o), args, text, cons, loc=loc, ip=ip)
+    v = _outs(out, o, I32, loc, ip)
+    return [v[4 * r : 4 * r + 4] for r in range(n)]
+
+
+@dsl_user_op
 def cluster_ctarank(*, loc=None, ip=None):
     return I32(
         _asm(
@@ -1578,9 +1605,23 @@ def _boundary(
     E = I32(EMPTY)
     first = [ldv_v4_pred(p0 + I64(r * (H // 2) * 4), act) for r in range(WORLD)]
     s = [F32(0.0)] * 8
+    landed = None
+    if WORLD > 4:
+        # TP8 (two trays): poll the ranks concurrently, four per round trip (the serial per-rank poll below waits
+        # one L2 round trip per rank once the pushes land: +4..5 us per layer at 8 ranks). The TP4 build keeps
+        # the serial poll (its PTX is unchanged).
+        landed = []
+        for g in range(0, WORLD, 4):
+            gr = range(g, min(g + 4, WORLD))
+            landed += poll_empty_n(
+                [p0 + I64(r * (H // 2) * 4) for r in gr], [first[r] for r in gr], act
+            )
     for r in range(WORLD):
         a = p0 + I64(r * (H // 2) * 4)
-        ww = poll_empty(a, first[r][0], first[r][1], first[r][2], first[r][3], act)
+        if landed is None:
+            ww = poll_empty(a, first[r][0], first[r][1], first[r][2], first[r][3], act)
+        else:
+            ww = landed[r]
         stg_v4(a, E, E, E, E, act)
         for q in range(4):
             if r == 0:

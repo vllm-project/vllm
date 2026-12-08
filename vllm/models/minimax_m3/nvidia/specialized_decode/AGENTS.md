@@ -265,13 +265,18 @@ wide variants stay TP4-only. The kernel front holds 8 rows at TP8 (one boundary
 row per head cluster: 12 clusters, so bucket 8 only).
 
 The peer transport spans the trays over torch symmetric memory (fabric
-handles: the container needs the IMEX channel). The peer logits
+handles: the container needs the IMEX channel). The exchanges push unicast
+(one store per rank) at TP8 unless
+`VLLM_MINIMAX_M3_SPECIALIZED_DECODE_MULTICAST=1` is set on every rank (one
+NVLS multicast store per chunk), which is validated separately. The kernel
+front polls the 8 ranks' partials four at a time (the TP4 build keeps its
+serial poll). The peer logits
 (`peer_logits.py`) agree over the TP group at warm-up and keep the NCCL gather
 on every rank if their setup fails anywhere.
 
 | stage | TP8 |
 | --- | --- |
-| front | stock |
+| front | kernel, 1..8 rows (bucket 8; 9..64 rows stock), unicast push |
 | index_score, page_topk, sparse_decode | kernel, 1..64 rows (per rank the same KV and index head as at TP4; the sparse decode's 8-head build) |
 | o_proj + allreduce_norm (pair) | stock |
 | moe | stock |

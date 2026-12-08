@@ -43,7 +43,8 @@ front                 16    the "wide" variant to 64 (the kernel's activation
                             tile and its 20 boundary clusters are sized for 16
                             rows): stock AR + norm, MXFP8 quantize, the GEMV
                             QKV / index projection (rows = MMA N), the stock
-                            q/k norm + RoPE + cache insert op
+                            q/k norm + RoPE + cache insert op. TP8: 8 rows
+                            (12 boundary clusters: bucket 8 only), stock above
 index_score           64    (grid = requests; only heads x qlen <= 32 binds)
 page_topk             64    (grid = rows x heads)
 sparse_decode         64    (grid = rows x heads clusters; beyond one wave of
@@ -134,7 +135,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "qkv-front-mxfp8-smem-a",
             "front:QkvFrontStage",
             BLACKWELL,
-            (4,),
+            (4, 8),
             FRONT_MAX_ROWS,
             "CuTe DSL",
             ("fp8_e4m3",),
