@@ -101,6 +101,8 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import (
     MemoryProfilingResult,
     MemorySnapshot,
+    PeakTracker,
+    active_peak_tracker,
     format_gib,
     memory_profiling,
 )
@@ -888,7 +890,9 @@ class Worker(WorkerBase):
     ) -> dict[tuple[int, int], KVConnectorHandshakeMetadata] | None:
         """Get KV connector metadata from this worker if available.
 
-        Returned dict is keyed by `(pp_rank, tp_rank)`.
+        Returned dict is keyed by `(pp_rank, tp_rank)`. Under PCP without DCP,
+        the other PCP ranks hold copies of PCP rank 0's KV cache, so only PCP
+        rank 0 reports.
         """
         if not has_kv_transfer_group():
             return None
@@ -902,13 +906,12 @@ class Worker(WorkerBase):
         pp_rank = get_pp_group().rank_in_group
         tp_rank = get_tp_group().rank_in_group
         parallel_config = self.vllm_config.parallel_config
-        if (
-            parallel_config.prefill_context_parallel_size > 1
-            and parallel_config.decode_context_parallel_size > 1
-        ):
-            tp_rank += (
-                get_pcp_group().rank_in_group * parallel_config.tensor_parallel_size
-            )
+        if parallel_config.prefill_context_parallel_size > 1:
+            pcp_rank = get_pcp_group().rank_in_group
+            if parallel_config.decode_context_parallel_size > 1:
+                tp_rank += pcp_rank * parallel_config.tensor_parallel_size
+            elif pcp_rank > 0:
+                return None
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
@@ -1055,8 +1058,9 @@ class Worker(WorkerBase):
             # Track the transient peak of the warmup steps themselves; they
             # reach shapes (spec-decode drafts, encoder batches) profiling
             # does not, and `measure_kv_cache_blocks` keeps that peak free.
-            # One-off autotuning is excluded by kernel_warmup.
-            torch.accelerator.reset_peak_memory_stats(self.device)
+            # One-off autotuning is excluded by kernel_warmup, and a compile
+            # by the tracker.
+            peak_tracker_token = active_peak_tracker.set(PeakTracker(self.device))
         warmup_sizes: list[int] = []
 
         if (
@@ -1115,15 +1119,13 @@ class Worker(WorkerBase):
             # nearly all the memory warmup may commit: release them, so the
             # sizing steps run beside only the blocks they address.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            # Null stale ids past each row's last block, which the shrink unmapped:
-            # some kernels load whole KV tiles (e.g. AITER on gfx950, ROCm/aiter#8033).
-            self.model_runner.block_tables.clear_input_block_tables()
             run_kv_cache_sizing_warmup(
                 self.model_runner, self.execute_model, self.sample_tokens
             )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
+            active_peak_tracker.reset(peak_tracker_token)
             if not self.model_config.enforce_eager:
                 # Warmup's blocks hold garbage and capture addresses only the
                 # null block: release them so the graphs fit (encoder graphs
