@@ -22,6 +22,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import supports_any_eagle
+from vllm.model_executor.utils import SKIPPING_WEIGHT_INIT
 from vllm.multimodal import NestedTensors
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -923,7 +924,11 @@ def no_init_weights(
             return submodule
 
         with register_module_module_registration_hook(hook), torch.device("meta"):
-            yield
+            token = SKIPPING_WEIGHT_INIT.set(True)
+            try:
+                yield
+            finally:
+                SKIPPING_WEIGHT_INIT.reset(token)
     else:
 
         def hook(module_: nn.Module, name: str, submodule: nn.Module):
