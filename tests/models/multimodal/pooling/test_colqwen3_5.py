@@ -7,7 +7,6 @@ ColBERT-style late interaction scoring (MaxSim). It produces per-token
 embeddings for both text and image inputs.
 """
 
-from contextlib import ExitStack
 from types import SimpleNamespace
 
 import numpy as np
@@ -353,63 +352,16 @@ def test_omnievie_vision_matches_reference_in_mixed_batches(dist_init, dtype) ->
     sizes = grids.prod(-1).tolist()
     pixels = torch.randn(sum(sizes), 3 * 2 * 2 * 2, device=device, dtype=dtype)
     chunks = pixels.split(sizes)
-    stages = (
-        "patch_embed.proj",
-        "blocks.0.norm1",
-        "blocks.0.attn.qkv",
-        "blocks.0.attn.proj",
-        "blocks.0.norm2",
-        "blocks.0.mlp.linear_fc1",
-        *(f"blocks.{index}.mlp.linear_fc2" for index in range(config.depth)),
-        "merger",
-    )
-    input_stages = (
-        ("blocks.0.norm1", "blocks.0.norm1_input"),
-        ("blocks.0.attn.proj", "blocks.0.sdpa_output"),
-        ("blocks.0.norm2", "blocks.0.norm2_input"),
-        ("blocks.0.mlp.linear_fc2", "blocks.0.mlp.linear_fc2_input"),
-    )
-
-    def trace_vision(model, chunk, grid):
-        activations: dict[str, torch.Tensor] = {}
-
-        def capture(name, output) -> None:
-            if isinstance(output, tuple):
-                output = output[0]
-            activations[name] = output.flatten().float()
-
-        with ExitStack() as stack:
-            for name in stages:
-                handle = model.get_submodule(name).register_forward_hook(
-                    lambda _module, _args, output, name=name: capture(name, output)
-                )
-                stack.callback(handle.remove)
-            for name, stage in input_stages:
-                handle = model.get_submodule(name).register_forward_pre_hook(
-                    lambda _module, args, stage=stage: capture(stage, args[0])
-                )
-                stack.callback(handle.remove)
-            output = model(chunk, grid)
-        return output, activations
 
     expected_outputs = []
     single_outputs = []
     for chunk, grid in zip(chunks, grids, strict=True):
-        output, hf_trace = trace_vision(reference, chunk, grid[None].to(device))
-        single, vllm_trace = trace_vision(encoder, chunk, grid[None])
-        expected_outputs.append(output.pooler_output)
-        single_outputs.append(single)
-        for stage, activation in hf_trace.items():
-            error = (vllm_trace[stage] - activation).abs()
-            print(
-                f"OmniEVIE {dtype} grid={grid.tolist()} {stage}: "
-                f"max_abs={error.max().item():.3e} mean_abs={error.mean().item():.3e}"
-            )
+        expected_outputs.append(reference(chunk, grid[None].to(device)).pooler_output)
+        single_outputs.append(encoder(chunk, grid[None]))
 
     actual = encoder(pixels, grids)
     expected = torch.cat(expected_outputs)
     singles = torch.cat(single_outputs)
-    print(f"OmniEVIE {dtype} mixed_vs_single_equal={torch.equal(actual, singles)}")
     tolerance = 1e-6 if dtype == torch.float32 else 0.0
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
     torch.testing.assert_close(actual, singles, atol=0, rtol=0)
