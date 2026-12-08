@@ -70,11 +70,11 @@ logger = init_logger(__name__)
 _LAZY_RETRY_INITIAL_S = 0.1
 _LAZY_RETRY_MAX_S = 5.0
 _LAZY_RECHECK_S = 1.0
-# A background recheck without an answer by then is abandoned.
 _LAZY_RECHECK_TIMEOUT_S = 2.0
+# At most one warning per this many seconds for failed rechecks.
 _LAZY_RECHECK_WARNING_INTERVAL_S = 60.0
-# Keys per background recheck lookup; a request lookup queued behind it
-# waits for one such chunk at most.
+# Keys per background recheck lookup, so a request lookup queued behind it
+# waits for one chunk at most.
 _LAZY_RECHECK_CHUNK_KEYS = 2048
 
 
@@ -187,14 +187,11 @@ _LazyCandidate = tuple[KVCacheBlock, str, int, bytes]
 
 @dataclass(frozen=True, slots=True)
 class _LazyRecheck:
-    """Confirmed lazy keys a background thread is looking up again."""
+    """Confirmed lazy keys, with their confirmations, being looked up again."""
 
-    # Each key with the confirmation it was submitted with. A miss revokes
-    # only that confirmation object, not a newer one with equal contents.
     identities: tuple[tuple[str, tuple[int, bytes]], ...]
     future: Future[list[bool | None]]
     submitted: float
-    # Set when nobody will apply the answer; the lookup stops between chunks.
     stop: threading.Event
 
 
@@ -434,19 +431,15 @@ class UMBPStoreConnectorScheduler:
                 dcp_size,
             )
         )
-        # The periodic recheck looks up every confirmed key in the window
-        # again on a background thread, so it does not stall the step;
-        # unconfirmed keys are still looked up on the scheduler thread.
+        # The periodic recheck of confirmed keys runs on this thread.
         self._lazy_recheck_executor = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="umbp-lazy-recheck")
             if self.lazy_offload
             else None
         )
         self._lazy_recheck: _LazyRecheck | None = None
-        # An abandoned recheck that may still occupy the recheck thread; the
-        # next one waits for it instead of queueing behind it.
+        # An overdue recheck still on the thread; none is queued behind it.
         self._lazy_recheck_abandoned: _LazyRecheck | None = None
-        # Background failures back off only the background recheck.
         self._lazy_recheck_failures = 0
         self._lazy_recheck_retry_at = 0.0
         self._lazy_recheck_warned_at = float("-inf")
@@ -983,8 +976,6 @@ class UMBPStoreConnectorScheduler:
                 self._lazy_scan_pending = True
             now = time.monotonic()
             if self._lazy_recheck is not None:
-                # Ahead of the backoffs below, so an answer that keeps an idle
-                # engine stepping is taken on its next step.
                 self._poll_lazy_recheck(now)
             if now >= self._lazy_retry_at and now >= self._lazy_store_retry_at:
                 lazy_plans, lazy_window, lookup_succeeded = (
@@ -1050,9 +1041,9 @@ class UMBPStoreConnectorScheduler:
         if not self._lazy_scan_pending and not recheck:
             return [], (), True
         self._lazy_scan_pending = False
-        # Confirmed keys a recheck leaves to the background thread: key, its
-        # confirmation, block hash and group.
-        rechecked: list[tuple[str, tuple[int, bytes], bytes, int]] = []
+        # Key, confirmation and group of each confirmed key the recheck leaves
+        # to the background thread.
+        rechecked: list[tuple[str, tuple[int, bytes], int]] = []
         candidates: list[_LazyCandidate] = []
         seen_keys: set[str] = set()
         observed_keys: set[str] = set()
@@ -1086,7 +1077,7 @@ class UMBPStoreConnectorScheduler:
             seen_keys.add(key)
             if confirmed:
                 assert identity is not None
-                rechecked.append((key, identity, block_hash, group_id))
+                rechecked.append((key, identity, group_id))
             else:
                 candidates.append((block, key, group_id, block_hash))
 
@@ -1194,9 +1185,8 @@ class UMBPStoreConnectorScheduler:
             return [], (), False
         plans, ok = self._lazy_plans_for_hits(candidates, hits)
         if ok:
-            # After this lookup: a pool that answers lookups one at a time
-            # must not take a recheck chunk ahead of it. After a failed one
-            # the keys stay confirmed until the next recheck.
+            # After this lookup, so a pool that answers one lookup at a time
+            # does not take a recheck chunk ahead of it.
             if rechecked:
                 self._submit_lazy_recheck(rechecked, now)
             self._settle_lazy_blocks(walked)
@@ -1208,15 +1198,11 @@ class UMBPStoreConnectorScheduler:
 
     def _submit_lazy_recheck(
         self,
-        rechecked: Sequence[tuple[str, tuple[int, bytes], bytes, int]],
+        rechecked: Sequence[tuple[str, tuple[int, bytes], int]],
         now: float,
     ) -> None:
-        """Look up confirmed keys again on the background thread.
-
-        Nothing is pinned: a key the pool lost is only unconfirmed when the
-        answer arrives, and stored by a later scan if its block is still free.
-        A deferred recheck leaves the keys confirmed until the next one.
-        """
+        """Look up confirmed keys again on the background thread, pinning
+        nothing; a deferred recheck leaves them confirmed."""
         abandoned = self._lazy_recheck_abandoned
         if abandoned is not None and abandoned.future.done():
             self._lazy_recheck_abandoned = abandoned = None
@@ -1225,12 +1211,6 @@ class UMBPStoreConnectorScheduler:
             or abandoned is not None
             or now < self._lazy_recheck_retry_at
         ):
-            # One thread looks up every recheck, so none queues behind one
-            # still running; after a failure the next waits for its backoff.
-            logger.debug(
-                "UMBP lazy recheck deferred; %d confirmed keys stay confirmed",
-                len(rechecked),
-            )
             return
         assert self._lazy_recheck_executor is not None
         assert self.runtime is not None and self.codec is not None
@@ -1239,11 +1219,11 @@ class UMBPStoreConnectorScheduler:
             self._lookup_lazy_recheck,
             self.runtime,
             self.codec,
-            [(group_id, block_hash) for _, _, block_hash, group_id in rechecked],
+            [(group_id, identity[1]) for _, identity, group_id in rechecked],
             stop,
         )
         self._lazy_recheck = _LazyRecheck(
-            tuple((key, identity) for key, identity, _, _ in rechecked),
+            tuple((key, identity) for key, identity, _ in rechecked),
             future,
             now,
             stop,
@@ -1254,21 +1234,17 @@ class UMBPStoreConnectorScheduler:
         runtime: UMBPSchedulerHandle,
         codec: BlockIdentityCodec,
         objects: Sequence[tuple[int, bytes]],
-        stop: threading.Event | None = None,
+        stop: threading.Event,
     ) -> list[bool | None]:
         """Whether the pool holds every rank key of each `(group, hash)`.
 
-        Runs on the recheck thread and reads no scheduler state. Lookups go in
-        chunks of about `_LAZY_RECHECK_CHUNK_KEYS` keys, never splitting an
-        object, so a request lookup queued behind them waits for one chunk at
-        most. `None` marks an object the pool did not answer for. Once `stop`
-        is set no further chunk is looked up, and the result is partial.
+        Runs on the recheck thread in chunks that never split an object, and
+        stops between chunks once `stop` is set. `None` marks an object the
+        pool did not answer for.
         """
         held: list[bool | None] = []
         index = 0
-        while index < len(objects):
-            if stop is not None and stop.is_set():
-                break
+        while index < len(objects) and not stop.is_set():
             keys: list[str] = []
             widths: list[int] = []
             while index < len(objects) and len(keys) < _LAZY_RECHECK_CHUNK_KEYS:
@@ -1290,21 +1266,15 @@ class UMBPStoreConnectorScheduler:
     def _poll_lazy_recheck(self, now: float) -> None:
         """Apply a finished background recheck, or abandon an overdue one.
 
-        A recheck that raises, has no answer for some object, or has none
-        within `_LAZY_RECHECK_TIMEOUT_S` keeps every confirmation and only
-        delays the next background recheck; scans of unconfirmed keys and
-        their lookup go on. An abandoned recheck stops after its current
-        chunk, and its answer is dropped even if one arrives later.
+        A failed or overdue recheck keeps every confirmation and backs off
+        only the next recheck.
         """
         recheck = self._lazy_recheck
         assert recheck is not None
         if not recheck.future.done():
-            if now - recheck.submitted < _LAZY_RECHECK_TIMEOUT_S:
-                return
-            self._drop_lazy_recheck()
-            self._fail_lazy_recheck(
-                now, f"got no answer in {now - recheck.submitted:.1f} s"
-            )
+            if now - recheck.submitted >= _LAZY_RECHECK_TIMEOUT_S:
+                self._drop_lazy_recheck()
+                self._fail_lazy_recheck(now, "timed out")
             return
         self._lazy_recheck = None
         try:
@@ -1312,37 +1282,23 @@ class UMBPStoreConnectorScheduler:
         except Exception as exc:
             self._fail_lazy_recheck(now, f"failed: {exc}")
             return
-        if len(held) != len(recheck.identities) or any(hit is None for hit in held):
-            self._fail_lazy_recheck(
-                now,
-                f"unavailable ({len(held)} results for "
-                f"{len(recheck.identities)} objects)",
-            )
+        if any(hit is None for hit in held):
+            self._fail_lazy_recheck(now, "unavailable")
             return
         self._lazy_recheck_failures = 0
         self._lazy_recheck_retry_at = 0.0
-        confirmed = self._lazy_confirmed
-        missing = 0
+        missing = False
         for (key, identity), hit in zip(recheck.identities, held, strict=True):
-            # A key confirmed again since, even on the same block and hash,
-            # is left alone.
-            if not hit and confirmed.get(key) is identity:
-                del confirmed[key]
-                missing += 1
-        logger.debug(
-            "UMBP lazy recheck keys=%d missing=%d wait=%.3fs",
-            len(held),
-            missing,
-            now - recheck.submitted,
-        )
+            # A key confirmed again since then is left alone.
+            if not hit and self._lazy_confirmed.get(key) is identity:
+                del self._lazy_confirmed[key]
+                missing = True
         if missing:
             # A settled block may hold an unconfirmed key in its prefix chain.
-            # The next scan walks the window again, but looks up only those.
             self._lazy_settled.clear()
             self._lazy_scan_pending = True
 
     def _fail_lazy_recheck(self, now: float, reason: str) -> None:
-        """Keep every confirmation; back off only the background recheck."""
         self._lazy_recheck_retry_at = now + self._lazy_backoff(
             self._lazy_recheck_failures
         )
@@ -1351,7 +1307,7 @@ class UMBPStoreConnectorScheduler:
         if now - self._lazy_recheck_warned_at >= _LAZY_RECHECK_WARNING_INTERVAL_S:
             self._lazy_recheck_warned_at = now
             log = logger.warning
-        log("UMBP lazy residency recheck %s; confirmed keys are kept", reason)
+        log("UMBP lazy residency recheck %s", reason)
 
     def _drop_lazy_recheck(self) -> None:
         """Stop the running recheck after its current chunk; apply nothing."""
@@ -1361,7 +1317,6 @@ class UMBPStoreConnectorScheduler:
         self._lazy_recheck = None
         recheck.stop.set()
         if not recheck.future.cancel():
-            # Still looking up: the next recheck waits for it.
             self._lazy_recheck_abandoned = recheck
 
     def _settle_lazy_blocks(self, walked: Sequence[KVCacheBlock]) -> None:
@@ -2261,8 +2216,7 @@ class UMBPStoreConnectorScheduler:
             or bool(self._store_events)
             or self._event_lookup is not None
             or bool(self._pending_event_objects)
-            # A step applies a background recheck's answer. One past its
-            # timeout must not keep an idle engine stepping.
+            # A step applies a recheck's answer; an overdue one is not waited on.
             or (
                 (recheck := self._lazy_recheck) is not None
                 and (
@@ -2302,12 +2256,10 @@ class UMBPStoreConnectorScheduler:
         return cleared
 
     def close(self) -> None:
-        # Waits for one recheck chunk at most.
         self._drop_lazy_recheck()
         self._lookup_executor.shutdown(wait=True, cancel_futures=True)
         if self._lazy_recheck_executor is not None:
             self._lazy_recheck_executor.shutdown(wait=True, cancel_futures=True)
-        self._lazy_recheck_abandoned = None
         self._pending_lookups.clear()
         if self.runtime is not None:
             self.runtime.close()
