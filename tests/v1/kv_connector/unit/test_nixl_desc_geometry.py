@@ -3495,3 +3495,47 @@ def test_pull_from_pp_stages_rejects_a_layer_no_stage_holds():
         decode.add_remote_agent(
             _pp_stage_metadata(stages[1], 1), remote_pp_rank=1, remote_pp_size=2
         )
+
+
+@pytest.mark.cpu_test
+def test_short_attention_ranges_preserve_full_and_coalesced_pages():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.attention_tail import (
+        attention_tail_variants,
+    )
+
+    page = 1088 * 16
+    # One ordinary page, one coalesced span and one recurrent-state range.
+    full = [
+        (0, 0, (0, 0, page, 1), (1, 0, page, 1)),
+        (0, 0, (1, 0, 2 * page, 1), (0, 0, 2 * page, 1)),
+        (0, 1, (2, 8, 64, 1), (2, 8, 64, 1)),
+    ]
+    variants, groups = attention_tail_variants(
+        full, {(1, 0, 0): "attention", (0, 1, 0): "coalesced"}, [page] * 3, 1088
+    )
+    assert groups == {0: {0: ["attention"]}}
+    assert list(variants) == [128, 256, 512]
+    for bucket, ranges in variants.items():
+        assert ranges == [
+            (0, 0, (0, 0, bucket * 16, 1), (1, 0, bucket * 16, 1)),
+            *full[1:],
+        ]
+        # Different local/remote pool sizes and strides preserve block IDs.
+        local, starts, _ = bw.NixlBaseConnectorWorker._byte_range_descs(
+            [r[2] for r in full + ranges],
+            [
+                (100000, page, page + 256, 5),
+                (200000, page, 2 * page, 5),
+                (300000, page, page, 5),
+            ],
+            0,
+        )
+        short_id = starts[ranges[0][2]] + 3
+        short = expand_strided_descs(local)[short_id]
+        assert short.tolist() == [100000 + 3 * (page + 256), bucket * 16, 0]
+        assert expand_strided_descs(local)[3].tolist() == [
+            100000 + 3 * (page + 256),
+            page,
+            0,
+        ]
+    assert attention_tail_variants(full, {}, [page] * 3, 1088) == ({}, {})

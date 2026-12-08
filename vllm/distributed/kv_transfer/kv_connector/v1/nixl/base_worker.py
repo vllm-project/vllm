@@ -49,6 +49,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.attention_tail import (
+    attention_tail_variants,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
@@ -195,6 +198,10 @@ class _RemoteStage:
     # Local desc list covering this stage's byte ranges (shared via
     # `_local_desc_lists` when another stage moves the same ranges).
     local_descs: _LocalDescs | None = None
+    tail_desc_starts: dict[int, dict[int, dict[int, tuple[np.ndarray, np.ndarray]]]] = (
+        field(default_factory=dict)
+    )
+    tail_layers: dict[int, dict[int, list[str]]] = field(default_factory=dict)
 
 
 class NixlBaseConnectorWorker:
@@ -421,6 +428,7 @@ class NixlBaseConnectorWorker:
         remote_rank: int,
         local_block_ids: BlockIds,
         remote_block_ids: BlockIds,
+        tail_bucket: int = 0,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Local and remote desc ids moving the block ids, both listed per
         local cache group.
@@ -429,7 +437,11 @@ class NixlBaseConnectorWorker:
         blocks, one desc per block, from the start fixed at handshake: one
         broadcast add per group.
         """
-        starts = stage.desc_starts[remote_rank]
+        starts = (
+            stage.tail_desc_starts[remote_rank][tail_bucket]
+            if tail_bucket
+            else stage.desc_starts[remote_rank]
+        )
         local_ids: list[np.ndarray] = []
         remote_ids: list[np.ndarray] = []
         for group, local_blocks in enumerate(local_block_ids):
@@ -1812,6 +1824,78 @@ class NixlBaseConnectorWorker:
         strided_descs[:, 4] = block_size_ratio
         return strided_descs
 
+    def _attention_tail_layers(
+        self,
+        meta: NixlAgentMetadata,
+        stage: _RemoteStage,
+    ) -> dict[tuple[int, int, int], str]:
+        """Identify whole, token-major attention pages with matching layouts."""
+        assert self.transfer_topo is not None
+        info = self.transfer_topo.get_engine_info(meta.engine_id)
+        if (
+            self._TRANSFER_MODE != "pull"
+            or self.kv_transfer_config.kv_role != "kv_consumer"
+            or self._bidirectional_kv_xfer_enabled
+            or not current_platform.is_cuda()
+            or not self._has_mamba
+            or not self.enforce_compat_hash
+            or self.use_host_buffer
+            or self._mixed_mem_types
+            or self.enable_permute_local_kv
+            or self.enable_heterogeneous_attn_post_process
+            or self.dcp_size != 1
+            or self.pcp_size != 1
+            or self.pp_size != 1
+            or meta.pcp_size != 1
+            or meta.dcp_size != 1
+            or info.remote_tp_size != self.transfer_topo.tp_size
+            or meta.block_size != self.block_size
+            or meta.kv_cache_layout != self.transfer_kv_cache_layout
+            or len(stage.layers) != len(self._layer_specs)
+            or self.block_size <= 128
+        ):
+            return {}
+        layers = {}
+        remote_mem_types = meta.region_mem_types or [self.nixl_memory_type] * len(
+            meta.block_lens
+        )
+        for remote, local, group in stage.pairs:
+            config = self.kv_cache_config.transfer_groups[group]
+            remote_group = self.remote_group_ids[meta.engine_id][group]
+            if (
+                config.manager_cls is not FullAttentionManager
+                or config.block_size != self.block_size
+                or self._physical_blocks_per_group[group] != 1
+                or meta.physical_blocks_per_group[remote_group] != 1
+                or len(self.region_members[local]) != 1
+                or self.region_members[local] != meta.region_members[remote]
+                or self.region_mem_types[local] != "VRAM"
+                or remote_mem_types[remote] != "VRAM"
+            ):
+                continue
+            layer = self.region_members[local][0]
+            spec = self._layer_specs[layer]
+            if (
+                not isinstance(spec, AttentionSpec)
+                or spec.tokens_per_state != 1
+                or spec.cache_role == SparseCacheRole.INDEXER
+                or spec.page_size_bytes != spec.real_page_size_bytes
+            ):
+                continue
+            cache = self.device_kv_caches[layer]
+            if (
+                cache.ndim == 4
+                and cache.shape[2] == self.block_size
+                and cache.stride(3) == 1
+                and cache.stride(1) == cache.shape[3]
+                and cache.stride(2) == cache.shape[1] * cache.shape[3]
+                and cache.stride(2) * cache.element_size() * self.block_size
+                == self.block_len_per_layer[local]
+                == meta.block_lens[remote]
+            ):
+                layers[remote, local, group] = layer
+        return layers
+
     def _prep_descs(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -1883,7 +1967,24 @@ class NixlBaseConnectorWorker:
             # e.g. a replica of KV that other ranks push: nothing to prepare.
             return
 
-        local_ranges = tuple(local_range for _, _, local_range, _ in xfers)
+        # Add shorter ranges to the same prepared lists, keeping the full-page
+        # descriptor IDs available for all other requests.
+        tail_layers = (
+            self._attention_tail_layers(nixl_agent_meta, stage)
+            if self.kv_transfer_config.get_from_extra_config(
+                "trim_attention_tail", False
+            )
+            else {}
+        )
+        variants, tail_groups = attention_tail_variants(
+            xfers, tail_layers, self.block_len_per_layer, self.block_size
+        )
+        if remote_tp_rank in tail_groups:
+            stage.tail_layers[remote_tp_rank] = tail_groups[remote_tp_rank]
+        all_xfers = xfers + [xfer for variant in variants.values() for xfer in variant]
+        local_ranges = tuple(ours for _, _, ours, _ in xfers)
+        if variants:
+            local_ranges = tuple(dict.fromkeys(ours for _, _, ours, _ in all_xfers))
         if local_ranges not in self._local_desc_lists:
             descs, starts, row_regions = self._byte_range_descs(
                 list(local_ranges), local_regions, self.device_id
@@ -1920,27 +2021,30 @@ class NixlBaseConnectorWorker:
                 )
         stage.local_descs = local_descs = self._local_desc_lists[local_ranges]
 
-        rank_xfers = [
-            (group, local_range, remote_range)
-            for rank, group, local_range, remote_range in xfers
-            if rank == remote_tp_rank
-        ]
         descs, remote_starts, _ = self._byte_range_descs(
-            [remote_range for _, _, remote_range in rank_xfers],
+            [theirs for rank, _, _, theirs in all_xfers if rank == remote_tp_rank],
             remote_regions,
             nixl_agent_meta.device_id,
         )
         # Per cache group, the first desc id of each of its ranges on each
         # side, so a request's desc ids are one add away from its block ids.
-        starts_by_group: dict[int, list[tuple[int, int]]] = defaultdict(list)
-        for group, local_range, remote_range in rank_xfers:
-            starts_by_group[group].append(
-                (local_descs.starts[local_range], remote_starts[remote_range])
-            )
-        rank_starts = stage.desc_starts[remote_tp_rank] = {}
-        for group, group_starts in starts_by_group.items():
-            local_ids, remote_ids = np.array(group_starts, dtype=np.int32).T.copy()
-            rank_starts[group] = (local_ids, remote_ids)
+        for bucket, ranges in [(0, xfers), *variants.items()]:
+            starts_by_group: dict[int, list[tuple[int, int]]] = defaultdict(list)
+            for rank, group, ours, theirs in ranges:
+                if rank == remote_tp_rank:
+                    starts_by_group[group].append(
+                        (local_descs.starts[ours], remote_starts[theirs])
+                    )
+            rank_starts = {}
+            for group, group_starts in starts_by_group.items():
+                local_ids, remote_ids = np.array(group_starts, dtype=np.int32).T.copy()
+                rank_starts[group] = (local_ids, remote_ids)
+            if bucket == 0:
+                stage.desc_starts[remote_tp_rank] = rank_starts
+            else:
+                stage.tail_desc_starts.setdefault(remote_tp_rank, {})[bucket] = (
+                    rank_starts
+                )
         paired_mem_types = {remote_mem_types[remote] for remote, _, _ in pairs}
         if len(paired_mem_types) != 1:
             raise NotImplementedError(
@@ -2529,6 +2633,8 @@ class NixlBaseConnectorWorker:
                 continue
 
             self._send_pending_recv_notifs(req_id)
+            for layer, block, tokens in meta.attention_tails_to_zero:
+                self.device_kv_caches[layer][block, :, tokens:].zero_()
             assert meta.remote is not None
             if self.use_host_buffer:
                 self.sync_recved_kv_to_device(req_id, meta)

@@ -299,6 +299,7 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    attention_tails_to_zero: list[tuple[str, int, int]] = field(default_factory=list)
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):

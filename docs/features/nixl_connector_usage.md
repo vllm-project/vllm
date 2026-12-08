@@ -190,6 +190,11 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
 
+- `trim_attention_tail` (via `kv_connector_extra_config`): Opt-in NIXL pull optimization for hybrid attention/recurrent models with large token-major attention pages.
+    - Default: `false`. Enable on the decode instance for bandwidth-constrained deployments.
+    - Short, uncached single-page requests can use prepared 128-, 256-, or 512-token attention ranges. Recurrent state and coalesced multi-layer ranges use their existing lengths. Other layouts, block sizes and parallel configurations fall back to whole-page transfers.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"trim_attention_tail": true}}'`
+
 ## Bidirectional KV Transfer (Multi-turn)
 
 In standard disaggregated prefilling, KV cache flows in one direction: Prefill (P) computes the KV cache and Decode (D) reads from P. For multi-turn conversations this is wasteful — D already holds the KV cache corresponding to the generated tokens from prior turns, yet P must recompute it from scratch on every new turn. Bidirectional KV transfer lets P **pull** existing KV blocks from D via RDMA before computing only the new tokens, significantly reducing Time-To-First-Token (TTFT) for long-prefill such as **multi-turn heavy scenarios**.
