@@ -150,6 +150,23 @@ none for look-ahead tiles a one-tile slice never reads) and bit 524288 of
 `VLLM_KIMI_SD_K2_OPT_BITS` (`layer.OPT_SD_NODRAIN`: no drain behind a
 shared-down task the up stage does not wait on).
 
+Defaults of the conc 1 deployment. With one request a step (`max_num_seqs` 1)
+and 7 speculative tokens (8 rows a request, the one width the kernels then
+run) six switches that are not set take the values of the stack that was
+measured there as a whole (`levers.CONC1_SWITCHES`; one log line a worker,
+`conc 1 stack defaults on: ...`). Any other deployment keeps each switch's own
+default, and a switch that is set is its value everywhere; the value in the
+last column turns that piece off.
+
+| switch | unset, conc 1 | unset, elsewhere | off |
+|---|---|---|---|
+| `VLLM_KIMI_SD_K2_OPT_BITS` | 403274752: the six `layer.K2_OPT_NEW` bits, no-drain (524288), `layer.OPT_LEAN` (134217728), `layer.OPT_WAITS` (268435456) | -1 (the six bits) | -1 or 97280 (the six bits), 0 (none) |
+| `VLLM_KIMI_SD_K1_AR` | 1 | 0 | 0 |
+| `VLLM_KIMI_SD_DSA_IBATCH` | 3 | 0 | 0 |
+| `VLLM_KIMI_SD_RUN` | 3 (KDA runs of up to 3 layers a launch, `runtime/runs.py`) | 0 | 0 |
+| `VLLM_K31_DRAFT_MONO` | 1 | 0 | 0 |
+| `VLLM_K31_DRAFT_MONO_EMBED` | 0 (vLLM's embedding lookup) | 1 | 1 |
+
 ## Drafters
 
 The specialized decode serves the target model's layers. The draft runs vLLM's
@@ -211,7 +228,8 @@ The levers by drafter:
 - `VLLM_K31_BEAT_K2SYNC`, `_EAGERPREP`, `_KDAK1`, `VLLM_K3_INDEXER_SAMPLED_TOPK`
   and the DSA prologue indexer touch only the target.
 
-`VLLM_K31_DRAFT_MONO=1` (default 0): the release draft's decoder layers run as
+`VLLM_K31_DRAFT_MONO=1` (default 0; 1 in the conc 1 deployment, see
+"Enabling"): the release draft's decoder layers run as
 persistent FlyDSL launches (`draft/`), for draft forwards of at most 16 rows
 (two requests' 7-row blocks; wider ones run the stock forward; past 8 rows
 gate_up's normed rows are in LDS a K half at a time). A first launch (layer 0's head from the

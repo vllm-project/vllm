@@ -44,10 +44,11 @@ OFF = "Kimi-K3 specialized decode: KDA run kernel off"
 
 
 def run_limit() -> int:
-    """``VLLM_KIMI_SD_RUN``: the most KDA layers a launch; under 2: no runs."""
-    import vllm.envs as envs
+    """``VLLM_KIMI_SD_RUN``: the most KDA layers a launch; under 2: no runs.
+    Unset: ``levers.switch`` (3 in the measured conc 1 deployment, else 0)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
 
-    n = envs.VLLM_KIMI_SD_RUN
+    n = int(switch("VLLM_KIMI_SD_RUN"))
     return n if n >= 2 else 0
 
 

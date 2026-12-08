@@ -15,7 +15,13 @@ groups), ``mla`` (the bs1 MLA planner, the sparse MLA indptr), ``runner``
 ``tpgather`` (the draft's TP-split fc, the logits all-gather, the Markov
 launches' TP split) and ``ctxkv`` (the draft's context K/V store). The
 Kimi-K3 model state (``model_state``) and the model's own paths read
-``lever_on`` directly."""
+``lever_on`` directly.
+
+The measured conc 1 deployment (``CONC1_SWITCHES``): six switches of the
+kernels and the drafter take the measured stack's value where they are unset;
+any other deployment, and a switch that is set, is as before."""
+
+import os
 
 import vllm.envs as envs
 
@@ -79,7 +85,30 @@ LEVERS = (
     SIDEPREP,
 )
 
+# The conc 1 deployment the whole stack was measured at: one request a step
+# (max_num_seqs 1) of CONC1_ROWS rows (7 speculative tokens), the one width its
+# kernels then run, no wide steps. There an UNSET switch below takes the first
+# value: the stack that was screened, served for an hour and scored as one. In
+# any other deployment an unset switch takes the second value, its default
+# before, so nothing changes there; a switch that is set is its value
+# everywhere (the second value turns a piece off for an A/B).
+CONC1_ROWS = 8
+CONC1_SWITCHES = {
+    # K2's option bits: the six of layer.K2_OPT_NEW + no-drain + bits 27 / 28
+    "VLLM_KIMI_SD_K2_OPT_BITS": ("403274752", "-1"),
+    # K1's AttnRes build options
+    "VLLM_KIMI_SD_K1_AR": ("1", "0"),
+    # the K2 DSA stage's index loads
+    "VLLM_KIMI_SD_DSA_IBATCH": ("3", "0"),
+    # KDA runs of up to 3 layers a launch
+    "VLLM_KIMI_SD_RUN": ("3", "0"),
+    # the DSpark draft monokernels, the embeddings vLLM's
+    "VLLM_K31_DRAFT_MONO": ("1", "0"),
+    "VLLM_K31_DRAFT_MONO_EMBED": ("0", "1"),
+}
+
 _active = False
+_conc1 = False
 _installed = False
 # Set on the functions ``wrap`` installs.
 _MARK = "__sd_lever__"
@@ -94,21 +123,53 @@ def lever_on(name: str) -> bool:
     return _active and bool(getattr(envs, name))
 
 
-def activate(install_patches: bool = True) -> None:
+def conc1_deployment(max_num_seqs: int, rows: int, wide=()) -> bool:
+    """The deployment ``CONC1_SWITCHES``' first values are measured at: one
+    request a step of ``CONC1_ROWS`` rows, no wide steps."""
+    return max_num_seqs == 1 and rows == CONC1_ROWS and not wide
+
+
+def switch(name: str) -> str:
+    """A ``CONC1_SWITCHES`` switch as the environment's string: its value when
+    set; unset, the measured conc 1 stack's in that deployment (under an
+    active gate), else its default before."""
+    value = os.environ.get(name)
+    if value is not None:
+        return value
+    return CONC1_SWITCHES[name][0 if _active and _conc1 else 1]
+
+
+def switch_line() -> str:
+    """What the unset switches take, for the one log line a worker."""
+    unset = [n for n in CONC1_SWITCHES if n not in os.environ]
+    given = [n for n in CONC1_SWITCHES if n in os.environ]
+    state = "on" if _active and _conc1 else "off"
+    line = f"conc 1 stack defaults {state}: "
+    line += " ".join(f"{n}={switch(n)}" for n in unset) or "every switch is set"
+    if given:
+        line += " (set: " + " ".join(f"{n}={switch(n)}" for n in given) + ")"
+    return line
+
+
+def activate(install_patches: bool = True, conc1: bool = False) -> None:
     """Turns the gate on for this process (the patches first: an install that
     raises leaves the gate as it was). ``install_patches``: False for tests that
-    call the levers directly."""
-    global _active
+    call the levers directly. ``conc1``: the deployment is the measured conc 1
+    one (``conc1_deployment``), whose unset ``CONC1_SWITCHES`` take the
+    measured stack's values."""
+    global _active, _conc1
     if install_patches:
         install()
     _active = True
+    _conc1 = conc1
 
 
 def deactivate() -> None:
     """The gate off: a stock model's build. Installed patches stay; off, they
     run stock."""
-    global _active
+    global _active, _conc1
     _active = False
+    _conc1 = False
 
 
 def install() -> None:

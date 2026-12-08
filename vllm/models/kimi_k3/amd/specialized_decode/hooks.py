@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import DecodeConfig
 
 if TYPE_CHECKING:
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
         Step,
     )
     from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+
+logger = init_logger(__name__)
 
 
 class SpecializedDecodeMixin:
@@ -30,13 +34,25 @@ class SpecializedDecodeMixin:
     def init_specialized_decode(self, config: DecodeConfig | None) -> None:
         """``config``: ``specialized_decode_config(vllm_config)``, None for the
         stock decode. The levers' gate (``levers``) follows it: on when set, off
-        when None (a stock model built after a specialized one in-process)."""
+        when None (a stock model built after a specialized one in-process). The
+        measured conc 1 deployment (one request a step, ``levers.CONC1_ROWS``
+        rows) takes that stack's switch defaults (``levers.CONC1_SWITCHES``)."""
         from vllm.models.kimi_k3.amd.specialized_decode import levers
 
         self.specialized_decode_config = config
         self.specialized_decode = None
         if config is not None:
-            levers.activate()
+            levers.activate(
+                conc1=levers.conc1_deployment(
+                    config.max_num_seqs, config.q, config.wide
+                )
+            )
+            logger.info(
+                "Kimi-K3 specialized decode: %s (max_num_seqs %d, %d rows a request)",
+                levers.switch_line(),
+                config.max_num_seqs,
+                config.q,
+            )
         else:
             levers.deactivate()
 

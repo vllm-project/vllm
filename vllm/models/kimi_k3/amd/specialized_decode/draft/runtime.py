@@ -33,11 +33,11 @@ MARKOV_BYTES = 8 << 20
 
 
 def enabled() -> bool:
-    import os
+    """``VLLM_K31_DRAFT_MONO`` under an active gate. Unset: ``levers.switch``
+    (on in the measured conc 1 deployment, else off)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import is_active, switch
 
-    from vllm.models.kimi_k3.amd.specialized_decode.levers import is_active
-
-    return is_active() and os.environ.get(ENV, "0") == "1"
+    return is_active() and switch(ENV) == "1"
 
 
 # the launches cannot sit behind a torch-compiled forward (``unsupported_reason``):
@@ -297,7 +297,10 @@ def embed_table(m):
     (the first launch then takes vLLM's embeddings)."""
     from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
 
-    if os_flag(EMBED_ENV, "1") != "1" or getattr(m, "has_separate_mask_embedding", False):
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
+
+    # (unset: vLLM's embeddings in the measured conc 1 deployment, else the launch's)
+    if switch(EMBED_ENV) != "1" or getattr(m, "has_separate_mask_embedding", False):
         return None
     full = getattr(m.embed_tokens, "_sd_full_weight", None)
     if (

@@ -2014,13 +2014,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # K2's K2Build.opt bits past 512 (layer.K2_OPT_NEW: 1024 LDS padding,
     # 2048 down batch of two, 4096 / 8192 / 16384 / 65536 the 9 .. 16-row
     # options); -1: all of layer.K2_OPT, 0: none, else only the bits given.
-    # A given value may also carry 524288 (layer.OPT_SD_NODRAIN, not in -1).
+    # A given value may also carry 524288 (layer.OPT_SD_NODRAIN), 134217728
+    # (layer.OPT_LEAN) and 268435456 (layer.OPT_WAITS); -1 has none of them.
+    # Unset, the measured conc 1 deployment takes 403274752 (all nine; the
+    # reader is levers.switch, see levers.CONC1_SWITCHES), any other -1.
     "VLLM_KIMI_SD_K2_OPT_BITS": lambda: int(
         os.getenv("VLLM_KIMI_SD_K2_OPT_BITS", "-1"), 0
     ),
     # K1's AttnRes build options (bit-exact): the token roles up to 8 rows, the
     # slice loads issued first, in_proj's last chunks issued inside row group
-    # 0's pass (runtime.layers.k1_ar). 0: the build without them.
+    # 0's pass (runtime.layers.k1_ar). 0: the build without them. Unset: 1
+    # in the measured conc 1 deployment (levers.CONC1_SWITCHES), else 0.
     "VLLM_KIMI_SD_K1_AR": lambda: bool(int(os.getenv("VLLM_KIMI_SD_K1_AR", "0"))),
     # K1's XRDY flags a 64 B line each (runtime.layers.k1_xpad, bit-exact).
     # 0: 8 B slots (8 CTAs' flags a line).
@@ -2029,7 +2033,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # The K2 DSA stage's index loads (DsaAttnBuild.ibatch, bit-exact): 1 a
     # group's top-k entries before its block-table entries, 2 no look-ahead
-    # loads when a slice is one tile; 3 both. 0: the served order.
+    # loads when a slice is one tile; 3 both. 0: the served order. Unset: 3
+    # in the measured conc 1 deployment (levers.CONC1_SWITCHES), else 0.
     "VLLM_KIMI_SD_DSA_IBATCH": lambda: int(os.getenv("VLLM_KIMI_SD_DSA_IBATCH", "0")),
     # The specialized decode's attention launchers (D1a, dsa_attn, dsa_front,
     # M1a / M1b / M1c, the wide KDA launch) through their compiled form;
@@ -2041,6 +2046,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layers as one persistent launch. 0 (or 1): every layer its own K1 and K2
     # launch; N >= 2: runs of up to N KDA layers. A run whose build does not
     # compile, or that the deployment excludes, keeps the separate launches.
+    # Unset: 3 in the measured conc 1 deployment (levers.CONC1_SWITCHES),
+    # else 0.
     "VLLM_KIMI_SD_RUN": lambda: int(os.getenv("VLLM_KIMI_SD_RUN", "0")),
     # RunBuild fields of the served run kernel, "name=int,..." (e.g.
     # "late=2,tail=1"); empty: the build's defaults.

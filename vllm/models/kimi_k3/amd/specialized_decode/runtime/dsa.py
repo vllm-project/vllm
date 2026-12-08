@@ -79,6 +79,7 @@ def dsa_key(runner: MonoRunner, width: int):
     ``num_spec + 1`` rows): its own launch (``split``) or K2's stage (``fused``,
     with the fold; past one request a request a block-table row, ``qlen``)."""
     import vllm.envs as envs
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
 
     stage = fused()
@@ -95,7 +96,7 @@ def dsa_key(runner: MonoRunner, width: int):
         part_fp32=envs.VLLM_KIMI_SD_DSA_PART_FP32,
         qlen=q if fold and width > q else 0,
         # the K2 stage's index loads; its own launch keeps the served order
-        ibatch=envs.VLLM_KIMI_SD_DSA_IBATCH if stage else 0,
+        ibatch=int(switch("VLLM_KIMI_SD_DSA_IBATCH")) if stage else 0,
     )
 
 

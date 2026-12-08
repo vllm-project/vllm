@@ -40,11 +40,13 @@ if TYPE_CHECKING:
 def k2_opt() -> int:
     """``K2Build.opt`` of the served K2s (``VLLM_KIMI_SD_K2_OPT_BITS``): -1 the
     build's default (``layer.K2_OPT``); else that default with only the given
-    ``layer.K2_OPT_NEW`` bits (0: none of them)."""
-    import vllm.envs as envs
+    ``layer.K2_OPT_NEW`` bits (0: none of them); a given value may also carry
+    ``layer.K2_OPT_MORE`` bits, which -1 leaves off. Unset: ``levers.switch``
+    (the measured conc 1 deployment: every bit of both sets; else -1)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
 
-    bits = envs.VLLM_KIMI_SD_K2_OPT_BITS
+    bits = int(switch("VLLM_KIMI_SD_K2_OPT_BITS"), 0)
     if bits < 0:
         return k2.K2_OPT
     sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
@@ -57,10 +59,11 @@ def k1_ar() -> dict:
     """K1's AttnRes build options (``VLLM_KIMI_SD_K1_AR``; bit-exact): the
     token roles up to ``kda.K1_TOK_ROWS`` rows (``ar_tok`` 3), the slice loads
     issued first (``ar_pre``) and in_proj's last chunks issued inside row group
-    0's pass (``g1_early`` 1). Off: the build without them."""
-    import vllm.envs as envs
+    0's pass (``g1_early`` 1). Off: the build without them. Unset:
+    ``levers.switch`` (on in the measured conc 1 deployment, else off)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
 
-    if not envs.VLLM_KIMI_SD_K1_AR:
+    if not int(switch("VLLM_KIMI_SD_K1_AR")):
         return {}
     return dict(ar_tok=3, ar_pre=True, g1_early=1)
 
