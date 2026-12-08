@@ -344,11 +344,13 @@ def test_internal_offsets_preserve_original_encoding(
     )
     prompt = renderer._tokenize_singleton_prompt({"prompt": " É x"}, params)
     assert calls == [False]
-    assert prompt["prompt_token_ids"] == ([1, 3, 4] if truncate == 3 else [1, 3, 4, 2])
-    assert prompt["prompt"] == ("é x" if truncate == 3 else " É x")
-    expected = [(0, 0), (1, 2), (3, 4), (0, 0)][:truncate]
+    kept = [0, 1, 3] if truncate == 3 else [0, 1, 2, 3]
+    assert prompt["prompt_token_ids"] == [[1, 3, 4, 2][i] for i in kept]
+    assert prompt["prompt"] == ("é" if truncate == 3 else " É x")
+    expected = [(0, 0), (1, 2), (3, 4), (0, 0)]
+    expected = [expected[i] for i in kept]
     assert prompt.get("prompt_token_offsets") == (expected if native_offsets else None)
-    assert prompt["prompt_added_token_mask"] == [1, 0, 0, 1][:truncate]
+    assert prompt["prompt_added_token_mask"] == [[1, 0, 0, 1][i] for i in kept]
 
 
 @pytest.mark.parametrize(
