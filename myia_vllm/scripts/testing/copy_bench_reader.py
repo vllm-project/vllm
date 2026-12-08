@@ -20,7 +20,8 @@ display order can be told from one that follows the content.
 
 `--thinking` lets the model reason before it answers; `--max-tokens`, 600 by
 default, is the room it gets for both. An answer the budget cuts short carries
-no JSON and is counted as failed.
+no JSON: it is counted as failed, and its log line carries the `finish_reason`
+and the tokens it spent.
 """
 import argparse
 import json
@@ -100,8 +101,9 @@ def call(base_url, key, model, prompt, temperature, timeout, thinking=False,
                  "Authorization": "Bearer " + key})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
-    message = payload["choices"][0]["message"]
-    return message.get("content") or "", payload.get("usage") or {}
+    choice = payload["choices"][0]
+    return (choice["message"].get("content") or "", choice.get("finish_reason"),
+            payload.get("usage") or {})
 
 
 def main(argv=None):
@@ -124,13 +126,13 @@ def main(argv=None):
     rows = [json.loads(line) for line in open(a.bench, encoding="utf-8") if line.strip()]
     if a.limit:
         rows = rows[:a.limit]
-    done = failed = prompt_tokens = completion_tokens = reasoning_tokens = 0
+    done = failed = prompt_tokens = completion_tokens = reasoning_tokens = cut = 0
     started = time.time()
     with open(a.out, "a", encoding="utf-8") as sink:
         for index, row in enumerate(rows, 1):
             t0 = time.time()
             try:
-                content, usage = call(a.base_url, key, a.model,
+                content, finish, usage = call(a.base_url, key, a.model,
                                       build_prompt(row, a.window, a.reverse),
                                       a.temperature, a.timeout, a.thinking,
                                       a.max_tokens)
@@ -143,8 +145,10 @@ def main(argv=None):
             answer = parse_answer(content, row["id"])
             if answer is None:
                 failed += 1
-                print("%3d/%d %-32s no-json %.0fs" % (index, len(rows), row["id"],
-                                                      time.time() - t0), flush=True)
+                cut += usage.get("completion_tokens") or 0
+                print("%3d/%d %-32s no-json finish=%s tokens=%s %.0fs"
+                      % (index, len(rows), row["id"], finish,
+                         usage.get("completion_tokens"), time.time() - t0), flush=True)
                 continue
             sink.write(json.dumps(answer, ensure_ascii=False) + "\n")
             sink.flush()
@@ -159,7 +163,8 @@ def main(argv=None):
     print("done=%d failed=%d prompt_tokens=%s completion_tokens=%s minutes=%.1f"
           % (done, failed, prompt_tokens or "?", completion_tokens or "?",
              (time.time() - started) / 60.0)
-          + (" reasoning_tokens=%d" % reasoning_tokens if reasoning_tokens else ""))
+          + (" reasoning_tokens=%d" % reasoning_tokens if reasoning_tokens else "")
+          + (" cut_completion_tokens=%d" % cut if cut else ""))
     return 0 if failed == 0 else 1
 
 
