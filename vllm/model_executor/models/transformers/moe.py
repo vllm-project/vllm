@@ -205,10 +205,8 @@ def _fusable_shared_expert(
     return gate.weight.shape[0] == intermediate_size * num_shared_experts
 
 
-def moe_activation_kwargs(
-    experts: nn.Module, config: PreTrainedConfig
-) -> dict[str, Any]:
-    """`FusedMoE` kwargs for the activation of Transformers `experts`: their
+def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str, Any]:
+    """`FusedMoE` kwargs read from Transformers `experts`: the activation of their
     `act_fn`, on the gate if they have one (plus the checkpoint names of a lone
     `up_proj` if not), or a softcapped SwiGLU. The clamp and SwiGLU-OAI
     parameters of an overridden `_apply_gate` are read as Transformers' own
@@ -533,7 +531,7 @@ class MoEMixin(MixtureOfExperts, Base):
                         has_bias=has_bias,
                         is_fused_checkpoint_transposed=is_transposed,
                         routed_experts_cls=TransformersRoutedExperts,
-                        **moe_activation_kwargs(experts, text_config),
+                        **experts_moe_kwargs(experts, text_config),
                     )
                     fuser = MoEBlockFuser.match(
                         moe_block, experts_name, routed_scaling_factor
