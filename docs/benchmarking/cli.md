@@ -197,6 +197,11 @@ P99 ITL (ms):                            8.39
     within the run, so interpret cache metrics in the context of the workload.
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
+    For a vLLM server started with `VLLM_SERVER_DEV_MODE=1`, pass
+    `--reset-prefix-cache` to reset the cache after warmups and immediately
+    before the timed run. The benchmark stops with an actionable error if the
+    reset endpoint returns 404 or the server refuses the reset. Only the prefix
+    cache is reset; the multi-modal and encoder caches are not.
 
 #### Understanding the Latency Metrics
 
