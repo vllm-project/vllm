@@ -494,6 +494,45 @@ fn fake_chat_tokenizer() -> TestTokenizer {
         .with_regular_token("<｜fim▁end｜>", 128802)
 }
 
+async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "chat_template": chat_template
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    Arc::new(
+        vllm_chat::HfChatBackend::from_resolved_model_files(
+            files,
+            "test-model".into(),
+            vllm_chat::LoadModelBackendsOptions {
+                language_model_only: true,
+                ..Default::default()
+            },
+            Arc::new(fake_chat_tokenizer()),
+            &crate::builtin_registry(),
+        )
+        .unwrap(),
+    )
+}
+
+const REASONING_TEMPLATE: &str = concat!(
+    "{{ prompt_prefix | default('') }}",
+    "{{ reasoning_effort | default('unset') }}|",
+    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
+    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};",
+    "{% for call in message.tool_calls %}{{ call.function.name }}({{ call.id }});{% endfor %}",
+    "{% if message.tool_call_id %}{{ message.tool_call_id }};{% endif %}{% endfor %}",
+);
+
 impl FakeChatBackend {
     fn new() -> Self {
         Self::with_model_id("test-model")
@@ -1769,11 +1808,7 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 3] = [
-        "/v1/responses/render",
-        "/v1/chat/completions/derender",
-        "/v1/completions/derender",
-    ];
+    const ROUTES: [&str; 2] = ["/v1/chat/completions/derender", "/v1/completions/derender"];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
         default_stream_output_specs(),
@@ -2071,9 +2106,9 @@ fn add_lora_script(
     }
 }
 
-/// With scale-out enabled, the engine-backed server renders chat, completions
-/// and Messages with its own processors, so the engine's context window bounds
-/// the output budget; with scale-out disabled the routes answer 403.
+/// With scale-out enabled, the engine-backed server renders chat, completions,
+/// Messages and Responses with its own processors, so the engine's context window
+/// bounds the output budget; with scale-out disabled the routes answer 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn scale_out_render_routes_follow_scale_out_gate() {
@@ -2146,11 +2181,32 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "max_tokens");
 
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"request_id": "responses", "input": "hello", "max_output_tokens": 8}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["request_id"], "resp_responses");
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"input": "hello", "max_output_tokens": DEFAULT_MOCK_MAX_MODEL_LEN + 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_output_tokens");
+
     let disabled = build_router_with_gates(state, RouteGates::default());
     for uri in [
         "/v1/chat/completions/render",
         "/v1/completions/render",
         "/v1/messages/render",
+        "/v1/responses/render",
     ] {
         let response = disabled
             .clone()
@@ -7240,14 +7296,16 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
 }
 
-/// Render on the engine-backed server returns tensors even with the shm
-/// processor cache: its handles are only readable by the engine's workers,
-/// and nothing would consume them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn render_chat_bypasses_shm_processor_cache() {
-    use base64::Engine as _;
-
+async fn test_shm_chat_app<F>(
+    script: F,
+) -> (
+    axum::Router,
+    Arc<vllm_chat::multimodal::MmProcessorCache>,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let cache = Arc::new(
         MmProcessorShmCache::create(MmCacheConfig {
             shm_name: MmCacheConfig::unique_shm_name(),
@@ -7267,16 +7325,28 @@ async fn render_chat_bypasses_shm_processor_cache() {
             state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
             state
         },
-        |_, _| boxed_test_future(async {}),
+        script,
     )
     .await;
-    let mut app = build_router_with_gates(
+    let app = build_router_with_gates(
         state,
         RouteGates {
             scale_out: true,
             ..RouteGates::default()
         },
     );
+    (app, cache, engine_task)
+}
+
+/// Render on the engine-backed server returns tensors even with the shm
+/// processor cache: its handles are only readable by the engine's workers,
+/// and nothing would consume them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_bypasses_shm_processor_cache() {
+    use base64::Engine as _;
+
+    let (mut app, cache, engine_task) = test_shm_chat_app(|_, _| boxed_test_future(async {})).await;
 
     let (status, rendered) = post_json(
         &mut app,
@@ -7305,6 +7375,83 @@ async fn render_chat_bypasses_shm_processor_cache() {
         0,
         "render must not put into the shm cache"
     );
+    engine_task.await.expect("mock engine task");
+}
+
+/// With the SHM processor cache enabled, a warm UUID-only `/v1/chat/completions`
+/// request reuses the cached SHM address without fetching/decoding, while an
+/// uncached UUID-only reference returns 400 without reaching the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400() {
+    let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
+        boxed_test_future(async move {
+            let mut first_data = None;
+            for _ in 0..2 {
+                let add = recv_engine_message(dealer).await;
+                let req = decode_add_request(&add);
+                let [feature] = req.mm_features.as_deref().expect("mm_features") else {
+                    panic!("expected one mm feature");
+                };
+                assert_eq!(feature.mm_hash.as_deref(), Some("uuid:image-1"));
+                let data = feature.data.as_ref().expect("feature data");
+                match &first_data {
+                    None => {
+                        assert!(data.contains_key("address"));
+                        assert!(data.contains_key("monotonic_id"));
+                        assert!(data.contains_key("signature"));
+                        first_data = Some(data.clone());
+                    }
+                    Some(prev) => assert_eq!(data, prev, "UUID-only hit must reuse SHM address"),
+                }
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&req.request_id, default_stream_output_specs()),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    let chat_req = |url: &str, uuid: &str| {
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": url}, "uuid": uuid}
+            ]}]
+        })
+    };
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req(TINY_PNG_DATA_URI, "image-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(cache.is_cached("uuid:image-1"));
+
+    let (status, body) = post_json(&mut app, "/v1/chat/completions", chat_req("", "image-1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("", "missing-uuid"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Cache miss for image at index 0 but data is not provided."),
+        "{body}"
+    );
+
     engine_task.await.expect("mock engine task");
 }
 
@@ -17329,6 +17476,30 @@ async fn request_validation_reports_canonical_param_across_routes() {
             ),
             Some("stop"),
         ),
+        (
+            "/v1/chat/completions",
+            with_patch(
+                chat_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/v1/completions",
+            with_patch(
+                completion_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/inference/v1/generate",
+            with_patch(
+                generate_base.clone(),
+                json!({"sampling_params": {"repetition_detection": {"max_pattern_size": 4}}}),
+            ),
+            Some("repetition_detection"),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body} -> {json}");
@@ -17341,6 +17512,13 @@ async fn request_validation_reports_canonical_param_across_routes() {
             Some(&expected_value),
             "{uri} {body} -> {json}"
         );
+        if expected_param == Some("repetition_detection") {
+            let message = json["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("`min_count` must be at least 2"),
+                "{uri} {body} -> {json}"
+            );
+        }
     }
 
     // Valid values previously rejected by `validator`'s artificial bounds are
@@ -17361,6 +17539,34 @@ async fn request_validation_reports_canonical_param_across_routes() {
     );
     let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+}
+
+/// Like Python, omitted `repetition_detection` fields default to 0, so these
+/// disabled forms are accepted and never reach the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_accept_disabled_repetition_detection() {
+    for repetition_detection in [
+        json!({}),
+        json!({"max_pattern_size": 0}),
+        json!({"min_count": 3}),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            |request| {
+                let sampling_params = request.sampling_params.as_ref().expect("sampling params");
+                assert_eq!(sampling_params.repetition_detection, None);
+            },
+        )
+        .await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "repetition_detection": repetition_detection,
+        });
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+        engine_task.await.expect("mock engine task");
+    }
 }
 
 mod beam_search {
