@@ -32,7 +32,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Boolean, Float16, Float32, Int32, Int64, Uint8, Uint32, const_expr
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import arith, llvm, vector
+from cutlass._mlir.dialects import arith, llvm, nvvm, vector
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental.cuda import (
@@ -43,6 +43,7 @@ from cutlass.experimental.cuda import (
     create_tensor_map_tiled,
 )
 
+from vllm.cute_utils import _tcgen05 as tcgen05
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (  # noqa: E501
     _asm,
     _ir,
@@ -304,12 +305,12 @@ def bar_sync(bar_id: Int32, count: int) -> None:
 
 @dsl_user_op
 def tmem_alloc(dst: Int32, *, loc=None, ip=None) -> None:
-    _ordered(
-        "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$0], 512;",
-        "r",
-        (Int32(dst),),
-        loc,
-        ip,
+    nvvm.tcgen05_alloc(
+        _sptr(dst, loc=loc, ip=ip),
+        Uint32(512).ir_value(loc=loc, ip=ip),
+        group=nvvm.CTAGroupKind.CTA_1,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -319,79 +320,78 @@ def tmem_relinquish() -> None:
 
 @dsl_user_op
 def tmem_dealloc(taddr: Int32, *, loc=None, ip=None) -> None:
-    _ordered(
-        "tcgen05.dealloc.cta_group::1.sync.aligned.b32 $0, 512;",
-        "r",
-        (Int32(taddr),),
-        loc,
-        ip,
+    nvvm.tcgen05_dealloc(
+        tcgen05._make_tmem_llvm_ptr(taddr, loc=loc, ip=ip),
+        Int32(512).ir_value(loc=loc, ip=ip),
+        group=nvvm.CTAGroupKind.CTA_1,
+        loc=loc,
+        ip=ip,
+    )
+
+
+tc_fence_before = tcgen05.fence_before_thread_sync
+
+tc_fence_after = tcgen05.fence_after_thread_sync
+
+tmem_wait_ld = tcgen05.wait_ld
+
+tmem_wait_st = tcgen05.wait_st
+
+
+@dsl_user_op
+def _tmem_ld(taddr: Int32, n: int, *, loc=None, ip=None) -> tuple:
+    regs = nvvm.tcgen05_ld(
+        ir.VectorType.get([n], T.i32(), loc=loc),
+        nvvm.Tcgen05LdStShape.SHAPE_32X32B,
+        tcgen05._make_tmem_llvm_ptr(taddr, loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    fregs = llvm.bitcast(ir.VectorType.get([n], T.f32(), loc=loc), regs, loc=loc, ip=ip)
+    return tuple(
+        Float32(
+            vector.extract(
+                fregs, dynamic_position=[], static_position=[i], loc=loc, ip=ip
+            )
+        )
+        for i in range(n)
     )
 
 
 @dsl_user_op
-def tc_fence_before(*, loc=None, ip=None) -> None:
-    _ordered("tcgen05.fence::before_thread_sync;", "~{memory}", (), loc, ip)
-
-
-@dsl_user_op
-def tc_fence_after(*, loc=None, ip=None) -> None:
-    _ordered("tcgen05.fence::after_thread_sync;", "~{memory}", (), loc, ip)
-
-
-def tmem_wait_ld() -> None:
-    cute.arch.fence_view_async_tmem_load()
-
-
-def tmem_wait_st() -> None:
-    cute.arch.fence_view_async_tmem_store()
-
-
-@dsl_user_op
-def tmem_ld8(taddr: Int32, *, loc=None, ip=None) -> tuple:
-    struct = _ordered(
-        "tcgen05.ld.sync.aligned.32x32b.x8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
-        "=f,=f,=f,=f,=f,=f,=f,=f,r",
-        (Int32(taddr),),
-        loc,
-        ip,
-        llvm.StructType.get_literal([T.f32()] * 8),
+def _tmem_st(taddr: Int32, values, n: int, *, loc=None, ip=None) -> None:
+    vec = vector.from_elements(
+        ir.VectorType.get([n], T.i32(), loc=loc),
+        [
+            arith.bitcast(T.i32(), Float32(v).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+            for v in values
+        ],
+        loc=loc,
+        ip=ip,
     )
-    return _unpack(struct, Float32, 8, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def tmem_ld4(taddr: Int32, *, loc=None, ip=None) -> tuple:
-    struct = _ordered(
-        "tcgen05.ld.sync.aligned.32x32b.x4.b32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,r",
-        (Int32(taddr),),
-        loc,
-        ip,
-        llvm.StructType.get_literal([T.f32()] * 4),
-    )
-    return _unpack(struct, Float32, 4, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def tmem_st4(taddr: Int32, values, *, loc=None, ip=None) -> None:
-    _ordered(
-        "tcgen05.st.sync.aligned.32x32b.x4.b32 [$0], {$1, $2, $3, $4};",
-        "r,f,f,f,f",
-        (Int32(taddr), *(Float32(v) for v in values)),
-        loc,
-        ip,
+    nvvm.tcgen05_st(
+        nvvm.Tcgen05LdStShape.SHAPE_32X32B,
+        tcgen05._make_tmem_llvm_ptr(taddr, loc=loc, ip=ip),
+        vec,
+        loc=loc,
+        ip=ip,
     )
 
 
-@dsl_user_op
-def tmem_st8(taddr: Int32, values, *, loc=None, ip=None) -> None:
-    _ordered(
-        "tcgen05.st.sync.aligned.32x32b.x8.b32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
-        "r,f,f,f,f,f,f,f,f",
-        (Int32(taddr), *(Float32(v) for v in values)),
-        loc,
-        ip,
-    )
+def tmem_ld8(taddr: Int32) -> tuple:
+    return _tmem_ld(taddr, 8)
+
+
+def tmem_ld4(taddr: Int32) -> tuple:
+    return _tmem_ld(taddr, 4)
+
+
+def tmem_st4(taddr: Int32, values) -> None:
+    _tmem_st(taddr, values, 4)
+
+
+def tmem_st8(taddr: Int32, values) -> None:
+    _tmem_st(taddr, values, 8)
 
 
 @dsl_user_op
@@ -417,12 +417,8 @@ def umma(
 
 @dsl_user_op
 def umma_commit(bar: Int32, *, loc=None, ip=None) -> None:
-    _ordered(
-        "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$0];",
-        "r",
-        (Int32(bar),),
-        loc,
-        ip,
+    nvvm.tcgen05_commit(
+        _sptr(bar, loc=loc, ip=ip), group=nvvm.CTAGroupKind.CTA_1, loc=loc, ip=ip
     )
 
 
@@ -464,7 +460,7 @@ def f32_to_bits(x: Float32, *, loc=None, ip=None) -> Int32:
 
 
 def max_abs(a: Float32, b: Float32) -> Float32:
-    return cute.arch.fmax(a, b, abs=True, ftz=True)
+    return cute.arch.fmax(Float32(a), cute.math.absf(Float32(b)), ftz=True)
 
 
 @dsl_user_op
@@ -516,9 +512,19 @@ def add2(a0, a1, b0, b1) -> tuple:
     )
 
 
-def max3(a, b, c) -> Float32:
-    return cute.arch.fmax(
-        cute.arch.fmax(Float32(a), Float32(b), ftz=True), Float32(c), ftz=True
+@dsl_user_op
+def max3(a, b, c, *, loc=None, ip=None) -> Float32:
+    """3-input max (single FMNMX3 instruction in the hot softmax loop)."""
+    return Float32(
+        _asm(
+            T.f32(),
+            _ir((Float32(a), Float32(b), Float32(c)), loc=loc, ip=ip),
+            "max.ftz.f32 $0, $1, $2, $3;",
+            "=f,f,f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
