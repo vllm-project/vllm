@@ -2593,10 +2593,17 @@ fn frontend_args_accept_json() {
         Cli {
             command: Frontend(
                 FrontendArgs {
-                    listen_fd: 3,
+                    dry_run: false,
+                    listen_fd: Some(
+                        3,
+                    ),
                     grpc_listen_fd: None,
-                    input_listener_fd: 999999,
-                    output_listener_fd: 999998,
+                    input_listener_fd: Some(
+                        999999,
+                    ),
+                    output_listener_fd: Some(
+                        999998,
+                    ),
                     coordinator_address: Some(
                         "tcp://127.0.0.1:7000",
                     ),
@@ -3685,6 +3692,32 @@ fn args_json_tells_malformed_from_rejected() {
         .assert_eq(&read_args_json(r#"{"model_tag":"m","max_logprobs":"5"}"#).unwrap_err());
     expect!["the Python launcher passed `--args-json` the Rust frontend cannot read, which is a vLLM bug: expected a JSON object, got `[]`"]
     .assert_eq(&read_args_json("[]").unwrap_err());
+}
+
+/// `vllm-rs frontend` requires each inherited descriptor unless `--dry-run`,
+/// which returns before it would adopt them.
+#[test]
+fn frontend_requires_descriptors_unless_dry_run() {
+    let fds = [
+        ("--listen-fd", "3"),
+        ("--input-listener-fd", "4"),
+        ("--output-listener-fd", "5"),
+    ];
+    for (missing, _) in fds {
+        let mut argv = vec!["vllm-rs", "frontend", "--args-json", r#"{"model_tag":"m"}"#];
+        for (flag, fd) in fds.into_iter().filter(|&(flag, _)| flag != missing) {
+            argv.extend([flag, fd]);
+        }
+        let error = Cli::try_parse_from(&argv).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(error.to_string().contains(missing), "{error}");
+
+        argv.push("--dry-run");
+        Cli::try_parse_from(&argv).unwrap();
+    }
 }
 
 /// An `--args-json` rejection names the argument and the part of its value

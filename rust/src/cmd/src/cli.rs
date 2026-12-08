@@ -55,7 +55,7 @@ use vllm_server::{
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
 
-use crate::cli::args_json::ArgsJsonError;
+pub use crate::cli::args_json::ArgsJsonError;
 use crate::cli::args_json::parse_runtime_args_json;
 use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
@@ -1513,20 +1513,25 @@ fn parse_json<T: DeserializeOwned>(value: &str) -> Result<T, String> {
 #[derive(Educe, Clone, Args, PartialEq)]
 #[educe(Debug)]
 pub struct FrontendArgs {
+    /// Only check whether this frontend can serve `--args-json`: run the
+    /// startup checks before the engine connection, print the verdict as one
+    /// JSON object on stdout, and exit. Needs no inherited sockets.
+    #[arg(long)]
+    pub dry_run: bool,
     /// Inherited listening socket file descriptor passed by the Python
     /// supervisor.
-    #[arg(long)]
-    pub listen_fd: i32,
+    #[arg(long, required_unless_present = "dry_run")]
+    pub listen_fd: Option<i32>,
     /// Inherited gRPC listening socket file descriptor passed by the Python
     /// supervisor. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_listen_fd: Option<i32>,
     /// Inherited frontend input ROUTER listener file descriptor.
-    #[arg(long)]
-    pub input_listener_fd: i32,
+    #[arg(long, required_unless_present = "dry_run")]
+    pub input_listener_fd: Option<i32>,
     /// Inherited frontend output PULL listener file descriptor.
-    #[arg(long)]
-    pub output_listener_fd: i32,
+    #[arg(long, required_unless_present = "dry_run")]
+    pub output_listener_fd: Option<i32>,
     /// Optional Python-owned frontend-side DP coordinator socket address for
     /// external coordinator mode in the bootstrapped frontend path, i.e.,
     /// `stats_update_address`.
@@ -1585,15 +1590,21 @@ impl FrontendArgs {
         let runtime = &self.read_args_json()?;
         Self::check_mm_shm_cache_support(runtime).map_err(ArgsJsonError::Rejected)?;
         let data_parallel_size = self.data_parallel_size.unwrap_or(self.engine_count);
+        // The placeholder is never used: clap requires these unless
+        // `--dry-run`, which returns before any listener or transport is
+        // adopted.
+        let inherited = |fd: Option<i32>| fd.unwrap_or(-1);
         Ok(FrontendConfig {
             server: runtime.server_config(
-                HttpListenerMode::InheritedFd { fd: self.listen_fd },
+                HttpListenerMode::InheritedFd {
+                    fd: inherited(self.listen_fd),
+                },
                 self.grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
             ),
             engine_core: runtime.engine_core_config(
                 TransportMode::Bootstrapped {
-                    input_listener_fd: self.input_listener_fd,
-                    output_listener_fd: self.output_listener_fd,
+                    input_listener_fd: inherited(self.input_listener_fd),
+                    output_listener_fd: inherited(self.output_listener_fd),
                     engine_start_index: self.engine_start_index,
                     engine_count: self.engine_count,
                     data_parallel_size,
