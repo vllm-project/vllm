@@ -248,6 +248,8 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
 class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
     """MXFP8 W8A8 GEMM via FlashInfer's TensorRT-LLM wrapper."""
 
+    _K_ALIGNMENT = 256
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -269,14 +271,15 @@ class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
         if N <= 0 or K <= 0:
             return (
                 False,
-                f"FlashInfer TRTLLM MXFP8 requires positive N and K, "
-                f"got N={N}, K={K}.",
+                f"FlashInfer TRTLLM MXFP8 requires positive N and K, got N={N}, K={K}.",
             )
-        if K % 256 != 0:
+        if K % cls._K_ALIGNMENT != 0:
             return (
                 False,
-                f"FlashInfer TRTLLM MXFP8 requires K to be divisible by 256, "
-                f"got K={K}.",
+                (
+                    f"FlashInfer TRTLLM MXFP8 requires K to be divisible by "
+                    f"{cls._K_ALIGNMENT}, got K={K}."
+                ),
             )
         return True, None
 
@@ -288,9 +291,10 @@ class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
 
         weight = layer.weight.data  # [N, K]
         N, K = weight.shape
-        if K % 256 != 0:
+        if K % self._K_ALIGNMENT != 0:
             raise ValueError(
-                f"FlashInfer TRTLLM MXFP8 requires K to be divisible by 256, got K={K}."
+                f"FlashInfer TRTLLM MXFP8 requires K to be divisible by "
+                f"{self._K_ALIGNMENT}, got K={K}."
             )
 
         scale_k = K // MXFP8_BLOCK_SIZE
