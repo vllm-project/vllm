@@ -26,7 +26,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
@@ -39,7 +39,6 @@ from transformers import (
 
 from vllm.config import MultiModalConfig, VllmConfig
 from vllm.distributed import (
-    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
@@ -135,6 +134,9 @@ from vllm.v1.worker.gpu.pcp_manager import uses_qwen35_hybrid_pcp
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 from .ops.fused_allreduce_norm_quant import fused_allreduce_gemma_rms_norm_quant
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
 from .ops.fused_norm_quant import (
     FP8_DTYPE,
     gemma_add_rms_norm,
@@ -327,8 +329,8 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
 
         gdn_cls = QwenGatedDeltaNetAttention
         attn_backend = None
-        pcp_group = get_pcp_group() if uses_qwen35_hybrid_pcp(vllm_config) else None
-        if pcp_group is not None:
+        use_hybrid_pcp = uses_qwen35_hybrid_pcp(vllm_config)
+        if use_hybrid_pcp:
             from .pcp import (
                 Qwen35PCPFlashAttentionBackend,
                 Qwen35PCPGatedDeltaNetAttention,
@@ -343,14 +345,12 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
-                reduce_results=pcp_group is None and reduce_results,
+                reduce_results=reduce_results,
                 # This path runs outside torch.compile, as the overlap requires.
                 overlap_ba_proj=True,
                 # Recover the inductor gated-norm fusion (z read strided
                 # from packed qkvz), with out_proj's input quant fused in.
                 fused_gdn_gated_rms_norm=_fused_gdn_gated_rms_norm_quant,
-                tp_rank=pcp_group.rank_in_group if pcp_group is not None else None,
-                tp_size=pcp_group.world_size if pcp_group is not None else None,
             )
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
@@ -681,6 +681,15 @@ class Qwen3_5ForCausalLMBase(
     SupportsPP,
     SupportsReplaySSM,
 ):
+    def get_model_state_cls(self) -> type["ModelState"]:
+        if uses_qwen35_hybrid_pcp(self.vllm_config):
+            from .pcp import Qwen35PCPModelState
+
+            return Qwen35PCPModelState
+        from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+        return MambaHybridModelState
+
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -859,6 +868,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
 class Qwen3_5ForConditionalGeneration(
     Qwen3VLForConditionalGeneration, IsHybrid, SupportsReplaySSM
 ):
+    def get_model_state_cls(self) -> type["ModelState"]:
+        return self.language_model.get_model_state_cls()
+
     supports_multimodal_pruning = True
 
     hf_to_vllm_mapper = (

@@ -28,7 +28,7 @@ import gc
 import pickle
 import weakref
 from collections import deque, namedtuple
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -1730,6 +1730,17 @@ _PCP: GroupCoordinator | None = None
 def get_pcp_group() -> GroupCoordinator:
     assert _PCP is not None, "prefill context parallel group is not initialized"
     return _PCP
+
+
+@contextmanager
+def pcp_as_tp() -> Generator[None]:
+    """Use the PCP group for layer construction during worker startup."""
+    global _TP
+    tp_group, _TP = _TP, get_pcp_group()
+    try:
+        yield
+    finally:
+        _TP = tp_group
 
 
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:

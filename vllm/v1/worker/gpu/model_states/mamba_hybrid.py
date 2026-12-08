@@ -23,7 +23,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     ShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -31,7 +31,6 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
-from vllm.v1.worker.gpu.pcp_manager import PCP_RECURRENT_METADATA_KEY
 from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
     get_mamba_groups,
@@ -257,58 +256,6 @@ class MambaHybridModelState(DefaultModelState):
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
-        if input_batch.pcp is not None and input_batch.pcp.recurrent_batch is not None:
-            recurrent = input_batch.pcp.recurrent_batch
-            assert recurrent.block_tables is not None
-            assert recurrent.slot_mappings is not None
-            local_groups = [
-                [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
-                for groups in attn_groups
-            ]
-            recurrent_groups = [
-                [g for g in groups if isinstance(g.kv_cache_spec, MambaSpec)]
-                for groups in attn_groups
-            ]
-            metadata = self._prepare_attn(
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                local_groups,
-                kv_cache_config,
-            )
-            metadata.update(
-                self._prepare_attn(
-                    recurrent.batch,
-                    cudagraph_mode,
-                    recurrent.block_tables,
-                    recurrent.slot_mappings,
-                    recurrent_groups,
-                    kv_cache_config,
-                )
-            )
-            metadata[PCP_RECURRENT_METADATA_KEY] = recurrent
-            return metadata
-        return self._prepare_attn(
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture,
-        )
-
-    def _prepare_attn(
-        self,
-        input_batch: InputBatch,
-        cudagraph_mode: CUDAGraphMode,
-        block_tables: tuple[torch.Tensor, ...],
-        slot_mappings: torch.Tensor,
-        attn_groups: list[list[AttentionGroup]],
-        kv_cache_config: KVCacheConfig,
-        for_capture: bool = False,
-    ) -> dict[str, Any]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
             num_tokens = input_batch.num_tokens_after_padding

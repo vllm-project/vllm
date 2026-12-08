@@ -26,26 +26,26 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
-PCP_RECURRENT_METADATA_KEY = "pcp_recurrent_batch"
 
 
 def uses_qwen35_hybrid_pcp(vllm_config: VllmConfig) -> bool:
     return (
         vllm_config.parallel_config.prefill_context_parallel_size > 1
+        and not vllm_config.model_config.use_mla
         and vllm_config.model_config.architecture
         in ("Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration")
     )
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class PCPRecurrentBatch(AttentionMetadata):
     """Global request order and cache metadata used by recurrent layers."""
 
     batch: InputBatch
     restore_indices: torch.Tensor
     local_indices: torch.Tensor
-    block_tables: tuple[torch.Tensor, ...] | None = None
-    slot_mappings: torch.Tensor | None = None
+    block_tables: tuple[torch.Tensor, ...]
+    slot_mappings: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,14 +621,6 @@ class PCPManager:
             rank_token_start : rank_token_start + num_local_tokens_padded
         ]
         self._local_gather_idx = local_gather_idx
-        recurrent_batch = None
-        if self.use_global_recurrent_batch:
-            assert self._hidden_restore_idx is not None
-            recurrent_batch = PCPRecurrentBatch(
-                batch=global_batch,
-                restore_indices=self._hidden_restore_idx,
-                local_indices=local_gather_idx,
-            )
         torch.index_select(
             global_batch.input_ids,
             0,
@@ -767,7 +759,6 @@ class PCPManager:
                     local_to_global_batch_req_idx_np
                 ],
                 dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
-                recurrent_batch=recurrent_batch,
             ),
             num_computed_tokens_np=local_start_pos_np,
             prefill_len_np=local_prefill_len_np,
@@ -836,16 +827,28 @@ class PCPManager:
             out_ptrs=self._local_block_table_ptrs,
         )
         slot_mappings = self.prepare_slot_mappings()
-        if input_batch.pcp is not None and input_batch.pcp.recurrent_batch is not None:
-            recurrent = input_batch.pcp.recurrent_batch
-            batch = recurrent.batch
-            recurrent.block_tables = self._block_tables.gather_block_tables(
-                batch.idx_mapping, batch.num_reqs_after_padding
+        if self.use_global_recurrent_batch:
+            batch = self._global_batch
+            assert batch is not None and input_batch.pcp is not None
+            assert (
+                self._hidden_restore_idx is not None
+                and self._local_gather_idx is not None
             )
             assert self._global_batch_slot_mappings is not None
-            recurrent.slot_mappings = self._global_batch_slot_mappings[
-                :, : batch.num_tokens
-            ]
+            input_batch.pcp = replace(
+                input_batch.pcp,
+                recurrent_batch=PCPRecurrentBatch(
+                    batch=batch,
+                    restore_indices=self._hidden_restore_idx,
+                    local_indices=self._local_gather_idx,
+                    block_tables=self._block_tables.gather_block_tables(
+                        batch.idx_mapping, batch.num_reqs_after_padding
+                    ),
+                    slot_mappings=self._global_batch_slot_mappings[
+                        :, : batch.num_tokens
+                    ],
+                ),
+            )
         return block_tables, slot_mappings
 
     def prepare_slot_mappings(self) -> torch.Tensor:
