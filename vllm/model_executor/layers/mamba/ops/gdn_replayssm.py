@@ -105,7 +105,9 @@ def _gdn_replayssm_verify_kernel(
     # output and takes one pass.
 
     bos = tl.load(cu_seqlens + i_n).to(tl.int64)
-    n_tok = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
+    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+    slot = tl.load(slot_indices + i_n * stride_slot_indices).to(tl.int64)
+    n_tok = eos - bos
     if n_tok <= 0:
         return
     o_k = tl.arange(0, K)
@@ -115,7 +117,6 @@ def _gdn_replayssm_verify_kernel(
     mask_t = o_t < n_tok
     p_out = out + ((bos + o_t[:, None]) * HV + i_hv) * V + o_v[None, :]
 
-    slot = tl.load(slot_indices + i_n * stride_slot_indices).to(tl.int64)
     if slot == PAD_SLOT_ID:
         tl.store(
             p_out, tl.zeros([BT, BV], dtype=out.dtype.element_ty), mask=mask_t[:, None]
@@ -126,28 +127,18 @@ def _gdn_replayssm_verify_kernel(
     # is int64, so the offsets are too.
     start = tl.load(ring_start + slot * stride_ring_start)
     committed = tl.load(num_committed + slot * stride_num_committed)
-    flush = (committed + n_tok) > LOGICAL_WINDOW
-    is_hist = o_hist < committed
-    hist_rows = ((start + o_hist) % R).to(tl.int64)
-    last_row = ((start + committed - 1 + R) % R).to(tl.int64)
-
-    d_base = d_cache + slot * stride_d_slot + i_hv * R * V
-    k_base = k_cache + slot * stride_k_slot + i_h * R * K
-    g_base = g_cache + slot * stride_g_slot + i_hv * R
-
-    b_kh = tl.load(
-        k_base + hist_rows[:, None] * K + o_k[None, :],
-        mask=is_hist[:, None],
-        other=0,
+    # h0 tile as [K, BV] (the cache stores [HV, V, K]).
+    p_h0 = (
+        state
+        + slot * stride_state_slot
+        + i_hv * V * K
+        + o_k[:, None]
+        + o_v[None, :] * K
     )
-    b_dh = tl.load(
-        d_base + hist_rows[:, None] * V + o_v[None, :],
-        mask=is_hist[:, None],
-        other=0,
-    )
-    b_Gh = tl.load(g_base + hist_rows, mask=is_hist, other=0.0)
-    g_start = tl.load(g_base + last_row, mask=committed > 0, other=0.0)
-
+    # An fp32 state at BV=64 reads h0 first, which keeps the kernel within the
+    # register file; otherwise it is read after the ring.
+    if STATE_FP32 and BV > 32:
+        b_h = tl.load(p_h0)
     # New tokens: post-conv q/k/v from the packed projection, raw gates from a/b.
     rows = bos + o_t
     p_qkv = mixed_qkv + rows[:, None] * stride_qkv_row
@@ -164,6 +155,24 @@ def _gdn_replayssm_verify_kernel(
     b_beta = tl.load(b + rows * stride_b_row + i_hv, mask=mask_t, other=0.0)
     b_beta = tl.where(mask_t, tl.sigmoid(b_beta.to(tl.float32)), 0.0)
 
+    flush = (committed + n_tok) > LOGICAL_WINDOW
+    is_hist = o_hist < committed
+    hist_rows = ((start + o_hist) % R).to(tl.int64)
+
+    d_base = d_cache + slot * stride_d_slot + i_hv * R * V
+    k_base = k_cache + slot * stride_k_slot + i_h * R * K
+    g_base = g_cache + slot * stride_g_slot + i_hv * R
+
+    # All BH rows are in the ring (modulo R), so read them unmasked and zero
+    # the ones past the committed rows (they may hold anything). g_start, the
+    # cumulative gate at the last committed row, comes from the same read.
+    b_kh = tl.load(k_base + hist_rows[:, None] * K + o_k[None, :])
+    b_kh = tl.where(is_hist[:, None], b_kh, 0.0).to(b_kh.dtype)
+    b_dh = tl.load(d_base + hist_rows[:, None] * V + o_v[None, :])
+    b_dh = tl.where(is_hist[:, None], b_dh, 0.0).to(b_dh.dtype)
+    b_Gh = tl.where(is_hist, tl.load(g_base + hist_rows), 0.0)
+    g_start = tl.sum(tl.where(o_hist == committed - 1, b_Gh, 0.0), 0)
+
     b_kf = b_k.to(tl.float32)
     b_qf = b_q.to(tl.float32)
     b_kf = b_kf * tl.rsqrt(tl.sum(b_kf * b_kf, 1) + 1e-6)[:, None]
@@ -174,15 +183,8 @@ def _gdn_replayssm_verify_kernel(
     b_G_local = tl.cumsum(b_g, 0)
     b_G = g_start + b_G_local
 
-    # h0 tile as [K, BV] (the cache stores [HV, V, K]).
-    p_h0 = (
-        state
-        + slot * stride_state_slot
-        + i_hv * V * K
-        + o_k[:, None]
-        + o_v[None, :] * K
-    )
-    b_h = tl.load(p_h0)
+    if not (STATE_FP32 and BV > 32):
+        b_h = tl.load(p_h0)
     if STATE_FP32:
         b_h_hi, b_h_lo = _split_hi_lo(b_h, DOT_DTYPE)
         b_kh0 = tl.dot(b_kn, b_h_hi) + tl.dot(b_kn, b_h_lo) + tl.dot(b_kn_lo, b_h_hi)
@@ -207,6 +209,25 @@ def _gdn_replayssm_verify_kernel(
     else:
         b_kh_hi, b_dh_hi = b_kh, b_dh
         b_kk_hist = tl.dot(b_kn, tl.trans(b_kh))
+    if STATE_FP32 and flush:
+        # Fold the committed rows into the checkpoint. Each program owns its
+        # [K, BV] tile of h0, so the in-place store races with no reader.
+        # An fp32 state folds here, from a re-read h0, so its fp32 tile is not
+        # live across the history dots; 16-bit states fold at the end.
+        b_Dc = (
+            b_dh.to(tl.float32)
+            * tl.where(is_hist, tl.exp(g_start - b_Gh), 0.0)[:, None]
+        )
+        b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
+        b_kht = tl.trans(b_kh_hi)
+        b_hc = (
+            tl.load(p_h0).to(tl.float32) * tl.exp(g_start)
+            + tl.dot(b_kht, b_Dc_hi)
+            + tl.dot(b_kht, b_Dc_lo)
+        )
+        if RING_FP32:
+            b_hc += tl.dot(tl.trans(b_kh_lo), b_Dc_hi)
+        tl.store(p_h0, b_hc.to(p_h0.dtype.element_ty))
     b_k_hist_coeff = tl.where(is_hist[None, :], b_kk_hist * hist_decay, 0.0)
     b_q_hist_coeff = tl.where(
         is_hist[None, :], tl.dot(b_qn, tl.trans(b_kh_hi)) * hist_decay, 0.0
@@ -268,7 +289,7 @@ def _gdn_replayssm_verify_kernel(
                 mask=mask_t[:, None],
             )
 
-    if flush:
+    if not STATE_FP32 and flush:
         # Fold the committed rows into the checkpoint. Each program owns its
         # [K, BV] tile of h0, so the in-place store races with no reader.
         b_Dc = (
