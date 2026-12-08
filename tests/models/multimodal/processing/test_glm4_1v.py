@@ -47,7 +47,7 @@ def test_get_max_video_frames_matches_glm_resize(
     # transformers#51155 counts the frames padded to `temporal_patch_size`
     # in the pixel budget of `smart_resize`, which changes the result for odd
     # frame counts.
-    if Version(transformers.__version__) < Version("5.26.0.dev0"):
+    if Version(transformers.__version__) < Version("5.26.0"):
         expected_num_frames = expected_num_frames_legacy
 
     info = Mock(spec=Glm4vProcessingInfo)
