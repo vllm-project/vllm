@@ -476,6 +476,50 @@ def test_grouped_topk_single_group_stable_ties(num_experts: int):
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
 )
+@pytest.mark.parametrize("num_experts,topk", [(256, 8), (384, 8), (512, 16)])
+def test_grouped_topk_single_group_zero_one(num_experts: int, topk: int):
+    """Exhaustive 0-1 verification of warp-level Sort<N> (N = num_experts // 32)
+    and warp redux with lower-index tie-breaking across all 2^N binary masks."""
+    n_chunks = num_experts // 32
+    num_masks = 1 << n_chunks
+    chunk_size = 16384
+    bias = torch.zeros((num_experts,), dtype=torch.float32, device="cuda")
+    bit_shifts = torch.arange(n_chunks, device="cuda")
+    cand_ids = torch.cat(
+        [
+            torch.arange(0, num_experts, 32, device="cuda"),
+            torch.arange(1, topk + 1, device="cuda"),
+        ]
+    )
+    id_order = torch.argsort(cand_ids)
+    sorted_cand_ids = cand_ids[id_order]
+
+    for start in range(0, num_masks, chunk_size):
+        end = min(start + chunk_size, num_masks)
+        count = end - start
+        batch = max(count, 1025)
+        masks = torch.arange(start, end, device="cuda")
+        bits = ((masks[:, None] >> bit_shifts) & 1).to(torch.float32)
+
+        logits = torch.ones((batch, num_experts), dtype=torch.bfloat16, device="cuda")
+        logits[:count, ::32] = (bits * 2.0).to(torch.bfloat16)
+        _, actual_ids = _run_single_group_topk(
+            logits, bias, topk, scoring_func="sigmoid", renormalize=True
+        )
+
+        cand_vals = torch.cat(
+            [bits * 2.0, torch.ones((count, topk), device="cuda")], dim=1
+        )
+        val_order = torch.argsort(
+            cand_vals[:, id_order], dim=1, descending=True, stable=True
+        )[:, :topk]
+        expected_ids = sorted_cand_ids[val_order].to(torch.int32)
+        torch.testing.assert_close(actual_ids[:count], expected_ids)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
 @pytest.mark.parametrize("num_experts", [512, 896, 1024])
 @pytest.mark.parametrize("num_finite", [0, 15])
 @pytest.mark.parametrize("renormalize", [False, True])
