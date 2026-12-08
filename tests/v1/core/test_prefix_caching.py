@@ -82,7 +82,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    chunked_local_layer,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -4845,6 +4850,78 @@ def test_sparse_retention_keeps_the_lookahead_replay_boundary(lookahead: int):
     _, num_computed_tokens, _ = manager.get_computed_blocks(resend)
     # With three lookahead tokens, the block ending at 64 has no hash.
     assert num_computed_tokens == (64 if lookahead == 1 else 48)
+
+def _lookahead_kv_cache_config(layout: str, block_size: int) -> KVCacheConfig:
+    """Single-group config exercising one find_longest_cache_hit path."""
+    if layout == "mamba":
+        return _make_hybrid_kv_cache_config(block_size, 64, ["mamba"])
+    if layout == "sliding_window":
+        layer = _swa_layer(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=4 * block_size,
+        )
+    elif layout == "dflash":
+        layer = _dflash_layer(
+            sliding_window=4 * block_size,
+            num_speculative_tokens=2,
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
+    elif layout == "chunked_local":
+        layer = chunked_local_layer(
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+            attention_chunk_size=2 * block_size,
+        )
+    else:
+        raise ValueError(f"unknown layout: {layout}")
+    return KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer"], layer)],
+    )
+
+
+@pytest.mark.parametrize("lookahead,num_tokens", [(2, 17), (3, 18)])
+@pytest.mark.parametrize(
+    "layout", ["sliding_window", "mamba", "dflash", "chunked_local"]
+)
+def test_lookahead_prefix_lookup_does_not_index_past_block_hashes(
+    lookahead, num_tokens, layout
+):
+    """With L >= 2 lookahead tokens, a request has fewer block hashes than
+    max_length // block_size; the lookup must not index past the last hash
+    (regression test for #72748)."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _lookahead_kv_cache_config(layout, block_size),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    request = make_request(
+        "r",
+        list(range(1, num_tokens + 1)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    # On an empty cache the lookup must return a zero-length hit, not raise.
+    for lookup in (
+        manager.get_computed_blocks,
+        manager.get_computed_blocks_for_connector,
+    ):
+        assert lookup(request)[1] == 0
 
 
 @pytest.mark.parametrize("lookahead", [1, 2])
