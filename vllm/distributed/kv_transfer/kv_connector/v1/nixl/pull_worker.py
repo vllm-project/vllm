@@ -474,12 +474,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
         except ValueError as e:
             logger.error("Declining remote read of request %s: %s", req_id, e)
-            self._handle_failed_transfer(req_id, None, self._recv_failures)
+            self._handle_failed_transfer(
+                req_id, None, self._recv_failures, record_failed_transfer=False
+            )
             return
-        self._zero_unread_layout_tokens(
-            layout_pairs, meta.local_physical_block_ids, meta.remote.num_tokens
-        )
-        self._layout_reads.add(req_id)
+        if any(meta.local_physical_block_ids):
+            self._zero_unread_layout_tokens(
+                layout_pairs, meta.local_physical_block_ids, meta.remote.num_tokens
+            )
+            self._layout_reads.add(req_id)
         ((remote_rank,), *_) = self.source_ranks[engine_id]
         (stage,) = self._remote_stages[engine_id].values()
         self._read_blocks(

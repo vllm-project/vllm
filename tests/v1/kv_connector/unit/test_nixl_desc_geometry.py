@@ -96,6 +96,7 @@ class _RecordingNixl:
     def __init__(self, *args, **kwargs):
         self.dlists: dict[int, np.ndarray] = {}
         self.xfers: list[tuple] = []
+        self.notifs: list[tuple[str, bytes]] = []
         self.registered: list[tuple[list[tuple], object]] = []
         self._next_handle = 1
 
@@ -160,7 +161,7 @@ class _RecordingNixl:
         pass
 
     def send_notif(self, agent, notif_msg=None):
-        pass
+        self.notifs.append((agent, notif_msg))
 
     def get_new_notifs(self):
         return {}
@@ -3065,7 +3066,9 @@ def _layout_paired_side(
         layer.get_attn_backend.return_value = (
             mla_backend if name in mla else indexer_backend
         )
-        if name in idx:
+        if name in mla:
+            layer.kv_cache = torch.empty(1, mla_block, 4, dtype=torch.float16)
+        else:
             # The kernel view the model runner binds: 4-token rows in pages.
             page_stride = idx_spec.page_size_bytes // num_pages
             layer.kv_cache = pages[name].as_strided(
@@ -3112,7 +3115,7 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
     D pairs each layer's blocks by token position: every token D does not
     hold yet of every MLA and indexer layer (values and scales), every KDA
     state and the tail ring's block arrive where D keeps them. The rest of
-    the request's blocks is zeroed and nothing else in D changes. A prefix
+    the request's device blocks is zeroed and nothing else in D changes. A prefix
     hit leaves D's lists without the blocks of the cached tokens."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
@@ -3223,8 +3226,46 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
         others = torch.ones(len(rows), dtype=torch.bool)
         others[ids] = False
         assert (rows[others] == 0xEE).all(), f"{name}: D bytes outside the request"
+        if name in d_group and name.startswith("mla"):
+            continue
         content = read_bytes.get(name[:3], lambda rows: rows)(rows[ids])
         assert not content.any(), f"{name}: stale bytes in the request's blocks"
+
+
+@pytest.mark.cpu_test
+def test_pull_by_token_layout_full_local_hit_only_notifies_prefiller():
+    """When D's prefix cache holds the whole prompt, D reads nothing and only
+    tells P to free its blocks."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    p, _, _ = _layout_paired_side("P", hisparse=False)
+    d, _, _ = _layout_paired_side("D", hisparse=True)
+    meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+        p.xfer_handshake_metadata.agent_metadata_bytes
+    )
+    _register_remote_agents(d, meta, 1)
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=(),
+        kv_transfer_params={
+            "remote_block_ids": [[1, 2], [3], [4, 5]],
+            "remote_engine_id": "P",
+            "remote_request_id": "prefill-req",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "remote_num_tokens": 22,
+            "tp_size": 1,
+        },
+    )
+    req = metadata.reqs_to_recv["req"]
+    req.local_physical_block_ids = req.local_block_ids
+    d._read_blocks_for_req("req", req)
+    assert not d.nixl_wrapper.xfers
+    assert len(d.nixl_wrapper.notifs) == 1
+    assert not d._layout_reads
 
 
 @pytest.mark.cpu_test

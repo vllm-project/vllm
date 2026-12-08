@@ -254,9 +254,9 @@ class DeepseekV32IndexerBackend(AttentionBackend):
             cls not in (DeepseekV32IndexerBackend, Glm5NextIndexerBackend)
             or current_platform.is_rocm()
             or kv_cache_spec.head_size != 132
+            or kv_cache_spec.dtype != torch.uint8
         ):
             raise NotImplementedError
-        assert kv_cache_spec.dtype == torch.uint8
         return max(kv_cache_spec.tokens_per_state, 1), (128, 4)
 
     @staticmethod

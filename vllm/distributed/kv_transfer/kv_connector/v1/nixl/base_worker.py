@@ -713,8 +713,12 @@ class NixlBaseConnectorWorker:
             return None
         if segments is None:
             # With one head, a compact page holds its tokens as rows.
-            if spec.num_kv_heads != 1 or not (
-                KVCacheLayout[self.kv_cache_layout].is_block_compact
+            kernel_view = layer.kv_cache
+            if (
+                spec.num_kv_heads != 1
+                or not KVCacheLayout[self.kv_cache_layout].is_block_compact
+                or kernel_view.stride(-1) != 1
+                or kernel_view.stride(-2) * kernel_view.element_size() != row_bytes
             ):
                 return None
             return _TokenLayout(block_tokens, block_tokens, block_len, (row_bytes,))
@@ -2334,7 +2338,9 @@ class NixlBaseConnectorWorker:
                 remote_blocks_per_logical=remote_physical[remote_groups[group]],
                 run=run,
                 local_layout=self.region_token_layouts[local] if run else None,
-                local_blocks=self._region_blocks_view(local) if run else None,
+                local_blocks=self._region_blocks_view(local)
+                if run and self.region_mem_types[local] != "DRAM"
+                else None,
             )
             for (remote, local, group), kind, (
                 local_units,
