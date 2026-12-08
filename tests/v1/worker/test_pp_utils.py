@@ -270,8 +270,8 @@ def test_receive_does_not_wait_for_current_activation_receive():
     handler.broadcast_stream.wait_stream.assert_not_called()
 
 
-def test_receive_is_posted_before_next_activation_wait():
-    """Step T posts at T+pp_size-1, before the next execute consumes it."""
+def test_receive_is_posted_when_consumed():
+    """Step T's receive is posted by step T+pp_size, not by step T."""
     posted: list[int] = []
     handler = _handler(posted)
 
@@ -280,13 +280,28 @@ def test_receive_is_posted_before_next_activation_wait():
     assert posted == []
 
     _step(handler, _decode_batch(4))
-    assert posted == [3]
-    assert isinstance(handler.queue[0], pp_utils.PendingRecv)
+    assert posted == []
 
     outputs = _step(handler, _decode_batch(5))
-    assert posted == [3, 4]
+    assert posted == [3]
     assert outputs is not None
     handler.main_stream.wait_event.assert_called_once()
+
+
+def test_last_rank_waits_for_pipeline_oldest_broadcast():
+    """The sender cannot run beyond the receivers' pipeline window."""
+    events = [Mock(name=f"event_{i}") for i in range(3)]
+    handler = Mock(
+        is_last_rank=True,
+        _broadcast_events=deque([*events, None]),
+        main_stream=Mock(),
+        queue=deque(),
+    )
+
+    assert pp_utils.PPHandler.get_prev_sampled_outputs(handler) is None
+
+    handler.main_stream.wait_event.assert_called_once_with(events[0])
+    assert list(handler._broadcast_events) == [*events[1:], None, None]
 
 
 def test_receives_are_posted_in_step_order():
