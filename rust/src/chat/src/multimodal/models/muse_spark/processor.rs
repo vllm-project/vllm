@@ -815,8 +815,8 @@ mod tests {
     /// Golden grid-fit values produced by the vLLM reference
     /// (`models/muse_spark/common/processor.py::find_resize_target`) with
     /// 28px token patches, min 1 token, max 4096 (image) / 144 (video frame)
-    /// tokens. The square cases are exact distortion ties, which resolve in
-    /// CPython set iteration order there.
+    /// tokens. Exact distortion ties (squares between two patch counts,
+    /// 559x344, 391x736) resolve in CPython set iteration order there.
     #[test]
     fn grid_fit_matches_vllm_reference() {
         // (img_h, img_w), (target_h, target_w), (nph, npw)
@@ -831,6 +831,10 @@ mod tests {
             ((256, 256), (280, 280), (10, 10)),
             ((512, 512), (532, 532), (19, 19)),
             ((1024, 1024), (1036, 1036), (37, 37)),
+            ((43, 43), (28, 28), (1, 1)),
+            ((127, 127), (112, 112), (4, 4)),
+            ((547, 547), (532, 532), (19, 19)),
+            ((559, 344), (560, 336), (20, 12)),
             ((1000, 337), (1008, 336), (36, 12)),
             ((3333, 1111), (3080, 1036), (110, 37)),
             ((4096, 8192), (1260, 2520), (45, 90)),
@@ -851,6 +855,9 @@ mod tests {
             ((448, 448), (336, 336), (12, 12)),
             ((100, 100), (112, 112), (4, 4)),
             ((256, 256), (280, 280), (10, 10)),
+            ((127, 127), (112, 112), (4, 4)),
+            ((232, 232), (224, 224), (8, 8)),
+            ((391, 736), (252, 448), (9, 16)),
             ((1000, 337), (560, 196), (20, 7)),
             ((3333, 1111), (560, 196), (20, 7)),
             ((4096, 8192), (224, 448), (8, 16)),
