@@ -2801,7 +2801,7 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
     assert output is not None
     assert output.evicted_keys == [k_a, k_c, k1]
 
-    # Second pass: retained=True clears descended and drains retained k_c before k_b.
+    # Second pass: retained=True clears owners_scanned and drains k_c before k_b.
     manager, _, _, _, _ = build_manager()
     set_lease_count(manager._policy, k_b, 1)
     set_lease_count(manager._policy, k_c, 1)
