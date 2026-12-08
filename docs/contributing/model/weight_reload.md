@@ -57,11 +57,9 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
   For example, Mamba's `A = -exp(A_log)` uses `composed_weight_loader`, which
   loads the checkpoint tensor into the parameter and then transforms the
   parameter.
-- **Prefer plain copies.** A loader that only copies, slices, reshapes or
-  transposes can be replayed by a load plan. One that computes on each tensor
-  (a fixed scale, a reorder by index) still works, but its tensors are sent in
-  full. Values that depend on other tensors (a scale from an `amax`) belong
-  in `process_weights_after_loading`.
+- **Prefer plain copies.** A loader that only views and copies can be
+  replayed by a [load plan](#load-plans); one that computes still works,
+  but its tensors are sent in full.
 - **Return the loaded parameter names.** Return a `set[str]` of the
   parameters you wrote. Finish raises if an update skipped one that cold
   start loaded. Returning `None` turns the check off.
@@ -86,6 +84,61 @@ param.data = loaded_weight.to(param.device)
 weight_loader = getattr(param, "weight_loader", default_weight_loader)
 weight_loader(param, loaded_weight)
 ```
+
+## Load Plans
+
+A load plan "compiles" the weight loaders. At the first update the engine
+traces `load_weights` once on the real tensors, between `start_reload` and
+`finish_reload`, and reduces each traced `copy_` to a box of the checkpoint
+tensor and a region of live memory. Later updates replay those copies in
+batched `_foreach_copy_` calls without running the Python loaders, and
+engines can send each rank only the slices it needs. The
+[NCCL](../../training/weight_updates/engines/nccl.md) engine with
+`use_load_plan`, [sharded RDT](../../training/weight_updates/engines/sharded_rdt.md),
+[NCCL M2N](../../training/weight_updates/engines/m2n.md) and
+[sparse disk](../../training/weight_updates/engines/sparse_disk.md) use one.
+
+A plan accepts fewer operations than the direct reload contract, so a loader
+has two more rules to be planned:
+
+- **Only view and copy each incoming tensor.** A name is planned (*direct*)
+  only if every element it writes is a copy of one incoming element. Instead
+  of computing in the loader, copy the raw checkpoint bytes into the
+  parameter and derive the rest in `process_weights_after_loading`.
+- **Write to the same place on every update.** The plan holds for every
+  later update, so where a loader writes may depend only on the name, the
+  shapes and the configuration. Instead of branching on tensor values or on
+  what earlier calls loaded, decide from those.
+
+What the tracer accepts, and what makes a name fall back:
+
+| Loader does | Planned? | Instead |
+| - | - | - |
+| `narrow`, `view`, `reshape`, basic indexing, `unsqueeze`/`squeeze`, `transpose`/`t`/`permute`, `flatten`/`unflatten`, `contiguous`, `chunk`/`split`/`unbind`, then `param.copy_(w)` | Yes | |
+| `copy_` that casts from the checkpoint dtype, or reinterprets an integer type of the same width | Yes | |
+| Any other op on the incoming tensor (`-w`, `w.exp()`, `w.to(dtype)`, indexing with a tensor) | Falls back | Copy the bytes; derive in post-load processing |
+| Reads the destination after writing it, e.g. `composed_weight_loader` (Mamba's `A = -exp(A_log)`) | Falls back | Load `A_log` as is; compute `A` in post-load processing |
+| Reads tensor values (`.item()`, `bool()`) | Falls back | Decide from names, shapes and config |
+| Writes without `copy_` (an in-place op, `out=`) | Falls back | Use `param.copy_(w)` through the weight loader |
+| Copies into a temporary that is not a checkpoint tensor | Falls back | Copy straight into the parameter |
+| Broadcasting `copy_`, or a reshape at `copy_` that is not a view | Falls back | Shape the source as a view of the destination's shape |
+| Copies into a destination viewed with another element size | Falls back | Copy in the parameter's dtype |
+| Writes bytes another name also writes | Both fall back | Give each name its own region |
+| Keeps an incoming tensor across `load_weights` calls | Planning raises | Write each tensor as it arrives |
+
+A fallback is not an error: that name is sent in full through
+`load_weights` on every update, which is correct but slower and never
+slice-only. The first update logs
+`load plan: N names: X direct (...), Y fallback (...)` at info, with the
+fallbacks grouped by reason; every name and its reason is logged at debug.
+Check that log when you add a model or change a loader.
+
+`check_plannable` refuses a configuration no plan supports, before the first
+update: a rank that reloads layerwise (see
+[Refused Configurations](../../training/weight_updates/direct_reload.md#refused-configurations)),
+EPLB, and online quantization (layers that quantize on load). The engine
+raises at init. Instead, use the NCCL engine without `use_load_plan`, which
+sends every tensor through `load_weights`.
 
 ## Layers and Quant Methods: Post-Load Processing
 
@@ -178,7 +231,8 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
   `finish_reload(model, model_config, device)`, once each. The model must not
   run in between. There is no rollback: after a failed update, only a new
   full update (a new `start_reload`) repairs the model.
-- **Write through the model.** Call `model.load_weights`, or use a load plan:
+- **Write through the model.** Call `model.load_weights`, or use a
+  [load plan](#load-plans):
   `check_plannable` before `start_reload`, `plan_loads` after it at the first
   update, then `load_planned` on every update. Keep each tensor you pass
   `load_planned` unchanged until it returns. If you write a tensor in place
