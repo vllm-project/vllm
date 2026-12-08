@@ -4,9 +4,9 @@
 use std::num::NonZeroU32;
 
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
-use vllm_text::{LogprobsFormat, Prompt, TextDecodeOptions, TextRequest};
+use vllm_text::{Prompt, TextDecodeOptions, TextRequest};
 
-use super::types::{GenerateOutputMode, GenerateRequest};
+use super::types::{GenerateOutputMode, GenerateRequest, LogprobsFormat};
 use super::validate;
 use crate::error::ApiError;
 use crate::lora::LoraModelResolution;
@@ -78,10 +78,9 @@ pub(super) fn prepare_generate_request(
     let include_prompt_logprobs = request.sampling_params.inner.prompt_logprobs.is_some();
     let prompt_logprob_start = request.sampling_params.inner.prompt_logprob_start.unwrap_or(0);
     let return_token_ids = request.return_token_ids.unwrap_or(false);
-    let sampling = &request.sampling_params.inner;
     // `logprobs=-1` scores the whole vocabulary, as the engine sampler does.
-    let arrays_logprobs = (sampling.num_logprobs())
-        .filter(|_| sampling.logprobs_format == Some(LogprobsFormat::Arrays))
+    let arrays_logprobs = (request.sampling_params.num_logprobs())
+        .filter(|_| request.sampling_params.logprobs_format == LogprobsFormat::Arrays)
         .map(|k| usize::try_from(k).unwrap_or(vocab_size));
     let output_mode = request.output_mode.unwrap_or_default();
     let stop_strings = request.sampling_params.stop.map(StringOrArray::into_vec);

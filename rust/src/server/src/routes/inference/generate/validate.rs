@@ -3,9 +3,7 @@
 
 use vllm_llm::LlmInfo;
 
-use vllm_text::LogprobsFormat;
-
-use super::types::{GenerateOutputMode, GenerateRequest};
+use super::types::{GenerateOutputMode, GenerateRequest, LogprobsFormat};
 use crate::error::{ApiError, bail_invalid_request};
 
 /// Validate raw token-generate protocol invariants and reject unimplemented
@@ -24,8 +22,8 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
         );
     }
 
-    let params = &request.sampling_params.inner;
-    if params.logprobs_format == Some(LogprobsFormat::Arrays) {
+    let params = &request.sampling_params;
+    if params.logprobs_format == LogprobsFormat::Arrays {
         if request.output_mode.unwrap_or_default() != GenerateOutputMode::Tokens {
             bail_invalid_request!(
                 param = "logprobs_format",
@@ -38,7 +36,7 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
                 "logprobs_format='arrays' requires sampling_params.logprobs or logprob_token_ids"
             );
         }
-        if params.prompt_logprobs.is_some() {
+        if params.inner.prompt_logprobs.is_some() {
             bail_invalid_request!(
                 param = "logprobs_format",
                 "logprobs_format='arrays' is not supported with sampling_params.prompt_logprobs"

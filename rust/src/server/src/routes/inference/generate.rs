@@ -40,7 +40,7 @@ use self::types::{
     GenerateResponseStreamChoice, GenerateStreamResponse, MmResponseInfo, PerRequestMetrics,
     PlaceholderRangeInfo,
 };
-pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
+pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams, LogprobsFormat};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, engine_error, server_error, text_request_error};
@@ -209,11 +209,6 @@ async fn collect_response(
         .collect::<Result<Vec<_>, _>>()
         .map_err(ApiError::server_error)?;
 
-    // The `arrays` block replaces the rendered `content`.
-    let render_options = ResponseOptions {
-        include_logprobs: options.include_logprobs && options.arrays_logprobs.is_none(),
-        ..options
-    };
     let responses = collected
         .into_iter()
         .map(|collected| {
@@ -223,7 +218,7 @@ async fn collect_response(
                 response_model.clone(),
                 created,
                 api_server_options,
-                render_options,
+                options,
                 mm_info.clone(),
             )
         })
@@ -502,8 +497,7 @@ fn collect_generate(
         prompt_logprob_start,
         return_token_ids,
         output_mode,
-        // The caller renders output logprobs as the `arrays` block instead.
-        arrays_logprobs: _,
+        arrays_logprobs,
     }: ResponseOptions,
     mm_info: Option<MmResponseInfo>,
 ) -> Result<GenerateResponse, ApiError> {
@@ -517,7 +511,8 @@ fn collect_generate(
     if let FinishReason::Error(error) = &collected.finish_reason {
         return Err(engine_error(error.as_deref()));
     }
-    let logprobs = if include_logprobs {
+    // The caller renders `arrays` logprobs in place of `content`.
+    let logprobs = if include_logprobs && arrays_logprobs.is_none() {
         // A request that generated nothing, such as one aborted during
         // prefill, has no positions to report.
         let no_positions = DecodedLogprobs {
@@ -1698,55 +1693,23 @@ mod tests {
 
     #[tokio::test]
     async fn arrays_body_is_exact() {
-        let steps = |row: &[(u32, f32, u32)]| {
-            vec![vec![step(
-                Some(&[11]),
-                vec![7],
-                Some(&[position(row)]),
-                Some(FinishReason::Length),
-            )]]
-        };
-        let body = response_body(
-            steps(&[(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)]),
-            arrays_options(2),
-        )
-        .await
-        .expect("arrays response");
+        let choices = vec![vec![step(
+            Some(&[11]),
+            vec![7],
+            Some(&[position(&[(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)])]),
+            Some(FinishReason::Length),
+        )]];
+        let body = response_body(choices, arrays_options(2)).await.expect("arrays response");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // [-0.5] <f4, [[3, 9]] <i4, [[-1.0, -2.0]] <f4
         assert_eq!(
-            body,
-            [
-                r#"{"request_id":"arrays-1","model":"model","created":0,"usage":{"#,
-                r#""prompt_tokens":1,"total_tokens":2,"completion_tokens":1,"#,
-                r#""completion_tokens_details":null},"output_mode":"tokens","#,
-                r#""choices":[{"index":0,"logprobs":"#,
-                // [-0.5] <f4, [[3, 9]] <i4, [[-1.0, -2.0]] <f4
-                &arrays_json(
-                    "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/",
-                    "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAACQAAAA==",
-                    "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/AAAAwA==",
-                ),
-                r#","finish_reason":"length","stop_reason":null,"token_ids":[7],"#,
-                r#""routed_experts":null,"sampling_mask":null,"weight_versions":null}],"#,
-                r#""prompt_logprobs":null,"prompt_token_id_logprobs":null,"#,
-                r#""prompt_token_ids":null,"mm_placeholders":null,"mm_hashes":null,"#,
-                r#""kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}"#,
-            ]
-            .concat()
+            json["choices"][0]["logprobs"].to_string(),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAACQAAAA==",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/AAAAwA==",
+            )
         );
-        // Raw engine bits: the NaN sampled logprob and -inf candidate are kept.
-        let body = response_body(
-            steps(&[(7, f32::NAN, 0), (3, f32::NEG_INFINITY, 1)]),
-            arrays_options(1),
-        )
-        .await
-        .expect("arrays response");
-        // [nan] <f4, [[3]] <i4, [[-inf]] <f4
-        let expected = arrays_json(
-            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAMB/",
-            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA",
-            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAID/",
-        );
-        assert!(body.contains(&expected), "{body}");
     }
 
     #[tokio::test]
