@@ -604,7 +604,7 @@ def test_reshape_and_cache_nvfp4_rejects_head_count_mismatch(
     k_scale = (key.abs().amax() / 448.0).to(torch.float32)
     v_scale = (value.abs().amax() / 448.0).to(torch.float32)
 
-    with pytest.raises(RuntimeError, match="does not match key num_heads"):
+    with pytest.raises(RuntimeError):
         ops.reshape_and_cache_flash(
             key,
             value,

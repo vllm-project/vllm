@@ -348,9 +348,10 @@ void reshape_and_cache_nvfp4_dispatch(
     block_dim = 2;
     head_dim = 1;
   }
-  STD_TORCH_CHECK(key_cache.size(head_dim) == num_heads, "key_cache head dim (",
-                  key_cache.size(head_dim), ") does not match key num_heads (",
-                  num_heads, ")");
+  STD_TORCH_CHECK(key_cache.size(head_dim) == num_heads,
+                  "neither key_cache dim 1 (", key_cache.size(1),
+                  ") nor dim 2 (", key_cache.size(2),
+                  ") matches key num_heads (", num_heads, ")");
   int block_size = key_cache.size(block_dim);
 
   STD_TORCH_CHECK(head_size % 16 == 0,
