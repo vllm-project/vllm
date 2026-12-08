@@ -178,6 +178,20 @@ class BaseModelLoader(ABC):
 
                 process_weights_after_loading(model, model_config, target_device)
                 log_online_quantization_time(vllm_config)
+
+                cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "")
+                if isinstance(cache_dtype, str) and cache_dtype.startswith("manifold_"):
+                    from vllm.v1.attention.ops.manifold.format import (
+                        attach_manifold_qk_norm_weights,
+                    )
+
+                    n_qk = attach_manifold_qk_norm_weights(model)
+                    if n_qk > 0:
+                        logger.info_once(
+                            "ManifoldKV attached post-RoPE Cauchy-Schwarz "
+                            "preconditioning to %d QK-norm attention layers.",
+                            n_qk,
+                        )
             except Exception:
                 # The model runner logs the backends of a loaded model. A
                 # failed load never reaches it, but its selections were made.

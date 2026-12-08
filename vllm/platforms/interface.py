@@ -1048,9 +1048,10 @@ class Platform:
         elif (
             cache_config.cache_dtype.startswith("turboquant_")
             or cache_config.cache_dtype == "ultraquant_4bit"
+            or cache_config.cache_dtype.startswith("manifold_")
         ):
-            # TurboQuant and UltraQuant have packed K|V layouts; the standard
-            # AttentionSpec formula over-sizes them and trips
+            # TurboQuant, UltraQuant, and ManifoldKV have packed K|V layouts;
+            # the standard AttentionSpec formula over-sizes them and trips
             # unify_kv_cache_spec_page_size when all attention layers are
             # packed. With mixed skip+packed the skip layers still use the
             # standard layout — take max so mamba padding covers the largest
@@ -1062,6 +1063,12 @@ class Platform:
                 )
 
                 _pack_backend = UltraQuantAttentionBackend
+            elif cache_config.cache_dtype.startswith("manifold_"):
+                from vllm.v1.attention.backends.manifold_attn import (
+                    ManifoldAttentionBackend,
+                )
+
+                _pack_backend = ManifoldAttentionBackend
             else:
                 from vllm.v1.attention.backends.turboquant_attn import (
                     TurboQuantAttentionBackend,

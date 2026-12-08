@@ -224,6 +224,15 @@ class KVCacheManager:
             )
             for group in kv_cache_config.kv_cache_groups
         )
+        # Optional per-request BlockPool scratch/tail blocks requested by
+        # attention backends via AttentionSpec.extra_blocks_per_req.
+        self.extra_blocks_per_req: int = 0
+        self.req_to_extra_blocks: dict[str, list[KVCacheBlock]] = {}
+        for group in kv_cache_config.kv_cache_groups:
+            for s in group.kv_cache_specs.values():
+                extra = getattr(s, "extra_blocks_per_req", 0)
+                if extra > self.extra_blocks_per_req:
+                    self.extra_blocks_per_req = extra
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
@@ -233,6 +242,12 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+
+    def get_extra_block_ids(self, request_id: str) -> list[int] | None:
+        blks = self.req_to_extra_blocks.get(request_id)
+        if not blks:
+            return None
+        return [b.block_id for b in blks]
 
     @property
     def usage(self) -> float:
@@ -576,6 +591,15 @@ class KVCacheManager:
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
+        need_extra_blocks = (
+            self.extra_blocks_per_req
+            if (
+                self.extra_blocks_per_req > 0
+                and request.request_id not in self.req_to_extra_blocks
+            )
+            else 0
+        )
+
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
@@ -593,7 +617,9 @@ class KVCacheManager:
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
+            required_blocks = (
+                num_blocks_to_allocate + watermark_blocks + need_extra_blocks
+            )
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
@@ -636,7 +662,7 @@ class KVCacheManager:
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
+        required_blocks = num_blocks_to_allocate + watermark_blocks + need_extra_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
@@ -673,6 +699,10 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
+        if need_extra_blocks > 0:
+            self.req_to_extra_blocks[request.request_id] = (
+                self.block_pool.get_new_blocks(need_extra_blocks)
+            )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -713,6 +743,9 @@ class KVCacheManager:
 
         """
         self.coordinator.free(request)
+        extra_blks = self.req_to_extra_blocks.pop(request.request_id, None)
+        if extra_blks:
+            self.block_pool.free_blocks(extra_blks)
 
     def remove_skipped_blocks(
         self,
@@ -746,7 +779,11 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
-        return self.coordinator.pop_blocks_for_free(request)
+        blocks = self.coordinator.pop_blocks_for_free(request)
+        extra_blks = self.req_to_extra_blocks.pop(request.request_id, None)
+        if extra_blks:
+            blocks = list(blocks) + list(extra_blks)
+        return blocks
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.

@@ -183,3 +183,20 @@ if __name__ == "__main__":
 ```
 
 For more detailed and up-to-date examples, see the [`llm-compressor` official examples](https://github.com/vllm-project/llm-compressor/tree/main/examples/quantization_kv_cache).
+
+---
+
+## ManifoldKV (2–5 Bit Training-Free KV-Cache Compression)
+
+ManifoldKV provides training-free, zero-calibration 2-, 4-, and 5-bit paged KV-cache compression on CUDA and Intel XPU using Haar-orthogonal rotations, gated FP16 sub-block DC centering, fused post-RoPE Cauchy-Schwarz preconditioning for QK-norm models, and `BlockPool`-backed 64-token exact BF16 tails (`head_size` in `{64, 128, 256}`).
+
+- `kv_cache_dtype="manifold_4b4b"`: ~3.66× KV compression (`D=128`), lossless quality
+- `kv_cache_dtype="manifold_2b2b"`: ~6.74× KV compression (`D=128`), maximum concurrency
+- `kv_cache_dtype="manifold_5b5b_fp16"`: ~2.98× KV compression (`D=128`), near-exact quality
+
+```bash
+vllm serve Qwen/Qwen3-4B-Instruct-2507 \
+  --kv-cache-dtype manifold_4b4b
+```
+
+For mixed-mixer hybrid models (e.g., Mamba/GDN + Attention), Value scaling automatically selects finite-D projection scaling (`VLLM_MANIFOLD_VALUE_SCALE=auto`, overridable with `ols` or `proj_exact`).

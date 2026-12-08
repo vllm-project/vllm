@@ -55,6 +55,8 @@ class NewRequestData:
     prompt_is_token_ids: list[bool] | None = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # Per-request BlockPool scratch/tail block IDs (extra_blocks_per_req > 0).
+    tail_block_ids: list[int] | None = None
 
     @classmethod
     def from_request(
@@ -63,6 +65,7 @@ class NewRequestData:
         block_ids: tuple[list[int], ...],
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
+        tail_block_ids: list[int] | None = None,
     ) -> "NewRequestData":
         return cls(
             req_id=request.request_id,
@@ -81,6 +84,7 @@ class NewRequestData:
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            tail_block_ids=tail_block_ids,
         )
 
     def __setstate__(self, state: dict) -> None:

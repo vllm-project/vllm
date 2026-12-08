@@ -1786,6 +1786,9 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                tail_block_ids=self.kv_cache_manager.get_extra_block_ids(
+                    req.request_id
+                ),
             )
             for req in scheduled_new_reqs
         ]

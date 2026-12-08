@@ -185,11 +185,14 @@ class XPUPlatformBase(Platform):
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
     ) -> str:
-        # TurboQuant KV cache: route directly to TQ backend
+        # TurboQuant / ManifoldKV cache: route directly to packed KV backend
         kv_cache_dtype = attn_selector_config.kv_cache_dtype
         if kv_cache_dtype is not None and kv_cache_dtype.startswith("turboquant_"):
             logger.debug_once("Using TurboQuant attention backend.")
             return AttentionBackendEnum.TURBOQUANT.get_path()
+        if kv_cache_dtype is not None and kv_cache_dtype.startswith("manifold_"):
+            logger.debug_once("Using ManifoldKV attention backend.")
+            return AttentionBackendEnum.MANIFOLD_KV.get_path()
 
         dtype = attn_selector_config.dtype
         if attn_selector_config.use_sparse:
