@@ -1018,10 +1018,10 @@ _HUMMING_INT4_G128_CAPABILITIES = frozenset({80, 89})
 
 
 def _prefer_humming_for_int4_g128(
-    kernels: list[type[MPLinearKernel]],
+    kernels: list[type],
     config: MPLinearLayerConfig,
     compute_capability: int | None,
-) -> list[type[MPLinearKernel]]:
+) -> list[type]:
     """Move Humming directly ahead of Marlin for int4 group-128 weights, with or
     without zero points and with 16-bit activations, on SM80 and SM89. Other
     formats and devices are unmeasured and keep Marlin."""
