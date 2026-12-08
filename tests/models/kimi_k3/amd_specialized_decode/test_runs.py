@@ -363,7 +363,7 @@ def test_install_replaces_the_layers_of_a_run(monkeypatch):
     assert runs.k1s is not None and runs.k1s.numel() > 0
     once: list = []
     monkeypatch.setattr(
-        runs_mod.logger, "info_once", lambda msg, *a: once.append(msg % a)
+        runs_mod.logger, "info_once", lambda msg, *a, **k: once.append(msg % a)
     )
     runs.engaged(8)
     assert once[0].startswith(

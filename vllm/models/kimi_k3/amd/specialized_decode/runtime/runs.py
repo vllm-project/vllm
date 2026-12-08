@@ -297,6 +297,7 @@ class KdaRun:
                 self.layers[0].layer.layer_idx,
                 self.layers[-1].layer.layer_idx,
                 why,
+                scope="process",
             )
             return self.layers[0].launch(
                 step, positions, prefix_sum, block_residual, prefix_delta
@@ -500,9 +501,13 @@ class Runs:
         # width -> (runs, layers in runs, KDA layers, layers left out)
         self.stats: dict[int, tuple[int, int, int, tuple[int, ...]]] = {}
         self.heads: dict[int, list[KdaRun]] = {}
+        self.said: set[int] = set()  # widths whose engagement line is out
 
     def engaged(self, width: int) -> None:
-        """One line a worker, at the first run launch."""
+        """One line a worker (every TP rank's), at the first run launch."""
+        if width in self.said:
+            return
+        self.said.add(width)
         runs, layers, kda, left = self.stats[width]
         logger.info_once(
             "%s: %d runs, %d layers of %d KDA layers at width %d, %d in their "
@@ -516,6 +521,7 @@ class Runs:
             str(list(left)),
             self.limit,
             str(self.heads[width][0].key),
+            scope="process",
         )
 
 
