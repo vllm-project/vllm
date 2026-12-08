@@ -46,16 +46,12 @@ def resolve_moe_activation_key(
 ) -> "QuantKey | None":
     """Apply `--quantization-config.moe.activation` to `checkpoint_key`.
 
-    An explicit override wins, `null` (BF16) included: it may replace the
-    activation a checkpoint declares with a format a backend computes directly
-    (e.g. MXFP8 or int8), or request weight-only execution. Replacing a key warns
-    once, whether the checkpoint declared it or the model only defaults to it.
+    An explicit override wins, `null` (BF16) included, it may replace:
 
-    A requested key must be dynamic: static activation scales are calibrated
-    per checkpoint, so they cannot be requested, only declared by one. A key a
-    checkpoint declares as static cannot be overridden either, for the same
-    reason: the scales it calibrated would no longer describe the activations
-    the layer then runs.
+    1. the activation a checkpoint declares,
+    2. vLLM modeling declares by default (e.g. `qat_activation_key`).
+
+    A requested key override must be dynamic.
 
     This is the single place MoE selections read the override from, online
     quantized and pre-quantized alike, so they all apply the same rules.
