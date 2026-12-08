@@ -54,6 +54,9 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
 - **Leave the incoming tensor untouched.** It may be the trainer's buffer,
   which the trainer reuses. Instead, write it into the parameter and modify
   the parameter, or work on a copy: `torch.zeros_like(w)`, not `w.zero_()`.
+  For example, Mamba's `A = -exp(A_log)` uses `composed_weight_loader`, which
+  loads the checkpoint tensor into the parameter and then transforms the
+  parameter.
 - **Prefer plain copies.** A loader that only copies, slices, reshapes or
   transposes can be replayed by a load plan. One that computes on each tensor
   (a fixed scale, a reorder by index) still works, but its tensors are sent in
