@@ -12,12 +12,10 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm, vector
+from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
-from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.cute_utils.ptx_mem import ld_global_v4
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import (
     assert_not_capturing,
 )
@@ -26,18 +24,13 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
     cluster_arrive_relaxed_aligned,
     cluster_wait_aligned,
     ex2_approx_ftz,
-    fence_mbarrier_init_cluster,
     fma_ftz_f32,
     load_global_nc_s32_or,
-    load_global_nc_u32x4_address,
     load_shared_f32_address,
     load_shared_f32x2_address,
     load_shared_f32x4_address,
     map_shared_address_to_peer,
     max_ftz_f32,
-    mbarrier_arrive_expect_tx_address,
-    mbarrier_init_address,
-    mbarrier_try_wait_phase0_cluster,
     mma_m16n8k16_bf16,
     movmatrix_trans_b16,
     mul_ftz_f32,
@@ -48,7 +41,6 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
     store_async_cluster_f32x2,
     store_async_cluster_f32x4,
     store_global_u32_address,
-    store_shared_f32_address,
     store_shared_f32x4_address,
     sub_ftz_f32,
 )
@@ -98,72 +90,6 @@ def unsupported(
     return None
 
 
-def _page_ref(bt_row, index, predicate, other, shift: int):
-    if shift == 0:
-        return load_global_nc_s32_or(bt_row + Int64(index) * 4, predicate, other)
-    entry = load_global_nc_s32_or(
-        bt_row + Int64(index >> shift) * 4, predicate, Int32(0)
-    )
-    ref = (entry << shift) | (index & ((1 << shift) - 1))
-    keep = Int32(predicate)
-    return ref * keep + other * (1 - keep)
-
-
-def _qf(qr, head_dim: int) -> list:
-    frags = []
-    for h in range(head_dim // 64):
-        w0 = (*qr[4 * h], *qr[4 * h + 1])
-        w1 = (*qr[4 * h + 2], *qr[4 * h + 3])
-        frags.extend(
-            (w0[2 * s], w1[2 * s], w0[2 * s + 1], w1[2 * s + 1]) for s in range(4)
-        )
-    return frags
-
-
-def _store_qf(frag: cute.Tensor, qf, head_dim: int) -> None:
-    for s in range(head_dim // 16):
-        for i in range(4):
-            frag[4 * s + i] = qf[s][i]
-
-
-def _read_qf(frag: cute.Tensor, head_dim: int) -> list:
-    return [tuple(frag[4 * s + i] for i in range(4)) for s in range(head_dim // 16)]
-
-
-@dsl_user_op
-def _load_global_u32x4_address(address: Int64, *, loc=None, ip=None) -> tuple:
-    """Coherent 128-bit global load for producer-written Q and tail KV."""
-    ptr = llvm.inttoptr(
-        llvm.PointerType.get(1), Int64(address).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
-    )
-    vec = cute.arch.load(ptr, ir.VectorType.get([4], T.i32()), loc=loc, ip=ip)
-    return tuple(
-        Uint32(
-            vector.extract(
-                vec, dynamic_position=[], static_position=[i], loc=loc, ip=ip
-            )
-        )
-        for i in range(4)
-    )
-
-
-def _load_rows(q_base, q_stride, token0, head0, token1, head1, t, head_dim: int):
-    q0 = q_base + (Int64(token0) * q_stride + Int64(head0 * head_dim)) * 2
-    q1 = q_base + (Int64(token1) * q_stride + Int64(head1 * head_dim)) * 2
-    loaded = []
-    for h in range(head_dim // 64):
-        lane_dims = Int64(16 * t + 64 * h) * 2
-        loaded.extend(
-            (
-                _load_global_u32x4_address(q0 + lane_dims),
-                _load_global_u32x4_address(q0 + lane_dims + 16),
-                _load_global_u32x4_address(q1 + lane_dims),
-                _load_global_u32x4_address(q1 + lane_dims + 16),
-            )
-        )
-    return loaded
-
-
 def _load_page_bf16(
     regs: cute.Tensor,
     kv_base,
@@ -190,210 +116,12 @@ def _load_page_bf16(
                 element = (8 * j + g) * slot_elems + value * head_dim + 64 * h + 16 * t
                 slot = base + Int64(element) * 2
                 for half in range(2):
-                    words = (
-                        _load_global_u32x4_address(slot + 16 * half)
-                        if page_tok0 is not None
-                        else load_global_nc_u32x4_address(slot + 16 * half)
-                    )
+                    words = ld_global_v4(slot + 16 * half, nc=(page_tok0 is None))
                     for w in range(4):
                         val = words[w]
                         if value == 1 and page_tok0 is not None:
                             val = cutlass.select_(in_bounds != Int32(0), val, Uint32(0))
                         regs[32 * j + 16 * value + 8 * h + 4 * half + w] = val
-
-
-def _kv_words_bf16(regs: cute.Tensor, j: int, value: bool, head_dim: int) -> list:
-    v = int(value)
-    words = []
-    for h in range(head_dim // 64):
-        words.extend(regs[32 * j + 16 * v + 8 * h + w] for w in range(8))
-    return words
-
-
-def _scores(kw, qf, head_dim: int) -> list:
-    zero = (Float32(0.0),) * 4
-    sa = zero
-    sb = zero
-    for h in range(head_dim // 64):
-        sa = mma_m16n8k16_bf16(qf[4 * h], kw[8 * h], kw[8 * h + 1], sa, ordered=True)
-        sa = mma_m16n8k16_bf16(
-            qf[4 * h + 1], kw[8 * h + 2], kw[8 * h + 3], sa, ordered=True
-        )
-        sb = mma_m16n8k16_bf16(
-            qf[4 * h + 2], kw[8 * h + 4], kw[8 * h + 5], sb, ordered=True
-        )
-        sb = mma_m16n8k16_bf16(
-            qf[4 * h + 3], kw[8 * h + 6], kw[8 * h + 7], sb, ordered=True
-        )
-    return [add_ftz_f32(sa[e], sb[e]) for e in range(4)]
-
-
-def _online_step(s0: list, s1: list, state, o: cute.Tensor, head_dim: int):
-    m0, m1, l0, l1 = state
-    mx0 = Float32(NEG_INF)
-    mx1 = Float32(NEG_INF)
-    for x0, x1 in zip(s0, s1):
-        mx0 = max_ftz_f32(mx0, x0)
-        mx1 = max_ftz_f32(mx1, x1)
-    for offset in (1, 2):
-        mx0 = max_ftz_f32(mx0, cute.arch.shuffle_sync_bfly(mx0, offset=offset))
-        mx1 = max_ftz_f32(mx1, cute.arch.shuffle_sync_bfly(mx1, offset=offset))
-    mn0 = max_ftz_f32(m0, mx0)
-    mn1 = max_ftz_f32(m1, mx1)
-    a0 = ex2_approx_ftz(sub_ftz_f32(m0, mn0))
-    a1 = ex2_approx_ftz(sub_ftz_f32(m1, mn1))
-    ps0 = Float32(0.0)
-    ps1 = Float32(0.0)
-    p0, p1 = [], []
-    for x0, x1 in zip(s0, s1):
-        p0.append(ex2_approx_ftz(sub_ftz_f32(x0, mn0)))
-        p1.append(ex2_approx_ftz(sub_ftz_f32(x1, mn1)))
-        ps0 = add_ftz_f32(ps0, p0[-1])
-        ps1 = add_ftz_f32(ps1, p1[-1])
-    l0 = fma_ftz_f32(l0, a0, ps0)
-    l1 = fma_ftz_f32(l1, a1, ps1)
-    for j in range(head_dim // 8):
-        o[4 * j] = mul_ftz_f32(a0, o[4 * j])
-        o[4 * j + 1] = mul_ftz_f32(a0, o[4 * j + 1])
-        o[4 * j + 2] = mul_ftz_f32(a1, o[4 * j + 2])
-        o[4 * j + 3] = mul_ftz_f32(a1, o[4 * j + 3])
-    return p0, p1, (mn0, mn1, l0, l1)
-
-
-def _pv(o: cute.Tensor, p0: list, p1: list, vlo, vhi, head_dim: int) -> None:
-    pa = (
-        pack_bf16x2_rn(p0[0], p0[1]),
-        pack_bf16x2_rn(p1[0], p1[1]),
-        pack_bf16x2_rn(p0[2], p0[3]),
-        pack_bf16x2_rn(p1[2], p1[3]),
-    )
-    for j in range(head_dim // 8):
-        acc = mma_m16n8k16_bf16(
-            pa,
-            movmatrix_trans_b16(vlo[j]),
-            movmatrix_trans_b16(vhi[j]),
-            tuple(o[4 * j + i] for i in range(4)),
-            ordered=True,
-        )
-        for i in range(4):
-            o[4 * j + i] = acc[i]
-
-
-def _attend_page_bf16(
-    cur, qf, pos, lim0, lim1, low0, low1, sl2, state, o, head_dim: int
-):
-    s0, s1 = [], []
-    for j in range(2):
-        s = _scores(_kv_words_bf16(cur, j, False, head_dim), qf, head_dim)
-        for e in range(2):
-            key = pos + 8 * j + e
-            s0.append(scale_or_neg_inf(s[e], sl2, key, lim0, low0))
-            s1.append(scale_or_neg_inf(s[2 + e], sl2, key, lim1, low1))
-    p0, p1, state = _online_step(s0, s1, state, o, head_dim)
-    _pv(
-        o,
-        p0,
-        p1,
-        _kv_words_bf16(cur, 0, True, head_dim),
-        _kv_words_bf16(cur, 1, True, head_dim),
-        head_dim,
-    )
-    return state
-
-
-def _stash_partial(so, sm, sl, g, t, o, m0, m1, l0, l1, head_dim: int) -> None:
-    slot_bytes = 4 * (head_dim + 4)
-    for offset in (1, 2):
-        l0 = add_ftz_f32(l0, cute.arch.shuffle_sync_bfly(l0, offset=offset))
-        l1 = add_ftz_f32(l1, cute.arch.shuffle_sync_bfly(l1, offset=offset))
-    for h in range(head_dim // 64):
-        r0 = so + g * slot_bytes + 64 * (t + 4 * h)
-        r1 = r0 + 8 * slot_bytes
-        for q in range(4):
-            base = 32 * h + 8 * q
-            store_shared_f32x4_address(
-                r0 + 16 * q, (o[base], o[base + 1], o[base + 4], o[base + 5])
-            )
-            store_shared_f32x4_address(
-                r1 + 16 * q, (o[base + 2], o[base + 3], o[base + 6], o[base + 7])
-            )
-    first = Int32(t == 0)
-    store_shared_f32_address(sm + 4 * g, m0, first)
-    store_shared_f32_address(sl + 4 * g, l0, first)
-    store_shared_f32_address(sm + 4 * (g + 8), m1, first)
-    store_shared_f32_address(sl + 4 * (g + 8), l1, first)
-
-
-def _merge_warps_and_push_body(
-    smem, mbar, tid, rank, head_dim: int, rows: int, cluster: int
-) -> None:
-    slot_bytes = 4 * (head_dim + 4)
-    row = tid >> 3
-    i8 = tid & 7
-    s_m = WARPS * rows * slot_bytes
-    s_l = s_m + WARPS * rows * 4
-    s_recv = s_l + WARPS * rows * 4
-    ms = [
-        load_shared_f32_address(smem + s_m + 4 * (w * rows + row)) for w in range(WARPS)
-    ]
-    m = Float32(NEG_BIG)
-    for w in range(WARPS):
-        m = max_ftz_f32(m, ms[w])
-    ls = Float32(0.0)
-    chunks = head_dim // 32
-    values = [[Float32(0.0)] * 4 for _ in range(chunks)]
-    for w in range(WARPS):
-        sc = ex2_approx_ftz(sub_ftz_f32(ms[w], m))
-        ls = fma_ftz_f32(sc, load_shared_f32_address(smem + s_l + 64 * w + 4 * row), ls)
-        src = smem + w * rows * slot_bytes + row * slot_bytes + 16 * i8
-        for chunk in range(chunks):
-            a = load_shared_f32x4_address(src + 128 * chunk)
-            values[chunk] = [fma_ftz_f32(sc, a[i], values[chunk][i]) for i in range(4)]
-    peer = row & (cluster - 1)
-    sub_r = row >> 3
-    dst = map_shared_address_to_peer(
-        smem + s_recv + (sub_r * cluster + rank) * slot_bytes + 16 * i8, peer
-    )
-    remote_bar = map_shared_address_to_peer(mbar, peer)
-    for chunk in range(chunks):
-        store_async_cluster_f32x4(dst + 128 * chunk, values[chunk], remote_bar)
-    store_async_cluster_f32x2(
-        dst + 4 * head_dim, m, ls, remote_bar, Int32(i8 == 0), clobber_memory=True
-    )
-
-
-@cute.jit
-def _wait_phase0(mbar: Int32) -> None:
-    done = Int32(0)
-    while done == Int32(0):
-        done = mbarrier_try_wait_phase0_cluster(mbar)
-
-
-@cute.jit
-def _merge_cluster_8(recv: Int32, n_active: Int32, lane: Int32, head_dim: int):
-    slot_bytes = 4 * (head_dim + 4)
-    m = Float32(NEG_BIG)
-    for k in range(n_active):
-        m = max_ftz_f32(
-            m, load_shared_f32_address(recv + k * slot_bytes + 4 * head_dim)
-        )
-    ls = Float32(0.0)
-    ox = Float32(0.0)
-    oy = Float32(0.0)
-    hx = Float32(0.0)
-    hy = Float32(0.0)
-    for k in range(n_active):
-        row = recv + k * slot_bytes
-        mk = load_shared_f32_address(row + 4 * head_dim)
-        sc = ex2_approx_ftz(sub_ftz_f32(mk, m))
-        ls = fma_ftz_f32(sc, load_shared_f32_address(row + 4 * head_dim + 4), ls)
-        lo = load_shared_f32x2_address(row + 8 * lane)
-        hi = load_shared_f32x2_address(row + 256 + 8 * lane)
-        ox = fma_ftz_f32(sc, lo[0], ox)
-        oy = fma_ftz_f32(sc, lo[1], oy)
-        hx = fma_ftz_f32(sc, hi[0], hx)
-        hy = fma_ftz_f32(sc, hi[1], hy)
-    return ls, ox, oy, hx, hy
 
 
 class ErgoSwaKernel:
@@ -419,10 +147,6 @@ class ErgoSwaKernel:
         self.slot_bytes = 4 * (head_dim + 4)
         self.push_bytes = 4 * (head_dim + 2)
         self.groups = query_groups(query_rows)
-        s_m = WARPS * self.rows * self.slot_bytes
-        s_l = s_m + WARPS * self.rows * 4
-        s_recv = s_l + WARPS * self.rows * 4
-        self.smem_bytes = s_recv + self.rows * self.slot_bytes + 16
 
     @cute.jit
     def __call__(
@@ -451,7 +175,6 @@ class ErgoSwaKernel:
             grid=(num_reqs * (self.cluster * self.groups), 1, 1),
             block=(32 * WARPS, 1, 1),
             cluster=(self.cluster, 1, 1),
-            smem=self.smem_bytes,
             stream=stream,
             use_pdl=True,
             min_blocks_per_mp=1,
@@ -482,14 +205,28 @@ class ErgoSwaKernel:
         g = lane >> 2
         t = lane & 3
 
-        smem = cute.arch.alloc_smem(Uint8, self.smem_bytes, alignment=128).toint()
-        s_m = WARPS * self.rows * self.slot_bytes
-        s_l = s_m + WARPS * self.rows * 4
-        s_recv = s_l + WARPS * self.rows * 4
-        mbar = smem + s_recv + self.rows * self.slot_bytes
+        alloc = cutlass.memory.SmemAllocator()
+        s_o_ptr = alloc.allocate(
+            WARPS * self.rows * self.slot_bytes, byte_alignment=128
+        )
+        s_m = alloc.allocate_tensor(
+            Float32,
+            cute.make_layout((WARPS, self.rows), stride=(self.rows, 1)),
+            byte_alignment=16,
+        )
+        s_l = alloc.allocate_tensor(
+            Float32,
+            cute.make_layout((WARPS, self.rows), stride=(self.rows, 1)),
+            byte_alignment=16,
+        )
+        s_recv_ptr = alloc.allocate(self.rows * self.slot_bytes, byte_alignment=16)
+        mbar_ptr = alloc.allocate_array(Int64, 1, byte_alignment=8)
+        s_o = Int32(s_o_ptr.toint())
+        s_recv = Int32(s_recv_ptr.toint())
+        mbar = Int32(mbar_ptr.toint())
         if tid == Int32(0):
-            mbarrier_init_address(mbar, Int32(1), clobber_memory=True)
-            fence_mbarrier_init_cluster()
+            cute.arch.mbarrier_init(mbar_ptr, 1)
+            cute.arch.mbarrier_init_fence()
         cluster_arrive_relaxed_aligned()
 
         # Static step metadata — safe before griddepcontrol.wait()
@@ -510,13 +247,21 @@ class ErgoSwaKernel:
             Int32(Uint32(num_pages + WARPS - 1) // Uint32(WARPS)),
         )
         if tid == Int32(0):
-            mbarrier_arrive_expect_tx_address(
-                mbar,
-                n_active * (self.rows_per_rank * self.push_bytes),
-                clobber_memory=True,
+            cute.arch.mbarrier_arrive_and_expect_tx(
+                mbar_ptr, n_active * (self.rows_per_rank * self.push_bytes)
             )
 
-        entry = _page_ref(bt_row, pg, Int32(has_page), Int32(0), self.shift)
+        if cutlass.const_expr(self.shift == 0):
+            entry = load_global_nc_s32_or(
+                bt_row + Int64(pg) * 4, Int32(has_page), Int32(0)
+            )
+        else:
+            bt_entry = load_global_nc_s32_or(
+                bt_row + Int64(pg >> self.shift) * 4, Int32(has_page), Int32(0)
+            )
+            ref = (bt_entry << self.shift) | (pg & ((1 << self.shift) - 1))
+            entry = ref * Int32(has_page)
+
         cur = cute.make_rmem_tensor(cute.make_layout((64,)), Uint32)
 
         # Preload all past-token KV pages directly into registers before gdc_wait
@@ -548,17 +293,25 @@ class ErgoSwaKernel:
         r1 = r0 + 8
         token0 = b * self.padded + (r0 >> 3)
         token1 = b * self.padded + (r1 >> 3)
+        q0_ptr = q + (Int64(token0) * q_stride + Int64((r0 & 7) * self.head_dim)) * 2
+        q1_ptr = q + (Int64(token1) * q_stride + Int64((r1 & 7) * self.head_dim)) * 2
         qf_frag = cute.make_rmem_tensor(cute.make_layout((self.head_dim // 4,)), Uint32)
-        _store_qf(
-            qf_frag,
-            _qf(
-                _load_rows(
-                    q, q_stride, token0, r0 & 7, token1, r1 & 7, t, self.head_dim
-                ),
-                self.head_dim,
-            ),
-            self.head_dim,
-        )
+        for h in cutlass.range_constexpr(self.head_dim // 64):
+            lane_dims = Int64(16 * t + 64 * h) * 2
+            w0 = (
+                *ld_global_v4(q0_ptr + lane_dims),
+                *ld_global_v4(q0_ptr + lane_dims + 16),
+            )
+            w1 = (
+                *ld_global_v4(q1_ptr + lane_dims),
+                *ld_global_v4(q1_ptr + lane_dims + 16),
+            )
+            for s in cutlass.range_constexpr(4):
+                base = 4 * (4 * h + s)
+                qf_frag[base] = w0[2 * s]
+                qf_frag[base + 1] = w1[2 * s]
+                qf_frag[base + 2] = w0[2 * s + 1]
+                qf_frag[base + 3] = w1[2 * s + 1]
 
         lim0 = cutlass.min(seq_len - 1, seq_len - self.query_rows + (r0 >> 3))
         lim1 = cutlass.min(seq_len - 1, seq_len - self.query_rows + (r1 >> 3))
@@ -574,48 +327,205 @@ class ErgoSwaKernel:
         l1 = Float32(0.0)
 
         if has_page:
-            m0, m1, l0, l1 = _attend_page_bf16(
-                cur,
-                _read_qf(qf_frag, self.head_dim),
-                pg * SUBPAGE + 2 * t,
-                lim0,
-                lim1,
-                low0,
-                low1,
-                scale_log2,
-                (m0, m1, l0, l1),
-                o,
-                self.head_dim,
+            qf = [
+                tuple(qf_frag[4 * s + i] for i in range(4))
+                for s in range(self.head_dim // 16)
+            ]
+            pos = pg * SUBPAGE + 2 * t
+            s0, s1 = [], []
+            for j in cutlass.range_constexpr(2):
+                kw = [
+                    cur[32 * j + 8 * h + w]
+                    for h in range(self.head_dim // 64)
+                    for w in range(8)
+                ]
+                sa = (Float32(0.0),) * 4
+                sb = (Float32(0.0),) * 4
+                for h in cutlass.range_constexpr(self.head_dim // 64):
+                    sa = mma_m16n8k16_bf16(
+                        qf[4 * h], kw[8 * h], kw[8 * h + 1], sa, ordered=True
+                    )
+                    sa = mma_m16n8k16_bf16(
+                        qf[4 * h + 1], kw[8 * h + 2], kw[8 * h + 3], sa, ordered=True
+                    )
+                    sb = mma_m16n8k16_bf16(
+                        qf[4 * h + 2], kw[8 * h + 4], kw[8 * h + 5], sb, ordered=True
+                    )
+                    sb = mma_m16n8k16_bf16(
+                        qf[4 * h + 3], kw[8 * h + 6], kw[8 * h + 7], sb, ordered=True
+                    )
+                sc = [add_ftz_f32(sa[e], sb[e]) for e in range(4)]
+                for e in cutlass.range_constexpr(2):
+                    key = pos + 8 * j + e
+                    s0.append(scale_or_neg_inf(sc[e], scale_log2, key, lim0, low0))
+                    s1.append(scale_or_neg_inf(sc[2 + e], scale_log2, key, lim1, low1))
+
+            # Online softmax
+            mx0 = Float32(NEG_INF)
+            mx1 = Float32(NEG_INF)
+            for idx in cutlass.range_constexpr(4):
+                mx0 = max_ftz_f32(mx0, s0[idx])
+                mx1 = max_ftz_f32(mx1, s1[idx])
+            for offset in cutlass.range_constexpr(2):
+                mx0 = max_ftz_f32(
+                    mx0, cute.arch.shuffle_sync_bfly(mx0, offset=1 << offset)
+                )
+                mx1 = max_ftz_f32(
+                    mx1, cute.arch.shuffle_sync_bfly(mx1, offset=1 << offset)
+                )
+            mn0 = max_ftz_f32(m0, mx0)
+            mn1 = max_ftz_f32(m1, mx1)
+            a0 = ex2_approx_ftz(sub_ftz_f32(m0, mn0))
+            a1 = ex2_approx_ftz(sub_ftz_f32(m1, mn1))
+            ps0 = Float32(0.0)
+            ps1 = Float32(0.0)
+            p0, p1 = [], []
+            for idx in cutlass.range_constexpr(4):
+                p0.append(ex2_approx_ftz(sub_ftz_f32(s0[idx], mn0)))
+                p1.append(ex2_approx_ftz(sub_ftz_f32(s1[idx], mn1)))
+                ps0 = add_ftz_f32(ps0, p0[-1])
+                ps1 = add_ftz_f32(ps1, p1[-1])
+            l0 = fma_ftz_f32(l0, a0, ps0)
+            l1 = fma_ftz_f32(l1, a1, ps1)
+            m0 = mn0
+            m1 = mn1
+            for j in cutlass.range_constexpr(self.head_dim // 8):
+                o[4 * j] = mul_ftz_f32(a0, o[4 * j])
+                o[4 * j + 1] = mul_ftz_f32(a0, o[4 * j + 1])
+                o[4 * j + 2] = mul_ftz_f32(a1, o[4 * j + 2])
+                o[4 * j + 3] = mul_ftz_f32(a1, o[4 * j + 3])
+
+            # PV MMA
+            pa = (
+                pack_bf16x2_rn(p0[0], p0[1]),
+                pack_bf16x2_rn(p1[0], p1[1]),
+                pack_bf16x2_rn(p0[2], p0[3]),
+                pack_bf16x2_rn(p1[2], p1[3]),
             )
+            vlo = [
+                cur[16 + 8 * h + w]
+                for h in range(self.head_dim // 64)
+                for w in range(8)
+            ]
+            vhi = [
+                cur[48 + 8 * h + w]
+                for h in range(self.head_dim // 64)
+                for w in range(8)
+            ]
+            for j in cutlass.range_constexpr(self.head_dim // 8):
+                acc = mma_m16n8k16_bf16(
+                    pa,
+                    movmatrix_trans_b16(vlo[j]),
+                    movmatrix_trans_b16(vhi[j]),
+                    tuple(o[4 * j + i] for i in range(4)),
+                    ordered=True,
+                )
+                for i in cutlass.range_constexpr(4):
+                    o[4 * j + i] = acc[i]
 
         if rank < n_active:
-            _stash_partial(
-                smem + warp * self.rows * self.slot_bytes,
-                smem + s_m + 64 * warp,
-                smem + s_l + 64 * warp,
-                g,
-                t,
-                o,
-                m0,
-                m1,
-                l0,
-                l1,
-                self.head_dim,
-            )
+            # Stash warp partial to smem
+            for offset in cutlass.range_constexpr(2):
+                l0 = add_ftz_f32(
+                    l0, cute.arch.shuffle_sync_bfly(l0, offset=1 << offset)
+                )
+                l1 = add_ftz_f32(
+                    l1, cute.arch.shuffle_sync_bfly(l1, offset=1 << offset)
+                )
+            so_w = s_o + warp * self.rows * self.slot_bytes
+            for h in cutlass.range_constexpr(self.head_dim // 64):
+                r0_s = so_w + g * self.slot_bytes + 64 * (t + 4 * h)
+                r1_s = r0_s + 8 * self.slot_bytes
+                for q_i in cutlass.range_constexpr(4):
+                    base = 32 * h + 8 * q_i
+                    store_shared_f32x4_address(
+                        r0_s + 16 * q_i,
+                        (o[base], o[base + 1], o[base + 4], o[base + 5]),
+                    )
+                    store_shared_f32x4_address(
+                        r1_s + 16 * q_i,
+                        (o[base + 2], o[base + 3], o[base + 6], o[base + 7]),
+                    )
+            if t == Int32(0):
+                s_m[warp, g] = m0
+                s_l[warp, g] = l0
+                s_m[warp, g + 8] = m1
+                s_l[warp, g + 8] = l1
+
             cute.arch.barrier()
             cluster_wait_aligned()
+
+            # Merge warps and push to peer rank owning each row
             if tid < Int32(self.rows * 8):
-                _merge_warps_and_push_body(
-                    smem, mbar, tid, rank, self.head_dim, self.rows, self.cluster
+                row = tid >> 3
+                i8 = tid & 7
+                ms = [s_m[w, row] for w in range(WARPS)]
+                m = Float32(NEG_BIG)
+                for w in cutlass.range_constexpr(WARPS):
+                    m = max_ftz_f32(m, ms[w])
+                ls = Float32(0.0)
+                chunks = self.head_dim // 32
+                values = [[Float32(0.0)] * 4 for _ in range(chunks)]
+                for w in cutlass.range_constexpr(WARPS):
+                    sc = ex2_approx_ftz(sub_ftz_f32(ms[w], m))
+                    ls = fma_ftz_f32(sc, s_l[w, row], ls)
+                    src = s_o + (w * self.rows + row) * self.slot_bytes + 16 * i8
+                    for chunk in cutlass.range_constexpr(chunks):
+                        a = load_shared_f32x4_address(src + 128 * chunk)
+                        for i in cutlass.range_constexpr(4):
+                            values[chunk][i] = fma_ftz_f32(sc, a[i], values[chunk][i])
+                peer = row & (self.cluster - 1)
+                sub_r = row >> 3
+                dst = map_shared_address_to_peer(
+                    s_recv + (sub_r * self.cluster + rank) * self.slot_bytes + 16 * i8,
+                    peer,
+                )
+                remote_bar = map_shared_address_to_peer(mbar, peer)
+                for chunk in cutlass.range_constexpr(chunks):
+                    store_async_cluster_f32x4(
+                        dst + 128 * chunk, values[chunk], remote_bar
+                    )
+                store_async_cluster_f32x2(
+                    dst + 4 * self.head_dim,
+                    m,
+                    ls,
+                    remote_bar,
+                    Int32(i8 == 0),
+                    clobber_memory=True,
                 )
         else:
             cluster_wait_aligned()
 
         # Parallel row merge: warps 0..1 each merge one row owned by this rank
         if warp < Int32(self.rows_per_rank):
-            _wait_phase0(mbar)
-            recv = smem + s_recv + warp * self.cluster * self.slot_bytes
-            ls, ox, oy, hx, hy = _merge_cluster_8(recv, n_active, lane, self.head_dim)
+            cute.arch.mbarrier_wait(mbar_ptr, 0)
+            recv = s_recv + warp * self.cluster * self.slot_bytes
+            m = Float32(NEG_BIG)
+            for k in range(n_active):
+                m = max_ftz_f32(
+                    m,
+                    load_shared_f32_address(
+                        recv + k * self.slot_bytes + 4 * self.head_dim
+                    ),
+                )
+            ls = Float32(0.0)
+            ox = Float32(0.0)
+            oy = Float32(0.0)
+            hx = Float32(0.0)
+            hy = Float32(0.0)
+            for k in range(n_active):
+                row_ptr = recv + k * self.slot_bytes
+                mk = load_shared_f32_address(row_ptr + 4 * self.head_dim)
+                sc = ex2_approx_ftz(sub_ftz_f32(mk, m))
+                ls = fma_ftz_f32(
+                    sc, load_shared_f32_address(row_ptr + 4 * self.head_dim + 4), ls
+                )
+                lo = load_shared_f32x2_address(row_ptr + 8 * lane)
+                hi = load_shared_f32x2_address(row_ptr + 256 + 8 * lane)
+                ox = fma_ftz_f32(sc, lo[0], ox)
+                oy = fma_ftz_f32(sc, lo[1], oy)
+                hx = fma_ftz_f32(sc, hi[0], hx)
+                hy = fma_ftz_f32(sc, hi[1], hy)
             owned = rg * self.rows + warp * self.cluster + rank
             out_token = Int64(b * self.padded + (owned >> 3))
             out_row = (
