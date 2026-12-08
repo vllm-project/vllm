@@ -22,9 +22,6 @@ from .utils import _fully_sharded_can_replace, _not_fully_sharded_can_replace
 class RowParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
     def __init__(self, base_layer: RowParallelLinear) -> None:
         super().__init__(base_layer)
-        # forward() below all-reduces the base layer output itself, without the
-        # FP16 -> BF16 step of RowParallelLinear.forward.
-        base_layer.disable_fp16_partial_sums("LoRA")
 
         # reset input_size
         self.input_size = self.base_layer.input_size_per_partition
@@ -67,15 +64,28 @@ class RowParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
             )
             input_parallel = split_input[self.tp_rank].contiguous()
 
-        # Matrix multiply.
+        reduce_results = self.base_layer.reduce_results and self.tp_size > 1
+        deferred_bias = None
+        if (
+            reduce_results
+            and not self.base_layer.skip_bias_add
+            and current_platform.defer_lora_linear_bias()
+        ):
+            deferred_bias = self.base_layer.bias
         bias_ = (
             None
-            if (self.tp_rank > 0 or self.base_layer.skip_bias_add)
+            if (
+                deferred_bias is not None
+                or self.tp_rank > 0
+                or self.base_layer.skip_bias_add
+            )
             else self.base_layer.bias
         )
         output_parallel = self.apply(input_parallel, bias_)
-        if self.base_layer.reduce_results and self.tp_size > 1:
+        if reduce_results:
             output = tensor_model_parallel_all_reduce(output_parallel)
+            if deferred_bias is not None:
+                output = output + deferred_bias
         else:
             output = output_parallel
 

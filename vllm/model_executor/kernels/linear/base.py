@@ -14,20 +14,33 @@ from vllm.model_executor.utils import refill_derived
 def store_partial_sum_prescaled(
     layer: torch.nn.Module, name: str, tensor: torch.Tensor
 ) -> None:
-    """With FP16 partial sums, store `tensor` times the 2^-k prescale as
-    `layer.<name>`. A weight reload refills it in place (captured CUDA
-    graphs keep its address)."""
+    """With FP16 partial sums, store `tensor` prescaled as `layer.<name>`,
+    refilled in place on a weight reload (CUDA graphs keep its address)."""
     if getattr(layer, "partial_sum_scale", 1.0) != 1.0:
         refill_derived(layer, name, tensor * layer.partial_sum_scale)
 
 
-def partial_sum_prescaled(
-    layer: torch.nn.Module, name: str, tensor: torch.Tensor
-) -> torch.Tensor:
-    """`tensor` times the 2^-k prescale of FP16 partial sums, from the copy
-    stored after loading if there is one."""
+def partial_sum_args(
+    layer: torch.nn.Module,
+    out_dtype: torch.dtype,
+    scale: torch.Tensor,
+    name: str,
+    bias: torch.Tensor | None,
+) -> tuple[torch.dtype, torch.Tensor, torch.Tensor | None]:
+    """Output dtype, `scale` and bias for this call: FP16 and prescaled when
+    RowParallelLinear.forward asks for FP16 partial sums, else unchanged. The
+    prescaled `scale` is read from `layer.<name>`, stored after loading; it is
+    recomputed per call only if that step was skipped (pre-processed weights)."""
+    dtype = getattr(layer, "partial_sum_dtype", None)
+    if dtype is None:
+        return out_dtype, scale, bias
+    k = layer.partial_sum_scale
     stored = getattr(layer, name, None)
-    return tensor * layer.partial_sum_scale if stored is None else stored
+    return (
+        dtype,
+        scale * k if stored is None else stored,
+        None if bias is None else bias * k,
+    )
 
 
 # TODO: extend similarly to oracle/base.py on MOE side, to remove code duplication in

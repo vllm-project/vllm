@@ -60,6 +60,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncCalculator,
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
+    create_conv_temporal_state_spec,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
@@ -96,6 +97,7 @@ from vllm.third_party.flash_linear_attention.ops.kda import (
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from .interfaces import HasInnerState, IsHybrid, SupportsPP
 from .utils import (
@@ -647,6 +649,12 @@ class BailingMoeV3MLAAttention(nn.Module):
 class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
     # --8<-- [end:bailing_moe_v3_kimi_delta_attention]
 
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        # The conv state is `Q | K | V`, each this rank's projection.
+        size = self.num_heads * self.head_dim // self.tp_size
+        return create_conv_temporal_state_spec(spec, {"q": size, "k": size, "v": size})
+
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.GDN_ATTN
@@ -795,7 +803,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             state_len=self.conv_size - 1
         )
         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
-        if vllm_config.cache_config.mamba_cache_mode == "align":
+        if vllm_config.cache_config.enable_prefix_caching:
             self._triton_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
                 vllm_config,
                 self.local_num_heads,
@@ -814,7 +822,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         ):
             compilation_config.splitting_ops.append(splitting_op)
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment("triton")
 
     def forward(

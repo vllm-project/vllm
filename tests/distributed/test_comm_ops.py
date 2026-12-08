@@ -26,12 +26,15 @@ from vllm.distributed.device_communicators.cuda_communicator import CudaCommunic
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     TensorMetadata,
+    _RetainedHandle,
     single_pp_stage,
 )
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
+from ..models.utils import check_logprobs_close
 from ..utils import (
+    create_new_process_for_each_test,
     init_test_distributed_environment,
     multi_gpu_test,
     multi_process_parallel,
@@ -202,6 +205,7 @@ def send_recv_tensor_dict_test_worker(
         get_pp_group().send_tensor_dict(test_dict)
 
     if not get_pp_group().is_first_rank:
+        assert recv_dict is not None
         assert len(recv_dict) == len(test_dict)
         torch.testing.assert_close(recv_dict["a"], test_dict["a"])
         torch.testing.assert_close(recv_dict["b"], test_dict["b"])
@@ -222,7 +226,7 @@ def single_pp_stage_test_worker(
     """A model built in `single_pp_stage()`, such as a draft model, sees this
     rank alone as the PP group, and its PP communication stays on this rank."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    device = torch.device(f"cuda:{rank}")
+    device = torch.device(f"{current_platform.device_type}:{rank}")
     torch.accelerator.set_device_index(device)
     init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
 
@@ -289,7 +293,7 @@ def test_irecv_tensor_dict_send_allgather_postprocess_binds_keys(
         ("a", TensorMetadata("cpu", torch.int32, torch.Size([4]))),
         ("b", TensorMetadata("cpu", torch.int32, torch.Size([4]))),
     ]
-    g.recv_object = lambda src=None: metadata_list  # type: ignore[method-assign]
+    g.recv_object = lambda src=None: metadata_list  # type: ignore[method-assign,misc]
 
     ag = _DummyAllGatherGroup(world_size=2, rank_in_group=0)
     td, handles, postprocess = g.irecv_tensor_dict(all_gather_group=ag)
@@ -394,8 +398,10 @@ def test_cuda_communicator_suspend_detaches_flashinfer_workspaces(
     for workspace in workspaces:
         workspace.checkpoint_prepare.assert_called_once_with()
         workspace.checkpoint_restore.assert_called_once_with(group)
-    communicator.pynccl_comm.suspend.assert_called_once_with()
-    communicator.pynccl_comm.resume.assert_called_once_with()
+    pynccl_comm = communicator.pynccl_comm
+    assert isinstance(pynccl_comm, Mock)
+    pynccl_comm.suspend.assert_called_once_with()
+    pynccl_comm.resume.assert_called_once_with()
 
 
 def test_cuda_communicator_checkpoint_rejects_symm_mem_workspace(
@@ -422,6 +428,150 @@ def test_cuda_communicator_resume_retries_failed_restore(
     communicator.resume()
 
     assert workspace.checkpoint_restore.call_count == 2
+
+
+def _fabric_probe_must_not_run(device: int) -> bool:
+    raise AssertionError("fabric probe must not be consulted on this path")
+
+
+def _patch_fi_ar_module(
+    monkeypatch: pytest.MonkeyPatch,
+    node_count: int,
+    fabric_supported: Callable[[int], bool],
+) -> tuple[Mock, Mock]:
+    # patch flashinfer_all_reduce for CPU-only _create_workspace tests; returns
+    # the fake flashinfer_comm and the all_ranks_support_mnnvl vote mock.
+    fake_comm = Mock()
+    fake_comm.create_allreduce_fusion_workspace.return_value.mc_ptr = 1
+    vote = Mock(
+        side_effect=lambda local_supported, world_size, comm_backend: local_supported
+    )
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "flashinfer_comm", fake_comm, raising=False
+    )
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "TorchDistBackend", lambda group: group, raising=False
+    )
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace_groups", {})
+    monkeypatch.setattr(flashinfer_all_reduce, "_node_count", lambda group: node_count)
+    monkeypatch.setattr(
+        flashinfer_all_reduce,
+        "is_mnnvl_fabric_supported",
+        fabric_supported,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "all_ranks_support_mnnvl", vote, raising=False
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    return fake_comm, vote
+
+
+def _create_mnnvl_workspace(group: object | None = None):
+    return flashinfer_all_reduce._create_workspace(
+        backend="mnnvl",
+        world_size=4,
+        rank=0,
+        max_token_num=128,
+        hidden_dim=64,
+        dtype=torch.bfloat16,
+        group=group if group is not None else object(),
+    )
+
+
+def test_create_workspace_skips_mnnvl_when_multinode_fabric_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # on IB-only multi-node the creation attempt itself hangs and leaks
+    # (#51986), so the fabric must be probed before it is ever made.
+    group = object()
+    fake_comm, vote = _patch_fi_ar_module(
+        monkeypatch, node_count=2, fabric_supported=lambda device: False
+    )
+
+    assert _create_mnnvl_workspace(group) is None
+    fake_comm.create_allreduce_fusion_workspace.assert_not_called()
+    # TorchDistBackend is identity-patched: the vote must get this group's
+    # comm backend.
+    assert vote.call_args.args == (False, 4, group)
+
+
+def test_create_workspace_attempts_mnnvl_when_multinode_fabric_supported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_comm, _ = _patch_fi_ar_module(
+        monkeypatch, node_count=2, fabric_supported=lambda device: True
+    )
+
+    workspace = _create_mnnvl_workspace()
+
+    assert workspace is fake_comm.create_allreduce_fusion_workspace.return_value
+    fake_comm.create_allreduce_fusion_workspace.assert_called_once()
+
+
+def test_create_workspace_skips_fabric_probe_for_node_local_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a group confined to one node (single-node job, or TP=8 in a 2-node DP
+    # job) needs no NVLink fabric.
+    fake_comm, _ = _patch_fi_ar_module(
+        monkeypatch, node_count=1, fabric_supported=_fabric_probe_must_not_run
+    )
+
+    workspace = _create_mnnvl_workspace()
+
+    assert workspace is fake_comm.create_allreduce_fusion_workspace.return_value
+    fake_comm.create_allreduce_fusion_workspace.assert_called_once()
+
+
+def test_create_workspace_joins_collective_vote_when_local_probe_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a rank whose probe fails must still vote (as unsupported), otherwise
+    # the other ranks deadlock in the allgather.
+    def broken_probe(device: int) -> bool:
+        raise RuntimeError("NVML unavailable")
+
+    fake_comm, vote = _patch_fi_ar_module(
+        monkeypatch, node_count=2, fabric_supported=broken_probe
+    )
+
+    assert _create_mnnvl_workspace() is None
+    vote.assert_called_once()
+    assert vote.call_args.args[0] is False
+    fake_comm.create_allreduce_fusion_workspace.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "getter_name", ["get_fi_ar_workspace", "get_fi_ar_quant_workspace"]
+)
+def test_flashinfer_workspace_failure_does_not_repeat_mnnvl_vote(
+    monkeypatch: pytest.MonkeyPatch,
+    getter_name: str,
+) -> None:
+    # The public getters latch failures, keeping probes out of the per-layer path.
+    fake_comm, vote = _patch_fi_ar_module(
+        monkeypatch, node_count=2, fabric_supported=lambda device: False
+    )
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace", None)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace", None)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_workspace_failed", False)
+    monkeypatch.setattr(flashinfer_all_reduce, "_fi_ar_quant_workspace_failed", False)
+    monkeypatch.setattr(
+        flashinfer_all_reduce,
+        "_resolve_fi_ar_backend",
+        Mock(return_value=("mnnvl", False)),
+    )
+    monkeypatch.setattr(
+        flashinfer_all_reduce, "_get_tuned_standalone_max_size", Mock(return_value=None)
+    )
+    get_workspace = getattr(flashinfer_all_reduce, getter_name)
+    args = (4, 0, 128, 64, torch.bfloat16, object())
+
+    assert get_workspace(*args) is None
+    assert get_workspace(*args) is None
+    vote.assert_called_once()
+    fake_comm.create_allreduce_fusion_workspace.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -683,6 +833,7 @@ def test_isend_object_posts_size_then_object_and_releases_on_wait(
     assert posted[1][0].dtype == torch.uint8
 
     # retain holds both source tensors until wait.
+    assert isinstance(handle, _RetainedHandle)
     assert handle._retained == (posted[0][0], posted[1][0])
 
     handle.wait()
@@ -726,6 +877,7 @@ def test_isend_tensor_dict_includes_metadata_handle(
 
     for handle in handles:
         handle.wait()
+    assert isinstance(handles[0], _RetainedHandle)
     assert handles[0]._retained == ()
 
 
@@ -768,6 +920,7 @@ def test_isend_tensor_dict_self_retains_for_fire_and_forget(
     g.isend_tensor_dict(td, dst=1)
     assert len(g._pending_isends) == 1
     # reaped entries had their metadata handles waited as a backstop.
+    assert isinstance(handles0[0], _RetainedHandle)
     assert handles0[0]._retained == ()
 
 
@@ -826,171 +979,143 @@ def fp16_partial_sums_row_parallel_test_worker(
     rank: int,
     distributed_init_port: str,
 ):
-    """VLLM_TP_FP16_PARTIAL_SUMS on a TP=2 RowParallelLinear with bias:
-
-    - unquantized: bit-exact BF16 rounding of the FP16 sum of FP16 partials;
-    - block FP8 ("kernel" mode, Fp8 and compressed-tensors): matches BF16
-      partial sums up to rounding;
-    - reduce_results turned off after __init__: unscaled BF16 partial sums;
-    - quant_method.apply called outside forward: BF16;
-    - deferred all-reduce (built in deferred_fp16_partial_sums()): the
-      caller's all-reduce + unscale matches the in-layer output bit for bit;
-    - LoRA: falls back to BF16 partial sums.
-    """
-    from types import SimpleNamespace
-
-    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
-    from vllm.lora.layers import RowParallelLinearWithLoRA
-    from vllm.model_executor.kernels.linear.base import store_partial_sum_prescaled
+    """VLLM_TP_FP16_PARTIAL_SUMS on a TP=2 RowParallelLinear with bias."""
+    from vllm.config import (
+        KernelConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.config.lora import LoRAConfig
+    from vllm.lora.layers import LoRAMapping, RowParallelLinearWithLoRA
+    from vllm.lora.punica_wrapper import get_punica_wrapper
+    from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
+        CutlassFp8BlockScaledMMKernel,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
     from vllm.model_executor.layers.linear import (
         RowParallelLinear,
-        _fp16_partial_linear,
-        deferred_fp16_partial_sums,
         unscale_fp16_partial_sums,
-    )
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
-        CompressedTensorsConfig,
     )
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    device = torch.device(f"cuda:{rank}")
-    torch.accelerator.set_device_index(device)
+    torch.accelerator.set_device_index(torch.device(f"cuda:{rank}"))
     init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
 
-    m, k, n = 64, 4096, 2048
+    m, k, n, block = 64, 4096, 2048, 128
     shard = slice(rank * k // tp_size, (rank + 1) * k // tp_size)
     gen = torch.Generator(device="cuda").manual_seed(0)
     x = torch.randn(m, k, device="cuda", generator=gen).bfloat16()
     w = (torch.randn(n, k, device="cuda", generator=gen) / k**0.5).bfloat16()
     b = torch.randn(n, device="cuda", generator=gen).bfloat16()
+    x_rank = x[:, shard].contiguous()
     exact = x.double() @ w.double().T + b.double()
     rms = exact.pow(2).mean(-1, keepdim=True).sqrt()
 
-    def error(out: torch.Tensor) -> float:
-        return float(((out.double() - exact).abs() / rms).mean())
+    def error(out: torch.Tensor, ref: torch.Tensor = exact) -> float:
+        return float(((out.double() - ref.double()).abs() / rms).mean())
 
-    # unquantized ("gemm" mode)
-    errors = {}
-    for flag in ("0", "1"):
+    def build(flag: str, quant_config=None, backend: str = "auto", **kwargs):
         monkeypatch.setenv("VLLM_TP_FP16_PARTIAL_SUMS", flag)
-        with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
-            layer = RowParallelLinear(k, n, bias=True, params_dtype=torch.bfloat16)
-        assert layer._fp16_partials == ("gemm" if flag == "1" else None)
+        config = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+        config.model_config = ModelConfig(dtype="bfloat16")
+        with (
+            set_current_vllm_config(config),
+            torch.device("cuda"),
+            set_default_torch_dtype(torch.bfloat16),
+        ):
+            return RowParallelLinear(
+                k, n, params_dtype=torch.bfloat16, quant_config=quant_config, **kwargs
+            )
+
+    # Unquantized: each rank's FP32 partial sum, prescaled and rounded to FP16,
+    # all-reduced, then rounded once to BF16 and unscaled; closer to exact.
+    off, on = build("0", bias=True), build("1", bias=True)
+    for layer in (off, on):
         layer.weight.data.copy_(w[:, shard])
         layer.bias.data.copy_(b)
-        out, _ = layer(x[:, shard])
-        assert out.dtype == torch.bfloat16
-        errors[flag] = error(out)
-    part = _fp16_partial_linear(
-        x[:, shard], w[:, shard], b if rank == 0 else None, layer.partial_sum_scale
-    )
-    parts = tensor_model_parallel_all_gather(part.unsqueeze(0), dim=0)
-    expected = (parts[0] + parts[1]).bfloat16() * layer._partial_sum_unscale
-    torch.testing.assert_close(out, expected, rtol=0, atol=0)
-    assert errors["1"] < errors["0"], errors
-    # Models that reduce themselves turn reduce_results off after __init__.
-    layer.reduce_results = False
-    out, _ = layer(x[:, shard])
-    expected = part.bfloat16() * layer._partial_sum_unscale
-    torch.testing.assert_close(out, expected, rtol=0, atol=0)
-
-    # deferred all-reduce: the caller all-reduces and unscales, bit for bit
-    # the in-layer output; only layers built in deferred_fp16_partial_sums()
-    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
-        in_layer = RowParallelLinear(k, n, bias=False, params_dtype=torch.bfloat16)
-        bf16 = RowParallelLinear(
-            k, n, bias=False, params_dtype=torch.bfloat16, reduce_results=False
-        )
-        with deferred_fp16_partial_sums():
-            deferred = RowParallelLinear(
-                k, n, bias=False, params_dtype=torch.bfloat16, reduce_results=False
-            )
-    assert bf16._fp16_partials is None and deferred._fp16_partials == "gemm"
-    in_layer.weight.data.copy_(w[:, shard])
-    deferred.weight.data.copy_(w[:, shard])
-    out, _ = in_layer(x[:, shard])
-    part16, _ = deferred(x[:, shard])
-    assert part16.dtype == torch.float16
-    reduced = tensor_model_parallel_all_reduce(part16)
+    out = on(x_rank)[0]
+    part = torch.mm(x_rank, on.weight.t(), out_dtype=torch.float32)
+    if rank == 0:
+        part += b
+    parts = tensor_model_parallel_all_gather((part * 0.25).half()[None], dim=0)
     torch.testing.assert_close(
-        unscale_fp16_partial_sums(reduced, torch.bfloat16), out, rtol=0, atol=0
+        out, (parts[0] + parts[1]).bfloat16() * 4, rtol=0, atol=0
     )
+    assert error(out) < error(off(x_rank)[0])
+    # A model that all-reduces the output itself gets main's BF16 partial sums.
+    off.reduce_results = on.reduce_results = False
+    torch.testing.assert_close(on(x_rank)[0], off(x_rank)[0], rtol=0, atol=0)
+    # A caller that all-reduces the output itself and opts in gets FP16
+    # partial sums; its all-reduce + unscale gives the in-layer output.
+    in_layer = build("1", bias=False)
+    deferred = build("1", bias=False, reduce_results=False)
+    with set_current_vllm_config(VllmConfig()):
+        deferred.defer_fp16_partial_sums()
+    for layer in (in_layer, deferred):
+        layer.weight.data.copy_(w[:, shard])
+    part = deferred(x_rank)[0]
+    assert part.dtype == torch.float16
+    out = unscale_fp16_partial_sums(
+        tensor_model_parallel_all_reduce(part), torch.bfloat16
+    )
+    torch.testing.assert_close(out, in_layer(x_rank)[0], rtol=0, atol=0)
 
-    # block FP8 ("kernel" mode): same output as BF16 partial sums up to rounding
-    block = 128
     w_blocks = w.float().view(n // block, block, k // block, block)
     w_scale = w_blocks.abs().amax(dim=(1, 3)) / torch.finfo(torch.float8_e4m3fn).max
-    w_fp8 = (w_blocks / w_scale[:, None, :, None]).view(n, k)
-    w_fp8 = w_fp8.to(torch.float8_e4m3fn)
+    w_fp8 = (w_blocks / w_scale[:, None, :, None]).view(n, k).to(torch.float8_e4m3fn)
     k_shard = slice(shard.start // block, shard.stop // block)
-    fp8 = dict(num_bits=8, type="float", symmetric=True)
-    group_0 = dict(
-        targets=["Linear"],
-        weights=fp8
-        | dict(strategy="block", block_structure=[block, block], dynamic=False),
-        input_activations=fp8 | dict(strategy="group", group_size=block, dynamic=True),
-    )
-    ct_config = CompressedTensorsConfig.from_config(
-        dict(format="float-quantized", config_groups=dict(group_0=group_0), ignore=[])
-    )
-    vllm_config = VllmConfig(kernel_config=KernelConfig(linear_backend="triton"))
-    # The FP8 linear methods read model_config.dtype.
-    vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
-    for quant_config, scale_name in (
-        (ct_config, "weight_scale"),
-        (Fp8Config(weight_block_size=[block, block]), "weight_scale_inv"),
-    ):
-        outs = {}
-        for flag in ("0", "1"):
-            monkeypatch.setenv("VLLM_TP_FP16_PARTIAL_SUMS", flag)
-            with (
-                set_current_vllm_config(vllm_config),
-                torch.device("cuda"),
-                # The FP8 linear methods take their out dtype from the default.
-                set_default_torch_dtype(torch.bfloat16),
-            ):
-                layer = RowParallelLinear(
-                    k,
-                    n,
-                    bias=True,
-                    params_dtype=torch.bfloat16,
-                    quant_config=quant_config,
-                )
-                layer.weight.data.copy_(w_fp8[:, shard])
-                getattr(layer, scale_name).data.copy_(w_scale[:, k_shard])
-                layer.bias.data.copy_(b)
-                layer.quant_method.process_weights_after_loading(layer)
-            assert layer._fp16_partials == ("kernel" if flag == "1" else None)
-            outs[flag], _ = layer(x[:, shard])
-            assert outs[flag].dtype == torch.bfloat16
-        diff = float(((outs["1"].double() - outs["0"].double()).abs() / rms).mean())
-        assert diff < 1e-2, (scale_name, diff)
-        # Outside forward, quant_method.apply writes BF16.
-        assert layer.quant_method.apply(layer, x[:, shard]).dtype == torch.bfloat16
-        # A weight reload refills the prescaled block scales in place.
-        ptr = layer.partial_sum_block_scale.data_ptr()
-        store_partial_sum_prescaled(
-            layer, "partial_sum_block_scale", getattr(layer, scale_name)
-        )
-        assert layer.partial_sum_block_scale.data_ptr() == ptr
-        layer.reduce_results = False
-        out, _ = layer(x[:, shard])
-        bias = layer.bias if rank == 0 else None
-        layer.partial_sum_dtype = torch.float16  # as forward does
-        part = layer.quant_method.apply(layer, x[:, shard], bias)
-        layer.partial_sum_dtype = None
-        expected = part.bfloat16() * layer._partial_sum_unscale
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
-    # LoRA all-reduces quant_method.apply itself: back to BF16 partial sums
-    with set_current_vllm_config(vllm_config):
-        RowParallelLinearWithLoRA(layer)
-    assert layer._fp16_partials is None and layer.partial_sum_scale == 1.0
-    assert not hasattr(layer, "partial_sum_block_scale")
-    assert not hasattr(layer, "_partial_sum_unscale_fp32")
-    assert layer.quant_method.apply(layer, x[:, shard]).dtype == torch.bfloat16
+    def build_fp8(flag: str, backend: str):
+        layer = build(
+            flag, Fp8Config(weight_block_size=[block, block]), backend, bias=True
+        )
+        layer.weight.data.copy_(w_fp8[:, shard])
+        layer.weight_scale_inv.data.copy_(w_scale[:, k_shard])
+        layer.bias.data.copy_(b)
+        layer.quant_method.process_weights_after_loading(layer)
+        return layer
+
+    # Block FP8 (Triton kernel): FP16 partial sums change the output by
+    # rounding only; other callers of quant_method.apply get BF16.
+    off, on = build_fp8("0", "triton"), build_fp8("1", "triton")
+    ref, out = off(x_rank)[0], on(x_rank)[0]
+    assert not torch.equal(out, ref) and error(out, ref) < 1e-2
+    assert on.quant_method.apply(on, x_rank).dtype == torch.bfloat16
+
+    # LoRA calls quant_method.apply and all-reduces itself: with an active
+    # adapter, the flag does not change its output.
+    lora_config = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16)
+    lora_a = torch.randn(8, k, device="cuda", generator=gen).bfloat16() / 8
+    lora_b = torch.randn(n, 8, device="cuda", generator=gen).bfloat16() / 8
+    outs = []
+    for flag in ("0", "1"):
+        base = build_fp8(flag, "triton")
+        with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+            lora = RowParallelLinearWithLoRA(base)
+            lora.create_lora_weights(1, lora_config)
+            punica = get_punica_wrapper(m, 1, x.device, lora_config=lora_config)
+        lora.set_mapping(punica)
+        lora.set_lora(0, lora_a, lora_b)
+        punica.update_metadata(LoRAMapping([1] * m, [1], is_prefill=True), [1], 1, 512)
+        outs.append(lora(x_rank)[0])
+    torch.testing.assert_close(outs[1], outs[0], rtol=0, atol=0)
+
+    # CUTLASS block FP8 also takes inputs quantized by their producer.
+    if CutlassFp8BlockScaledMMKernel.is_supported()[0]:
+        on = build_fp8("1", "cutlass")
+        kernel = on.quant_method.fp8_linear
+        q, q_scale = kernel.quant_fp8(x_rank, None, None, use_triton=kernel.use_triton)
+        qa = QuantizedActivation(
+            data=q,
+            scale=q_scale,
+            orig_dtype=x_rank.dtype,
+            orig_shape=x_rank.shape,
+            quant_key=kernel.input_quant_key(),
+        )
+        torch.testing.assert_close(on(qa)[0], on(x_rank)[0], rtol=0, atol=0)
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -1033,41 +1158,34 @@ def test_multi_process_tensor_parallel(
     multi_process_parallel(monkeypatch, tp_size, 1, test_target)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
-def test_tp_fp16_partial_sums_scale_is_exact_and_overflows():
-    """The 2^-k prescale of FP16 partial sums only moves the exponent; partial
-    sums beyond 65504 * 2^k become inf, as in the quantized kernels."""
-    from vllm.model_executor.layers.linear import _fp16_partial_linear
-
-    torch.manual_seed(0)
-    x = torch.randn(64, 512, device="cuda").bfloat16()
-    w = torch.randn(256, 512, device="cuda").bfloat16()
-    plain = _fp16_partial_linear(x, w, None, 1.0)
-    scaled = _fp16_partial_linear(x, w, None, 0.25).float() * 4
-    assert plain.dtype == torch.float16
-    # exact for normal FP16 values; subnormals bound the error by 2^-24 * 4
-    normal = plain.float().abs() >= 2.0**-14 * 4
-    torch.testing.assert_close(scaled[normal], plain.float()[normal], rtol=0, atol=0)
-    assert float((scaled - plain.float()).abs().max()) <= 2.0**-24 * 4
-
-    fp16_max = torch.finfo(torch.float16).max
-    c = (1.5 * fp16_max / float((x.double() @ w.double().T).abs().max())) ** 0.5
-    xb, wb = (x.float() * c).bfloat16(), (w.float() * c).bfloat16()
-    ref = xb.double() @ wb.double().T
-    assert ref.abs().max() > fp16_max
-    overflow = _fp16_partial_linear(xb, wb, None, 1.0)
-    assert torch.isinf(overflow).any()
-    in_range = _fp16_partial_linear(xb, wb, None, 0.25).double() * 4
-    torch.testing.assert_close(
-        in_range, ref, rtol=2e-3, atol=1e-3 * float(ref.abs().max())
-    )
-
-
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 def test_tp_fp16_partial_sums_row_parallel(monkeypatch: pytest.MonkeyPatch):
     multi_process_parallel(
         monkeypatch, 2, 1, fp16_partial_sums_row_parallel_test_worker
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@create_new_process_for_each_test()
+def test_tp_fp16_partial_sums_e2e(vllm_runner, example_prompts, monkeypatch):
+    """TP=2 with VLLM_TP_FP16_PARTIAL_SUMS (torch.compile and CUDA graphs)
+    stays within rounding of the flag off."""
+    outputs = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv("VLLM_TP_FP16_PARTIAL_SUMS", flag)
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B", max_model_len=1024, tensor_parallel_size=2
+        ) as llm:
+            outputs[flag] = llm.generate_greedy_logprobs(
+                example_prompts, max_tokens=32, num_logprobs=5
+            )
+    check_logprobs_close(
+        outputs_0_lst=outputs["0"],
+        outputs_1_lst=outputs["1"],
+        name_0="bf16_partials",
+        name_1="fp16_partials",
     )
 
 
