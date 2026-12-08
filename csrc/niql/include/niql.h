@@ -1,6 +1,6 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+ * All rights reserved. SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -60,52 +60,46 @@
 extern "C" {
 #endif
 
-/* The ABI version. Within a major the header is append-only: a minor adds calls, and fields at the
- * end of size-versioned structs, and never removes; removing anything takes a new major. */
+/* The ABI version. Within a major the header is append-only: a minor adds
+ * calls, and fields at the end of size-versioned structs, and never removes;
+ * removing anything takes a new major. */
 #define NIQL_ABI_MAJOR 2
 #define NIQL_ABI_MINOR 0
-#define NIQL_VERSION "1.0.0-rc8.24"
+#define NIQL_VERSION "1.0.0-rc8.24.1"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
 
 #if defined(__GNUC__)
-#define NIQL_API __attribute__((visibility("default")))
+  #define NIQL_API __attribute__((visibility("default")))
 #else
-#define NIQL_API
+  #define NIQL_API
 #endif
 
-/* Positive outcome codes of waits. */
-#define NIQL_WOKEN 0 /* a parked waiter was woken, or the source was ready */
-#define NIQL_CHANGED 1 /* the word moved from the snapshot: no sleep happened */
+/* Positive outcome codes of waits. NIQL_WOKEN: a parked waiter was woken, or
+ * the source was ready. NIQL_CHANGED: the word moved from the snapshot, so no
+ * sleep happened. */
+#define NIQL_WOKEN 0
+#define NIQL_CHANGED 1
 
 /* ------------------------------------------------------------------ library */
-NIQL_API uint32_t
-niql_abi_major(void);
-NIQL_API uint32_t
-niql_abi_minor(void);
-NIQL_API const char *
-niql_version(void);
+NIQL_API uint32_t niql_abi_major(void);
+NIQL_API uint32_t niql_abi_minor(void);
+NIQL_API const char* niql_version(void);
 /* CLOCK_MONOTONIC now, and now + ns saturating at NIQL_FOREVER - 1. */
-NIQL_API uint64_t
-niql_now_ns(void);
-NIQL_API uint64_t
-niql_deadline_in_ns(uint64_t ns);
+NIQL_API uint64_t niql_now_ns(void);
+NIQL_API uint64_t niql_deadline_in_ns(uint64_t ns);
 /* For bindings without the header (ctypes): (NIQL_ABI_MAJOR << 16) | MINOR, and
  * the shared block sizes NIQL_DOORBELL_BYTES and NIQL_WAKEONLY_BYTES. */
-NIQL_API uint32_t
-niql_abi(void);
-NIQL_API size_t
-niql_doorbell_block_bytes(void);
-NIQL_API size_t
-niql_wakeonly_block_bytes(void);
+NIQL_API uint32_t niql_abi(void);
+NIQL_API size_t niql_doorbell_block_bytes(void);
+NIQL_API size_t niql_wakeonly_block_bytes(void);
 /* Trust check for a shared-memory segment before attaching: the
  * fd must belong to this effective user, grant nothing to group or others,
  * and hold at least min_bytes. 0, -EACCES (owner or mode), -EFAULT (size), or
  * -errno from fstat. Creating with a random name, O_CREAT|O_EXCL and mode
  * 0600, and unlinking once every peer attached, stay with the caller. */
-NIQL_API int32_t
-niql_shm_fd_check(int fd, size_t min_bytes);
+NIQL_API int32_t niql_shm_fd_check(int fd, size_t min_bytes);
 
 /* ----------------------------------------------------------------- logging
  * The library never prints. It reports rare events (a fallback
@@ -116,17 +110,18 @@ niql_shm_fd_check(int fd, size_t min_bytes);
  * bytes, without a trailing newline. Removing the hook does not wait for a
  * call already in flight. */
 typedef enum niql_log_level {
-    NIQL_LOG_ERROR = 0,
-    NIQL_LOG_WARN = 1,
-    NIQL_LOG_INFO = 2,
-    NIQL_LOG_DEBUG = 3,
+  NIQL_LOG_ERROR = 0,
+  NIQL_LOG_WARN = 1,
+  NIQL_LOG_INFO = 2,
+  NIQL_LOG_DEBUG = 3,
 } niql_log_level_t;
 
-typedef void (*niql_log_fn_t)(niql_log_level_t level, const char *msg, void *user);
+typedef void (*niql_log_fn_t)(niql_log_level_t level, const char* msg,
+                              void* user);
 /* Installs fn (NULL removes it); messages above max_level are dropped. 0, or
  * -EINVAL for a max_level outside NIQL_LOG_ERROR..NIQL_LOG_DEBUG. */
-NIQL_API int32_t
-niql_set_log_fn(niql_log_fn_t fn, void *user, niql_log_level_t max_level);
+NIQL_API int32_t niql_set_log_fn(niql_log_fn_t fn, void* user,
+                                 niql_log_level_t max_level);
 
 /* ---------------------------------------------------------------- counters
  * Per handle. Owner-thread counters are plain; counters a handle may update
@@ -136,48 +131,50 @@ niql_set_log_fn(niql_log_fn_t fn, void *user, niql_log_level_t max_level);
  * -DNIQL_STATS_TIME=1, which adds two clock reads per park.
  */
 typedef struct niql_stats {
-    uint32_t size; /* in: sizeof(niql_stats); out: bytes filled */
-    uint32_t reserved;
-    uint64_t waits; /* wait/acquire/park calls */
-    uint64_t fast; /* ready at the first check: no announce, no syscall */
-    uint64_t recheck_ready; /* announced, then the re-check found work: no park */
-    uint64_t parks; /* futex wait syscalls issued */
-    uint64_t parks_changed; /* ... that returned at once: the word had moved (EAGAIN) */
-    uint64_t woken; /* ... that slept and were woken */
-    uint64_t spurious; /* woken or EAGAIN, but the predicate still not ready */
-    uint64_t timeouts; /* waits that returned -ETIMEDOUT */
-    uint64_t timeouts_with_work; /* deadline hits where a final check found work (must stay 0) */
-    uint64_t interrupted; /* EINTR returns */
-    uint64_t notifies; /* publish/ring/release/notify calls */
-    uint64_t wakes; /* FUTEX_WAKE syscalls issued */
-    uint64_t wakes_skipped; /* notifies that made no wake syscall (nobody announced) */
-    uint64_t fd_writes; /* eventfd mirror writes */
-    uint64_t park_ns; /* (T) time inside futex waits */
-    uint64_t wait_hist_log2_ns[32]; /* (T) completed slow waits by log2(ns) */
-    uint64_t linger_slices; /* reader: linger slices that ended with nothing published */
+  uint32_t size; /* in: sizeof(niql_stats); out: bytes filled */
+  uint32_t reserved;
+  uint64_t waits; /* wait/acquire/park calls */
+  uint64_t fast;  /* ready at the first check: no announce, no syscall */
+  uint64_t recheck_ready; /* announced, then the re-check found work: no park */
+  uint64_t parks;         /* futex wait syscalls issued */
+  uint64_t parks_changed; /* ... that returned at once: the word had moved
+                             (EAGAIN) */
+  uint64_t woken;         /* ... that slept and were woken */
+  uint64_t spurious; /* woken or EAGAIN, but the predicate still not ready */
+  uint64_t timeouts; /* waits that returned -ETIMEDOUT */
+  uint64_t timeouts_with_work; /* deadline hits where a final check found work
+                                  (must stay 0) */
+  uint64_t interrupted;        /* EINTR returns */
+  uint64_t notifies;           /* publish/ring/release/notify calls */
+  uint64_t wakes;              /* FUTEX_WAKE syscalls issued */
+  uint64_t
+      wakes_skipped; /* notifies that made no wake syscall (nobody announced) */
+  uint64_t fd_writes;             /* eventfd mirror writes */
+  uint64_t park_ns;               /* (T) time inside futex waits */
+  uint64_t wait_hist_log2_ns[32]; /* (T) completed slow waits by log2(ns) */
+  uint64_t linger_slices; /* reader: linger slices that ended with nothing
+                             published */
 } niql_stats;
 
 /* Process-wide syscall counters of this library copy (relaxed atomics), for
  * the conformance suite's "zero syscalls" checks. */
 typedef struct niql_syscall_counts {
-    uint32_t size;
-    uint32_t reserved;
-    uint64_t futex_wait; /* FUTEX_WAIT_BITSET (shared or private) */
-    uint64_t futex_wake; /* FUTEX_WAKE (shared or private) */
-    uint64_t futex_waitv; /* futex_waitv */
-    uint64_t fd_write; /* eventfd/pipe mirror writes */
-    uint64_t fd_read; /* mirror drains */
-    uint64_t poll; /* poll/ppoll in fd wait sets */
-    /* Park slices (Form B): */
-    uint64_t timer_create; /* timerfd_create (Darwin test backend: kqueue) */
-    uint64_t timer_set; /* timerfd_settime arm/disarm calls (Darwin: kevent) */
-    uint64_t timer_close; /* timer fds closed */
+  uint32_t size;
+  uint32_t reserved;
+  uint64_t futex_wait;  /* FUTEX_WAIT_BITSET (shared or private) */
+  uint64_t futex_wake;  /* FUTEX_WAKE (shared or private) */
+  uint64_t futex_waitv; /* futex_waitv */
+  uint64_t fd_write;    /* eventfd/pipe mirror writes */
+  uint64_t fd_read;     /* mirror drains */
+  uint64_t poll;        /* poll/ppoll in fd wait sets */
+  /* Park slices (Form B): */
+  uint64_t timer_create; /* timerfd_create (Darwin test backend: kqueue) */
+  uint64_t timer_set;    /* timerfd_settime arm/disarm calls (Darwin: kevent) */
+  uint64_t timer_close;  /* timer fds closed */
 } niql_syscall_counts;
 
-NIQL_API void
-niql_syscall_counts_get(niql_syscall_counts *out);
-NIQL_API void
-niql_syscall_counts_reset(void);
+NIQL_API void niql_syscall_counts_get(niql_syscall_counts* out);
+NIQL_API void niql_syscall_counts_reset(void);
 
 /* ===================================================================== ring
  * One writer, N readers (1..1024), per-reader acknowledgements: a control
@@ -193,7 +190,8 @@ niql_syscall_counts_reset(void);
  * thread. A wait parks when its slot is not ready.
  */
 #define NIQL_RING_MAGIC 0x41535131u /* vLLM's ring magic */
-#define NIQL_RING_LAYOUT_ABI 1u /* the header's layout word; a block with another is -EPROTO */
+#define NIQL_RING_LAYOUT_ABI \
+  1u /* the header's layout word; a block with another is -EPROTO */
 #define NIQL_RING_HEADER_BYTES 128u
 #define NIQL_RING_MAX_READERS 1024u
 #define NIQL_RING_CREATE 0x1u /* writer only: initialize the control block */
@@ -201,95 +199,75 @@ niql_syscall_counts_reset(void);
 typedef struct niql_ring_ep niql_ring_ep;
 
 typedef struct niql_ring_snapshot {
-    uint32_t size;
-    uint32_t layout_abi;
-    uint64_t published;
-    uint32_t reader_waiters;
-    uint32_t writer_waiting;
-    uint32_t writer_closed;
-    uint32_t reserved;
+  uint32_t size;
+  uint32_t layout_abi;
+  uint64_t published;
+  uint32_t reader_waiters;
+  uint32_t writer_waiting;
+  uint32_t writer_closed;
+  uint32_t reserved;
 } niql_ring_snapshot;
 
 /* Bytes the control block needs: NIQL_RING_HEADER_BYTES + readers * stride. */
-NIQL_API size_t
-niql_ring_control_bytes(uint32_t readers, uint32_t stride);
+NIQL_API size_t niql_ring_control_bytes(uint32_t readers, uint32_t stride);
 /* 0 if the geometry and ownership are valid (what niql_ring_open checks first,
  * before it looks at the control block), else -EINVAL. */
-NIQL_API int32_t
-niql_ring_geometry_valid(uint32_t readers,
-                         uint32_t capacity,
-                         uint32_t stride,
-                         int32_t rank,
-                         uint32_t flags);
+NIQL_API int32_t niql_ring_geometry_valid(uint32_t readers, uint32_t capacity,
+                                          uint32_t stride, int32_t rank,
+                                          uint32_t flags);
 /* control: >= niql_ring_control_bytes(), 128-byte aligned, shared by all
  * participants. rank: -1 = writer, 0..readers-1 = reader. stride: 16 or 128.
  * Errors: -EINVAL geometry/ownership; -EFAULT alignment or size; -EPROTO the
  * block holds another protocol or geometry; -ENOTSUP no lock-free atomics;
  * -ENOMEM. */
-NIQL_API int32_t
-niql_ring_open(void *control,
-               size_t control_bytes,
-               uint32_t readers,
-               uint32_t capacity,
-               uint32_t stride,
-               int32_t rank,
-               uint32_t flags,
-               niql_ring_ep **out);
-NIQL_API void
-niql_ring_free(niql_ring_ep *ep); /* handle only; no effect on peers; after niql_ring_close when
-                                     other threads may ring */
+NIQL_API int32_t niql_ring_open(void* control, size_t control_bytes,
+                                uint32_t readers, uint32_t capacity,
+                                uint32_t stride, int32_t rank, uint32_t flags,
+                                niql_ring_ep** out);
+NIQL_API void niql_ring_free(
+    niql_ring_ep* ep); /* handle only; no effect on peers; after niql_ring_close
+                          when other threads may ring */
 /* Wait until this endpoint's next slot is available, then hold it.
  * *slot = seq % capacity. Returns 0, -ETIMEDOUT, -ECANCELED (own side
  * closed), -EPIPE (peer closed; readers only after draining), -EOVERFLOW,
  * -EPROTO, -EINTR (a signal: call again with the same arguments), or -EBUSY
  * (a slot is already held). It parks at once when the slot is not ready. */
-NIQL_API int32_t
-niql_ring_acquire(niql_ring_ep *ep, uint64_t deadline_ns, uint64_t *slot);
+NIQL_API int32_t niql_ring_acquire(niql_ring_ep* ep, uint64_t deadline_ns,
+                                   uint64_t* slot);
 /* The decision fast path alone (e.g. under a GIL): 0 with the slot held,
  * -EAGAIN when not ready (no announce, no syscall), or acquire's errors. */
-NIQL_API int32_t
-niql_ring_try_acquire(niql_ring_ep *ep, uint64_t *slot);
+NIQL_API int32_t niql_ring_try_acquire(niql_ring_ep* ep, uint64_t* slot);
 /* Writer: commit != 0 publishes the held slot, 0 aborts it. Reader: acks.
  * Returns 0, -EINVAL without a held slot, -ECANCELED (writer closed), or a
  * FUTEX_WAKE error. */
-NIQL_API int32_t
-niql_ring_release(niql_ring_ep *ep, int commit);
-NIQL_API int32_t
-niql_ring_cancel(niql_ring_ep *ep);
+NIQL_API int32_t niql_ring_release(niql_ring_ep* ep, int commit);
+NIQL_API int32_t niql_ring_cancel(niql_ring_ep* ep);
 /* Reader without a held slot: 1 ready, 0 not yet, or the negative error an
  * acquire would return. No syscall; consumes nothing. -EINVAL for a writer,
  * -EBUSY while a slot is held. */
-NIQL_API int32_t
-niql_ring_readable(niql_ring_ep *ep);
-NIQL_API int32_t
-niql_ring_snapshot_get(const niql_ring_ep *ep, niql_ring_snapshot *out);
-NIQL_API int32_t
-niql_ring_stats(const niql_ring_ep *ep, niql_stats *out);
-NIQL_API int32_t
-niql_ring_rank(const niql_ring_ep *ep);
-NIQL_API uint32_t
-niql_ring_capacity(const niql_ring_ep *ep);
+NIQL_API int32_t niql_ring_readable(niql_ring_ep* ep);
+NIQL_API int32_t niql_ring_snapshot_get(const niql_ring_ep* ep,
+                                        niql_ring_snapshot* out);
+NIQL_API int32_t niql_ring_stats(const niql_ring_ep* ep, niql_stats* out);
+NIQL_API int32_t niql_ring_rank(const niql_ring_ep* ep);
+NIQL_API uint32_t niql_ring_capacity(const niql_ring_ep* ep);
 
 /* The read linger touches no shared word.
  *
- * Read linger: a reader's acquire whose first `linger` parks (at most 8) are each capped at
- * every_ns (0 < every_ns <= 1 s), counted from the call; a publication ends it. Then the wait
- * goes on to the deadline as niql_ring_acquire's. linger 0 is niql_ring_acquire. -EINVAL for a
- * writer with linger, or bounds outside these. */
-NIQL_API int32_t
-niql_ring_acquire_linger(niql_ring_ep *ep,
-                         uint64_t deadline_ns,
-                         uint32_t linger,
-                         uint64_t every_ns,
-                         uint64_t *slot);
+ * Read linger: a reader's acquire whose first `linger` parks (at most 8) are
+ * each capped at every_ns (0 < every_ns <= 1 s), counted from the call; a
+ * publication ends it. Then the wait goes on to the deadline as
+ * niql_ring_acquire's. linger 0 is niql_ring_acquire. -EINVAL for a writer with
+ * linger, or bounds outside these. */
+NIQL_API int32_t niql_ring_acquire_linger(niql_ring_ep* ep,
+                                          uint64_t deadline_ns, uint32_t linger,
+                                          uint64_t every_ns, uint64_t* slot);
 /* Reader: the linger slices the last acquire left unused (after a timeout). */
-NIQL_API uint32_t
-niql_ring_linger_left(const niql_ring_ep *ep);
-/* The owner closes its handle: waits out a cancel in flight on another thread, then detaches from
- * the block; later calls return -EBADF. -EBUSY while a slot is held. Idempotent. Does not signal
- * peers (niql_ring_cancel does). */
-NIQL_API int32_t
-niql_ring_close(niql_ring_ep *ep);
+NIQL_API uint32_t niql_ring_linger_left(const niql_ring_ep* ep);
+/* The owner closes its handle: waits out a cancel in flight on another thread,
+ * then detaches from the block; later calls return -EBADF. -EBUSY while a slot
+ * is held. Idempotent. Does not signal peers (niql_ring_cancel does). */
+NIQL_API int32_t niql_ring_close(niql_ring_ep* ep);
 
 /* ================================================================ doorbell
  * One sleeper, any number of ringers: "new work was published".
@@ -319,52 +297,37 @@ typedef struct niql_doorbell niql_doorbell;
  * nonce: stored at creation, compared at attach (0 = no check). Errors:
  * -EINVAL, -EFAULT alignment/size, -EPROTO magic/ABI, -EACCES nonce,
  * -ENOTSUP, -ENOMEM, -errno from eventfd. */
-NIQL_API int32_t
-niql_doorbell_open(void *mem, size_t bytes, uint64_t nonce, uint32_t flags, niql_doorbell **out);
-NIQL_API void
-niql_doorbell_free(niql_doorbell *d);
+NIQL_API int32_t niql_doorbell_open(void* mem, size_t bytes, uint64_t nonce,
+                                    uint32_t flags, niql_doorbell** out);
+NIQL_API void niql_doorbell_free(niql_doorbell* d);
 /* 1 if a wake action (syscall or fd write) was made, 0 if none, -errno. */
-NIQL_API int32_t
-niql_doorbell_ring(niql_doorbell *d);
-NIQL_API uint32_t
-niql_doorbell_value(const niql_doorbell *d);
+NIQL_API int32_t niql_doorbell_ring(niql_doorbell* d);
+NIQL_API uint32_t niql_doorbell_value(const niql_doorbell* d);
 /* Announce with a fresh snapshot (*seen) or with the caller's earlier one.
  * -EBUSY if this handle is already armed (one sleeper). */
-NIQL_API int32_t
-niql_doorbell_arm(niql_doorbell *d, uint32_t *seen);
-NIQL_API int32_t
-niql_doorbell_arm_at(niql_doorbell *d, uint32_t seen);
-NIQL_API int32_t
-niql_doorbell_disarm(niql_doorbell *d);
+NIQL_API int32_t niql_doorbell_arm(niql_doorbell* d, uint32_t* seen);
+NIQL_API int32_t niql_doorbell_arm_at(niql_doorbell* d, uint32_t seen);
+NIQL_API int32_t niql_doorbell_disarm(niql_doorbell* d);
 /* After arm: NIQL_WOKEN, NIQL_CHANGED (no sleep), -ETIMEDOUT, -EPIPE (closed),
  * -EINTR, or -EINVAL if not armed. Always disarms. */
-NIQL_API int32_t
-niql_doorbell_park(niql_doorbell *d, uint32_t seen, uint64_t deadline_ns);
+NIQL_API int32_t niql_doorbell_park(niql_doorbell* d, uint32_t seen,
+                                    uint64_t deadline_ns);
 /* arm_at(seen) + park(seen): the "value read before checking work" form. */
-NIQL_API int32_t
-niql_doorbell_wait(niql_doorbell *d, uint32_t seen, uint64_t deadline_ns);
-NIQL_API int32_t
-niql_doorbell_close(niql_doorbell *d);
-NIQL_API int32_t
-niql_doorbell_closed(const niql_doorbell *d);
-NIQL_API int
-niql_doorbell_fd(const niql_doorbell *d); /* mirror fd, or -1 */
+NIQL_API int32_t niql_doorbell_wait(niql_doorbell* d, uint32_t seen,
+                                    uint64_t deadline_ns);
+NIQL_API int32_t niql_doorbell_close(niql_doorbell* d);
+NIQL_API int32_t niql_doorbell_closed(const niql_doorbell* d);
+NIQL_API int niql_doorbell_fd(const niql_doorbell* d); /* mirror fd, or -1 */
 /* 1: armed, poll the fd now; 0: the value already moved from `seen` (do not
  * poll; handle work now); -EINVAL without a mirror; -EBUSY if armed. */
+NIQL_API int32_t niql_doorbell_fd_arm(niql_doorbell* d, uint32_t seen);
+NIQL_API int32_t niql_doorbell_fd_disarm(niql_doorbell* d);
+NIQL_API int32_t niql_doorbell_fd_drain(niql_doorbell* d);
+NIQL_API int32_t niql_doorbell_begin(niql_doorbell* d); /* outstanding += 1 */
 NIQL_API int32_t
-niql_doorbell_fd_arm(niql_doorbell *d, uint32_t seen);
-NIQL_API int32_t
-niql_doorbell_fd_disarm(niql_doorbell *d);
-NIQL_API int32_t
-niql_doorbell_fd_drain(niql_doorbell *d);
-NIQL_API int32_t
-niql_doorbell_begin(niql_doorbell *d); /* outstanding += 1 */
-NIQL_API int32_t
-niql_doorbell_end(niql_doorbell *d); /* outstanding -= 1, then ring */
-NIQL_API uint32_t
-niql_doorbell_outstanding(const niql_doorbell *d);
-NIQL_API int32_t
-niql_doorbell_stats(const niql_doorbell *d, niql_stats *out);
+niql_doorbell_end(niql_doorbell* d); /* outstanding -= 1, then ring */
+NIQL_API uint32_t niql_doorbell_outstanding(const niql_doorbell* d);
+NIQL_API int32_t niql_doorbell_stats(const niql_doorbell* d, niql_stats* out);
 
 /* =============================================================== wake-only
  * One publisher, N sleepers (1..any) on a node: a group wake that carries a
@@ -385,27 +348,20 @@ niql_doorbell_stats(const niql_doorbell *d, niql_stats *out);
 
 typedef struct niql_wakeonly niql_wakeonly;
 
-NIQL_API int32_t
-niql_wakeonly_open(void *mem, size_t bytes, uint64_t nonce, uint32_t flags, niql_wakeonly **out);
-NIQL_API void
-niql_wakeonly_free(niql_wakeonly *w);
+NIQL_API int32_t niql_wakeonly_open(void* mem, size_t bytes, uint64_t nonce,
+                                    uint32_t flags, niql_wakeonly** out);
+NIQL_API void niql_wakeonly_free(niql_wakeonly* w);
 /* 1 if a wake syscall was made, 0 if no sleeper was announced, -EINVAL for
  * value 0, -EPIPE once closed. */
-NIQL_API int32_t
-niql_wakeonly_publish(niql_wakeonly *w, uint64_t value);
-NIQL_API int32_t
-niql_wakeonly_notify(niql_wakeonly *w);
+NIQL_API int32_t niql_wakeonly_publish(niql_wakeonly* w, uint64_t value);
+NIQL_API int32_t niql_wakeonly_notify(niql_wakeonly* w);
 /* NIQL_WOKEN with *value set, -ETIMEDOUT, -EPIPE (closed), -EINTR. */
-NIQL_API int32_t
-niql_wakeonly_wait(niql_wakeonly *w, uint64_t last, uint64_t deadline_ns, uint64_t *value);
-NIQL_API uint64_t
-niql_wakeonly_value(const niql_wakeonly *w);
-NIQL_API uint32_t
-niql_wakeonly_waiters(const niql_wakeonly *w);
-NIQL_API int32_t
-niql_wakeonly_close(niql_wakeonly *w);
-NIQL_API int32_t
-niql_wakeonly_stats(const niql_wakeonly *w, niql_stats *out);
+NIQL_API int32_t niql_wakeonly_wait(niql_wakeonly* w, uint64_t last,
+                                    uint64_t deadline_ns, uint64_t* value);
+NIQL_API uint64_t niql_wakeonly_value(const niql_wakeonly* w);
+NIQL_API uint32_t niql_wakeonly_waiters(const niql_wakeonly* w);
+NIQL_API int32_t niql_wakeonly_close(niql_wakeonly* w);
+NIQL_API int32_t niql_wakeonly_stats(const niql_wakeonly* w, niql_stats* out);
 
 /* ============================================================== eventcount
  * The generic primitive under the constructs above: a 32-bit sequence (the
@@ -417,27 +373,22 @@ niql_wakeonly_stats(const niql_wakeonly *w, niql_stats *out);
  *   waker:  publish; notify().
  */
 typedef struct niql_eventcount {
-    uint32_t seq; /* futex word */
-    uint32_t waiters; /* announced waiters */
+  uint32_t seq;     /* futex word */
+  uint32_t waiters; /* announced waiters */
 } niql_eventcount;
 
 #define NIQL_EC_PRIVATE 0x1u
 
-NIQL_API void
-niql_ec_init(niql_eventcount *ec);
-NIQL_API uint32_t
-niql_ec_value(const niql_eventcount *ec);
-NIQL_API uint32_t
-niql_ec_prepare(niql_eventcount *ec);
-NIQL_API void
-niql_ec_cancel(niql_eventcount *ec);
+NIQL_API void niql_ec_init(niql_eventcount* ec);
+NIQL_API uint32_t niql_ec_value(const niql_eventcount* ec);
+NIQL_API uint32_t niql_ec_prepare(niql_eventcount* ec);
+NIQL_API void niql_ec_cancel(niql_eventcount* ec);
 /* Parks while seq == key; always un-announces. NIQL_WOKEN, NIQL_CHANGED,
  * -ETIMEDOUT or -EINTR. */
-NIQL_API int32_t
-niql_ec_wait(niql_eventcount *ec, uint32_t key, uint64_t deadline_ns, uint32_t flags);
+NIQL_API int32_t niql_ec_wait(niql_eventcount* ec, uint32_t key,
+                              uint64_t deadline_ns, uint32_t flags);
 /* 1 if a wake syscall was made, 0 if no waiter was announced. */
-NIQL_API int32_t
-niql_ec_notify(niql_eventcount *ec, uint32_t flags);
+NIQL_API int32_t niql_ec_notify(niql_eventcount* ec, uint32_t flags);
 
 /* ================================================================ wait set
  * One wait over several sources. All futex sources: one futex_waitv
@@ -453,38 +404,28 @@ niql_ec_notify(niql_eventcount *ec, uint32_t flags);
 
 typedef struct niql_waitset niql_waitset;
 
-NIQL_API int32_t
-niql_waitset_create(uint32_t flags, niql_waitset **out);
-NIQL_API void
-niql_waitset_free(niql_waitset *ws);
-NIQL_API int32_t
-niql_waitset_clear(niql_waitset *ws);
-NIQL_API int32_t
-niql_waitset_add_ring(niql_waitset *ws, niql_ring_ep *reader, uint32_t token);
-NIQL_API int32_t
-niql_waitset_add_doorbell(niql_waitset *ws, niql_doorbell *d, uint32_t seen, uint32_t token);
-NIQL_API int32_t
-niql_waitset_add_wakeonly(niql_waitset *ws, niql_wakeonly *w, uint64_t last, uint32_t token);
+NIQL_API int32_t niql_waitset_create(uint32_t flags, niql_waitset** out);
+NIQL_API void niql_waitset_free(niql_waitset* ws);
+NIQL_API int32_t niql_waitset_clear(niql_waitset* ws);
+NIQL_API int32_t niql_waitset_add_ring(niql_waitset* ws, niql_ring_ep* reader,
+                                       uint32_t token);
+NIQL_API int32_t niql_waitset_add_doorbell(niql_waitset* ws, niql_doorbell* d,
+                                           uint32_t seen, uint32_t token);
+NIQL_API int32_t niql_waitset_add_wakeonly(niql_waitset* ws, niql_wakeonly* w,
+                                           uint64_t last, uint32_t token);
 /* key: the caller's niql_ec_value() read before it checked its work. */
-NIQL_API int32_t
-niql_waitset_add_eventcount(niql_waitset *ws,
-                            niql_eventcount *ec,
-                            uint32_t key,
-                            uint32_t ec_flags,
-                            uint32_t token);
-NIQL_API int32_t
-niql_waitset_add_fd(niql_waitset *ws, int fd, short events, uint32_t token);
+NIQL_API int32_t niql_waitset_add_eventcount(niql_waitset* ws,
+                                             niql_eventcount* ec, uint32_t key,
+                                             uint32_t ec_flags, uint32_t token);
+NIQL_API int32_t niql_waitset_add_fd(niql_waitset* ws, int fd, short events,
+                                     uint32_t token);
 /* 0 with the ready tokens (ready includes a source in an error state such as
  * a closed peer: the caller's next call on it returns the error),
  * -ETIMEDOUT, -EINTR, -ENOSYS (see above), -EINVAL. */
-NIQL_API int32_t
-niql_waitset_wait(niql_waitset *ws,
-                  uint64_t deadline_ns,
-                  uint32_t *ready,
-                  uint32_t cap,
-                  uint32_t *n_ready);
-NIQL_API int32_t
-niql_waitset_stats(const niql_waitset *ws, niql_stats *out);
+NIQL_API int32_t niql_waitset_wait(niql_waitset* ws, uint64_t deadline_ns,
+                                   uint32_t* ready, uint32_t cap,
+                                   uint32_t* n_ready);
+NIQL_API int32_t niql_waitset_stats(const niql_waitset* ws, niql_stats* out);
 
 /* ============================================================ park slices
  * Opt-in per call site, off by default everywhere: keep the waiting
@@ -511,58 +452,58 @@ niql_waitset_stats(const niql_waitset *ws, niql_stats *out);
  * wait does itself.)
  */
 typedef struct niql_slice {
-    uint32_t size; /* in: sizeof(niql_slice) */
-    uint32_t reserved;
-    uint64_t deadline_ns; /* the caller's deadline (absolute; NIQL_FOREVER: none) */
-    uint64_t slice_ns; /* 0: off */
-    uint64_t slice_for_ns; /* slicing applies this long from the first park */
-    uint64_t until_ns; /* set by the first niql_slice_next: start + slice_for */
-    uint64_t next_ns; /* the deadline niql_slice_next returned last */
-    uint64_t parks; /* niql_slice_next calls (parks of this wait) */
-    uint64_t reparks; /* slice expiries that re-parked */
+  uint32_t size; /* in: sizeof(niql_slice) */
+  uint32_t reserved;
+  uint64_t
+      deadline_ns;   /* the caller's deadline (absolute; NIQL_FOREVER: none) */
+  uint64_t slice_ns; /* 0: off */
+  uint64_t slice_for_ns; /* slicing applies this long from the first park */
+  uint64_t until_ns; /* set by the first niql_slice_next: start + slice_for */
+  uint64_t next_ns;  /* the deadline niql_slice_next returned last */
+  uint64_t parks;    /* niql_slice_next calls (parks of this wait) */
+  uint64_t reparks;  /* slice expiries that re-parked */
 } niql_slice;
 
 /* 0, or -EINVAL (NULL or size too small). */
-NIQL_API int32_t
-niql_slice_begin(niql_slice *s, uint64_t deadline_ns, uint64_t slice_ns, uint64_t slice_for_ns);
+NIQL_API int32_t niql_slice_begin(niql_slice* s, uint64_t deadline_ns,
+                                  uint64_t slice_ns, uint64_t slice_for_ns);
 
-/* One slice policy for every wait site that slices. Where the deepest idle state's exit costs
- * something and a slice can avoid it (exit >= 100 us and residency R >= 8 ms), each bound is a
- * fixed fraction of R, below R, so the governor stays shallow inside a window: the read linger's
- * cap 7R/8 and the step slice R/2, with the linger's count 8. Elsewhere, or with an unknown table,
- * the fixed bounds stay: the linger's cap 35 ms and count 8, and the step slice 20 ms. No bound is
- * below 1 ms. A site slices only where it shows a clear end-to-end cost; this gives the bounds. */
+/* One slice policy for every wait site that slices. Where the deepest idle
+ * state's exit costs something and a slice can avoid it (exit >= 100 us and
+ * residency R >= 8 ms), each bound is a fixed fraction of R, below R, so the
+ * governor stays shallow inside a window: the read linger's cap 7R/8 and the
+ * step slice R/2, with the linger's count 8. Elsewhere, or with an unknown
+ * table, the fixed bounds stay: the linger's cap 35 ms and count 8, and the
+ * step slice 20 ms. No bound is below 1 ms. A site slices only where it shows a
+ * clear end-to-end cost; this gives the bounds. */
 typedef struct niql_slice_policy {
-    uint32_t size; /* set by the caller: sizeof(niql_slice_policy) */
-    uint32_t derived; /* 1: from the idle-state table, 0: the fixed bounds */
-    uint32_t residency_us, exit_us; /* the inputs */
-    uint32_t linger_cap_ms;
-    uint32_t linger_count;
-    uint32_t step_slice_ms;
-    uint32_t reserved;
+  uint32_t size;    /* set by the caller: sizeof(niql_slice_policy) */
+  uint32_t derived; /* 1: from the idle-state table, 0: the fixed bounds */
+  uint32_t residency_us, exit_us; /* the inputs */
+  uint32_t linger_cap_ms;
+  uint32_t linger_count;
+  uint32_t step_slice_ms;
+  uint32_t reserved;
 } niql_slice_policy;
 
 /* 0, or -EINVAL. */
-NIQL_API int32_t
-niql_slice_policy_from(uint32_t residency_us, uint32_t exit_us, niql_slice_policy *out);
-/* The deepest idle state that every CPU in cpus (a bitmap of `words` 64-bit words) has enabled:
- * its target residency (the smallest of theirs) and exit latency (the largest), from
- * /sys/devices/system/cpu/cpuN/cpuidle/stateK/{residency,latency,disable} under sys_root (NULL:
- * ""; tests: a fake tree). 0; -ENOENT when a CPU of the set has no idle-state table, or the set is
- * empty; -EINVAL. */
-NIQL_API int32_t
-niql_idle_deepest(const char *sys_root,
-                  const uint64_t *cpus,
-                  uint32_t words,
-                  uint32_t *residency_us,
-                  uint32_t *exit_us);
+NIQL_API int32_t niql_slice_policy_from(uint32_t residency_us, uint32_t exit_us,
+                                        niql_slice_policy* out);
+/* The deepest idle state that every CPU in cpus (a bitmap of `words` 64-bit
+ * words) has enabled: its target residency (the smallest of theirs) and exit
+ * latency (the largest), from
+ * /sys/devices/system/cpu/cpuN/cpuidle/stateK/{residency,latency,disable} under
+ * sys_root (NULL:
+ * ""; tests: a fake tree). 0; -ENOENT when a CPU of the set has no idle-state
+ * table, or the set is empty; -EINVAL. */
+NIQL_API int32_t niql_idle_deepest(const char* sys_root, const uint64_t* cpus,
+                                   uint32_t words, uint32_t* residency_us,
+                                   uint32_t* exit_us);
 /* The absolute deadline for the next park. */
-NIQL_API uint64_t
-niql_slice_next(niql_slice *s);
+NIQL_API uint64_t niql_slice_next(niql_slice* s);
 /* After a park returned -ETIMEDOUT: 1 if it reached a slice deadline before
  * the caller's (park again), 0 if it reached the caller's deadline. */
-NIQL_API int32_t
-niql_slice_repark(niql_slice *s);
+NIQL_API int32_t niql_slice_repark(niql_slice* s);
 
 /* Form B, timer, for blocking calls that take no deadline (a CUDA event
  * sync, a blocking receive): per-thread one-shot CLOCK_MONOTONIC timerfds,
@@ -581,38 +522,31 @@ niql_slice_repark(niql_slice *s);
 #define NIQL_TIMER_MAX 8u
 
 typedef struct niql_timer_stats {
-    uint32_t size; /* in: sizeof(niql_timer_stats); out: bytes filled */
-    uint32_t reserved;
-    uint64_t arms; /* arm calls that armed */
-    uint64_t timers; /* one-shot timers armed */
-    uint64_t fired; /* ... that had expired when disarmed */
-    uint64_t disarms; /* disarm calls that disarmed something */
-    uint64_t errors; /* arm calls that failed */
-    uint64_t fds; /* timer fds this thread holds now */
+  uint32_t size; /* in: sizeof(niql_timer_stats); out: bytes filled */
+  uint32_t reserved;
+  uint64_t arms;    /* arm calls that armed */
+  uint64_t timers;  /* one-shot timers armed */
+  uint64_t fired;   /* ... that had expired when disarmed */
+  uint64_t disarms; /* disarm calls that disarmed something */
+  uint64_t errors;  /* arm calls that failed */
+  uint64_t fds;     /* timer fds this thread holds now */
 } niql_timer_stats;
 
 /* One timer at now + horizon_ns. */
-NIQL_API int32_t
-niql_timer_arm(uint64_t horizon_ns);
+NIQL_API int32_t niql_timer_arm(uint64_t horizon_ns);
 /* Timers at now + k * slice_ns for k = 1 .. max(1, slice_for_ns / slice_ns). */
-NIQL_API int32_t
-niql_timer_arm_every(uint64_t slice_ns, uint64_t slice_for_ns);
+NIQL_API int32_t niql_timer_arm_every(uint64_t slice_ns, uint64_t slice_for_ns);
 /* Timers at the given absolute CLOCK_MONOTONIC times (nonzero), e.g. the
  * pre-wake pair {predicted end - delta, predicted end + epsilon}. */
-NIQL_API int32_t
-niql_timer_arm_at(const uint64_t *expiry_ns, uint32_t n);
+NIQL_API int32_t niql_timer_arm_at(const uint64_t* expiry_ns, uint32_t n);
 /* Disarm this thread's timers: the number that had fired, 0 when none was
  * armed (no syscall), or -errno (every timer is disarmed even then). */
-NIQL_API int32_t
-niql_timer_disarm(void);
+NIQL_API int32_t niql_timer_disarm(void);
 /* Timers this thread has armed now. */
-NIQL_API int32_t
-niql_timer_armed(void);
-NIQL_API int32_t
-niql_timer_stats_get(niql_timer_stats *out);
+NIQL_API int32_t niql_timer_armed(void);
+NIQL_API int32_t niql_timer_stats_get(niql_timer_stats* out);
 /* Close this thread's timer fds now (disarming first); later arms reopen. */
-NIQL_API int32_t
-niql_timer_release(void);
+NIQL_API int32_t niql_timer_release(void);
 
 #ifdef __cplusplus
 }

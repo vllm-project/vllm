@@ -12,6 +12,8 @@ This directory is NIQL's `node` profile. NIQL is not published separately: engin
 snapshots of it, whole or as a profile (a subset). `NIQL_VERSION` pins this copy's release: the tag, the version and
 ABI, the snapshot's sha256s, and the sha256 of every file here, so the checksum gate fails on a changed, missing or
 extra file. Do not edit these files: changes go into NIQL and arrive with a new tag.
+An engine may vendor the C files reformatted to its own clang-format style:
+`NIQL_VERSION` then names the formatter and keeps each such file's snapshot sha256.
 
 This copy holds these files:
 
@@ -27,14 +29,14 @@ listed here is not compiled in this copy.
 Every construct follows one rule:
 
 | Side | Steps |
-|---|---|
+| --- | --- |
 | Sleeper | check every source; announce (seq_cst RMW or store); snapshot the futex word (seq_cst load); re-check every source; park with the kernel comparing the word, so work that lands in between returns at once |
 | Waker | publish; bump the word (seq_cst RMW); load the announcement (seq_cst); make a wake syscall only if a sleeper is announced |
 
 Handshake words are seq_cst on both sides. On Arm that means `LDAR`/`STLR`/`LDADDAL`/`CASAL`, never `LDAPR`.
 
 | Construct | API | Shape | Wakes |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Ring with acks | `niql_ring_*` | 1 writer, 1–1024 readers, per-reader acks, in shared memory | one `FUTEX_WAKE` per publish while a reader is announced |
 
 ## Building
@@ -42,7 +44,7 @@ Handshake words are seq_cst on both sides. On Arm that means `LDAR`/`STLR`/`LDAD
 An engine links these sources into its own native module. Without make, they compile with:
 
 ```bash
-cc -O2 -std=c11 -fPIC -fvisibility=hidden -pthread -Iinclude -c src/*.c
+cc -O2 -std=c11 -fPIC -fvisibility=hidden -pthread -I include -c src/*.c
 ```
 
 - `-DNIQL_STATS=0` drops the per-handle counters.
