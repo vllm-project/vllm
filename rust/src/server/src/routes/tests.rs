@@ -721,18 +721,27 @@ fn render_fake_content(content: &ChatContent, placeholder: &str) -> vllm_chat::R
 }
 
 fn qwen_multimodal_model_info() -> vllm_chat::multimodal::MultimodalModelInfo {
-    qwen_multimodal_model_info_with_options(Default::default(), Default::default())
+    qwen_multimodal_model_info_with_options(
+        Default::default(),
+        Default::default(),
+        &Default::default(),
+    )
 }
 
 fn qwen_multimodal_model_info_with_limits(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
-    qwen_multimodal_model_info_with_options(limit_mm_per_prompt, Default::default())
+    qwen_multimodal_model_info_with_options(
+        limit_mm_per_prompt,
+        Default::default(),
+        &Default::default(),
+    )
 }
 
 fn qwen_multimodal_model_info_with_options(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
     mm_processor_kwargs: std::collections::HashMap<String, serde_json::Value>,
+    media_access: &vllm_chat::multimodal::MediaAccess,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
     let config_path = std::env::temp_dir().join(format!(
         "vllm-server-qwen-config-{}.json",
@@ -753,6 +762,7 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        media_access,
         &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
@@ -811,6 +821,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &Default::default(),
         &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
@@ -6582,8 +6593,18 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
 const TINY_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 fn multimodal_render_app() -> axum::Router {
+    multimodal_render_app_with_media_access(&Default::default())
+}
+
+fn multimodal_render_app_with_media_access(
+    media_access: &vllm_chat::multimodal::MediaAccess,
+) -> axum::Router {
     let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
-        qwen_multimodal_model_info(),
+        qwen_multimodal_model_info_with_options(
+            Default::default(),
+            Default::default(),
+            media_access,
+        ),
     ));
     build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
@@ -6604,7 +6625,11 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
         }))
         .unwrap();
         let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info_with_options(Default::default(), kwargs),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                kwargs,
+                &Default::default(),
+            ),
         ));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), u32::MAX),
@@ -6632,6 +6657,134 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
     "#]]
     .assert_debug_eq(&lengths);
     assert_ne!(features[0]["kwargs_data"], features[1]["kwargs_data"]);
+}
+
+/// A chat render request for one image at `url`.
+fn render_image_request(url: &str) -> serde_json::Value {
+    json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": [{
+            "type": "image_url", "image_url": {"url": url}, "uuid": "image",
+        }]}],
+    })
+}
+
+/// A media URL whose host is off `--allowed-media-domains` is refused with
+/// Python's 400 before its host is resolved or connected.
+#[tokio::test]
+async fn render_refuses_media_host_off_allowed_domains() {
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["media.example".to_string()]),
+        ..Default::default()
+    });
+    let (status, result) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        render_image_request("http://blocked.invalid/a.png"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    expect_test::expect!["media domain 'blocked.invalid' is not in the allow list"]
+        .assert_eq(result["error"]["message"].as_str().unwrap());
+}
+
+/// A loopback media host is fetched only when `--allowed-media-domains`
+/// lists it: without a list only public addresses are fetched.
+#[tokio::test]
+async fn render_fetches_loopback_media_host_only_when_listed() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                png.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&png).await;
+        }
+    });
+    let render = async |app: &mut axum::Router, url: &str| {
+        post_json(
+            app,
+            "/v1/chat/completions/render",
+            render_image_request(url),
+        )
+        .await
+    };
+
+    let (status, result) = render(&mut multimodal_render_app(), &url).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+        ..Default::default()
+    });
+    let (status, inline) = render(&mut app, TINY_PNG_DATA_URI).await;
+    assert_eq!(status, StatusCode::OK, "{inline}");
+    let (status, fetched) = render(&mut app, &url).await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["features"], inline["features"]);
+}
+
+/// `file:` URLs are read only under `--allowed-local-media-path`: a file under
+/// it renders as the same image sent inline, and one outside it is refused
+/// with Python's 400.
+#[tokio::test]
+async fn render_reads_file_urls_only_under_allowed_local_media_path() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("media");
+    fs::create_dir(&root).unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+        .unwrap();
+    fs::write(root.join("a.png"), &png).unwrap();
+    fs::write(base.join("outside.png"), &png).unwrap();
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_local_media_path: Some(root.clone()),
+        ..Default::default()
+    });
+    let mut render = async |url: &str| {
+        post_json(
+            &mut app,
+            "/v1/chat/completions/render",
+            render_image_request(url),
+        )
+        .await
+    };
+
+    let (status, inline) = render(TINY_PNG_DATA_URI).await;
+    assert_eq!(status, StatusCode::OK, "{inline}");
+    let local_url = format!("file://{}", root.join("a.png").display());
+    let (status, local) = render(&local_url).await;
+    assert_eq!(status, StatusCode::OK, "{local}");
+    assert_eq!(local["features"], inline["features"]);
+
+    let outside = format!("file://{}", base.join("outside.png").display());
+    let (status, result) = render(&outside).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    expect_test::expect!["local media path is not allowed: <dir>/outside.png"]
+        .assert_eq(&message.replace(&base.display().to_string(), "<dir>"));
+
+    // Without the flag no local file is read.
+    let (status, result) = post_json(
+        &mut multimodal_render_app(),
+        "/v1/chat/completions/render",
+        render_image_request(&local_url),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
 }
 
 async fn render_image_chat(mm_payload: Option<&str>, uuid: Option<&str>) -> axum::body::Bytes {
@@ -7575,7 +7728,7 @@ async fn non_stream_chat_rejects_invalid_media_as_bad_request() {
     expect_test::expect![[r#"
         400 BadRequestError: base64 decode error: Invalid symbol 32, offset 3.
         400 BadRequestError: image decode error: The image format could not be determined
-        400 BadRequestError: unsupported media scheme: file"#]]
+        400 BadRequestError: local media path is not allowed: /etc/hosts"#]]
     .assert_eq(&rendered.join("\n"));
 }
 
