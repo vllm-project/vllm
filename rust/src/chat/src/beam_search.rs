@@ -20,6 +20,8 @@ impl ChatLlm {
         request: ChatRequest,
         params: BeamSearchParams,
     ) -> Result<Vec<ChatEventStream>> {
+        // Checked again when the search is prepared; checking first skips
+        // rendering and media fetches for a rejected request.
         vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let grammar_param = match request.tool_context.tool_choice {
             ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),
@@ -57,7 +59,9 @@ impl ChatLlm {
             });
         }
         let request_id = text_request.request_id.clone();
-        let (sampling, beams) = self.text.beam_search_rendered(text_request, params).await?;
+        let prepared = self.text.prepare_beam_search(text_request, params)?;
+        let sampling = prepared.effective_sampling();
+        let beams = self.text.beam_search_prepared(prepared).await?;
 
         // A failed search returns fewer streams than processors.
         beams

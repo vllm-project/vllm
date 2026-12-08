@@ -246,7 +246,7 @@ async fn beam_search_completion(
             let response_model = prepared.response_model.clone();
             let options = prepared.options.clone();
             async move {
-                let (_, beams) = (state.chat.text().beam_search(text_request, params))
+                let beams = (state.chat.text().beam_search(text_request, params))
                     .await
                     .map_err(|error| text_request_error("failed to run beam search", error))?;
                 let tokenizer = state.chat.text().tokenizer();

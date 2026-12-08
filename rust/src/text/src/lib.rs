@@ -15,7 +15,7 @@ pub use backend::{
     DefaultMaxTokens, DynTextBackend, GenerationConfigMode, SamplingHints, SamplingLimits,
     TextBackend,
 };
-pub use beam_search::{BeamSearchParams, validate_beam_search_request};
+pub use beam_search::{BeamSearchParams, PreparedBeamSearch, validate_beam_search_request};
 pub use error::{Error, ErrorKind, LogprobsError, Result, SamplingParamsError, TokenIdsError};
 use futures::Stream;
 pub use lower::{

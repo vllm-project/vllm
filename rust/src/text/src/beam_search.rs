@@ -510,39 +510,55 @@ fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> Sam
     }
 }
 
+/// A beam search ready to run: validated, lowered with the per-step sampling
+/// parameters, and with its token budget resolved.
+#[derive(Debug)]
+pub struct PreparedBeamSearch {
+    text_request: TextRequest,
+    /// Every step request copies this one, with the beam's tokens appended to
+    /// the prompt.
+    step_template: GenerateRequest,
+    sampling: EffectiveSampling,
+    search: BeamSearch,
+}
+
+impl PreparedBeamSearch {
+    /// The search's sampling values: the step requests' values, with the
+    /// search's own token budget.
+    pub fn effective_sampling(&self) -> EffectiveSampling {
+        self.sampling
+    }
+}
+
 impl TextLlm {
     /// Run beam search on a completions request, recording its render
     /// (tokenization) like [`Self::generate_n`].
     ///
-    /// Return the search's sampling values and one finished stream per beam, best
-    /// first, or one error stream if a step fails. Dropping the future aborts the
-    /// in-flight step requests.
+    /// Return one finished stream per beam, best first, or one error stream if
+    /// a step fails. Dropping the future aborts the in-flight step requests.
     pub async fn beam_search(
         &self,
         request: TextRequest,
         params: BeamSearchParams,
-    ) -> Result<(EffectiveSampling, Vec<impl TextOutputStream + use<>>)> {
-        validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
-        self.run_beam_search(request, params, true).await
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        let render_start = Instant::now();
+        let prepared = self.prepare_beam_search(request, params)?;
+        METRICS.renderer.observe_request_render_duration(
+            &self.served_model_name,
+            RenderRequestType::Completion,
+            render_start.elapsed(),
+        );
+        self.beam_search_prepared(prepared).await
     }
 
-    /// Like [`Self::beam_search`], for a request its caller already checked
-    /// with [`validate_beam_search_request`], rendered and recorded, such as
-    /// a chat request.
-    pub async fn beam_search_rendered(
-        &self,
-        request: TextRequest,
-        params: BeamSearchParams,
-    ) -> Result<(EffectiveSampling, Vec<impl TextOutputStream + use<>>)> {
-        self.run_beam_search(request, params, false).await
-    }
-
-    async fn run_beam_search(
+    /// Check a request with [`validate_beam_search_request`], lower it with
+    /// the per-step sampling parameters, and resolve its token budget.
+    pub fn prepare_beam_search(
         &self,
         mut request: TextRequest,
         params: BeamSearchParams,
-        record_render: bool,
-    ) -> Result<(EffectiveSampling, Vec<impl TextOutputStream + use<>>)> {
+    ) -> Result<PreparedBeamSearch> {
+        validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let BeamSearchParams {
             beam_width,
             length_penalty,
@@ -559,32 +575,19 @@ impl TextLlm {
         let ignore_eos = request.sampling_params.ignore_eos;
         request.sampling_params = step_sampling_params(&request.sampling_params, beam_width);
 
-        let render_start = Instant::now();
         let prepared = self.processor.prepare(request)?;
-        if record_render {
-            METRICS.renderer.observe_request_render_duration(
-                &self.served_model_name,
-                RenderRequestType::Completion,
-                render_start.elapsed(),
-            );
-        }
         let step_sampling = prepared.effective_sampling();
         let PreparedTextRequest {
             text_request,
             generate_request: step_template,
         } = prepared;
-        let prompt_token_ids: Arc<[u32]> = step_template.prompt_token_ids.as_slice().into();
         let max_tokens = resolve_max_tokens(
             user_max_tokens,
             sampling_hints.default_max_tokens,
             self.processor.max_model_len(),
-            prompt_token_ids.len() as u32,
+            step_template.prompt_token_ids.len() as u32,
         )?;
-        let sampling = EffectiveSampling {
-            max_tokens,
-            ..step_sampling
-        };
-        let mut search = BeamSearch::new(
+        let search = BeamSearch::new(
             beam_width.get() as usize,
             length_penalty,
             eos_token_ids,
@@ -593,9 +596,32 @@ impl TextLlm {
             // `-1` returns every entry.
             requested_logprobs.map(|n| usize::try_from(n).map_or(usize::MAX, |n| n + 1)),
         );
+        Ok(PreparedBeamSearch {
+            text_request,
+            step_template,
+            sampling: EffectiveSampling {
+                max_tokens,
+                ..step_sampling
+            },
+            search,
+        })
+    }
 
+    /// Run a prepared beam search and return one finished stream per beam,
+    /// best first, or one error stream if a step fails. Dropping the future
+    /// aborts the in-flight step requests.
+    pub async fn beam_search_prepared(
+        &self,
+        PreparedBeamSearch {
+            text_request,
+            step_template,
+            sampling,
+            mut search,
+        }: PreparedBeamSearch,
+    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        let prompt_token_ids: Arc<[u32]> = step_template.prompt_token_ids.as_slice().into();
         let registered = self.beam_searches.register(step_template.request_id.clone());
-        for _ in 0..max_tokens {
+        for _ in 0..sampling.max_tokens {
             // Cancellation wins a tie, so no step is submitted after it, and
             // drops the step requests in flight, which aborts them.
             let step = self.run_step(&step_template, &search);
@@ -616,10 +642,11 @@ impl TextLlm {
                     logprobs: None,
                     finish_reason: error,
                 };
-                return Ok((
-                    sampling,
-                    vec![self.beam_output_stream(&text_request, error_beam, &prompt_token_ids)],
-                ));
+                return Ok(vec![self.beam_output_stream(
+                    &text_request,
+                    error_beam,
+                    &prompt_token_ids,
+                )]);
             }
             if step_outputs.iter().any(|output| output.finish_reason.is_abort()) {
                 search.aborted = true;
@@ -639,10 +666,9 @@ impl TextLlm {
             }
         }
 
-        let beams = (search.into_beams().into_iter())
+        Ok((search.into_beams().into_iter())
             .map(|beam| self.beam_output_stream(&text_request, beam, &prompt_token_ids))
-            .collect();
-        Ok((sampling, beams))
+            .collect())
     }
 
     async fn run_step(
