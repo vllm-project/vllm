@@ -242,9 +242,6 @@ def hc_down_silu_sm100(
     return lowrank, inj_out
 
 
-HC_DOWN_TRITON_MAX_M = 64
-
-
 def _hc_down_config(num_tokens: int, n: int, k: int, num_sms: int) -> tuple[int, ...]:
     """(SPLIT_K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages).
 
@@ -324,7 +321,7 @@ def _hc_down_silu_epilogue_kernel(
 def hc_down_silu_triton(
     xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Split-K down+inject GEMM + SiLU for M <= HC_DOWN_TRITON_MAX_M.
+    """Split-K down+inject GEMM + SiLU for small M (the caller caps M per K).
 
     Same outputs as the Linear module + hc_silu (SiLU of the bf16-rounded
     accumulator) up to fp32 summation order. Pad rows of `w_down` are skipped.

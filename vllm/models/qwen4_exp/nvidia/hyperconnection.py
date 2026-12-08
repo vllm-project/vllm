@@ -39,7 +39,6 @@ from ..common.hyperconnection import (
 )
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
-    HC_DOWN_TRITON_MAX_M,
     SM100_DOWN_MIN_M,
     BlockOutput,
     GatedSharedMoEOutput,
@@ -138,9 +137,7 @@ class GatedResidual(nn.Module):
             # Measured on A100, A10, L40S, L4 and RTX 3080: the Triton path is
             # never slower than Linear + hc_silu up to these M, and cuBLAS wins
             # at most M above them on the datacenter GPUs.
-            self._hc_down_triton_max_m = (
-                32 if weight.shape[1] > 8192 else HC_DOWN_TRITON_MAX_M
-            )
+            self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
         else:
             self._use_hc_down_silu_sm100 = False
             self.input_mix_weight_down = ReplicatedLinear(
