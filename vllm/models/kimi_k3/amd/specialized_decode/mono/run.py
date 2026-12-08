@@ -173,6 +173,10 @@ ROW_INTS = (
     "st_stride",
     "slot",
     "zero",
+    # 1 (``RunBuild.ent`` builds; the run's first row only): the row has no K1,
+    # its K2 body is the launch's entry body (DESIGN.md 7c). Its core rows are
+    # in CT under K2's tag when the launch starts, its K1 regions are not read
+    "skip_k1",
 )
 ROW_FIELDS = ROW_PTRS + ROW_INTS
 ROW_WORDS = 48  # int64 words a row
@@ -406,6 +410,8 @@ class RunBuild:
     # as the standalone K2 writes it (that copy hides behind the w_sgu stream:
     # loads-first costs the standalone K2 0.2 us, rootcause.md "Stream test")
     gx: int = 1
+    # 1: a row's ``skip_k1`` word is read (one LDS read and a branch a layer)
+    ent: int = 0
 
     def __post_init__(self):
         wide = self.tokens > XB_ALL
@@ -936,6 +942,10 @@ def k2_body(c, key):
         nxt = task + BLOCKS
         ops_n = k2b.ug_loads(c, fx.min(nxt, last))
         k2b.stage_ug(c, task, ops)
+        if const_expr(on):
+            # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
+            if task < 3 * BLOCKS:
+                stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
         task = nxt
         ops = ops_n
     tid, bid = rekey(c, key)
@@ -1105,6 +1115,7 @@ def build(key: RunBuild):
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
+        + (f"_en{key.ent}" if key.ent else "")
         + ("_ns" if key.stream_states else "")
         + ("_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
@@ -1335,7 +1346,11 @@ def build(key: RunBuild):
             c.update(ch)
             return c
 
-        k1_body(c1, ch, cp, key, li)
+        if const_expr(key.ent):
+            if ent32(env, r0 + _AT["skip_k1"] // 8) == 0:
+                k1_body(c1, ch, cp, key, li)
+        else:
+            k1_body(c1, ch, cp, key, li)
         k2_body(k2_ctx(mb2, 128 + slot, RowArgs(env, r0, _K2_NAMES), tl0 + TL_K2), key)
 
     @traced
@@ -1565,12 +1580,13 @@ def row_words(
     w_up,
     out,
     slot,
+    skip_k1=0,
 ) -> list[int]:
     """One layer's descriptor row (``ROW_FIELDS`` order): K1's arguments as
     ``kda.kda_pre``'s (``delta`` of the run's first layer only; ``core`` and
     ``out`` of an inner layer only for a ``dbg`` build, else 0 / None), K2's as
     ``layer.k2_launch``'s (``m_*`` its AttnRes weights), ``slot`` the layer's
-    mailbox slot (its index)."""
+    mailbox slot (its index); ``skip_k1``: ``ROW_INTS``."""
     p = kda.ptr
     v = {
         "prefix": prefix.data_ptr(),
@@ -1615,6 +1631,7 @@ def row_words(
         "st_stride": st_idx.stride(0),
         "slot": slot,
         "zero": 0,
+        "skip_k1": skip_k1,
     }
     words = [v[name] for name in ROW_FIELDS]
     return words + [0] * (ROW_WORDS - len(words))
@@ -1625,6 +1642,7 @@ def fill_table(table: torch.Tensor, rows: list[list[int]]) -> None:
     int64 (a row past the run's stays as it is)."""
     assert table.dtype == torch.int64 and table.shape == (MAX_LAYERS, ROW_WORDS)
     assert len(rows) <= MAX_LAYERS
+    assert not any(r[_AT["skip_k1"] // 8] for r in rows[1:]), "skip_k1: the first row"
     host = torch.tensor(rows, dtype=torch.int64)
     table[: len(rows)].copy_(host)
 

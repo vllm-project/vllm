@@ -1200,15 +1200,25 @@ def build(key: K2Build):
                     nxt = task + BLOCKS
                     ops_n = k2b.ug_loads(c, nxt)
                     k2b.stage_ug(c, task, ops)
+                    if const_expr(on):
+                        if task < 3 * BLOCKS:
+                            stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
                     task = nxt
                     ops = ops_n
                 if task < total:
                     k2b.stage_ug(c, task, ops)
+                    if const_expr(on):
+                        if task < 3 * BLOCKS:
+                            stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
             else:
                 while task < total:
                     nxt = task + BLOCKS
                     ops_n = k2b.ug_loads(c, fx.min(nxt, last))
                     k2b.stage_ug(c, task, ops)
+                    if const_expr(on):
+                        # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
+                        if task < 3 * BLOCKS:
+                            stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
                     task = nxt
                     ops = ops_n
             stamp(on, tls, tid, 3)
