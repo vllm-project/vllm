@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 import vllm.envs as envs
 
 if TYPE_CHECKING:
+    from importlib.metadata import EntryPoint
+
     from vllm.plugins.endpoint_plugins.interface import EndpointPlugin
     from vllm.tasks import SupportedTask
 
@@ -31,6 +33,22 @@ ENDPOINT_PLUGINS_GROUP = "vllm.endpoint_plugins"
 
 # make sure one process only loads plugins once
 plugins_loaded = False
+
+
+def plugins_to_load(group: str) -> "list[EntryPoint]":
+    """The entry points of `group` that its loader loads, without loading
+    them: those named in `VLLM_PLUGINS`, or all of them when it is unset, except
+    endpoint plugins, which load only when `VLLM_PLUGINS` names them."""
+    from importlib.metadata import entry_points
+
+    allowed_plugins = envs.VLLM_PLUGINS
+    if allowed_plugins is None and group == ENDPOINT_PLUGINS_GROUP:
+        return []
+    return [
+        plugin
+        for plugin in entry_points(group=group)
+        if allowed_plugins is None or plugin.name in allowed_plugins
+    ]
 
 
 def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
@@ -60,16 +78,15 @@ def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
         )
 
     plugins = dict[str, Callable[[], Any]]()
-    for plugin in discovered_plugins:
-        if allowed_plugins is None or plugin.name in allowed_plugins:
-            if allowed_plugins is not None:
-                log_level("Loading plugin %s", plugin.name)
+    for plugin in plugins_to_load(group):
+        if allowed_plugins is not None:
+            log_level("Loading plugin %s", plugin.name)
 
-            try:
-                func = plugin.load()
-                plugins[plugin.name] = func
-            except Exception:
-                logger.exception("Failed to load plugin %s", plugin.name)
+        try:
+            func = plugin.load()
+            plugins[plugin.name] = func
+        except Exception:
+            logger.exception("Failed to load plugin %s", plugin.name)
 
     return plugins
 
@@ -103,10 +120,9 @@ def load_endpoint_plugins(
     larger exposed network surface.
 
     A discovered plugin is loaded only if both hold:
-      - it is named in `VLLM_PLUGINS` (enforced by not calling the loader
-        at all when `VLLM_PLUGINS` is unset). Note that `VLLM_PLUGINS=""`
-        parses to `[""]`, not `None`, so it is treated as a (non strict)
-        allowlist that matches no plugin name, not as "unset".
+      - it is named in `VLLM_PLUGINS` (see `plugins_to_load`). Note that
+        `VLLM_PLUGINS=""` parses to `[""]`, not `None`, so it is treated as a
+        (non strict) allowlist that matches no plugin name, not as "unset".
       - its `required_tasks` is `None` or intersects `supported_tasks`.
 
     Args:
@@ -121,6 +137,7 @@ def load_endpoint_plugins(
 
     from vllm.plugins.endpoint_plugins.interface import validate_endpoint_plugin_hooks
 
+    # `plugins_to_load` loads none of them without `VLLM_PLUGINS`; say why.
     if envs.VLLM_PLUGINS is None:
         discovered = entry_points(group=ENDPOINT_PLUGINS_GROUP)
         if discovered:
