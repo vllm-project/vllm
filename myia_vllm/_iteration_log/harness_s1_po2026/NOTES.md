@@ -890,3 +890,52 @@ On the 71 units of the three corpora a constant `relancer` gives 50/71 = 70.4 %;
 
 **Next, stated before any call.** (a) No model call: read bar 3 two ways on the pooled passes — same sentence as the gold quote, and same comment — to learn whether 25–41 % is a search failure or a sentence-selection failure. (b) Candidate v15: the model no longer answers one four-way question; it fills two closed fields — what the last comment reports delivered, and what the **next** step waits for and on whom (nobody, a lane of the fleet, a coordinator, outside the fleet, the user, a date) — and the rule decides from the second alone. The third class is admitted on a test, not on a keyword list. C4 then becomes in sample for v15, so a fifth blind corpus is needed before any claim. (c) Decision taken by this lane and recorded here: v15 gets one pre-registered attempt on that fifth corpus; if bar 1 fails there, S1 is parked as what its evidence supports — a reading list (decision, cited passages, draft ask), never a sender.
 
+## Bar 3 read two ways (2026-12-08, 07:4xZ, zero model call) — the published bar is not a search failure, and it is not a sentence-selection failure either
+
+Definitions written before opening any result (`bar3-preregistration.md`, with its two amendments), scripts
+`bar3.py` then `bar3b.py`, outputs `bar3.out` / `bar3b.out` / `bar3b-cases*.txt`. On the same stored passes and
+the same delivered sets as the scorer, over **all** cited passages (the first run read comments only; the
+reconciliation against the scorer named the two C3 units whose evidence is a body head — `Maintenance#429` B9
+and `#237` B9/B10 — and the filter was corrected before any verdict was written). Three measures of how much of
+the gold quote a triage's cited evidence carries:
+
+- **C, the published bar** — longest match against the whole cited passage, normalised whitespace only.
+- **P** — the same, with markdown syntax removed from **both** sides. Result: **P = C everywhere, not one
+  exception.** The gap is not formatting.
+- **PS** — the same against **one sentence** of the cited passage (the harness's own sentence split).
+
+| pool (delivered triages) | C | PS |
+|---|---|---|
+| BL-24, 5 passes | 18/93 = 19.4 % | 13/93 = 14.0 % |
+| C3, 5 passes | 24/87 = 27.6 % | 22/87 = 25.3 % |
+| C4, 5 passes | 35/79 = 44.3 % | 20/79 = 25.3 % |
+| x greedy, three corpora | 15/51 = 29.4 % | 11/51 = 21.6 % |
+| y greedy | 16/52 = 30.8 % | 12/52 = 23.1 % |
+| y s43 | 13/52 = 25.0 % | 10/52 = 19.2 % |
+| z greedy | 13/50 = 26.0 % | 8/50 = 16.0 % |
+| z s43 (C3 + C4) | 14/34 = 41.2 % | 12/34 = 35.3 % |
+| z s44 (BL-24) | 6/20 = 30.0 % | 5/20 = 25.0 % |
+
+The C column reproduces the published pooled table exactly (including y greedy 16/52 and y s43 13/52, which the
+comment-only filter had understated by one unit each).
+
+**What the two readings settle.** C4 is the corpus where the bar was nearest (50.0 % on two passes): there the
+sentence reading collapses it to 15–40 %, and the cases read explain why — the gold quote itself runs over
+**three sentences**. `#30622` (all five passes, right answer): the quoted passage carries the quote word for
+word; the best single sentence reaches 0.39. `#2450` and `Maintenance#77` are the same shape (0.62 and 0.86 once
+markdown is removed). **A sentence-level bar would punish the correct citation of a multi-sentence quote; it is
+not a better bar.** The published comment-level bar stands, with its limit written down: it is satisfied by the
+right comment even when the sentence the answer leans on is elsewhere in it.
+
+**And the bar still fails for the reason it always failed.** Restricted to the triages whose decision is the
+gold's, C4 gives C = 8/13, 3/6, 5/8, 6/11, 7/11; C3 gives 0/7, 5/13, 4/11, 2/16, 7/20; BL-24 gives 1/13,
+2/15, 2/14, 3/13, 6/16. So the low figure is not "right decision, evidence nearby": most delivered triages do
+not cite the passage the gold decision rests on at all. On `#2450` one pass (y s43) cited only the *follow-up*
+comment ("Sans réponse au 20/12, je porte la question au registre user…") and answered `registre` where the gold
+reads `relancer` — an evidence choice that is itself the decision error, not a search miss.
+
+**Consequence for v15 (unchanged, and now grounded).** The two closed fields are the lever, not the evidence
+machinery: bar 3 stays the comment-level bar, and v15 must cite the passage that carries **what the next step
+waits for**, which is the field the rule will decide from. Nothing in this read changes bar 1 or bar 2, and no
+model call was made for it.
+
