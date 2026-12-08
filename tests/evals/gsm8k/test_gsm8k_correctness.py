@@ -18,6 +18,7 @@ from tests.utils import RemoteOpenAIServer
 from vllm.platforms import current_platform
 
 from .gsm8k_eval import evaluate_gsm8k
+from .spec_decode_metrics import mean_acceptance_length
 
 DEFAULT_STARTUP_MAX_WAIT_SECONDS = 1200
 
@@ -63,28 +64,6 @@ def run_gsm8k_eval(eval_config: dict, server_url: str) -> dict:
     )
 
     return results
-
-
-def get_acceptance_length(server_url: str) -> float:
-    """Mean tokens emitted per verification step, from the server's counters.
-
-    1.0 means every draft was rejected (speculation bought nothing); the
-    theoretical maximum is 1 + num_speculative_tokens.
-    """
-    response = requests.get(f"{server_url.rstrip('/').removesuffix('/v1')}/metrics")
-    response.raise_for_status()
-    counters: dict[str, float] = {}
-    for line in response.text.splitlines():
-        if line.startswith("vllm:spec_decode_num_"):
-            name, _, value = line.partition(" ")
-            counters[name.split("{")[0]] = float(value)
-
-    num_drafts = counters.get("vllm:spec_decode_num_drafts_total", 0.0)
-    num_accepted = counters.get("vllm:spec_decode_num_accepted_tokens_total", 0.0)
-    assert num_drafts > 0, (
-        "no drafts recorded; speculative decoding did not run for this config"
-    )
-    return 1.0 + num_accepted / num_drafts
 
 
 def check_prefix_cache_hits(server_url: str, expected: bool) -> None:
@@ -231,7 +210,9 @@ def test_gsm8k_correctness(config_filename):
         # landing: accuracy alone passes even when every draft is rejected.
         min_acceptance_length = eval_config.get("min_acceptance_length")
         if min_acceptance_length is not None:
-            acceptance_length = get_acceptance_length(server_url)
+            response = requests.get(remote_server.url_for("metrics"))
+            response.raise_for_status()
+            acceptance_length = mean_acceptance_length(response.text)
             print(f"  Mean acceptance length: {acceptance_length:.3f}")
             print(f"  Minimum acceptance length: {min_acceptance_length:.3f}")
             assert acceptance_length >= min_acceptance_length, (

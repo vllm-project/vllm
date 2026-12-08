@@ -8,12 +8,18 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies:
+  - tests/evals/gsm8k/spec_decode_metrics.py
+  - tests/evals/gsm8k/test_spec_decode_metrics.py
   - csrc/
   - vllm/model_executor/layers/quantization
   autorun_on_main: true
   working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small.yaml
+  - >-
+    pytest -v -s
+    tests/evals/gsm8k/test_spec_decode_metrics.py
+    tests/evals/gsm8k/test_gsm8k_correctness.py
+    --config-list-file=configs/models-small.yaml
   mirror:
     amd:
       automatic_shard: true
@@ -428,6 +434,8 @@ steps:
   num_devices: 4
   optional: true
   source_file_dependencies:
+  - tests/evals/gsm8k/test_gsm8k_correctness.py
+  - tests/evals/gsm8k/spec_decode_metrics.py
   - tests/evals/gsm8k/configs/DeepSeek-V4-Flash-DSpark-confidence-TEP4.yaml
   - tests/evals/gsm8k/configs/DeepSeek-V4.1-Flash-NVFP4-DSpark-TP4.yaml
   - tests/evals/gsm8k/configs/DeepSeek-V4-Flash-EPLB-TEP4.yaml
@@ -469,6 +477,7 @@ steps:
       - tests/evals/gsm8k/configs/DeepSeek-V4-Flash-DSpark-FP8-TP4-ROCm.yaml
       - tests/evals/gsm8k/configs/models-spec-decode-rocm.txt
       - tests/evals/gsm8k/test_gsm8k_correctness.py
+      - tests/evals/gsm8k/spec_decode_metrics.py
       - tests/evals/gsm8k/gsm8k_eval.py
       - tests/evals/gsm8k/conftest.py
       - vllm/config/
