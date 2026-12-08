@@ -49,7 +49,11 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
-from vllm.model_executor.utils import copy_weight_, set_weight_attrs
+from vllm.model_executor.utils import (
+    SKIPPING_WEIGHT_INIT,
+    copy_weight_,
+    set_weight_attrs,
+)
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -1778,7 +1782,9 @@ class RowParallelLinear(LinearBase):
         # Divide the weight matrix along the first dimension.
         self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
         self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self._use_tp_invariant = envs.VLLM_TP_INVARIANT
+        self._use_tp_invariant = (
+            envs.VLLM_TP_INVARIANT and not SKIPPING_WEIGHT_INIT.get()
+        )
         if self._use_tp_invariant:
             validate_tp_invariant_geometry(self.tp_size, input_size)
             if quant_config is not None:

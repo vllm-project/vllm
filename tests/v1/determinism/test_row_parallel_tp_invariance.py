@@ -8,6 +8,7 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from vllm import envs
 from vllm.model_executor.determinism.tp_invariant import (
     _fold_leaves,
     _leaf_matmul,
@@ -74,6 +75,29 @@ def test_constructor_tp_size(tp_size, monkeypatch):
             assert layer.weight.shape == (7, 64)
 
 
+def test_constructor_skips_missing_tower(monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.model_executor.models.utils import StageMissingLayer, no_init_weights
+
+    monkeypatch.setenv("VLLM_TP_INVARIANT", "1")
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    model = torch.nn.Module()
+    with set_current_vllm_config(VllmConfig()):
+        with no_init_weights(model, lambda layer: StageMissingLayer("v", layer)):
+            model.p = RowParallelLinear(64, 64, disable_tp=True, params_dtype=_DTYPE)
+        assert isinstance(model.p, StageMissingLayer)
+        assert model.p.weight.is_meta
+        # A plain meta allocation may later be materialized and used.
+        with (
+            torch.device("meta"),
+            pytest.raises(ValueError, match="VLLM_TP_INVARIANT: .*global K"),
+        ):
+            RowParallelLinear(64, 64, disable_tp=True, params_dtype=_DTYPE)
+
+
 def test_disabled_fullgraph(monkeypatch):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor import parameter
@@ -82,6 +106,8 @@ def test_disabled_fullgraph(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     monkeypatch.setenv("VLLM_TP_INVARIANT", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
     with set_current_vllm_config(VllmConfig()), torch.inference_mode():
