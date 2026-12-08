@@ -1036,6 +1036,14 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
         user_override, has_override = user_activation_override(
             "moe", get_current_vllm_config_or_none()
         )
+        bf16_requested = has_override and user_override is None
+        if not bf16_requested and self.moe.moe_backend != "aiter_triton_mxfp4_bf16":
+            raise NotImplementedError(
+                "gfx942 has no MXFP4-activation MoE kernel; Muse Spark MXFP4 runs "
+                "W4A16 (BF16 activations) there. Opt in with "
+                "--quantization-config.moe.activation null or "
+                "--moe-backend aiter_triton_mxfp4_bf16."
+            )
         supported, reason = MuseSparkAiterW4A16Experts.is_supported_config(
             MuseSparkAiterW4A16Experts,
             self.moe,

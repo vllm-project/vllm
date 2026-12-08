@@ -160,6 +160,12 @@ variants:
           - "128"
           - "--max-num-batched-tokens"
           - "8192"
+      # gfx942 has no MXFP4-activation MoE kernel; opt into W4A16.
+      mi300x: &mxfp4_gfx942
+        extra_args:
+          - "--quantization-config.moe.activation"
+          - "null"
+      mi325x: *mxfp4_gfx942
   default:
     model_id: "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
     precision: nvfp4
@@ -314,8 +320,10 @@ guide: |
 
   gfx942 (MI300X, MI325X) has no FP4 matrix cores, so there the Quark MXFP4
   checkpoint runs its experts on AITER Triton W4A16 kernels: MXFP4 weights with
-  BF16 activations, selected automatically. Only plain **TP** is supported;
-  expert parallelism is not. This path is validated on 4x MI325X with TP4.
+  BF16 activations. The checkpoint declares MXFP4 activations, so the command
+  opts in with `--quantization-config.moe.activation null`. Only plain **TP** is
+  supported; expert parallelism is not. This path is validated on 4x MI325X with
+  TP4.
 
   On AMD, the recipe's commands are text-only (`--language-model-only`), use the
   V2 model runner, disable prefix caching, enable chunked prefill, and request

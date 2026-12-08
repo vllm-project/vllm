@@ -348,13 +348,22 @@ def test_muse_mxfp4_method_requires_w4a4_aiter(monkeypatch) -> None:
         MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
 
     monkeypatch.setattr(amd_muse_moe_runner, "_use_w4a16_mxfp4_experts", lambda: True)
-    method = MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
+    with pytest.raises(NotImplementedError, match="moe.activation null"):
+        MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
+
+    bf16_backend_config = _moe_config(
+        parallel_config=_parallel_config(tp_size=8),
+        moe_backend="aiter_triton_mxfp4_bf16",
+    )
+    method = MuseSparkQuarkOCPMXFusedMoE(
+        bf16_backend_config, kMxfp4Static, kMxfp4Dynamic
+    )
     assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
     assert method.experts_cls is MuseSparkAiterW4A16Experts
 
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
     with pytest.raises(NotImplementedError, match="VLLM_STRICT_QUANT_SCHEME=1"):
-        MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
+        MuseSparkQuarkOCPMXFusedMoE(bf16_backend_config, kMxfp4Static, kMxfp4Dynamic)
 
     null_act_vllm_config = VllmConfig(
         model_config=ModelConfig(
@@ -369,7 +378,7 @@ def test_muse_mxfp4_method_requires_w4a4_aiter(monkeypatch) -> None:
 
     ep_config = _moe_config(
         parallel_config=_parallel_config(tp_size=8, ep_size=8),
-        moe_backend="auto",
+        moe_backend="aiter_triton_mxfp4_bf16",
     )
     with pytest.raises(NotImplementedError, match="parallel config"):
         MuseSparkQuarkOCPMXFusedMoE(ep_config, kMxfp4Static, kMxfp4Dynamic)
@@ -704,7 +713,9 @@ def test_rocm_aiter_w4a16_mxfp4_moe_matches_dequantized_reference(
     torch.manual_seed(1234)
     num_experts, hidden_size, intermediate_size = 8, 256, 256
     dtype, device = torch.bfloat16, torch.device("cuda")
-    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config = ModelConfig(
+        quantization_config=QuantizationConfigArgs(moe={"activation": None})
+    )
     with device:
         layer = FusedMoEFactory(
             num_experts=num_experts,
@@ -788,7 +799,9 @@ def test_rocm_aiter_w4a16_mxfp4_moe_matches_dequantized_reference(
 def test_rocm_aiter_w4a16_mxfp4_accepts_minimax2_routing(
     enable_rocm_aiter, default_vllm_config, moe_backend: MoEBackend
 ) -> None:
-    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config = ModelConfig(
+        quantization_config=QuantizationConfigArgs(moe={"activation": None})
+    )
     config = _moe_config(
         moe_backend=moe_backend,
         device="cuda",
