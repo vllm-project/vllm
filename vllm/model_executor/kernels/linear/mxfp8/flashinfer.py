@@ -263,6 +263,21 @@ class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
 
     @classmethod
     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if c.bmm_batch_size is not None:
+            return False, "FlashInfer TRTLLM MXFP8 does not support batched GEMM."
+        N, K = c.weight_shape
+        if N <= 0 or K <= 0:
+            return (
+                False,
+                f"FlashInfer TRTLLM MXFP8 requires positive N and K, "
+                f"got N={N}, K={K}.",
+            )
+        if K % 256 != 0:
+            return (
+                False,
+                f"FlashInfer TRTLLM MXFP8 requires K to be divisible by 256, "
+                f"got K={K}.",
+            )
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

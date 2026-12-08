@@ -445,3 +445,84 @@ def test_mxfp8_weight_only_rejects_forced_w8a8_backend(backend, kernel_cls):
         pytest.raises(ValueError, match="quantization scheme"),
     ):
         init_mxfp8_linear_kernel(weight_shape=(128, 128), activation_quant_key=None)
+
+
+@pytest.mark.parametrize("weight_shape", [(130, 256), (64, 512), (4096, 4096)])
+def test_trtllm_mxfp8_accepts_supported_shape(weight_shape):
+    config = Mxfp8LinearLayerConfig(weight_shape=weight_shape)
+    can_implement, reason = FlashInferTrtllmMxfp8LinearKernel.can_implement(config)
+    assert can_implement, reason
+
+
+@pytest.mark.parametrize(
+    ("weight_shape", "bmm_batch_size", "reason_substr"),
+    [
+        ((4096, 1152), None, "divisible by 256"),
+        ((4096, 128), None, "divisible by 256"),
+        ((0, 256), None, "positive N and K"),
+        ((256, 0), None, "positive N and K"),
+        ((256, 256), 8, "batched GEMM"),
+    ],
+)
+def test_trtllm_mxfp8_rejects_unsupported_shape(
+    weight_shape, bmm_batch_size, reason_substr
+):
+    config = Mxfp8LinearLayerConfig(
+        weight_shape=weight_shape, bmm_batch_size=bmm_batch_size
+    )
+    can_implement, reason = FlashInferTrtllmMxfp8LinearKernel.can_implement(config)
+    assert not can_implement
+    assert reason is not None and reason_substr in reason
+
+
+def test_trtllm_mxfp8_auto_skips_unaligned_k(monkeypatch):
+    """When higher-priority kernels are disabled, a layer with K % 256 != 0
+    must skip FlashInferTrtllmMxfp8LinearKernel instead of failing later in
+    process_weights_after_loading."""
+    monkeypatch.setenv(
+        "VLLM_DISABLED_KERNELS",
+        "FlashInferCutedslMxfp8LinearKernel,"
+        "FlashInferCutlassMxfp8LinearKernel,"
+        "B12xMxfp8LinearKernel,"
+        "MarlinMxfp8LinearKernel,"
+        "EmulationMxfp8LinearKernel,"
+        "HummingMxfp8LinearKernel",
+    )
+    with (
+        _patch_cuda_platform(103),
+        patch.object(
+            FlashInferTrtllmMxfp8LinearKernel,
+            "is_supported",
+            return_value=(True, None),
+        ),
+        patch.object(
+            TorchMxFp8LinearKernel,
+            "is_supported",
+            return_value=(True, None),
+        ),
+    ):
+        kernel_aligned = init_mxfp8_linear_kernel(weight_shape=(4096, 1024))
+        kernel_unaligned = init_mxfp8_linear_kernel(weight_shape=(4096, 1152))
+
+    assert isinstance(kernel_aligned, FlashInferTrtllmMxfp8LinearKernel)
+    assert isinstance(kernel_unaligned, TorchMxFp8LinearKernel)
+
+
+def test_trtllm_mxfp8_forced_backend_fails_fast_on_unaligned_k():
+    """--linear-backend flashinfer_trtllm must fail at kernel selection when
+    K is not divisible by 256 instead of crashing after weight loading."""
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="flashinfer_trtllm"))
+    with (
+        set_current_vllm_config(config),
+        _patch_cuda_platform(103),
+        patch.object(
+            FlashInferTrtllmMxfp8LinearKernel,
+            "is_supported",
+            return_value=(True, None),
+        ),
+    ):
+        kernel = init_mxfp8_linear_kernel(weight_shape=(4096, 1024))
+        assert isinstance(kernel, FlashInferTrtllmMxfp8LinearKernel)
+
+        with pytest.raises(ValueError, match="divisible by 256"):
+            init_mxfp8_linear_kernel(weight_shape=(4096, 1152))
