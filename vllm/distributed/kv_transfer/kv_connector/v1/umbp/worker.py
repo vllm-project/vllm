@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TypeVar, cast
+from dataclasses import fields as dataclass_fields
+from typing import Any, TypeVar, cast
 
 import torch
 
@@ -32,6 +34,7 @@ from .stats import UMBPStoreConnectorStats
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
+_Plans = TypeVar("_Plans", bound=Sequence[BlockTransferPlan])
 
 
 @dataclass(slots=True)
@@ -121,6 +124,7 @@ class UMBPStoreConnectorWorker:
     def _submit_loads(
         self, request_id: str, plans: list[BlockTransferPlan] | BlockLoadBatch
     ) -> None:
+        plans = self._with_replicated_parts(plans)
         load_blocks = getattr(self.runtime, "load_blocks", None)
         if load_blocks is not None:
             localized: list[BlockTransferPlan] | BlockLoadBatch
@@ -206,8 +210,14 @@ class UMBPStoreConnectorWorker:
                     continue
                 # A partly failed job is not published.
                 if not self._finish_job(request_id, result, is_load=False):
+                    codec = self.codec
                     batch.failed_objects.update(
-                        (plan.group_id, plan.block_hash)
+                        (
+                            codec.owner_group(plan.group_id)
+                            if codec
+                            else plan.group_id,
+                            plan.block_hash,
+                        )
                         for plan in result.plans
                         if plan.group_id is not None and plan.block_hash is not None
                     )
@@ -219,6 +229,36 @@ class UMBPStoreConnectorWorker:
                         failed_objects=batch.failed_objects,
                     )
                 self._pending_stores.remove(batch)
+
+    def _with_replicated_parts(self, plans: _Plans) -> _Plans:
+        codec = self.codec
+        if codec is None or not codec.replicated_parts:
+            return plans
+        if not isinstance(plans, (BlockLoadBatch, BlockStoreBatch)):
+            return cast(
+                _Plans,
+                [
+                    replace(plan, group_id=object_id)
+                    for plan in plans
+                    for object_id in (
+                        (None,)
+                        if plan.group_id is None
+                        else codec.objects((plan.group_id,))
+                    )
+                ],
+            )
+        rows = [
+            (index, object_id)
+            for index, group_id in enumerate(plans.group_ids)
+            for object_id in codec.objects((group_id,))
+        ]
+        columns: dict[str, Any] = {
+            item.name: [getattr(plans, item.name)[index] for index, _ in rows]
+            for item in dataclass_fields(plans)
+            if item.name != "request_id"
+        }
+        columns["group_ids"] = [object_id for _, object_id in rows]
+        return cast(_Plans, replace(plans, **columns))
 
     def _owned_store_plans(
         self, plans: list[BlockTransferPlan] | BlockStoreBatch
@@ -254,7 +294,7 @@ class UMBPStoreConnectorWorker:
     def _submit_store_plans(
         self, plans: list[BlockTransferPlan] | BlockStoreBatch, request_id: str
     ) -> None:
-        plans = self._owned_store_plans(plans)
+        plans = self._owned_store_plans(self._with_replicated_parts(plans))
         if not plans:
             return
         store_blocks = getattr(self.runtime, "store_blocks", None)

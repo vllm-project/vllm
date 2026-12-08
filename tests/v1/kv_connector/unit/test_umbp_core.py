@@ -56,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     UMBPHandshakeMetadata,
     UMBPNamespace,
     tp_replicated_group_ids,
+    tp_replicated_layers,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.factory import (
     UMBPRuntimeConfig,
@@ -1809,11 +1810,27 @@ def test_embedded_runtime_register_store_and_load(monkeypatch):
         load_worker.shutdown()
 
 
-@pytest.mark.parametrize(("tp_size", "dcp_size"), [(2, 1), (2, 2), (4, 2), (8, 8)])
-def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size):
-    """A prefix is reusable only after every actual TP worker publishes."""
-    install_memory_runtime(monkeypatch)
+@pytest.mark.parametrize(
+    ("tp_size", "dcp_size", "split"),
+    [(2, 1, False), (2, 2, False), (4, 2, False), (8, 8, False), (4, 1, True)],
+)
+def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size, split):
+    """A prefix is reusable only after every actual TP worker publishes.
+
+    With `split`, layer2 is TP-replicated: TP rank 0 stores it once, other
+    ranks load it, and a block without it is a miss.
+    """
+    runtime = install_memory_runtime(monkeypatch)
     config = _kv_cache_config()
+    if split:
+        monkeypatch.setattr(runtime, "shares_pool_across_ranks", True, raising=False)
+        spec = config.kv_cache_groups[0].kv_cache_specs["layer1"]
+        assert isinstance(spec, AttentionSpec)
+        layers = {"layer1": spec, "layer2": replace(spec, max_tp_shards=1)}
+        group = KVCacheGroup.from_layers(
+            {name: FullAttentionManager.layer_config(s) for name, s in layers.items()}
+        )
+        config = replace(config, kv_cache_groups=[group])
     extra = {
         "mode": "embedded",
         "load_async": False,
@@ -1850,7 +1867,7 @@ def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size)
             new_reqs=[request], scheduled_tokens={request.req_id: token_count}
         )
     )
-    caches = make_kv_caches()
+    caches = make_kv_caches(fill=True)
     try:
         for tp_rank in range(tp_size):
             assert scheduler.get_num_new_matched_tokens(consumer, 0) == (0, False)
@@ -1860,6 +1877,8 @@ def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size)
                 config,
             )
             try:
+                if tp_rank == 0:
+                    handshake(scheduler, worker)
                 worker.register_kv_caches(caches)
                 worker.bind_connector_metadata(metadata)
                 worker.wait_for_save()
@@ -1869,6 +1888,33 @@ def test_embedded_tp_dcp_rank_store_completeness(monkeypatch, tp_size, dcp_size)
             token_count,
             False,
         )
+        parts = [key for key in runtime._store._objects if ":tp*:" in key]
+        assert len(parts) == (2 if split else 0)
+        if split:
+            loader = make_request(
+                "loader", num_tokens=33, block_hashes=request.block_hashes
+            )
+            scheduler.get_num_new_matched_tokens(loader, 0)
+            blocks = SimpleNamespace(get_block_ids=lambda group_ids: loader.block_ids)
+            scheduler.update_state_after_alloc(loader, blocks, token_count)
+            load = scheduler.build_connector_meta(
+                make_scheduler_output(new_reqs=[loader], scheduled_tokens={"loader": 1})
+            )
+            worker = UMBPStoreConnector(
+                _vllm_config(extra, rank=1, **parallel), KVConnectorRole.WORKER, config
+            )
+            loaded = make_kv_caches()
+            try:
+                worker.register_kv_caches(loaded)
+                worker.bind_connector_metadata(load)
+                worker.start_load_kv(None)
+            finally:
+                worker.shutdown()
+            for name, cache in caches.items():
+                assert torch.equal(loaded[name][1:3], cache[1:3]), name
+            (lost,) = [key for key in parts if key.endswith(b"ranked-b".hex())]
+            del runtime._store._objects[lost]
+            assert scheduler.get_num_new_matched_tokens(consumer, 0) == (16, False)
     finally:
         scheduler.shutdown()
 
@@ -2148,7 +2194,8 @@ def test_worker_submits_stores_once(grouped):
 
 
 def _replicated_kv_cache_config() -> KVCacheConfig:
-    """Group 0 is replicated across TP (`max_tp_shards=1`); group 1 is not."""
+    """Group 0 is replicated across TP (`max_tp_shards=1`); group 1 is not;
+    group 2 mixes both."""
     replicated = replace(_LAYER1_SPEC, max_tp_shards=1)
     return KVCacheConfig(
         num_blocks=8,
@@ -2159,6 +2206,12 @@ def _replicated_kv_cache_config() -> KVCacheConfig:
             ),
             KVCacheGroup.from_layers(
                 {"gqa": FullAttentionManager.layer_config(_LAYER2_SPEC)}
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "index": FullAttentionManager.layer_config(replicated),
+                    "attn": FullAttentionManager.layer_config(_LAYER2_SPEC),
+                }
             ),
         ],
     )
@@ -2176,6 +2229,9 @@ def test_tp_replicated_groups_follow_max_tp_shards(topology, expected):
     config = _replicated_kv_cache_config()
 
     assert tp_replicated_group_ids(config, topology) == expected
+    assert tp_replicated_layers(config, topology) == (
+        {0: {"mla"}, 2: {"index"}} if expected else {}
+    )
 
 
 def test_codec_keys_replicated_groups_once_across_tp():
@@ -2194,6 +2250,20 @@ def test_codec_keys_replicated_groups_once_across_tp():
         keys = codecs[0].keys_for_topology(b"h", topology, (group_id,))
         assert len(set(keys)) == width
         assert codecs[0].keys_per_object(topology, group_id) == width
+
+    # Group 1's replicated layers live in part 3: a block needs both.
+    split = replace(
+        codecs[1], replicated_groups=frozenset({0, 3}), replicated_parts=((1, 3),)
+    )
+    keys = split.keys_for_topology(b"h", topology, (1,))
+    assert len(set(keys)) == split.keys_per_object(topology, 1) == 6
+    assert {split.key(b"h", 1), split.key(b"h", 3)} <= set(keys)
+    assert ":tp*:" in split.key(b"h", 3) and split.owner_group(3) == 1
+    # Per-rank objects then hold fewer layers, so they need other keys.
+    vllm_config, config = _vllm_config({"mode": "standalone"}), _kv_cache_config()
+    assert UMBPNamespace.from_vllm_config(
+        vllm_config, config, {"layer2": 1}
+    ) != UMBPNamespace.from_vllm_config(vllm_config, config)
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])

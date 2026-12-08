@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from enum import StrEnum
@@ -73,26 +73,36 @@ def _page_segments(
     )
 
 
+def tp_replicated_layers(
+    config: KVCacheConfig, topology: RankTopology
+) -> dict[int, frozenset[str]]:
+    """Layers whose KV is byte-identical on every TP rank, by cache group.
+
+    They declare a single TP shard (`max_tp_shards=1`, e.g. MLA latents and
+    sparse indexers); context parallelism shards them, so it opts out.
+    """
+    if topology.tp_size == 1 or topology.pcp_size > 1 or topology.dcp_size > 1:
+        return {}
+    layers = {
+        group_id: frozenset(
+            name
+            for name, spec in group.kv_cache_specs.items()
+            if isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
+        )
+        for group_id, group in enumerate(config.kv_cache_groups)
+        if group.enable_kv_transfer
+    }
+    return {group_id: names for group_id, names in layers.items() if names}
+
+
 def tp_replicated_group_ids(
     config: KVCacheConfig, topology: RankTopology
 ) -> frozenset[int]:
-    """Groups whose blocks are byte-identical on every TP rank.
-
-    Every layer must declare a single TP shard (`max_tp_shards=1`, e.g. MLA
-    latents and sparse indexers); context parallelism shards them, so it opts
-    out.
-    """
-    if topology.tp_size == 1 or topology.pcp_size > 1 or topology.dcp_size > 1:
-        return frozenset()
+    """Groups whose blocks are byte-identical on every TP rank."""
     return frozenset(
         group_id
-        for group_id, group in enumerate(config.kv_cache_groups)
-        if group.enable_kv_transfer
-        and group.layer_names
-        and all(
-            isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
-            for spec in group.kv_cache_specs.values()
-        )
+        for group_id, layers in tp_replicated_layers(config, topology).items()
+        if layers == config.kv_cache_groups[group_id].kv_cache_specs.keys()
     )
 
 
@@ -242,6 +252,7 @@ class UMBPNamespace:
         cls,
         vllm_config: Any,
         kv_cache_config: KVCacheConfig,
+        part_layers: Mapping[str, int] | None = None,
     ) -> UMBPNamespace:
         """Derive the namespace from a worker's per-layer KV cache config.
 
@@ -298,6 +309,10 @@ class UMBPNamespace:
             # out of the namespace that UMBP-only engines restore as canonical
             # KV. Added only when set, so UMBP-only namespaces are unchanged.
             fields["foreign_kv"] = True
+        if part_layers:
+            # Per-rank objects lack these layers, so they must not share keys
+            # with objects that hold them.
+            fields["replicated_parts"] = sorted(part_layers.items())
         payload = json.dumps(
             fields, sort_keys=True, separators=(",", ":"), default=str
         ).encode()
@@ -310,6 +325,7 @@ class UMBPHandshakeMetadata(KVConnectorHandshakeMetadata):
 
     namespace: str
     replicated_groups: tuple[int, ...] = ()
+    replicated_parts: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,7 +333,10 @@ class BlockIdentityCodec:
     """Build stable rank-local keys from vLLM block hashes.
 
     Groups in `replicated_groups` get one TP-agnostic key (`tp*`) that
-    every TP rank loads and only TP rank 0 stores.
+    every TP rank loads and only TP rank 0 stores. Each (group, part) pair in
+    `replicated_parts` names a replicated group that holds the TP-replicated
+    layers of a group with per-rank layers; a block of the group is complete
+    only with its part.
     """
 
     namespace: UMBPNamespace
@@ -326,6 +345,23 @@ class BlockIdentityCodec:
     pcp_rank: int = 0
     dcp_rank: int = 0
     replicated_groups: frozenset[int] = frozenset()
+    replicated_parts: tuple[tuple[int, int], ...] = ()
+
+    def objects(self, group_ids: Sequence[int]) -> list[int]:
+        parts = dict(self.replicated_parts)
+        return [
+            object_id
+            for group_id in group_ids
+            for object_id in (
+                (group_id, parts[group_id]) if group_id in parts else (group_id,)
+            )
+        ]
+
+    def owner_group(self, object_id: int) -> int:
+        return next(
+            (group for group, part in self.replicated_parts if part == object_id),
+            object_id,
+        )
 
     def stores_group(self, group_id: int) -> bool:
         return self.tp_rank == 0 or group_id not in self.replicated_groups
@@ -365,15 +401,18 @@ class BlockIdentityCodec:
         return tuple(
             self.key_for_namespace(block_hash, group_id, namespace)
             for namespace in topology.all_namespaces()
-            for group_id in group_ids
+            for group_id in self.objects(group_ids)
             if group_id not in self.replicated_groups or namespace[0] == 0
         )
 
     def keys_per_object(self, topology: RankTopology, group_id: int) -> int:
         """Number of rank keys that together hold one logical block."""
-        if group_id in self.replicated_groups:
-            return topology.rank_count // topology.tp_size
-        return topology.rank_count
+        return sum(
+            topology.rank_count // topology.tp_size
+            if object_id in self.replicated_groups
+            else topology.rank_count
+            for object_id in self.objects((group_id,))
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,9 +478,13 @@ class KVLayoutPlanner:
         self._physical_strides: dict[str, int] = {}
 
     @classmethod
-    def from_kv_cache_config(cls, config: KVCacheConfig) -> KVLayoutPlanner:
+    def from_kv_cache_config(
+        cls, config: KVCacheConfig, part_layers: Mapping[str, int] | None = None
+    ) -> KVLayoutPlanner:
+        """`part_layers` moves layers into their group's replicated part."""
+        part_layers = part_layers or {}
         layer_specs = {
-            layer: (group_id, spec)
+            layer: (part_layers.get(layer, group_id), spec)
             for group_id, group in enumerate(config.kv_cache_groups)
             if group.enable_kv_transfer
             for layer, spec in group.kv_cache_specs.items()
