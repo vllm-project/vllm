@@ -29,9 +29,6 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-    FlashInferTrtllmFp8BlockScaledDynamicKernel,
-)
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
@@ -3282,13 +3279,7 @@ class ModelOptLinearMethod(LinearMethodBase):
             )
             or (
                 w == kFp8Static128BlockSym
-                and isinstance(
-                    self.kernel,
-                    (
-                        CutlassFp8BlockScaledMMKernel,
-                        FlashInferTrtllmFp8BlockScaledDynamicKernel,
-                    ),
-                )
+                and isinstance(self.kernel, CutlassFp8BlockScaledMMKernel)
                 and type(self.fmt) is _Fp8PbWoPartialBlock
             )
             or (

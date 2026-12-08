@@ -15,27 +15,19 @@ from tests.kernels.quant_utils import (
 )
 from tests.kernels.utils import fp8_ulp_distance
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig
 from vllm.model_executor.kernels.linear.scaled_mm.b12x import (
     B12xFp8BlockScaledMMKernel,
     _run_b12x_fp8_block_scaled_mm,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import cutlass_scaled_mm
 from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-    FlashInferTrtllmFp8BlockScaledDynamicKernel,
+    FlashInferTrtllmFp8BlockScaledMMKernel,
     _flashinfer_fp8_blockscale_gemm_impl,
-    _trtllm_cutlass_fp8_block_gemm_impl,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
     w8a8_triton_block_scaled_mm,
-)
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kFp8Dynamic128Sym,
-    kFp8Static128BlockSym,
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
@@ -48,7 +40,6 @@ from vllm.utils.deep_gemm import (
 from vllm.utils.flashinfer import (
     flashinfer_fp8_blockscale_gemm,
     has_flashinfer_fp8_blockscale_gemm,
-    has_flashinfer_trtllm_fp8_groupwise_gemm,
 )
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.torch_utils import set_random_seed
@@ -567,8 +558,8 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
 
 
 @pytest.mark.skipif(
-    not has_flashinfer_trtllm_fp8_groupwise_gemm(),
-    reason="FlashInfer TRT-LLM groupwise FP8 GEMM is enabled on SM100 and SM103 only.",
+    not FlashInferTrtllmFp8BlockScaledMMKernel.is_supported()[0],
+    reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
 )
 @pytest.mark.parametrize("M", [1, 7, 32, 33, 64, 512])
 @pytest.mark.parametrize(
@@ -579,14 +570,14 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
         (1024, 2048),
         (2048, 512),
         (4096, 256),
+        (2048, 384),  # K % 256 != 0: falls back to CUTLASS
         (576, 7168),
         (8192, 7168),
     ],
 )
 @torch.inference_mode()
-def test_w8a8_block_fp8_trtllm_dynamic_matches_cutlass(M, N, K):
-    """FlashInferTrtllmFp8BlockScaledDynamicKernel (FlashInfer TRT-LLM for
-    small M, CUTLASS otherwise) must equal `cutlass_scaled_mm` bit for bit."""
+def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
+    """The TRT-LLM / CUTLASS block-FP8 op must equal `cutlass_scaled_mm` bit for bit."""
     torch.manual_seed(0)
     fp8 = torch.float8_e4m3fn
     A = (torch.randn(M, K, device="cuda") / 4).to(fp8)
@@ -596,48 +587,5 @@ def test_w8a8_block_fp8_trtllm_dynamic_matches_cutlass(M, N, K):
     ref = ops.cutlass_scaled_mm(
         A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
     )
-    out = _trtllm_cutlass_fp8_block_gemm_impl(A, B, As, Bs)
-    assert torch.equal(out, ref)
     out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
     assert torch.equal(out, ref)
-
-
-@pytest.mark.parametrize(
-    "N,K,out_dtype,ok",
-    [
-        (2048, 2048, torch.bfloat16, True),
-        (2048, 256, torch.bfloat16, True),
-        # The TRT-LLM kernel has no valid config for K % 256 != 0.
-        (2048, 384, torch.bfloat16, False),
-        (2048, 4736, torch.bfloat16, False),
-        (2048, 128, torch.bfloat16, False),
-        (2048, 2048, torch.float16, False),
-    ],
-)
-def test_trtllm_fp8_block_dynamic_can_implement(N, K, out_dtype, ok):
-    config = FP8ScaledMMLinearLayerConfig(
-        weight_quant_key=kFp8Static128BlockSym,
-        activation_quant_key=kFp8Dynamic128Sym,
-        input_dtype=torch.bfloat16,
-        out_dtype=out_dtype,
-        weight_shape=(N, K),
-    )
-    can, reason = FlashInferTrtllmFp8BlockScaledDynamicKernel.can_implement(config)
-    assert can == ok, reason
-
-
-def test_trtllm_fp8_block_dynamic_input_quant_key():
-    """The dynamic kernel accepts the same producer-quantized activations as
-    the CUTLASS kernel, so the act-quant fusions keep working when it is
-    selected."""
-    config = FP8ScaledMMLinearLayerConfig(
-        weight_quant_key=kFp8Static128BlockSym,
-        activation_quant_key=kFp8Dynamic128Sym,
-        input_dtype=torch.bfloat16,
-        out_dtype=torch.bfloat16,
-        weight_shape=(2048, 2048),
-    )
-    with set_current_vllm_config(VllmConfig()):
-        kernel = FlashInferTrtllmFp8BlockScaledDynamicKernel(config)
-    assert kernel.input_quant_key() == kFp8Dynamic128Sym
-    assert kernel.input_quant_key() == kernel.fallback.input_quant_key()

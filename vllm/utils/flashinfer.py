@@ -1418,24 +1418,6 @@ flashinfer_gemm_fp8_nt_groupwise = _lazy_import_wrapper(
 
 
 @functools.cache
-def has_flashinfer_trtllm_fp8_groupwise_gemm() -> bool:
-    """Return `True` if FlashInfer's TRT-LLM groupwise FP8 GEMM
-    (`gemm_fp8_nt_groupwise(backend="trtllm")`) can be used. Enabled on SM100
-    and SM103, where it was measured against the CUTLASS block-FP8 GEMM. The
-    kernel ships as cubins, so it also needs flashinfer-cubin or access to
-    NVIDIA's artifactory."""
-    return (
-        has_flashinfer()
-        and (
-            current_platform.is_device_capability(100)
-            or current_platform.is_device_capability(103)
-        )
-        and hasattr(_get_submodule("flashinfer.gemm"), "gemm_fp8_nt_groupwise")
-        and has_nvidia_artifactory()
-    )
-
-
-@functools.cache
 def is_flashinfer_fp8_blockscale_gemm_supported() -> bool:
     """Return `True` if FlashInfer block-scale FP8 GEMM is supported."""
     return (
@@ -1562,7 +1544,6 @@ __all__ = [
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
     "has_flashinfer_fp8_blockscale_gemm",
-    "has_flashinfer_trtllm_fp8_groupwise_gemm",
     "has_nvidia_artifactory",
     "supports_trtllm_attention",
     "can_use_trtllm_attention",
