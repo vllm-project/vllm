@@ -150,6 +150,7 @@ def test_tables_never_run_out(capturing):
         t = tables.take()
         assert t.shape == (2, 3) and t.dtype == torch.int64
         seen.add(t.data_ptr())
+        del t  # a captured launch keeps the address only
     assert len(seen) == 3 * RunTables.CHUNK
 
 

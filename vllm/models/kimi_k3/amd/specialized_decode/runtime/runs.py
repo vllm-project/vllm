@@ -125,6 +125,9 @@ class RunTables:
     def __init__(self, device, rows: int, words: int):
         self.device, self.rows, self.words = device, rows, words
         self.free: list[torch.Tensor] = []
+        # every allocation, for good: a captured launch holds a table's
+        # address, not the tensor
+        self.keep: list[torch.Tensor] = []
         self.pending: list[tuple[torch.Tensor, list[list[int]]]] = []
         self.taken = 0
         self._grow()
@@ -133,6 +136,7 @@ class RunTables:
         chunk = torch.zeros(
             self.CHUNK, self.rows, self.words, dtype=torch.int64, device=self.device
         )
+        self.keep.append(chunk)
         self.free.extend(chunk.unbind(0))
 
     def take(self) -> torch.Tensor:
@@ -141,11 +145,11 @@ class RunTables:
             if torch.cuda.is_current_stream_capturing():
                 # no kernel may run here (it would be captured): uninitialized
                 # memory, written by ``flush`` before any replay
-                self.free.append(
-                    torch.empty(
-                        self.rows, self.words, dtype=torch.int64, device=self.device
-                    )
+                table = torch.empty(
+                    self.rows, self.words, dtype=torch.int64, device=self.device
                 )
+                self.keep.append(table)
+                self.free.append(table)
             else:
                 self._grow()
         self.taken += 1
