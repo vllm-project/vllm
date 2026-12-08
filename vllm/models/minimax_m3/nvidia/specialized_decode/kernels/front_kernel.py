@@ -15,7 +15,8 @@ Grid: 4 * (heads + meta) CTAs, cluster 4, 512 threads, one CTA per SM (~226 KB s
    producer pushed), poll every rank's partial, residual add, Gemma RMSNorm over the cluster (DSMEM), MXFP8 of the
    normed row into this rank's private hand-off buffer (two parities, sentinel-armed);
 3. every CTA: re-arm the other parity, poll its K slice of every row's MXFP8 activation into shared memory, 48
-   tcgen05 block-scaled MMAs (M 128 weight rows, N 8/16 rows, K 32), K-split reduce over the cluster (st.async);
+   tcgen05 block-scaled MMAs (M 128 weight rows, N 8/16 rows, K 32; on SM107 24 with K 64, `_arch.block_scaled_mma`),
+   K-split reduce over the cluster (st.async);
 4. warps 0..3: per-head Gemma RMSNorm + NeoX RoPE, FP8 Q / index-Q, FP8 K/V and index-K cache inserts;
 5. optionally one more cluster writes the step metadata of the layer.
 
@@ -30,6 +31,8 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.cuda as cuda
 from cutlass import dsl_user_op
+
+from . import _arch
 
 H = 6144
 CL = 4  # cluster = K split of the GEMV = boundary CTAs per row
@@ -794,6 +797,11 @@ def poll_x(pend, g0, g1, g2, g3, gw, s0, s1, s2, s3, sw, *, loc=None, ip=None):
     )
 
 
+def _s32(v: int) -> int:
+    """A 32-bit instruction descriptor as the signed value an Int32 holds."""
+    return v - (1 << 32) if v >= 1 << 31 else v
+
+
 def sdesc(saddr, lbo: int, sbo: int, layout: int):
     """tcgen05 shared memory descriptor of a 16-byte aligned shared address."""
     lo = I64((saddr >> I32(4)) & I32(0x3FFF))
@@ -1236,11 +1244,13 @@ def front_kernel(
         ptx("fence.proxy.async.shared::cta;")  # generic smem writes -> tcgen05 reads
         ptx("bar.sync 0;")
 
-        # 4. MMA: M = 128 weight rows, N = NN activation rows (B, smem), K = 32 per instruction, UE8M0 scales in TMEM
+        # 4. MMA: M = 128 weight rows, N = NN activation rows (B, smem), UE8M0 scales in TMEM; per 128-K tile the
+        # target's mxf8f6f4 form (`_arch.block_scaled_mma`: four K = 32 instructions, two K = 64 ones on SM107)
+        form = _arch.block_scaled_mma("mxf8f6f4")
         tmem = lds_b32(tmem_base_s)
         if tid == I32(THREADS - 32):
             ptx("tcgen05.fence::after_thread_sync;")
-            idesc0 = ((NN >> 3) << 17) | (1 << 23) | (8 << 24)
+            idesc0 = ((NN >> 3) << 17) | (1 << 23) | (8 << 24) | form.k_bits
             if cutlass.const_expr(L["on"]):
                 for i in cutlass.range_constexpr(
                     TILES
@@ -1254,13 +1264,14 @@ def front_kernel(
                 db = sdesc(s_x + I32(i * XTILE), 16, 1024, 2)
                 if cutlass.const_expr(L["on"]):
                     da = sdesc(s_w + I32(i * HD * 128), 16, 1024, 2)
-                    for kb in cutlass.range_constexpr(4):
-                        j = i * 4 + kb
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        j = i * form.per_tile + kb
+                        sf = form.sf_ids[kb]
                         tc_mma_ss(
                             tmem + I32((j % NACC) * NN),
-                            da + I64(2 * kb),
-                            db + I64(2 * kb),
-                            I32(idesc0 | (kb << 4) | (kb << 29)),
+                            da + I64(form.desc_step * kb),
+                            db + I64(form.desc_step * kb),
+                            I32(_s32(idesc0 | (sf << 4) | (sf << 29))),
                             I32(1 if j >= NACC else 0),
                             tmem + I32(L["sfa"] + 4 * i),
                             tmem + I32(L["sfb"] + 4 * i),
@@ -1271,13 +1282,14 @@ def front_kernel(
                         tmem + I32(L["sfb"]),
                         sdesc(s_xsf + I32(i * XATOM), 16, 128, 0),
                     )
-                    for kb in cutlass.range_constexpr(4):
-                        j = i * 4 + kb
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        j = i * form.per_tile + kb
+                        sf = form.sf_ids[kb]
                         tc_mma_ts(
                             tmem + I32((j % NACC) * NN),
-                            tmem + I32(L["ta"] + j * 8),
-                            db + I64(2 * kb),
-                            I32(idesc0 | (kb << 4) | (kb << 29)),
+                            tmem + I32(L["ta"] + j * form.a_cols),
+                            db + I64(form.desc_step * kb),
+                            I32(_s32(idesc0 | (sf << 4) | (sf << 29))),
                             I32(1 if j >= NACC else 0),
                             tmem + I32(L["sfa"] + 4 * i),
                             tmem + I32(L["sfb"]),

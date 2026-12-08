@@ -4,7 +4,8 @@
 """MXFP8 decode GEMV on tcgen05: `y[M, N] = x[M, K] @ W[N, K]^T` for M <= 8, block-scaled E4M3 x E4M3.
 
 The weight is the MMA's A operand (128 output features per CTA), the activation is B (8 token columns),
-fp32 accumulation in TMEM. Both operands come in their MXFP8 storage: E4M3 values (K contiguous) and UE8M0
+fp32 accumulation in TMEM; per 128-K tile four K = 32 block-scaled MMAs, two K = 64 ones on SM107
+(`_arch.block_scaled_mma`). Both operands come in their MXFP8 storage: E4M3 values (K contiguous) and UE8M0
 scales in the 128x4-swizzled layout, whose 512-byte atom per (128 rows, 128 K) is exactly the source of a
 `tcgen05.cp` 32x128b.warpx4 scale copy, so both scale tensors are bulk-copied unchanged. For an activation of at
 most 32 rows the atom of k-tile `k` sits at byte `512 k`.
@@ -28,6 +29,8 @@ import cutlass.cute as cute
 import cutlass.experimental.cuda as cuda
 from cutlass import dsl_user_op
 from cutlass.experimental import primitives as prims
+
+from .. import _arch
 
 CTA_M = 128  # weight rows per CTA = the MMA's M
 MMA_N = 8  # token columns
@@ -1558,8 +1561,17 @@ def m3_mx_gemv_kernel(
         base_row = tmem_raw >> 16
         sfa_col0 = base_col + acc_cols(nacc, mma_n)
         sfb_col0 = sfa_col0 + ring * SF_COLS
+        # Per k-tile the target's mxf8f6f4 form (`_arch.block_scaled_mma`): K_BLOCKS K = 32
+        # MMAs, or two K = 64 ones on SM107 (the same operand bytes, scale atoms and A
+        # granules in TMEM).
+        form = _arch.block_scaled_mma("mxf8f6f4")
         idesc = prims.Tcgen05MxInstrDesc.build(
-            a_dtype=a_dtype, b_dtype=b_dtype, scale_format=1, n_dim=mma_n, m_dim=CTA_M
+            a_dtype=a_dtype,
+            b_dtype=b_dtype,
+            scale_format=1,
+            n_dim=mma_n,
+            m_dim=CTA_M,
+            k_dim=form.k_dim,
         )
         s2t_shape, s2t_multicast = prims.S2TCopyMode.S2T_32x128b_WARPX4
         if cutlass.const_expr(a_tmem):
@@ -1635,14 +1647,16 @@ def m3_mx_gemv_kernel(
                     prims.tcgen05_cp(
                         s2t_shape, sfb_tmem, desc_sfb, multicast=s2t_multicast
                     )
-                    for kb in cutlass.range_constexpr(K_BLOCKS):
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        sf = form.sf_ids[kb]
                         prims.tcgen05_mma_block_scale(
                             prims.MMABlockScaleKind.MXF8F6F4, prims.CTAGroup.CTA_1,
                             cutlass.inttoptr(tmem_raw, 6, cutlass.Float32),
                             cutlass.inttoptr(
-                                a_base + cutlass.Int32((i * K_BLOCKS + kb) * A_COLS_PER_MMA), 6, cutlass.Int32
+                                a_base + cutlass.Int32(i * K_BLOCKS * A_COLS_PER_MMA + kb * form.a_cols), 6,
+                                cutlass.Int32,
                             ),
-                            desc_b + ((MMA_INST_K >> 4) * kb), idesc.set_sf_ids(a_sf_id=kb, b_sf_id=kb),
+                            desc_b + (form.desc_step * kb), idesc.set_sf_ids(a_sf_id=sf, b_sf_id=sf),
                             i > 0 or kb > 0,
                             sfa_tmem, sfb_tmem,
                         )  # fmt: skip
@@ -1686,13 +1700,14 @@ def m3_mx_gemv_kernel(
                                      multicast=s2t_multicast)  # fmt: skip
                     prims.tcgen05_cp(s2t_shape, cutlass.inttoptr(sfb_tmem, 6, cutlass.Int32), desc_sfb,
                                      multicast=s2t_multicast)  # fmt: skip
-                    for kb in cutlass.range_constexpr(K_BLOCKS):
-                        inc = ((MMA_INST_K * 8 // 8) >> 4) * kb
-                        j = i * K_BLOCKS + kb
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        inc = form.desc_step * kb
+                        j = i * form.per_tile + kb
+                        sf = form.sf_ids[kb]
                         prims.tcgen05_mma_block_scale(
                             prims.MMABlockScaleKind.MXF8F6F4, prims.CTAGroup.CTA_1,
                             cutlass.inttoptr(tmem_raw + cutlass.Int32((j % nacc) * mma_n), 6, cutlass.Float32),
-                            desc_a + inc, desc_b + inc, idesc.set_sf_ids(a_sf_id=kb, b_sf_id=kb), j >= nacc,
+                            desc_a + inc, desc_b + inc, idesc.set_sf_ids(a_sf_id=sf, b_sf_id=sf), j >= nacc,
                             cutlass.inttoptr(sfa_tmem, 6, cutlass.Int32), cutlass.inttoptr(sfb_tmem, 6, cutlass.Int32),
                         )  # fmt: skip
                     prims.tcgen05_commit(mma_done.subview(stage))

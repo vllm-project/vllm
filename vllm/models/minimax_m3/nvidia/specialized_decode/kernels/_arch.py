@@ -5,8 +5,10 @@
 Every kernel here uses `tcgen05` / TMEM / block-scaled MMA,
 i.e. arch-specific ("a") features of the SM100 family. They are therefore
 compiled per exact compute capability (`sm_100a` on B200/GB200, `sm_103a`
-on B300/GB300), never as portable PTX. `ARCHS` is the one table to extend
-when another target is validated; nothing else in the package spells an arch.
+on B300/GB300, `sm_107a` on Rubin), never as portable PTX. `ARCHS` is the
+one table to extend when another target is validated, and `block_scaled_mma`
+the one place that tells the kernels apart by target; nothing else in the
+package spells an arch.
 
 Nothing in this module trusts a hard-coded SM count. `DeviceSpec` is read
 from the live device; grids that spin on peers or predecessors call
@@ -35,6 +37,64 @@ RESERVED_SMEM_PER_CTA = 1024  # the driver reserves 1 KB per resident CTA
 
 class UnsupportedArch(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class MmaForm:
+    """How a kernel issues the block-scaled `tcgen05.mma` of one 128-byte K
+    tile of its shared-memory operands (one 128-byte swizzle row per M / N
+    row; its scales are the tile's 128x4 scale atoms, copied to TMEM by
+    `32x128b.warpx4`, 4 columns per atom, unchanged across forms)."""
+
+    per_tile: int  # instructions per 128-byte K tile
+    desc_step: int  # shared memory descriptor advance per instruction, 16-byte units
+    a_cols: int  # TMEM columns per instruction of an A operand staged in TMEM
+    sf_ids: tuple[int, ...]  # scale-factor id (A and B) of each instruction
+    sf_cols: int  # TMEM scale columns per instruction (0: one atom, ids select)
+    k_dim: int  # the instruction descriptor's K field (the primitives' builders)
+    k_bits: int  # the same field as raw descriptor bits
+
+
+# The block-scaled MMA forms by target family, those of FlashInfer's kernels there
+# (each 128-byte tile reads the same operand bytes and scale atoms in every form).
+#
+# - kind::mxf8f6f4 (E4M3 x E4M3, UE8M0 per 32): K = 32 on SM100 / SM103, four
+#   instructions per tile, scale id = the 32-K block. On SM107, K = 64 (descriptor
+#   bit 31, `Tcgen05MxInstrDesc` k_dim 1), two per tile, scale ids 0 and 2 (ids 1 /
+#   3 are an illegal instruction there): FlashInfer's SM107 MXFP8 GEMM runs K = 64,
+#   and its sums round differently from two K = 32 ones.
+# - kind::mxf4nvf4 block16 (E2M1 x E2M1, UE4M3 per 16): K = 64 on SM100 / SM103, one
+#   scale atom per instruction. On SM107, K = 128 (descriptor bit 3,
+#   `Tcgen05MxOmmaInstrDesc` k_dim 2), two per tile, each reading two consecutive
+#   scale atoms: the instruction of the TRT-LLM-gen NVFP4 MoE cubins on sm107a
+#   (`m128x8x128`; sm100a: `m128x8x64`).
+#
+# SM107 also executes the SM100 forms; the SM107 ones are what its stock kernels
+# issue, so the fused kernels sum in the same instruction blocks as they do.
+_MXF8F6F4 = {
+    False: MmaForm(4, 2, 8, (0, 1, 2, 3), 0, 0, 0),
+    True: MmaForm(2, 4, 16, (0, 2), 0, 1, 1 << 31),
+}
+_MXF4NVF4 = {
+    False: MmaForm(4, 2, 0, (0, 0, 0, 0), 4, 0, 0),
+    True: MmaForm(2, 4, 0, (0, 0), 8, 2, 1 << 3),
+}
+
+
+def _rubin_target() -> bool:
+    """Whether the CuTe DSL kernel being traced targets the SM107 family (the
+    compile target, as `deepseek_v41/nvidia/specialized_decode/moe` reads it)."""
+    from cutlass.cutlass_dsl import Arch, BaseDSL
+
+    return BaseDSL._get_dsl().get_arch_enum().is_family_of(Arch.sm_107)
+
+
+def block_scaled_mma(kind: str) -> MmaForm:
+    """The `MmaForm` of block-scaled MMA `kind` ("mxf8f6f4" or "mxf4nvf4")
+    for the kernel being traced. Call at trace time (inside a CuTe DSL
+    kernel or jit function), never on a live call."""
+    table = {"mxf8f6f4": _MXF8F6F4, "mxf4nvf4": _MXF4NVF4}[kind]
+    return table[_rubin_target()]
 
 
 class ResidencyError(RuntimeError):
@@ -210,9 +270,11 @@ __all__ = [
     "TMEM_COLUMNS",
     "DeviceSpec",
     "GridUse",
+    "MmaForm",
     "ResidencyError",
     "UnsupportedArch",
     "arch_for",
+    "block_scaled_mma",
     "check_co_resident",
     "check_persistent_grid",
     "ctas_per_sm",

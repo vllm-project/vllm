@@ -18,7 +18,9 @@ MiniMax-M3 decode kernels.
 target model is built. `unsupported()` lists every requirement the deployment
 misses, and every TP rank raises with that list:
 
-- GPU: SM100 (B200/GB200), SM103 (B300/GB300) or SM107 (VR200).
+- GPU: SM100 (B200/GB200), SM103 (B300/GB300) or SM107 (VR200). On SM107 the
+  kernels issue the block-scaled MMAs of FlashInfer's Rubin kernels
+  (`kernels/_arch.py` `block_scaled_mma`: MXFP8 K = 64, NVFP4 K = 128).
 - Kernels: every kernel is CuTe DSL (`nvidia-cutlass-dsl`, a vLLM
   dependency), compiled just in time for the live device during warm-up,
   before memory profiling and CUDA graph capture. No nvcc is needed.
