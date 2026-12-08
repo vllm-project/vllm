@@ -939,3 +939,50 @@ machinery: bar 3 stays the comment-level bar, and v15 must cite the passage that
 waits for**, which is the field the rule will decide from. Nothing in this read changes bar 1 or bar 2, and no
 model call was made for it.
 
+## v15: two closed fields, the rule decides from the second (design before any call; smoke only)
+
+The C4 errors are readings of the last comment, not vocabulary gaps: a false relance follows a delivery report,
+and a false pause copies a wait on someone else's decision into the pause's condition. So the producer no longer
+answers one four-way question. It fills two independent fields, each with its own citations:
+
+- `reported`: what the last comment reports **delivered** (a result, a merge, a measure, a posted report, "nothing
+  delivered"), with 0-2 passage ids. **Never an input to the decision** — naming the delivery is what stops the
+  producer from following it.
+- `next`: what the **next** step waits for and on whom, one of `nobody | lane | coordinator | outside | user |
+  date | event`, plus `next_who`, `next_what` (the wait in the thread's words) and the 1-3 ids that carry it.
+
+The rule reads `next` alone: `lane`/`coordinator`/`outside` -> `relancer` (`session_deep` after repeated unanswered
+relances); `date` -> `pause` unless a deadline phrase in the last message is behind us; `event` -> `pause`; `nobody`
+-> `relancer` asking in closed form whether the point is closed or its next step was dropped; `user` -> `registre`
+when the class is admissible, else `pause`. **`registre` is admitted on a test, not on a keyword list**: the
+`ASK_USER_FORM` marker already shown in the prompt, a user-wait wording in the thread, **or the producer's own
+`next = user`** — the field decides, and the admission is recorded per unit so a wrong one is visible.
+
+**Two view defects the smoke found, both fixed before any corpus, neither changing the rule.**
+
+1. `latest()` cut the last message at the 8 000-character budget and could keep only a markdown heading — the first
+   smoke pass cited `B14` ("## Vérification") as the carrier of the wait, because the line naming it (`B15`) sat
+   just beyond the cut. The last message is now kept whole, cut at a paragraph boundary, so the wait's sentence is
+   inside the prompt. Re-read on the same unit: `B15` is present and carries "prochaine passe 12:47".
+2. `next_what` accepted a bare clock time ("12:47") as a resume condition. The contract now asks for a complete
+   sentence — what must happen, not only when — and `resume_condition` still refuses fewer than 15 characters.
+
+**Smoke, four already-read Maintenance units (`#237`, `#429`, `#463`, `#547`), greedy, thinking, `--repairs 1`.**
+Not a corpus result; in sample by construction, and it measures the instrument, not the arm.
+
+| pass | delivered | repairs | errors | what moved |
+|---|---|---|---|---|
+| before the view fixes | 3 of 4 | 2 | 0 | `#547` held on `resume_condition` (`next_what` = "12:47"); `#429` and `#547` needed a repair |
+| after | **4 of 4** | **0** | 0 | `#547` reads `coordinator` — "Fusionner la PR #547 pour recharger le tick" |
+
+`#429` and `#237` both answer `lane`/`myia-po-2026:Embeddings` — the lane that owns the compaction question; `#463`
+answers `lane`/`myia-ai-01:Maintenance` with three cited passages (`B12`, `B20`, `B22`). 10 598 prompt and 33 991
+completion tokens, 156 s worst call.
+
+**State: v15 is an untested candidate on any corpus.** BL-24, C3 and C4 are in sample for it. It gets **one**
+pre-registered attempt on the fifth blind corpus (`c5-preregistration.md`, written before any repository title,
+body or thread was read: frame = account-owned repositories this record never named, `jsboige/livresagites` frame
+counted 33, pool = 25 units by the C4 proxy rule, gold blind by two independent readers, C5 drawn from that gold).
+**If bar 1 fails there, S1 is parked as a reading list — decision, cited passages, draft ask — never a sender.**
+
+
