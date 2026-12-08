@@ -136,11 +136,17 @@ class TestValidateRegexIsBuildable:
 
 
 @pytest.mark.parametrize(
-    "model", ["Qwen/Qwen3-0.6B", "vllm/tiny-random-Gemma2ForCausalLM"]
+    "model, prefix",
+    [
+        ("Qwen/Qwen3-0.6B", ""),
+        ("vllm/tiny-random-Gemma2ForCausalLM", ""),
+        # The vocabulary maps Llama's "▁hello" to " hello", also at the start.
+        ("vllm/tiny-random-LlamaForCausalLM", " "),
+    ],
 )
-def test_regex_accepts_the_tokens_of_its_match(model):
-    # Qwen splits "倀" into tokens holding part of a UTF-8 character, and
-    # Gemma's decoder keeps the space of a lone "▁" piece.
+def test_regex_accepts_the_tokens_of_its_match(model, prefix):
+    # Qwen splits "倀" into tokens holding part of a UTF-8 character. Gemma's
+    # decoder keeps the space of a lone "▁" piece, and Llama's drops it.
     tokenizer = get_tokenizer(model)
     backend = OutlinesBackend(
         VllmConfig(device_config=DeviceConfig(device="cpu")),
@@ -148,6 +154,6 @@ def test_regex_accepts_the_tokens_of_its_match(model):
         len(tokenizer),
     )
     text = "hello world 倀"
-    grammar = backend.compile_grammar(StructuredOutputOptions.REGEX, text)
+    grammar = backend.compile_grammar(StructuredOutputOptions.REGEX, prefix + text)
     token_ids = tokenizer.encode(text, add_special_tokens=False)
     assert grammar.accept_tokens("request", token_ids)
