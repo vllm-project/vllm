@@ -33,6 +33,7 @@ class MoEEPLoadSpec:
     ep_rank: int
     local_num_experts: int
     global_num_experts: int
+    local_start: int | None = None
 
 
 _EXPERTS_SEPARATOR = ".experts."
@@ -51,7 +52,10 @@ def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
     if not idx_str.isdigit():
         return False
     expert_idx = int(idx_str)
-    local_start = spec.ep_rank * spec.local_num_experts
+    local_start = spec.local_start
+    if local_start is None:
+        # Older callers describe equally sized contiguous shards.
+        local_start = spec.ep_rank * spec.local_num_experts
     return not (local_start <= expert_idx < local_start + spec.local_num_experts)
 
 

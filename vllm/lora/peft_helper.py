@@ -50,6 +50,7 @@ class PEFTHelper:
     # Extra vllm field, start with 'vllm_' to avoid conflict
     vllm_lora_scaling_factor: float = field(default=1.0)
     vllm_max_position_embeddings: int | None = field(default=False)
+    target_parameters: list[str] | None = field(default=None)
 
     def _validate_features(self) -> list[str]:
         """Check if there are any unsupported LoRA features."""
@@ -150,7 +151,13 @@ class PEFTHelper:
         if module_name.endswith(".experts.base_layer"):
             module_name = module_name.removesuffix(".base_layer") + ".gate_up_proj"
         elif module_name.endswith(".experts"):
-            module_name += ".down_proj"
+            gate = module_name + ".gate_up_proj"
+            down = module_name + ".down_proj"
+            targets = self.target_parameters or ()
+            gate_only = any(
+                ("." + gate).endswith("." + t) for t in targets
+            ) and not any(("." + down).endswith("." + t) for t in targets)
+            module_name = gate if gate_only else down
         rank = self._match_pattern(self.rank_pattern, module_name)
         if rank is None:
             rank = self.r

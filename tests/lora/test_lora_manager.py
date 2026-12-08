@@ -545,7 +545,8 @@ def test_3d_moe_lora_pinned_once(count_pins):
     module = MagicMock(spec=FusedMoE3DWithLoRA)
     module.w13_lora_a_stacked = (torch.zeros(1, num_experts, rank, 8),)
     module.global_num_experts = num_experts
-    module.ep_rank = 0
+    module.local_expert_start = 0
+    module.local_num_experts = num_experts
 
     gate_up = LoRALayerWeights(
         "experts.base_layer",

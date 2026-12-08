@@ -1026,6 +1026,45 @@ class LoRAModelManager:
                 for full_module in lora_model.modules_to_save.values():
                     full_module.pin_memory()
 
+    def _get_3d_expert_lora_pair(
+        self,
+        lora_model: LoRAModel,
+        module: FusedMoEWithLoRA,
+        module_name: str,
+        outer: LoRALayerWeights,
+    ) -> tuple[LoRALayerWeights, LoRALayerWeights]:
+        inner = self._get_lora_layer_weights(lora_model, module_name + ".base_layer")
+        if inner is not None:
+            return inner, outer
+
+        # PEFT uses the same outer key for either projection when targeted alone.
+        # Represent the absent update with rank-zero tensors: no storage or copy.
+        config = module.moe_config
+        hidden = config.hidden_dim_unpadded
+        unpadded = config.intermediate_size_per_partition_unpadded
+        assert hidden is not None and unpadded is not None
+        intermediate = unpadded * module.tp_size
+        shape = (outer.input_dim, outer.output_dim)
+        if shape == (hidden, 2 * intermediate):
+            gate_only = True
+            missing_in, missing_out = intermediate, hidden
+        elif shape == (intermediate, hidden):
+            gate_only = False
+            missing_in, missing_out = hidden, 2 * intermediate
+        else:
+            raise ValueError(
+                f"Unexpected expert LoRA dimensions {shape} for {module_name}."
+            )
+        missing = LoRALayerWeights(
+            module_name,
+            0,
+            0,
+            outer.lora_a.new_empty((0, missing_in)),
+            outer.lora_b.new_empty((missing_out, 0)),
+            scaling=1.0,
+        )
+        return (outer, missing) if gate_only else (missing, outer)
+
     def _stack_moe_lora_weights(
         self, lora_model: LoRAModel, module: FusedMoE3DWithLoRA, module_name: str
     ):
@@ -1034,28 +1073,13 @@ class LoRAModelManager:
         # Note (gnovack) - If MOE lora weights are not split into
         # num_experts chunks, we split them here
         if module_lora and torch.is_tensor(module_lora.lora_a):
-            # Handle PEFT file format where experts.base_layer is the
-            # gate_up_proj and experts is the down_proj
-            gate_up_proj_lora = self._get_lora_layer_weights(
-                lora_model, module_name + ".base_layer"
+            gate_up_proj_lora, down_proj_lora = self._get_3d_expert_lora_pair(
+                lora_model, module, module_name, module_lora
             )
-            down_proj_lora = module_lora
-            # FIXME Edge case where LoRA is not added to gate_up_proj
-            # or down_proj
-            assert gate_up_proj_lora is not None
-            assert down_proj_lora is not None
             if self._is_3d_moe_model:
-                local_num_experts = module.w13_lora_a_stacked[0].shape[1]
-                # The checkpoint holds weights for all global experts, but
-                # each EP rank owns only local_num_experts. Reshape against
-                # the adapter's actual expert count, then slice this rank's
-                # owned expert range before it gets copied into the local
-                # stacked buffer. For non-EP (local == global) this is a
-                # no-op slice.
                 global_num_experts = module.global_num_experts
-                ep_rank = module.ep_rank
-                expert_start = ep_rank * local_num_experts
-                expert_end = expert_start + local_num_experts
+                expert_start = module.local_expert_start
+                expert_end = expert_start + module.local_num_experts
 
                 # (num_experts,rank,input_size)
                 gate_up_proj_lora.lora_a = gate_up_proj_lora.lora_a.reshape(
@@ -1148,21 +1172,15 @@ class LoRAModelManager:
         Only invoked when `enable_mixed_moe_lora_format=True` and the
         source LoRARequest declares `is_3d_lora_weight=True`.
         """
-        gate_up_proj_lora = self._get_lora_layer_weights(
-            lora_model, module_name + ".base_layer"
-        )
-        down_proj_lora = self._get_lora_layer_weights(lora_model, module_name)
-        if gate_up_proj_lora is None or down_proj_lora is None:
-            # Either the adapter omits the experts entirely or the file
-            # layout differs from what this path supports; leave the entry
-            # untouched so set_lora can raise a clear error if needed.
+        module_lora = self._get_lora_layer_weights(lora_model, module_name)
+        if module_lora is None or not torch.is_tensor(module_lora.lora_a):
             return
-
-        local_num_experts = module.local_num_experts
+        gate_up_proj_lora, down_proj_lora = self._get_3d_expert_lora_pair(
+            lora_model, module, module_name, module_lora
+        )
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
-        expert_end = expert_start + local_num_experts
+        expert_start = module.local_expert_start
+        expert_end = expert_start + module.local_num_experts
 
         # Reshape and EP-slice into per-expert 3D tensors. This mirrors
         # `_stack_moe_lora_weights`; for non-EP runs the slice is a no-op.
@@ -1197,8 +1215,8 @@ class LoRAModelManager:
                 f"got {intermediate_x2}."
             )
         intermediate = intermediate_x2 // 2
-        base_arch = self.model.config.architectures[0]
-        if base_arch == "GptOssForCausalLM":
+        architectures = self.model.config.architectures
+        if architectures and architectures[0] == "GptOssForCausalLM":
             w1_b = gate_up_b[:, ::2, :].contiguous()
             w3_b = gate_up_b[:, 1::2, :].contiguous()
         else:
@@ -1210,8 +1228,8 @@ class LoRAModelManager:
         # wrapper's set_lora copies whatever it gets here into independent
         # per-slice buffers, so the sharing is purely a CPU-side memory
         # optimization and does not affect numerics.
-        down_proj_lora.lora_a = [gate_up_a, down_a, gate_up_a]
-        down_proj_lora.lora_b = [w1_b, down_b, w3_b]
+        module_lora.lora_a = [gate_up_a, down_a, gate_up_a]
+        module_lora.lora_b = [w1_b, down_b, w3_b]
         # Drop the redundant base_layer entry to avoid double pin_memory
         # and to keep the activation path looking up only the wrapper key.
         self._pop_lora_weights(lora_model, [module_name + ".base_layer"])
@@ -1235,8 +1253,7 @@ class LoRAModelManager:
 
         local_num_experts = module.local_num_experts
         global_num_experts = module.global_num_experts
-        ep_rank = module.ep_rank
-        expert_start = ep_rank * local_num_experts
+        expert_start = module.local_expert_start
         expert_end = expert_start + local_num_experts
 
         def _slice_local(t: torch.Tensor | None) -> torch.Tensor | None:
@@ -1274,11 +1291,10 @@ class LoRAModelManager:
             return new_module_names
         global_num_experts = module.global_num_experts
         local_num_experts = module.local_num_experts
-        ep_rank = module.ep_rank
         if global_num_experts <= 0 or len(new_module_names) % global_num_experts != 0:
             return new_module_names
         per_expert = len(new_module_names) // global_num_experts
-        start = ep_rank * local_num_experts * per_expert
+        start = module.local_expert_start * per_expert
         end = start + local_num_experts * per_expert
         return new_module_names[start:end]
 
@@ -1301,6 +1317,7 @@ class LoRAModelManager:
             ep_rank=module.ep_rank,
             local_num_experts=module.local_num_experts,
             global_num_experts=module.global_num_experts,
+            local_start=module.local_expert_start,
         )
 
     def _get_lora_layer_weights(

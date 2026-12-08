@@ -15,7 +15,6 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
-from vllm.models.muse_spark.common.layers import MuseSparkQKVOGateParallelLinear
 from vllm.models.muse_spark.common.ops.fused_routing import (
     fused_muse_spark_routing,
 )
@@ -155,27 +154,27 @@ def needs_pre_norm_all_reduce(moe_config: FusedMoEConfig) -> bool:
     return moe_config.moe_parallel_config.tp_size > 1
 
 
+def configure_expert_lora(moe: FusedMoEConfig, prefix: str) -> None:
+    if not moe.is_lora_enabled:
+        return
+    from vllm.lora.utils import is_in_target_modules
+
+    config = get_current_vllm_config_or_none()
+    lora = config.lora_config if config is not None else None
+    if lora is not None:
+        targets = lora.target_modules
+        moe.is_lora_enabled = is_in_target_modules(prefix, targets) or (
+            (lora.enable_mixed_moe_lora_format or lora.enable_moe_shared_loras)
+            and any(t.startswith("experts.") for t in targets or ())
+        )
+
+
 class MuseSparkMoEConfig(FusedMoEConfig):
     """MoE config whose top-k finalize is always deferred (except empty batches).
 
     Muse Spark normalizes every expert's output before the weighted top-k
     reduction, so the kernel must always stop after GEMM2.
     """
-
-    def __post_init__(self):
-        # The factory initializes this flag from the engine-wide LoRA switch.
-        # A deployment restricted to the QKV/O-gate projection never wraps experts.
-        if self.is_lora_enabled:
-            config = get_current_vllm_config_or_none()
-            lora = config.lora_config if config is not None else None
-            if (
-                lora
-                and lora.target_modules
-                and set(lora.target_modules)
-                <= {"qkv_proj", *MuseSparkQKVOGateParallelLinear.lora_packed_modules}
-            ):
-                self.is_lora_enabled = False
-        super().__post_init__()
 
     def should_defer_moe_finalize(self, num_tokens: int) -> bool:
         return num_tokens > 0

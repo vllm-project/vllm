@@ -188,14 +188,14 @@ def test_tensor_adapter_module_validation(tmp_path, source, unsupported):
             LoRAModel.from_local_checkpoint(str(tmp_path), expected, **kwargs)
 
 
-@pytest.mark.parametrize("ep_rank", [0, 1])
-def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
+@pytest.mark.parametrize(("ep_rank", "start", "count"), [(0, 0, 3), (1, 3, 2)])
+def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank, start, count):
     """Memory loading preserves mapping, skips, EP ownership and tensor values."""
     weight = torch.arange(16).reshape(4, 4).float()
     prefix = "base_model.model.model.layers.0.mlp.experts"
     tensors = {
         f"{prefix}.{expert}.{proj}.lora_{ab}.weight": weight + expert
-        for expert in range(4)
+        for expert in range(5)
         for proj in ("gate_proj", "up_proj", "down_proj")
         for ab in ("A", "B")
     }
@@ -204,7 +204,7 @@ def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
     peft_helper = PEFTHelper(r=4, lora_alpha=8, target_modules=["gate_proj"])
     expected = {
         f"experts.{expert}.{proj}"
-        for expert in range(4)
+        for expert in range(5)
         for proj in ("gate_proj", "up_proj", "down_proj")
     }
     kwargs = dict(
@@ -212,18 +212,18 @@ def test_tensor_adapter_matches_checkpoint(tmp_path, ep_rank):
         device="cpu",
         weights_mapper=WeightsMapper(orig_to_new_prefix={"model.": "language_model."}),
         skip_prefixes=["mtp."],
-        moe_ep_spec=MoEEPLoadSpec(ep_rank, 2, 4),
+        moe_ep_spec=MoEEPLoadSpec(ep_rank, count, 5, local_start=start),
     )
     disk = LoRAModel.from_local_checkpoint(str(tmp_path), expected, **kwargs)
     memory = LoRAModel.from_lora_tensors(
         2, tensors, expected_lora_modules=expected, **kwargs
     )
     assert memory.loras.keys() == disk.loras.keys()
-    assert len(memory.loras) == 6
+    assert len(memory.loras) == 3 * count
     for name, weights in memory.loras.items():
         assert name.startswith("language_model.")
         expert = int(name.split(".experts.")[1].split(".")[0])
-        assert expert // 2 == ep_rank
+        assert start <= expert < start + count
         torch.testing.assert_close(
             weights.lora_a, disk.loras[name].lora_a, rtol=0, atol=0
         )

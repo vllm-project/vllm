@@ -12,6 +12,9 @@ from vllm.distributed.utils import divide
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.fused_moe import MoERunner
+from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+    get_linear_expert_start,
+)
 from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
@@ -104,6 +107,13 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
     @property
     def ep_rank(self) -> int:
         return self.moe_config.moe_parallel_config.ep_rank
+
+    @property
+    def local_expert_start(self) -> int:
+        parallel = self.moe_config.moe_parallel_config
+        return get_linear_expert_start(
+            self.global_num_experts, parallel.ep_size, self.ep_rank
+        )
 
     @property
     def use_ep(self) -> bool:

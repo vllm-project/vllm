@@ -86,6 +86,7 @@ from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.models.muse_spark.common.moe import (  # noqa: F401 re-exported
     MuseSparkConsolidatedRoutedExperts,
     MuseSparkRouter,
+    configure_expert_lora,
     needs_pre_norm_all_reduce,
 )
 from vllm.models.muse_spark.common.moe import (
@@ -789,7 +790,9 @@ class MuseSparkModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
         if self.moe.is_lora_enabled:
             # Keep live adapters independent of the checkpoint's up/gate ratio.
             # Refill in place on reload for already captured CUDA graphs.
-            self.moe_kernel.fused_experts.up_projection_scale = refill_derived(
+            experts = self.moe_kernel.fused_experts
+            assert isinstance(experts, MarlinExperts)
+            experts.up_projection_scale = refill_derived(
                 layer, "_up_projection_scale", up_to_gate
             )
         self.moe_kernel.fused_experts.keep_constants(layer)
@@ -825,6 +828,7 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
             lora = cfg.lora_config if cfg is not None else None
             if (
                 moe.is_lora_enabled
+                and cfg is not None
                 and lora is not None
                 and lora.lora_dtype == torch.float32
             ):
@@ -832,9 +836,17 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
                     MuseSparkMergeOrderExperts,
                 )
 
+                if moe.in_dtype != torch.bfloat16:
+                    raise ValueError(
+                        "Muse Spark FP32 expert LoRA requires BF16 base activations."
+                    )
+                if lora.enable_mixed_moe_lora_format:
+                    raise ValueError(
+                        "Muse Spark FP32 expert LoRA requires the native 3D adapter "
+                        "format; disable enable_mixed_moe_lora_format."
+                    )
                 if (
-                    set(lora.target_modules or ()) != {"experts"}
-                    or lora.max_lora_rank != 8
+                    lora.max_lora_rank != 8
                     or lora.max_loras != 1
                     or lora.fully_sharded_loras
                     or lora.enable_moe_shared_loras
@@ -943,6 +955,7 @@ class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):
         quant_config: QuantizationConfig | None,
         moe_config: FusedMoEConfig,
     ) -> FusedMoEMethodBase:
+        configure_expert_lora(moe_config, prefix)
         if isinstance(quant_config, OnlineQuantizationConfig) and (
             resolved := quant_config.resolve_quant_method_cls(type(self), prefix)
         ):

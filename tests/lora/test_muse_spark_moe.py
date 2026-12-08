@@ -83,7 +83,9 @@ def _write_nvfp4_experts(path, model):
     config.write_text(json.dumps(body))
 
 
-def _save_checkpoints(tmp_path, *, bf16_experts=False, nvfp4=False):
+def _save_checkpoints(
+    tmp_path, *, bf16_experts=False, nvfp4=False, target=None, num_experts=16
+):
     from peft import LoraConfig, get_peft_model
     from transformers import MuseSparkConfig, MuseSparkForConditionalGeneration
 
@@ -99,7 +101,7 @@ def _save_checkpoints(tmp_path, *, bf16_experts=False, nvfp4=False):
             num_attention_heads=4,
             num_key_value_heads=2,
             intermediate_size=512,
-            num_local_experts=16,
+            num_local_experts=num_experts,
             moe_hidden_size=128,
             moe_intermediate_size=128,
             num_shared_experts=0,
@@ -146,9 +148,12 @@ def _save_checkpoints(tmp_path, *, bf16_experts=False, nvfp4=False):
             model,
             LoraConfig(
                 r=8,
-                lora_alpha=8,
+                lora_alpha=4 if target else 8,
+                alpha_pattern={target: 8} if target else {},
                 target_modules=[],
-                target_parameters=["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
+                target_parameters=[target]
+                if target
+                else ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
             ),
         )
         with torch.no_grad():
@@ -165,20 +170,38 @@ def _save_checkpoints(tmp_path, *, bf16_experts=False, nvfp4=False):
     reason="These Muse Spark expert LoRA backends run on Hopper",
 )
 @pytest.mark.parametrize(
-    "tp_size, factor_dtype, use_ep, nvfp4",
+    "tp_size, factor_dtype, use_ep, nvfp4, target",
     [
-        (1, torch.bfloat16, False, False),
-        (1, torch.bfloat16, False, True),
-        pytest.param(2, torch.bfloat16, True, True, marks=multi_gpu_marks(num_gpus=2)),
-        pytest.param(2, torch.float32, False, False, marks=multi_gpu_marks(num_gpus=2)),
-        pytest.param(2, torch.float32, True, False, marks=multi_gpu_marks(num_gpus=2)),
+        (1, torch.bfloat16, False, False, None),
+        (1, torch.bfloat16, False, False, "mlp.experts.gate_up_proj"),
+        (1, torch.float32, False, False, "mlp.experts.gate_up_proj"),
+        (1, torch.float32, False, False, "mlp.experts.down_proj"),
+        (1, torch.bfloat16, False, True, None),
+        pytest.param(
+            2, torch.bfloat16, True, False, None, marks=multi_gpu_marks(num_gpus=2)
+        ),
+        pytest.param(
+            2, torch.bfloat16, True, True, None, marks=multi_gpu_marks(num_gpus=2)
+        ),
+        pytest.param(
+            2, torch.float32, False, False, None, marks=multi_gpu_marks(num_gpus=2)
+        ),
+        pytest.param(
+            2, torch.float32, True, False, None, marks=multi_gpu_marks(num_gpus=2)
+        ),
     ],
 )
 def test_expert_lora_matches_merged_weights(
-    vllm_runner, tmp_path, tp_size, factor_dtype, use_ep, nvfp4
+    vllm_runner, tmp_path, tp_size, factor_dtype, use_ep, nvfp4, target
 ):
     merge_order = factor_dtype == torch.float32
-    _save_checkpoints(tmp_path, bf16_experts=merge_order or nvfp4, nvfp4=nvfp4)
+    _save_checkpoints(
+        tmp_path,
+        bf16_experts=merge_order or nvfp4,
+        nvfp4=nvfp4,
+        target=target,
+        num_experts=15 if use_ep and not merge_order and not nvfp4 else 16,
+    )
     options = dict(
         dtype="bfloat16",
         tensor_parallel_size=tp_size,
@@ -206,10 +229,14 @@ def test_expert_lora_matches_merged_weights(
     with vllm_runner(str(tmp_path / "merged"), **options) as runner:
         merged = probabilities(runner.llm)
     base = tmp_path / "base"
-    adapter = LoRARequest("experts", 1, str(tmp_path / "adapter"))
+    mixed_format = target is not None and factor_dtype == torch.bfloat16
+    adapter = LoRARequest(
+        "experts", 1, str(tmp_path / "adapter"), is_3d_lora_weight=mixed_format
+    )
     lora_options = dict(
         enable_lora=True,
         lora_dtype=factor_dtype,
+        enable_mixed_moe_lora_format=mixed_format,
         max_lora_rank=8,
         lora_target_modules=["experts"],
         **options,

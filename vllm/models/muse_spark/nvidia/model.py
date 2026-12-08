@@ -2011,6 +2011,18 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         prefix: str = "",
         layer_type: type[MuseSparkDecoderLayer] | None = None,
     ):
+        lora = vllm_config.lora_config
+        if (
+            lora is not None
+            and lora.lora_dtype == torch.float32
+            and current_platform.is_device_capability_family(90)
+            and set(lora.target_modules or ()) != {"experts"}
+        ):
+            raise ValueError(
+                "Muse Spark on Hopper supports FP32 LoRA factors only with "
+                "lora_target_modules=['experts']. For attention projections, "
+                "use the model activation dtype for LoRA."
+            )
         config = vllm_config.model_config.hf_text_config
         gated_delta_net = getattr(config, "gated_delta_net", None)
         if gated_delta_net is not None and getattr(gated_delta_net, "enable", False):
