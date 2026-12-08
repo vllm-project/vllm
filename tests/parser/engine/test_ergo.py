@@ -116,6 +116,22 @@ def test_tool_call_arguments_stream_as_generated(tokenizer, content):
     assert "".join(deltas) == args
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ('{"x":"5","path":"a.py"}', '{"x":"5","path":"a.py"}'),
+        ('{"path":"a.py","x":"5"}', '{"path":"a.py","x":"5"}'),
+        ('{"x":"5"}', '{"x": 5}'),
+    ],
+)
+def test_schema_coercion_keeps_streamed_arguments_complete(tokenizer, args, expected):
+    ids = _output_ids(tokenizer, 2, 3, f'{{"name":"f","arguments":{args}}}', 4)
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tokenizer, request.tools)
+    _, _, calls = _stream(parser, tokenizer, ids, request)
+    assert calls == [{"name": "f", "arguments": expected}]
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     ("prompt_tail", "expected"), [((1,), ("brown", "")), ((1, 2), ("", "brown"))]
