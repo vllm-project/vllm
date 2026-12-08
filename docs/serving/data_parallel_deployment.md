@@ -141,15 +141,6 @@ external-LB ranks are co-located on a node, assign each process a disjoint
 device set with `CUDA_VISIBLE_DEVICES` or `--device-ids`; devices are not
 partitioned automatically between processes.
 
-With `--data-parallel-multi-port-external-lb`, list explicit NUMA bindings
-in the same order as `--device-ids`, or in visible GPU order if it is omitted.
-The supervisor passes each child the entries for its assigned GPUs, including
-all GPUs used by that rank's tensor, pipeline, or prefill context parallelism.
-For example, if GPUs 0–1 are on NUMA node 0 and GPUs 2–3 are on node 1, use
-`--device-ids 2,3,0,1 --numa-bind-nodes 1 1 0 0` for four single-GPU ranks.
-If you also set `--numa-bind-cpus`, give the CPU lists for GPUs 2, 3, 0, and 1
-in that order.
-
 The coordinator process also runs in this scenario, co-located with the DP rank 0 engine.
 
 <figure markdown="1">
