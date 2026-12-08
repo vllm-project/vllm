@@ -11,12 +11,29 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ModelConfig, ParallelConfig
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import (
+    CacheConfig,
+    ModelConfig,
+    ParallelConfig,
+    set_current_vllm_config,
+)
 from vllm.config.speculative import SpeculativeConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
-from vllm.model_executor.model_loader.utils import get_model_architecture
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptNvFp4EmbeddingMethod,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
+from vllm.model_executor.model_loader.utils import (
+    get_model_architecture,
+    initialize_model,
+)
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
@@ -493,3 +510,78 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+def _mtp_engine_config(tmp_path, wrapped: bool, quantization_config: dict):
+    text_config = _text_config(
+        num_hidden_layers=1,
+        layer_types=["linear_attention"],
+        output_gate_type="sigmoid",
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        ple_layer_ids=[],
+    )
+    if wrapped:
+        config = Qwen4ExpConfig(
+            architectures=["Qwen4MoeForConditionalGeneration"],
+            text_config=text_config,
+        )
+    else:
+        text_config.architectures = ["Qwen4ExpForCausalLM"]
+        config = text_config
+    config.save_pretrained(tmp_path)
+    config_file = tmp_path / "config.json"
+    config_json = json.loads(config_file.read_text())
+    config_json["quantization_config"] = quantization_config
+    config_file.write_text(json.dumps(config_json))
+    return EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        language_model_only=wrapped,
+        load_format="dummy",
+        max_model_len=64,
+        enforce_eager=True,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    ).create_engine_config()
+
+
+@spawn_new_process_for_each_test
+@pytest.mark.parametrize("wrapped", [True, False], ids=["wrapped", "flat"])
+@pytest.mark.parametrize("excluded", [False, True], ids=["nvfp4", "excluded"])
+def test_qwen4_exp_embed_tokens_follow_modelopt_mixed_precision(
+    tmp_path, wrapped: bool, excluded: bool
+) -> None:
+    """The target's `embed_tokens` resolves the ModelOpt MIXED_PRECISION
+    entry. The MTP drafter no longer allocates its own table (it shares the
+    target's), so there is no draft-side lookup left to test."""
+    embed_name = (
+        "model.language_model.embed_tokens" if wrapped else "model.embed_tokens"
+    )
+    recipe = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+    vllm_config = _mtp_engine_config(
+        tmp_path,
+        wrapped,
+        {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "kv_cache_quant_algo": None,
+            "exclude_modules": [embed_name, "mtp*"] if excluded else [],
+            "quantized_layers": (
+                {"model.layers.0.mlp.experts": recipe}
+                if excluded
+                else {embed_name: recipe}
+            ),
+        },
+    )
+    assert isinstance(vllm_config.quant_config, ModelOptMixedPrecisionConfig)
+    expected = UnquantizedEmbeddingMethod if excluded else ModelOptNvFp4EmbeddingMethod
+
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+        torch.device("cpu"),
+    ):
+        target = initialize_model(vllm_config=vllm_config)
+
+    target_lm = target.get_language_model() if wrapped else target
+    assert type(target_lm.model.embed_tokens.quant_method) is expected
