@@ -23,7 +23,7 @@ from vllm.v1.worker.ubatch_utils import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DPSyncState:
     """What a `dispatch_cg_and_sync_dp` call agreed across DP ranks.
 
@@ -128,6 +128,7 @@ def sync_cudagraph_and_dp_padding(
         )
         return synced_desc, None
 
+    synced_num_reqs = int(num_reqs_across_dp.max())
     if torch.all(allow_ubatching_across_dp == 1):
         # This rank voted too, so its caller passed a config.
         assert parallel_config is not None
@@ -153,23 +154,26 @@ def sync_cudagraph_and_dp_padding(
                 # Match a FULL microbatched CUDA graph, falling back to an eager
                 # descriptor if no graph matches.
                 ubatch_desc = cudagraph_manager.dispatch(
-                    num_reqs,
+                    synced_num_reqs,
                     ubatch_num_tokens,
                     synced_uniform_token_count,
                     num_active_loras=num_active_loras,
                     num_ubatches=num_ubatches,
                 )
-                if is_last_ubatch_empty(
+                if ubatch_desc.cg_mode == CUDAGraphMode.NONE or is_last_ubatch_empty(
                     min_num_tokens, ubatch_desc.num_tokens, num_ubatches
                 ):
-                    # A graph captured with every microbatch holding real tokens
-                    # cannot replay one that is pure padding; run eager instead.
+                    # If no graph matches, or one rank's last microbatch is pure
+                    # padding (a graph captured with every microbatch holding
+                    # real tokens cannot replay it), run eager with this rank's
+                    # own requests.
                     ubatch_desc = None
             if ubatch_desc is None:
                 ubatch_desc = BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.NONE,
                     num_tokens=ubatch_num_tokens,
                     num_reqs=num_reqs,
+                    num_active_loras=desired_batch_desc.num_active_loras,
                     num_ubatches=num_ubatches,
                 )
             # Refresh the token count to include CUDA graph padding.
@@ -181,58 +185,53 @@ def sync_cudagraph_and_dp_padding(
                 uniform_token_count=synced_uniform_token_count,
                 max_query_len=synced_max_query_len,
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
-                num_reqs=int(num_reqs_across_dp.max()),
+                num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
-
-    # If any rank wants to run eager, all ranks run eager
-    if synced_cg_mode == CUDAGraphMode.NONE:
-        return (
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.NONE,
-                num_tokens=num_tokens,
-                num_reqs=num_reqs,
-                num_active_loras=desired_batch_desc.num_active_loras,
-            ),
-            DPSyncState(
+    if synced_cg_mode != CUDAGraphMode.NONE:
+        assert cudagraph_manager is not None, (
+            "cudagraph_manager should only be None during profile run, "
+            "where synced_cg_mode must be NONE across all DP ranks"
+        )
+        # Every rank needs the same token padding for EP.
+        # PIECEWISE descriptors still have no request padding.
+        # num_active_loras is per-rank and doesn't need cross-rank agreement.
+        synced_desc = cudagraph_manager.dispatch(
+            synced_num_reqs,
+            int(num_tokens_across_dp.max()),
+            synced_uniform_token_count,
+            num_active_loras=num_active_loras,
+            max_query_len=synced_max_query_len,
+        )
+        if synced_desc.cg_mode != CUDAGraphMode.NONE:
+            num_tokens_across_dp_full[:] = synced_desc.num_tokens
+            return synced_desc, DPSyncState(
                 num_tokens_across_dp=num_tokens_across_dp_full,
                 uniform_token_count=synced_uniform_token_count,
                 max_query_len=synced_max_query_len,
-                eager=True,
-                num_reqs=int(num_reqs_across_dp.max()),
+                eager=False,
+                num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
-            ),
-        )
+            )
 
-    assert cudagraph_manager is not None, (
-        "cudagraph_manager should only be None during profile run, "
-        "where synced_cg_mode must be NONE across all DP ranks"
-    )
-    synced_num_tokens = int(num_tokens_across_dp.max())
-
-    # Dispatch for the final synced values, use num_reqs instead of synced_num_reqs
-    # so we don't perform request padding for PIECEWISE graphs.
-    # num_active_loras is per-rank and doesn't need cross-rank agreement.
-    synced_desc = cudagraph_manager.dispatch(
-        num_reqs,
-        synced_num_tokens,
-        synced_uniform_token_count,
-        num_active_loras=num_active_loras,
-        max_query_len=synced_max_query_len,
-    )
-
-    # Update num_tokens_across_dp to reflect padded size.
-    num_tokens_across_dp_full[:] = synced_desc.num_tokens
-
-    return synced_desc, DPSyncState(
-        num_tokens_across_dp=num_tokens_across_dp_full,
-        uniform_token_count=synced_uniform_token_count,
-        max_query_len=synced_max_query_len,
-        eager=False,
-        num_reqs=int(num_reqs_across_dp.max()),
-        skip_drafts=skip_drafts,
+    # An eager vote or a missing shared graph leaves each rank's batch unpadded.
+    return (
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=desired_batch_desc.num_active_loras,
+        ),
+        DPSyncState(
+            num_tokens_across_dp=num_tokens_across_dp_full,
+            uniform_token_count=synced_uniform_token_count,
+            max_query_len=synced_max_query_len,
+            eager=True,
+            num_reqs=synced_num_reqs,
+            skip_drafts=skip_drafts,
+        ),
     )
 
 
@@ -322,6 +321,22 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
+        # all-reduce-overlap: the split is a local decision; a split step runs eager.
+        if (
+            allow_ubatching
+            and parallel_config is not None
+            and parallel_config.dbo_schedule == "all-reduce-overlap"
+            and check_ubatch_thresholds(
+                parallel_config, num_tokens, uniform_decode=uniform_decode
+            )
+        ):
+            batch_desc = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+                num_ubatches=get_num_ubatches(parallel_config),
+            )
         return batch_desc, None
 
     if dp_sync_state is not None:

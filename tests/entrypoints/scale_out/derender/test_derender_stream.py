@@ -60,6 +60,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.parser import Parser
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import (
     OnlineDerenderer,
     _decode_params,
@@ -71,7 +72,7 @@ from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.transformers_utils.repo_utils import with_retry
 from vllm.utils import random_uuid
 
-MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 
 def _merge_fake_deltas(
@@ -143,7 +144,7 @@ class _FakeParser(Parser):
     - Anything else emits nothing.
     """
 
-    tool_parser_cls = _FakeToolParser  # type: ignore[assignment]
+    tool_parser_cls = _FakeToolParser
 
     TOOL_START = 9
     TOOL_ARG = 10
@@ -272,7 +273,8 @@ def tokenizer():
 @pytest.fixture(scope="module")
 def derenderer(tokenizer, request):
     """Construct a minimal OnlineDerenderer backed by a stub renderer."""
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
 
     executor = ThreadPoolExecutor(max_workers=1)
@@ -287,9 +289,6 @@ def derenderer(tokenizer, request):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
-        trust_request_chat_template=False,
         enable_auto_tools=False,
         tool_parser=None,
         reasoning_parser=None,
@@ -305,7 +304,8 @@ def parsed_derenderer(tokenizer):
     `renderer._executor` must be a real `ThreadPoolExecutor`.
     `loop.run_in_executor` cannot submit work to a `MagicMock`.
     """
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
 
@@ -317,8 +317,6 @@ def parsed_derenderer(tokenizer):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
         enable_auto_tools=True,
     )
     dr.parser = _FakeParser
@@ -359,7 +357,7 @@ def test_non_streaming_derender_initializes_parser_prefix(
         tools=_WEATHER_TOOLS,
     )
 
-    choices, _ = derenderer._derender_chat(response, request)
+    choices, _, _ = derenderer._derender_chat(response, request)
 
     parser.set_prompt_token_ids.assert_called_once_with([11, 12])
     assert choices[0].message.tool_calls[0].function.name == "tool"
@@ -396,7 +394,10 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
     request = _chat_request(include_stop_str_in_output=include_stop_str_in_output)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        renderer = MagicMock()
+        renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
         renderer.get_tokenizer.return_value = tokenizer
         renderer.get_eos_token_id.return_value = eos
         renderer._executor = executor
@@ -408,8 +409,6 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
             model_config=model_config,
             renderer=renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="string",
         )
         derenderer.parser = MagicMock(return_value=parser)
 
@@ -423,7 +422,9 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
             response = GenerateTokensResponse(
                 request_id="test", prompt_token_ids=[11, 12], choices=[choice]
             )
-            return derenderer._derender_chat(response, request)[0][0].message.content
+            content = derenderer._derender_chat(response, request)[0][0].message.content
+            assert content is not None
+            return content
 
         # Same decode window and seeding; "length" never drops a token.
         expected = batch_content(
@@ -481,7 +482,7 @@ def test_derender_text_choices_builds_request_from_parse_context(
     )
     output = MagicMock(text="raw", token_ids=[1, 2], finish_reason="stop")
 
-    ((message, finish_reason),) = derenderer._derender_text_choices(
+    ((message, finish_reason),), _ = derenderer._derender_text_choices(
         [output], parse_context.to_chat_request(), 3, [11]
     )
 
@@ -513,7 +514,7 @@ def test_derender_text_choices_drops_tool_calls_without_tool_choice(
     )
     output = MagicMock(text="raw", token_ids=[1, 2], finish_reason="stop")
 
-    ((message, finish_reason),) = derenderer._derender_text_choices(
+    ((message, finish_reason),), _ = derenderer._derender_text_choices(
         [output], parse_context.to_chat_request(), 0, None
     )
 
@@ -683,7 +684,7 @@ class TestDetokenizeDelta:
             model=MODEL_NAME, prompt="x", skip_special_tokens=skip
         )
         skip_special, _ = _decode_params(
-            tekken_tokenizer, request, preserve_special=True
+            tekken_tokenizer, request, preserve_special=True, is_mistral=True
         )
         assert skip_special is expected
 
@@ -808,7 +809,7 @@ class TestPromptSeededLeadingSpace:
         self, derenderer, leading_space_ids
     ):
         prompt_ids, output_ids, expected = leading_space_ids
-        choices, _ = await derenderer.derender_chat(
+        choices, _, _ = await derenderer.derender_chat(
             GenerateTokensResponse(
                 request_id="t",
                 choices=[
@@ -826,7 +827,7 @@ class TestPromptSeededLeadingSpace:
         self, derenderer, leading_space_ids
     ):
         prompt_ids, output_ids, expected = leading_space_ids
-        choices, _ = await derenderer.derender_chat(
+        choices, _, _ = await derenderer.derender_chat(
             GenerateTokensResponse(
                 request_id="t",
                 choices=[
@@ -845,7 +846,7 @@ class TestPromptSeededLeadingSpace:
     ):
         prompt_ids, output_ids, expected = leading_space_ids
         wrong_ids = tokenizer.encode("a different prompt", add_special_tokens=False)
-        choices, _ = await derenderer.derender_chat(
+        choices, _, _ = await derenderer.derender_chat(
             GenerateTokensResponse(
                 request_id="t",
                 choices=[
@@ -864,7 +865,7 @@ class TestPromptSeededLeadingSpace:
         self, derenderer, leading_space_ids
     ):
         _, output_ids, _ = leading_space_ids
-        choices, _ = await derenderer.derender_chat(
+        choices, _, _ = await derenderer.derender_chat(
             GenerateTokensResponse(
                 request_id="t",
                 choices=[
@@ -1330,6 +1331,7 @@ class TestDerenderChatStream:
                 num_accepted_draft_tokens=1,
                 num_draft_tokens=2,
                 num_spec_tokens=1,
+                num_verified_draft_tokens=2,
             )
         )
         chunk, _ = await derenderer.derender_chat_stream(
@@ -1385,6 +1387,53 @@ def _chat_request(**kwargs):
     kwargs.setdefault("messages", [{"role": "user", "content": "hi"}])
     kwargs.setdefault("model", MODEL_NAME)
     return ChatCompletionRequest(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("derenderer_fixture", ["derenderer", "parsed_derenderer"])
+@pytest.mark.parametrize(
+    ("add_generation_prompt", "role", "echoed"),
+    [(True, "bot", ""), (False, "assistant", "1, 2,")],
+)
+async def test_stream_role_and_echo_match_chat_completion(
+    request, monkeypatch, derenderer_fixture, add_generation_prompt, role, echoed
+):
+    """Streaming derender sends the role `/v1/chat/completions` would and
+    the `echo` text once, at the start of the first chunk's content."""
+    dr = request.getfixturevalue(derenderer_fixture)
+    monkeypatch.setattr(dr, "response_role", "bot")
+    chat_request = _chat_request(
+        messages=[
+            {"role": "user", "content": "Count to five."},
+            {"role": "assistant", "content": "1, 2,"},
+        ],
+        add_generation_prompt=add_generation_prompt,
+        continue_final_message=not add_generation_prompt,
+        echo=True,
+    )
+
+    async def stream(chat_request: ChatCompletionRequest) -> list[DeltaMessage]:
+        deltas = []
+        state = None
+        for _ in range(2):
+            chunk, state = await dr.derender_chat_stream(
+                model=MODEL_NAME,
+                generate_chunk=_make_stream_chunk([_FakeParser.CONTENT]),
+                state=state,
+                chat_request=chat_request,
+                prompt_token_ids=[1],
+            )
+            deltas.append(chunk.choices[0].delta)
+        return deltas
+
+    first, second = await stream(chat_request)
+    plain_first, plain_second = await stream(
+        chat_request.model_copy(update={"echo": False})
+    )
+
+    assert (first.role, second.role) == (role, None)
+    assert first.content == echoed + (plain_first.content or "") or None
+    assert second.content == plain_second.content
 
 
 class TestDerenderChatStreamParsed:
@@ -1829,7 +1878,7 @@ def harmony_encode():
 @pytest.fixture(scope="module")
 def harmony_tokenizer():
     pytest.importorskip("openai_harmony")
-    return get_tokenizer(HARMONY_MODEL, trust_remote_code=True)
+    return get_tokenizer(HARMONY_MODEL)
 
 
 @pytest.fixture(scope="module")
@@ -1842,7 +1891,8 @@ def harmony_derenderer(harmony_tokenizer):
     """
     from vllm.parser.harmony import HarmonyParser
 
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = harmony_tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
 
@@ -1856,8 +1906,6 @@ def harmony_derenderer(harmony_tokenizer):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
         enable_auto_tools=True,
         tool_parser="openai",
         reasoning_parser="openai_gptoss",
@@ -1955,7 +2003,7 @@ class TestDerenderChatStreamHarmony:
         reasoning = "".join(d.reasoning or "" for d in deltas)
         content = "".join(d.content or "" for d in deltas)
 
-        batch_choices, _ = await harmony_derenderer.derender_chat(
+        batch_choices, _, _ = await harmony_derenderer.derender_chat(
             GenerateTokensResponse(
                 request_id="test-harmony-batch",
                 choices=[
@@ -2786,6 +2834,132 @@ async def test_stream_parsed_include_reasoning_false(parser_client, parser_token
         gen_req["token_ids"],
     )
     assert streamed["reasoning"] is None
+
+
+@pytest.mark.asyncio
+async def test_stream_parsed_usage_details(parser_client, parser_tokenizer):
+    """The usage only final chunk reports `reasoning_tokens` counted by the
+    reasoning parser over the streamed tokens and passes the generate
+    usage's `prompt_tokens_details` through, as the coupled chat endpoint
+    does."""
+    messages = [{"role": "user", "content": "What is 2+3?"}]
+    gen_req = await _render_parser_chat(parser_client, messages)
+    output_ids = _require_parser_markers(
+        parser_tokenizer, "<think>Two plus three.</think>Five.", "<think>", "</think>"
+    )
+    think_start = parser_tokenizer.convert_tokens_to_ids("<think>")
+    think_end = parser_tokenizer.convert_tokens_to_ids("</think>")
+    reasoning_tokens = output_ids.index(think_end) - output_ids.index(think_start) - 1
+    assert reasoning_tokens > 0
+    prompt_tokens = len(gen_req["token_ids"])
+    chat_request = {"model": PARSER_MODEL, "messages": messages}
+
+    r1 = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "stream": True,
+            "model": PARSER_MODEL,
+            "generate_chunk": {
+                "request_id": "usage-test",
+                "choices": [
+                    {"index": 0, "token_ids": output_ids, "finish_reason": "stop"}
+                ],
+            },
+            "prompt_tokens": prompt_tokens,
+            "prompt_token_ids": gen_req["token_ids"],
+            "chat_request": chat_request,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+
+    r2 = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "stream": True,
+            "model": PARSER_MODEL,
+            "generate_chunk": {
+                "request_id": "usage-test",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": len(output_ids),
+                    "total_tokens": prompt_tokens + len(output_ids),
+                    "prompt_tokens_details": {"cached_tokens": 4},
+                },
+            },
+            "stream_state": r1.json()["stream_state"],
+            "prompt_tokens": prompt_tokens,
+            "prompt_token_ids": gen_req["token_ids"],
+            "chat_request": chat_request,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    usage = r2.json()["chunk"]["usage"]
+    assert usage["completion_tokens"] == len(output_ids)
+    assert usage["completion_tokens_details"]["reasoning_tokens"] == reasoning_tokens
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 4
+
+
+@pytest.mark.asyncio
+async def test_stream_parsed_usage_details_n_gt_1_no_reasoning_tokens(
+    parser_client, parser_tokenizer
+):
+    """With `n > 1` the usage only chunk arrives with one index's
+    `stream_state`, so `reasoning_tokens` can't cover every choice the way
+    `completion_tokens` does and `completion_tokens_details` stays `null`.
+    `prompt_tokens_details` still passes through."""
+    messages = [{"role": "user", "content": "What is 2+3?"}]
+    gen_req = await _render_parser_chat(parser_client, messages)
+    output_ids = _require_parser_markers(
+        parser_tokenizer, "<think>Two plus three.</think>Five.", "<think>", "</think>"
+    )
+    prompt_tokens = len(gen_req["token_ids"])
+    chat_request = {"model": PARSER_MODEL, "messages": messages, "n": 2}
+
+    r1 = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "stream": True,
+            "model": PARSER_MODEL,
+            "generate_chunk": {
+                "request_id": "usage-n2",
+                "choices": [
+                    {"index": 0, "token_ids": output_ids, "finish_reason": "stop"}
+                ],
+            },
+            "prompt_tokens": prompt_tokens,
+            "prompt_token_ids": gen_req["token_ids"],
+            "chat_request": chat_request,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+
+    r2 = await parser_client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "stream": True,
+            "model": PARSER_MODEL,
+            "generate_chunk": {
+                "request_id": "usage-n2",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": 2 * len(output_ids),
+                    "total_tokens": prompt_tokens + 2 * len(output_ids),
+                    "prompt_tokens_details": {"cached_tokens": 4},
+                },
+            },
+            "stream_state": r1.json()["stream_state"],
+            "prompt_tokens": prompt_tokens,
+            "prompt_token_ids": gen_req["token_ids"],
+            "chat_request": chat_request,
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    usage = r2.json()["chunk"]["usage"]
+    assert usage["completion_tokens"] == 2 * len(output_ids)
+    assert usage["completion_tokens_details"] is None
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 4
 
 
 @pytest.mark.asyncio

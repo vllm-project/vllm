@@ -138,6 +138,7 @@ class _StubTranscriptionModel:
 
     no_space_languages: set[str] = {"ja", "zh"}
     supports_segment_timestamp = False
+    supports_temperature_fallback = False
 
     @classmethod
     def get_speech_to_text_config(
@@ -149,7 +150,7 @@ class _StubTranscriptionModel:
         )
 
     @classmethod
-    def post_process_output(cls, text: str) -> str:
+    def post_process_output(cls, text: str, model_config) -> str:
         return text
 
     @classmethod

@@ -7,9 +7,11 @@ without S3 credentials or a live object store. They verify the manager's
 state machine: job submission, transfer completion polling, and lookup.
 """
 
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -25,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
@@ -33,17 +37,31 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+from vllm.v1.kv_offload.tiering.base import (
+    JobResult,
+    ParentContext,
+    TransferJob,
+)
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
+    TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.obj.config import ObjStoreConfig
-from vllm.v1.kv_offload.tiering.obj.manager import ObjectStoreSecondaryTierManager
+from vllm.v1.kv_offload.tiering.obj.manager import (
+    _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES,
+    ObjectStoreSecondaryTierManager,
+    _build_primary_dram_descriptors,
+)
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 # ---------------------------------------------------------------------------
 # Shared stubs
 # ---------------------------------------------------------------------------
+
+
+def _parent_ctx(view, lock=None):
+    return ParentContext(lock or threading.Lock(), view)
 
 
 def _make_offloading_config(
@@ -71,6 +89,7 @@ def _make_offloading_config(
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
+            local_world_size=world_size,
             tp_size=tp_size,
             pp_size=1,
             pcp_size=1,
@@ -86,6 +105,7 @@ def _make_offloading_config(
 
 _OFFLOADING_SPEC = SimpleNamespace(
     config=_make_offloading_config(enable_kv_cache_events=False),
+    async_init=False,
     blocks_per_chunk=1,
 )
 
@@ -113,7 +133,7 @@ def make_job(
 ) -> TransferJob:
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
-    return TransferJob(
+    return TieringTransferJob(
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
@@ -150,6 +170,7 @@ class MockNixlAgent:
         self._pending: dict[int, tuple[str, list[str]]] = {}
         self._handle_counter = 0
         self._last_obj_keys: list[str] = []
+        self.created_backends: list[tuple[str, dict[str, str]]] = []
         # Bind default implementations as instance attributes.
         self.register_memory = self._register_memory
         self.make_prepped_xfer = self._make_prepped_xfer
@@ -157,7 +178,7 @@ class MockNixlAgent:
         self.query_memory = self._query_memory
 
     def create_backend(self, backend_type, params):
-        pass
+        self.created_backends.append((backend_type, params))
 
     def _register_memory(self, descs, mem_type=None, backends=None):
         mock = MagicMock()
@@ -225,6 +246,7 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
     """Offloading spec stub with an explicit global KV events flag."""
     return SimpleNamespace(
         config=_make_offloading_config(enable_kv_cache_events),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=enable_kv_cache_events,
@@ -235,8 +257,10 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
 
 def _make_tier(
     num_blocks: int = 4,
-    offloading_spec: SimpleNamespace = _OFFLOADING_SPEC,
+    offloading_spec: SimpleNamespace | TieringOffloadingSpec = _OFFLOADING_SPEC,
     primary_kv_view: memoryview | None = None,
+    store_config: dict | None = None,
+    lock=None,
     **tier_kwargs,
 ) -> tuple[ObjectStoreSecondaryTierManager, MockNixlAgent]:
     """Create a tier backed by a fresh MockNixlAgent."""
@@ -257,9 +281,9 @@ def _make_tier(
     ):
         tier = ObjectStoreSecondaryTierManager(
             offloading_spec=offloading_spec,
-            primary_kv_view=primary_kv_view,
+            parent_ctx=_parent_ctx(primary_kv_view, lock),
             tier_type="obj",
-            store_config=_STORE_CONFIG,
+            store_config=store_config or _STORE_CONFIG,
             prefix=_RUN_PREFIX,
             **tier_kwargs,
         )
@@ -287,7 +311,9 @@ def lookup_and_wait(
     """Perform a full async lookup cycle and return resolved results."""
     for k in keys:
         tier.lookup(k, ctx)
-    tier.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not tier._lookup_manager._pending_results.empty():
@@ -305,6 +331,68 @@ def lookup_and_wait(
 def test_invalid_locality_raises_at_construction(locality):
     with pytest.raises(ValueError, match="Locality"):
         _make_tier(locality=locality)
+
+
+@pytest.mark.parametrize("async_init", [False, True])
+def test_failed_descriptor_setup_releases_primary_registration(monkeypatch, async_init):
+    from vllm.v1.kv_offload.tiering.obj import manager as obj_module
+
+    agent = MagicMock()
+    registrations = set()
+
+    def register(*args, **kwargs):
+        handle = object()
+        registrations.add(handle)
+        return handle
+
+    agent.query_memory.return_value = [None]
+    agent.register_memory.side_effect = register
+    agent.deregister_memory.side_effect = registrations.remove
+    agent.prep_xfer_dlist.side_effect = RuntimeError("descriptor setup failed")
+    monkeypatch.setattr(obj_module, "nixl_agent", lambda *args: agent)
+    monkeypatch.setattr(obj_module, "nixl_agent_config", lambda **kwargs: None)
+    spec = TieringOffloadingSpec(make_offloading_config())
+    spec.async_init = async_init
+    with (
+        nullcontext()
+        if async_init
+        else pytest.raises(RuntimeError, match="descriptor setup failed")
+    ):
+        tier = ObjectStoreSecondaryTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(memoryview(np.zeros((2, 1024), dtype=np.uint8))),
+            tier_type="obj",
+            store_config=_STORE_CONFIG,
+        )
+        if async_init:
+            assert not tier.is_ready()
+            tier.start_background_init()
+            tier.shutdown()
+            assert not tier.is_ready()
+    assert agent.register_memory.call_count == 1
+    assert not registrations
+
+
+@pytest.mark.parametrize("access_mode", ["both", "ro", ""])
+def test_invalid_access_mode_raises_at_construction(access_mode):
+    with pytest.raises(ValueError, match="Invalid access_mode"):
+        _make_tier(access_mode=access_mode)
+
+
+@pytest.mark.parametrize(
+    "access_mode, can_read, can_write",
+    [
+        (None, True, True),
+        ("readwrite", True, True),
+        ("read", True, False),
+        ("write", False, True),
+    ],
+)
+def test_access_mode_sets_can_read_and_can_write(access_mode, can_read, can_write):
+    kwargs = {} if access_mode is None else {"access_mode": access_mode}
+    tier, _ = _make_tier(**kwargs)
+    assert tier.access_mode.can_read is can_read
+    assert tier.access_mode.can_write is can_write
 
 
 class TestMockObjTierBasic:
@@ -347,6 +435,26 @@ class TestMockObjTierBasic:
         self.tier.submit_store(make_job(1, [key(1)], [0]))
         drain(self.tier)
         assert lookup_and_wait(self.tier, [key(999)]) == [LookupResult.MISS]
+
+    def test_empty_promotion_completes_without_registering_memory(self):
+        """NIXL register_memory can raise index errors on empty key set."""
+        job = TieringTransferJob(
+            job_id=1,
+            keys=[],
+            req_context=_CTX,
+            is_promotion=True,
+            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32)),
+        )
+        register_memory = MagicMock(wraps=self.agent.register_memory)
+        self.agent.register_memory = register_memory
+
+        self.tier.submit_load(job)
+
+        assert job.is_materialized()
+        register_memory.assert_not_called()
+        assert list(self.tier.get_finished_jobs()) == [
+            JobResult(job_id=1, success=True)
+        ]
 
     def test_store_then_load_roundtrip(self):
         """Completed stores and loads report transfer timing without an env override."""
@@ -589,7 +697,9 @@ class TestMockObjTierFailures:
         assert not tier._transfers
         assert list(tier.get_finished_jobs()) == []
 
-    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(self, monkeypatch):
+    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
+        self, monkeypatch, manager_lock
+    ):
         num_blocks = 4
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
@@ -599,17 +709,24 @@ class TestMockObjTierFailures:
             num_chunks=num_blocks, mmap_region=mmap_region
         )
         obj_tier, agent = _make_tier(
-            num_blocks=num_blocks, primary_kv_view=primary_kv_view
+            num_blocks=num_blocks, primary_kv_view=primary_kv_view, lock=manager_lock
         )
         manager = TieringOffloadingManager(
-            primary_tier=primary_tier, secondary_tiers=[obj_tier]
+            lock=manager_lock,
+            primary_tier=primary_tier,
+            secondary_tiers=[obj_tier],
         )
 
         keys = [key(1)]
-        primary_result = primary_tier.prepare_store(keys, _CTX)
+        primary_result = primary_tier.prepare_store(
+            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert primary_result is not None
-        primary_tier.complete_store(keys, _CTX, success=True)
-        job = manager.create_store_job(keys, _CTX)
+        primary_tier.complete_store(
+            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        job = manager._claim(keys, _CTX, 0).job
+        assert job is not None
         obj_tier.submit_store(job)
 
         block = primary_tier._policy.get(keys[0])
@@ -622,7 +739,9 @@ class TestMockObjTierFailures:
             side_effect=[RuntimeError("transfer is still active"), None]
         )
         monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
-        schedule_context = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+        schedule_context = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
 
         manager.on_schedule_end(schedule_context)
 
@@ -821,6 +940,141 @@ class TestObjStoreConfig:
         assert params["ca_bundle"] == "/path/to/ca.pem"
         assert "access_key" not in params
 
+    def test_accelerated_obj_params_via_backend_params(self):
+        cfg = ObjStoreConfig(
+            bucket="b",
+            endpoint_override="ep",
+            backend_params={
+                "use_virtual_addressing": False,
+                "req_checksum": "required",
+                "resp_checksum": "supported",
+                "accelerated": True,
+                "type": "custom",
+            },
+        )
+        params = cfg.to_nixl_params()
+        assert params["use_virtual_addressing"] == "false"
+        assert params["req_checksum"] == "required"
+        assert params["resp_checksum"] == "supported"
+        assert params["accelerated"] == "true"
+        assert params["type"] == "custom"
+
+    def test_backend_params_bool_strings_normalized(self):
+        cfg = ObjStoreConfig(
+            bucket="b",
+            endpoint_override="ep",
+            backend_params={"use_virtual_addressing": "False", "accelerated": "True"},
+        )
+        params = cfg.to_nixl_params()
+        assert params["use_virtual_addressing"] == "false"
+        assert params["accelerated"] == "true"
+
+    def test_backend_params_pass_through(self):
+        cfg = ObjStoreConfig(
+            bucket="b",
+            endpoint_override="ep",
+            backend_params={
+                "custom_string": "value",
+                "custom_bool": True,
+                "custom_int": 7,
+            },
+        )
+        params = cfg.to_nixl_params()
+        assert params["custom_string"] == "value"
+        assert params["custom_bool"] == "true"
+        assert params["custom_int"] == "7"
+
+    def test_backend_params_cannot_override_reserved_keys(self):
+        cfg = ObjStoreConfig(
+            bucket="b",
+            endpoint_override="ep",
+            backend_params={"bucket": "other"},
+        )
+        with pytest.raises(ValueError, match="reserved object store parameters"):
+            cfg.to_nixl_params()
+
+
+def test_obj_tier_passes_accelerated_params_to_nixl_backend():
+    store_config = {
+        **_STORE_CONFIG,
+        "backend_params": {
+            "accelerated": True,
+            "type": "custom",
+            "use_virtual_addressing": False,
+            "custom_param": "custom-value",
+        },
+    }
+    tier, agent = _make_tier(store_config=store_config, io_threads=3)
+
+    assert agent.created_backends == [
+        (
+            "OBJ",
+            {
+                "bucket": "mock-bucket",
+                "endpoint_override": "mock:9000",
+                "scheme": "http",
+                "access_key": "mock-access",
+                "secret_key": "mock-secret",
+                "custom_param": "custom-value",
+                "use_virtual_addressing": "false",
+                "accelerated": "true",
+                "type": "custom",
+                "num_threads": "3",
+            },
+        )
+    ]
+    tier.shutdown()
+
+
+def test_primary_dram_registration_uses_single_range_below_cuobj_limit():
+    stride = 1024
+    base_addr = 0x100000
+    num_blocks = _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES // stride
+
+    descriptors = _build_primary_dram_descriptors(base_addr, num_blocks, stride)
+
+    assert descriptors == [
+        (
+            base_addr,
+            num_blocks * stride,
+            0,
+            "",
+        )
+    ]
+
+
+def test_primary_dram_registration_splits_ranges_above_cuobj_limit():
+    stride = 1024
+    base_addr = 0x100000
+    blocks_per_registration = _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES // stride
+    num_blocks = blocks_per_registration + 7
+
+    descriptors = _build_primary_dram_descriptors(base_addr, num_blocks, stride)
+
+    assert descriptors == [
+        (
+            base_addr,
+            blocks_per_registration * stride,
+            0,
+            "",
+        ),
+        (
+            base_addr + blocks_per_registration * stride,
+            7 * stride,
+            0,
+            "",
+        ),
+    ]
+
+
+def test_primary_dram_registration_rejects_oversized_block():
+    with pytest.raises(ValueError, match="block larger"):
+        _build_primary_dram_descriptors(
+            base_addr=0x100000,
+            num_blocks=1,
+            stride=_CUOBJ_MAX_MEMORY_REG_SIZE_BYTES + 1,
+        )
+
 
 def test_obj_tier_replicated_layout_collapses_mapper_identity():
     """TP=2 and TP=4 replicated configs share the obj FileMapper namespace."""
@@ -828,6 +1082,7 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         config=_make_offloading_config(
             False, tp_size=2, world_size=2, rank=1, replicated_layout=True
         ),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
@@ -838,6 +1093,7 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         config=_make_offloading_config(
             False, tp_size=4, world_size=4, rank=3, replicated_layout=True
         ),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
@@ -865,6 +1121,7 @@ def test_obj_tier_namespace_includes_blocks_per_chunk():
     for blocks_per_chunk in (1, 4):
         spec = SimpleNamespace(
             config=_make_offloading_config(False, blocks_per_chunk=blocks_per_chunk),
+            async_init=False,
             blocks_per_chunk=blocks_per_chunk,
         )
         tiers.append(_make_tier(offloading_spec=spec)[0])
