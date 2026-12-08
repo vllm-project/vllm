@@ -155,7 +155,7 @@ def two_ranges() -> list[RangeRequest]:
 
 def test_missing_or_untimed_arrays_binding_is_rejected(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module(MissingArraysEngine))
-    with pytest.raises(RuntimeError, match="Mooncake#5886"):
+    with pytest.raises(RuntimeError, match="98cf1a1"):
         make_backend()
 
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module(UntimedArraysEngine))

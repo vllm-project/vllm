@@ -203,7 +203,7 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
     - The setting applies to every `kv_role`. Set it on prefill and decode instances alike so both select the same attention path.
 
 !!! note
-    `transfer_engine: "tent"` needs a `mooncake.tent` or `tent` Python module (from a Mooncake wheel that bundles TENT or a source build with `-DUSE_TENT=ON` at commit `98cf1a1` ([Mooncake #5886](https://github.com/kvcache-ai/Mooncake/pull/5886)) or later), so keep `te` unless the deployment ships one. Serving KV blocks that live in GPU memory also needs `-DUSE_CUDA=ON`; without it, registering a CUDA tensor crashes inside TENT instead of reporting an error.
+    `transfer_engine: "tent"` needs a `mooncake.tent` or `tent` Python module (from a Mooncake wheel that bundles TENT or a source build with `-DUSE_TENT=ON` at commit `98cf1a1` or later), so keep `te` unless the deployment ships one. Serving KV blocks that live in GPU memory also needs `-DUSE_CUDA=ON`; without it, registering a CUDA tensor crashes inside TENT instead of reporting an error.
 
 ### TENT transfer engine
 

@@ -41,8 +41,8 @@ DEFAULT_TRANSFER_TIMEOUT_S = 60.0
 # Both errors below report a missing or outdated TENT build, so they share the fix.
 _TENT_BUILD_HINT = (
     "Install a Mooncake wheel that provides 'mooncake.tent', or build "
-    "Mooncake from source with -DUSE_TENT=ON at commit 98cf1a1 "
-    "(kvcache-ai/Mooncake#5886) or later for the top-level 'tent' module."
+    "Mooncake from source with -DUSE_TENT=ON at commit 98cf1a1 or later "
+    "for the top-level 'tent' module."
 )
 _TENT_MODULE_NAMES = ("mooncake.tent", "tent")
 
