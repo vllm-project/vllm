@@ -89,7 +89,12 @@ class AttentionConfig:
     falls back to ROCM_AITER_FA for inputs the FlyDSL kernel cannot take."""
 
     use_prefill_query_quantization: bool = False
-    """If set, quantize query for attention in prefill."""
+    """If set, quantize query for attention in prefill. On ROCM_AITER_FA
+    (gfx942 and gfx950, FP8 KV cache) this applies to the full-attention
+    layers. As in the attention backends that quantize the query with an FP8
+    KV cache, the query uses the layer's static q scale, 1.0 unless the
+    checkpoint provides one, so values whose magnitude exceeds the FP8 maximum
+    are clipped."""
 
     flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
     """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
@@ -150,7 +155,7 @@ class AttentionConfig:
     the query and the attention output between the layouts. Applies to steps
     with at least `sparse_mla_shard_q_min_tokens` prefill tokens on the
     FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on FlashMLA
-    sparse with an FP8 DeepSeek KV cache, without PCP or HiSparse.
+    sparse with an FP8 DeepSeek KV cache, without PCP.
     Under DCP (on FlashInfer and SM100, with
     the DCP group equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
@@ -173,11 +178,12 @@ class AttentionConfig:
     Q/UK weight memory and less balanced causal indexer work for eliminating
     the hidden-state all-gather and query all-to-all. Requires
     `sparse_mla_shard_q=True`; unsupported configurations and ineligible
-    steps retain the default path."""
+    steps retain the default path. `fuse_sp` is disabled when HiSparse is
+    active."""
 
     sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
-    1 + num_speculative_tokens tokens) for `sparse_mla_shard_q` to apply. Below
+    `max_decode_query_len` tokens) for `sparse_mla_shard_q` to apply. Below
     it the all-to-all exchanges can cost more than they save."""
 
     minimax_m3_indexer_cp: bool = False
