@@ -242,26 +242,26 @@ mkdocs.yaml @hmellor
 /vllm/cute_utils @gau-nernst
 
 # ROCm related: specify owner with write access to notify AMD folks for careful code review
-/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan
-/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas
-/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas
-/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd
-/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd
-/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang
-/requirements/*rocm* @tjtanaa @AndreasKaratzas
-/tests/**/*rocm* @tjtanaa @AndreasKaratzas
-/docs/**/*rocm* @tjtanaa @hongxiayang
-/vllm/**/*quark* @tjtanaa
-/tests/**/*quark* @tjtanaa @AndreasKaratzas
-/docs/**/*quark* @tjtanaa @hongxiayang
-/vllm/**/*aiter* @tjtanaa @AndreasKaratzas
-/tests/**/*aiter* @tjtanaa @AndreasKaratzas
+/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan @Fangzhou-Ai
+/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/requirements/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*rocm* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*quark* @tjtanaa @Fangzhou-Ai
+/tests/**/*quark* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*quark* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
 
 # AMD per-model amd/ subtrees
-/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang
-/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye
+/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye @Fangzhou-Ai
 
 # TPU
 /vllm/v1/worker/tpu* @NickLucche
