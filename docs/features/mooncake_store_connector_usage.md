@@ -381,6 +381,23 @@ Set `tenant_id` in the Mooncake JSON config when different vLLM deployments shou
 
 Strict isolation requires a Mooncake master started with `--enable_multi_tenants=true` and a tenant quota policy that registers each tenant. Non-default `tenant_id` also requires a Mooncake version whose `MooncakeDistributedStore.setup()` accepts the `tenant_id` parameter. In `standalone-store` mode, start the external `mooncake_client` with the matching tenant id because that process owns the real store client.
 
+### KV Checksums
+
+When `"enable_kv_checksum": true` is set in `--kv-transfer-config`, each stored block carries a checksum of its KV bound to the block hash.
+When vLLM loads KV back from the store, it compares the loaded block checksum against the stored checksum.
+Corrupted KV data or a value from another block fails verification.
+A failed load follows `kv_load_failure_policy`, and vLLM removes the mismatching blocks from the store so later requests do not load them again.
+
+This mode requires:
+
+- Rank-local keys without `store_tp_size`, `enable_store_tp_lcm`, or `store_pp_size`.
+- Full-attention models only.
+- A hash block size equal to the KV block size.
+- No `custom_mem_pool` and no HiSparse.
+
+If any requirement is not met, vLLM logs a warning at startup and does not verify loads from the store.
+Values stored with checksums use separate keys (`@kv_checksums`), so blocks stored before you enable checksums are not reused.
+
 ## Environment Variables
 
 | Variable | Description | Default |
