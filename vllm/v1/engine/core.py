@@ -538,10 +538,9 @@ class EngineCore:
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
         be kept.
         """
-        return [asdict(group) for group in self.get_kv_cache_groups()]
+        return [asdict(group) for group in self._kv_cache_group_metadata()]
 
-    def get_kv_cache_groups(self) -> list[KVCacheGroupMetadata]:
-        """KV cache group layout, sent to frontends in the ready response."""
+    def _kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         kv_cache_config = getattr(self.scheduler, "kv_cache_config", None)
         if kv_cache_config is None:
             return []
@@ -2292,7 +2291,7 @@ class EngineCoreProc(EngineCore):
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
-            kv_cache_groups=self.get_kv_cache_groups(),
+            kv_cache_groups=self._kv_cache_group_metadata(),
         )
 
     def process_input_sockets(

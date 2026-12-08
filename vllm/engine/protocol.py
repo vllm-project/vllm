@@ -327,7 +327,7 @@ class EngineClient(ABC):
         """Get supported tasks."""
         raise NotImplementedError
 
-    async def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         """Get the engine's KV cache group layout."""
         raise NotImplementedError
 

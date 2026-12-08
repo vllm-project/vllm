@@ -427,7 +427,7 @@ class AsyncLLM(EngineClient):
 
         return self._supported_tasks
 
-    async def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         return self.engine_core.get_kv_cache_group_metadata()
 
     async def add_request(

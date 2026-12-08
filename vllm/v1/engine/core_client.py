@@ -442,9 +442,6 @@ class InprocClient(EngineCoreClient):
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.engine_core.get_supported_tasks()
 
-    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
-        return self.engine_core.get_kv_cache_groups()
-
     def add_request(self, request: EngineCoreRequest) -> None:
         req, request_wave = self.engine_core.preprocess_add_request(request)
         self.engine_core.add_request(req, request_wave)
@@ -917,9 +914,13 @@ class MPClient(EngineCoreClient):
         )
         if response is None:
             return
-        # Identical across DP engines, which all run the same model.
-        if response.kv_cache_groups and not self._kv_cache_groups:
-            self._kv_cache_groups = response.kv_cache_groups
+        if groups := response.kv_cache_groups:
+            if not self._kv_cache_groups:
+                self._kv_cache_groups = groups
+            else:
+                assert groups == self._kv_cache_groups, (
+                    "DP engines reported different KV cache groups"
+                )
         vllm_config.model_config.max_model_len = min(
             vllm_config.model_config.max_model_len, response.max_model_len
         )
