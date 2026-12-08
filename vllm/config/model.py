@@ -4,6 +4,7 @@
 from collections.abc import Callable
 from dataclasses import InitVar, field, replace
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 import torch
@@ -666,6 +667,19 @@ class ModelConfig:
 
         self.maybe_pull_model_tokenizer_for_runai(self.model, self.tokenizer)
 
+        # Keep the launch path for KV identity, including symlink names.
+        # A loader can find sibling shards beside the entry point.
+        self._local_model_weights: tuple[str, str] | None = None
+        if self.model_weights and "://" not in self.model_weights:
+            weights = Path(self.model_weights)
+            if not weights.is_absolute():
+                directory = self.model_weights.rpartition(":")[0]
+                if weights.exists() or (directory and Path(directory).is_dir()):
+                    self._local_model_weights = (
+                        self.model_weights,
+                        str(weights.absolute()),
+                    )
+
         # If loading model/tokenizer from HF Hub, resolve the revision once
         # to prevent resolving it multiple times downstream. A resolved revision
         # only pins the repo it was resolved for, so each repo needs its own call.
@@ -1289,6 +1303,15 @@ class ModelConfig:
     def architecture(self) -> str:
         """The architecture vllm actually used."""
         return self._architecture
+
+    @property
+    def model_weights_for_cache(self) -> str:
+        """Identify the configured weights without changing the loader's path."""
+        if self._local_model_weights is not None:
+            source, absolute = self._local_model_weights
+            if self.model_weights == source:
+                return absolute
+        return self.model_weights
 
     def maybe_pull_model_tokenizer_for_runai(self, model: str, tokenizer: str) -> None:
         """Pull model/tokenizer from Object Storage to temporary

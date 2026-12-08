@@ -17,6 +17,8 @@ Settings that change only placement or rounding order are not part of it, so eng
 
 The weights are identified by the model path, revision and load format, so the `weights_source` component is `path`. A branch such as `main` counts as the commit it resolved to, and a Tensorizer checkpoint as the `tensorizer_uri` it was read from. This cannot tell two checkpoints at the same path apart, nor match the same files served from different paths.
 
+When `model_weights` points to a relative local checkpoint, the identity uses its absolute path from the launch directory and preserves symlink names.
+
 ## Reading the identity
 
 - The `kv_identity` label of `vllm:cache_config_info` carries the identity, so a router can pair engines whose labels are equal.
