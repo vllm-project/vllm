@@ -1386,6 +1386,78 @@ def process_eagle_weight(
         model.has_own_embed_tokens = True
 
 
+def check_draft_vocab_map(
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Pass a draft checkpoint through, checking `d2t` against `t2d`.
+
+    Draft id `i` maps to target id `i + d2t[i]`, and `t2d` marks the draft
+    vocabulary among the target ids. The first `d2t` tensor is held back and
+    yielded last. It is invalid when a draft id maps out of range, to an id
+    `t2d` does not mark, or to the same id as another draft id. An invalid
+    `d2t` is replaced by the map `t2d` gives in ascending order, as
+    `torch.long`, when `t2d` is 0/1-valued and `d2t` is that map rounded to
+    bfloat16; otherwise it is kept. A mismatch warns rather than
+    failing the load. Unless `d2t` is 1-D and `t2d` a non-empty 1-D 0/1 mask,
+    `d2t` is passed through unchecked.
+    """
+    d2t: tuple[str, torch.Tensor] | None = None
+    t2d: torch.Tensor | None = None
+    for name, weight in weights:
+        if d2t is None and "d2t" in name:
+            d2t = (name, weight)
+            continue
+        if t2d is None and "t2d" in name:
+            t2d = weight
+        yield name, weight
+    if d2t is None:
+        return
+    name, weight = d2t
+    if (
+        t2d is not None
+        and weight.dim() == t2d.dim() == 1
+        and t2d.numel() > 0
+        and ((t2d == 0) | (t2d == 1)).all()
+    ):
+        weight = _repair_d2t(weight, t2d.bool())
+    yield name, weight
+
+
+def _repair_d2t(d2t: torch.Tensor, t2d: torch.Tensor) -> torch.Tensor:
+    n, target_vocab_size = d2t.numel(), t2d.numel()
+    offsets = d2t.long()
+    draft_ids = torch.arange(n, device=d2t.device)
+    targets = draft_ids + offsets
+    in_range = (targets >= 0) & (targets < target_vocab_size)
+    targets = targets.clamp(0, target_vocab_size - 1)
+    valid = in_range & t2d[targets]
+    counts = torch.bincount(targets[valid], minlength=target_vocab_size)
+    valid &= counts[targets] == 1
+    num_invalid = n - int(valid.sum())
+    if num_invalid == 0:
+        return d2t
+    if int(t2d.sum()) == n:
+        rebuilt = t2d.nonzero().squeeze(1) - draft_ids
+        if torch.equal(offsets, rebuilt.to(torch.bfloat16).long()):
+            logger.warning_once(
+                "%d of %d draft ids in the draft vocab map d2t disagree with "
+                "t2d; rebuilt d2t from t2d.",
+                num_invalid,
+                n,
+            )
+            return rebuilt
+    logger.warning_once(
+        "%d of %d draft ids in the draft vocab map d2t disagree with t2d, "
+        "and d2t cannot be rebuilt from t2d because t2d does not mark "
+        "exactly %d ids or d2t is not its map rounded to bfloat16; "
+        "speculative decoding acceptance may be low.",
+        num_invalid,
+        n,
+        n,
+    )
+    return d2t
+
+
 def get_layer_index(feature_layer_index: int, num_hidden_layers: int) -> int:
     """Given a signed vision feature layer, get the number of hidden layers
        needed to leverage it.
