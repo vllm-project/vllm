@@ -75,7 +75,7 @@ def test_a_worker_pulls_what_a_rank_gathers_through_its_server():
         # as vLLM's init call carries it
         payload = json.loads(json.dumps(engine.get_worker_init_payload()))
         info = ShardedNIXLWeightTransferInitInfo(**payload)
-        assert api.connect(info, 0) == 1
+        api.connect(info, 0)
         buckets: list[WireBucket] = [[(name, ((0, 1 << 12),))] for name, _ in pairs]
         arena = None
         for _ in range(2):  # twice, as after a new plan: on a new arena

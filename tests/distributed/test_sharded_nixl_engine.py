@@ -292,7 +292,7 @@ def startup(standin, monkeypatch):
 
 def test_a_worker_registers_its_buckets_and_its_pinned_arena(startup):
     server, api, info = startup
-    assert api.connect(info, 3) == 1
+    api.connect(info, 3)
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
     api.register([[[("w", ((0, 8),))]]])

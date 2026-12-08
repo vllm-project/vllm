@@ -197,9 +197,8 @@ class ConsumerAPI(ABC):
     pull travels. The engine holds one and knows nothing else about it."""
 
     @abstractmethod
-    def connect(self, init_info: Any, consumer_id: int) -> int:
-        """Reach every producer `init_info` names, as worker `consumer_id`;
-        return how many there are.
+    def connect(self, init_info: Any, consumer_id: int) -> None:
+        """Reach every producer `init_info` names, as worker `consumer_id`.
 
         Raises:
             RuntimeError: a producer cannot be found.
@@ -341,15 +340,16 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 f"{num_consumers} workers, {per_replica} per deployment; check "
                 "num_consumers, workers_per_replica and replica_rank"
             )
+        num_producers = self._api.num_producers(init_info)
         router = ShardedRouter(
-            self._api.num_producers(init_info),
+            num_producers,
             num_consumers,
             init_info.owner_sets or None,
             init_info.name_owner_class or None,
             [m.name for m in metas],
             workers_per_replica=per_replica,
         )
-        num_producers = self._api.connect(init_info, consumer_id)
+        self._api.connect(init_info, consumer_id)
 
         self._drop_plan()
         self._metas = metas

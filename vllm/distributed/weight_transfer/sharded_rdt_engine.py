@@ -96,11 +96,10 @@ class RDTConsumerAPI(ConsumerAPI):
         self._consumer_id = 0
         self._producers: list[Any] = []
 
-    def connect(self, init_info: Any, consumer_id: int) -> int:
+    def connect(self, init_info: Any, consumer_id: int) -> None:
         check_ray_rdt_version()
         self._producers = _resolve_producers(init_info)
         self._consumer_id = consumer_id
-        return len(self._producers)
 
     def num_producers(self, init_info: Any) -> int:
         return len(init_info.trainer_actor_names)

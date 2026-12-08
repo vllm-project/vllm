@@ -314,7 +314,7 @@ class NIXLConsumerAPI(ConsumerAPI):
         else:
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
 
-    def connect(self, init_info: Any, consumer_id: int) -> int:
+    def connect(self, init_info: Any, consumer_id: int) -> None:
         if not init_info.trainer_blobs:
             raise RuntimeError("Sharded NIXL: the init info names no trainer server")
         self.close()
@@ -325,7 +325,6 @@ class NIXLConsumerAPI(ConsumerAPI):
         ]
         self._consumer_id = consumer_id
         self._stall_s = float(init_info.stall_timeout_s)
-        return len(self._producers)
 
     def num_producers(self, init_info: Any) -> int:
         return len(init_info.trainer_blobs)
