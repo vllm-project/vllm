@@ -13,7 +13,7 @@ import itertools
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from fractions import Fraction
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from typing import Any, cast
 
 import cv2
@@ -43,7 +43,11 @@ from vllm.model_executor.models.mistral3 import (
     Mistral3MultiModalProjector,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
-from vllm.model_executor.models.pixtral import PixtralHFVisionModel, pack_image_patches
+from vllm.model_executor.models.pixtral import (
+    PixtralHFEncoderInfo,
+    PixtralHFVisionModel,
+    pack_image_patches,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -708,6 +712,111 @@ class NemotronShortcutProcessingInfo(BaseProcessingInfo):
             )
         return ImageSize(width=frame_width, height=frame_height)
 
+    def _get_video_grid_tokens(self, frame: ImageSize, num_grids: int) -> int:
+        """Tokens of `num_grids` token grids of `frame` size, after EVS."""
+        processor = self.get_hf_processor()
+        multiple = processor.patch_size * processor.spatial_merge_size
+        rows, cols = frame.height // multiple, frame.width // multiple
+        pruning_rate = self.ctx.get_mm_config().video_pruning_rate or 0.0
+        # EVS keeps at least one whole grid, more than the rate for few grids.
+        # Each grid row ends with a break token.
+        return num_grids * rows + compute_retained_tokens_count(
+            rows * cols, num_grids, pruning_rate
+        )
+
+    def get_video_profiles(
+        self, seq_len: int
+    ) -> list[tuple[ImageSize, ImageSize, int]]:
+        """(source size, frame size, frame count) of the videos to profile.
+
+        Each has the most frames whose grid tokens fit `seq_len`. With EVS row
+        ends are embedded, so with `video_maintain_aspect_ratio` a tall frame
+        can need more positions than the square one: there is one video per
+        step of the resize, which depends only on a = width / height and steps
+        only where round(sqrt(t / a)) or round(sqrt(t * a)) does.
+        """
+        temporal_patch_size = self.get_video_temporal_patch_size()
+
+        def profile(source: ImageSize) -> tuple[ImageSize, ImageSize, int]:
+            frame = self.get_video_frame_size(*source)
+            num_frames = profile_video_num_frames(
+                seq_len,
+                partial(self._get_video_grid_tokens, frame),
+                self.get_max_video_frames(),
+                temporal_patch_size,
+            )
+            return source, frame, num_frames
+
+        profiles = [profile(self.get_video_frame_size())]
+        config = self.get_hf_config()
+        if not (
+            self.ctx.get_mm_config().video_pruning_rate
+            and getattr(config, "video_maintain_aspect_ratio", False)
+        ):
+            return profiles
+        target = getattr(config, "video_target_num_patches", None) or 1024
+        sides = range(target + 2)
+        steps = sorted(
+            {target / (k + 0.5) ** 2 for k in sides}
+            | {(k + 0.5) ** 2 / target for k in sides}
+        )
+        for low, high in zip(steps, steps[1:]):
+            # The simplest ratio between the steps: a small frame.
+            middle = Fraction((low + high) / 2)
+            for bits in itertools.count():
+                aspect = middle.limit_denominator(2**bits)
+                if low < aspect < high:
+                    break
+            with contextlib.suppress(ValueError):
+                profiles.append(
+                    profile(ImageSize(aspect.numerator, aspect.denominator))
+                )
+        return profiles
+
+    def get_mm_max_tokens_per_item(
+        self, seq_len: int, mm_counts: Mapping[str, int]
+    ) -> Mapping[str, int] | None:
+        # Without EVS the dummy video has the most tokens. With EVS it has the
+        # most encoder work instead, so count the tokens here.
+        if not self.ctx.get_mm_config().video_pruning_rate:
+            return None
+        processor = self.get_hf_processor()
+        max_tokens = {}
+        if "image" in mm_counts:
+            image = self.get_image_size_with_most_features()
+            encoder_info = PixtralHFEncoderInfo(
+                self.get_hf_config(), processor.image_processor.size["longest_edge"]
+            )
+            max_tokens["image"] = encoder_info.get_num_image_tokens(
+                image_width=image.width, image_height=image.height
+            )
+        if "video" in mm_counts:
+            temporal_patch_size = self.get_video_temporal_patch_size()
+
+            @cache
+            def text_tokens(num_frames: int) -> int:
+                # Long times bound the timestamp labels of real videos.
+                return len(
+                    video_prompt_token_ids(
+                        partial(processor.tokenizer.encode, add_special_tokens=False),
+                        [10**7 + i for i in range(num_frames)],
+                        temporal_patch_size,
+                        [[]] * (num_frames // temporal_patch_size),
+                    )
+                )
+
+            max_tokens["video"] = min(
+                seq_len,
+                max(
+                    text_tokens(num_frames)
+                    + self._get_video_grid_tokens(
+                        frame, num_frames // temporal_patch_size
+                    )
+                    for _, frame, num_frames in self.get_video_profiles(seq_len)
+                ),
+            )
+        return max_tokens
+
 
 class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
@@ -723,62 +832,11 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
         data = dict(super().get_dummy_mm_data(seq_len, mm_counts, mm_options))
         num_videos = mm_counts.get("video", 0)
         if num_videos:
-            size = self.info.get_video_frame_size()
-            width, height = size
-            processor = self.info.get_hf_processor()
-            multiple = processor.patch_size * processor.spatial_merge_size
-            pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate or 0.0
-            temporal_patch_size = self.info.get_video_temporal_patch_size()
-
-            def video_tokens(frame: ImageSize, num_grids: int) -> int:
-                # EVS keeps at least one whole grid, more than the rate for
-                # few grids. Each grid row ends with a break token.
-                rows, cols = frame.height // multiple, frame.width // multiple
-                return num_grids * rows + compute_retained_tokens_count(
-                    rows * cols, num_grids, pruning_rate
-                )
-
-            def profiled_frames(frame: ImageSize) -> int:
-                return profile_video_num_frames(
-                    seq_len,
-                    partial(video_tokens, frame),
-                    self.info.get_max_video_frames(),
-                    temporal_patch_size,
-                )
-
-            config = self.info.get_hf_config()
-            if pruning_rate and getattr(config, "video_maintain_aspect_ratio", False):
-                # With EVS row ends are embedded, so a tall frame can need more
-                # positions than the square one. The resize depends only on
-                # a = width / height, and steps only where round(sqrt(t / a)) or
-                # round(sqrt(t * a)) does: profile with the source between two
-                # steps whose accepted resize needs the most.
-                target = getattr(config, "video_target_num_patches", None) or 1024
-                sides = range(target + 2)
-                steps = sorted(
-                    {target / (k + 0.5) ** 2 for k in sides}
-                    | {(k + 0.5) ** 2 / target for k in sides}
-                )
-                resized = {size: size}
-                for low, high in zip(steps, steps[1:]):
-                    # The simplest ratio between the steps: a small frame.
-                    middle = Fraction((low + high) / 2)
-                    for bits in itertools.count():
-                        aspect = middle.limit_denominator(2**bits)
-                        if low < aspect < high:
-                            break
-                    source = ImageSize(aspect.numerator, aspect.denominator)
-                    with contextlib.suppress(ValueError):
-                        resized[source] = self.info.get_video_frame_size(*source)
-                # Rank each frame at the frame count that fits seq_len: a
-                # video with more frames cannot fit the model.
-                (width, height), size = max(
-                    resized.items(),
-                    key=lambda item: video_tokens(
-                        item[1], profiled_frames(item[1]) // temporal_patch_size
-                    ),
-                )
-            num_frames = profiled_frames(size)
+            # The encoder runs on every patch: profile the video with the most.
+            (width, height), _, num_frames = max(
+                self.info.get_video_profiles(seq_len),
+                key=lambda video: video[2] * video[1].width * video[1].height,
+            )
             data["video"] = self._get_dummy_videos(
                 width=width,
                 height=height,
@@ -786,14 +844,6 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
                 num_videos=num_videos,
                 overrides=mm_options.get("video"),
             )
-            if pruning_rate:
-                # With EVS the timestamps are part of the embedded item: label
-                # every frame with a long time to bound real videos' labels.
-                metadata = {
-                    "fps": 1.0,
-                    "frames_indices": [10**7 + i for i in range(num_frames)],
-                }
-                data["video"] = [(video, metadata) for video in data["video"] or ()]
         return data
 
 
@@ -1008,7 +1058,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
                 return PromptUpdateDetails.select_token_id(
                     tokens, processor.image_token_id
                 )
-            if len({tuple(frame.shape[-2:]) for frame in frames}) > 1:
+            if len({cast(torch.Tensor, f).shape[-2:] for f in frames}) > 1:
                 raise ValueError(
                     "Nemotron Shortcut EVS needs every video frame to resize "
                     "to the same size."

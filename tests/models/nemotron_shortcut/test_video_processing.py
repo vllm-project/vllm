@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import bisect
 from types import SimpleNamespace
 from typing import cast
 
@@ -341,8 +342,10 @@ def test_evs_profiled_video_bounds_every_frame_shape(
     pruning_rate,
     frame_cap,
 ):
-    """With EVS row ends are embedded, so the profiled video must bound the
-    placeholder of every frame shape the aspect-preserving resize accepts."""
+    """With EVS row ends are embedded, so a tall frame can need more positions
+    than the square one, and fewer frames than the dummy. The max token count
+    bounds the placeholder, and the dummy video the encoder patches, of every
+    frame shape that the aspect-preserving resize accepts."""
     mm_processor = processor(
         tmp_path,
         temporal_patch_size,
@@ -351,34 +354,50 @@ def test_evs_profiled_video_bounds_every_frame_shape(
         video_pruning_rate=pruning_rate,
         **frame_cap,
     )
-    builder = NemotronShortcutDummyInputsBuilder(mm_processor.info)
-    [(video, metadata)] = cast(
-        list, builder.get_dummy_mm_data(2048, {"video": 1}, {})["video"]
-    )
+    info = mm_processor.info
+    builder = NemotronShortcutDummyInputsBuilder(info)
+    dummy = builder.get_dummy_mm_data(2048, {"image": 1, "video": 1}, {})
+    [video] = cast(list, dummy["video"])
 
-    def placeholder_length(frames):
-        times = {**metadata, "frames_indices": [10**7 + i for i in range(len(frames))]}
-        items = mm_processor.info.parse_mm_data({"video": [(frames, times)]})
+    def process(frames):
+        # Long times bound the timestamp labels.
+        times = {"fps": 1.0, "frames_indices": [10**7 + i for i in range(len(frames))]}
+        items = info.parse_mm_data({"video": [(frames, times)]})
         out = mm_processor("<video>", mm_items=items)
-        return out["mm_placeholders"]["video"][0].length
+        frames = out["mm_kwargs"]["video"][0]["pixel_values_videos"].data
+        patches = sum(frame.shape[-1] * frame.shape[-2] for frame in frames) // 196
+        return out["mm_placeholders"]["video"][0].length, patches
 
-    profiled = placeholder_length(video)
-    shapes = [(64, 64), (1080, 1920), (1920, 1080), (320, 30), (100, 10), (5, 23)]
-    shapes += [(4000, 400), (513, 2)]
+    _, profiled_patches = process(video)
+    lengths = []
+    # The resize depends only on the aspect ratio: use small frames.
+    shapes = [(1, 1), (9, 16), (16, 9), (32, 3), (10, 1), (5, 23), (513, 2)]
+    max_frames = info.get_max_video_frames()
+    counts = range(temporal_patch_size, max_frames + 1, temporal_patch_size)
     for height, width in shapes:
         try:
-            mm_processor.info.get_video_frame_size(width, height)
+            info.get_video_frame_size(width, height)
         except ValueError:
             continue  # The resize rejects this aspect ratio.
+
+        def run(num_frames, shape=(height, width)):
+            return process(np.zeros((num_frames, *shape, 3), np.uint8))
+
         # Another shape can fit more frames in the sequence than the dummy.
-        for num_frames in (len(video), len(video) + temporal_patch_size):
-            frames = np.zeros((num_frames, height, width, 3), dtype=np.uint8)
-            length = placeholder_length(frames)
-            assert length <= profiled or length > 2048
-    # EVS shrinks the video's token count, not its encoder work.
-    assert mm_processor.info.get_extra_profiled_modalities(["image", "video"]) == (
-        "video",
+        fit = bisect.bisect_right(counts, 2048, key=lambda n: run(n)[0])
+        if fit:
+            length, patches = run(counts[fit - 1])
+            lengths.append(length)
+            assert patches <= profiled_patches
+    max_tokens = info.get_mm_max_tokens_per_item(2048, {"image": 1, "video": 1})
+    assert max(lengths) <= max_tokens["video"]
+    image = mm_processor(
+        builder.get_dummy_text({"image": 1}),
+        mm_items=info.parse_mm_data({"image": dummy["image"]}),
     )
+    assert max_tokens["image"] == image["mm_placeholders"]["image"][0].get_num_embeds()
+    # EVS shrinks the video's token count, not its encoder work.
+    assert info.get_extra_profiled_modalities(["image", "video"]) == ("video",)
 
 
 def test_evs_rejects_frames_of_different_sizes(tmp_path):
