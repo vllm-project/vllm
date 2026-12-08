@@ -190,8 +190,8 @@ def _distributed_pcp_dcp_a2a_worker(env: dict[str, str]) -> None:
                 for source in source_ranks
             ]
         )
-        if rank == 0:
-            lses[0, 0] = -float("inf")
+        if 0 in source_ranks:
+            lses[source_ranks.index(0), 0] = -float("inf")
         expected, _ = _lse_weighted_combine(outputs, lses, return_lse=True)
         _assert_packed_a2a_close(actual, expected, dtype)
     finally:
