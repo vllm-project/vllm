@@ -4,7 +4,7 @@ set -euo pipefail
 # Sweep wrapper for spec decode acceptance tests. Runs
 # spec_decode_acceptance_test.sh once per configuration.
 
-SCRIPT="v1/kv_connector/nixl_integration/spec_decode_acceptance_test.sh"
+SCRIPT="tests/v1/kv_connector/nixl_integration/spec_decode_acceptance_test.sh"
 
 # EAGLE3: Llama-3.1-8B-Instruct with EAGLE3 speculator.
 eagle3_config="SD_METHOD=eagle3 MODEL_NAME=meta-llama/Llama-3.1-8B-Instruct SD_MODEL=RedHatAI/Llama-3.1-8B-Instruct-speculator.eagle3 NUM_SPEC_TOKENS=3"

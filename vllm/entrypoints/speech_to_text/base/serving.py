@@ -55,6 +55,7 @@ from ..translation.protocol import (
     TranslationSegment,
     TranslationStreamResponse,
 )
+from .temperature_fallback import generate_with_temperature_fallback
 
 SpeechToTextResponse: TypeAlias = (
     TranscriptionResponse | TranslationResponse | TranscriptionResponseDiarized
@@ -217,6 +218,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         self,
         audio_chunk: np.ndarray,
         request_id: str,
+        data_parallel_rank: int | None = None,
     ) -> str:
         """Auto-detect the spoken language from an audio chunk.
 
@@ -242,6 +244,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             prompt,
             sampling_params,
             request_id,
+            data_parallel_rank=data_parallel_rank,
         )
 
         try:
@@ -270,6 +273,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         request: SpeechToTextRequest,
         audio_data: bytes,
         request_id: str,
+        data_parallel_rank: int | None = None,
     ) -> tuple[list[EngineInput], float, list[float]]:
         # Validate request
         request.language = self.model_cls.validate_language(request.language)
@@ -294,7 +298,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         ):
             # Auto-detect language from the first chunk.
             request.language = await self._detect_language(
-                chunks[0], f"{request_id}-lang_detect"
+                chunks[0],
+                f"{request_id}-lang_detect",
+                data_parallel_rank=data_parallel_rank,
             )
 
         parsed_prompts: list[DictPrompt] = []
@@ -475,12 +481,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 f"Currently do not support diarized_json for {request.model}"
             )
 
-        if (
-            request.response_format in {"verbose_json", "diarized_json"}
-            and request.stream
-        ):
+        if request.response_format == "verbose_json" and request.stream:
             return self.create_error_response(
-                f"{request.response_format} format doesn't support streaming case"
+                "verbose_json format doesn't support streaming case"
             )
         request_id = f"{self.task_type}-{self._base_request_id(raw_request)}"
 
@@ -490,6 +493,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         lora_request = self._maybe_get_adapters(request)
 
+        data_parallel_rank = self._get_data_parallel_rank(raw_request)
+
         (
             engine_inputs,
             duration_s,
@@ -498,6 +503,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             request=request,
             audio_data=audio_data,
             request_id=request_id,
+            data_parallel_rank=data_parallel_rank,
         )
 
         # Schedule the request and get the result generator.
@@ -540,6 +546,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
             for idx in range(len(engine_inputs))
         ]
+        # Protocol default is not copied onto duck-typed ASR models.
+        supports_temperature_fallback = getattr(
+            self.model_cls, "supports_temperature_fallback", False
+        )
         list_result_generator = []
         try:
             for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
@@ -563,6 +573,23 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         request_id=request_id_item,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
+                        data_parallel_rank=data_parallel_rank,
+                    )
+                elif (
+                    self.task_type == "transcribe"
+                    and supports_temperature_fallback
+                    and not request.stream
+                    and sampling_params.temperature == 0
+                ):
+                    generator = generate_with_temperature_fallback(
+                        self.engine_client.generate,
+                        engine_input,
+                        sampling_params,
+                        request_id_item,
+                        vocab_size=self.model_config.get_vocab_size(),
+                        long_form=len(engine_inputs) > 1,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
                     )
                 else:
                     generator = self.engine_client.generate(
@@ -571,6 +598,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         request_id_item,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
+                        data_parallel_rank=data_parallel_rank,
                     )
 
                 list_result_generator.append(generator)
