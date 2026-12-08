@@ -16,6 +16,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     register_mamba_layers,
 )
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
@@ -547,6 +548,25 @@ def test_checkpoint_metadata_preserves_non_spec_order(
     torch.testing.assert_close(
         actual.checkpoint.state_indices, torch.tensor(slots, dtype=torch.int32)
     )
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec, monkeypatch):
+    """Each checkpoint row carries the 64-token chunk its checkpoint starts."""
+    monkeypatch.setattr(
+        rocm_aiter_ops, "build_gdn_flydsl_prefill_metadata", lambda *_, **__: None
+    )
+    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+        num_spec, prefix_match_unit=None, checkpoint_offset=64
+    )
+    builder.gdn_prefill_backend = "triton"
+    assert builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices is None
+    builder.gdn_prefill_backend = "aiter_flydsl"
+
+    actual = builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices
+
+    assert actual is not None and actual.dtype == torch.int32
+    assert actual.tolist() == ([1, -1] if num_spec else [-1, 1, -1])
 
 
 def _create_replayssm_gdn_builder(
