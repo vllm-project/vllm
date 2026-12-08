@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
 
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import _MAX_TEMP, SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
+
+if TYPE_CHECKING:
+    from vllm.config import SpeculativeConfig
 
 NO_LOGPROBS = -1
 _NP_INT64_MIN = np.iinfo(np.int64).min
@@ -15,11 +20,25 @@ _NP_INT64_MAX = np.iinfo(np.int64).max
 
 
 class SamplingStates:
-    def __init__(self, max_num_reqs: int, vocab_size: int):
+    def __init__(
+        self,
+        max_num_reqs: int,
+        vocab_size: int,
+        speculative_config: "SpeculativeConfig | None" = None,
+    ):
         self.max_num_reqs = max_num_reqs
         self.vocab_size = vocab_size
 
         self.temperature = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
+        self.draft_temperature_scale = 1.0
+        if (
+            speculative_config is not None
+            and speculative_config.draft_temperature_scale is not None
+        ):
+            self.draft_temperature_scale = speculative_config.draft_temperature_scale
+        self.draft_temperature = self.temperature
+        if self.draft_temperature_scale != 1.0:
+            self.draft_temperature = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
         self.top_k = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
         self.top_p = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
         self.min_p = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
@@ -45,6 +64,12 @@ class SamplingStates:
         min_p = sampling_params.min_p
 
         self.temperature.np[req_idx] = temperature
+        if self.draft_temperature is not self.temperature:
+            self.draft_temperature.np[req_idx] = (
+                max(temperature * self.draft_temperature_scale, _MAX_TEMP)
+                if temperature != 0.0 and self.draft_temperature_scale != 0.0
+                else 0.0
+            )
         self.top_p.np[req_idx] = top_p
         if top_k <= 0 or top_k > self.vocab_size:
             top_k = self.vocab_size
@@ -73,6 +98,8 @@ class SamplingStates:
 
     def apply_staged_writes(self) -> None:
         self.temperature.copy_to_uva()
+        if self.draft_temperature is not self.temperature:
+            self.draft_temperature.copy_to_uva()
         self.top_p.copy_to_uva()
         self.top_k.copy_to_uva()
         self.min_p.copy_to_uva()
@@ -106,19 +133,14 @@ class SamplingStates:
         self,
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
-        vocab_size: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, bool]:
-        """Returns (top_k, top_p, has_topp_only_rows)."""
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         top_k_np = self.top_k.np[idx_mapping_np]
         top_p_np = self.top_p.np[idx_mapping_np]
         do_top_k = np.any(top_k_np != self.vocab_size)
         do_top_p = np.any(top_p_np != 1.0)
         top_k = self.top_k.gpu[expanded_idx_mapping] if do_top_k else None
         top_p = self.top_p.gpu[expanded_idx_mapping] if do_top_p else None
-        has_topp_only_rows = bool(
-            do_top_p and np.any((top_k_np >= vocab_size) & (top_p_np < 1.0))
-        )
-        return top_k, top_p, has_topp_only_rows
+        return top_k, top_p
 
     def apply_top_k_top_p(
         self,
@@ -126,14 +148,10 @@ class SamplingStates:
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
     ) -> torch.Tensor:
-        top_k, top_p, has_topp_only_rows = self.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
-        )
+        top_k, top_p = self.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
         if top_k is None and top_p is None:
             return logits
-        return apply_top_k_top_p(
-            logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
-        )
+        return apply_top_k_top_p(logits, top_k, top_p)
 
     def masks_logits(self, req_idx: int) -> bool:
         """Whether min-p, top-k or top-p can set some of this request's logits
