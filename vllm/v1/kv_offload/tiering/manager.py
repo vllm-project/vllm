@@ -159,7 +159,9 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self._deferred_release_chunk_ids: set[int] = set()
 
         self._kv_memoryview = (
-            mmap_region.create_kv_memoryview() if mmap_region is not None else None
+            mmap_region.create_kv_memoryview()
+            if mmap_region is not None
+            else memoryview(b"")
         )
 
     def prepare_write(
@@ -236,20 +238,19 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         super().reset_cache()
 
     def get_kv_memoryview(self) -> memoryview:
-        """Return the memoryview over the primary tier's KV cache buffer.
+        """Return the primary KV view, or an empty view if the scheduler has no mapping.
 
-        The view has shape (num_chunks, row_stride_bytes) and is backed by the
+        A mapped view has shape (num_chunks, row_stride_bytes) and is backed by the
         SharedOffloadRegion mmap.  Secondary tiers address chunk *c* as
         `view[c]`.
         """
-        assert self._kv_memoryview is not None
         return self._kv_memoryview
 
     @override
     def shutdown(self) -> None:
         super().shutdown()
+        self._kv_memoryview.release()
         if self._mmap_region is not None:
-            self.get_kv_memoryview().release()
             self._mmap_region.cleanup()
 
 

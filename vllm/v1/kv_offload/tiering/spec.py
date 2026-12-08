@@ -463,9 +463,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 )
 
                 # Create secondary tiers
+                primary_kv_view = primary_tier.get_kv_memoryview()
                 for i, tier_config in enumerate(self.secondary_tier_configs):
                     tier = SecondaryTierFactory.create_secondary_tier(
-                        tier_config, primary_tier.get_kv_memoryview(), self
+                        tier_config, primary_kv_view, self
                     )
                     secondary_tiers.append(tier)
                     logger.info(
@@ -593,11 +594,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         if self.secondary_tier_configs and self.config.parallel.world_size > 1:
             _reject_workers_across_nodes()
         worker_index = self.config.parallel.rank
-        if self.replicated_layout:
-            rank = 0
-        else:
-            engine_rank = worker_index % self._workers_per_engine
-            rank = engine_rank // self.config.canonical_kv_replicas
+        engine_rank = worker_index % self._workers_per_engine
+        rank = (
+            0
+            if self.replicated_layout
+            else engine_rank // self.config.canonical_kv_replicas
+        )
         worker_mmap = SharedOffloadRegion(
             engine_id=self._engine_id,
             num_chunks=self.num_chunks,
