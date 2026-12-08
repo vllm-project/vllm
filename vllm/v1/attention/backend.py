@@ -83,7 +83,7 @@ class AttentionBackend(ABC):
         """How a kernel page stores rows that are not contiguous: (tokens per
         row, bytes of each segment of a row), where the page holds the first
         segment of all its rows, then the second, and so on. None when a page
-        holds its tokens one after another."""
+        holds its tokens one after another; NotImplementedError when unknown."""
         return None
 
     @classmethod

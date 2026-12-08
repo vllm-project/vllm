@@ -2960,12 +2960,13 @@ def test_pull_into_hisparse_host_pool_of_mla_kda_hybrid():
     assert not any(t.any() for t in d_pages.values()), "D bytes outside the request"
 
 
-def _layout_paired_side(engine_id, hisparse):
+def _layout_paired_side(engine_id, hisparse, mamba=True):
     """GLM-5.3-Flash in miniature: two sparse MLA layers, their FP8 indexers
     (4 tokens per row: a page holds its rows' values, then their scales) and
     two KDA layers. P plans plain groups of 12-token blocks. D plans as
-    HiSparse does: MLA in a host pool of 4-token blocks, indexers in 8-token
-    blocks of two padded 4-token pages, and a group per KDA layer."""
+    HiSparse does: MLA in a host pool of 4-token blocks its kernels split in
+    two, indexers in 8-token blocks of two padded 4-token pages, and a group
+    per KDA layer."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
     )
@@ -2994,7 +2995,8 @@ def _layout_paired_side(engine_id, hisparse):
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
     mla, idx, kda = (
-        [f"{kind}.{i}" for i in range(2)] for kind in ("mla", "idx", "kda")
+        [f"{kind}.{i}" for i in range(2 if mamba or kind != "kda" else 0)]
+        for kind in ("mla", "idx", "kda")
     )
     specs: dict[str, MLAAttentionSpec | MambaSpec] = {
         **dict.fromkeys(mla, mla_spec),
@@ -3015,7 +3017,7 @@ def _layout_paired_side(engine_id, hisparse):
             KVCacheGroup.from_layers(
                 {name: KVCacheLayerConfig(full, specs[name]) for name in mla + idx}
             ),
-            make_kv_cache_group(kda, kda_spec),
+            *([make_kv_cache_group(kda, kda_spec)] if kda else []),
         ]
     kv_cache_config = KVCacheConfig(
         num_blocks=gpu_num_blocks,
@@ -3040,20 +3042,28 @@ def _layout_paired_side(engine_id, hisparse):
     mla_backend.get_name.return_value = "FLASHMLA"
     mla_backend.full_cls_name.return_value = "fake.FLASHMLA"
     mla_backend.get_kv_cache_page_segments.return_value = None
+    pages = {
+        name: torch.zeros(num_blocks[name], spec.page_size_bytes, dtype=torch.uint8)
+        for name, spec in specs.items()
+    }
+    if hisparse:
+        pages |= {name: pages[name].view(2 * host_num_blocks, -1) for name in mla}
     for name in mla + idx:
         layer = MagicMock(spec=AttentionLayerBase)
         layer.get_attn_backend.return_value = (
             mla_backend if name in mla else DeepseekV32IndexerBackend
         )
+        if name in idx:
+            # The kernel view the model runner binds: 4-token rows in pages.
+            page_stride = idx_spec.page_size_bytes // num_pages
+            layer.kv_cache = pages[name].as_strided(
+                (num_blocks[name] * num_pages, idx_page // 4, 132),
+                (page_stride, 132, 1),
+            )
         vllm_config.compilation_config.static_forward_context[name] = layer
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
-
-    pages = {
-        name: torch.zeros(num_blocks[name], spec.page_size_bytes, dtype=torch.uint8)
-        for name, spec in specs.items()
-    }
     caches = {
         name: t
         if hisparse and name in mla
@@ -3066,14 +3076,6 @@ def _layout_paired_side(engine_id, hisparse):
         patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
         patch.object(bw, "get_current_attn_backends", return_value=[mla_backend]),
         patch.object(bw, "select_common_block_size", lambda size, *_: size),
-        patch.object(
-            bw,
-            "prepare_kernel_block_sizes",
-            lambda config, _: [
-                idx_page if group.layer_names == idx else group.block_size
-                for group in config.kv_cache_groups
-            ],
-        ),
         patch.object(bw, "current_platform", fake_platform),
         patch(
             "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
@@ -3088,12 +3090,16 @@ def _layout_paired_side(engine_id, hisparse):
 
 
 @pytest.mark.cpu_test
-def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid():
+@pytest.mark.parametrize("cached_tokens", [0, 8])
+def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
+    cached_tokens,
+):
     """A HiSparse decoder of GLM-5.3-Flash plans other cache groups and block
     sizes than its prefiller (8-token indexer blocks against 12-token ones), so
-    D pairs each layer's blocks by token position: every token of every MLA
-    and indexer layer (values and scales) and every KDA state arrives where D
-    keeps it, and nothing else in D changes."""
+    D pairs each layer's blocks by token position: every token D does not
+    hold yet of every MLA and indexer layer (values and scales) and every KDA
+    state arrives where D keeps it, and nothing else in D changes. A prefix
+    hit leaves D's lists without the blocks of the cached tokens."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
@@ -3102,7 +3108,9 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid():
     d, d_pages, _ = _layout_paired_side("D", hisparse=True)
     num_tokens = 22
     p_ids = [[1, 2], [3]]
-    d_ids = [[9, 8, 7, 6, 5, 4], [5, 3, 1], [2], [4]]
+    d_ids = [list(range(19, 7, -1)), [5, 3, 1], [2], [4]]
+    d_ids[0] = d_ids[0][cached_tokens // 2 :]
+    d_ids[1] = d_ids[1][cached_tokens // 8 :]
     state_bytes = sum(
         math.prod(shape) * dtype.itemsize
         for shape, dtype in zip(kda_spec.shapes, kda_spec.dtypes)
@@ -3128,7 +3136,7 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid():
         return torch.randint(1, 120, view.shape, generator=gen, dtype=torch.uint8)
 
     p_geometry = {"mla": (12, 12, 96), "idx": (12, 12, 396)}
-    d_geometry = {"mla": (4, 4, 32), "idx": (8, 4, 136)}
+    d_geometry = {"mla": (2, 2, 16), "idx": (8, 4, 136)}
     d_group = {"mla.0": 0, "mla.1": 0, "idx.0": 1, "idx.1": 1}
     for name in d_group:
         for token in range(num_tokens):
@@ -3165,9 +3173,13 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid():
 
     wrong = []
     for name, group in d_group.items():
-        for token in range(num_tokens):
+        for token in range(cached_tokens, num_tokens):
             d_views = token_bytes(
-                d_pages, name, token, d_ids[group], *d_geometry[name[:3]]
+                d_pages,
+                name,
+                token - cached_tokens,
+                d_ids[group],
+                *d_geometry[name[:3]],
             )
             for segment, view in enumerate(d_views):
                 if not torch.equal(view, tag(view, name, token, segment)):
@@ -3180,6 +3192,19 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid():
         state.zero_()
     assert not wrong, wrong[:8]
     assert not any(t.any() for t in d_pages.values()), "D bytes outside the request"
+
+
+@pytest.mark.cpu_test
+def test_token_layout_pairing_is_only_for_mamba_hybrids():
+    """Without Mamba layers, peers whose block sizes do not divide are
+    refused as before rather than paired by token layout."""
+    p, _, _ = _layout_paired_side("P", hisparse=False, mamba=False)
+    d, _, _ = _layout_paired_side("D", hisparse=True, mamba=False)
+    meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+        p.xfer_handshake_metadata.agent_metadata_bytes
+    )
+    with pytest.raises(AssertionError, match="not divisible by remote block size"):
+        _register_remote_agents(d, meta, 1)
 
 
 _PP_TARGET_LAYERS = [f"model.layers.{i}.self_attn.attn" for i in range(4)]

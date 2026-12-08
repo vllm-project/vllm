@@ -230,7 +230,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # One stage per PP rank of the remote; a PP=1 remote is a single stage.
         stages = self._remote_stages[engine_id]
 
-        if (layout_pairs := next(iter(stages.values())).layout_pairs) is not None:
+        if (layout_pairs := self._layout_pairs(engine_id)) is not None:
             self._read_by_layout(req_id, meta, layout_pairs, num_consumers)
             return
 

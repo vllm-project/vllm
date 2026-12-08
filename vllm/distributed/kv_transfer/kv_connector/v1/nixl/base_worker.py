@@ -3,7 +3,6 @@
 """Base worker-side logic for the NIXL connector."""
 
 import contextlib
-import copy
 import itertools
 import logging
 import math
@@ -112,11 +111,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
 )
-from vllm.v1.worker.utils import (
-    AttentionGroup,
-    prepare_kernel_block_sizes,
-    select_common_block_size,
-)
+from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -197,7 +192,8 @@ class _LayoutPair:
     ids of the byte ranges of unit `u` of a block, so those of block `b` are
     `starts[u] + b`. A `tokens` pair moves the `run`-token runs both sides
     hold, by token position; a `blocks` pair moves whole blocks from the ends
-    of both lists (e.g. a ring); a `state` pair moves Mamba state."""
+    of both lists (e.g. a ring); a `state` pair moves Mamba state. A side
+    allocates `blocks_per_logical` of its blocks per scheduler block."""
 
     kind: str
     local_group: int
@@ -206,6 +202,8 @@ class _LayoutPair:
     remote_starts: np.ndarray
     local_block_tokens: int = 0
     remote_block_tokens: int = 0
+    local_blocks_per_logical: int = 1
+    remote_blocks_per_logical: int = 1
     run: int = 0
 
 
@@ -216,14 +214,17 @@ def _token_run_blocks(
     request's `num_tokens` tokens. Each side allocates whole blocks up to the
     last token, while a prefix hit starts a list later, so lists pair from
     their ends."""
-    sides = ((local, pair.local_block_tokens), (remote, pair.remote_block_tokens))
+    sides = (
+        (local, pair.local_block_tokens, pair.local_blocks_per_logical),
+        (remote, pair.remote_block_tokens, pair.remote_blocks_per_logical),
+    )
     starts = [
-        (cdiv(num_tokens, tokens) - min(len(blocks), cdiv(num_tokens, tokens))) * tokens
-        for blocks, tokens in sides
+        max(round_up(cdiv(num_tokens, tokens), per_logical) - len(blocks), 0) * tokens
+        for blocks, tokens, per_logical in sides
     ]
     runs = np.arange(max(starts), num_tokens, pair.run, dtype=np.int64)
     located = []
-    for (blocks, tokens), start in zip(sides, starts):
+    for (blocks, tokens, _), start in zip(sides, starts):
         block, offset = np.divmod(runs - start, tokens)
         located.append((blocks[block], offset // pair.run))
     return located[0], located[1]
@@ -576,6 +577,7 @@ class NixlBaseConnectorWorker:
                 nixl_agent_meta.region_num_blocks,
                 nixl_agent_meta.region_group_ids,
                 nixl_agent_meta.region_mem_types,
+                nixl_agent_meta.region_token_layouts,
             )
         ):
             raise RuntimeError(
@@ -641,18 +643,18 @@ class NixlBaseConnectorWorker:
         return list(pairs), remote_group_by_group
 
     def _pairs_by_token_layout(self, nixl_agent_meta: NixlAgentMetadata) -> bool:
-        """Whether reads from the peer can pair blocks by both sides' token
-        layouts, which they do when its cache groups differ."""
+        """Whether reads from the peer pair blocks by both sides' token
+        layouts, which MLA/Mamba hybrids do when their cache groups differ."""
         return (
             self._TRANSFER_MODE == "pull"
-            and nixl_agent_meta.region_token_layouts is not None
-            and any(layout is not None for layout in self.region_token_layouts)
+            and self._has_mamba
+            and any(self.region_token_layouts)
+            and any(nixl_agent_meta.region_token_layouts or ())
         )
 
     def _region_token_layouts(self) -> list[_TokenLayout | None]:
         """The token layout of each region holding positional MLA blocks."""
         groups = self.kv_cache_config.transfer_groups
-        kernel_block_sizes: list[int] | None = None
         layouts: list[_TokenLayout | None] = []
         for region, names in enumerate(self.region_members):
             group = self.region_group_ids[region]
@@ -672,7 +674,11 @@ class NixlBaseConnectorWorker:
                 continue
             block_tokens = spec.block_size // self._physical_blocks_per_group[group]
             block_len = self.block_len_per_layer[region]
-            segments = layer.get_attn_backend().get_kv_cache_page_segments(spec)
+            try:
+                segments = layer.get_attn_backend().get_kv_cache_page_segments(spec)
+            except NotImplementedError:
+                layouts.append(None)
+                continue
             if segments is None:
                 layouts.append(
                     _TokenLayout(
@@ -683,49 +689,30 @@ class NixlBaseConnectorWorker:
                     )
                 )
                 continue
+            # The kernel pages of a segmented layout are those the layer binds.
             tokens_per_row, row_segments = segments
-            if kernel_block_sizes is None:
-                kernel_block_sizes = self._transfer_group_kernel_block_sizes()
-            page_tokens = min(kernel_block_sizes[group], block_tokens)
+            kernel_view = layer.kv_cache
+            base_addr = self.kv_caches_base_addr[self.engine_id][self.tp_rank][region]
+            assert kernel_view.data_ptr() == base_addr, (
+                f"Layer {names[0]} does not bind the KV cache NIXL registers."
+            )
+            page_tokens = kernel_view.shape[-2] * tokens_per_row
+            assert block_tokens % page_tokens == 0, (block_tokens, page_tokens)
             layouts.append(
                 _TokenLayout(
                     block_tokens,
                     page_tokens,
-                    block_len * page_tokens // block_tokens,
+                    kernel_view.stride(0) * kernel_view.element_size(),
                     tuple(nbytes // tokens_per_row for nbytes in row_segments),
                 )
             )
         return layouts
 
-    def _transfer_group_kernel_block_sizes(self) -> list[int]:
-        """The kernel block size of each transfer group, as the model runner
-        picks it."""
-        config = copy.copy(self.kv_cache_config)
-        config.kv_cache_groups = list(config.transfer_groups)
-        attn_groups = []
-        for group_id, group in enumerate(config.kv_cache_groups):
-            layers = get_layers_from_vllm_config(
-                self.vllm_config, cast(type[Any], AttentionLayerBase), group.layer_names
-            )
-            attn_groups.append(
-                [
-                    AttentionGroup(
-                        backend=layer.get_attn_backend(),
-                        layer_names=[name],
-                        kv_cache_spec=group.kv_cache_specs[name],
-                        kv_cache_group_id=group_id,
-                    )
-                    for name, layer in layers.items()
-                ]
-            )
-        return prepare_kernel_block_sizes(config, attn_groups)
-
-    def _reads_by_layout(self, engine_id: EngineId) -> bool:
-        """Whether reads from the engine pair blocks by token layout."""
-        return any(
-            stage.layout_pairs is not None
-            for stage in self._remote_stages.get(engine_id, {}).values()
-        )
+    def _layout_pairs(self, engine_id: EngineId) -> list[_LayoutPair] | None:
+        """How reads from the engine pair blocks by token layout, if they do
+        (with the engine's only PP stage)."""
+        stages = list(self._remote_stages.get(engine_id, {}).values())
+        return stages[0].layout_pairs if len(stages) == 1 else None
 
     def _groups_match(self, engine_id: EngineId) -> bool:
         """Whether every paired layer is in the same cache group on both
@@ -1830,7 +1817,9 @@ class NixlBaseConnectorWorker:
         self.region_mem_types = region_mem_types
         self._set_region_layers(region_layers)
         self.region_token_layouts = (
-            self._region_token_layouts() if self.use_mla else [None] * self.num_regions
+            self._region_token_layouts()
+            if self.use_mla and self._has_mamba
+            else [None] * self.num_regions
         )
         self._mixed_mem_types = len(set(region_mem_types)) > 1
         self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
@@ -2174,11 +2163,38 @@ class NixlBaseConnectorWorker:
             for layout in meta.region_token_layouts
         ]
         kinds = []
-        for remote, local, _ in stage.pairs:
-            if isinstance(self._layer_specs[self.region_members[local][0]], MambaSpec):
+        for remote, local, group in stage.pairs:
+            local_layout = self.region_token_layouts[local]
+            remote_layout = remote_layouts[remote]
+            if _is_ssm_spec(self._group_spec_types[group]):
                 kinds.append("state")
-            elif self.region_token_layouts[local] and remote_layouts[remote]:
+            elif local_layout and remote_layout:
+                for layout, block_len in (
+                    (local_layout, self.block_len_per_layer[local]),
+                    (remote_layout, meta.block_lens[remote]),
+                ):
+                    pages, rest = divmod(layout.block_tokens, layout.page_tokens)
+                    if (
+                        rest
+                        or layout.page_stride * pages != block_len
+                        or layout.page_tokens * sum(layout.segment_bytes)
+                        > layout.page_stride
+                    ):
+                        raise ValueError(
+                            f"Invalid token layout {layout} of a {block_len}-byte "
+                            f"KV block of engine {meta.engine_id}."
+                        )
+                if local_layout.segment_bytes != remote_layout.segment_bytes:
+                    raise NotImplementedError(
+                        f"KV region {remote} of engine {meta.engine_id} stores "
+                        f"its tokens unlike local region {local}."
+                    )
                 kinds.append("tokens")
+            elif local_layout or remote_layout:
+                raise NotImplementedError(
+                    f"Only one of KV region {remote} of engine {meta.engine_id} "
+                    f"and local region {local} has a token layout."
+                )
             else:
                 kinds.append("blocks")
         whole = [
@@ -2197,11 +2213,6 @@ class NixlBaseConnectorWorker:
             remote_layout = remote_layouts[remote]
             if kind == "tokens":
                 assert local_layout is not None and remote_layout is not None
-                if local_layout.segment_bytes != remote_layout.segment_bytes:
-                    raise NotImplementedError(
-                        f"KV region {remote} of engine {meta.engine_id} stores "
-                        f"its tokens unlike local region {local}."
-                    )
                 run = math.gcd(local_layout.page_tokens, remote_layout.page_tokens)
                 local_units = local_layout.run_ranges(run)
                 remote_units = remote_layout.run_ranges(run)
@@ -2209,6 +2220,15 @@ class NixlBaseConnectorWorker:
             else:
                 run = 0
                 ranges = next(whole_ranges)[remote_tp_rank]
+                block_len = self.block_len_per_layer[local]
+                if kind == "blocks" and (
+                    ranges != [(0, 0, block_len)]
+                    or meta.block_lens[remote] != block_len
+                ):
+                    raise NotImplementedError(
+                        f"KV region {remote} of engine {meta.engine_id} holds "
+                        f"other blocks than local region {local}."
+                    )
                 local_units = [[(offset, n) for offset, _, n in ranges]]
                 remote_units = [[(offset, n) for _, offset, n in ranges]]
                 block_tokens = (0, 0)
@@ -2249,11 +2269,13 @@ class NixlBaseConnectorWorker:
         stage.xfer_side_handles[remote_tp_rank] = self.nixl_wrapper.prep_xfer_dlist(
             remote_agent_name, descs, mem_type=remote_mem_types.pop()
         )
+        remote_groups = self.remote_group_ids[meta.engine_id]
+        remote_physical = self._remote_physical_blocks_per_group[meta.engine_id]
         stage.layout_pairs = [
             _LayoutPair(
                 kind=kind,
                 local_group=group,
-                remote_group=meta.layer_group_ids[self.region_members[local][0]],
+                remote_group=remote_groups[group],
                 local_starts=np.array(
                     [
                         [local_descs.starts[(local, o, n, 1)] for o, n in unit]
@@ -2270,6 +2292,8 @@ class NixlBaseConnectorWorker:
                 ),
                 local_block_tokens=block_tokens[0],
                 remote_block_tokens=block_tokens[1],
+                local_blocks_per_logical=self._physical_blocks_per_group[group],
+                remote_blocks_per_logical=remote_physical[remote_groups[group]],
                 run=run,
             )
             for (remote, local, group), kind, (
@@ -2308,6 +2332,7 @@ class NixlBaseConnectorWorker:
                 # state slot; a longer remote list carries positions D holds
                 # already, a longer local list the position D recomputes.
                 num = min(len(local), len(remote))
+                assert pair.kind == "blocks" or len(local) - len(remote) <= 1
                 local = (
                     local[:num] if pair.kind == "state" else local[len(local) - num :]
                 )
@@ -2926,8 +2951,9 @@ class NixlBaseConnectorWorker:
 
             direct_device_recving.add(req_id)
 
-            if self._reads_by_layout(meta.remote.engine_id):
-                # Reads paired by token layout leave nothing to convert.
+            if self._layout_pairs(meta.remote.engine_id) is not None:
+                # Reads paired by token layout write only the request's own
+                # tokens, at their final place: nothing to convert or zero.
                 continue
             # Post processing for heteroblocksize/layout, and for blocks the
             # transfer clipped. _pair_blocks records the covered

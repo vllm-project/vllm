@@ -34,7 +34,7 @@ from vllm.utils.deep_gemm import (
 )
 from vllm.utils.math_utils import round_down
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d, get_dtype_size
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -249,15 +249,15 @@ class DeepseekV32IndexerBackend(AttentionBackend):
         cls, kv_cache_spec
     ) -> tuple[int, tuple[int, ...]] | None:
         # indexer_k_quant_and_cache stores a page's FP8 keys, then their FP32
-        # scales, one per 128 values.
-        row_bytes = kv_cache_spec.head_size * get_dtype_size(kv_cache_spec.dtype)
-        num_values = row_bytes * 32 // 33
-        if num_values + num_values // 32 != row_bytes:
-            return None
-        return max(kv_cache_spec.tokens_per_state, 1), (
-            num_values,
-            row_bytes - num_values,
-        )
+        # scales, one per 128 keys. Subclasses' writers are not declared.
+        if (
+            cls not in (DeepseekV32IndexerBackend, Glm5NextIndexerBackend)
+            or current_platform.is_rocm()
+            or kv_cache_spec.head_size != 132
+        ):
+            raise NotImplementedError
+        assert kv_cache_spec.dtype == torch.uint8
+        return max(kv_cache_spec.tokens_per_state, 1), (128, 4)
 
     @staticmethod
     def get_builder_cls() -> type["DeepseekV32IndexerMetadataBuilder"]:
