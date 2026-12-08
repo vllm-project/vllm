@@ -199,7 +199,15 @@ class ExtensibleKVCache:
         """Allocator hook for allocate_kv_cache; commits the minimum."""
         assert size == self.size, f"Expected {self.size} bytes, got {size}."
         self.commit(self.min_committed_blocks)
-        return self.buffer.full_view()
+        view = self.buffer.full_view()
+        # DO NOT MERGE: compare with the address in a GPU memory access fault.
+        logger.warning(
+            "extensible KV cache: base=%#x size=%d bytes_per_block=%d",
+            view.data_ptr(),
+            self.size,
+            self.bytes_per_block,
+        )
+        return view
 
     def commit(
         self, num_blocks: int, defragment: bool = False, shrink: bool = False
