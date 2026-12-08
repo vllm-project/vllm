@@ -10,7 +10,7 @@ from functools import cache
 from typing import Any, NamedTuple
 
 import torch
-from torch.multiprocessing.reductions import rebuild_cuda_tensor
+from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
 from vllm.utils.math_utils import round_down, round_up
 
@@ -513,8 +513,6 @@ def packed_ipc_producer(
             last = ahead[0] is None
         handle = None
         if k == 0 and buf is not None:  # only the first chunk grows `buf`
-            from torch.multiprocessing.reductions import reduce_tensor
-
             handle = {gpu_uuid: reduce_tensor(buf)[1]}
         yield PackedIpcChunk(
             names=[name for name, _, _ in started],

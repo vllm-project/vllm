@@ -11,6 +11,7 @@ import weakref
 import pytest
 import torch
 
+from vllm.distributed.weight_transfer import packed_tensor
 from vllm.distributed.weight_transfer.packed_tensor import (
     ALIGN,
     DEFAULT_PACKED_NUM_BUFFERS,
@@ -426,7 +427,7 @@ def cpu_ipc_streams(monkeypatch):
 def test_packed_ipc_native_mapping_reused_across_split_chunks(
     monkeypatch, cpu_ipc_streams
 ):
-    """A late-registered reducer and native import share one mapping per export."""
+    """A reducer and native import share one mapping per export."""
     reductions = torch.multiprocessing.reductions
     native_reduce = reductions.reduce_tensor
     exports = []
@@ -441,7 +442,7 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
         imports.append(weakref.ref(tensor))
         return tensor
 
-    monkeypatch.setattr(reductions, "reduce_tensor", reduce)
+    monkeypatch.setattr(packed_tensor, "reduce_tensor", reduce)
     monkeypatch.setattr(
         torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
     )
@@ -486,7 +487,7 @@ def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
 ):
     """An empty tensor uses the selected device without native storage handles."""
     monkeypatch.setattr(
-        torch.multiprocessing.reductions,
+        packed_tensor,
         "reduce_tensor",
         lambda tensor: pytest.fail("an empty transfer exported storage"),
     )
