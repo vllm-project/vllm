@@ -622,7 +622,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return speculator.model
 
     @contextmanager
-    def draft_context(self) -> Generator[None, None, None]:
+    def draft_context(self) -> Generator[None]:
         """Build and run the draft model in its own workspace lane and as the
         only pipeline stage: it runs whole on the last PP rank."""
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():

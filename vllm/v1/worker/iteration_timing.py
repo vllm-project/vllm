@@ -40,7 +40,7 @@ logger = init_logger(__name__)
 
 
 @contextmanager
-def _drop_on_cuda_error() -> Generator[None, None, None]:
+def _drop_on_cuda_error() -> Generator[None]:
     """Timing must never fail a step: a CUDA error drops the affected record."""
     try:
         yield

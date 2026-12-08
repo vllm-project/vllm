@@ -50,7 +50,7 @@ _profiling_media: ContextVar[bool] = ContextVar("_profiling_media", default=Fals
 
 
 @contextmanager
-def profiling_media() -> Generator[None, None, None]:
+def profiling_media() -> Generator[None]:
     """Exclude internally generated profiling inputs from request limits."""
     token = _profiling_media.set(True)
     try:

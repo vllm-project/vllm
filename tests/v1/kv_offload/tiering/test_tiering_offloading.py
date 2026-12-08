@@ -3742,7 +3742,7 @@ class TestTieringOffloadingManagerWithFsTier:
     @contextmanager
     def _gate_fs_load_materialization(
         fs_tier, monkeypatch
-    ) -> Generator[tuple[threading.Event, threading.Event], None, None]:
+    ) -> Generator[tuple[threading.Event, threading.Event]]:
         """Hold back every task of the fs tier's next load job: each task
         waits on the gate before running, so the job is in flight
         (wait_idle() blocks on it) while load_task has not reached

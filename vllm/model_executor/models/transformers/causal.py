@@ -102,7 +102,7 @@ def _new(cls, *args, **kwargs):
 
 
 @contextmanager
-def stub_base_model(base_model: nn.Module) -> Generator[None, None, None]:
+def stub_base_model(base_model: nn.Module) -> Generator[None]:
     """Make the class of `base_model` build `_OpaqueBaseModel(base_model)` instead,
     so that a `ForCausalLM` can be built without building its base model again.
 

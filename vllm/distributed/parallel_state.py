@@ -1664,7 +1664,7 @@ def get_pp_group() -> GroupCoordinator:
 
 
 @contextmanager
-def single_pp_stage() -> Generator[None, None, None]:
+def single_pp_stage() -> Generator[None]:
     """Run models on this rank as the only pipeline stage.
 
     Within the context, `get_pp_group()` returns a PP group that contains only

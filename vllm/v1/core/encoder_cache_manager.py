@@ -312,7 +312,7 @@ class EncoderCacheManager:
         return num_embeds
 
     @contextmanager
-    def plan_evictions(self) -> Generator[list[tuple[str, int]], None, None]:
+    def plan_evictions(self) -> Generator[list[tuple[str, int]]]:
         """Temporarily hide eviction candidates during encoder input planning."""
         evictions: list[tuple[str, int]] = []
         try:

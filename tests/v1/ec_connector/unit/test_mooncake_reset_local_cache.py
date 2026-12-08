@@ -148,7 +148,7 @@ def _run_server_thread(
     ready: queue.Queue[Any],
     stop: threading.Event,
     timeout: float,
-) -> Generator[Any, None, None]:
+) -> Generator[Any]:
     server = threading.Thread(target=target, daemon=True)
     server.start()
     try:

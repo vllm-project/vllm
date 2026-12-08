@@ -177,7 +177,7 @@ def registered_attention_layers(
     layer_names: list[str],
     attn_type: str = AttentionType.DECODER,
     sliding_window: int | None = None,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     """Register stand-in `Attention` layers for builders that read the
     attention type or window from their group's layers."""
     from vllm.model_executor.layers.attention import Attention

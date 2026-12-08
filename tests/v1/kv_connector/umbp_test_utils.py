@@ -266,7 +266,7 @@ class StandaloneServer:
 @contextlib.contextmanager
 def standalone_server(
     log_dir: Path, socket_dir: str, capacity_bytes: int
-) -> Generator[StandaloneServer, None, None]:
+) -> Generator[StandaloneServer]:
     """Run a `umbp_standalone_server` with a DRAM pool of `capacity_bytes`."""
     import mori
 

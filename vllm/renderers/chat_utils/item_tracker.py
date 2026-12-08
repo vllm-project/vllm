@@ -66,9 +66,7 @@ _media_request_budgets: ContextVar[MediaRequestBudgets | None] = ContextVar(
 
 
 @contextmanager
-def use_media_request_budgets(
-    budgets: MediaRequestBudgets,
-) -> Generator[None, None, None]:
+def use_media_request_budgets(budgets: MediaRequestBudgets) -> Generator[None]:
     """Share byte budgets among trackers created in one request."""
     token = _media_request_budgets.set(budgets)
     try:

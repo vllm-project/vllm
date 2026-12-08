@@ -91,7 +91,7 @@ _token_sharded_output = False
 
 
 @contextmanager
-def token_sharded_moe_output() -> Generator[None, None, None]:
+def token_sharded_moe_output() -> Generator[None]:
     """Make the TP finalize write only current rank's rows of a token-sharded stream.
 
     Rank `r` keeps rows `[r * R, (r + 1) * R)` with `R = ceil(T / tp)`, the

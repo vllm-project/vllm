@@ -6710,7 +6710,7 @@ def _blocked_sdk(
     run: Callable[[], object],
     *,
     keys: list[str] | None = None,
-) -> Generator[None, None, None]:
+) -> Generator[None]:
     entered, release = threading.Event(), threading.Event()
     sdk_call = getattr(store, method)
 

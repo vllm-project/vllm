@@ -49,7 +49,7 @@ class PeerGroup:
         return self.store.multi_get(keys)
 
     @contextmanager
-    def startup_stage(self, operation: str) -> Generator[None, None, None]:
+    def startup_stage(self, operation: str) -> Generator[None]:
         """Report rank-local failures before any peer enters the next collective."""
         error = b""
         try:
