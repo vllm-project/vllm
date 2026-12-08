@@ -701,12 +701,16 @@ class AnthropicServingMessages(OpenAIServingChat):
             )
 
     @staticmethod
-    def _ends_with_assistant_text(messages: list) -> bool:
+    def _is_prefill(messages: list) -> bool:
         if not messages or messages[-1].role != "assistant":
             return False
         content = messages[-1].content
         if isinstance(content, str):
             return bool(content)
+        # continue_final_message cuts the prompt after the message text, which
+        # drops the tool calls a chat template renders after it.
+        if any(block.type == "tool_use" for block in content):
+            return False
         return any(block.type == "text" and block.text for block in content)
 
     @classmethod
@@ -716,9 +720,9 @@ class AnthropicServingMessages(OpenAIServingChat):
         openai_messages: list[dict[str, Any]],
     ) -> ChatCompletionRequest:
         """Build base ChatCompletionRequest."""
-        # A final assistant message with text is a prefill: the model
-        # continues it instead of starting a new turn.
-        prefill = cls._ends_with_assistant_text(anthropic_request.messages)
+        # A final assistant message with text and no tool_use is a prefill:
+        # the model continues it instead of starting a new turn.
+        prefill = cls._is_prefill(anthropic_request.messages)
         if isinstance(anthropic_request, AnthropicCountTokensRequest):
             return _CountTokensChatRequest(
                 model=anthropic_request.model,

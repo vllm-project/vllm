@@ -2717,6 +2717,21 @@ class TestAssistantPrefill:
                 },
                 False,
             ),
+            (
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Let me check."},
+                        {
+                            "type": "tool_use",
+                            "id": "call_1",
+                            "name": "lookup",
+                            "input": {},
+                        },
+                    ],
+                },
+                False,
+            ),
             ({"role": "user", "content": "Again"}, False),
         ],
     )
