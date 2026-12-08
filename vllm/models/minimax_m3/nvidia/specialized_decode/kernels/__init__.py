@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kernel registry of the MiniMax-M3 specialized decode (NVIDIA, SM100 family).
+"""Kernel registry of the MiniMax-M3 specialized decode (NVIDIA, SM100 family:
+SM100, SM103 and SM107).
 
 Maps each decode stage of `specialized_decode/stages.py` to the
 implementation that serves it and the envelope it is valid for: target arch,
@@ -78,7 +79,8 @@ STAGES = (
     "dense_mlp",
 )
 
-BLACKWELL = ("sm_100a", "sm_103a")
+# The SM100-family targets every kernel stage builds for (the name predates SM107).
+BLACKWELL = ("sm_100a", "sm_103a", "sm_107a")
 # Largest executor step (specialized_decode.MAX_ROWS): 8 requests x (7 + 1).
 MAX_ROWS = 64
 # Rows of the o_proj router CTAs, the post and the MoE engine (one build per power of

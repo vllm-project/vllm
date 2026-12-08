@@ -1,7 +1,7 @@
 # MiniMax-M3.1 specialized decode (NVIDIA)
 
 A decode executor for small decode batches of MiniMax-M3.1-Flash on GB300
-(and B200/GB200), enabled with
+(and B200/GB200, VR200), enabled with
 `--additional-config '{"decode_backend": "latency_specialized"}'`. The default,
 `auto`, keeps the stock decode: the model then builds no executor, defines no
 model state of its own and runs exactly as without this package. The executor
@@ -18,7 +18,7 @@ MiniMax-M3 decode kernels.
 target model is built. `unsupported()` lists every requirement the deployment
 misses, and every TP rank raises with that list:
 
-- GPU: SM100 (B200/GB200) or SM103 (B300/GB300).
+- GPU: SM100 (B200/GB200), SM103 (B300/GB300) or SM107 (VR200).
 - Kernels: every kernel is CuTe DSL (`nvidia-cutlass-dsl`, a vLLM
   dependency), compiled just in time for the live device during warm-up,
   before memory profiling and CUDA graph capture. No nvcc is needed.

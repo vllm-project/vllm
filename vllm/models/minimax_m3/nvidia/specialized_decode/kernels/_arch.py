@@ -23,6 +23,7 @@ from dataclasses import dataclass
 ARCHS: dict[tuple[int, int], str] = {
     (10, 0): "sm_100a",  # B200 / GB200
     (10, 3): "sm_103a",  # B300 / GB300
+    (10, 7): "sm_107a",  # VR200 (Vera Rubin)
 }
 
 # Per-SM / per-CTA resources of the SM100 family that the kernels' static shared-memory

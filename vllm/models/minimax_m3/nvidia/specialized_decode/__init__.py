@@ -154,11 +154,12 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     capture_sizes = compilation.cudagraph_capture_sizes or []
     query_len = 1 + _num_speculative_tokens(vllm_config)
     requirements = {
-        "a B200/GB200 (SM100) or B300/GB300 (SM103) GPU": (
+        "a B200/GB200 (SM100), B300/GB300 (SM103) or VR200 (SM107) GPU": (
             current_platform.is_cuda()
             and (
                 current_platform.is_device_capability(100)
                 or current_platform.is_device_capability(103)
+                or current_platform.is_device_capability(107)
             )
         ),
         "async scheduling": bool(vllm_config.scheduler_config.async_scheduling),
