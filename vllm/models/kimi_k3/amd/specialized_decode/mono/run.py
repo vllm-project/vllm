@@ -107,6 +107,8 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe as k2b
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 TP_ = k2b.TP
+# a run's first layer may be a block-write layer (``RunBuild.bw``)
+BLOCK_WRITE = True
 MAX_LAYERS = 8  # rows of a descriptor table (and of a timeline build's record)
 # timeline points a layer: K1's (kda.TL_POINTS) at 0, K2's (layer.TL_POINTS) at
 # TL_K2, the run's own at TL_RUN: 0 the hand-off's delta in LDS, 1 the core
@@ -177,6 +179,8 @@ ROW_INTS = (
     # its K2 body is the launch's entry body (DESIGN.md 7c). Its core rows are
     # in CT under K2's tag when the launch starts, its K1 regions are not read
     "skip_k1",
+    # 1: a block-write layer (a ``RunBuild.bw`` build's first row only)
+    "bw",
 )
 ROW_FIELDS = ROW_PTRS + ROW_INTS
 ROW_WORDS = 48  # int64 words a row
@@ -380,6 +384,14 @@ class RunBuild:
     # the descriptor table and the peer bases: 1 copied into LDS when the
     # launch starts and read there, 0 scalar loads from memory at every use
     tab: int = 1
+    # 1: the run's first layer is a block-write layer (its row's ``bw`` word).
+    # ``nblocks`` is then the layers' behind it (its own + 1): its attention
+    # seam mixes blocks 0 .. nblocks - 2 and the updated prefix and stores
+    # that prefix as block nblocks - 1 (the standalone K1's ``write_idx``); its
+    # MLP seam restarts the prefix at the attention's output, in place (the
+    # standalone K2's ``reset``). The seams' item layout stays the run's
+    # (nblocks + 1 sources): the row's last source is none
+    bw: int = 0
     # checks only: every layer's core and out also stored (the standalone
     # launches' buffers), not only what a next launch reads
     dbg: bool = False
@@ -1118,6 +1130,11 @@ def build(key: RunBuild):
     assert k2.k2_sent(kk2) and (key.opt & k2.OPT_SENT_FINAL)
     assert s <= 8 or (key.opt & k2.OPT_FIN_ONE)
     assert key.late in (0, 1, 2)
+    # a block-write row: every source's slice in LDS (no block re-read behind
+    # its store), the MLP seam on preloaded words (``back.stage_slice_pre``)
+    assert not key.bw or (
+        key.nblocks >= 2 and kda.vals_all(s, ns) and (key.opt & k2.OPT_PRELOAD)
+    )
     lay1 = k1s_layout(key)
     lay2 = k2.scratch_layout(kk2)
     play = k2.peer_layout(s)
@@ -1244,6 +1261,7 @@ def build(key: RunBuild):
         + ("_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
         + ("_dbg" if key.dbg else "")
+        + ("_bw" if key.bw else "")
     )
 
     @traced
@@ -1299,6 +1317,8 @@ def build(key: RunBuild):
             "lb": key.lower_bound,
             "kda0": key.kda0,
             "write_idx": -1,
+            # the row is a block-write layer (0 / 1; ``RunBuild.bw``)
+            "bw": ent32(env, r0 + _AT["bw"] // 8) if key.bw else None,
             "st_cm": (CM_NT | CM_DEV) if key.stream_states else 0,
             "ring": False,
             "vals_all": kda.vals_all(s, ns),
@@ -1388,6 +1408,7 @@ def build(key: RunBuild):
                 "rank": rank,
                 "delta": True,
                 "reset": False,
+                "reset_rt": ent32(env, r0 + _AT["bw"] // 8) if key.bw else None,
                 "vals_all": kda.vals_all(s, ns, vextra),
                 "eps": key.m_eps,
                 "out_eps": key.m_out_eps,
@@ -1721,12 +1742,14 @@ def row_words(
     out,
     slot,
     skip_k1=0,
+    bw=0,
 ) -> list[int]:
     """One layer's descriptor row (``ROW_FIELDS`` order): K1's arguments as
     ``kda.kda_pre``'s (``delta`` of the run's first layer only; ``core`` and
     ``out`` of an inner layer only for a ``dbg`` build, else 0 / None), K2's as
     ``layer.k2_launch``'s (``m_*`` its AttnRes weights), ``slot`` the layer's
-    mailbox slot (its index); ``skip_k1``: ``ROW_INTS``."""
+    mailbox slot (its index); ``skip_k1``: ``ROW_INTS``; ``bw`` 1 for a block-write
+    layer (the first row of a ``RunBuild.bw`` build)."""
     p = kda.ptr
     v = {
         "prefix": prefix.data_ptr(),
@@ -1772,6 +1795,7 @@ def row_words(
         "slot": slot,
         "zero": 0,
         "skip_k1": skip_k1,
+        "bw": bw,
     }
     words = [v[name] for name in ROW_FIELDS]
     return words + [0] * (ROW_WORDS - len(words))

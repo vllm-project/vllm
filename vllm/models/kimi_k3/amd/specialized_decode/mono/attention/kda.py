@@ -405,6 +405,11 @@ def stage_gate(c, t):
     # WGT pairs a token (``wst`` > ns + 1: a token's weights a 64 B line of
     # their own; read here, not in a traced branch)
     wst = c.get("wst", ns + 1)
+    # a run's block-write row (``run.RunBuild.bw``): its last source is none
+    bw = c.get("bw")
+    live_ns = ns
+    if const_expr(bw is not None):
+        live_ns = fx.Int32(ns) - bw
     if tid < 8 * nq:
         g = tid // nq
         q = tid % nq
@@ -422,9 +427,9 @@ def stage_gate(c, t):
             dt = dt + fx.ptr_load(red + (g * nq + src * 2 + 1))
         rstd = hw_rsq(sq * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["eps"]))
         logit = dt * rstd * fx.Float32(LOG2E)
-        logit = (lane < ns).select(logit, fx.Float32(-3.0e38))
+        logit = (lane < live_ns).select(logit, fx.Float32(-3.0e38))
         m = wave_max(logit)
-        ex = (lane < ns).select(hw_exp2(logit - m), fx.Float32(0.0))
+        ex = (lane < live_ns).select(hw_exp2(logit - m), fx.Float32(0.0))
         den = butterfly(ex, (32, 16, 8, 4, 2, 1))
         if lane < ns:
             c["put"](c["wgt"], t * wst + lane, ex)
@@ -473,6 +478,9 @@ def stage_mix(c, task):
                 rsrc(a["in_nw"]), (c0 + (tid % QC) * 4) // 2, vec_width=2, dtype=T.i32
             )
         )
+    # a run's block-write row (``run.RunBuild.bw``): its last source is none
+    bw = c.get("bw")
+    assert bw is None or c["vals_all"]
     for i in range_constexpr((nw + THREADS - 1) // THREADS):
         w = tid + THREADS * i
         if w < nw:
@@ -493,7 +501,12 @@ def stage_mix(c, task):
         for src in range_constexpr(ns):
             wt = fx.ptr_load(red + (t * (ns + 1) + src))
             v = mix_src(c, t, src, cc, c0)
-            mixed = [mixed[j] + wt * v[j] for j in range(4)]
+            if const_expr(bw is not None and src == ns - 1):
+                # (a select, not a zero weight: -0 + 0 is not -0)
+                more = [mixed[j] + wt * v[j] for j in range(4)]
+                mixed = [(bw != 0).select(mixed[j], more[j]) for j in range(4)]
+            else:
+                mixed = [mixed[j] + wt * v[j] for j in range(4)]
         den = fx.ptr_load(red + (t * (ns + 1) + ns))
         mixed = [mixed[j] / den for j in range(4)]
         sq = (

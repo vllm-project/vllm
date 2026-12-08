@@ -285,6 +285,8 @@ class KdaRun:
                     w_up=w_up,
                     out=o,
                     slot=layer.layer_idx,
+                    # a block-write layer (the run's first): ``RunBuild.bw``
+                    **({"bw": 1} if n == 0 and getattr(self.key, "bw", 0) else {}),
                 )
             )
         return rows
@@ -378,7 +380,10 @@ class KdaRun:
                 **runner.launch_args(),
             )
             k2.k2_launch(
-                _k2_key(kernel.layer, runner, self.width, False),
+                # (a block-write layer: the prefix restarts in place)
+                _k2_key(
+                    kernel.layer, runner, self.width, kernel.layer.is_block_write_layer
+                ),
                 core=p["core"],
                 w_o=p["w_o"],
                 prefix=p["prefix"],
@@ -448,9 +453,11 @@ def deployment_reasons(runner, kernels: "list[WholeLayer]") -> list[str]:
     return [why for bad, why in checks if bad]
 
 
-def run_key(run, kernel: "WholeLayer", width: int, over: dict):
+def run_key(run, kernel: "WholeLayer", width: int, over: dict, bw: bool = False):
     """The ``RunBuild`` of a run whose layers are as ``kernel``'s, at ``width``
-    rows: K1's and K2's constants as the separate launches' builds."""
+    rows: K1's and K2's constants as the separate launches' builds. ``bw``:
+    ``kernel`` is a block-write layer that starts the run (``RunBuild.bw``: the
+    build's nblocks is the layers' behind it)."""
     from vllm.models.kimi_k3.amd.specialized_decode.levers import KDAK1, lever_on
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import k2_opt
@@ -460,7 +467,7 @@ def run_key(run, kernel: "WholeLayer", width: int, over: dict):
     key = run.RunBuild(
         tokens=width,
         qlen=runner.num_spec + 1,
-        nblocks=layer.prev_valid_blocks,
+        nblocks=layer.prev_valid_blocks + (1 if bw else 0),
         # the conv state keeps CONV_W - 1 + num_spec entries
         state_len=kda.CONV_W - 1 + runner.num_spec,
         eps=layer.self_attention_res_norm.variance_epsilon,
@@ -472,6 +479,7 @@ def run_key(run, kernel: "WholeLayer", width: int, over: dict):
         m_out_eps=layer.post_attention_layernorm.variance_epsilon,
         ln_eps=layer.mlp.routed_expert_norm.variance_epsilon,
         opt=k2_opt(),
+        **({"bw": 1} if bw else {}),
     )
     return replace(key, **over) if over else key
 
@@ -578,20 +586,24 @@ def install(decode, kinds: dict[int, str]) -> Runs | None:
     aux = set(getattr(backbone, "aux_hidden_state_layers", ()))
     breaks = {i for i in ref if i + 1 in aux}
     writes = {i for i, k in ref.items() if k.layer.is_block_write_layer}
-    keys0 = {i: run_key(run, k, widths[0], over) for i, k in ref.items()}
+    # the kernel takes a block-write layer as a run's first (``RunBuild.bw``)
+    write_first = bool(getattr(run, "BLOCK_WRITE", False))
+    first = writes if write_first else set()
+    keys0 = {i: run_key(run, k, widths[0], over, i in first) for i, k in ref.items()}
     groups = run_groups(
         kinds,
         min(limit, run.MAX_LAYERS),
         writes,
         breaks,
-        lambda i, j: keys0[i] == keys0[j],
-        write_first=getattr(run, "BLOCK_WRITE", False),
+        # (i: the run's first layer)
+        lambda i, j: (replace(keys0[i], bw=0) if i in first else keys0[i]) == keys0[j],
+        write_first=write_first,
     )
     runs = Runs(runner.scratch.device, limit, stub, over)
     k1s = 0
     for w in widths:
         by = decode.kernels[w]
-        keys = {g: run_key(run, by[g[0]], w, over) for g in groups}
+        keys = {g: run_key(run, by[g[0]], w, over, g[0] in first) for g in groups}
         ok: dict = {}
         # a build a key, compiled before memory profiling as the layers' are;
         # in one order on every rank (``tp_agree`` is collective)

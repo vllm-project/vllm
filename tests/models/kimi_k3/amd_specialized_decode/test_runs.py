@@ -300,12 +300,16 @@ def test_step_layers_route_through_the_run(monkeypatch, capturing):
     assert step.layer(7) is None
 
 
-def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=()):
+def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=(), restart=True):
     """``runs.install`` over a 16-layer model (K K K D ...; block-write layer
-    12) with recorded compiles; returns (runs, kernels by layer, log lines)."""
+    12) with recorded compiles; returns (runs, kernels by layer, log lines).
+    ``restart``: the run kernel takes a block-write layer as a run's first."""
     pytest.importorskip("flydsl")
     import vllm.distributed as distributed
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import run as run_mod
     from vllm.models.kimi_k3.amd.specialized_decode.runtime import layers as layers_mod
+
+    monkeypatch.setattr(run_mod, "BLOCK_WRITE", restart, raising=False)
 
     monkeypatch.setenv("VLLM_KIMI_SD_RUN", str(limit))
     monkeypatch.setenv("VLLM_KIMI_SD_RUN_STUB", "1" if stub else "0")
@@ -335,8 +339,12 @@ def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=()):
     monkeypatch.setattr(
         runs_mod,
         "run_key",
-        lambda run, kernel, width, over: run.RunBuild(
-            tokens=width, qlen=8, nblocks=kernel.layer.prev_valid_blocks, state_len=10
+        lambda run, kernel, width, over, bw=False: run.RunBuild(
+            tokens=width,
+            qlen=8,
+            nblocks=kernel.layer.prev_valid_blocks + (1 if bw else 0),
+            state_len=10,
+            **({"bw": 1} if bw else {}),
         ),
     )
     monkeypatch.setattr(
@@ -353,12 +361,25 @@ def _install(monkeypatch, limit, fail=(), reasons=(), stub=False, aux=()):
     return runs_mod.install(decode, kinds), decode.kernels[8], lines, compiled
 
 
-def test_install_replaces_the_layers_of_a_run(monkeypatch):
+def test_a_block_write_layer_starts_its_run(monkeypatch):
     runs, by, lines, compiled = _install(monkeypatch, 3)
     assert runs is not None and not lines
     heads = {i for i, k in by.items() if isinstance(k, KdaRun)}
     members = {i for i, k in by.items() if isinstance(k, RunMember)}
-    # the block-write layer 12 keeps its launches (no prefix restart yet)
+    assert heads == {1, 4, 8, 12} and members == {2, 5, 6, 9, 10, 13, 14}
+    assert runs.stats[8] == (4, 11, 11, ())
+    # layer 12's run: the build of the layers behind it (2 blocks), its first
+    # row a block-write row
+    assert sorted((k.nblocks, k.bw) for k in compiled) == [(1, 0), (2, 1)]
+    assert by[12].key.bw == 1 and by[12].key.nblocks == 2 and by[8].key.bw == 0
+
+
+def test_install_replaces_the_layers_of_a_run(monkeypatch):
+    runs, by, lines, compiled = _install(monkeypatch, 3, restart=False)
+    assert runs is not None and not lines
+    heads = {i for i, k in by.items() if isinstance(k, KdaRun)}
+    members = {i for i, k in by.items() if isinstance(k, RunMember)}
+    # a kernel without the prefix restart: layer 12 keeps its launches
     assert heads == {1, 4, 8, 13} and members == {2, 5, 6, 9, 10, 14}
     assert runs.stats[8] == (4, 10, 11, (12,))
     assert sorted(k.nblocks for k in compiled) == [1, 2]
@@ -384,7 +405,7 @@ def test_a_build_that_does_not_compile_falls_back_with_one_line(monkeypatch):
     runs, by, lines, _ = _install(monkeypatch, 3, fail={2})
     assert runs is not None
     assert {i for i, k in by.items() if isinstance(k, KdaRun)} == {1, 4, 8}
-    assert not isinstance(by[13], KdaRun) and not isinstance(by[14], RunMember)
+    assert not any(isinstance(by[i], KdaRun | RunMember) for i in (12, 13, 14))
     assert len(lines) == 1 and lines[0].startswith(runs_mod.OFF + " at width 8")
     assert "nblocks 2" in lines[0] and "RuntimeError: no build" in lines[0]
 
@@ -405,7 +426,7 @@ def test_an_excluded_deployment_is_off_with_one_line(monkeypatch):
 def test_the_stub_compiles_no_run_build(monkeypatch):
     runs, by, lines, compiled = _install(monkeypatch, 3, stub=True)
     assert runs is not None and runs.stub and not compiled and not lines
-    assert {i for i, k in by.items() if isinstance(k, KdaRun)} == {1, 4, 8, 13}
+    assert {i for i, k in by.items() if isinstance(k, KdaRun)} == {1, 4, 8, 12}
 
 
 def test_an_aux_hidden_state_ends_a_run(monkeypatch):
@@ -413,4 +434,4 @@ def test_an_aux_hidden_state_ends_a_run(monkeypatch):
     # the stock loop reads the stream after layer 5 (aux layer 6)
     assert isinstance(by[4], KdaRun) and isinstance(by[5], RunMember)
     assert not isinstance(by[6], KdaRun | RunMember)
-    assert runs is not None and runs.stats[8][:2] == (4, 9)
+    assert runs is not None and runs.stats[8][:2] == (4, 10)
