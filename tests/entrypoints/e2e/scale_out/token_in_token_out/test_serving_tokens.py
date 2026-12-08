@@ -726,19 +726,35 @@ async def test_render_then_generate_forwards_reasoning_parser_kwargs(client, mes
 @pytest.mark.parametrize(
     "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
 )
-async def test_render_then_generate_forwards_reasoning_ended(client, messages):
+async def test_render_then_generate_forwards_reasoning_ended(
+    client, tokenizer, messages
+):
     """Hiding the reasoning doesn't move where structured outputs start: with
     thinking on, generate waits for the reasoning to end, as chat does, so it
     produces the same tokens as a chat run that shows the reasoning."""
-    shown = _structured_chat_body(messages, return_token_ids=True)
+    # Enough budget to finish reasoning and reach the constrained answer, so
+    # the comparison covers the grammar, not just reasoning tokens.
+    max_tokens = 512
+    shown = _structured_chat_body(
+        messages, max_tokens=max_tokens, return_token_ids=True
+    )
     chat_resp = await client.post("/v1/chat/completions", json=shown)
     chat_resp.raise_for_status()
+    chat_choice = chat_resp.json()["choices"][0]
+    assert chat_choice["finish_reason"] == "stop"
 
-    body = _structured_chat_body(messages, include_reasoning=False)
+    body = _structured_chat_body(
+        messages, max_tokens=max_tokens, include_reasoning=False
+    )
     generate_request, token_ids = await _render_then_generate(client, body)
 
     assert generate_request["reasoning_ended"] is False
-    assert token_ids == chat_resp.json()["choices"][0]["token_ids"]
+    assert token_ids == chat_choice["token_ids"]
+    think_end = tokenizer.convert_tokens_to_ids("</think>")
+    assert think_end in token_ids, "generation ended before the reasoning did"
+    answer = token_ids[token_ids.index(think_end) + 1 :]
+    output = json.loads(tokenizer.decode(answer, skip_special_tokens=True))
+    assert isinstance(output["count"], int)
 
 
 async def _usage(client, path: str, body: dict) -> dict:
