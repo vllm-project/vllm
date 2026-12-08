@@ -214,7 +214,9 @@ fn least_distortion_fit(
 /// Iteration order of a CPython `set` built from `items` in order.
 ///
 /// At most four distinct items fit the fresh 8-slot table without a resize,
-/// so only the hash and the open-addressing probe decide the order.
+/// so only the hash and the open-addressing probe decide the order. CPython
+/// probes linearly only while `i + LINEAR_PROBES (9) <= mask`, which never
+/// holds in that table, so every collision takes the perturbed jump.
 fn cpython_set_order(items: impl IntoIterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
     const MASK: usize = 7;
     let mut table = [None; MASK + 1];
