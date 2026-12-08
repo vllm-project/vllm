@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The prefix token cache: ids equal to a whole encode, reuse across turns."""
 
+import asyncio
+
 import pytest
 from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers
 from transformers import TokenizersBackend
 
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+from vllm.renderers import ChatParams
 from vllm.renderers import prefix_token_cache as ptc
+from vllm.renderers.hf import HfRenderer, safe_apply_chat_template
 
 SPECIALS = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
 
@@ -134,3 +139,107 @@ def test_overlap_check():
     assert not ptc._may_overlap(["｜DSML｜", "<think>", "</think>"])
     assert ptc._may_overlap(["<x>", "x>y"])
     assert ptc._may_overlap(["<x>", "a<x>b"])
+
+
+CHAT_TEMPLATE = (
+    "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}"
+    "<|im_end|>{% endfor %}{% if add_generation_prompt %}"
+    "<|im_start|>assistant\n<think>{% endif %}"
+)
+
+
+def _conversations(n: int) -> list[list[dict[str, str]]]:
+    """A growing multi-turn chat; user text also contains added tokens."""
+    messages: list[dict[str, str]] = []
+    out = []
+    for i in range(n):
+        messages.append({"role": "user", "content": f"the and </think> {i} " * 40})
+        out.append(list(messages))
+        messages.append({"role": "assistant", "content": f"<think>x</think>and {i}"})
+    return out
+
+
+@pytest.fixture(scope="module")
+def model_config() -> ModelConfig:
+    return ModelConfig("facebook/opt-125m")
+
+
+@pytest.mark.parametrize(
+    ("min_chars", "entries"), [(1, 1), (1 << 30, 0)], ids=["cached", "too_short"]
+)
+def test_hf_chat_template_ids_equal_hf(model_config, monkeypatch, min_chars, entries):
+    """`HfRenderer` gets HF's chat ids through the cache, or through a plain
+    encode for prompts the cache skips."""
+    monkeypatch.setattr(ptc, "MIN_CHARS", min_chars)
+    tok = _tokenizer()
+    config = VllmConfig(
+        model_config=model_config, device_config=DeviceConfig(device="cpu")
+    )
+    renderer = HfRenderer(config, tok)
+    params = ChatParams(
+        chat_template=CHAT_TEMPLATE,
+        chat_template_kwargs={"add_generation_prompt": True},
+    )
+    try:
+        cache = renderer._prefix_token_cache
+        assert cache is not None
+        for conversation in _conversations(6):
+            expected = tok.apply_chat_template(
+                conversation,
+                chat_template=CHAT_TEMPLATE,
+                add_generation_prompt=True,
+                return_dict=False,
+            )
+            _, prompt = renderer.render_messages(conversation, params)
+            assert prompt.get("prompt_token_ids") == expected
+            _, prompt = asyncio.run(
+                renderer.render_messages_async(conversation, params)
+            )
+            assert prompt.get("prompt_token_ids") == expected
+        assert cache.enabled and len(cache._entries) == entries
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "sanitize_default"),
+    [
+        ({"truncation": True, "max_length": 64}, False),
+        ({"max_length": 0}, False),  # HF truncates to max_length when it is set
+        ({"return_dict": True}, False),
+        ({"sanitize_control_tokens": True}, False),
+        ({}, True),
+    ],
+    ids=[
+        "truncation",
+        "max_length_zero",
+        "return_dict",
+        "sanitize_control_tokens",
+        "sanitize_default",
+    ],
+)
+def test_hf_chat_template_encode_kwargs_bypass_cache(
+    model_config, kwargs, sanitize_default
+):
+    """Arguments, or a tokenizer default, that change how HF tokenizes the
+    chat skip the cache."""
+    tok = _tokenizer()
+    tok.sanitize_control_tokens = sanitize_default
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    for conversation in _conversations(3):
+        got = safe_apply_chat_template(
+            model_config,
+            tok,
+            conversation,
+            chat_template=CHAT_TEMPLATE,
+            prefix_token_cache=cache,
+            **kwargs,
+        )
+        expected = tok.apply_chat_template(
+            conversation,
+            chat_template=CHAT_TEMPLATE,
+            **{"return_dict": False, **kwargs},
+        )
+        assert got == expected
+    assert not cache._entries

@@ -119,6 +119,19 @@ _TOKENIZE_OVERRIDE_WARNING: Final[str] = (
     "Overriding `tokenize=False` to `True` because `prompt_embeds` "
     "post-processing requires tokenized IDs."
 )
+# `apply_chat_template` arguments that change how the rendered text is encoded,
+# with their defaults. Any other value (compared by identity, so `0`, `""` and
+# `None` do not pass for `False`) keeps the HF path.
+_CHAT_TEMPLATE_ENCODE_DEFAULTS: Final[dict[str, Any]] = {
+    "padding": False,
+    "truncation": False,
+    "max_length": None,
+    "return_tensors": None,
+    "return_dict": False,
+    "tokenizer_kwargs": None,
+    "return_assistant_tokens_mask": False,
+    "sanitize_control_tokens": None,
+}
 
 
 def _filter_prompt_embeds_by_template(
@@ -912,6 +925,7 @@ def safe_apply_chat_template(
     tools: list[dict[str, Any]] | None = None,
     chat_template: str | None = None,
     tokenize: bool = True,
+    prefix_token_cache: PrefixTokenCache | None = None,
     **kwargs,
 ) -> str | list[int]:
     chat_template = resolve_chat_template(
@@ -949,14 +963,38 @@ def safe_apply_chat_template(
     if tokenize and "return_dict" not in resolved_kwargs:
         resolved_kwargs["return_dict"] = False
 
+    # `apply_chat_template(tokenize=True)` encodes the rendered text without
+    # special tokens; encode it here instead so long prompts reuse cached ids.
+    # A tokenizer that sanitizes control tokens by default (set in its config)
+    # also renders differently when tokenizing, so it keeps the HF path.
+    cache = prefix_token_cache
+    if (
+        cache is None
+        or not cache.enabled
+        or not tokenize
+        or getattr(tokenizer, "sanitize_control_tokens", False)
+        or any(
+            resolved_kwargs.get(k, v) is not v
+            for k, v in _CHAT_TEMPLATE_ENCODE_DEFAULTS.items()
+        )
+    ):
+        cache = None
+
     try:
         plain = tokenizer.apply_chat_template(
             conversation=conversation,  # type: ignore[arg-type]
             tools=tools,  # type: ignore[arg-type]
             chat_template=chat_template,
-            tokenize=tokenize,
+            tokenize=tokenize and cache is None,
             **resolved_kwargs,
         )
+        if cache is not None:
+            text = cast(str, plain)
+            plain = (
+                cache.encode(text)
+                if cache.applies(text)
+                else tokenizer(text, add_special_tokens=False)["input_ids"]
+            )
     except Exception as e:
         # Chat templates reject invalid user input (e.g. an unsupported
         # `reasoning_effort` value) by raising from within the template.
@@ -1333,6 +1371,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             model_config,
             tokenizer,
             conversation,
+            prefix_token_cache=self._prefix_token_cache,
             **chat_template_kwargs,
         )
 
@@ -1450,6 +1489,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 model_config,
                 tokenizer,
                 conversation,
+                prefix_token_cache=self._prefix_token_cache,
                 **chat_template_kwargs,
             )
         )
