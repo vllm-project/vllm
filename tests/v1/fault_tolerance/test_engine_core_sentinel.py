@@ -108,12 +108,15 @@ def test_handle_command_refuses_stale_epochs(epochs, fenced_by):
     sentinel = EngineCoreSentinel(engine, ParallelConfig())
     order = {"instruction": "retry", "params": {}, "request_id": "r"}
     for epoch, highest in zip(epochs, fenced_by):
-        sentinel.handle_command(0, 0, {**order, "epoch": epoch})
+        sentinel.handle_command(0, 0, {**order, "ft_orchestrator_epoch": epoch})
 
         _, outputs = engine.output_queue.get_nowait()
         result = outputs.utility_output.result.result
         assert not result["success"]
         expected = "status is HEALTHY"
         if highest is not None:
-            expected = f"stale epoch {epoch}, expected epoch >= {highest}"
+            expected = (
+                f"stale ft_orchestrator_epoch {epoch}, "
+                f"expected ft_orchestrator_epoch >= {highest}"
+            )
         assert expected in result["reason"]

@@ -30,9 +30,9 @@ def client(engine_client: AsyncMock) -> TestClient:
     ("extra", "epoch"),
     [
         ({}, None),
-        ({"epoch": None}, None),
-        ({"epoch": 0}, 0),
-        ({"epoch": 2**63 - 1}, 2**63 - 1),
+        ({"ft_orchestrator_epoch": None}, None),
+        ({"ft_orchestrator_epoch": 0}, 0),
+        ({"ft_orchestrator_epoch": 2**63 - 1}, 2**63 - 1),
     ],
 )
 def test_apply_forwards_epoch(
@@ -42,7 +42,7 @@ def test_apply_forwards_epoch(
 
     assert response.status_code == 202
     engine_client.handle_fault.assert_awaited_once_with(
-        FaultToleranceRequest(**ORDER, epoch=epoch)
+        FaultToleranceRequest(**ORDER, ft_orchestrator_epoch=epoch)
     )
 
 
@@ -50,8 +50,10 @@ def test_apply_forwards_epoch(
 def test_apply_rejects_invalid_epoch(
     client: TestClient, engine_client: AsyncMock, epoch: object
 ) -> None:
-    response = client.post("/v1/fault_tolerance/apply", json={**ORDER, "epoch": epoch})
+    response = client.post(
+        "/v1/fault_tolerance/apply", json={**ORDER, "ft_orchestrator_epoch": epoch}
+    )
 
     assert response.status_code == 400
-    assert "'epoch'" in response.json()["detail"]
+    assert "'ft_orchestrator_epoch'" in response.json()["detail"]
     engine_client.handle_fault.assert_not_awaited()

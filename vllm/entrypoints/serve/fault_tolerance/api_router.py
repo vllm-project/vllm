@@ -36,9 +36,11 @@ def _validate_payload(body: dict) -> tuple[str, dict, str, int | None]:
     if not isinstance(request_id, str) or not request_id:
         raise HTTPException(400, "'request_id' must be a non-empty string.")
 
-    epoch = body.get("epoch")
+    epoch = body.get("ft_orchestrator_epoch")
     if epoch is not None and (type(epoch) is not int or not 0 <= epoch < 2**63):
-        raise HTTPException(400, "'epoch' must be an integer in [0, 2**63).")
+        raise HTTPException(
+            400, "'ft_orchestrator_epoch' must be an integer in [0, 2**63)."
+        )
     return instruction, params, request_id, epoch
 
 
@@ -66,7 +68,7 @@ async def process_fault_tolerance_instruction(
         instruction=instruction,
         params=params,
         request_id=request_id,
-        epoch=epoch,
+        ft_orchestrator_epoch=epoch,
     )
 
     client: EngineClient = raw_request.app.state.engine_client

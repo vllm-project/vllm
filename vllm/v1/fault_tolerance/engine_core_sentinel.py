@@ -69,8 +69,8 @@ class EngineCoreSentinel:
         self._initial_dp_size = parallel_config.data_parallel_size
         self._dead_dp_ranks: set[int] = set()
         self._recovery_store: TCPStore | None = None
-        # Highest orchestrator epoch (fencing token) received so far.
-        self._max_ft_epoch: int | None = None
+        # Highest ft_orchestrator_epoch (fencing token) received so far.
+        self._max_ft_orchestrator_epoch: int | None = None
         self._install_executor_failure_callback()
 
     @property
@@ -104,17 +104,18 @@ class EngineCoreSentinel:
     def handle_command(self, client_idx: int, call_id: int, ft_args: dict):
         """Dispatch an FT command by instruction name."""
         ft_request = FaultToleranceRequest(**ft_args)
-        epoch, max_epoch = ft_request.epoch, self._max_ft_epoch
+        epoch = ft_request.ft_orchestrator_epoch
+        max_epoch = self._max_ft_orchestrator_epoch
         stale = max_epoch is not None and (epoch is None or epoch < max_epoch)
         # A passing epoch is recorded even if a later check refuses the order,
         # so a new leader's first order fences older leaders.
         if not stale:
-            self._max_ft_epoch = epoch
+            self._max_ft_orchestrator_epoch = epoch
         if stale:
             reason = (
                 f"[FT] Rejecting {ft_request.instruction} on engine "
-                f"{self.engine_index}: stale epoch {epoch}, expected epoch "
-                f">= {max_epoch}"
+                f"{self.engine_index}: stale ft_orchestrator_epoch {epoch}, "
+                f"expected ft_orchestrator_epoch >= {max_epoch}"
             )
             logger.warning(reason)
             result = FaultToleranceResult(
