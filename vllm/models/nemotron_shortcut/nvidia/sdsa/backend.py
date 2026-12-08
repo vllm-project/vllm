@@ -900,11 +900,9 @@ class SdsaAttentionImpl(AttentionImpl):
         # The core's own slots, in its kernel pages: vLLM's slot mapping holds
         # none for a self-addressed cache (SdsaCoreSpec).
         metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):  # speculative decoding: [0] the target's
-            metadata = metadata[0]
-        own = metadata.get(layer.layer_name) if isinstance(metadata, dict) else None
-        if own is None:
+        if metadata is None:
             return  # no step to write, e.g. a profiling run
+        own = metadata[layer.layer_name]
         assert isinstance(own, SdsaPagesMetadata)
         slot_mapping = own.slot_mapping[: len(slot_mapping)]
         ops.reshape_and_cache_flash(
