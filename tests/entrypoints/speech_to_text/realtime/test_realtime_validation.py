@@ -8,6 +8,7 @@ import threading
 import warnings
 from functools import partial
 from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
 import pybase64 as base64
@@ -18,6 +19,8 @@ from fastapi.testclient import TestClient
 
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 from vllm.assets.audio import AudioAsset
+from vllm.config import ModelConfig
+from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
 from vllm.entrypoints.openai.models.serving import BaseModelPath, OpenAIServingModels
 from vllm.entrypoints.speech_to_text.realtime import connection as realtime_connection
@@ -30,6 +33,10 @@ from vllm.entrypoints.speech_to_text.realtime.turn_detection import (
     FRAME_SAMPLES,
     TurnDetector,
 )
+from vllm.inputs import TokensPrompt
+from vllm.model_executor import model_loader
+from vllm.model_executor.models.qwen3_asr import Qwen3ASRForConditionalGeneration
+from vllm.model_executor.models.qwen3_asr_realtime import Qwen3ASRRealtimeGeneration
 from vllm.multimodal.media.audio import load_audio
 from vllm.outputs import CompletionOutput, RequestOutput
 
@@ -43,10 +50,11 @@ MISTRAL_FORMAT_ARGS = [
 ] + ROCM_EXTRA_ARGS
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
+VAD_TEST_MODEL = "Qwen/Qwen3-ASR-0.6B"
 
 
 @pytest.fixture
-def realtime_websocket():
+def realtime_websocket(monkeypatch):
     """Run the WebSocket route without a transcription engine."""
 
     class EngineClient:
@@ -55,7 +63,12 @@ def realtime_websocket():
         input_processor = None
 
     engine = EngineClient()
-    models = OpenAIServingModels(engine, [BaseModelPath(MODEL_NAME, MODEL_NAME)])
+    models = OpenAIServingModels(
+        engine, [BaseModelPath(VAD_TEST_MODEL, VAD_TEST_MODEL)]
+    )
+    monkeypatch.setattr(
+        model_loader, "get_model_cls", lambda _: Qwen3ASRRealtimeGeneration
+    )
     serving = OpenAIServingRealtime(engine, models, request_logger=None)
     app = FastAPI()
     app.include_router(realtime_router)
@@ -89,7 +102,7 @@ def _use_frame_scores(monkeypatch, scores):
 def _session_update(turn_detection):
     return {
         "type": "session.update",
-        "model": MODEL_NAME,
+        "model": VAD_TEST_MODEL,
         "turn_detection": turn_detection,
     }
 
@@ -166,6 +179,30 @@ def test_rejected_initial_turn_detection_update_does_not_enable_commit(
     # incorrectly accepted without a response.
     ws.send_json({"type": "unused"})
     assert ws.receive_json()["code"] == "model_not_validated"
+
+
+@pytest.mark.timeout(15)
+def test_invalid_language_update_preserves_active_turn(realtime_websocket, monkeypatch):
+    _use_frame_scores(monkeypatch, [0.9] * 4)
+    ws = realtime_websocket
+    ws.send_json(
+        {
+            **_session_update({"type": "server_vad"}),
+            "language": "en",
+            "prompt": "Edison's phonograph.",
+        }
+    )
+    _append_frames(ws, 3)
+    assert ws.receive_json()["type"] == "input_audio_buffer.speech_started"
+
+    ws.send_json({**_session_update(None), "language": "invalid"})
+    assert ws.receive_json()["code"] == "invalid_language"
+    _append_frames(ws, 1)
+    ws.send_json(_session_update(None))
+    assert ws.receive_json() == {
+        "type": "input_audio_buffer.speech_stopped",
+        "audio_end_ms": 128,
+    }
 
 
 def test_realtime_generation_preserves_watermarking(monkeypatch):
@@ -623,12 +660,16 @@ class _DrainingEngineClient:
 class _RealtimeServing:
     def __init__(self, engine_client):
         self.engine_client = engine_client
-        self.model_cls = SimpleNamespace(realtime_max_tokens=1)
+        self.model_cls = SimpleNamespace(
+            realtime_max_tokens=1, validate_language=lambda language: language
+        )
 
     def _is_model_supported(self, model):
         return model == MODEL_NAME
 
-    async def transcribe_realtime(self, audio_stream, input_stream):
+    async def transcribe_realtime(
+        self, audio_stream, input_stream, language=None, request_prompt=""
+    ):
         async for chunk in audio_stream:
             yield chunk
 
@@ -695,3 +736,75 @@ async def test_realtime_refuses_new_sessions_while_draining():
         serve_task.cancel()
         loop.remove_signal_handler(signal.SIGTERM)
         loop.remove_signal_handler(signal.SIGINT)
+
+
+@pytest.mark.asyncio
+async def test_qwen3_asr_session_language_and_prompt(mary_had_lamb_audio_chunks):
+    """`language` and `prompt` from session.update must reach the Qwen3-ASR
+    realtime prompt as `get_generation_prompt()` builds it for
+    /v1/audio/transcriptions."""
+    model_name = "Qwen/Qwen3-ASR-0.6B"
+    server_args = [
+        "--enforce-eager",
+        "--max-model-len",
+        "2048",
+        "--hf-overrides",
+        json.dumps({"architectures": ["Qwen3ASRRealtimeGeneration"]}),
+    ] + ROCM_EXTRA_ARGS
+    sessions = {
+        "language": {"language": "en"},
+        "prompt": {"prompt": "Edison's phonograph."},
+        "language+prompt": {"language": "en", "prompt": "Edison's phonograph."},
+    }
+
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
+        ws_url = _get_websocket_url(remote_server)
+
+        async def prompt_tokens(**session) -> int:
+            async with websockets.connect(ws_url) as ws:
+                event = await receive_event(ws, timeout=30.0)
+                assert event["type"] == "session.created"
+                await send_event(
+                    ws, {"type": "session.update", "model": model_name, **session}
+                )
+                await send_event(ws, {"type": "input_audio_buffer.commit"})
+                # ~4 s of audio, i.e. a single realtime segment
+                for chunk in mary_had_lamb_audio_chunks[:40]:
+                    await send_event(
+                        ws, {"type": "input_audio_buffer.append", "audio": chunk}
+                    )
+                await send_event(
+                    ws, {"type": "input_audio_buffer.commit", "final": True}
+                )
+                while True:
+                    event = await receive_event(ws, timeout=360.0)
+                    if event["type"] == "transcription.done":
+                        return event["usage"]["prompt_tokens"]
+                    assert event["type"] != "error", event
+
+        default = await prompt_tokens()
+        realtime = {name: await prompt_tokens(**s) for name, s in sessions.items()}
+
+    # Every session streams the same audio, so the audio tokens cancel out and
+    # each session must add exactly the text tokens of the REST prompt.
+    model_config = ModelConfig(model=model_name)
+    stt_config = Qwen3ASRForConditionalGeneration.get_speech_to_text_config(
+        model_config, "transcribe"
+    )
+
+    def rest_prompt_len(language: str | None = None, prompt: str = "") -> int:
+        rest_prompt = Qwen3ASRForConditionalGeneration.get_generation_prompt(
+            SpeechToTextParams(
+                audio=np.zeros(1, dtype=np.float32),
+                stt_config=stt_config,
+                model_config=model_config,
+                language=language,
+                request_prompt=prompt,
+            )
+        )
+        return len(cast(TokensPrompt, rest_prompt)["prompt_token_ids"])
+
+    for name, session in sessions.items():
+        expected = rest_prompt_len(**session) - rest_prompt_len()
+        assert expected > 0, name
+        assert realtime[name] - default == expected, name

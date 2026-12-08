@@ -60,6 +60,10 @@ class SessionUpdate(OpenAIBaseModel):
 
     type: Literal["session.update"] = "session.update"
     model: str | None = None
+    language: str | None = None
+    """ISO-639-1 language of the input audio, as in the Transcriptions API."""
+    prompt: str = ""
+    """Text to guide the model, as in the Transcriptions API."""
     turn_detection: TurnDetection | None = None
     """Send `input_audio_buffer.speech_started` / `speech_stopped` events.
     `null` (the default) turns detection off."""
