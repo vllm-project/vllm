@@ -294,10 +294,17 @@ random vectors are not treated as independent evidence. Keep
 `deduplicate_contexts=True` unless the detector's calibration has been adjusted
 for correlated scores.
 
-The reported p-value is calibrated under the assumption that scored PRF inputs
-are independent. A deployment uses one fixed key, so repeated structures across
-documents reuse the same PRF values and can make the realized false-positive
-rate key-dependent even when contexts are deduplicated within each document.
+With independent uniform PRF values under the null hypothesis, the single-key
+score follows `Gamma(n, 1)`, where `n` is the number of scored tokens.
+Dual-key detection uses the upper-tail probability of `(1 - alpha) * X + alpha * Y`,
+where `X` and `Y` are independent `Gamma(n, 1)` variables. The dual-key null
+reduces to `Gamma(n, 1)` at `alpha=0` or `alpha=1` and to `Gamma(2n, 0.5)` at
+`alpha=0.5` (shape and scale). With unequal weights, the recalibrated p-values
+can change which scores meet an existing detection threshold.
+
+A deployment uses one fixed key, so repeated structures across documents reuse
+the same PRF values and can make the realized false-positive rate key-dependent
+even when contexts are deduplicated within each document.
 Measure the false-positive rate on representative unwatermarked traffic with the
 deployed key before relying on `is_watermarked` for decisions.
 
