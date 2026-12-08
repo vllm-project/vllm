@@ -260,8 +260,13 @@ these extra parameters are supported instead:
 
 #### Examples
 
-If the model has a [chat template](../../serving/online_serving/README.md#chat-template), you can replace `inputs` with a list of `messages` (same schema as [Chat API](../../serving/online_serving/openai_compatible_server.md#chat-api))
-which will be treated as a single prompt to the model. Here is a convenience function for calling the API while retaining OpenAI's type annotations:
+If the model has a [chat template](../../serving/online_serving/README.md#chat-template),
+pass one conversation as a list of chat messages in either `messages` or `input`.
+Use the same message schema as the [Chat API](../../serving/online_serving/openai_compatible_server.md#chat-api).
+The conversation produces one embedding. Its individual messages do not count as
+separate prompts toward `VLLM_MAX_COMPLETION_PROMPTS`.
+
+Here is a convenience function for calling the API while retaining OpenAI's type annotations:
 
 ??? code
 

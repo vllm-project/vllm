@@ -128,13 +128,18 @@ def test_pooling_rejects_request_tokenizer_options(server: RemoteOpenAIServer):
     assert response.json()["error"]["param"] == "chat_template_kwargs"
 
 
-@pytest.fixture(scope="module")
-def server():
+def _embedding_server(
+    *, dtype: str = DTYPE, env_dict: dict[str, str] | None = None
+) -> RemoteOpenAIServer:
     args = [
+        "--host",
+        "127.0.0.1",
+        "--served-model-name",
+        MODEL_NAME,
         "--runner",
         "pooling",
         "--dtype",
-        DTYPE,
+        dtype,
         "--enforce-eager",
         "--max-model-len",
         "512",
@@ -143,8 +148,32 @@ def server():
         *ROCM_DETERMINISM_ARGS,
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
+    return RemoteOpenAIServer(MODEL_NAME, args, env_dict=env_dict)
+
+
+@pytest.fixture(scope="module")
+def server():
+    with _embedding_server() as remote_server:
         yield remote_server
+
+
+def test_single_chat_input_preserves_multiple_turns():
+    messages = [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Hi"},
+        {"role": "user", "content": "Thanks"},
+    ]
+    with _embedding_server(
+        dtype="float32" if current_platform.is_cpu() else DTYPE,
+        env_dict={"VLLM_MAX_COMPLETION_PROMPTS": "2"},
+    ) as remote_server:
+        response = requests.post(
+            remote_server.url_for("v1/embeddings"),
+            json={"model": MODEL_NAME, "input": messages},
+            timeout=10,
+        )
+    assert response.status_code == 200, response.text
+    assert len(EmbeddingResponse.model_validate(response.json()).data) == 1
 
 
 @pytest_asyncio.fixture
