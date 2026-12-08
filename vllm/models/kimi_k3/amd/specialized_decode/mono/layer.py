@@ -177,7 +177,9 @@ OPT_AR_TOK = 67108864
 #        (bytes of one dword); no look-ahead batch / task issued after a wave's
 #        last down batch / a CTA's last ug task
 OPT_LEAN = 134217728
-LEAN_ON = (1, 15)  # the light poll's waves; 1 scale dword, 2 pairs, 4 down, 8 ug
+# the light poll's waves; 1 scale dword, 2 pairs, 4 down, 8 ug; tiles a down
+# batch under the bit (0: as OPT_DOWN2 says)
+LEAN_ON = (1, 15, 0)
 AR_TOK_MODE = 4
 K2_OPT = (
     OPT_SENTS
@@ -911,6 +913,8 @@ def build(key: K2Build):
         c["pad_lq"] = pad_lq
         c["pad_ip"] = pad_ip
         c["down_batch"] = 2 if key.opt & OPT_DOWN2 else k2b.DOWN_BATCH
+        if lean and LEAN_ON[2]:
+            c["down_batch"] = LEAN_ON[2]
         c["sgu_regs"] = bool(key.opt & OPT_SGU_REGS)
         c["fin_one"] = bool(key.opt & OPT_FIN_ONE) and s <= SENT_ROWS
         c["front_only"] = not key.experts
