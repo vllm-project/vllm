@@ -60,6 +60,14 @@ def _on_gfx1x() -> bool:
     return on_gfx1x()
 
 
+def _on_gfx1100() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1100
+
+    return on_gfx1100()
+
+
 def _on_gfx1151() -> bool:
     if not current_platform.is_rocm():
         return False
@@ -84,7 +92,7 @@ def _profile_scope(name: str) -> AbstractContextManager:
 
 
 # Maximum activation rows routed to HIP skinny (Python M maps to C++ N_in),
-# except on gfx1151, which uses MAX_SKINNY_BATCH_SIZE_GFX1151.
+# except on gfx1100 and gfx1151.
 # When K*M exceeds regular LDS capacity, the C++ medium kernel caches the
 # prefix in LDS and reads the remaining activation elements from global memory.
 # On gfx115x the K*M term is dropped entirely: deep-K shapes stage every
@@ -92,9 +100,7 @@ def _profile_scope(name: str) -> AbstractContextManager:
 # multiple of the kernel's row tile does the medium kernel fall back to reading
 # the rows that do not fit from global memory.
 MAX_SKINNY_BATCH_SIZE = 5
-# On gfx1151 HIP beats Triton up to 8 rows and is level with it by 16. Other
-# gfx115x are untested and keep 5.
-MAX_SKINNY_BATCH_SIZE_GFX1151 = 8
+MAX_WIDE_SKINNY_BATCH_SIZE = 8
 # 64 KiB per-workgroup LDS limit expressed in fp16 elements.
 # (AMD RDNA has 128 KiB total LDS per CU, but 64 KiB per workgroup.)
 LDS_CAPACITY_ELEMENTS = 64 * 1024 // 2  # 32768 fp16 elements
@@ -722,8 +728,8 @@ def pack_scale_zp_carrier(scales: torch.Tensor, zp: torch.Tensor) -> torch.Tenso
 
 
 def _max_skinny_batch_size() -> int:
-    if _on_gfx1151():
-        return MAX_SKINNY_BATCH_SIZE_GFX1151
+    if _on_gfx1151() or _on_gfx1100():
+        return MAX_WIDE_SKINNY_BATCH_SIZE
     return MAX_SKINNY_BATCH_SIZE
 
 

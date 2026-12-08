@@ -19,7 +19,7 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
+from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1100, on_gfx1151  # noqa: E402
 
 device = "cuda"
 
@@ -903,15 +903,15 @@ def _hip_skinny_reference(
         (4, 16384, 512, 128),
         (5, 21504, 512, 32),
         (5, 20992, 512, 128),
-        # 6..8 rows (gfx1151 only): LDS-resident (4096 * 8 fills it), then
-        # K-chunked; 2560 and 20992 hit the ragged K tail. N = 502 is not a
-        # multiple of the tile's 4 output rows, so it takes wvSplitK_int4_hf_,
-        # once LDS-resident and once K-chunked (symmetric only).
+        # Wide rows: LDS-resident, then medium (gfx1100) or K-chunked
+        # (gfx1151). N = 502 exercises the ragged-output fallback.
         (6, 1024, 2048, 32),
         (7, 2048, 1024, 64),
         (8, 2048, 512, 128),
         (7, 2560, 256, 32),
         (8, 4096, 256, 128),
+        (6, 6144, 512, 128),
+        (8, 4608, 512, 128),
         (6, 8192, 512, 64),
         (7, 16384, 512, 32),
         (8, 20480, 512, 128),
@@ -925,10 +925,14 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
     import vllm._custom_ops as ops
     from vllm.utils.platform_utils import num_compute_units
 
-    if M > MAX_SKINNY_BATCH_SIZE and not on_gfx1151():
-        pytest.skip("6..8 rows are gfx1151 only")
-    if K * M > LDS_CAPACITY_ELEMENTS and not on_gfx115x():
-        pytest.skip("deep-K HIP path is gfx115x only")
+    if M > MAX_SKINNY_BATCH_SIZE and not (on_gfx1100() or on_gfx1151()):
+        pytest.skip("6..8 rows require gfx1100 or gfx1151")
+    if (
+        K * M > LDS_CAPACITY_ELEMENTS
+        and not on_gfx115x()
+        and not (on_gfx1100() and K * M <= MEDIUM_SKINNY_LIMIT_ELEMENTS)
+    ):
+        pytest.skip("shape exceeds the covered non-chunked HIP capacity")
     if has_zp and N % 8:
         pytest.skip("zero points pack 8 output rows per word")
 
@@ -1272,16 +1276,20 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, layout, dist
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize(
-    "M,K,gfx115x,gfx1151,expected_path",
+    "M,K,gfx115x,gfx1151,gfx1100,expected_path",
     [
-        (4, 8192, False, False, "hip"),
-        (4, 9728, False, False, "hip"),
-        (4, 9856, False, False, "triton"),
-        (4, 9856, True, False, "hip"),
-        (MAX_SKINNY_BATCH_SIZE + 1, 1024, True, False, "triton"),
-        (MAX_SKINNY_BATCH_SIZE + 1, 1024, True, True, "hip"),
-        (8, 1024, True, True, "hip"),
-        (9, 1024, True, True, "triton"),
+        (4, 8192, False, False, False, "hip"),
+        (4, 9728, False, False, False, "hip"),
+        (4, 9856, False, False, False, "triton"),
+        (4, 9856, True, False, False, "hip"),
+        (6, 1024, True, False, False, "triton"),
+        (6, 1024, True, True, False, "hip"),
+        (8, 1024, True, True, False, "hip"),
+        (9, 1024, True, True, False, "triton"),
+        (6, 1024, False, False, True, "hip"),
+        (8, 4864, False, False, True, "hip"),
+        (8, 4992, False, False, True, "triton"),
+        (9, 1024, False, False, True, "triton"),
     ],
     ids=[
         "regular_limit",
@@ -1292,17 +1300,16 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, layout, dist
         "six_rows_gfx1151",
         "eight_rows_gfx1151",
         "batch_too_large",
+        "six_rows_gfx1100",
+        "eight_rows_gfx1100_medium",
+        "eight_rows_gfx1100_above_medium",
+        "nine_rows_gfx1100",
     ],
 )
 def test_rdna_hybrid_w4a16_dispatch_boundaries(
-    M, K, gfx115x, gfx1151, expected_path, monkeypatch
+    M, K, gfx115x, gfx1151, gfx1100, expected_path, monkeypatch
 ):
-    """Route only supported regular and medium skinny shapes to HIP.
-
-    gfx115x drops the K*M bound, so a shape past the medium limit still goes to
-    HIP there; the batch bound is 5 rows on every target but gfx1151, which
-    takes up to 8.
-    """
+    """Route only supported regular and medium skinny shapes to HIP."""
     import vllm._custom_ops as ops
 
     N, G = 16, 128
@@ -1323,6 +1330,7 @@ def test_rdna_hybrid_w4a16_dispatch_boundaries(
     monkeypatch.setattr(hybrid_module, "triton_w4a16_skinny_fmt_gemm", fake_triton)
     monkeypatch.setattr(hybrid_module, "_on_gfx115x", lambda: gfx115x)
     monkeypatch.setattr(hybrid_module, "_on_gfx1151", lambda: gfx1151)
+    monkeypatch.setattr(hybrid_module, "_on_gfx1100", lambda: gfx1100)
 
     output = hybrid_module._rdna_hybrid_w4a16_apply_impl(
         x_mk, w_q, scales, None, None, 40, G
