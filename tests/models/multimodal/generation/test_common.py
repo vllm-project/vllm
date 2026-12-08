@@ -220,10 +220,6 @@ VLM_TEST_SETTINGS = {
         marks=[
             pytest.mark.core_model,
             pytest.mark.cpu_model,
-            # TODO: Remove skip once model has been upstreamed to Transformers
-            pytest.mark.skip(
-                reason="Custom model code is not compatible with Transformers v5"
-            ),
         ],
     ),
     #### Transformers fallback to test
@@ -359,7 +355,7 @@ VLM_TEST_SETTINGS = {
         ],
     ),
     "deepseek_vl_v2": VLMTestInfo(
-        models=["vllm-project/deepseek-vl2-tiny"],  # model repo using dynamic module
+        models=["vllm/deepseek-vl2-tiny"],  # model repo using dynamic module
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
         prompt_formatter=lambda img_prompt: (
             f"<|User|>: {img_prompt}\n\n<|Assistant|>: "
@@ -392,7 +388,7 @@ VLM_TEST_SETTINGS = {
         # TP=2 regression test for the vision tower QKV split in dots_ocr.
         # The HF reference side cannot run: dots.ocr's remote code targets
         # transformers 4.51 and breaks in generate() under the pinned vLLM
-        # environment (transformers >= 5.16.1).
+        # environment (Transformers v5).
         tensor_parallel_size=2,
         marks=[
             pytest.mark.skip(
