@@ -16,6 +16,7 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from math import prod
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -38,14 +39,17 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.torch_utils import PIN_MEMORY, get_dtype_size
 from vllm.v1.core.kv_cache_planning import layer_tp_replicas
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    ComponentSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
+    MultiComponentSpec,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +59,10 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+# Leading states of a Mamba page covered when the layer does not declare
+# component_specs: the transferred conv and temporal states, or the only state.
+_MAMBA_CHECKSUMMED_STATES = 2
 
 
 @dataclass
@@ -160,15 +168,71 @@ class _GroupPlan:
         return self.launches[0].views[0].pieces.device
 
 
-def _group_fingerprint(group: KVCacheGroup) -> int:
+def _component_tp_replicas(
+    spec: MambaSpec, component: ComponentSpec, tp_size: int
+) -> int:
+    """Consecutive TP ranks that hold the same copy of a Mamba component."""
+    if spec.tp_replicated:
+        return tp_size
+    max_shards = component.max_tp_shards
+    if max_shards is None:
+        return 1
+    if max_shards <= 0:
+        raise _UnsupportedGroupError(
+            f"Mamba component max_tp_shards {max_shards} must be positive"
+        )
+    if tp_size <= max_shards:
+        return 1
+    if tp_size % max_shards:
+        raise _UnsupportedGroupError(
+            f"Mamba component max_tp_shards {max_shards} does not divide TP {tp_size}"
+        )
+    return tp_size // max_shards
+
+
+def _global_component_shapes(spec: MambaSpec, tp_size: int) -> list[tuple]:
+    """Per declared leaf component: its name, global head count, state count,
+    and byte width (independent of TP size and conv layout)."""
+    shapes = []
+    for _, top_spec in spec.component_specs:
+        leaves = (
+            top_spec.components.items()
+            if isinstance(top_spec, MultiComponentSpec)
+            else (("", top_spec),)
+        )
+        for leaf_name, leaf_spec in leaves:
+            assert isinstance(leaf_spec, ComponentSpec)
+            replicas = _component_tp_replicas(spec, leaf_spec, tp_size)
+            global_heads = leaf_spec.num_heads * tp_size // replicas
+            shapes.append(
+                (
+                    leaf_name,
+                    global_heads,
+                    leaf_spec.num_states,
+                    leaf_spec.state_content_size_bytes,
+                )
+            )
+    return shapes
+
+
+def _group_fingerprint(group: KVCacheGroup, tp_size: int) -> int:
     """The sum of a hash of each of the group's layers on this worker."""
     total = 0
     for layer_name, spec in group.kv_cache_specs.items():
-        identity = (
-            layer_name,
-            type(spec).__name__,
-            str(getattr(spec, "dtype", None)),
-        )
+        identity: tuple = (layer_name, type(spec).__name__)
+        if isinstance(spec, MambaSpec) and spec.component_specs:
+            identity += (
+                _global_component_shapes(spec, tp_size),
+                [str(d) for d in spec.dtypes[: len(spec.component_specs)]],
+            )
+        elif isinstance(spec, MambaSpec):
+            states = _MAMBA_CHECKSUMMED_STATES
+            identity += (
+                spec.shapes[:states],
+                [str(d) for d in spec.dtypes[:states]],
+            )
+        else:
+            identity += (str(getattr(spec, "dtype", None)),)
         digest = hashlib.sha256(repr(identity).encode()).digest()
         total += int.from_bytes(digest[:8], "little")
     return total % 2**64
@@ -247,6 +311,106 @@ def _attention_pieces(
     return pieces, _tp_replicas(spec, tp_size, uniform_kv_heads), spec.num_kv_heads
 
 
+def _mamba_pieces(
+    spec: MambaSpec, cache: torch.Tensor, num_blocks: int, tp_size: int
+) -> tuple[torch.Tensor, int, int]:
+    """Like `_attention_pieces`, for a Mamba layer without `component_specs`:
+    each block's leading `_MAMBA_CHECKSUMMED_STATES` states form one slice of
+    one head and one token."""
+    covered = sum(
+        prod(shape) * get_dtype_size(dtype)
+        for shape, dtype in zip(
+            spec.shapes[:_MAMBA_CHECKSUMMED_STATES],
+            spec.dtypes[:_MAMBA_CHECKSUMMED_STATES],
+        )
+    )
+    if cache.dim() != 4 or cache.shape[0] != num_blocks or cache.shape[1:3] != (1, 1):
+        raise _UnsupportedGroupError(
+            f"its state cache of shape {tuple(cache.shape)} is not one page per block"
+        )
+    if cache.shape[3] * cache.element_size() < covered:
+        raise _UnsupportedGroupError("its state cache is smaller than its states")
+    try:
+        pages = cache.view(torch.uint8)[:, 0, 0, :covered].view(torch.int64)
+    except RuntimeError as e:
+        raise _UnsupportedGroupError(
+            "its states or pages are not whole 8-byte pieces"
+        ) from e
+    replicas = tp_size if spec.tp_replicated else 1
+    return pages[:, None, None, None, :], replicas, 1
+
+
+def _mamba_components(
+    spec: MambaSpec, cache: torch.Tensor, num_blocks: int, number: int, tp_size: int
+) -> list["_LayerCache"]:
+    """A Mamba layer's TP-split components: each global row of each declared
+    component is one slice of unsigned 2- or 4-byte elements.
+
+    Slices are numbered across the layer's components in global order, so a
+    rank holds the slices of its shard regardless of TP size or conv layout.
+    """
+    if cache.dim() != 4 or cache.shape[0] != num_blocks or cache.shape[1:3] != (1, 1):
+        raise _UnsupportedGroupError(
+            f"its state cache of shape {tuple(cache.shape)} is not one page per block"
+        )
+    byte_cache = cache.view(torch.uint8)
+    if byte_cache.shape[3] < spec.state_content_size_bytes:
+        raise _UnsupportedGroupError("its state cache is smaller than its states")
+    if len(spec.component_specs) > len(spec.dtypes):
+        raise _UnsupportedGroupError("its component specs exceed its state dtypes")
+
+    top_views = spec.split(byte_cache)
+    caches: list[_LayerCache] = []
+    global_rows = 0
+    for (_, top_spec), top_view, dtype in zip(
+        spec.component_specs, top_views.values(), spec.dtypes
+    ):
+        elem_size = get_dtype_size(dtype)
+        if elem_size not in (2, 4):
+            raise _UnsupportedGroupError(f"its {dtype} states are not 2 or 4 bytes")
+        elem_dtype = torch.int16 if elem_size == 2 else torch.int32
+        if isinstance(top_spec, MultiComponentSpec):
+            leaves = list(
+                zip(
+                    top_spec.components.values(),
+                    top_spec.split(top_view).values(),
+                    strict=True,
+                )
+            )
+        else:
+            leaves = [(top_spec, top_view)]
+        for leaf_spec, leaf_view in leaves:
+            if not isinstance(leaf_spec, ComponentSpec):
+                raise _UnsupportedGroupError(
+                    f"unsupported Mamba component {type(leaf_spec).__name__}"
+                )
+            replicas = _component_tp_replicas(spec, leaf_spec, tp_size)
+            try:
+                elems = leaf_view.view(elem_dtype)
+                if leaf_view.shape[2] == 1:
+                    pieces = elems[:, None, :, :, :]
+                elif leaf_view.shape[3] == elem_size:
+                    pieces = elems.squeeze(-1)[:, None, :, None, :]
+                else:
+                    pieces = elems.flatten(2)[:, None, :, None, :]
+            except RuntimeError as e:
+                raise _UnsupportedGroupError(
+                    "its states cannot be viewed by rows"
+                ) from e
+            local_heads = leaf_view.shape[1]
+            caches.append(
+                _LayerCache(
+                    number,
+                    pieces,
+                    replicas,
+                    heads=local_heads,
+                    first_head=global_rows,
+                )
+            )
+            global_rows += local_heads * (tp_size // replicas)
+    return caches
+
+
 def _as_pieces(cache: torch.Tensor, num_blocks: int) -> torch.Tensor:
     """A `[blocks, kernel_blocks, heads, tokens, pieces]` 8-byte piece view."""
     if cache.dim() != 4 or cache.shape[0] % num_blocks:
@@ -301,16 +465,26 @@ def _build_layer_views(
         cache = kv_caches.get(layer_name)
         if cache is None:
             raise _UnsupportedGroupError(f"layer {layer_name} has no KV cache")
+        if isinstance(spec, MambaSpec) and len(group.distinct_specs) > 1:
+            raise _UnsupportedGroupError("its Mamba layers have different specs")
         number, _ = _layer_module(layer_name)
         identity = (cache.data_ptr(), cache.stride())
         if identity in owners:
             owners[identity] = min(owners[identity], (number, layer_name))
             continue
         owners[identity] = (number, layer_name)
-        pieces, replicas, heads = _attention_pieces(
-            spec, cache, num_blocks, tp_size, uniform_kv_heads
-        )
-        entries[identity] = [_LayerCache(number, pieces, replicas, heads)]
+        if isinstance(spec, MambaSpec) and spec.component_specs:
+            entries[identity] = _mamba_components(
+                spec, cache, num_blocks, number, tp_size
+            )
+        elif isinstance(spec, MambaSpec):
+            pieces, replicas, heads = _mamba_pieces(spec, cache, num_blocks, tp_size)
+            entries[identity] = [_LayerCache(number, pieces, replicas, heads)]
+        else:
+            pieces, replicas, heads = _attention_pieces(
+                spec, cache, num_blocks, tp_size, uniform_kv_heads
+            )
+            entries[identity] = [_LayerCache(number, pieces, replicas, heads)]
 
     # The caches of one layer module (e.g. an attention's KV and its indexer's,
     # always on one PP stage) take consecutive slices, in layer name order.
@@ -481,7 +655,6 @@ class KVChecksumWorker:
                     if name not in draft_layer_names
                 },
             )
-            self._fingerprints[group_id] = _group_fingerprint(group)
             try:
                 views = _build_layer_views(
                     group,
@@ -499,6 +672,7 @@ class KVChecksumWorker:
                 )
                 skipped_groups.add(group_id)
                 continue
+            self._fingerprints[group_id] = _group_fingerprint(group, tp_size)
             self._block_sizes[group_id] = group.block_size
             if recv_plan := _GroupPlan.create(views):
                 self._recv_plans[group_id] = recv_plan

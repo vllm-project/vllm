@@ -1020,14 +1020,17 @@ def rank_kv_heads(tp_rank: int, tp_size: int, total_num_kv_heads: int) -> range:
     return range(head, head + 1)
 
 
-def _mamba_layer_spec(layer_cls: Any):
+def _mamba_layer_spec(layer_cls: Any, **layer_attrs: Any):
     def build(*, conv_dim: int = 0, **kwargs) -> MambaSpec:
         spec, layout = MambaSpec(**kwargs), "SD" if conv_dim else "DS"
+        layer = MagicMock(spec=layer_cls)
+        for attr, value in layer_attrs.items():
+            setattr(layer, attr, value)
         with (
             patch.object(MambaBase, "get_kv_cache_spec", return_value=spec),
             patch.object(mamba_utils, "get_conv_state_layout", return_value=layout),
         ):
-            return layer_cls.get_kv_cache_spec(MagicMock(spec=layer_cls), None)
+            return layer_cls.get_kv_cache_spec(layer, None)
 
     return build
 
@@ -1035,7 +1038,7 @@ def _mamba_layer_spec(layer_cls: Any):
 # What a Mamba2 or GDN layer's `get_kv_cache_spec` makes of a
 # `MambaSpec(**kwargs)` page, with the conv state's `dim` at `conv_dim`: 0 for
 # (dim, state_len), 1 for (state_len, dim).
-mamba2_spec = _mamba_layer_spec(MambaMixer2)
+mamba2_spec = _mamba_layer_spec(MambaMixer2, model_n_groups=None)
 gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
 
 

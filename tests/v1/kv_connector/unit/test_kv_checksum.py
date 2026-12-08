@@ -38,6 +38,10 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    ConvComponentSpec,
+    create_conv_temporal_state_spec,
+)
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -46,6 +50,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    ComponentSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -672,24 +677,62 @@ def _misaligned_cache() -> torch.Tensor:
     return torch.cat([flat[:1], flat])[1:].view_as(_bf16_cache(NUM_BLOCKS))
 
 
+def _mamba_name(layer: int) -> str:
+    return f"model.layers.{layer}.linear_attn"
+
+
+MAMBA_SHAPES = ((4, 8), (2, 8), (5,))
+MAMBA_DTYPES = (torch.bfloat16, torch.float32, torch.float32)
+MAMBA_COVERED_BYTES = 128
+MAMBA_BLOCKS = KVChecksumBlocks(num_tokens=39, groups={0: (0, [3])})
+
+
+def _mamba_spec(shapes=MAMBA_SHAPES, dtypes=MAMBA_DTYPES, **kwargs) -> MambaSpec:
+    return MambaSpec(block_size=10000, shapes=shapes, dtypes=dtypes, **kwargs)
+
+
+def _mamba_cache(
+    content_bytes: int, page_bytes: int, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A Mamba layer's `[blocks, 1, 1, content]` int8 cache view over padded
+    pages, and the underlying `[blocks, page]` uint8 buffer on the device."""
+    gen = torch.Generator().manual_seed(seed)
+    pages = torch.randint(
+        0, 256, (NUM_BLOCKS, page_bytes), generator=gen, dtype=torch.uint8
+    ).to(DEVICE)
+    view = pages.as_strided((NUM_BLOCKS, 1, 1, content_bytes), (page_bytes, 1, 1, 1))
+    return view.view(torch.int8), pages
+
+
+def _mamba_reference(
+    pages_by_slice: dict[int, torch.Tensor],
+    block_id: int,
+    covered_bytes: int = MAMBA_COVERED_BYTES,
+) -> np.uint64:
+    """The definition for undeclared Mamba state: one 8-byte piece slice per
+    (layer, TP shard) over the leading transferred states."""
+    total = np.uint64(0)
+    with np.errstate(over="ignore"):
+        for slice_index, pages in pages_by_slice.items():
+            raw = pages[block_id, :covered_bytes].cpu().numpy()
+            pieces = raw.view("<u8")
+            weights = 2 * np.arange(len(pieces), dtype=np.uint64) + 1
+            slice_weight = np.uint64(2 * slice_index + 1)
+            total += slice_weight * (pieces * weights).sum(dtype=np.uint64)
+    return total
+
+
 @_NEEDS_TRITON
 @pytest.mark.parametrize(
     "make_group, make_caches, worker_kwargs",
     [
         (
             lambda: _group(
-                MambaSpec(
-                    block_size=BLOCK_SIZE,
-                    shapes=((4, 8), (2, 8)),
-                    dtypes=(torch.bfloat16, torch.float32),
-                ),
-                "model.layers.0.linear_attn",
+                _mamba_spec(((3,),), (torch.float16,)),
+                _mamba_name(0),
+                manager_config=MambaManager.config(),
             ),
-            lambda: {
-                "model.layers.0.linear_attn": torch.zeros(
-                    NUM_BLOCKS, 1, 1, 128, dtype=torch.int8, device=DEVICE
-                )
-            },
+            lambda: {_mamba_name(0): _mamba_cache(6, 8)[0]},
             {},
         ),
         (
@@ -737,7 +780,7 @@ def _misaligned_cache() -> torch.Tensor:
         ),
     ],
     ids=[
-        "mamba-group",
+        "mamba-state-not-whole-pieces",
         "packed-head-slots",
         "host-resident",
         "unknown-replication",
@@ -858,3 +901,306 @@ def test_outputs_serialize_and_aggregate_across_workers():
     assert sorted(r.tp_rank for r in records) == [0, 1]
     total = sum(r.checksums["req"][0].values[:, 0] for r in records)
     np.testing.assert_array_equal(total, _reference({0: logical}))
+
+
+@_NEEDS_TRITON
+def test_mamba_state_checksum_covers_the_transferred_states():
+    """A Mamba layer without component_specs checks its leading two states:
+    extra states and page padding do not change the checksum, while any
+    change inside the leading states does."""
+    cache, pages = _mamba_cache(content_bytes=148, page_bytes=160)
+    group = _group(_mamba_spec(), _mamba_name(2), manager_config=MambaManager.config())
+    worker = _worker(_config(group), {_mamba_name(2): cache})
+    [result] = _send(worker, MAMBA_BLOCKS).values()
+    expected = _mamba_reference({2 * MAX_KV_HEADS_PER_LAYER: pages}, 3)
+    assert result.values[0, 0] == expected
+
+    pages[3, MAMBA_COVERED_BYTES:] ^= 0xFF
+    assert _send(worker, MAMBA_BLOCKS)[0].values[0, 0] == expected
+    pages[3, MAMBA_COVERED_BYTES - 1] ^= 1
+    assert _send(worker, MAMBA_BLOCKS)[0].values[0, 0] != expected
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("tp_replicated", [False, True])
+def test_mamba_state_tp_shards_and_replicas(tp_replicated):
+    """Mamba state without component_specs is tracked per replica when
+    tp_replicated is True and summed across TP shards when False."""
+    spec = _mamba_spec(tp_replicated=tp_replicated)
+    caches = [_mamba_cache(148, 160, seed=rank) for rank in range(2)]
+    group = _group(spec, _mamba_name(2), manager_config=MambaManager.config())
+    workers = [
+        _worker(
+            _config(group),
+            {_mamba_name(2): caches[rank][0]},
+            tp_rank=rank,
+            tp_size=2,
+        )
+        for rank in range(2)
+    ]
+    first = 2 * MAX_KV_HEADS_PER_LAYER
+    if tp_replicated:
+        expected = _mamba_reference({first: caches[0][1]}, 3)
+        sent = [_send(worker, MAMBA_BLOCKS) for worker in workers]
+        assert sent[0][0].values[0, 0] == expected
+        assert sent[1] == {}
+        for rank, worker in enumerate(workers):
+            [received] = _recv(worker, MAMBA_BLOCKS).values()
+            assert received.replica_keys == [(2, rank)]
+            assert received.values[0, 0] == _mamba_reference(
+                {first: caches[rank][1]}, 3
+            )
+    else:
+        expected = _mamba_reference({first: caches[0][1], first + 1: caches[1][1]}, 3)
+        with np.errstate(over="ignore"):
+            total = sum(
+                _send(worker, MAMBA_BLOCKS)[0].values[0, 0] for worker in workers
+            )
+        assert total == expected
+
+
+@_NEEDS_TRITON
+def test_mamba_fingerprint_follows_state_shapes_not_block_size():
+    """Mamba group fingerprints depend on the transferred states and not on
+    block_size or trailing extra states."""
+
+    def fingerprint(spec: MambaSpec) -> int:
+        cache = _mamba_cache(148, 160)[0]
+        group = _group(spec, _mamba_name(2), manager_config=MambaManager.config())
+        worker = _worker(_config(group), {_mamba_name(2): cache})
+        return _send_record(worker, MAMBA_BLOCKS).fingerprints[0]
+
+    base = fingerprint(_mamba_spec())
+    assert (
+        fingerprint(
+            MambaSpec(block_size=4096, shapes=MAMBA_SHAPES, dtypes=MAMBA_DTYPES)
+        )
+        == base
+    )
+    assert fingerprint(_mamba_spec(shapes=((4, 8), (2, 8), (6,)))) == base
+    assert fingerprint(_mamba_spec(shapes=((2, 16), (2, 8), (5,)))) != base
+
+
+def _pack_mamba2_rank(
+    conv_x: torch.Tensor,
+    conv_b: torch.Tensor,
+    conv_c: torch.Tensor,
+    temporal: torch.Tensor,
+    tp_rank: int,
+    tp_size: int,
+    dim_first: bool,
+    bc_max_tp_shards: int | None,
+) -> tuple[MambaSpec, torch.Tensor]:
+    """Pack one TP rank's Mamba2 conv [x, B, C] (bf16) and temporal (fp32)
+    page tensor and matching component_specs MambaSpec."""
+    x_local = conv_x.chunk(tp_size, dim=1)[tp_rank]
+    bc_shards = tp_size if bc_max_tp_shards is None else min(tp_size, bc_max_tp_shards)
+    bc_replicas = tp_size // bc_shards
+    bc_shard = tp_rank // bc_replicas
+    b_local = conv_b.chunk(bc_shards, dim=1)[bc_shard]
+    c_local = conv_c.chunk(bc_shards, dim=1)[bc_shard]
+    temporal_local = temporal.chunk(tp_size, dim=1)[tp_rank]
+    conv_local = torch.cat([x_local, b_local, c_local], dim=1)
+    if not dim_first:
+        conv_local = conv_local.transpose(1, 2).contiguous()
+    else:
+        conv_local = conv_local.contiguous()
+    temporal_local = temporal_local.contiguous()
+
+    conv_bytes = conv_local.view(torch.uint8).reshape(NUM_BLOCKS, -1)
+    temp_bytes = temporal_local.view(torch.uint8).reshape(NUM_BLOCKS, -1)
+    page = torch.cat([conv_bytes, temp_bytes], dim=1).to(DEVICE)
+    cache = page.view(torch.int8)[:, None, None, :]
+    base_spec = MambaSpec(
+        block_size=10000,
+        shapes=(tuple(conv_local.shape[1:]), tuple(temporal_local.shape[1:])),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    spec = create_conv_temporal_state_spec(
+        base_spec,
+        {"x": x_local.shape[1], "B": b_local.shape[1], "C": c_local.shape[1]},
+        dim_first=dim_first,
+        conv_part_max_tp_shards={"B": bc_max_tp_shards, "C": bc_max_tp_shards},
+    )
+    return spec, cache
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("bc_max_tp_shards", [None, 1, 2])
+@pytest.mark.parametrize("dim_first", [True, False])
+def test_mamba_component_splits_match_across_tp_and_conv_layout(
+    dim_first, bc_max_tp_shards
+):
+    """Mamba layers with declared component_specs produce the same checksum
+    and fingerprint across TP=1, TP=2, and TP=4 and across DS/SD conv layouts,
+    including full and partial Mamba2 B/C group replication."""
+    gen = torch.Generator().manual_seed(11)
+    conv_x = torch.randint(
+        0, 1 << 15, (NUM_BLOCKS, 8, 3), generator=gen, dtype=torch.int16
+    ).view(torch.bfloat16)
+    conv_b = torch.randint(
+        0, 1 << 15, (NUM_BLOCKS, 4, 3), generator=gen, dtype=torch.int16
+    ).view(torch.bfloat16)
+    conv_c = torch.randint(
+        0, 1 << 15, (NUM_BLOCKS, 4, 3), generator=gen, dtype=torch.int16
+    ).view(torch.bfloat16)
+    temporal = torch.randint(
+        0, 1 << 30, (NUM_BLOCKS, 4, 2, 4), generator=gen, dtype=torch.int32
+    ).view(torch.float32)
+
+    ref_spec, ref_cache = _pack_mamba2_rank(
+        conv_x, conv_b, conv_c, temporal, 0, 1, dim_first=True, bc_max_tp_shards=None
+    )
+    ref_group = _group(ref_spec, _mamba_name(2), manager_config=MambaManager.config())
+    ref_worker = _worker(_config(ref_group), {_mamba_name(2): ref_cache})
+    ref_record = _send_record(ref_worker, MAMBA_BLOCKS)
+    expected = ref_record.checksums["req"][0].values[0, 0]
+    expected_fp = ref_record.fingerprints[0]
+
+    for tp_size in (1, 2, 4):
+        workers = []
+        for rank in range(tp_size):
+            spec, cache = _pack_mamba2_rank(
+                conv_x,
+                conv_b,
+                conv_c,
+                temporal,
+                rank,
+                tp_size,
+                dim_first=dim_first,
+                bc_max_tp_shards=bc_max_tp_shards,
+            )
+            group = _group(spec, _mamba_name(2), manager_config=MambaManager.config())
+            workers.append(
+                _worker(
+                    _config(group),
+                    {_mamba_name(2): cache},
+                    tp_rank=rank,
+                    tp_size=tp_size,
+                )
+            )
+        with np.errstate(over="ignore"):
+            sent = sum(
+                group.values.sum(axis=1, dtype=np.uint64)
+                for worker in workers
+                for group in _send(worker, MAMBA_BLOCKS).values()
+            )
+        assert sent[0] == expected
+        assert _send_record(workers[0], MAMBA_BLOCKS).fingerprints[0] == expected_fp
+
+        received = [_recv(worker, MAMBA_BLOCKS)[0] for worker in workers]
+        checks = _sum_replicas(received, 1)
+        expected_replicas = (
+            1 if bc_max_tp_shards is None else max(1, tp_size // bc_max_tp_shards)
+        )
+        assert len(checks) == expected_replicas
+        for check in checks:
+            assert check[0] == expected
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("bad_max_tp_shards", [0, 3])
+def test_mamba_component_invalid_max_tp_shards_skipped(bad_max_tp_shards):
+    """Skip a Mamba group when a component declares an invalid max_tp_shards."""
+    base_spec = MambaSpec(
+        block_size=10000,
+        shapes=((4, 3), (1, 2, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
+    spec = create_conv_temporal_state_spec(
+        base_spec,
+        {"x": 2, "B": 1, "C": 1},
+        dim_first=True,
+        conv_part_max_tp_shards={"B": bad_max_tp_shards, "C": bad_max_tp_shards},
+    )
+    cache = torch.zeros(
+        (NUM_BLOCKS, 1, 1, spec.state_content_size_bytes),
+        dtype=torch.int8,
+        device=DEVICE,
+    )
+    group = _group(spec, _mamba_name(2), manager_config=MambaManager.config())
+    worker = _worker(_config(group), {_mamba_name(2): cache}, tp_rank=0, tp_size=4)
+    assert worker._skipped_groups == frozenset({0})
+
+
+@_NEEDS_TRITON
+def test_mamba_single_state_components_match_across_tp():
+    """Single-state LinearAttention and ShortConv component_specs match across
+    TP=1 and TP=2."""
+    gen = torch.Generator().manual_seed(17)
+    linear = torch.randint(
+        0, 1 << 30, (NUM_BLOCKS, 4, 2, 2), generator=gen, dtype=torch.int32
+    ).view(torch.float32)
+    short_conv = torch.randint(
+        0, 1 << 15, (NUM_BLOCKS, 4, 3), generator=gen, dtype=torch.int16
+    ).view(torch.bfloat16)
+
+    def make_linear(rank: int, tp_size: int) -> KVChecksumWorker:
+        local = linear.chunk(tp_size, dim=1)[rank].contiguous()
+        spec = MambaSpec(
+            block_size=10000,
+            shapes=(tuple(local.shape[1:]),),
+            dtypes=(torch.float32,),
+            component_specs=(
+                (
+                    "temporal",
+                    ComponentSpec(
+                        block_size=10000,
+                        num_heads=local.shape[1],
+                        state_content_bytes=local.shape[2] * local.shape[3] * 4,
+                    ),
+                ),
+            ),
+        )
+        cache = local.view(torch.uint8).reshape(NUM_BLOCKS, 1, 1, -1).view(torch.int8)
+        group = _group(spec, _mamba_name(1), manager_config=MambaManager.config())
+        return _worker(
+            _config(group),
+            {_mamba_name(1): cache.to(DEVICE)},
+            tp_rank=rank,
+            tp_size=tp_size,
+        )
+
+    def make_short_conv(rank: int, tp_size: int, dim_first: bool) -> KVChecksumWorker:
+        local = short_conv.chunk(tp_size, dim=1)[rank]
+        shaped = local.contiguous() if dim_first else local.transpose(1, 2).contiguous()
+        spec = MambaSpec(
+            block_size=10000,
+            shapes=(tuple(shaped.shape[1:]),),
+            dtypes=(torch.bfloat16,),
+            component_specs=(
+                (
+                    "conv",
+                    ConvComponentSpec(
+                        block_size=10000,
+                        parts=(("conv", local.shape[1]),),
+                        state_len=local.shape[2],
+                        element_bytes=2,
+                        dim_first=dim_first,
+                    ),
+                ),
+            ),
+        )
+        cache = shaped.view(torch.uint8).reshape(NUM_BLOCKS, 1, 1, -1).view(torch.int8)
+        group = _group(spec, _mamba_name(4), manager_config=MambaManager.config())
+        return _worker(
+            _config(group),
+            {_mamba_name(4): cache.to(DEVICE)},
+            tp_rank=rank,
+            tp_size=tp_size,
+        )
+
+    lin_tp1 = _send(make_linear(0, 1), MAMBA_BLOCKS)[0].values[0, 0]
+    with np.errstate(over="ignore"):
+        lin_tp2 = sum(
+            _send(make_linear(r, 2), MAMBA_BLOCKS)[0].values[0, 0] for r in range(2)
+        )
+    assert lin_tp1 == lin_tp2
+
+    sc_tp1 = _send(make_short_conv(0, 1, dim_first=True), MAMBA_BLOCKS)[0].values[0, 0]
+    with np.errstate(over="ignore"):
+        sc_tp2 = sum(
+            _send(make_short_conv(r, 2, dim_first=False), MAMBA_BLOCKS)[0].values[0, 0]
+            for r in range(2)
+        )
+    assert sc_tp1 == sc_tp2
