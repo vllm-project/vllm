@@ -432,9 +432,9 @@ _layer_target_spec: ContextVar[QuantSpec | None] = ContextVar(
 def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
     """Apply a layer's `targets` spec to `user_activation_override`.
 
-    Also carries "this layer stays unquantized" as `QuantSpec(activation=None)`,
-    which the unquantized methods read as an explicit request for no activation
-    quantization.
+    An empty `QuantSpec()` also carries "this layer is not subject to the online
+    configuration": no field is set, so no activation is requested, and a key the
+    layer's checkpoint declares is kept as is.
     """
     token = _layer_target_spec.set(spec)
     try:

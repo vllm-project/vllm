@@ -59,7 +59,10 @@ from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
-from vllm.model_executor.layers.fused_moe.oracle.base import RequantizationSourceExperts
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    RequantizationSourceExperts,
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
@@ -68,6 +71,9 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     _backend_activation_key,
+)
+from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+    select_unquantized_moe_backend,
 )
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -939,6 +945,38 @@ def test_online_ignore_keeps_checkpoint_quantization_linear(
     )
 
     assert isinstance(layer.quant_method, ModelOptLinearMethod)
+
+
+@pytest.mark.parametrize("checkpoint_key", [kMxfp8Dynamic, None])
+@pytest.mark.usefixtures("default_vllm_config")
+def test_online_ignore_does_not_override_the_checkpoint_activation(
+    default_vllm_config, checkpoint_key
+):
+    """`ignore` stops the online configuration from applying: it neither strips the
+    activation quantization a checkpoint declares nor requests one of a layer that
+    has none."""
+    prefix = "model.layers.0.mlp.experts"
+    args = quant_config_args(
+        moe={"weight": "mxfp8", "activation": "mxfp8"}, ignore=[prefix]
+    )
+    default_vllm_config.model_config = SimpleNamespace(quantization_config=args)
+    resolved = []
+
+    def get_quant_method(layer, layer_prefix):
+        # What a checkpoint MoE method does with the key it declares.
+        resolved.append(resolve_moe_activation_key(checkpoint_key))
+        if checkpoint_key is None:
+            # This raises when an activation is requested of a layer that has none.
+            select_unquantized_moe_backend(_TestRoutedExperts().moe_config)
+        return None
+
+    quant_config = SimpleNamespace(
+        packed_modules_mapping={},
+        online_quantization_config=OnlineQuantizationConfig(args),
+        get_quant_method=get_quant_method,
+    )
+    resolve_quant_method(quant_config, object.__new__(RoutedExperts), prefix)
+    assert resolved == [checkpoint_key]
 
 
 @pytest.mark.skip_global_cleanup

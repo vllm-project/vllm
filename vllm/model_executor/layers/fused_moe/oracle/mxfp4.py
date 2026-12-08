@@ -7,9 +7,6 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.config import (
-    get_current_vllm_config_or_none,
-)
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_CUTEDSL,
     FLASHINFER_MOE_EP_DEEP_GEMM,
@@ -2326,10 +2323,9 @@ def make_mxfp4_moe_quant_config(
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         ):
-            # Weight post-processing and lazy init may run without a current
-            # vLLM config, so there is no user override to apply.
-            if get_current_vllm_config_or_none() is not None:
-                activation_key = resolve_moe_activation_key(activation_key)
+            # TODO: currently make_mxfp4_moe_quant_config does not
+            # run under `layer_target_spec_scope`.
+            activation_key = resolve_moe_activation_key(activation_key)
             quant_config.deferred_activation_key = _aiter_deferred_activation_key(
                 mxfp4_backend, moe_config, activation_key
             )

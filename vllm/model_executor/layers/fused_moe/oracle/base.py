@@ -351,11 +351,12 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         # TODO: derive this from the class that is actually selected. A backend
         # may map to several expert classes (fused/unfused, monolithic/modular
         # variants), and this assumes they all run the same activation.
-        assert len(executed) == 1, (
-            f"{self.name} backend '{backend.value}' maps to kernel classes that "
-            f"run different activations: {executed}; override "
-            "`backend_activation_key` for it"
-        )
+        if len(executed) != 1:
+            raise ValueError(
+                f"{self.name} backend '{backend.value}' maps to kernel classes "
+                f"that run different activations: {executed}; override "
+                "`backend_activation_key` for it"
+            )
         return executed.pop()
 
     def filter_by_activation(

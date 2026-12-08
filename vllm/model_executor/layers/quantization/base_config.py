@@ -359,15 +359,10 @@ def resolve_quant_method(
     if online_target is not None:
         current_platform.verify_quantization("online")
 
-    # An ignored layer stays unquantized, so it must not inherit
-    # `quantization_config.moe.activation`: the checkpoint method it falls back
-    # to, unquantized MoE above all, rejects an activation request. `QuantSpec`
-    # with an explicit `activation=None` is how a layer asks for no activation
-    # quantization, which the unquantized oracle reads as such.
+    # An ignored layer keeps its checkpoint's quantization: an empty `QuantSpec`
+    # reports no activation request instead of an explicit `activation: null`.
     scope_spec = (
-        QuantSpec(activation=None)
-        if ignored
-        else (target_spec if online_target is None else None)
+        QuantSpec() if ignored else (target_spec if online_target is None else None)
     )
     # With an online target, the checkpoint method is never used for compute: it
     # is either a dequantization source or discarded in favour of the online
