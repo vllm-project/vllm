@@ -6,6 +6,7 @@ import weakref
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from itertools import islice
+from typing import Any
 
 import regex as re
 import torch
@@ -40,6 +41,7 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     mxfp4_w4a16_extra_kwargs,
     rocm_aiter_fused_experts,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
@@ -147,6 +149,10 @@ def takes_rocm_mxfp8_input(linear: nn.Module) -> bool:
 
 
 class DeepseekV4MLP(nn.Module):
+    # DeepSeek-V4.1 amd_kernels route `shared_expert` (akr_moe), set at load;
+    # it only serves the `mhc_ffn` epilogue, never `forward`.
+    akr: Any = None
+
     def __init__(
         self,
         hidden_size: int,
@@ -565,9 +571,12 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
         ):
             raise RuntimeError("Heterogeneous shared weights were not prepared.")
 
+        quant_method = self.quant_method
+        assert isinstance(quant_method, DeepseekV4HeterogeneousMxfp4MoEMethod)
+        use_mxfp8 = quant_method.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
         if _use_heterogeneous_fhmoe(x.shape[0]):
             self._ensure_moe_quant_config_init()
-            quant_config = self.quant_method.moe_quant_config
+            quant_config = quant_method.moe_quant_config
             if quant_config is None:
                 raise RuntimeError("The routed MXFP4 config is unavailable.")
             return rocm_aiter_fused_experts(
@@ -588,7 +597,9 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
                 shared_w1_scale=self.shared_w1_scale,
                 shared_w2_scale=self.shared_w2_scale,
                 shared_expert_id=self.shared_expert_id,
-                **mxfp4_w4a16_extra_kwargs(quant_config, self.moe_config),
+                **mxfp4_w4a16_extra_kwargs(
+                    quant_config, self.moe_config, use_mxfp8=use_mxfp8
+                ),
             )
 
         shared_expert = self._shared_expert_ref()
@@ -612,7 +623,9 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
             quant_type=derive_aiter_quant_type(self._routed_quant_config),
             output_dtype=x.dtype,
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
-            **mxfp4_w4a16_extra_kwargs(self._routed_quant_config, self.moe_config),
+            **mxfp4_w4a16_extra_kwargs(
+                self._routed_quant_config, self.moe_config, use_mxfp8=use_mxfp8
+            ),
         )
         return routed + shared_out
 
@@ -666,6 +679,12 @@ class DeepseekV4MoE(nn.Module):
     experts_intermediate_pad: int | None = None
     # Whether the model registers this layer's MegaMoE experts with EPLB.
     supports_eplb: bool = False
+    # DeepSeek-V4.1 amd_kernels routes `router` / `draft_router` (akr_moe):
+    # the `moe.prepare_router_topk` handle, set at load.
+    akr_router: Any = None
+    # Set at load while any of those MoE routes is on: the shared expert runs
+    # after the routed experts on the same stream.
+    akr_serial_shared: bool = False
 
     def __init__(
         self,
@@ -882,7 +901,10 @@ class DeepseekV4MoE(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         if self.gate.tid2eid is not None and input_ids is None:
             raise ValueError("DeepSeek V4 hash MoE routing requires input_ids.")
@@ -891,7 +913,9 @@ class DeepseekV4MoE(nn.Module):
 
         org_shape = hidden_states.shape
         if self.use_mega_moe:
-            return self._forward_mega_moe(hidden_states, input_ids).view(org_shape)
+            return self._forward_mega_moe(hidden_states, input_ids, x_quant).view(
+                org_shape
+            )
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             router_logits=hidden_states,
@@ -901,22 +925,28 @@ class DeepseekV4MoE(nn.Module):
         return final_hidden_states.view(org_shape)
 
     def _forward_mega_moe(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         shared_experts = self.shared_experts
         if shared_experts is None:
-            return self._forward_mega_moe_routed(hidden_states, input_ids)
+            return self._forward_mega_moe_routed(hidden_states, input_ids, x_quant)
         events = self.shared_experts_events
         if (
             events is None
             or hidden_states.shape[0] > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            or self.akr_serial_shared
         ):
             return self._forward_mega_moe_routed(
-                hidden_states, input_ids
+                hidden_states, input_ids, x_quant
             ) + shared_experts(hidden_states)
         # The unfused shared expert overlaps router + MegaMoE in small steps.
         routed, shared = maybe_execute_in_parallel(
-            fn0=lambda: self._forward_mega_moe_routed(hidden_states, input_ids),
+            fn0=lambda: self._forward_mega_moe_routed(
+                hidden_states, input_ids, x_quant
+            ),
             fn1=lambda: shared_experts(hidden_states),
             event0=events[0],
             event1=events[1],
@@ -925,23 +955,36 @@ class DeepseekV4MoE(nn.Module):
         return routed + shared
 
     def _forward_mega_moe_routed(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
-        router_logits, _ = self.gate(hidden_states)
-        topk_weights, topk_ids = fused_topk_bias(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            scoring_func=self.scoring_func,
-            e_score_correction_bias=self.gate.e_score_correction_bias,
-            topk=self.n_activated_experts,
-            renormalize=self.renormalize,
-            input_tokens=input_ids,
-            hash_indices_table=self.gate.tid2eid,
-            routed_scaling_factor=self.routed_scaling_factor,
-            bias_vl=self.gate.bias_vl,
-            image_sentinel_lo=self.image_sentinel_lo,
-        )
-        return self.experts(hidden_states, topk_weights, topk_ids)
+        topk = None
+        if self.akr_router is not None:
+            from vllm.models.deepseek_v41.amd import akr_moe
+
+            # amd_kernels route `router` / `draft_router` (moe.router_topk)
+            topk = akr_moe.router_topk(self, hidden_states)
+        if topk is None:
+            router_logits, _ = self.gate(hidden_states)
+            topk = fused_topk_bias(
+                hidden_states=hidden_states,
+                gating_output=router_logits,
+                scoring_func=self.scoring_func,
+                e_score_correction_bias=self.gate.e_score_correction_bias,
+                topk=self.n_activated_experts,
+                renormalize=self.renormalize,
+                input_tokens=input_ids,
+                hash_indices_table=self.gate.tid2eid,
+                routed_scaling_factor=self.routed_scaling_factor,
+                bias_vl=self.gate.bias_vl,
+                image_sentinel_lo=self.image_sentinel_lo,
+            )
+        topk_weights, topk_ids = topk
+        if x_quant is None:
+            return self.experts(hidden_states, topk_weights, topk_ids)
+        return self.experts(hidden_states, topk_weights, topk_ids, x_quant)
 
 
 # Hidden sizes supported by AITER mhc_pre_big_fuse_rmsnorm.
