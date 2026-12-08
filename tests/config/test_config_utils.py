@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 import pytest
+from pydantic import ValidationError
 
 from vllm.config import (
     CacheConfig,
@@ -369,6 +370,27 @@ def test_expert_lora_slot_rank_affects_compile_factors():
 def test_expert_lora_slot_rank_must_fit_global_rank(rank):
     with pytest.raises(ValueError, match="max_expert_lora_rank"):
         LoRAConfig(max_lora_rank=16, max_expert_lora_rank=rank)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("kv_cache_memory_bytes", [0, -1])
+def test_cache_config_rejects_non_positive_kv_cache_memory_bytes(
+    kv_cache_memory_bytes,
+):
+    with pytest.raises(ValidationError, match="kv_cache_memory_bytes") as exc_info:
+        CacheConfig(kv_cache_memory_bytes=kv_cache_memory_bytes)
+    message = str(exc_info.value)
+    assert str(kv_cache_memory_bytes) in message
+    assert "> 0" in message
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1, 128 * 1024 * 1024])
+def test_cache_config_accepts_none_or_positive_kv_cache_memory_bytes(
+    kv_cache_memory_bytes,
+):
+    config = CacheConfig(kv_cache_memory_bytes=kv_cache_memory_bytes)
+    assert config.kv_cache_memory_bytes == kv_cache_memory_bytes
 
 
 def test_cache_config_hash_ignores_kv_cache_sizing_knobs():

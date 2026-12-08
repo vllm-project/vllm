@@ -387,7 +387,8 @@ class CacheConfig:
     the kv cache memory size. kv_cache_memory_bytes allows more fine-grain
     control of how much memory gets used when compared with using
     gpu_memory_utilization. Note that kv_cache_memory_bytes
-    (when not-None) ignores gpu_memory_utilization"""
+    (when not-None) ignores gpu_memory_utilization. An explicit value must
+    be a positive integer; pass None for automatic sizing."""
 
     enable_extensible_kv_cache: bool = Field(default=None)  # type: ignore[assignment]
     """Reserve the KV cache address range with device virtual memory and commit
@@ -498,6 +499,18 @@ class CacheConfig:
         if self.enable_extensible_kv_cache:
             return 1.0
         return self.DEFAULT_GPU_MEMORY_UTILIZATION
+
+    @field_validator("kv_cache_memory_bytes")
+    @classmethod
+    def _validate_kv_cache_memory_bytes(
+        cls, kv_cache_memory_bytes: int | None
+    ) -> int | None:
+        if kv_cache_memory_bytes is not None and kv_cache_memory_bytes <= 0:
+            raise ValueError(
+                f"kv_cache_memory_bytes must be None or > 0, "
+                f"got {kv_cache_memory_bytes}."
+            )
+        return kv_cache_memory_bytes
 
     @field_validator("cache_dtype", mode="after")
     @classmethod
