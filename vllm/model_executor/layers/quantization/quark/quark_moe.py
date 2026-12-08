@@ -1640,9 +1640,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         )
 
         if self.ocp_mx_scheme in ("w_mxfp4", "w_mxfp4_a_mxfp4", "w_mxfp4_a_fp8"):
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=activation_quant_key
-            )
+            self.mxfp4_backend, self.experts_cls = self._select_mxfp4_backend()
 
         # If no native backend available, use emulation.
         if self.mxfp4_backend is Mxfp4MoeBackend.NONE:
@@ -1654,6 +1652,13 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
 
         logger.info_once(
             f"Using {self.mxfp4_backend.value} backend for {self.ocp_mx_scheme}"
+        )
+
+    def _select_mxfp4_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        return select_mxfp4_moe_backend(
+            self.moe, activation_key=self.activation_quant_key
         )
 
     def maybe_roundup_sizes(

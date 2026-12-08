@@ -322,10 +322,14 @@ def test_muse_mxfp4_method_requires_w4a4_aiter(monkeypatch) -> None:
         self.weight_quant_key = weight_quant_key
         self.activation_quant_key = activation_quant_key
         self.ocp_mx_scheme = state["scheme"]
-        self.mxfp4_backend = state["backend"]
-        self.experts_cls = None
+        self.mxfp4_backend, self.experts_cls = self._select_mxfp4_backend()
 
     monkeypatch.setattr(QuarkOCP_MX_MoEMethod, "__init__", _fake_quark_init)
+    monkeypatch.setattr(
+        QuarkOCP_MX_MoEMethod,
+        "_select_mxfp4_backend",
+        lambda self: (state["backend"], None),
+    )
     config = _moe_config(parallel_config=_parallel_config(tp_size=8))
     method = MuseSparkQuarkOCPMXFusedMoE(config, kMxfp4Static, kMxfp4Dynamic)
     assert method.experts_cls is MuseSparkAiterMxfp4Experts

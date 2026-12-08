@@ -1005,21 +1005,7 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
         activation_quant_key: QuantKey | None,
     ) -> None:
         validate_mxfp4_deployment(moe)
-        w4a16_requested = _use_w4a16_mxfp4_experts() and moe.moe_backend in (
-            "auto",
-            "aiter",
-            "aiter_triton_mxfp4_bf16",
-        )
-        # QuarkOCP_MX_MoEMethod's oracle checks AiterW4A16ExpertsMonolithic,
-        # which rejects Muse Spark's MiniMax2 routing on explicit aiter
-        # backends even though MuseSparkAiterW4A16Experts is modular.
-        super_moe = (
-            replace(moe, moe_backend="auto")
-            if w4a16_requested and moe.moe_backend != "auto"
-            else moe
-        )
-        super().__init__(super_moe, weight_quant_key, activation_quant_key)
-        self.moe = moe
+        super().__init__(moe, weight_quant_key, activation_quant_key)
         if self.ocp_mx_scheme != "w_mxfp4_a_mxfp4":
             raise NotImplementedError(
                 "Muse Spark MXFP4 on ROCm requires Quark OCP W4A4 with "
@@ -1029,38 +1015,43 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
             self.experts_cls = MuseSparkAiterMxfp4Experts
         elif self.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4:
             self.experts_cls = MuseSparkAiterW4A4Experts
-        elif w4a16_requested:
-            user_override, has_override = user_activation_override(
-                "moe", get_current_vllm_config_or_none()
-            )
-            requested_activation_key = (
-                user_override if has_override else activation_quant_key
-            )
-            supported, reason = MuseSparkAiterW4A16Experts.is_supported_config(
-                MuseSparkAiterW4A16Experts,
-                moe,
-                kMxfp4Static,
-                requested_activation_key,
-                moe.activation_format,
-            )
-            if not supported:
-                raise NotImplementedError(
-                    "Muse Spark W4A16 MXFP4 experts on gfx942 do not support this "
-                    f"deployment ({reason})."
-                )
-            logger.info_once(
-                "Muse Spark MXFP4 on gfx942: using AITER Triton W4A16 experts "
-                "(replacing %s).",
-                self.mxfp4_backend.value,
-            )
-            self.mxfp4_backend = Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
-            self.experts_cls = MuseSparkAiterW4A16Experts
-        else:
+        elif self.experts_cls is not MuseSparkAiterW4A16Experts:
             raise NotImplementedError(
                 "Muse Spark MXFP4 on ROCm requires AITER_MXFP4_MXFP4 (gfx950), "
                 "AITER_TRITON_MXFP4_MXFP4 (gfx1250), or AITER Triton W4A16 "
                 f"(gfx942); got {self.mxfp4_backend.value}."
             )
+
+    def _select_mxfp4_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        # The generic oracle checks AiterW4A16ExpertsMonolithic, which rejects
+        # Muse Spark's MiniMax2 routing; the route-preserving experts are modular.
+        if not _use_w4a16_mxfp4_experts() or self.moe.moe_backend not in (
+            "auto",
+            "aiter",
+            "aiter_triton_mxfp4_bf16",
+        ):
+            return super()._select_mxfp4_backend()
+        user_override, has_override = user_activation_override(
+            "moe", get_current_vllm_config_or_none()
+        )
+        supported, reason = MuseSparkAiterW4A16Experts.is_supported_config(
+            MuseSparkAiterW4A16Experts,
+            self.moe,
+            kMxfp4Static,
+            user_override if has_override else self.activation_quant_key,
+            self.moe.activation_format,
+        )
+        if not supported:
+            raise NotImplementedError(
+                "Muse Spark W4A16 MXFP4 experts on gfx942 do not support this "
+                f"deployment ({reason})."
+            )
+        logger.info_once(
+            "Muse Spark MXFP4 on gfx942: using AITER Triton W4A16 experts."
+        )
+        return Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16, MuseSparkAiterW4A16Experts
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
