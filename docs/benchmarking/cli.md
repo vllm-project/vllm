@@ -108,7 +108,7 @@ th {
 | HuggingFace-VisionArena | ✅ | ✅ | `lmarena-ai/VisionArena-Chat` |
 | HuggingFace-MMVU | ✅ | ✅ | `yale-nlp/MMVU` |
 | HuggingFace-InstructCoder | ✅ | ✅ | `likaixin/InstructCoder` |
-| HuggingFace-AIMO | ✅ | ✅ | `AI-MO/aimo-validation-aime`, `AI-MO/NuminaMath-1.5`, `AI-MO/NuminaMath-CoT` |
+| HuggingFace-AIMO | ✅ | ✅ | `project-numina/aimo-validation-aime`, `project-numina/NuminaMath-1.5`, `project-numina/NuminaMath-CoT` |
 | HuggingFace-Other | ✅ | ✅ | `lmms-lab/LLaVA-OneVision-Data`, `Aeala/ShareGPT_Vicuna_unfiltered` |
 | HuggingFace-MTBench | ✅ | ✅ | `philschmid/mt-bench` |
 | HuggingFace-HumanEval | ✅ | ✅ | `openai/openai_humaneval` |
@@ -662,13 +662,13 @@ vllm bench serve \
   --num-prompts 10
 ```
 
-`AI-MO/aimo-validation-aime`:
+`project-numina/aimo-validation-aime`:
 
 ``` bash
 vllm bench serve \
     --model Qwen/QwQ-32B \
     --dataset-name hf \
-    --dataset-path AI-MO/aimo-validation-aime \
+    --dataset-path project-numina/aimo-validation-aime \
     --num-prompts 10 \
     --seed 42
 ```
@@ -992,14 +992,14 @@ vllm bench throughput \
   --num-prompts 10
 ```
 
-`AI-MO/aimo-validation-aime`:
+`project-numina/aimo-validation-aime`:
 
 ```bash
 vllm bench throughput \
   --model Qwen/QwQ-32B \
   --backend vllm \
   --dataset-name hf \
-  --dataset-path AI-MO/aimo-validation-aime \
+  --dataset-path project-numina/aimo-validation-aime \
   --hf-split train \
   --num-prompts 10
 ```
