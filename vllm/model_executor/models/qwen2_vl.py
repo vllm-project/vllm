@@ -1312,8 +1312,6 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         max_step_tokens = num_tokens(max_size, temporal_patch_size)
         min_step_tokens = num_tokens(ImageSize(unit, unit), temporal_patch_size)
 
-        if video_options and video_options.num_frames:
-            max_frames = min(max_frames, video_options.num_frames)
         if split_defaults:
             merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs({})
             image_size = self.get_image_size_with_most_features(
@@ -1331,8 +1329,8 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 _MAX_FRAMES_PER_VIDEO,
                 cdiv(image_tokens, max_step_tokens) * temporal_patch_size,
             )
-            if use_hints and video_options and video_options.num_frames:
-                max_frames = min(max_frames, video_options.num_frames)
+        if use_hints and video_options and video_options.num_frames:
+            max_frames = min(max_frames, video_options.num_frames)
 
         best = (max_size, max_size_frames)
         if admitted_tokens(*best) > video_tokens:

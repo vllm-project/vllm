@@ -560,7 +560,6 @@ def test_dummy_video_follows_size_hint_with_scoped_video_size(
     ("max_model_len", "mm_processor_kwargs", "video_options"),
     [
         (40000, None, {"count": 1, "width": 3584, "height": 3584}),
-        (40000, None, {"count": 1, "num_frames": 4}),
         (5000, {"min_pixels": 4096 * 28 * 28, "max_pixels": 4096 * 28 * 28}, 1),
     ],
 )
@@ -991,6 +990,49 @@ def test_size_hints_keep_scoped_budget() -> None:
 
     assert len(video["prompt_token_ids"]) <= 1500
     assert _count_video_tokens(video) <= encoder_cache_size
+
+
+@pytest.mark.parametrize(
+    ("model_id", "max_model_len", "mm_processor_kwargs", "video_shape"),
+    [
+        (
+            "Qwen/Qwen2-VL-2B-Instruct",
+            1023,
+            {
+                "images_kwargs": {"max_pixels": 100352},
+                "videos_kwargs": {"max_pixels": 200704},
+            },
+            (14, 448, 224),
+        ),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", 40000, None, (8, 896, 672)),
+    ],
+)
+def test_frame_hint_keeps_video_budget(
+    model_id: str,
+    max_model_len: int,
+    mm_processor_kwargs: dict[str, object] | None,
+    video_shape: tuple[int, int, int],
+) -> None:
+    budgets = []
+    for video_options in (1, {"count": 1, "num_frames": 4}):
+        ctx = build_model_context(
+            model_id,
+            mm_processor_kwargs=mm_processor_kwargs,
+            model_config_kwargs={"max_model_len": max_model_len},
+            limit_mm_per_prompt={"image": 0, "video": video_options},
+        )
+        processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+        max_tokens = processor.info.get_mm_max_tokens_per_item(
+            seq_len=max_model_len, mm_counts={"video": 1}
+        )
+        assert max_tokens is not None
+        budgets.append(max_tokens["video"])
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
+    video = _process_video(processor, *video_shape)
+
+    assert budgets[1] == budgets[0]
+    assert _count_video_tokens(dummy) <= budgets[1]
+    assert _count_video_tokens(video) <= budgets[1]
 
 
 def test_dummy_video_frames_follow_larger_video_processor_limit(
