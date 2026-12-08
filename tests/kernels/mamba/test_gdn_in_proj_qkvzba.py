@@ -10,7 +10,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     GDN_AITER_IN_PROJ_DUAL_SPLITK_AVAILABLE,
     GDN_IN_PROJ_BA_SPLITS,
     MAX_FUSED_IN_PROJ_QKVZBA_TOKENS,
-    _in_proj_outputs,
+    gdn_in_proj_qkvzba,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -32,12 +32,9 @@ def test_in_proj_qkvzba_matches_dense_gemm(num_tokens: int) -> None:
         torch.randn(qkvz_size + ba_size, hidden, dtype=torch.bfloat16, device="cuda")
         * 0.05
     )
-    qkvzba, qkvz, ba, ba_partials = torch.ops.vllm.qwen_gdn_in_proj_qkvzba(
-        x, weight, ba_size
-    )
-    assert ba_partials.shape == (GDN_IN_PROJ_BA_SPLITS, num_tokens, ba_size)
-    qkvz, ba = _in_proj_outputs(qkvzba[:, :qkvz_size], ba_partials, qkvz, ba)
+    qkvz, ba = gdn_in_proj_qkvzba(x, weight, ba_size)
     if num_tokens <= MAX_FUSED_IN_PROJ_QKVZBA_TOKENS:
+        assert ba.shape == (GDN_IN_PROJ_BA_SPLITS, num_tokens, ba_size)
         ba = ba.sum(0)
     ref = (x.float() @ weight.float().t()).to(x.dtype)
     torch.testing.assert_close(

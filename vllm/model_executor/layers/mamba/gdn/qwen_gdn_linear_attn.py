@@ -1130,22 +1130,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def _project_qkvz_ba_rocm(
         self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """(qkvz, ba, unfused_qkvz, unfused_ba) for the ROCm core ops, which take
-        unfused_qkvz and unfused_ba in place of qkvz and ba above
-        MAX_FUSED_IN_PROJ_QKVZBA_TOKENS tokens; up to it ba holds split-K partials."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.fuse_in_proj_qkvzba:
             qkvz, _ = self.in_proj_qkvz(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
-            return qkvz, ba, None, None
-        ba_size = 2 * self.num_v_heads // self.tp_size
-        qkvzba, unfused_qkvz, unfused_ba, ba_partials = (
-            torch.ops.vllm.qwen_gdn_in_proj_qkvzba(
-                hidden_states, self.in_proj_qkvzba.weight, ba_size
-            )
+            return qkvz, ba
+        return gdn_in_proj_qkvzba(
+            hidden_states,
+            self.in_proj_qkvzba.weight,
+            2 * self.num_v_heads // self.tp_size,
         )
-        qkvz = qkvzba[:, : qkvzba.shape[-1] - ba_size]
-        return qkvz, ba_partials, unfused_qkvz, unfused_ba
 
     def create_conv_proj(self, prefix: str) -> ColumnParallelLinear:
         conv = ColumnParallelLinear(
@@ -1477,12 +1471,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not self.enable_fused_gdn_spec_decode
         ):
             num_tokens = hidden_states.size(0)
-            (
-                projected_states_qkvz,
-                projected_states_ba,
-                unfused_qkvz,
-                unfused_ba,
-            ) = self._project_qkvz_ba_rocm(hidden_states)
+            projected_states_qkvz, projected_states_ba = self._project_qkvz_ba_rocm(
+                hidden_states
+            )
             projected_states_qkvz = projected_states_qkvz.view(num_tokens, -1)
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -1495,8 +1486,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     projected_states_ba,
                     core_attn_out,
                     layer_name=_encode_layer_name(self.prefix),
-                    unfused_qkvz=unfused_qkvz,
-                    unfused_ba=unfused_ba,
                 )
                 output, _ = self.out_proj(core_attn_out.flatten(-2))
                 return output
@@ -3037,69 +3026,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
 
 
-def qwen_gdn_in_proj_qkvzba(
+def gdn_in_proj_qkvzba(
     x: torch.Tensor, weight: torch.Tensor, ba_size: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """[q, k, v, z, b, a] projection as (qkvzba, qkvz, ba, ba_partials). Up to
-    MAX_FUSED_IN_PROJ_QKVZBA_TOKENS tokens one dual split-K GEMM fills the qkvz
-    columns of qkvzba and ba_partials ([GDN_IN_PROJ_BA_SPLITS, T, ba_size] fp32);
-    above it two GEMMs fill qkvz and ba. The other two outputs are not written;
-    `_in_proj_outputs` picks the written pair."""
-    tokens, qkvz_size = x.size(0), weight.size(0) - ba_size
-    if tokens <= MAX_FUSED_IN_PROJ_QKVZBA_TOKENS:
-        qkvzba = x.new_empty(tokens, weight.size(0))
-        _, ba_partials = gdn_aiter_in_proj_dual_splitk(
-            x,
-            weight,
-            ba_size,
-            y=qkvzba,
-            skip_reduce2=True,
-            num_ksplit2=GDN_IN_PROJ_BA_SPLITS,
-        )
-        return (
-            qkvzba,
-            x.new_empty(tokens, qkvz_size),
-            x.new_empty(tokens, ba_size),
-            ba_partials,
-        )
-    return (
-        x.new_empty(tokens, weight.size(0)),
-        rocm_unquantized_gemm_impl(x, weight[:qkvz_size]),
-        rocm_unquantized_gemm_impl(x, weight[qkvz_size:]),
-        x.new_empty(GDN_IN_PROJ_BA_SPLITS, tokens, ba_size, dtype=torch.float32),
-    )
-
-
-def qwen_gdn_in_proj_qkvzba_fake(
-    x: torch.Tensor, weight: torch.Tensor, ba_size: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    tokens = x.size(0)
-    return (
-        x.new_empty(tokens, weight.size(0)),
-        x.new_empty(tokens, weight.size(0) - ba_size),
-        x.new_empty(tokens, ba_size),
-        x.new_empty(GDN_IN_PROJ_BA_SPLITS, tokens, ba_size, dtype=torch.float32),
-    )
-
-
-direct_register_custom_op(
-    op_name="qwen_gdn_in_proj_qkvzba",
-    op_func=qwen_gdn_in_proj_qkvzba,
-    fake_impl=qwen_gdn_in_proj_qkvzba_fake,
-)
-
-
-def _in_proj_outputs(
-    qkvz: torch.Tensor,
-    ba: torch.Tensor,
-    unfused_qkvz: torch.Tensor | None,
-    unfused_ba: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The written (qkvz, ba) of qwen_gdn_in_proj_qkvzba: the dual GEMM's qkvz and ba
-    partials up to MAX_FUSED_IN_PROJ_QKVZBA_TOKENS tokens, the two GEMMs' above it."""
-    if unfused_ba is not None and qkvz.size(0) > MAX_FUSED_IN_PROJ_QKVZBA_TOKENS:
-        return unfused_qkvz, unfused_ba
-    return qkvz, ba
+    """(qkvz, ba) from the merged [q, k, v, z, b, a] weight. Up to
+    MAX_FUSED_IN_PROJ_QKVZBA_TOKENS tokens one dual split-K GEMM writes both, with
+    ba as [GDN_IN_PROJ_BA_SPLITS, T, ba_size] fp32 partials; above it two GEMMs."""
+    qkvz_size = weight.size(0) - ba_size
+    if x.size(0) > MAX_FUSED_IN_PROJ_QKVZBA_TOKENS:
+        return (
+            rocm_unquantized_gemm_impl(x, weight[:qkvz_size]),
+            rocm_unquantized_gemm_impl(x, weight[qkvz_size:]),
+        )
+    qkvzba = x.new_empty(x.size(0), weight.size(0))
+    _, ba_partials = gdn_aiter_in_proj_dual_splitk(
+        x,
+        weight,
+        ba_size,
+        y=qkvzba,
+        skip_reduce2=True,
+        num_ksplit2=GDN_IN_PROJ_BA_SPLITS,
+    )
+    return qkvzba[:, :qkvz_size], ba_partials
 
 
 @eager_break_during_capture
@@ -3156,16 +3104,11 @@ def qwen_gdn_attention_core_fused_norm_rocm(
     ba: torch.Tensor,
     normed_out: torch.Tensor,
     layer_name: LayerNameType,
-    unfused_qkvz: torch.Tensor | None = None,
-    unfused_ba: torch.Tensor | None = None,
 ) -> None:
-    """conv1d + recurrence + gated RMSNorm into `normed_out` (mutated in-place).
-    `unfused_qkvz` and `unfused_ba` replace `qkvz` and `ba` when
-    qwen_gdn_in_proj_qkvzba computed them separately."""
+    """conv1d + recurrence + gated RMSNorm into `normed_out` (mutated in-place)."""
     layer_name = _resolve_layer_name(layer_name)
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
-    qkvz, ba = _in_proj_outputs(qkvz, ba, unfused_qkvz, unfused_ba)
     self._forward_core_rocm(qkvz=qkvz, ba=ba, z_out=None, core_attn_out=normed_out)
 
 
