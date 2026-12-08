@@ -33,9 +33,7 @@ MAX_TENSOR_DIMS = 3
 
 MESH_NDIMS = 2
 
-# Destination mesh convention. Keeping these roles named avoids scattering
-# positional axis assumptions through the worker-side planner.
-DESTINATION_REPLICA_AXIS = 0
+# Destination mesh axis that shards; axis 0 replicates.
 DESTINATION_SHARD_AXIS = 1
 
 # Conservative capacities accepted by the supported nccl_m2n algorithms. They
@@ -44,8 +42,8 @@ DESTINATION_SHARD_AXIS = 1
 MAX_SOURCE_SHARDS = 16
 MAX_DEST_SHARDS = 64
 
-# Increment when the JSON init payload changes incompatibly.
-M2N_WIRE_SCHEMA_VERSION = 2
+# Increment when the initialization protocol changes incompatibly.
+M2N_WIRE_SCHEMA_VERSION = 3
 
 SUPPORTED_DTYPES: frozenset[torch.dtype] = frozenset(
     dtype
@@ -142,7 +140,7 @@ def import_m2n() -> Any:
     return m2n
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class M2NMesh:
     """One side's rank topology — pure topology, no tensor placement.
 
@@ -185,7 +183,7 @@ Placements = tuple[int, int]
 REPLICATED: Placements | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class M2NLayout:
     """A tensor's mesh and placement on one side of a transfer."""
 
@@ -434,7 +432,7 @@ def m2n_param_meta(meta: ParamMeta, num_trainer_ranks: int) -> M2NParamMeta:
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class M2NWireParam:
     """JSON-safe source metadata for one parameter in the init handshake."""
 
@@ -626,6 +624,10 @@ def check_source_plan_agreement(
     return canonical
 
 
+class M2NAgreementRejected(RuntimeError):
+    """Every rank rejected the same agreement, so all ranks can release together."""
+
+
 def check_complete_plan_agreement(
     group: "StatelessProcessGroup",
     source_digest: str,
@@ -683,7 +685,7 @@ def check_complete_plan_agreement(
                     f"rank {rank}: complete-plan digest disagrees with rank 0"
                 )
     if errors:
-        raise RuntimeError(
+        raise M2NAgreementRejected(
             "nccl_m2n complete-plan preflight rejected before first reshard: "
             + "; ".join(errors)
         )
@@ -810,50 +812,92 @@ def to_placements(m2n: Any, placements: Placements) -> list[Any]:
     ]
 
 
-def publish_destination_placements(
-    comm: Any,
-    device: torch.device,
-    stream: torch.cuda.Stream,
-    first_worker_rank: int,
-    placements: "Sequence[Placements | None] | None",
-    num_parameters: int,
-) -> list[Placements | None]:
-    """Share the worker-side destination plan with every rank in the group.
-
-    The trainer must issue each reshard with the same destination the workers
-    use, but once destinations are per-parameter they depend on the inference
-    model, which only the workers can see. The first worker publishes them here,
-    over the shared NCCL communicator; trainer ranks pass `None` and receive
-    them, and the other workers pass their own so a disagreement is caught
-    rather than deadlocking later.
-
-    Only placements travel: the destination *mesh* is still derived from the
-    rank split, identically on both sides. The plan is published on the data
-    plane before any M2N reshard collective.
-    """
-    replicated_sentinel = REPLICATE - 1
-    encoded = torch.full(
-        (num_parameters, MESH_NDIMS),
-        replicated_sentinel,
-        dtype=torch.int8,
-        device=device,
-    )
-    if comm.rank == first_worker_rank:
-        if placements is None or len(placements) != num_parameters:
-            raise ValueError(
-                f"publishing rank needs {num_parameters} destination placements"
-            )
-        rows = [
-            [replicated_sentinel] * MESH_NDIMS if placement is REPLICATED else placement
-            for placement in placements
-        ]
-        if rows:
-            encoded.copy_(torch.tensor(rows, dtype=torch.int8, device=device))
-
-    comm.broadcast(encoded, encoded, root=first_worker_rank, stream=stream)
-    return [
-        REPLICATED
-        if all(code == replicated_sentinel for code in row)
-        else cast(Placements, tuple(row))
-        for row in encoded.tolist()
+def candidate_placements(meta: M2NParamMeta, mesh: M2NMesh) -> list[Placements | None]:
+    """Supported placements over the session's declared destination mesh."""
+    shards = mesh.dims[DESTINATION_SHARD_AXIS]
+    choices: list[Placements | None] = [
+        (REPLICATE, dim)
+        for dim, extent in enumerate(meta.shape)
+        if shards > 1 and extent % shards == 0
     ]
+    choices.append(REPLICATED)
+    accepted = []
+    for placement in choices:
+        try:
+            validate_transfer_plan([meta], mesh, [placement])
+        except ValueError:
+            continue
+        accepted.append(placement)
+    return accepted
+
+
+def agree_destination_placements(
+    group: "StatelessProcessGroup",
+    metas: Sequence[M2NParamMeta],
+    mesh: M2NMesh,
+    candidates: Sequence[Sequence[Placements | None]],
+    masks: Sequence[int] | None = None,
+    local_error: str | None = None,
+) -> list[Placements | None]:
+    """Gather every worker's accepted-placement masks and pick, per weight, the
+    first placement all workers accept."""
+    gathered = group.all_gather_obj(
+        {
+            "phase": "destination",
+            "mesh": mesh.dims,
+            "masks": masks,
+            "error": local_error,
+        }
+    )
+    errors = []
+    worker_masks = []
+    if len(gathered) != group.world_size:
+        errors.append("destination agreement has the wrong participant count")
+    for rank, item in enumerate(gathered):
+        if (
+            not isinstance(item, Mapping)
+            or set(item) != {"phase", "mesh", "masks", "error"}
+            or item["phase"] != "destination"
+        ):
+            errors.append(f"rank {rank}: invalid destination envelope")
+            continue
+        if item["error"] is not None:
+            errors.append(f"rank {rank}: {item['error']}")
+            continue
+        if item["mesh"] != mesh.dims:
+            errors.append(f"rank {rank}: destination mesh disagrees")
+        bits = item["masks"]
+        if rank < mesh.start_rank:
+            if bits is not None:
+                errors.append(f"rank {rank}: trainer supplied destination masks")
+        elif (
+            not isinstance(bits, (list, tuple))
+            or len(bits) != len(metas)
+            or any(
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or not 0 <= value < (1 << len(options))
+                for value, options in zip(bits, candidates)
+            )
+        ):
+            errors.append(f"rank {rank}: invalid destination masks")
+        else:
+            worker_masks.append(bits)
+    if len(worker_masks) != mesh.size and not errors:
+        errors.append("destination agreement does not cover every worker")
+    if errors:
+        raise M2NAgreementRejected(
+            "nccl_m2n destination agreement rejected: " + "; ".join(errors)
+        )
+    chosen = []
+    for index, (meta, options) in enumerate(zip(metas, candidates)):
+        common = (1 << len(options)) - 1
+        for bits in worker_masks:
+            common &= bits[index]
+        if not common:
+            raise M2NAgreementRejected(
+                f"nccl_m2n: no placement of '{meta.name}' on destination mesh "
+                f"{mesh.dims} fits every worker within the M2N limits"
+            )
+        chosen.append(options[(common & -common).bit_length() - 1])
+    return chosen

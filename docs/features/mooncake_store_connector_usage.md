@@ -232,13 +232,13 @@ Lookup reports a reusable prefix only when every required cache group is
 present. For each Attention page, this includes every Store chunk covering its
 reusable tokens, across all Store shards.
 
-Attention groups are planned from their per-layer cache specs, including specs
-wrapped by `UniformTypeKVCacheSpecs`. The Store TP and global head-slot count
+Attention groups are planned from their per-layer cache specs, including groups
+that pack layers with different layouts. The Store TP and global head-slot count
 must divide one another; MQA and replicated GQA use the smaller head-slot count
 as the physical Store shard count. `MambaSpec` state segments map in complete
 state units; a replicated local unit can serve multiple Store shards. All
-endpoints use the same PP size and Store TP; PCP, DCP, and cross-layer blocks
-remain rank-local. Each group namespace records its Store value format and
+endpoints use the same Store TP, and the same PP size unless `store_pp_size` is set;
+PCP, DCP, and cross-layer blocks remain rank-local. Each group namespace records its Store value format and
 normalized value schema. Incompatible configurations use an isolated rank-local
 namespace.
 
@@ -247,6 +247,65 @@ validation, Store transfers, and prefix lookup. Unsupported layouts in participa
 groups use the rank-local fallback.
 
 When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
+
+#### Sharing one Store across PP sizes
+
+Keys name the global layer range of the KV each object holds
+(`@layers:<start>-<end>`). By default, each PP stage stores one object per
+block holding its own layers, so instances with different PP sizes or layer
+partitions use different keys and do not reuse each other's entries.
+
+To share entries, set `store_pp_size` to split the model's layers into the
+layer ranges that Store objects hold. Every instance then stores one object per
+layer range:
+
+```json
+{
+    "kv_connector_extra_config": {
+        "store_pp_size": 4
+    }
+}
+```
+
+An integer splits the layers like the default partition of that PP size. A
+list gives the layer count of each range, for example `[38, 42]` for an
+80-layer model whose PP = 2 instances run with
+`VLLM_PP_LAYER_PARTITION=38,42`.
+
+Set the same `store_pp_size` on every instance. Every PP stage boundary of an
+instance must be a layer range boundary; an instance with another boundary
+fails to start. For example, with `"store_pp_size": 4`, PP = 1, 2 and 4
+instances of an 80-layer model share the Store. Default partitions of a model
+whose layer count is not divisible by the PP sizes may not align: for 61
+layers, PP = 2 splits at layer 31 and PP = 4 at layers 15, 30 and 46. Align
+them with `VLLM_PP_LAYER_PARTITION=16,15,15,15` for PP = 4 and
+`"store_pp_size": [16, 15, 15, 15]`.
+
+A stage stores one object per layer range it holds: with `"store_pp_size": 4`,
+a PP = 1 instance stores 4 objects per block, a PP = 2 stage 2, and a PP = 4
+stage 1. Each object adds one Store operation per block to saves, loads, and
+lookups, so use the fewest layer ranges that every instance aligns with. The
+connector logs the number of objects it writes per block at startup.
+
+`store_pp_size` supports the following configurations:
+
+- Without Store TP sharing, it works with hybrid models. Each KV cache group
+  stores one object per layer range that contains some of its layers.
+- With Store TP sharing, it requires a single KV cache group whose attention
+  layers all have the same KV cache spec. Instances can then differ in both TP
+  and PP size, for example PP = 2, TP = 1 and PP = 1, TP = 2 with
+  `"store_tp_size": 2`.
+
+`store_pp_size` does not support Falcon-H1: an instance that stores more than
+one object per block fails to start.
+
+The connector logs a warning and ignores `store_pp_size` when:
+
+- HiSparse is enabled.
+- Store TP sharing is used with several KV cache groups, Mamba layers, or
+  attention layers with different KV cache specs.
+
+An instance that ignores `store_pp_size` uses the default keys.
 
 **Proxy:**
 
@@ -298,6 +357,10 @@ Mooncake environment variables (`MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`,
 `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES`, etc.). Those are independent of
 the vLLM JSON config.
 
+To free the pool's host memory while the engine sleeps, stop the external
+`mooncake_client`; see
+[Sleep Mode](sleep_mode.md#free-a-kv-connectors-host-memory).
+
 ### Tenant Isolation
 
 Set `tenant_id` in the Mooncake JSON config when different vLLM deployments should use separate Mooncake tenant namespaces:
@@ -330,6 +393,24 @@ Strict isolation requires a Mooncake master started with `--enable_multi_tenants
 | `VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO` | Fraction of the owner's DirectIO staging buffer that the requester will fill in a single `batch_get_into_multi_buffers` call. Lower → more conservative pre-split, more round trips. | 0.9 |
 
 ## KV Transfer Config
+
+### Per-request offload limit
+
+Set `kv_transfer_params.max_offload_tokens` to the integer `0` to disable all
+Mooncake writes for that request, including prefill, decode, and finish-time
+checkpoint saves. Store lookups and loads remain enabled.
+
+```json
+{
+  "kv_transfer_params": {"max_offload_tokens": 0}
+}
+```
+
+Positive integers cap writes at that token offset. For example,
+`max_offload_tokens=100` stores only complete blocks and checkpoints within the
+first 100 tokens. Partial-tail attention proofs must also fit within the cap.
+Omit the option or set it to `null` for no cap. Invalid values, including
+booleans, negatives, strings, and floats, are ignored with a warning.
 
 ### KV Role Options
 
@@ -367,6 +448,9 @@ reset waits at most 60 seconds.
 - `save_decode_cache` (bool): Enable offloading decode tokens' KV cache. A `kv_consumer` does not save during prefill; when decode starts, it fills any missing block-aligned prompt prefix before appending completed decode blocks. Default: `false`.
 - `store_tp_size` (int): Common Store TP for divisible heterogeneous-TP
   sharing. See [Sharing one Store across multiple Prefill TP sizes](#sharing-one-store-across-multiple-prefill-tp-sizes).
+- `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
+  one Store across PP sizes, as a PP size or per-range layer counts. See
+  [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
 
 #### Automatic cache prefix
 
@@ -596,3 +680,7 @@ To use a custom shared seed, set the same `PYTHONHASHSEED` on every instance tha
 ```bash
 PYTHONHASHSEED=<shared-value> vllm serve ...
 ```
+
+Set `kv_load_failure_policy="recompute"` in the KV transfer configuration to
+recompute failed remote loads locally. The existing `"fail"` policy terminates
+affected requests. Transfer completion is reported after synchronous SDK return.

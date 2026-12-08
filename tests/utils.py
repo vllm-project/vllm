@@ -18,6 +18,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
 from multiprocessing import Process, get_context
 from pathlib import Path
@@ -51,11 +52,16 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.mem_constants import GB_bytes
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import (
+    available_cpu_count,
     set_random_seed,  # noqa: F401 - re-exported for use in test files
 )
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
 if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+    from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.model_executor.kernels.linear import _KernelT
 
 logger = init_logger(__name__)
@@ -1355,6 +1361,17 @@ def _test_rendezvous_path(token: int | str) -> str:
     return f"{tempfile.gettempdir()}/vllm_dist_test_{token}"
 
 
+def cuda_communicator(group: "GroupCoordinator") -> "CudaCommunicator":
+    """Return `group.device_communicator`, checked to be a `CudaCommunicator`."""
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    communicator = group.device_communicator
+    assert isinstance(communicator, CudaCommunicator)
+    return communicator
+
+
 def init_test_distributed_environment(
     tp_size: int,
     pp_size: int,
@@ -1453,16 +1470,19 @@ def multi_process_parallel(
         ),
         **{env_var: "1" for env_var in current_platform.ray_noset_device_env_vars},
     }
-    ray.init(
-        runtime_env={
-            "env_vars": env_vars,
-        }
-    )
+    world_size = data_parallel_size * tp_size * pp_size
+    # One CPU per rank: Ray prestarts a worker process per CPU, and hundreds of
+    # them starve the next test's ray.init past its 30 s GCS startup timeout.
+    ray_init_kwargs = {"num_cpus": world_size}
+    # Ray only detects XPUs as GPU resources when dpctl is installed, so
+    # declare the available GPUs explicitly to avoid that dependency.
+    if current_platform.is_xpu():
+        ray_init_kwargs["num_gpus"] = current_platform.device_count()
+    ray.init(runtime_env={"env_vars": env_vars}, **ray_init_kwargs)
 
     distributed_init_port = get_open_port()
     # Separate port for the DP master group; only used when data_parallel_size > 1.
     data_parallel_master_port = get_open_port() if data_parallel_size > 1 else None
-    world_size = data_parallel_size * tp_size * pp_size
     try:
         refs = []
         for rank in range(world_size):
@@ -1501,7 +1521,7 @@ def assert_rocm_custom_allreduce_backend_state(
 ) -> None:
     from vllm.distributed.parallel_state import get_tp_group
 
-    device_communicator = get_tp_group().device_communicator
+    device_communicator = cuda_communicator(get_tp_group())
     aiter_ar_comm = device_communicator.aiter_ar_comm
     if use_aiter_custom_ar:
         assert aiter_ar_comm is not None, "AITER CustomAllreduce was not initialized."
@@ -1589,6 +1609,11 @@ def record_gpu_memory_usage_stats(
     return output
 
 
+# ROCm can keep a small runtime/driver footprint resident even after all model
+# allocations are gone. On MI300 this has been observed around 2.5 GiB.
+ROCM_IDLE_FOOTPRINT_BYTES = 4 * 1024**3
+
+
 def wait_for_gpu_memory_to_clear(
     *,
     devices: list[int],
@@ -1598,7 +1623,13 @@ def wait_for_gpu_memory_to_clear(
     stable_duration_s: float = 0,
     stable_tolerance_bytes: int = 512 * 1024**2,
     poll_interval_s: float = 5,
+    idle_bytes: int | None = None,
 ) -> None:
+    """Block until every device's used memory is below the threshold.
+
+    With `stable_duration_s`, the usage must also hold steady that long,
+    unless every device is at or below `idle_bytes`.
+    """
     assert threshold_bytes is not None or threshold_ratio is not None
     # HIP already applies device visibility; keep logical IDs and threshold keys.
     if not current_platform.is_rocm():
@@ -1612,23 +1643,71 @@ def wait_for_gpu_memory_to_clear(
     elif isinstance(threshold_ratio, dict):
         assert threshold_ratio.keys() == set(devices)
     if current_platform.is_rocm() and threshold_ratio is not None:
-        # ROCm can keep a small runtime/driver footprint resident even after
-        # all model allocations are gone. On MI300 this has been observed
-        # around 2.5 GiB, which is above a strict 1% idle threshold but nowhere
-        # near the amount of free memory needed by the next vLLM runner.
-        min_threshold_b = 4 * 1024**3
+        # The ROCm idle footprint is above a strict 1% idle threshold but
+        # nowhere near the amount of free memory needed by the next vLLM runner.
         if threshold_bytes is None:
             threshold_bytes = {}
         for device, ratio in threshold_ratio.items():
             threshold_bytes[device] = max(
-                threshold_bytes.get(device, 0), min_threshold_b if ratio < 0.05 else 0
+                threshold_bytes.get(device, 0),
+                ROCM_IDLE_FOOTPRINT_BYTES if ratio < 0.05 else 0,
             )
 
+    with ExitStack() as stack:
+        read_usage: Callable[[], dict[int, tuple[float, float]]] = functools.partial(
+            record_gpu_memory_usage_stats, devices=devices
+        )
+        if (
+            current_platform.is_rocm()
+            and not torch.cuda.is_initialized()
+            and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
+        ):
+            # HIP memory queries initialize HIP, which forces vLLM to spawn
+            # instead of fork its engine processes; query from a child instead.
+            # Spawn it: HIP may already be initialized outside torch, and a
+            # forked child can't use it.
+            pool = stack.enter_context(
+                ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+            )
+            read_usage = functools.partial(_read_hip_memory_in_pool, pool, devices)
+        _poll_gpu_memory(
+            read_usage,
+            devices=devices,
+            threshold_bytes=threshold_bytes,
+            threshold_ratio=threshold_ratio,
+            timeout_s=timeout_s,
+            stable_duration_s=stable_duration_s,
+            stable_tolerance_bytes=stable_tolerance_bytes,
+            poll_interval_s=poll_interval_s,
+            idle_bytes=idle_bytes,
+        )
+
+
+def _read_hip_memory_in_pool(
+    pool: ProcessPoolExecutor, devices: list[int]
+) -> dict[int, tuple[float, float]]:
+    from tests.hip_memory import read_hip_memory_usage
+
+    return pool.submit(read_hip_memory_usage, devices).result()
+
+
+def _poll_gpu_memory(
+    read_usage: Callable[[], dict[int, tuple[float, float]]],
+    *,
+    devices: list[int],
+    threshold_bytes: dict[int, int] | None,
+    threshold_ratio: dict[int, float] | None,
+    timeout_s: float,
+    stable_duration_s: float,
+    stable_tolerance_bytes: int,
+    poll_interval_s: float,
+    idle_bytes: int | None,
+) -> None:
     start_time = time.time()
     stable_since: float | None = None
     stable_used_bytes: dict[int, int] | None = None
     while True:
-        output_raw = record_gpu_memory_usage_stats(devices=devices)
+        output_raw = read_usage()
         used_bytes_by_device = {
             device: int(gb_used * 2**30) for device, (gb_used, _) in output_raw.items()
         }
@@ -1679,7 +1758,12 @@ def wait_for_gpu_memory_to_clear(
 
         dur_s = time.time() - start_time
         if all_free:
-            if stable_duration_s <= 0:
+            # At the idle footprint nothing is left to release, so there is
+            # nothing for the stability window to wait for.
+            idle = idle_bytes is not None and all(
+                used_bytes_by_device[device] <= idle_bytes for device in devices
+            )
+            if stable_duration_s <= 0 or idle:
                 print(
                     f"Done waiting for free GPU memory on devices {devices=} "
                     f"({threshold=}) {dur_s=:.02f}"
@@ -1730,7 +1814,8 @@ def wait_for_memory_to_settle(
     ROCm and XPU reclaims GPU memory more lazily than CUDA, so back-to-back model
     loads in a single test process can OOM the *next* engine/model startup
     even after `cleanup_dist_env_and_memory`. This gives the driver time to
-    actually release VRAM before the next allocation. No-op off ROCm.
+    actually release VRAM before the next allocation. On ROCm it returns at once
+    when the devices are at their idle footprint. No-op off ROCm and XPU.
     """
     if not current_platform.is_rocm() and not current_platform.is_xpu():
         return
@@ -1747,6 +1832,7 @@ def wait_for_memory_to_settle(
         timeout_s=timeout_s,
         stable_duration_s=2.0,
         poll_interval_s=1.0,
+        idle_bytes=ROCM_IDLE_FOOTPRINT_BYTES if current_platform.is_rocm() else None,
     )
 
 
@@ -1877,6 +1963,8 @@ def _format_subprocess_exit(returncode: int) -> str:
 # child resolves `module.qualname` back to its own decorated form, instead of
 # launching another subprocess.
 _SPAWN_CHILD_ENV = "VLLM_TEST_SPAWN_CHILD"
+# Tells the spawn child to drop the `OMP_NUM_THREADS` the wrapper set for it.
+_SPAWN_CHILD_OMP_ENV = "VLLM_TEST_SPAWN_CHILD_OMP"
 
 
 def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]:
@@ -1921,7 +2009,7 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
             )
 
             child_script = (
-                "import sys, importlib, cloudpickle, traceback, json\n"
+                "import os, sys, importlib, cloudpickle, traceback, json\n"
                 "try:\n"
                 "    from _pytest.outcomes import Skipped\n"
                 "except ImportError:\n"
@@ -1931,6 +2019,10 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
                 "target = mod\n"
                 "for name in data['qualname'].split('.'):\n"
                 "    target = getattr(target, name)\n"
+                f"if os.environ.pop({_SPAWN_CHILD_OMP_ENV!r}, None):\n"
+                "    import torch\n"
+                "    torch.get_num_threads()\n"
+                "    os.environ.pop('OMP_NUM_THREADS', None)\n"
                 "try:\n"
                 "    target(*data['args'], **data['kwargs'])\n"
                 "except Skipped as exc:\n"
@@ -1947,6 +2039,13 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
             env = os.environ.copy()
             env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
             env[_SPAWN_CHILD_ENV] = "1"
+            # Size the child's torch CPU thread pool to the CPU quota (see conftest.py).
+            if (
+                sys.platform == "linux"
+                and "OMP_NUM_THREADS" not in env
+                and (cpus := available_cpu_count()) < len(os.sched_getaffinity(0))
+            ):
+                env["OMP_NUM_THREADS"] = env[_SPAWN_CHILD_OMP_ENV] = str(cpus)
 
             result = subprocess.run(
                 [sys.executable, "-c", child_script],
@@ -2060,12 +2159,12 @@ def multi_gpu_marks(*, num_gpus: int):
     return [test_selector, test_skipif]
 
 
-def multi_gpu_test(*, num_gpus: int):
+def multi_gpu_test(*, num_gpus: int, method: Literal["spawn", "fork"] | None = None):
     """Decorate a test to be run only when multiple GPUs are available."""
     marks = multi_gpu_marks(num_gpus=num_gpus)
 
     def wrapper(f: Callable[_P, None]) -> Callable[_P, None]:
-        func = create_new_process_for_each_test()(f)
+        func = create_new_process_for_each_test(method)(f)
         for mark in reversed(marks):
             func = mark(func)
 
@@ -2305,3 +2404,17 @@ class TestFP8Layer(torch.nn.Module):
         self, y: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
         return self.kernel.apply_weights(self, y, bias)
+
+
+def core_dumped_bytes(start: int, end: int) -> int:
+    """Bytes of [start, end) that a core dump may include (no `dd` VmFlag)."""
+    total, overlap = 0, 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            fields = line.split()
+            if ":" not in fields[0]:
+                lo, hi = (int(value, 16) for value in fields[0].split("-"))
+                overlap = max(0, min(hi, end) - max(lo, start))
+            elif fields[0] == "VmFlags:" and "dd" not in fields[1:]:
+                total += overlap
+    return total

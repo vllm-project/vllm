@@ -49,6 +49,7 @@ class BeamAttention(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str = "",
         reduce_results: bool = True,
+        lora_enabled: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = extract_layer_index(prefix)
@@ -147,10 +148,19 @@ class BeamAttention(nn.Module):
             and self.attn.impl.dcp_world_size == 1
             and self.attn.kv_sharing_target_layer_name is None
         )
+        self.lora_enabled = lora_enabled
         self.low_latency_projection = False
 
-    def warmup_projection(self) -> None:
-        if not self.merged_qkv_gate:
+    def process_weights_after_loading(self) -> None:
+        # The low-latency GEMM reads `qkv_gate_proj.weight` directly, which
+        # skips the LoRA wrapper installed after loading (and cannot read
+        # `.weight` once the projection is wrapped on reload).
+        if (
+            not self.merged_qkv_gate
+            or self.lora_enabled
+            or not isinstance(self.qkv_gate_proj, MergedColumnParallelLinear)
+        ):
+            self.low_latency_projection = False
             return
         projection = self.qkv_gate_proj
         self.low_latency_projection = isinstance(

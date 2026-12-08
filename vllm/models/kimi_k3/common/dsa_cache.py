@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.kv_cache_interface import (
     DS_MLA_STATE_CONTENT_BYTES,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MLAAttentionSpec,
     get_kv_quant_mode,
@@ -79,11 +80,6 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             raise NotImplementedError("Kimi-K3.1 packed DSA caches with PCP")
         # The K3.1 key format, validated as KimiK3DSAIndexer selects it.
         self.indexer_uses_fp4 = kimi_k3_indexer_uses_fp4(self.vllm_config)
-        if self.indexer_uses_fp4 and current_platform.is_rocm():
-            self._needs_global_row_bounds = self.dcp_world_size > 1
-            # The FP4 prefill op always splits a chunk's query rows over the
-            # DCP ranks, so the chunk planner gets the same per-rank budget.
-            self._rowshard_dcp_prefill = self._needs_global_row_bounds
         self.slot_mapping_buffer = torch.zeros(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int64,
@@ -159,8 +155,11 @@ class SelfAddressedMLASpec(MLAAttentionSpec):
 
 
 class KimiK3IndexerCache(DeepseekV32IndexerCache):
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> SelfAddressedMLASpec:
-        return SelfAddressedMLASpec.from_spec(super().get_kv_cache_spec(vllm_config))
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        layer_config = super().get_kv_cache_config(vllm_config)
+        return replace(
+            layer_config, spec=SelfAddressedMLASpec.from_spec(layer_config.spec)
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return KimiK3IndexerBackend
