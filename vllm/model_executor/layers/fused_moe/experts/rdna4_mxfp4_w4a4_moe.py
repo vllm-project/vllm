@@ -67,6 +67,11 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
 
         return on_rdna4()
 
+    @staticmethod
+    def _supports_batch_invariance() -> bool:
+        # apply() picks this kernel or the emulation by token count.
+        return False
+
     def apply(
         self,
         output: torch.Tensor,

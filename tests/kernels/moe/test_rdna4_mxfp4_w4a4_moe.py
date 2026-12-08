@@ -46,6 +46,35 @@ def test_emulation_backend_lists_rdna4_experts_on_rdna4_only():
     assert RDNA4Mxfp4W4A4Experts._supports_current_device() == _on_rdna4()
 
 
+@rdna4_only
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_batch_invariant_mode_selects_the_emulation(
+    batch_invariant, monkeypatch, default_vllm_config
+):
+    """The class switches kernels at 64 tokens, so its output depends on the
+    batch size; VLLM_BATCH_INVARIANT=1 must select the emulation experts."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe import (
+        RDNA4Mxfp4W4A4Experts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_mxfp4_moe_backend,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if batch_invariant else "0")
+    moe_config = make_dummy_moe_config(
+        num_experts=8, experts_per_token=2, hidden_dim=256, intermediate_size=128
+    )
+    _, experts_cls = select_mxfp4_moe_backend(moe_config, activation_key=kMxfp4Dynamic)
+    if batch_invariant:
+        assert experts_cls is OCP_MXQuantizationEmulationTritonExperts
+    else:
+        assert experts_cls is RDNA4Mxfp4W4A4Experts
+
+
 def _mxfp4_weights(E, rows, cols, gen):
     w = torch.randint(0, 256, (E, rows, cols // 2), dtype=torch.uint8, generator=gen)
     s = torch.randint(120, 124, (E, rows, cols // 32), dtype=torch.uint8, generator=gen)
