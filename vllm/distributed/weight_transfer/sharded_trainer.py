@@ -298,6 +298,8 @@ class _TrainerServer(ServerAPI):
         # concurrent packs only convoy on it, which multiplies the cost of
         # every tensor op. The device sync after a pack is outside it.
         self._pack_lock = threading.Lock()
+        # packs run on a stream of their own, off the trainer's default stream
+        self._stream: torch.cuda.Stream | None = None
 
     # ---------------- liveness ----------------
 
@@ -731,7 +733,8 @@ class _TrainerServer(ServerAPI):
             # on the host: a stream wait would make an import's free (which
             # syncs this stream) wait on the trainer's gather
             ready.synchronize()
-        with self._pack_lock:
+        stream = self._pack_stream(flat)
+        with self._pack_lock, torch.cuda.stream(stream):
             src = sources.get(seq)
             if src is None or src.gen != gen:
                 src = sources[seq] = _sources(
@@ -754,11 +757,16 @@ class _TrainerServer(ServerAPI):
                         run.view(shape) if count == 1 else run.view(count, *shape)
                     )
                 torch._foreach_copy_(dsts, src.typed_srcs)
-        if flat.is_cuda:
-            # A transport may synchronize the device before it sends; do it here so
-            # its wait is empty.
-            torch.cuda.current_stream(flat.device).synchronize()
+            done = stream.record_event() if stream is not None else None
+        if done is not None:
+            done.synchronize()  # the transport sends the bucket on return
         return flat
+
+    def _pack_stream(self, flat: torch.Tensor) -> torch.cuda.Stream | None:
+        """The server's own stream on `flat`'s device; None for a CPU arena."""
+        if flat.is_cuda and self._stream is None:
+            self._stream = torch.cuda.Stream(flat.device)
+        return self._stream if flat.is_cuda else None
 
     def _track_free(self, flat: torch.Tensor, offset: int, sync_idx: int) -> None:
         """Arrange for `release(offset, sync_idx)` to run once the consumer's
