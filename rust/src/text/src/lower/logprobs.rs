@@ -43,6 +43,10 @@ pub enum LogprobsError {
     )]
     TokenIdsAliasConflict,
     #[error(
+        "logprobs must not be an empty token ID list; use logprobs=0 for the sampled token only."
+    )]
+    EmptyTokenIds,
+    #[error(
         "prompt_logprob_token_ids must be a non-empty integer array of shape \
          [num_rows, num_ids]."
     )]
@@ -73,6 +77,7 @@ impl LogprobsError {
             Self::InvalidCount { parameter, .. } | Self::TooManyCount { parameter, .. } => {
                 parameter
             }
+            Self::EmptyTokenIds => "logprobs",
             Self::TooManyTokenIds { .. }
             | Self::TokenIdsMismatch { .. }
             | Self::TokenIdsAliasConflict => "logprob_token_ids",
@@ -91,16 +96,18 @@ pub(crate) fn split_logprobs<'a>(
     logprobs: Option<&'a Logprobs>,
     logprob_token_ids: Option<&'a [u32]>,
 ) -> Result<(Option<i32>, Option<&'a [u32]>), LogprobsError> {
-    match logprobs {
+    let (logprobs, logprob_token_ids) = match logprobs {
         Some(Logprobs::TokenIds(_)) if logprob_token_ids.is_some() => {
-            Err(LogprobsError::TokenIdsAliasConflict)
+            return Err(LogprobsError::TokenIdsAliasConflict);
         }
-        // An empty list asks for the sampled token's logprob only.
-        Some(Logprobs::TokenIds(ids)) if ids.is_empty() => Ok((Some(0), None)),
-        Some(Logprobs::TokenIds(ids)) => Ok((None, Some(ids))),
-        Some(Logprobs::TopK(k)) => Ok((Some(*k), logprob_token_ids)),
-        None => Ok((None, logprob_token_ids)),
+        Some(Logprobs::TokenIds(ids)) => (None, Some(ids.as_slice())),
+        Some(Logprobs::TopK(k)) => (Some(*k), logprob_token_ids),
+        None => (None, logprob_token_ids),
+    };
+    if logprob_token_ids.is_some_and(<[u32]>::is_empty) {
+        return Err(LogprobsError::EmptyTokenIds);
     }
+    Ok((logprobs, logprob_token_ids))
 }
 
 /// Validate logprobs parameters that do not depend on model limits or prompt

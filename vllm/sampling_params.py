@@ -631,9 +631,13 @@ class SamplingParams(
                     "token ID list; set only one of them.",
                     parameter="logprob_token_ids",
                 )
-            # An empty list asks for the sampled token's logprob only.
-            self.logprob_token_ids = self.logprobs or None
-            self.logprobs = None if self.logprobs else 0
+            self.logprob_token_ids, self.logprobs = self.logprobs, None
+        if self.logprob_token_ids == []:
+            raise VLLMValidationError(
+                "logprobs must not be an empty token ID list; use logprobs=0 "
+                "for the sampled token only.",
+                parameter="logprobs",
+            )
 
         if self.prompt_logprobs is True:
             self.prompt_logprobs = 1

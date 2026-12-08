@@ -82,8 +82,7 @@ pub(super) fn prepare_generate_request(
         });
     }
     // Like Python's `SamplingParams.num_logprobs`, token-ID logprobs count too.
-    let include_logprobs = sampling.logprobs.is_some()
-        || sampling.logprob_token_ids.as_ref().is_some_and(|ids| !ids.is_empty());
+    let include_logprobs = sampling.logprobs.is_some() || sampling.logprob_token_ids.is_some();
     let include_prompt_logprobs = request.sampling_params.inner.prompt_logprobs.is_some();
     let prompt_logprob_start = request.sampling_params.inner.prompt_logprob_start.unwrap_or(0);
     let return_token_ids = request.return_token_ids.unwrap_or(false);

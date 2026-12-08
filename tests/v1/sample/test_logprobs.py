@@ -433,8 +433,9 @@ def test_logprobs_token_id_list():
     assert params.num_logprobs == 2
     alias = SamplingParams(logprob_token_ids=[0, 9])
     assert (alias.logprobs, alias.logprob_token_ids) == (None, [0, 9])
-    empty = SamplingParams(logprobs=[])
-    assert (empty.logprobs, empty.logprob_token_ids) == (0, None)
+    for empty in ({"logprobs": []}, {"logprob_token_ids": []}):
+        with pytest.raises(VLLMValidationError, match="use logprobs=0"):
+            SamplingParams(**empty)
     with pytest.raises(VLLMValidationError, match="set only one"):
         SamplingParams(logprobs=[0], logprob_token_ids=[0])
 

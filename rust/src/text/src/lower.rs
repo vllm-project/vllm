@@ -1397,8 +1397,14 @@ mod tests {
             lower(json!({"logprob_token_ids": [5, 6]})).unwrap(),
             (None, ids)
         );
-        assert_eq!(lower(json!({"logprobs": []})).unwrap(), (Some(0), None));
         assert_eq!(lower(json!({"logprobs": 2})).unwrap(), (Some(2), None));
+        for empty in [json!({"logprobs": []}), json!({"logprob_token_ids": []})] {
+            assert_eq!(
+                lower(empty).unwrap_err().to_string(),
+                "logprobs must not be an empty token ID list; use logprobs=0 for the sampled \
+                 token only."
+            );
+        }
         assert_eq!(
             lower(json!({"logprobs": [5], "logprob_token_ids": [5]}))
                 .unwrap_err()
