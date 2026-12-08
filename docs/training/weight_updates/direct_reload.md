@@ -1,14 +1,16 @@
 # Direct Weight Reload
 
-Direct reload updates a running model's weights in place, and is the default
-(`VLLM_RELOAD_MODE=auto`) with runtime weight updates (`--weight-transfer-config`):
-their weight-transfer updates and disk `reload_weights` calls reload directly.
-Each update must cover the model's own checkpoint weights. Anything listed under
+Direct reload updates a running model's weights in place. It is the default
+(`VLLM_RELOAD_MODE=auto`) on every engine: weight-transfer updates and disk
+`reload_weights` calls both reload directly. Each update must cover the
+model's own checkpoint weights. Anything listed under
 [Refused Configurations](#refused-configurations) reloads layerwise instead
 (see [Layerwise (Re)loading](layerwise.md)) with a log saying why.
-`VLLM_RELOAD_MODE=direct` enables direct reload also without
-`--weight-transfer-config` (disk `reload_weights`) and raises an error for
-those refusals; `VLLM_RELOAD_MODE=layerwise` turns it off.
+`VLLM_RELOAD_MODE=direct` raises an error for those refusals instead;
+`VLLM_RELOAD_MODE=layerwise` turns direct reload off.
+
+To make a model, layer, quant method or kernel reload-safe, see
+[Reload-Safe Weights](../../contributing/model/weight_reload.md).
 
 ## How It Works
 

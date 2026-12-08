@@ -107,6 +107,8 @@ Note that all the linear layers above take `linear_method` as an input. vLLM wil
 You now need to implement the `load_weights` method in your `*ForCausalLM` class.
 This method should load the weights from the HuggingFace's checkpoint file and assign them to the corresponding layers in your model. Specifically, for `MergedColumnParallelLinear` and `QKVParallelLinear` layers, if the original model has separated weight matrices, you need to load the different parts separately.
 
+RL frameworks reload weights into a running model through the same `load_weights`. See [Reload-Safe Weights](weight_reload.md) for the rules it and your layers must follow.
+
 ## 5. Register your model
 
 See [this page](registration.md) for instructions on how to register your new model to be used by vLLM.
