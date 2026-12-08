@@ -1717,21 +1717,30 @@ class KimiK3MergedQKVGateLinear(MergedColumnParallelLinear):
         )
 
 
-def _fp16_partial_linear(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, scale: float
-) -> torch.Tensor:
-    """FP32-accumulated x @ weight.T, times `scale`, cast to FP16.
+# VLLM_TP_FP16_PARTIAL_SUMS: exact 2^-2 prescale of the FP16 partial sums, so
+# that they (and their sum) overflow at 4 * 65504 instead of 65504.
+FP16_PARTIAL_SUM_SCALE = 0.25
 
-    torch.mm has no BF16 -> FP16 output, hence the FP32 output and the cast;
-    bias and scale are applied in place so only one FP32 buffer is live.
-    Values beyond the FP16 range become inf, as in the quantized kernels.
-    """
+
+def _fp16_partial_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """Prescaled FP16 partial sum of x @ weight.T + bias (torch.mm has no
+    BF16 -> FP16 output, hence the FP32 product)."""
     out = torch.mm(x.reshape(-1, x.shape[-1]), weight.t(), out_dtype=torch.float32)
     if bias is not None:
         out.add_(bias)
-    if scale != 1.0:
-        out.mul_(scale)
-    return out.to(torch.float16).view(*x.shape[:-1], weight.shape[0])
+    # Prescale and cast in one pass.
+    out16 = out.new_empty(out.shape, dtype=torch.float16)
+    torch.mul(out, FP16_PARTIAL_SUM_SCALE, out=out16)
+    return out16.view(*x.shape[:-1], weight.shape[0])
+
+
+def unscale_fp16_partial_sums(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """All-reduced FP16 partial sums rounded once to `dtype`, then unscaled
+    (exact: BF16 has FP32's exponent range)."""
+    assert x.dtype == torch.float16, x.dtype
+    return x.to(dtype).mul_(1 / FP16_PARTIAL_SUM_SCALE)
 
 
 # --8<-- [start:row_parallel_linear]
@@ -1855,30 +1864,11 @@ class RowParallelLinear(LinearBase):
             self.register_parameter("bias", None)
         self.update_param_tp_status()
 
-        self._set_fp16_partials(self._fp16_partials_mode())
-
-    def _set_fp16_partials(self, mode: Literal["gemm", "kernel"] | None) -> None:
-        """Partial sums for VLLM_TP_FP16_PARTIAL_SUMS: "gemm" (FP16 GEMM output
-        in `forward`), "kernel" (the quantized kernel reads partial_sum_dtype,
-        set by `forward` for its own call only, and partial_sum_scale) or None
-        (BF16)."""
-        self._fp16_partials = mode
-        self.partial_sum_dtype = None
-        shift = envs.VLLM_TP_FP16_PARTIAL_SUMS_SHIFT if mode else 0
-        self.partial_sum_scale = 2.0**-shift
-        self._partial_sum_unscale = 2.0**shift
-        if mode is None:
-            if hasattr(self, "_partial_sum_unscale_fp32"):
-                del self._partial_sum_unscale_fp32
-            return
-        # An FP32 factor makes the unscale and the BF16 cast one kernel,
-        # computed in FP32 (an FP16 product could overflow). It must be
-        # 1-D: a 0-dim factor would not promote the product to FP32.
-        self.register_buffer(
-            "_partial_sum_unscale_fp32",
-            torch.tensor([self._partial_sum_unscale], dtype=torch.float32),
-            persistent=False,
-        )
+        self._fp16_partials = self._fp16_partials_mode()
+        # Read by the kernels: FP16 output dtype (set by forward for its own
+        # call only) and the prescale of their scales and bias.
+        self.partial_sum_dtype: torch.dtype | None = None
+        self.partial_sum_scale = FP16_PARTIAL_SUM_SCALE if self._fp16_partials else 1.0
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         input_dim = getattr(param, "input_dim", None)
@@ -1923,30 +1913,26 @@ class RowParallelLinear(LinearBase):
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        if self._fp16_partials == "gemm":
-            output_parallel = _fp16_partial_linear(
-                input_parallel, self.weight, bias_, self.partial_sum_scale
-            )
+        # FP16 partial sums only when this layer does the all-reduce (models
+        # may turn reduce_results off after construction).
+        fp16 = self._fp16_partials if self.reduce_results else None
+        if fp16 == "gemm":
+            output_parallel = _fp16_partial_linear(input_parallel, self.weight, bias_)
         else:
             apply = partial(self.quant_method.apply, self, bias=bias_)
-            if self._fp16_partials == "kernel":
-                # FP16 output for this call only: code that calls
-                # quant_method.apply on this layer itself gets BF16.
+            if fp16 == "kernel":
                 self.partial_sum_dtype = torch.float16
-                output_parallel = apply_flattened(apply, input_parallel)
-                self.partial_sum_dtype = None
+                try:
+                    output_parallel = apply_flattened(apply, input_parallel)
+                finally:
+                    self.partial_sum_dtype = None
             else:
                 output_parallel = apply_flattened(apply, input_parallel)
 
         if self.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output_parallel)
-            if self._fp16_partials is not None:
-                # Round to BF16 once, after the sum.
-                output = self._unscale_fp16_partials(output)
-        elif self._fp16_partials is not None:
-            # reduce_results was turned off after __init__, for good or for
-            # one call: the caller reduces, so it gets BF16 partial sums.
-            output = self._unscale_fp16_partials(output_parallel)
+            if fp16:
+                output = unscale_fp16_partial_sums(output, self.params_dtype)
         else:
             output = output_parallel
 
@@ -1955,98 +1941,50 @@ class RowParallelLinear(LinearBase):
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
-    def _unscale_fp16_partials(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.mul(
-            x,
-            self._partial_sum_unscale_fp32,
-            out=torch.empty_like(x, dtype=self.params_dtype),
-        )
-
     def _fp16_partials_mode(self) -> Literal["gemm", "kernel"] | None:
+        """VLLM_TP_FP16_PARTIAL_SUMS: "gemm" (FP16 GEMM output in forward),
+        "kernel" (the quantized kernel writes FP16) or None (BF16)."""
         if not (
             envs.VLLM_TP_FP16_PARTIAL_SUMS
             and self.tp_size > 1
+            and self.reduce_results
             and self.params_dtype == torch.bfloat16
         ):
-            return None
-        if not self.reduce_results:
-            logger.warning_once(
-                "VLLM_TP_FP16_PARTIAL_SUMS: row-parallel layers with "
-                "reduce_results=False keep BF16 partial sums because the caller "
-                "does the all-reduce.",
-                scope="global",
-            )
-            return None
-        if not current_platform.is_cuda() or envs.VLLM_BATCH_INVARIANT:
-            logger.warning_once(
-                "VLLM_TP_FP16_PARTIAL_SUMS: row-parallel layers keep BF16 partial "
-                "sums because FP16 partial sums need CUDA and "
-                "VLLM_BATCH_INVARIANT=0.",
-                scope="global",
-            )
             return None
         mode: Literal["gemm", "kernel"] | None = None
         if type(self.quant_method) is UnquantizedLinearMethod:
             gemm = self.quant_method._gemm_impl
-            if gemm is cuda_unquantized_gemm:
-                mode = "gemm"
+            mode = "gemm" if gemm is cuda_unquantized_gemm else None
             impl = getattr(gemm, "__name__", type(gemm).__name__)
         else:
-            # Kernels are found under different names per quant method;
-            # compressed-tensors keeps its scheme on the layer.
-            scheme = getattr(self, "scheme", None) or getattr(
-                self.quant_method, "scheme", None
-            )
-            kernel = (
-                getattr(scheme, "kernel", None)
-                or getattr(scheme, "fp8_linear", None)
-                or getattr(self.quant_method, "kernel", None)
-                or getattr(self.quant_method, "fp8_linear", None)
-            )
+            # Set by the quant method (expose_input_quant_key), if it has one.
+            kernel = getattr(self, "_linear_kernel", None)
             if getattr(kernel, "supports_partial_sum_dtype", False):
                 mode = "kernel"
-            impl = type(kernel or scheme or self.quant_method).__name__
-        if mode is None:
-            logger.warning_once(
-                "VLLM_TP_FP16_PARTIAL_SUMS: row-parallel layers using %s keep "
-                "BF16 partial sums because it has no FP16 output.",
+            impl = type(kernel or self.quant_method).__name__
+        pass_config = get_current_vllm_config().compilation_config.pass_config
+        if not current_platform.is_cuda() or envs.VLLM_BATCH_INVARIANT:
+            reason = "they need CUDA and VLLM_BATCH_INVARIANT=0"
+        elif pass_config.fuse_allreduce_rms:
+            # An FP16 all-reduce does not match the fusion pattern.
+            reason = "fuse_allreduce_rms is on (turn it off to use them)"
+        elif mode is None:
+            reason = f"{impl} has no FP16 output"
+        else:
+            logger.info_once(
+                "VLLM_TP_FP16_PARTIAL_SUMS: row-parallel layers using %s "
+                "all-reduce FP16 partial sums.",
                 impl,
                 scope="global",
             )
-            return None
-        logger.info_once(
-            "VLLM_TP_FP16_PARTIAL_SUMS: row-parallel layers using %s all-reduce "
-            "FP16 partial sums.",
-            impl,
-            scope="global",
-        )
-        pass_config = get_current_vllm_config().compilation_config.pass_config
-        if pass_config.fuse_allreduce_rms:
-            logger.warning_once(
-                "VLLM_TP_FP16_PARTIAL_SUMS: fuse_allreduce_rms skips layers with "
-                "FP16 partial sums because their all-reduce does not match its "
-                "pattern.",
-                scope="global",
-            )
-        return mode
-
-    def disable_fp16_partial_sums(self, reason: str) -> None:
-        """Go back to BF16 partial sums and drop the prescaled copies. For
-        wrappers that run `quant_method.apply` on this layer instead of
-        `forward` (which gets BF16 from it anyway)."""
-        if self._fp16_partials is None:
-            return
+            return mode
         logger.warning_once(
-            "VLLM_TP_FP16_PARTIAL_SUMS: %s layers keep BF16 partial sums because "
-            "they do the all-reduce themselves.",
+            "VLLM_TP_FP16_PARTIAL_SUMS: row-parallel layers keep BF16 partial "
+            "sums: %s.",
             reason,
             scope="global",
         )
-        self._set_fp16_partials(None)
-        # Prescaled copies stored by the kernels after loading.
-        for name in ("partial_sum_alpha", "partial_sum_block_scale"):
-            if hasattr(self, name):
-                delattr(self, name)
+        return None
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size_per_partition}"

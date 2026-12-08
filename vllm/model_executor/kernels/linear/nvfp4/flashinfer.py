@@ -26,7 +26,7 @@ from vllm.utils.flashinfer import (
     has_flashinfer_bf16_fp4,
 )
 
-from ..base import partial_sum_prescaled, store_partial_sum_prescaled
+from ..base import partial_sum_args, store_partial_sum_prescaled
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
 
@@ -221,17 +221,9 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
     ) -> torch.Tensor:
         output_size = layer.output_size_per_partition
         qa = self.prepare_input(layer, x)
-        output_dtype = qa.orig_dtype
-
-        # FP16 partial sums of RowParallelLinear, prescaled by 2^-k.
-        alpha = layer.alpha
-        partial_sum_dtype = getattr(layer, "partial_sum_dtype", None)
-        if partial_sum_dtype is not None:
-            output_dtype = partial_sum_dtype
-            if layer.partial_sum_scale != 1.0:
-                alpha = partial_sum_prescaled(layer, "partial_sum_alpha", alpha)
-                if bias is not None:
-                    bias = bias * layer.partial_sum_scale
+        output_dtype, alpha, bias = partial_sum_args(
+            layer, qa.orig_dtype, layer.alpha, "partial_sum_alpha", bias
+        )
 
         out = flashinfer_scaled_fp4_mm(
             qa.data,

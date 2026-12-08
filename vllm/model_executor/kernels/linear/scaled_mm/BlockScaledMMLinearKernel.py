@@ -20,7 +20,7 @@ from vllm.model_executor.utils import replace_parameter
 from ..base import (
     FP8Params,
     MMLinearKernel,
-    partial_sum_prescaled,
+    partial_sum_args,
     store_partial_sum_prescaled,
 )
 from .ScaledMMLinearKernel import FP8ScaledMMLinearLayerConfig
@@ -102,12 +102,9 @@ class Fp8BlockScaledMMLinearKernel(
 
         replace_parameter(layer, params.WEIGHT, new_weight.data)
         replace_parameter(layer, params.block_scale_attr, new_weight_scale.data)
-        if self.supports_partial_sum_dtype:
-            store_partial_sum_prescaled(
-                layer,
-                "partial_sum_block_scale",
-                getattr(layer, params.block_scale_attr),
-            )
+        store_partial_sum_prescaled(
+            layer, "partial_sum_block_scale", getattr(layer, params.block_scale_attr)
+        )
 
     def apply_weights(
         self,
@@ -122,17 +119,20 @@ class Fp8BlockScaledMMLinearKernel(
         weight_scale = params.block_scale
         input_scale = params.input_scale
         scale_up = params.input_scale_ub
+        out_dtype, weight_scale, bias = partial_sum_args(
+            layer, out_dtype, weight_scale, "partial_sum_block_scale", bias
+        )
 
         qa = as_quantized_activation(x, self.input_quant_key())
         if qa is not None:
             # Quantized by the producer (see input_quant_key).
             qa = qa.flatten()
             output_shape = [*qa.orig_shape[:-1], weight.shape[0]]
-            output = self.apply_block_scaled_mm(
-                A=qa.data, B=weight, As=qa.scale, Bs=weight_scale
+            output = self.apply_block_scaled_mm_out(
+                A=qa.data, B=weight, As=qa.scale, Bs=weight_scale, out_dtype=out_dtype
             )
             if bias is not None:
-                output = output + bias
+                output = output + bias.to(output.dtype)
             return output.to(dtype=out_dtype).view(*output_shape)
 
         assert isinstance(x, torch.Tensor)
@@ -153,32 +153,9 @@ class Fp8BlockScaledMMLinearKernel(
                 input_scale if input_scale is not None else input_2d.new_empty(1)
             )
 
-        # FP16 partial sums of RowParallelLinear, prescaled by 2^-k.
-        partial_sum_dtype = None
-        if self.supports_partial_sum_dtype:
-            partial_sum_dtype = getattr(layer, "partial_sum_dtype", None)
-        if partial_sum_dtype is not None:
-            out_dtype = partial_sum_dtype
-            if layer.partial_sum_scale != 1.0:
-                weight_scale = partial_sum_prescaled(
-                    layer, "partial_sum_block_scale", weight_scale
-                )
-                if bias is not None:
-                    bias = bias * layer.partial_sum_scale
-            output = self.apply_block_scaled_mm_out(
-                A=q_input,
-                B=weight,
-                As=input_scale,
-                Bs=weight_scale,
-                out_dtype=out_dtype,
-            )
-        else:
-            output = self.apply_block_scaled_mm(
-                A=q_input,
-                B=weight,
-                As=input_scale,
-                Bs=weight_scale,
-            )
+        output = self.apply_block_scaled_mm_out(
+            A=q_input, B=weight, As=input_scale, Bs=weight_scale, out_dtype=out_dtype
+        )
 
         if bias is not None:
             output = output + bias.to(output.dtype)
@@ -202,9 +179,10 @@ class Fp8BlockScaledMMLinearKernel(
         Bs: torch.Tensor,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """apply_block_scaled_mm with an explicit output dtype; implemented by
-        kernels that set `supports_partial_sum_dtype`."""
-        raise NotImplementedError
+        """apply_block_scaled_mm with an explicit output dtype, which kernels
+        that set `supports_partial_sum_dtype` honor."""
+        assert out_dtype == self.config.out_dtype
+        return self.apply_block_scaled_mm(A=A, B=B, As=As, Bs=Bs)
 
 
 class Fp8BlockScaledDynamicMMLinearKernel(Fp8BlockScaledMMLinearKernel, ABC):

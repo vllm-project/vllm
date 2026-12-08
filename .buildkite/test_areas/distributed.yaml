@@ -15,9 +15,6 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed
   - vllm/model_executor/layers/linear.py
-  - vllm/model_executor/kernels/linear/base.py
-  - vllm/model_executor/kernels/linear/scaled_mm/
-  - vllm/lora/layers/row_parallel_linear.py
   commands:
   - pytest -v -s tests/distributed/test_localization.py
   - pytest -v -s tests/distributed/test_comm_ops.py

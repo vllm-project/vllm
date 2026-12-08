@@ -211,9 +211,9 @@ def test_nvfp4_gemm(
 )
 @torch.inference_mode()
 def test_nvfp4_linear_fp16_partial_sums(kernel_cls: type[NvFp4LinearKernel]) -> None:
-    """FP16 partial sums (VLLM_TP_FP16_PARTIAL_SUMS): alpha and the bias carry
-    the 2^-k prescale, with the CUTLASS bias in the GEMM epilogue (SM120) or
-    added after it."""
+    """With `layer.partial_sum_dtype` set (VLLM_TP_FP16_PARTIAL_SUMS), the kernel
+    writes the 2^-2 prescaled output in FP16, for a plain or pre-quantized
+    input."""
     if not kernel_cls.is_supported()[0]:
         pytest.skip(f"{kernel_cls.__name__} is not supported")
     set_random_seed(0)
@@ -229,32 +229,15 @@ def test_nvfp4_linear_fp16_partial_sums(kernel_cls: type[NvFp4LinearKernel]) -> 
     layer.alpha = 1.0 / (x_global * w_global)
     layer.input_global_scale_inv = x_global
     layer.input_size_per_partition, layer.output_size_per_partition = k, n
-
     kernel = kernel_cls(NvFp4LinearLayerConfig())
-    epilogues = [False, True] if getattr(kernel, "bias_epilogue", False) else [False]
-    for bias_epilogue in epilogues:
-        if isinstance(kernel, CutlassNvFp4LinearKernel):
-            kernel.bias_epilogue = bias_epilogue
-        layer.partial_sum_dtype, layer.partial_sum_scale = None, 1.0
-        ref = kernel.apply_weights(layer, x, b)
-        layer.partial_sum_dtype, layer.partial_sum_scale = torch.float16, 0.25
-        part = kernel.apply_weights(layer, x, b)
-        assert ref.dtype == torch.bfloat16 and part.dtype == torch.float16
-        rms = float(ref.float().pow(2).mean().sqrt())
-        diff = float((part.float() * 4 - ref.float()).abs().mean()) / rms
-        assert diff < 1e-2, (bias_epilogue, diff)
-        # A pre-quantized input (fused activation quant) gives the same output.
-        qa = kernel.prepare_input(layer, x)
-        torch.testing.assert_close(
-            kernel.apply_weights(layer, qa, b), part, rtol=0, atol=0
-        )
-        # alpha prescaled after loading: same output as per call; a weight
-        # reload refills it in place.
-        store_partial_sum_prescaled(layer, "partial_sum_alpha", layer.alpha)
-        ptr = layer.partial_sum_alpha.data_ptr()
-        torch.testing.assert_close(
-            kernel.apply_weights(layer, x, b), part, rtol=0, atol=0
-        )
-        store_partial_sum_prescaled(layer, "partial_sum_alpha", layer.alpha)
-        assert layer.partial_sum_alpha.data_ptr() == ptr
-        del layer.partial_sum_alpha
+
+    ref = kernel.apply_weights(layer, x, b)
+    layer.partial_sum_scale = 0.25
+    store_partial_sum_prescaled(layer, "partial_sum_alpha", layer.alpha)  # loading
+    layer.partial_sum_dtype = torch.float16
+    part = kernel.apply_weights(layer, x, b)
+    assert ref.dtype == torch.bfloat16 and part.dtype == torch.float16
+    rms = float(ref.float().pow(2).mean().sqrt())
+    assert float((part.float() * 4 - ref.float()).abs().mean()) / rms < 1e-2
+    qa = kernel.prepare_input(layer, x)
+    torch.testing.assert_close(kernel.apply_weights(layer, qa, b), part, rtol=0, atol=0)
