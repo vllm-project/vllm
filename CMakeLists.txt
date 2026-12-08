@@ -576,7 +576,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
     set(SM100_ARCHS
       12.8: 10.0a 10.1a 10.3a
-      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a 10.1a 10.3a
+      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a and 10.3a
     )
     set(SM120_ARCHS
       12.8: 12.0a 12.1a
