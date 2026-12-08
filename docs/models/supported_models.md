@@ -850,6 +850,13 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `--monokernel` or `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
+    On ROCm gfx950 (MI355X), `--monokernel` serves `MuseSparkForConditionalGeneration`
+    with a BF16 or an FP8 (`--kv-cache-dtype fp8`, e4m3) KV cache in 16-token blocks
+    (`--block-size 16`). With the FP8 cache,
+    `--attention-config '{"use_prefill_query_quantization": true}'` also runs the
+    prefill attention with an FP8 query.
+
+!!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
     the same vLLM implementation.
     Audio inputs are only supported by the Omni variants; `NemotronH_Nano_VL_V2`
