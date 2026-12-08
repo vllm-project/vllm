@@ -4821,11 +4821,22 @@ def test_hash_lookahead_identical_prompt_hit(
 
 
 @pytest.mark.parametrize("lookahead", [1, 3])
-def test_sparse_retention_keeps_the_lookahead_replay_boundary(lookahead: int):
+@pytest.mark.parametrize(
+    ("spec_types", "for_connector"),
+    [
+        (["full", "sliding_window", "sliding_window"], False),
+        (["sliding_window"], False),
+        (["full", "mamba"], True),
+    ],
+    ids=["full+2sw", "sw", "full+mamba-connector"],
+)
+def test_sparse_retention_keeps_the_lookahead_replay_boundary(
+    lookahead: int, spec_types: list[str], for_connector: bool
+):
     """A resend reaches only the blocks whose lookahead tokens are known."""
     block_size, num_tokens = 16, 66
     manager = make_kv_cache_manager(
-        make_kv_cache_config_hybrid_model(block_size, 64, 2),
+        _make_hybrid_kv_cache_config(block_size, 64, spec_types),
         max_model_len=1024,
         enable_caching=True,
         hash_block_size=block_size,
@@ -4842,9 +4853,13 @@ def test_sparse_retention_keeps_the_lookahead_replay_boundary(lookahead: int):
     resend = make_request(
         "resend", token_ids, block_size, sha256, num_hash_lookahead_tokens=lookahead
     )
-    _, num_computed_tokens, _ = manager.get_computed_blocks(resend)
+    lookup = (
+        manager.get_computed_blocks_for_connector
+        if for_connector
+        else manager.get_computed_blocks
+    )
     # With three lookahead tokens, the block ending at 64 has no hash.
-    assert num_computed_tokens == (64 if lookahead == 1 else 48)
+    assert lookup(resend)[1] == (64 if lookahead == 1 else 48)
 
 
 @pytest.mark.parametrize("lookahead", [1, 2])

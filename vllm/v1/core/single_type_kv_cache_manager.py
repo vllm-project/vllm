@@ -1187,7 +1187,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # O(max_num_blocks / sliding_window_contiguous_blocks +
         # sliding_window_contiguous_blocks),
         # which is good for low cache hit rate scenarios.
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks
             for _ in range(len(kv_cache_group_ids))
@@ -2051,7 +2051,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     break
             return computed_blocks, hit_length
 
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         # Search from right to left and early stop when a match is found.
         for i in range(max_num_blocks - 1, -1, -1):
             if cached_block := block_pool.get_cached_block(
