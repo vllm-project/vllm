@@ -12,6 +12,7 @@ import random
 
 import pytest
 
+from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.core.sched import pending_tree
@@ -334,3 +335,144 @@ def test_pending_tree_walk_only_with_shared_prefixes():
     scheduler.add_request(shared)
     scheduler._reorder_waiting_peek_lpm()
     assert probed == []
+
+
+# --- KV connector tiers (e.g. LMCache's CPU tier), mirrored from KV events ---
+
+CHUNK = 64  # tokens per connector chunk in these tests: 4 blocks of 16
+
+
+def _stored(chunks, parent, medium="CPU", start=0):
+    """A BlockStored event for consecutive chunks of one prefix. Chunk hashes
+    are made up (the connector's own), as the mirror only chains vLLM's."""
+    tokens = [t for c in chunks for t in c]
+    hashes = [hash((start, i, tuple(c))) for i, c in enumerate(chunks)]
+    event = BlockStored(
+        block_hashes=hashes,
+        parent_block_hash=parent,
+        token_ids=tokens,
+        block_size=CHUNK,
+        lora_id=None,
+        medium=medium,
+        lora_name=None,
+    )
+    return event, hashes
+
+
+def _mirror():
+    return pending_tree.TierMirror(16, sha256)
+
+
+def test_tier_mirror_hit_follows_stored_chunks():
+    prompt = list(range(1000, 1200))
+    (req,) = _prompt_requests([prompt])
+    mirror = _mirror()
+    assert mirror.hit_blocks(req.block_hashes) == 0
+    e1, (h1,) = _stored([prompt[0:64]], None)
+    e2, (h2, h3) = _stored([prompt[64:128], prompt[128:192]], h1, start=1)
+    mirror.apply([e1, e2])
+    assert mirror.hit_blocks(req.block_hashes) == 12
+    # A GPU (or untagged) event is the prefix cache's, not the tier's.
+    gpu, _ = _stored([list(range(64))], None, medium="GPU")
+    mirror.apply([gpu])
+    assert len(mirror._end) == 3
+    # Evicting a middle chunk ends the prefix there.
+    mirror.apply([BlockRemoved(block_hashes=[h2], medium="CPU")])
+    assert mirror.hit_blocks(req.block_hashes) == 4
+    # A different prompt shares nothing.
+    (other,) = _prompt_requests([list(range(2000, 2200))])
+    assert mirror.hit_blocks(other.block_hashes) == 0
+    mirror.apply([AllBlocksCleared()])
+    assert not mirror and mirror.hit_blocks(req.block_hashes) == 0
+
+
+def test_tier_mirror_unfull_chunk_and_unknown_parent():
+    prompt = list(range(3000, 3100))
+    (req,) = _prompt_requests([prompt])
+    mirror = _mirror()
+    e1, (h1,) = _stored([prompt[0:64]], None)
+    # An unfull last chunk: its full blocks count (32 of 36 tokens here).
+    e2, _ = _stored([prompt[64:100]], h1, start=1)
+    mirror.apply([e1, e2])
+    assert mirror.hit_blocks(req.block_hashes) == 6
+    # A chunk whose parent the mirror never saw cannot extend any prefix.
+    orphan, _ = _stored([list(range(64))], 12345, start=9)
+    mirror.apply([orphan])
+    assert len(mirror._end) == 2
+
+
+def test_tier_walk_matches_per_request_hits():
+    # The pending tree's walk against the mirror gives each request the hit
+    # hit_blocks gives it, for random prompts sharing prefixes.
+    scheduler = _peek_scheduler()
+    rng = random.Random(1)
+    bases = [[rng.randrange(1000) for _ in range(320)] for _ in range(4)]
+    mirror = scheduler.tier_mirror = _mirror()
+    for b in bases[:3]:
+        chunks = [b[i : i + CHUNK] for i in range(0, rng.choice([64, 192, 320]), CHUNK)]
+        event, hashes = _stored(chunks, None, start=id(b))
+        mirror.apply([event])
+    # An unfull chunk after the first chunk of base 3.
+    e, (h,) = _stored([bases[3][:64]], None, start=7)
+    mirror.apply([e, _stored([bases[3][64:100]], h, start=8)[0]])
+    prompts = [
+        rng.choice(bases)[: rng.randrange(1, 320)] + [rng.randrange(1000)] * 3
+        for _ in range(60)
+    ]
+    waiting = _prompt_requests(prompts)
+    for r in waiting:
+        scheduler.add_request(r)
+    tree = scheduler.pending_tree
+    tree.sync(waiting)
+    walked = tree.tier_blocks(mirror)
+    expected = [mirror.hit_blocks(r.block_hashes) for r in waiting]
+    assert [walked[tree.tree_id(r)] for r in waiting] == expected
+    assert any(expected) and not all(expected)
+    # Ranking counts the tier like the GPU cache (the last token recomputed).
+    hits = scheduler._peek_cached_tokens(waiting)
+    assert hits == [
+        min(b, (r.num_tokens - 1) // 16) * 16 for b, r in zip(expected, waiting)
+    ]
+
+
+def test_tier_hit_ranks_ahead_and_gpu_hit_still_counts():
+    scheduler = _peek_scheduler()
+    gpu_base, tier_base, cold = (list(range(k, k + 200)) for k in (0, 5000, 9000))
+    _cache(scheduler, _prompt_requests([gpu_base[:64]]))
+    mirror = scheduler.tier_mirror = _mirror()
+    chunks = [tier_base[i : i + CHUNK] for i in range(0, 192, CHUNK)]
+    mirror.apply([_stored(chunks, None)[0]])
+    reqs = _prompt_requests([cold, gpu_base, tier_base, cold[:150]])
+    for r in reqs:
+        scheduler.add_request(r)
+    scheduler._reorder_waiting_peek_lpm()
+    # tier 192 tokens, GPU 64, then the cold ones by arrival.
+    assert _order(scheduler) == ["p2", "p1", "p0", "p3"]
+
+
+def test_tier_mirror_needs_kv_events_and_a_connector():
+    # Without a KV connector (or with its events off) there is no tier to
+    # mirror, and ranking uses the GPU prefix cache only.
+    assert _peek_scheduler().tier_mirror is None
+
+
+def test_connector_events_reach_the_tier_mirror():
+    # The connector's tier events feed the mirror on the scheduler's own path
+    # (update_from_output), and are still published unchanged.
+    from tests.v1.kv_connector.unit.utils import MockKVConfig
+    from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+
+    scheduler = _peek_scheduler(use_kv_connector=MockKVConfig(matched_tokens=0))
+    assert scheduler.tier_mirror is None  # KV cache events are off
+    scheduler.enable_kv_cache_events = True
+    scheduler.tier_mirror = scheduler._make_tier_mirror()
+    assert scheduler.tier_mirror is not None and not scheduler.tier_mirror
+    prompt = list(range(7000, 7200))
+    event, _ = _stored([prompt[0:64], prompt[64:128]], None)
+    scheduler.connector.take_events = lambda: (event,)
+    published = []
+    scheduler.kv_event_publisher.publish = published.append
+    scheduler.update_from_output(scheduler.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)
+    assert published and published[0].events == [event]
+    (req,) = _prompt_requests([prompt])
+    assert scheduler.tier_mirror.hit_blocks(req.block_hashes) == 8

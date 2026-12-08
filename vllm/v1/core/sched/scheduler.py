@@ -58,7 +58,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.core.sched.pending_tree import PendingTree
+from vllm.v1.core.sched.pending_tree import PendingTree, TierMirror
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
@@ -473,6 +473,9 @@ class Scheduler(SchedulerInterface):
             and self.cache_config.enable_prefix_caching
         )
         self.pending_tree: PendingTree | None = None
+        # Prefixes a KV connector holds on its own tiers (e.g. LMCache's CPU
+        # tier), from its KV events; counted with the GPU prefix cache.
+        self.tier_mirror: TierMirror | None = None
         # Whether one walk of the pending tree gives get_num_cached_tokens:
         # a single full-attention group hashed at its own block size.
         self.pending_tree_hits = False
@@ -500,6 +503,7 @@ class Scheduler(SchedulerInterface):
                     "cache_aware_admission_window is ignored with scheduling "
                     "policy 'peek-lpm', which reorders the whole waiting queue."
                 )
+            self.tier_mirror = self._make_tier_mirror()
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -3046,6 +3050,8 @@ class Scheduler(SchedulerInterface):
         # collect KV cache events from connector
         if self.connector is not None:
             connector_events = list(self.connector.take_events())
+            if connector_events and self.tier_mirror is not None:
+                self.tier_mirror.apply(connector_events)
             if connector_events:
                 if events is None:
                     events = connector_events
@@ -3255,9 +3261,51 @@ class Scheduler(SchedulerInterface):
         for request in reversed(reordered):
             waiting.prepend_request(request)
 
+    def _make_tier_mirror(self) -> TierMirror | None:
+        """A mirror of the KV connector's lower tiers, when its KV events
+        report them; None otherwise."""
+        if self.connector is None or not self.peek_lpm:
+            return None
+        if not self.enable_kv_cache_events:
+            logger.info(
+                "peek-lpm ranks by the GPU prefix cache only: enable KV cache "
+                "events (--kv-events-config) for the KV connector's tiers, such "
+                "as LMCache's CPU tier, to count too."
+            )
+            return None
+        if self.num_hash_lookahead_tokens:
+            return None  # hashes then cover tokens past the block
+        from vllm.utils.hashing import get_hash_fn_by_name
+
+        hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
+        return TierMirror(self.hash_block_size, hash_fn)
+
     def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
-        """Each request's cached prefix, as `get_num_cached_tokens` gives it.
-        With `pending_tree_hits`, the pending tree must hold exactly `reqs`."""
+        """Each request's cached prefix: the GPU prefix cache's, as
+        `get_num_cached_tokens` gives it, or the KV connector's tiers' when
+        longer. With `pending_tree_hits`, the pending tree must hold exactly
+        `reqs`."""
+        hits = self._peek_gpu_cached_tokens(reqs)
+        mirror = self.tier_mirror
+        if not mirror:
+            return hits
+        bs = self.hash_block_size
+        tree = self.pending_tree
+        lookup_enabled = self.kv_cache_manager.prefix_cache_lookup_enabled
+        if self.pending_tree_hits and tree is not None and tree.tree.has_sharing():
+            tier = tree.tier_blocks(mirror)
+            blocks = [tier[tree.tree_id(r)] for r in reqs]
+        else:
+            blocks = [mirror.hit_blocks(r.block_hashes) for r in reqs]
+        # The last token is always recomputed, as for the GPU cache.
+        return [
+            max(hit, min(b, (r.num_tokens - 1) // bs) * bs)
+            if b and lookup_enabled(r)
+            else hit
+            for hit, b, r in zip(hits, blocks, reqs)
+        ]
+
+    def _peek_gpu_cached_tokens(self, reqs: list[Request]) -> list[int]:
         tree = self.pending_tree
         kv_cache_manager = self.kv_cache_manager
         # Outside the walk's scope, or with no shared prefix to check once
