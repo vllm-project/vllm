@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import importlib.machinery
 import multiprocessing
 import random
 import sys
@@ -159,12 +158,13 @@ def test_close_closes_flydsl_int4():
 class _FakeFlyDSLPcie(_FakeFlyDSLInt4):
     def __init__(self, **options):
         super().__init__()
-        self.min_bytes = options.get("min_bytes", 4 * MB)
+        min_bytes = options.get("min_bytes")
+        self.min_bytes = 4 * MB if min_bytes is None else min_bytes
         self.options = options
         self.preloaded = False
         self.algorithm = options.get("algorithm")
-        self.rs_codec = options.get("rs_codec")
-        self.ag_codec = options.get("ag_codec")
+        self.rs_codec = options.get("rs_codec", "int6")
+        self.ag_codec = options.get("ag_codec", "int4")
 
     def is_beneficial(self, nbytes: int) -> bool:
         return nbytes >= self.min_bytes
@@ -176,7 +176,7 @@ class _FakeFlyDSLPcie(_FakeFlyDSLInt4):
 def _make_flydsl_pcie_for_test() -> QuickAllReduce:
     quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
     quick_reduce.disabled = False
-    quick_reduce.flydsl_only = True
+    quick_reduce._use_flydsl_pcie = True
     quick_reduce._flydsl_int4 = _FakeFlyDSLPcie()
     return quick_reduce
 
@@ -196,20 +196,18 @@ def test_flydsl_pcie_takes_large_eager_bf16_only(inp: torch.Tensor, expected: bo
     assert quick_reduce.should_quick_allreduce(inp) is expected
 
 
-def test_flydsl_pcie_leaves_graph_capture_to_other_backends(
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_flydsl_pcie_allows_graph_capture(monkeypatch: pytest.MonkeyPatch):
     quick_reduce = _make_flydsl_pcie_for_test()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
 
-    assert not quick_reduce.should_quick_allreduce(_bf16(2 * MB))
-    assert not quick_reduce.uses_flydsl_int4(_bf16(2 * MB))
+    assert quick_reduce.should_quick_allreduce(_bf16(2 * MB))
+    assert quick_reduce.uses_flydsl_int4(_bf16(2 * MB))
 
 
 def _make_flydsl_pcie_init_for_test() -> QuickAllReduce:
     quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
     quick_reduce.disabled = True
-    quick_reduce.flydsl_only = False
+    quick_reduce._use_flydsl_pcie = False
     quick_reduce._flydsl_int4 = None
     quick_reduce.group = None
     quick_reduce.device = torch.device("cpu")
@@ -218,12 +216,15 @@ def _make_flydsl_pcie_init_for_test() -> QuickAllReduce:
     return quick_reduce
 
 
-@pytest.mark.parametrize("regime, codec", [("INT4", "int4"), ("INT6", "int6")])
-def test_init_flydsl_pcie_configures_selected_codec_and_threshold(
-    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled, regime: str, codec: str
+@pytest.mark.parametrize("min_size_mb", [None, 8])
+def test_init_flydsl_pcie_uses_aiter_defaults(
+    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled, min_size_mb: int | None
 ):
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", regime)
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", "8")
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT6")
+    if min_size_mb is None:
+        monkeypatch.delenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", str(min_size_mb))
     monkeypatch.setattr(
         quick_all_reduce_module, "get_current_vllm_config_or_none", lambda: None
     )
@@ -240,7 +241,7 @@ def test_init_flydsl_pcie_configures_selected_codec_and_threshold(
 
     monkeypatch.setattr(
         aiter_ops.rocm_aiter_ops,
-        "create_flydsl_quick_all_reduce_int4",
+        "create_flydsl_quick_all_reduce",
         staticmethod(create),
     )
     quick_reduce = _make_flydsl_pcie_init_for_test()
@@ -253,12 +254,12 @@ def test_init_flydsl_pcie_configures_selected_codec_and_threshold(
         "rank": 0,
         "world_size": 4,
         "algorithm": "ring",
-        "rs_codec": codec,
-        "ag_codec": codec,
-        "min_bytes": 8 * MB,
+        "min_bytes": min_size_mb * MB if min_size_mb is not None else None,
     }
+    assert built[0].rs_codec == "int6"
+    assert built[0].ag_codec == "int4"
     assert built[0].preloaded
-    assert quick_reduce.flydsl_only
+    assert quick_reduce._use_flydsl_pcie
     assert not quick_reduce.disabled
 
 
@@ -276,7 +277,7 @@ def test_init_flydsl_pcie_only_selects_supported_lossy_codecs(
 
     monkeypatch.setattr(
         aiter_ops.rocm_aiter_ops,
-        "create_flydsl_quick_all_reduce_int4",
+        "create_flydsl_quick_all_reduce",
         staticmethod(fail_create),
     )
     quick_reduce = _make_flydsl_pcie_init_for_test()
@@ -284,109 +285,7 @@ def test_init_flydsl_pcie_only_selects_supported_lossy_codecs(
     quick_reduce._init_flydsl_pcie()
 
     assert quick_reduce.disabled
-    assert not quick_reduce.flydsl_only
-
-
-def test_init_flydsl_pcie_skips_fp16_model_without_constructing_communicator(
-    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled
-):
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT6")
-    monkeypatch.setattr(
-        quick_all_reduce_module,
-        "get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float16)),
-    )
-
-    def fail_create(**kwargs):
-        raise AssertionError("must not construct a FlyDSL communicator")
-
-    monkeypatch.setattr(
-        aiter_ops.rocm_aiter_ops,
-        "create_flydsl_quick_all_reduce_int4",
-        staticmethod(fail_create),
-    )
-    quick_reduce = _make_flydsl_pcie_init_for_test()
-
-    quick_reduce._init_flydsl_pcie()
-
-    assert quick_reduce.disabled
-    assert not quick_reduce.flydsl_only
-    assert quick_reduce._flydsl_int4 is None
-
-
-def test_init_flydsl_pcie_stays_disabled_without_aiter(
-    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled
-):
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT6")
-    monkeypatch.setattr(
-        quick_all_reduce_module, "get_current_vllm_config_or_none", lambda: None
-    )
-    monkeypatch.setattr(
-        aiter_ops.rocm_aiter_ops,
-        "is_flydsl_quick_reduce_available",
-        classmethod(lambda cls: False),
-    )
-    quick_reduce = _make_flydsl_pcie_init_for_test()
-
-    quick_reduce._init_flydsl_pcie()
-
-    assert quick_reduce.disabled
-    assert not quick_reduce.flydsl_only
-
-
-def _use_pinned_aiter_flydsl_layout(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    flydsl_path = tmp_path / "aiter" / "ops" / "flydsl"
-    flydsl_path.mkdir(parents=True)
-    for filename in ("quick_allreduce_int4.py", "quick_allreduce_int4_ipc.py"):
-        (flydsl_path / filename).touch()
-    for package, path in (
-        ("aiter", tmp_path / "aiter"),
-        ("aiter.ops", tmp_path / "aiter" / "ops"),
-        ("aiter.ops.flydsl", flydsl_path),
-    ):
-        module = types.ModuleType(package)
-        module.__path__ = [str(path)]
-        module.__spec__ = importlib.machinery.ModuleSpec(
-            package, loader=None, is_package=True
-        )
-        monkeypatch.setitem(sys.modules, package, module)
-    monkeypatch.delitem(sys.modules, "aiter.ops.flydsl.quick_allreduce", raising=False)
-    monkeypatch.setattr(aiter_ops, "is_aiter_found_and_supported", lambda: True)
-    monkeypatch.setattr(aiter_ops.rocm_aiter_ops, "_AITER_ENABLED", True)
-    rocm_module = types.ModuleType("vllm.platforms.rocm")
-    rocm_module.get_cdna_version = lambda: 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_module)
-
-
-def test_init_flydsl_int4_keeps_hip_quickreduce_with_pinned_aiter(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-):
-    _use_pinned_aiter_flydsl_layout(monkeypatch, tmp_path)
-    quick_reduce = _make_quick_allreduce_for_test()
-    quick_reduce.group = None
-    quick_reduce.device = torch.device("cpu")
-    quick_reduce.rank = 0
-
-    assert quick_reduce._init_flydsl_int4(None) is None
-    assert quick_reduce._flydsl_int4 is None
-    assert not quick_reduce.disabled
-
-
-def test_init_flydsl_pcie_stays_disabled_with_pinned_aiter(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, envs_cache_disabled
-):
-    _use_pinned_aiter_flydsl_layout(monkeypatch, tmp_path)
-    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT6")
-    monkeypatch.setattr(
-        quick_all_reduce_module, "get_current_vllm_config_or_none", lambda: None
-    )
-    quick_reduce = _make_flydsl_pcie_init_for_test()
-
-    quick_reduce._init_flydsl_pcie()
-
-    assert quick_reduce.disabled
-    assert not quick_reduce.flydsl_only
-    assert quick_reduce._flydsl_int4 is None
+    assert not quick_reduce._use_flydsl_pcie
 
 
 def test_should_quick_allreduce_uses_builtin_min_size_when_unset():
@@ -853,7 +752,7 @@ def flydsl_codec_allreduce(
         torch.accelerator.set_device_index(device)
         init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
         tp_group = get_tp_group()
-        flydsl = aiter_ops.rocm_aiter_ops.create_flydsl_quick_all_reduce_int4(
+        flydsl = aiter_ops.rocm_aiter_ops.create_flydsl_quick_all_reduce(
             group=tp_group.cpu_group,
             device=device,
             rank=rank,

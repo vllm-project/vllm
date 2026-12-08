@@ -46,11 +46,9 @@ MB = 1024 * KB
 class QuickAllReduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 8]
     _SUPPORTED_DTYPES = [torch.float16, torch.bfloat16]
-    # Keep small PCIe collectives exact; quantization only pays at large sizes.
-    _FLYDSL_PCIE_MIN_SIZE = 4 * MB
-    _FLYDSL_PCIE_CODECS = {"INT4": "int4", "INT6": "int6"}
+    _FLYDSL_PCIE_CODECS = {"INT4", "INT6"}
     # Set on PCIe-only groups that run AITER's FlyDSL QuickReduce alone.
-    flydsl_only = False
+    _use_flydsl_pcie = False
     # The following data is based on kernel tests.
     # In this order [FP, INT8, INT6, INT4, INT3].
     _QR_MIN_SIZE = {
@@ -95,7 +93,7 @@ class QuickAllReduce:
 
         """
         self.disabled = True
-        self.flydsl_only = False
+        self._use_flydsl_pcie = False
         self._flydsl_int4: Any = None
         if not self._rocm_arch_available():
             logger.debug(
@@ -271,12 +269,13 @@ class QuickAllReduce:
             or not rocm_aiter_ops.is_flydsl_quick_reduce_available()
         ):
             return None
-        flydsl_int4 = rocm_aiter_ops.create_flydsl_quick_all_reduce_int4(
+        flydsl_int4 = rocm_aiter_ops.create_flydsl_quick_all_reduce(
             group=self.group,
             device=self.device,
             rank=self.rank,
             world_size=self.world_size,
             algorithm="mesh",
+            min_bytes=0,
         )
         # Build the kernels and run one real all-reduce on every rank, so the
         # JIT stays out of the first prefill and out of CUDA graph capture.
@@ -305,8 +304,7 @@ class QuickAllReduce:
     def _init_flydsl_pcie(self) -> None:
         """Initialize the selected FlyDSL ring route for a PCIe-only group."""
         regime = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
-        codec = self._FLYDSL_PCIE_CODECS.get(regime)
-        if codec is None:
+        if regime not in self._FLYDSL_PCIE_CODECS:
             if regime not in ("FP", "NONE"):
                 logger.warning(
                     "Custom quick allreduce on PCIe-only TP4/TP8 supports INT4 "
@@ -342,28 +340,24 @@ class QuickAllReduce:
             )
             return
         min_size = self._get_qr_min_size(None)
-        if min_size is None:
-            min_size = self._FLYDSL_PCIE_MIN_SIZE
-        flydsl = rocm_aiter_ops.create_flydsl_quick_all_reduce_int4(
+        flydsl = rocm_aiter_ops.create_flydsl_quick_all_reduce(
             group=self.group,
             device=self.device,
             rank=self.rank,
             world_size=self.world_size,
             algorithm="ring",
-            rs_codec=codec,
-            ag_codec=codec,
             min_bytes=min_size,
         )
         flydsl.preload()
         logger.info(
             "Using AITER FlyDSL ring QuickReduce on PCIe for eager BF16 payloads "
             "of %d MB and more: rs_codec=%s ag_codec=%s.",
-            min_size // MB,
+            flydsl.min_bytes // MB,
             flydsl.rs_codec,
             flydsl.ag_codec,
         )
         self._flydsl_int4 = flydsl
-        self.flydsl_only = True
+        self._use_flydsl_pcie = True
         self.disabled = False
 
     @staticmethod
@@ -422,7 +416,7 @@ class QuickAllReduce:
         """Check if quickreduce is available."""
         if self.disabled:
             return False
-        if self.flydsl_only:
+        if self._use_flydsl_pcie:
             nbytes = inp.numel() * inp.element_size()
             return (
                 inp.dtype == torch.bfloat16
@@ -430,7 +424,6 @@ class QuickAllReduce:
                 and inp.data_ptr() % 16 == 0
                 and nbytes % 16 == 0
                 and self._flydsl_int4.is_beneficial(nbytes)
-                and not torch.cuda.is_current_stream_capturing()
             )
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False
@@ -457,7 +450,7 @@ class QuickAllReduce:
         # as QR uses static IPC buffer.
         if out is None:
             out = torch.empty_like(inp)
-        if self.flydsl_only or self._use_flydsl_int4(inp):
+        if self._use_flydsl_pcie or self._use_flydsl_int4(inp):
             self._flydsl_int4.allreduce(inp, out)
             return out
         ops.qr_all_reduce(
@@ -477,7 +470,7 @@ class QuickAllReduce:
     def uses_flydsl_int4(self, inp: torch.Tensor) -> bool:
         """Whether `all_reduce` runs `inp` through FlyDSL QuickReduce."""
         return self.should_quick_allreduce(inp) and (
-            self.flydsl_only or self._use_flydsl_int4(inp)
+            self._use_flydsl_pcie or self._use_flydsl_int4(inp)
         )
 
     def _get_qr_quant_level(self, inp: torch.Tensor) -> int:

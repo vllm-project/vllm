@@ -2801,7 +2801,7 @@ class rocm_aiter_ops:
             return False
 
     @staticmethod
-    def create_flydsl_quick_all_reduce_int4(
+    def create_flydsl_quick_all_reduce(
         *,
         group: Any,
         device: Any,
