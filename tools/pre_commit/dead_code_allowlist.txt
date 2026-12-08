@@ -253,6 +253,8 @@ vllm/model_executor/layers/vocab_parallel_embedding.py:unused-attribute:VocabPar
 vllm/model_executor/layers/vocab_parallel_embedding.py:unused-method:VocabParallelEmbeddingShardIndices.num_added_vocab_padding
 vllm/model_executor/model_loader/tensorizer.py:unused-attribute:TensorizerArgs.file_obj
 vllm/model_executor/model_loader/tensorizer.py:unused-method:TensorizerArgs.from_cli_args
+vllm/model_executor/models/opencua.py:unused-method:OpenCUAProcessor.check_argument_for_proper_class
+vllm/model_executor/models/opencua.py:unused-method:OpenCUAProcessor.get_attributes
 vllm/model_executor/models/registry.py:unused-method:_ModelRegistry.is_multimodal_raw_input_only_model
 vllm/model_executor/offloader/prefetch.py:unused-attribute:_ModuleOffloader._buffer_slot_idx
 vllm/models/deepseek_v41/amd/rocm.py:unused-function:apply_pre_quantized_block_scaled_mm
