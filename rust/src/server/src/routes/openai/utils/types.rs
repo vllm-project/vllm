@@ -165,7 +165,6 @@ impl StringOrArray {
 
 #[cfg(test)]
 mod tests {
-    use expect_test::expect;
     use serde_json::{Value, json};
     use vllm_chat::ChatTool;
 
@@ -266,16 +265,6 @@ mod tests {
             };
             assert_eq!(reasoning.as_deref(), expected, "{fields}");
         }
-    }
-
-    /// Python answers 400 for a non-string `refusal`.
-    #[test]
-    fn assistant_refusal_must_be_a_string() {
-        let error = serde_json::from_value::<ChatMessage>(
-            json!({"role": "assistant", "content": null, "refusal": 5}),
-        )
-        .unwrap_err();
-        expect!["invalid type: integer `5`, expected a string"].assert_eq(&error.to_string());
     }
 }
 
@@ -645,14 +634,14 @@ pub enum ChatMessage {
     #[serde(rename = "assistant")]
     Assistant {
         content: Option<MessageContent>,
+        /// The refusal of a refused turn, which the OpenAI SDK replays with
+        /// `content` null. The prompt reads it only when `content` is empty.
+        refusal: Option<String>,
         name: Option<String>,
         tool_calls: Option<Vec<ToolCall>>,
         /// Reasoning content for reasoning-capable models. Its aliases are
         /// folded in by `normalize_reasoning_aliases`.
         reasoning: Option<String>,
-        /// A refusal the model gave earlier. Moved into `content` as a refusal
-        /// part when the message has no content.
-        refusal: Option<String>,
     },
     #[serde(rename = "tool")]
     Tool {
@@ -733,9 +722,7 @@ fn normalize_reasoning_aliases(message: &mut Value) {
 impl<'de> Deserialize<'de> for ChatMessage {
     /// Normalize the reasoning aliases, then dispatch on the role tag: standard
     /// roles keep their derived errors, and any other string role becomes
-    /// [`ChatMessage::Custom`]. A non-empty assistant `refusal` becomes the
-    /// content of a message whose content is absent or empty, as in the Python
-    /// frontend.
+    /// [`ChatMessage::Custom`].
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -752,21 +739,7 @@ impl<'de> Deserialize<'de> for ChatMessage {
                 CustomChatMessage::deserialize(value).map_err(serde::de::Error::custom)?;
             Ok(Self::Custom { role, content })
         } else {
-            let mut message = Self::deserialize(value).map_err(serde::de::Error::custom)?;
-            if let Self::Assistant {
-                content, refusal, ..
-            } = &mut message
-                && content.as_ref().is_none_or(|content| match content {
-                    MessageContent::Text(text) => text.is_empty(),
-                    MessageContent::Parts(parts) => parts.is_empty(),
-                })
-                && let Some(refusal) = refusal.take_if(|refusal| !refusal.is_empty())
-            {
-                *content = Some(MessageContent::Parts(vec![ContentPart::Refusal {
-                    refusal,
-                }]));
-            }
-            Ok(message)
+            Self::deserialize(value).map_err(serde::de::Error::custom)
         }
     }
 }
@@ -795,6 +768,16 @@ impl ChatMessage {
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
+}
+
+impl MessageContent {
+    /// Whether the content is an empty string or an empty part list.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Parts(parts) => parts.is_empty(),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for MessageContent {

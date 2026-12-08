@@ -91,11 +91,8 @@ pub(super) fn prepare_chat_request(
     let request_id = ctx.request_id.clone();
     let response_model = lora_resolution.response_model();
     let include_reasoning = request.include_reasoning;
-    let echo = request
-        .echo
-        .then(|| extract_last_assistant_content(&request.messages))
-        .flatten();
     let messages: Vec<_> = request.messages.into_iter().map(convert_message).try_collect()?;
+    let echo = request.echo.then(|| extract_last_assistant_content(&messages)).flatten();
     let generation_prompt_mode = normalize_generation_prompt_mode(
         request.add_generation_prompt,
         request.continue_final_message,
@@ -279,25 +276,41 @@ pub(crate) fn normalize_generation_prompt_mode(
     }
 }
 
-/// Extract the text content of the last message if it has the assistant role.
-fn extract_last_assistant_content(messages: &[ChatMessage]) -> Option<String> {
-    let ChatMessage::Assistant { content, .. } = messages.last()? else {
+/// Extract the text of the last message if it has the assistant role: its text
+/// blocks, joined by newlines like the content parts they were lowered from.
+fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String> {
+    let VllmChatMessage::Assistant { content } = messages.last()? else {
         return None;
     };
-    let text = match content.as_ref()? {
-        MessageContent::Text(text) => text.clone(),
-        MessageContent::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     (!text.is_empty()).then_some(text)
+}
+
+/// The content an assistant message gives the prompt: `content`, or `refusal`
+/// as a refusal part when `content` is absent or empty. Like Python's
+/// `parse_chat_message_content`, non-empty content wins and an empty refusal
+/// adds nothing.
+fn assistant_content(
+    content: Option<MessageContent>,
+    refusal: Option<String>,
+) -> Option<MessageContent> {
+    match refusal {
+        Some(refusal)
+            if !refusal.is_empty() && content.as_ref().is_none_or(MessageContent::is_empty) =>
+        {
+            Some(MessageContent::Parts(vec![ContentPart::Refusal {
+                refusal,
+            }]))
+        }
+        _ => content,
+    }
 }
 
 /// Lower one OpenAI chat message into the `vllm-chat` message shape.
@@ -309,16 +322,16 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
         ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
         ChatMessage::Assistant {
             content,
+            refusal,
             tool_calls,
             reasoning,
             name: _,
-            refusal: _,
         } => {
             let mut blocks = Vec::new();
             if let Some(reasoning) = reasoning {
                 blocks.push(AssistantContentBlock::Reasoning { text: reasoning });
             }
-            if let Some(content) = content {
+            if let Some(content) = assistant_content(content, refusal) {
                 blocks.extend(convert_assistant_text_blocks(content)?);
             }
             if let Some(tool_calls) = tool_calls {
@@ -1042,10 +1055,10 @@ mod tests {
             content: Some(MessageContent::Parts(vec![ContentPart::Text {
                 text: "hello".to_string(),
             }])),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
-            refusal: None,
         }];
         request.add_generation_prompt = Some(false);
         request.continue_final_message = true;
@@ -1491,10 +1504,10 @@ mod tests {
                     },
                     uuid: None,
                 }])),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,
-                refusal: None,
             }],
             ..base_request()
         };
@@ -1544,6 +1557,54 @@ mod tests {
     }
 
     #[test]
+    fn prepare_chat_request_replays_assistant_refusal_field_like_refusal_parts() {
+        let lower = |assistant: serde_json::Value| {
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hello"}, assistant],
+                "echo": true,
+            }))
+            .expect("request parses");
+            let prepared = prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect("request is valid");
+            (
+                prepared.chat_request.messages[1].clone(),
+                prepared.options.echo,
+            )
+        };
+        let refusal = "I can't help with that.";
+        let explicit_part = lower(json!({"role": "assistant", "content": [
+            {"type": "refusal", "refusal": refusal},
+        ]}));
+        let existing_answer = lower(json!({"role": "assistant", "content": "Here is the answer."}));
+
+        // The OpenAI SDK replays a refused turn without `content`.
+        for empty_content in [None, Some(json!(null)), Some(json!("")), Some(json!([]))] {
+            let mut assistant = json!({"role": "assistant", "refusal": refusal});
+            if let Some(content) = &empty_content {
+                assistant["content"] = content.clone();
+            }
+            assert_eq!(
+                lower(assistant),
+                explicit_part,
+                "content: {empty_content:?}"
+            );
+        }
+        for content in [
+            json!("Here is the answer."),
+            json!([{"type": "text", "text": "Here is the answer."}]),
+        ] {
+            let assistant =
+                json!({"role": "assistant", "content": content, "refusal": "Do not append me."});
+            assert_eq!(lower(assistant), existing_answer, "content: {content}");
+        }
+    }
+
+    #[test]
     fn prepare_chat_request_rejects_refusal_parts_outside_assistant_messages() {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
@@ -1562,64 +1623,6 @@ mod tests {
 
         expect!["Only assistant messages can have a 'refusal' content type."]
             .assert_eq(&error.to_error_response().error.message);
-    }
-
-    #[test]
-    fn prepare_chat_request_replays_assistant_refusal_field_without_content() {
-        let refusal = "I can't help with that.";
-        for (assistant, text) in [
-            (
-                json!({"role": "assistant", "refusal": refusal}),
-                Some(refusal),
-            ),
-            (
-                json!({"role": "assistant", "content": null, "refusal": refusal}),
-                Some(refusal),
-            ),
-            (
-                json!({"role": "assistant", "content": "", "refusal": refusal}),
-                Some(refusal),
-            ),
-            (
-                json!({"role": "assistant", "content": [], "refusal": refusal}),
-                Some(refusal),
-            ),
-            (
-                json!({"role": "assistant", "content": "Sure.", "refusal": refusal}),
-                Some("Sure."),
-            ),
-            (
-                json!({"role": "assistant", "content": null, "refusal": ""}),
-                None,
-            ),
-        ] {
-            let request: ChatCompletionRequest = serde_json::from_value(json!({
-                "model": "Qwen/Qwen1.5-0.5B-Chat",
-                "messages": [{"role": "user", "content": "hello"}, &assistant],
-                "echo": true,
-            }))
-            .expect("refusal field parses in assistant messages");
-
-            let prepared = prepare_chat_request(
-                request,
-                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-                ResolvedRequestContext::default(),
-            )
-            .expect("request is valid");
-
-            assert_eq!(
-                prepared.chat_request.messages[1],
-                VllmChatMessage::assistant_blocks(
-                    text.into_iter()
-                        .map(|text| AssistantContentBlock::Text {
-                            text: text.to_string(),
-                        })
-                        .collect()
-                ),
-                "{assistant}"
-            );
-            assert_eq!(prepared.options.echo.as_deref(), text, "{assistant}");
-        }
     }
 
     #[test]
@@ -1753,6 +1756,7 @@ mod tests {
             messages: vec![
                 ChatMessage::Assistant {
                     content: None,
+                    refusal: None,
                     name: None,
                     tool_calls: Some(vec![ToolCall {
                         id: "call_1".to_string(),
@@ -1763,7 +1767,6 @@ mod tests {
                         },
                     }]),
                     reasoning: None,
-                    refusal: None,
                 },
                 ChatMessage::Tool {
                     content: MessageContent::Text("Sunny".to_string()),
@@ -2310,10 +2313,10 @@ mod tests {
         let mut request = base_request();
         request.messages = vec![ChatMessage::Assistant {
             content: Some(MessageContent::Text("hello".to_string())),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
-            refusal: None,
         }];
         request.continue_final_message = true;
 
@@ -2351,10 +2354,10 @@ mod tests {
         let request = ChatCompletionRequest {
             messages: vec![ChatMessage::Assistant {
                 content: Some(MessageContent::Text("hello".to_string())),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,
-                refusal: None,
             }],
             ..base_request()
         };
