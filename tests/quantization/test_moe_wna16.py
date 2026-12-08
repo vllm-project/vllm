@@ -238,7 +238,8 @@ def test_moe_wna16_setup_forwards_selected_backend(monkeypatch):
     processed_layers: list[object] = []
     kernel = SimpleNamespace(
         fused_experts=SimpleNamespace(
-            process_weights_after_loading=processed_layers.append
+            process_weights_after_loading=processed_layers.append,
+            keep_constants=lambda layer: None,
         )
     )
 
