@@ -36,9 +36,11 @@ from vllm.v1.attention.backend import (
     AttentionImplBase,
     AttentionType,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.rocm_octave_attn import _on_rdna4
 from vllm.v1.attention.ops import rocm_octave
+from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -57,6 +59,16 @@ from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .qsa_indexer import QSAIndexer
+
+
+def _on_rdna4_device() -> bool:
+    """Whether this worker's GPU is RDNA4 (gfx1200 or gfx1201)."""
+    if not current_platform.is_rocm():
+        return False
+    arch = torch.cuda.get_device_properties(
+        torch.accelerator.current_device_index()
+    ).gcnArchName
+    return arch.split(":")[0] in ("gfx1200", "gfx1201")
 
 
 def _rdna4_sparse_wmma_geometry(
@@ -226,6 +238,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         scale: float,
         num_kv_heads: int,
         kv_cache_dtype: str,
+        model_dtype: torch.dtype | None = None,
     ) -> None:
         """Initialize QSA state and preserve the optional Octave cache path."""
         if self.dcp_world_size != 1:
@@ -244,6 +257,18 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         self.octave_fmt: rocm_octave.OctaveFormat | None = None
         self._octave_rdna4: HipOctave | None = None
         self._octave_wmma = False
+        # RDNA4 with a BF16 model and K/V cache: prefill steps that select every
+        # key run causal attention (forward_dense). unified_attention stores
+        # each token's heads from one program only for power-of-two head groups.
+        group = num_heads // num_kv_heads
+        self.dense_prefill = (
+            model_dtype == torch.bfloat16
+            and kv_cache_dtype in ("auto", "bfloat16")
+            and group * num_kv_heads == num_heads
+            and group > 0
+            and group & (group - 1) == 0
+            and _on_rdna4_device()
+        )
         if self.kv_cache_dtype in _OCTAVE_CACHE_DTYPES:
             rope_dim = rocm_octave.registered_rope_dim(self.head_size)
             if _on_rdna4():
@@ -408,6 +433,87 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             self._slocks,
         )
 
+    def kv_cache_views(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """K and V of a bf16 or fp8 cache as `[pages, page_size, kv_heads,
+        head_size]` views: the two halves of each token's K|V record."""
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache = canonicalize_singleton_dim_strides(key_cache)
+        value_cache = canonicalize_singleton_dim_strides(value_cache)
+        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            assert key_cache.dtype == torch.uint8, (
+                "fp8 KV cache must be uint8 storage; a config mismatch would "
+                "silently double the view's shape"
+            )
+            fp8_dtype = current_platform.fp8_dtype()
+            key_cache = key_cache.view(fp8_dtype)
+            value_cache = value_cache.view(fp8_dtype)
+        return key_cache, value_cache
+
+    def forward_dense(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        max_query_len: int,
+        seq_lens: torch.Tensor,
+        max_seq_len: int,
+    ) -> torch.Tensor:
+        """`forward` for a step in which every row selects all keys at or
+        before it: causal attention over each row's whole prefix."""
+        key_cache, value_cache = self.kv_cache_views(kv_cache)
+        scales = (seq_lens.shape[0], key_cache.shape[2])
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=output,
+            cu_seqlens_q=query_start_loc,
+            max_seqlen_q=max_query_len,
+            seqused_k=seq_lens,
+            max_seqlen_k=max_seq_len,
+            softmax_scale=self.scale,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=block_table,
+            softcap=0,
+            q_descale=None,
+            k_descale=layer._k_scale.expand(scales),
+            v_descale=layer._v_scale.expand(scales),
+        )
+        return output
+
+    def warmup_dense(self, layer: torch.nn.Module, block_table: torch.Tensor) -> None:
+        """Compile `forward_dense` before serving. `unified_attention` picks its
+        launch by the longest query (at most 64 rows, or more), and Triton
+        specializes integers equal to 1 or divisible by 16: here the number of
+        sequences and the row stride of the runner's `block_table`."""
+        seq_counts = [n for n in (1, 2, 16) if n <= block_table.shape[0]]
+        for rows in (16, 128):
+            for seqs in seq_counts:
+                query = layer.kv_cache.new_zeros(
+                    rows * seqs, self.num_heads, self.head_size
+                )
+                starts = rows * torch.arange(
+                    seqs + 1, dtype=torch.int32, device=query.device
+                )
+                self.forward_dense(
+                    layer,
+                    query,
+                    layer.kv_cache,
+                    torch.empty_like(query),
+                    block_table=block_table[:seqs],
+                    query_start_loc=starts,
+                    max_query_len=rows,
+                    seq_lens=starts.diff(),
+                    max_seq_len=rows,
+                )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -476,17 +582,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 self._stags,
             )
             return output
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        key_cache = canonicalize_singleton_dim_strides(key_cache)
-        value_cache = canonicalize_singleton_dim_strides(value_cache)
-        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            assert key_cache.dtype == torch.uint8, (
-                "fp8 KV cache must be uint8 storage; a config mismatch would "
-                "silently double the view's shape"
-            )
-            fp8_dtype = current_platform.fp8_dtype()
-            key_cache = key_cache.view(fp8_dtype)
-            value_cache = value_cache.view(fp8_dtype)
+        key_cache, value_cache = self.kv_cache_views(kv_cache)
         if query.dtype not in _QSA_DTYPES:
             raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16 queries")
         if key_cache.dtype not in _QSA_DTYPES and (
@@ -516,6 +612,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA indexer branch."""
 
     supports_dcp = False
+    # Set on MTP layers: later draft steps may reuse the indices step 0 wrote.
+    reuses_topk_indices = False
 
     def __init__(
         self,
@@ -633,6 +731,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.scaling,
             self.num_kv_heads,
             self.kv_cache_dtype,
+            model_dtype=model_config.dtype,
         )
         self.indexer = QSAIndexer(
             vllm_config=vllm_config,
@@ -650,6 +749,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and self.head_dim & (self.head_dim - 1) == 0
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
         )
+        self.max_decode_query_len = max_decode_query_len(vllm_config)
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.register_buffer(
             "topk_indices_buffer",
@@ -715,6 +815,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             QSAIndexerMetadata,
             metadata[self.indexer.raw_key_cache.prefix],
         )
+        # A row sees min(position + 1, seq_len) // ratio complete groups; up to
+        # output_width tokens top-k keeps all of them, so every row selects
+        # all keys at or before it. Only steps with a query longer than any
+        # decode or verify request take this path: FULL CUDA graphs capture
+        # decode steps only, which take the sparse path, and piecewise graphs
+        # rerun this method on every replay, so the choice follows each step.
+        dense = (
+            self.impl.dense_prefill
+            and indexer_metadata.max_query_len > self.max_decode_query_len
+            and indexer_metadata.max_seq_len <= self.indexer.output_width
+        )
         selected, main_outputs = self.indexer(
             hidden_states,
             positions,
@@ -723,6 +834,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv=qkv,
             slot_mapping=main_metadata.slot_mapping,
             gate_out=gate,
+            skip_scoring=dense and not self.reuses_topk_indices,
         )
         if selected.shape != (
             num_tokens,
@@ -749,6 +861,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             assert gate is not None
             gate[num_tokens:].zero_()
         assert query is not None
+        if dense:
+            output[num_tokens:].zero_()
+            impl.forward_dense(
+                self,
+                query[:num_tokens],
+                self.kv_cache,
+                output[:num_tokens],
+                block_table=main_metadata.block_table,
+                query_start_loc=indexer_metadata.query_start_loc,
+                max_query_len=indexer_metadata.max_query_len,
+                seq_lens=indexer_metadata.seq_lens,
+                max_seq_len=indexer_metadata.max_seq_len,
+            )
+            return
         impl.forward(
             self,
             query,
