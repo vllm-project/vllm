@@ -4,7 +4,10 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Any, Literal, overload
+
+import numpy as np
+import numpy.typing as npt
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -107,6 +110,35 @@ class KVCacheBlocks:
             return None
         return tuple([blk.block_id for blk in group] for group in groups)
 
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...]: ...
+
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None: ...
+
+    def get_block_ids_for_worker(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None:
+        """Return per-group block IDs in a buffer-friendly format for workers.
+
+        Defaults to `get_block_ids()`; native managers override this to return
+        zero-copy int32 NumPy views without materializing Python `list[int]`.
+        """
+        return self.get_block_ids(allow_none=allow_none, group_ids=group_ids)
+
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
         assert len(self.blocks) == 1, "Only one group is supported"
@@ -127,6 +159,187 @@ class KVCacheBlocks:
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
+
+
+class _BlockIdSequence(Sequence[KVCacheBlock]):
+    """Lazily expose raw block IDs through the legacy block-object interface."""
+
+    def __init__(
+        self,
+        block_ids: list[int] | npt.NDArray[np.int32],
+        block_lookup: Sequence[KVCacheBlock] | None = None,
+    ) -> None:
+        self.block_ids = block_ids
+        self._block_lookup = block_lookup
+
+    @overload
+    def __getitem__(self, index: int) -> KVCacheBlock: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[KVCacheBlock]: ...
+
+    def __getitem__(self, index: int | slice) -> KVCacheBlock | Sequence[KVCacheBlock]:
+        if isinstance(index, slice):
+            return _BlockIdSequence(self.block_ids[index], self._block_lookup)
+        block_id = int(self.block_ids[index])
+        if self._block_lookup is not None:
+            return self._block_lookup[block_id]
+        return KVCacheBlock(block_id, is_null=block_id == 0)
+
+    def __len__(self) -> int:
+        return len(self.block_ids)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _BlockIdSequence):
+            return len(self.block_ids) == len(other.block_ids) and all(
+                int(a) == int(b) for a, b in zip(self.block_ids, other.block_ids)
+            )
+        if isinstance(other, Sequence):
+            return len(self) == len(other) and all(a == b for a, b in zip(self, other))
+        return NotImplemented
+
+
+class KVCacheBlockIds(KVCacheBlocks):
+    """KV cache allocation result backed directly by block ID lists or arrays.
+
+    Native managers use this representation to avoid materializing Python
+    `KVCacheBlock` objects (and, on the worker path, Python `list[int]`).
+    The `blocks` attribute and `get_block_ids()` remain available lazily.
+    """
+
+    def __init__(
+        self,
+        block_ids: tuple[Sequence[int] | npt.NDArray[np.int32], ...],
+        block_lookup: Sequence[KVCacheBlock] | None = None,
+    ) -> None:
+        self._worker_block_ids: tuple[list[int] | npt.NDArray[np.int32], ...] = tuple(
+            group if isinstance(group, (list, np.ndarray)) else list(group)
+            for group in block_ids
+        )
+        self._list_block_ids: tuple[list[int], ...] | None = (
+            tuple(group for group in self._worker_block_ids if isinstance(group, list))
+            if all(isinstance(group, list) for group in self._worker_block_ids)
+            else None
+        )
+        self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
+        self._block_lookup = block_lookup
+
+    @classmethod
+    def from_packed_buffer(
+        cls,
+        raw: bytes,
+        group_lens: Sequence[int],
+        block_lookup: Sequence[KVCacheBlock] | None = None,
+    ) -> "KVCacheBlockIds":
+        buf = np.frombuffer(raw, dtype=np.int32)
+        groups: list[npt.NDArray[np.int32]] = []
+        offset = 0
+        for length in group_lens:
+            end = offset + length
+            groups.append(buf[offset:end])
+            offset = end
+        inst = cls.__new__(cls)
+        inst._worker_block_ids = tuple(groups)
+        inst._list_block_ids = None
+        inst._blocks_view = None
+        inst._block_lookup = block_lookup
+        return inst
+
+    @property
+    def blocks(self) -> tuple[Sequence[KVCacheBlock], ...]:
+        if self._blocks_view is None:
+            lookup = getattr(self, "_block_lookup", None)
+            self._blocks_view = tuple(
+                _BlockIdSequence(group, lookup)
+                for group in self.get_block_ids_for_worker()
+            )
+        return self._blocks_view
+
+    @blocks.setter
+    def blocks(self, value: tuple[Sequence[KVCacheBlock], ...]) -> None:
+        self._blocks_view = value
+
+    def __add__(self, other: KVCacheBlocks) -> KVCacheBlocks:
+        if isinstance(other, KVCacheBlockIds):
+            return KVCacheBlockIds(
+                tuple(
+                    first + second
+                    for first, second in zip(
+                        self.get_block_ids(), other.get_block_ids(), strict=True
+                    )
+                )
+            )
+        return super().__add__(other)
+
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...]: ...
+
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None: ...
+
+    def get_block_ids_for_worker(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None:
+        groups = (
+            self._worker_block_ids
+            if group_ids is None
+            else tuple(self._worker_block_ids[group_id] for group_id in group_ids)
+        )
+        if allow_none and all(len(group) == 0 for group in groups):
+            return None
+        return groups
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[list[int], ...]: ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[list[int], ...] | None: ...
+
+    def get_block_ids(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[list[int], ...] | None:
+        if self._list_block_ids is None:
+            self._list_block_ids = tuple(
+                group.tolist() if isinstance(group, np.ndarray) else group
+                for group in self._worker_block_ids
+            )
+        groups = (
+            self._list_block_ids
+            if group_ids is None
+            else tuple(self._list_block_ids[group_id] for group_id in group_ids)
+        )
+        if allow_none and all(len(group) == 0 for group in groups):
+            return None
+        return groups
+
+    def new_empty(self) -> KVCacheBlocks:
+        return KVCacheBlockIds(tuple(() for _ in self.get_block_ids_for_worker()))
 
 
 class KVCacheManager:

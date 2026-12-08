@@ -6,8 +6,9 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import lcm
-from typing import Any
+from typing import Any, cast
 
+from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -385,22 +386,38 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
-        self.kv_cache_manager = KVCacheManager(
-            kv_cache_config=kv_cache_config,
-            max_model_len=self.max_model_len,
-            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-            enable_caching=self.cache_config.enable_prefix_caching,
-            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-            collect_stats=self.collect_stats,
-            enable_kv_cache_events=self.enable_kv_cache_events,
-            dcp_world_size=self.dcp_world_size,
-            scheduler_block_size=self.block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=self.kv_metrics_collector,
-            watermark=self.scheduler_config.watermark,
-            enable_mamba_shared_prefix_checkpoint=(
-                self.cache_config.enable_mamba_shared_prefix_checkpoint
+        kv_cache_manager_factory: Any = KVCacheManager
+        if envs.VLLM_USE_RUST_KV_CACHE_MANAGER:
+            from vllm.v1.core.rust_kv_cache_manager import (
+                create_rust_kv_cache_manager,
+            )
+
+            kv_cache_manager_factory = create_rust_kv_cache_manager
+        self.kv_cache_manager: KVCacheManager = cast(
+            KVCacheManager,
+            kv_cache_manager_factory(
+                kv_cache_config=kv_cache_config,
+                max_model_len=self.max_model_len,
+                max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+                enable_caching=self.cache_config.enable_prefix_caching,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                collect_stats=self.collect_stats,
+                enable_kv_cache_events=self.enable_kv_cache_events,
+                dcp_world_size=self.dcp_world_size,
+                scheduler_block_size=self.block_size,
+                hash_block_size=hash_block_size,
+                metrics_collector=self.kv_metrics_collector,
+                watermark=self.scheduler_config.watermark,
+                enable_mamba_shared_prefix_checkpoint=(
+                    self.cache_config.enable_mamba_shared_prefix_checkpoint
+                ),
             ),
+        )
+        self._has_batch_running_alloc = getattr(
+            self.kv_cache_manager, "supports_batch_running_alloc", False
+        )
+        self._has_batch_probe = hasattr(
+            self.kv_cache_manager, "get_num_cached_tokens_batch"
         )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
@@ -816,6 +833,31 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
+        if (
+            self._has_batch_running_alloc
+            and len(self.running) > 1
+            and token_budget > 0
+            and "allocate_slots" not in self.kv_cache_manager.__dict__
+        ):
+            (
+                req_index,
+                token_budget,
+                input_budget,
+                prefill_scheduled,
+                drafts_needed,
+            ) = self._schedule_running_batch(
+                token_budget=token_budget,
+                input_budget=input_budget,
+                draft_slots=draft_slots,
+                defer_prefills=defer_prefills,
+                long_prefill_token_threshold=long_prefill_token_threshold,
+                prefill_scheduled=prefill_scheduled,
+                drafts_needed=drafts_needed,
+                scheduled_running_reqs=scheduled_running_reqs,
+                req_to_new_blocks=req_to_new_blocks,
+                num_scheduled_tokens=num_scheduled_tokens,
+                scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            )
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
@@ -1783,7 +1825,7 @@ class Scheduler(SchedulerInterface):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids_for_worker(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
             )
@@ -2110,6 +2152,128 @@ class Scheduler(SchedulerInterface):
             )
         self.dropped_streaming_updates.clear()
 
+    def _schedule_running_batch(
+        self,
+        *,
+        token_budget: int,
+        input_budget: int,
+        draft_slots: int,
+        defer_prefills: bool,
+        long_prefill_token_threshold: int,
+        prefill_scheduled: bool,
+        drafts_needed: bool,
+        scheduled_running_reqs: list[Request],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        num_scheduled_tokens: dict[str, int],
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+    ) -> tuple[int, int, int, bool, bool]:
+        """Speculatively allocate running requests in one native batch call.
+
+        Stops collecting at encoder inputs or budget exhaustion, and stops
+        committing at the first OOM request so the main loop's preemption
+        path resumes seamlessly at that exact index.
+        """
+        batch_reqs: list[Request] = []
+        batch_num_new: list[int] = []
+        batch_indices: list[int] = []
+        rem_tok = token_budget
+        rem_inp = input_budget
+        i = 0
+        num_running = len(self.running)
+        while i < num_running and rem_tok > 0 and rem_inp > draft_slots:
+            request = self.running[i]
+            if request.has_encoder_inputs:
+                break
+            if (
+                self._needs_no_more_steps(request)
+                or self.current_step < request.next_decode_eligible_step
+                or (defer_prefills and request.is_prefill_chunk)
+                or self._ec_transfer_pending(
+                    request,
+                    request.num_computed_tokens - request.num_output_placeholders,
+                )
+            ):
+                i += 1
+                continue
+
+            num_new_tokens = (
+                request.num_tokens_with_spec
+                + request.num_output_placeholders
+                - request.num_computed_tokens
+            )
+            if 0 < long_prefill_token_threshold < num_new_tokens:
+                num_new_tokens = long_prefill_token_threshold
+            num_new_tokens = min(
+                num_new_tokens,
+                rem_tok,
+                rem_inp - draft_slots,
+                self.max_model_len
+                - request.num_computed_tokens
+                - self.num_sampled_tokens_per_step,
+            )
+            if self.need_mamba_block_aligned_split:
+                num_new_tokens = self._mamba_block_aligned_split(
+                    request, num_new_tokens
+                )
+            num_new_tokens = self._reserve_prefill_lookahead(
+                request, request.num_computed_tokens, num_new_tokens
+            )
+            if num_new_tokens == 0:
+                i += 1
+                continue
+
+            batch_reqs.append(request)
+            batch_num_new.append(num_new_tokens)
+            batch_indices.append(i)
+            rem_tok -= num_new_tokens
+            rem_inp -= num_new_tokens + draft_slots
+            i += 1
+
+        if not batch_reqs:
+            return i, token_budget, input_budget, prefill_scheduled, drafts_needed
+
+        allocated_count, non_empty = cast(
+            Any, self.kv_cache_manager
+        ).allocate_running_batch(batch_reqs, batch_num_new, self.num_lookahead_tokens)
+        empty_blocks = self.kv_cache_manager.empty_kv_cache_blocks
+        for idx in range(allocated_count):
+            request = batch_reqs[idx]
+            num_new_tokens = batch_num_new[idx]
+            scheduled_running_reqs.append(request)
+            prefill_scheduled |= request.is_prefill_chunk
+            request_id = request.request_id
+            req_to_new_blocks[request_id] = non_empty.get(idx, empty_blocks)
+            num_scheduled_tokens[request_id] = num_new_tokens
+            token_budget -= num_new_tokens
+            input_budget -= num_new_tokens + draft_slots
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, request.num_computed_tokens, num_new_tokens
+            )
+            if request.spec_token_ids:
+                num_scheduled_spec_tokens = (
+                    num_new_tokens
+                    + request.num_computed_tokens
+                    - request.num_tokens
+                    - request.num_output_placeholders
+                )
+                if num_scheduled_spec_tokens > 0:
+                    spec_token_ids = request.spec_token_ids
+                    if len(spec_token_ids) > num_scheduled_spec_tokens:
+                        spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+                    scheduled_spec_decode_tokens[request_id] = spec_token_ids
+                request.spec_token_ids = []
+
+        next_index = (
+            i if allocated_count == len(batch_reqs) else batch_indices[allocated_count]
+        )
+        return (
+            next_index,
+            token_budget,
+            input_budget,
+            prefill_scheduled,
+            drafts_needed,
+        )
+
     def _make_cached_request_data(
         self,
         running_reqs: list[Request],
@@ -2120,7 +2284,7 @@ class Scheduler(SchedulerInterface):
     ) -> CachedRequestData:
         req_ids: list[str] = []
         new_token_ids: list[list[int]] = []
-        new_block_ids: list[tuple[list[int], ...] | None] = []
+        new_block_ids: list[Any] = []
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
 
@@ -2145,7 +2309,7 @@ class Scheduler(SchedulerInterface):
                 ]
                 new_token_ids.append(token_ids)
             new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
+                req_to_new_blocks[req_id].get_block_ids_for_worker(allow_none=True)
             )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(
@@ -3119,8 +3283,18 @@ class Scheduler(SchedulerInterface):
             return
 
         # Deepest cached prefix first, arrival order breaking ties.
-        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        cached = {i: get_num_cached(head[i]) for i in slots}
+        if self._has_batch_probe:
+            cached = dict(
+                zip(
+                    slots,
+                    cast(Any, self.kv_cache_manager).get_num_cached_tokens_batch(
+                        [head[i] for i in slots]
+                    ),
+                )
+            )
+        else:
+            get_num_cached = self.kv_cache_manager.get_num_cached_tokens
+            cached = {i: get_num_cached(head[i]) for i in slots}
         order = sorted(slots, key=lambda i: (-cached[i], i))
         if order == slots:
             return

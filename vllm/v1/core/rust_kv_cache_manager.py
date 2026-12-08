@@ -1,0 +1,1370 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Python orchestration for the self-contained Rust KV cache engine."""
+
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, Literal, overload
+
+import numpy as np
+import numpy.typing as npt
+
+from vllm.distributed.kv_events import MEDIUM_GPU, KVCacheEvent
+from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
+    _validate_prefix_cache_retention_interval,
+)
+from vllm.v1.core.kv_cache_manager import (
+    KVCacheBlockIds,
+    KVCacheBlocks,
+    KVCacheManager,
+    _BlockIdSequence,
+)
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    BlockHashWithGroupId,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    make_block_hash_with_group_id,
+    partial_hash_hits_enabled,
+)
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    CircularBufferManager,
+    CrossAttentionManager,
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
+    RSWAManager,
+    SingleTypeKVCacheManager,
+    SinkFullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    get_reusable_prefix_length,
+)
+from vllm.v1.metrics.stats import PrefixCacheStats
+from vllm.v1.request import Request, RequestStatus
+
+try:
+    from vllm._rust_kv_cache import KVCacheEngine as _NativeKVCacheEngine
+    from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
+except ImportError as exc:  # pragma: no cover - depends on the build configuration.
+    raise ImportError(
+        "VLLM_USE_RUST_KV_CACHE_MANAGER=1 requires the vllm._rust_kv_cache "
+        "extension. Build it with `./tools/build_rust.sh`."
+    ) from exc
+
+logger = init_logger(__name__)
+
+_GROUP_FULL = 0
+_GROUP_MAMBA = 1
+_GROUP_SLIDING = 2
+_GROUP_CIRCULAR = 3
+_GROUP_RSWA = 4
+_GROUP_DFLASH = 5
+_GROUP_CHUNKED_LOCAL = 6
+_GROUP_CROSS_ATTENTION = 7
+
+_METRIC_ALLOCATED = 0
+_METRIC_ACCESSED = 1
+_METRIC_EVICTED = 2
+
+_FINISHED_NORMAL_STATUSES = (
+    RequestStatus.FINISHED_STOPPED,
+    RequestStatus.FINISHED_LENGTH_CAPPED,
+    RequestStatus.FINISHED_REPETITION,
+)
+
+_SUPPORTED_MANAGER_CLASSES: tuple[type[SingleTypeKVCacheManager], ...] = (
+    FullAttentionManager,
+    SinkFullAttentionManager,
+    RSWAManager,
+    SlidingWindowManager,
+    DFlashSlidingWindowManager,
+    CircularBufferManager,
+    ChunkedLocalAttentionManager,
+    CrossAttentionManager,
+    MambaManager,
+)
+
+_GroupConfigTuple = tuple[
+    int, int, bool, int, int, int, int, int, int, int | None, bool
+]
+
+
+class _ReqToBlocksProxy:
+    """Lazy mapping proxy exposing a group's per-request block table."""
+
+    def __init__(self, manager: "RustKVCacheManager", group_id: int) -> None:
+        self._manager = manager
+        self._group_id = group_id
+
+    def get(self, request_id: str, default: Any = None) -> Sequence[KVCacheBlock] | Any:
+        block_ids = self._manager._core.get_group_block_ids(request_id, self._group_id)
+        if block_ids is None:
+            return default
+        return _BlockIdSequence(block_ids, self._manager.block_pool.blocks)
+
+    def __getitem__(self, request_id: str) -> Sequence[KVCacheBlock]:
+        block_ids = self._manager._core.get_group_block_ids(request_id, self._group_id)
+        if block_ids is None:
+            return ()
+        return _BlockIdSequence(block_ids, self._manager.block_pool.blocks)
+
+    def __contains__(self, request_id: object) -> bool:
+        return isinstance(request_id, str) and self._manager._core.has_request(
+            request_id
+        )
+
+    def __len__(self) -> int:
+        return self._manager._core.num_requests()
+
+
+class _NumCachedBlockProxy:
+    """Lazy mapping proxy exposing a group's per-request cached block counts."""
+
+    def __init__(self, manager: "RustKVCacheManager", group_id: int) -> None:
+        self._manager = manager
+        self._group_id = group_id
+
+    def get(self, request_id: str, default: Any = None) -> int | Any:
+        count = self._manager._core.get_num_cached_blocks(request_id, self._group_id)
+        return default if count is None else count
+
+    def __getitem__(self, request_id: str) -> int:
+        count = self._manager._core.get_num_cached_blocks(request_id, self._group_id)
+        if count is None:
+            raise KeyError(request_id)
+        return count
+
+    def __contains__(self, request_id: object) -> bool:
+        return (
+            isinstance(request_id, str)
+            and self._manager._core.get_num_cached_blocks(request_id, self._group_id)
+            is not None
+        )
+
+    def __len__(self) -> int:
+        return self._manager._core.num_cached_entries(self._group_id)
+
+
+class _PendingCowCopiesProxy:
+    def __init__(self, manager: "RustKVCacheManager") -> None:
+        self._manager = manager
+
+    def append(self, pair: tuple[KVCacheBlock, KVCacheBlock]) -> None:
+        src_block, dst_block = pair
+        self._manager._core.add_pending_cow_copy(src_block.block_id, dst_block.block_id)
+
+
+class _FreeBlockQueueProxy:
+    def __init__(self, manager: "RustKVCacheManager") -> None:
+        self._manager = manager
+
+    @property
+    def num_free_blocks(self) -> int:
+        return self._manager._core.num_free_blocks
+
+
+def _init_group_descriptor(
+    self: Any,
+    *,
+    manager: "RustKVCacheManager",
+    group: KVCacheGroup,
+    group_id: int,
+    effective_block_size: int,
+    group_dcp_world_size: int,
+    cache_hit_alignment_tokens: int,
+    prefix_caching: bool = False,
+) -> None:
+    self.manager_config = group.manager_config
+    self.block_size = effective_block_size
+    self.group_block_size = group.block_size
+    self.dcp_world_size = group_dcp_world_size
+    self.kv_cache_group_id = group_id
+    self.enable_caching = manager.enable_caching
+    self.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+    self.block_pool = manager.block_pool
+    self._null_block = manager.block_pool.null_block
+    self.retains_longer_hit = False
+    self.req_to_blocks = _ReqToBlocksProxy(manager, group_id)
+    self.num_cached_block = _NumCachedBlockProxy(manager, group_id)
+    self._pending_cow_copies = _PendingCowCopiesProxy(manager)
+    if isinstance(self, MambaManager):
+        self.prefix_caching = prefix_caching
+
+
+_DESCRIPTOR_CLASSES: dict[type[SingleTypeKVCacheManager], type[Any]] = {
+    base_cls: type(
+        f"_{base_cls.__name__}Descriptor",
+        (base_cls,),
+        {"__init__": _init_group_descriptor},
+    )
+    for base_cls in _SUPPORTED_MANAGER_CLASSES
+}
+
+
+class _NativeKVCacheBlock(KVCacheBlock):
+    """Live view over a Rust block slot, allocated lazily only when inspected."""
+
+    __slots__ = ("_core",)
+
+    def __init__(self, core: Any, block_id: int) -> None:
+        KVCacheBlock.__init__(self, block_id, is_null=block_id == 0)
+        self._core = core
+
+    @property  # type: ignore[misc]
+    def ref_cnt(self) -> int:
+        return self._core.get_block_metadata(self.block_id)[0]
+
+    @ref_cnt.setter
+    def ref_cnt(self, _value: int) -> None:
+        return
+
+    @property  # type: ignore[misc]
+    def block_hash(self) -> BlockHashWithGroupId | None:
+        key = self._core.get_block_metadata(self.block_id)[1]
+        if key is None:
+            return None
+        group_id, raw_hash = key
+        return make_block_hash_with_group_id(BlockHash(raw_hash), group_id)
+
+    @block_hash.setter
+    def block_hash(self, _value: Any) -> None:
+        return
+
+    @property  # type: ignore[misc]
+    def block_hash_num_tokens(self) -> int | None:
+        num_tokens = self._core.get_block_metadata(self.block_id)[2]
+        return num_tokens if num_tokens > 0 else None
+
+    @block_hash_num_tokens.setter
+    def block_hash_num_tokens(self, _value: Any) -> None:
+        return
+
+
+class _LazyBlockList(Sequence[KVCacheBlock]):
+    """Lazy indexable view mimicking `BlockPool.blocks` without pre-allocating."""
+
+    def __init__(self, core: Any, num_blocks: int) -> None:
+        self._core = core
+        self._num_blocks = num_blocks
+        self._cache: dict[int, KVCacheBlock] = {0: _NativeKVCacheBlock(core, 0)}
+
+    def __len__(self) -> int:
+        return self._num_blocks
+
+    @overload
+    def __getitem__(self, index: int) -> KVCacheBlock: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[KVCacheBlock]: ...
+
+    def __getitem__(self, index: int | slice) -> KVCacheBlock | list[KVCacheBlock]:
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(self._num_blocks))]
+        if index < 0:
+            index += self._num_blocks
+        if not (0 <= index < self._num_blocks):
+            raise IndexError(index)
+        block = self._cache.get(index)
+        if block is None:
+            block = _NativeKVCacheBlock(self._core, index)
+            self._cache[index] = block
+        return block
+
+
+class _CoordinatorFacade:
+    def __init__(
+        self,
+        manager: "RustKVCacheManager",
+        kv_cache_groups: Sequence[KVCacheGroup],
+        effective_block_sizes: Sequence[int],
+        group_dcp_world_sizes: Sequence[int],
+        cache_hit_alignment_tokens: int,
+        enable_partial_hash_hits: bool,
+        retention_interval: int | None,
+    ) -> None:
+        self._manager = manager
+        self.kv_cache_config = manager.kv_cache_config
+        self.scheduler_block_size = manager.block_size
+        self.enable_partial_hash_hits = enable_partial_hash_hits
+        self.retention_interval = retention_interval
+        self.group_block_sizes = tuple(effective_block_sizes)
+        self.block_pool = manager.block_pool
+        self.full_attention_group_id: int | None = manager._core.full_attention_group_id
+        self.single_type_managers: tuple[Any, ...] = tuple(
+            _DESCRIPTOR_CLASSES[group.manager_cls](
+                manager=manager,
+                group=group,
+                group_id=idx,
+                effective_block_size=eff_bs,
+                group_dcp_world_size=group_dcp,
+                cache_hit_alignment_tokens=cache_hit_alignment_tokens,
+                prefix_caching=(
+                    isinstance(group.manager_config.params, MambaManager.Params)
+                    and group.manager_config.params.enable_prefix_caching
+                ),
+            )
+            for idx, (group, eff_bs, group_dcp) in enumerate(
+                zip(
+                    kv_cache_groups,
+                    effective_block_sizes,
+                    group_dcp_world_sizes,
+                    strict=True,
+                )
+            )
+        )
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Iterable[KVCacheBlock], ...],
+        num_encoder_tokens: int = 0,
+        total_computed_tokens: int = 0,
+        num_local_computed_tokens: int = 0,
+        num_tokens_main_model: int | None = None,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+        **_: Any,
+    ) -> int:
+        return self._manager._core.get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            num_tokens if num_tokens_main_model is None else num_tokens_main_model,
+            num_encoder_tokens,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            None,
+            tuple(
+                [block.block_id for block in blocks] for blocks in new_computed_blocks
+            ),
+            prefill_end,
+            num_prompt_tokens,
+            apply_admission_cap,
+        )
+
+    def _materialize_view(
+        self, view: _NativeBlockView
+    ) -> tuple[list[KVCacheBlock], ...]:
+        blocks = self._manager.block_pool.blocks
+        return tuple(
+            [blocks[bid] for bid in group_ids] for group_ids in view.to_lists()
+        )
+
+    def find_longest_cache_hit(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        view, hit_length, num_uncached = self._manager._core.match_prefix(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
+        return self._materialize_view(view), hit_length, num_uncached
+
+    def find_longest_cache_hit_per_group(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
+        view, hit_lengths = self._manager._core.match_prefix_per_group(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
+        return self._materialize_view(view), tuple(hit_lengths)
+
+
+class _HybridCoordinatorFacade(_CoordinatorFacade, HybridKVCacheCoordinator):
+    """Subclass of `HybridKVCacheCoordinator` for connectors that check it."""
+
+
+class _BlockPoolFacade:
+    def __init__(
+        self,
+        manager: "RustKVCacheManager",
+        num_gpu_blocks: int,
+        hash_block_size: int,
+        num_hash_lookahead_tokens: int,
+        enable_caching: bool,
+        metrics_collector: KVCacheMetricsCollector | None,
+    ) -> None:
+        self._manager = manager
+        self.num_gpu_blocks = num_gpu_blocks
+        self.hash_block_size = hash_block_size
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        self.enable_caching = enable_caching
+        self.enable_kv_cache_events = False
+        self.metrics_collector = metrics_collector
+        self.medium = MEDIUM_GPU
+        self.blocks = _LazyBlockList(manager._core, num_gpu_blocks)
+        self.null_block = self.blocks[0]
+        self.free_block_queue = _FreeBlockQueueProxy(manager)
+        self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        block_ids = self._manager._core.allocate_raw_blocks(num_blocks)
+        if self._manager._has_post_hooks:
+            self._manager._flush_post_hooks()
+        return [self.blocks[bid] for bid in block_ids]
+
+    def get_num_free_blocks(self) -> int:
+        return self._manager._core.num_free_blocks
+
+    def get_num_uncached_free_blocks(self, limit: int) -> int:
+        return self._manager._core.num_uncached_free_blocks(limit)
+
+    def get_usage(self) -> float:
+        return self._manager._core.usage
+
+    def get_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> list[KVCacheBlock] | None:
+        block_ids = self._manager._core.get_cached_block(block_hash, kv_cache_group_ids)
+        if block_ids is None:
+            return None
+        return [self.blocks[bid] for bid in block_ids]
+
+    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+        block_ids = [block.block_id for block in blocks if not block.is_null]
+        if block_ids:
+            self._manager._core.touch_block_ids(block_ids)
+            self._manager._flush_post_hooks()
+
+    def free_blocks(
+        self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
+    ) -> None:
+        block_ids = [block.block_id for block in ordered_blocks if not block.is_null]
+        if block_ids:
+            self._manager._core.free_block_ids(block_ids, evict_first)
+
+    def unpin_blocks(
+        self,
+        blocks: Iterable[KVCacheBlock],
+        on_reuse: Callable[[KVCacheBlock], None],
+    ) -> None:
+        block_ids: list[int] = []
+        for block in blocks:
+            assert not block.is_null
+            block_ids.append(block.block_id)
+            self._reuse_watchers[block.block_id] = on_reuse
+        if block_ids:
+            self._manager._has_post_hooks = True
+            self._manager._core.unpin_block_ids(block_ids)
+
+    def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        block_ids = [block.block_id for block in blocks if not block.is_null]
+        if block_ids:
+            self._manager._core.deprioritize_block_ids(block_ids)
+
+    def evict_blocks(self, block_ids: set[int]) -> None:
+        self._manager.evict_blocks(block_ids)
+
+    def reset_prefix_cache(self) -> bool:
+        return self._manager.reset_prefix_cache()
+
+    def take_events(self) -> list[KVCacheEvent]:
+        return []
+
+    def _notify_triggered_reuse(self) -> None:
+        if not self._reuse_watchers:
+            return
+        for bid in self._manager._core.take_triggered_reuse_ids():
+            watcher = self._reuse_watchers.pop(bid, None)
+            if watcher is not None:
+                watcher(self.blocks[bid])
+
+
+class _NativeKVCacheBlocks(KVCacheBlockIds):
+    """Lazy view over a Rust NativeBlockView avoiding eager list/array copies."""
+
+    def __init__(
+        self,
+        view: _NativeBlockView,
+        block_lookup: Sequence[KVCacheBlock] | None = None,
+    ) -> None:
+        self._view = view
+        self._worker_block_ids_cache: (
+            tuple[list[int] | npt.NDArray[np.int32], ...] | None
+        ) = None
+        self._list_block_ids: tuple[list[int], ...] | None = None
+        self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
+        self._block_lookup = block_lookup
+
+    @staticmethod
+    def _select_groups(
+        groups: tuple[Any, ...],
+        group_ids: Sequence[int] | None,
+        allow_none: bool,
+    ) -> tuple[Any, ...] | None:
+        selected = (
+            groups if group_ids is None else tuple(groups[gid] for gid in group_ids)
+        )
+        if allow_none and all(len(group) == 0 for group in selected):
+            return None
+        return selected
+
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...]: ...
+
+    @overload
+    def get_block_ids_for_worker(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None: ...
+
+    def get_block_ids_for_worker(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[Any, ...] | None:
+        if self._worker_block_ids_cache is None:
+            raw, lens = self._view.to_packed_bytes()
+            buf = np.frombuffer(raw, dtype=np.int32)
+            groups: list[npt.NDArray[np.int32]] = []
+            offset = 0
+            for length in lens:
+                end = offset + length
+                groups.append(buf[offset:end])
+                offset = end
+            self._worker_block_ids_cache = tuple(groups)
+        return self._select_groups(self._worker_block_ids_cache, group_ids, allow_none)
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[list[int], ...]: ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[True] = True,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[list[int], ...] | None: ...
+
+    def get_block_ids(
+        self,
+        allow_none: bool = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+    ) -> tuple[list[int], ...] | None:
+        if self._list_block_ids is None:
+            self._list_block_ids = tuple(self._view.to_lists())
+        return self._select_groups(self._list_block_ids, group_ids, allow_none)
+
+    def new_empty(self) -> KVCacheBlocks:
+        return KVCacheBlockIds(tuple(() for _ in range(self._view.num_groups())))
+
+
+class RustKVCacheManager:
+    """Unified native KV cache manager for all standard vLLM model layouts."""
+
+    @staticmethod
+    def is_supported(
+        kv_cache_config: KVCacheConfig, *, enable_kv_cache_events: bool = False
+    ) -> bool:
+        """Whether this config is supported natively without Python fallback."""
+        if enable_kv_cache_events:
+            return False
+        groups = kv_cache_config.kv_cache_groups
+        return not any(g.host_resident for g in groups) and all(
+            g.manager_cls in _SUPPORTED_MANAGER_CLASSES for g in groups
+        )
+
+    def __init__(
+        self,
+        kv_cache_config: KVCacheConfig,
+        max_model_len: int,
+        scheduler_block_size: int,
+        hash_block_size: int,
+        max_in_flight_tokens: int | None = None,
+        enable_caching: bool = True,
+        num_hash_lookahead_tokens: int = 0,
+        collect_stats: bool = False,
+        enable_kv_cache_events: bool = False,
+        dcp_world_size: int = 1,
+        metrics_collector: KVCacheMetricsCollector | None = None,
+        watermark: float = 0.0,
+        enable_mamba_shared_prefix_checkpoint: bool = False,
+    ) -> None:
+        if enable_kv_cache_events:
+            raise ValueError(
+                "RustKVCacheManager does not support enable_kv_cache_events=True; "
+                "use create_rust_kv_cache_manager to fall back to KVCacheManager."
+            )
+        if max_in_flight_tokens is None:
+            max_in_flight_tokens = max_model_len
+
+        groups = kv_cache_config.kv_cache_groups
+        (
+            group_configs,
+            effective_block_sizes,
+            group_dcp_world_sizes,
+            enable_partial_hash_hits,
+            mamba_shared_prefix_checkpoint,
+        ) = self._build_group_configs(
+            kv_cache_config=kv_cache_config,
+            max_model_len=max_model_len,
+            max_in_flight_tokens=max_in_flight_tokens,
+            scheduler_block_size=scheduler_block_size,
+            hash_block_size=hash_block_size,
+            enable_caching=enable_caching,
+            dcp_world_size=dcp_world_size,
+            enable_mamba_shared_prefix_checkpoint=(
+                enable_mamba_shared_prefix_checkpoint
+            ),
+        )
+
+        self.kv_cache_config = kv_cache_config
+        self.max_model_len = max_model_len
+        self.block_size = scheduler_block_size
+        self._hash_block_size = hash_block_size
+        self.group_block_sizes = effective_block_sizes
+        self._raw_group_block_sizes = [g.block_size for g in groups]
+        self._num_groups = len(groups)
+        self.num_kv_cache_groups = self._num_groups
+        self._group_clips_computed = tuple(
+            all(isinstance(spec, AttentionSpec) for spec in g.distinct_specs)
+            and not issubclass(g.manager_cls, CrossAttentionManager)
+            for g in groups
+        )
+        self.enable_caching = enable_caching
+        self.enable_kv_cache_events = False
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        self.collect_stats = collect_stats
+        self.metrics_collector = metrics_collector
+        self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
+        self.mamba_shared_prefix_checkpoint = mamba_shared_prefix_checkpoint
+        self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+
+        cache_hit_alignment_tokens = (
+            effective_block_sizes[0]
+            if self._num_groups == 1
+            else (hash_block_size if enable_partial_hash_hits else scheduler_block_size)
+        )
+        self._has_prefix_cached_mamba = any(
+            cfg[0] == _GROUP_MAMBA and cfg[2] for cfg in group_configs
+        )
+        self.state_checkpoint_alignment = (
+            cache_hit_alignment_tokens if self._has_prefix_cached_mamba else None
+        )
+        has_cross_attention = any(
+            cfg[0] == _GROUP_CROSS_ATTENTION for cfg in group_configs
+        )
+        has_mamba_prefill_checkpoints = any(cfg[8] > 0 for cfg in group_configs)
+        self._can_batch_running_alloc = (
+            not has_cross_attention
+            and not has_mamba_prefill_checkpoints
+            and not enable_partial_hash_hits
+            and self._num_groups > 0
+        )
+
+        if watermark < 0:
+            raise ValueError("watermark must be non-negative")
+        self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        self._has_post_hooks = metrics_collector is not None
+
+        self._core = _NativeKVCacheEngine(
+            kv_cache_config.num_blocks,
+            max_model_len,
+            scheduler_block_size,
+            hash_block_size,
+            num_hash_lookahead_tokens,
+            enable_caching,
+            enable_partial_hash_hits,
+            kv_cache_config.needs_kv_cache_zeroing,
+            metrics_collector is not None,
+            kv_cache_config.prefix_cache_retention_interval,
+            group_configs,
+        )
+        self.empty_kv_cache_blocks = KVCacheBlockIds(
+            tuple(() for _ in range(self._num_groups))
+        )
+        self.block_pool = _BlockPoolFacade(
+            self,
+            num_gpu_blocks=kv_cache_config.num_blocks,
+            hash_block_size=hash_block_size,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            enable_caching=enable_caching,
+            metrics_collector=metrics_collector,
+        )
+        coordinator_cls = (
+            _HybridCoordinatorFacade
+            if enable_caching and self._num_groups > 1
+            else _CoordinatorFacade
+        )
+        self.coordinator: _CoordinatorFacade = coordinator_cls(
+            self,
+            groups,
+            effective_block_sizes,
+            group_dcp_world_sizes,
+            cache_hit_alignment_tokens,
+            enable_partial_hash_hits,
+            kv_cache_config.prefix_cache_retention_interval,
+        )
+
+    @property
+    def supports_batch_running_alloc(self) -> bool:
+        return self._can_batch_running_alloc and self.reclaim_blocks is None
+
+    @staticmethod
+    def _build_group_configs(
+        *,
+        kv_cache_config: KVCacheConfig,
+        max_model_len: int,
+        max_in_flight_tokens: int,
+        scheduler_block_size: int,
+        hash_block_size: int,
+        enable_caching: bool,
+        dcp_world_size: int,
+        enable_mamba_shared_prefix_checkpoint: bool,
+    ) -> tuple[list[_GroupConfigTuple], list[int], list[int], bool, bool]:
+        groups = kv_cache_config.kv_cache_groups
+        if any(g.host_resident for g in groups):
+            raise ValueError(
+                "The Rust KV cache manager does not support host-resident KV cache "
+                "groups."
+            )
+        if any(g.manager_cls not in _SUPPORTED_MANAGER_CLASSES for g in groups):
+            names = ", ".join(g.manager_cls.__name__ for g in groups)
+            raise ValueError(
+                f"Unsupported KV cache manager group(s) for Rust engine: {names}."
+            )
+        assert scheduler_block_size % hash_block_size == 0 and all(
+            scheduler_block_size % g.block_size == 0 for g in groups
+        ), (
+            "scheduler_block_size must be a multiple of hash_block_size and "
+            "each group's block size."
+        )
+        _validate_prefix_cache_retention_interval(
+            kv_cache_config.prefix_cache_retention_interval,
+            scheduler_block_size,
+            kv_cache_config,
+        )
+        if enable_caching and len(groups) > 1 and dcp_world_size > 1:
+            for g in groups:
+                assert issubclass(g.manager_cls, FullAttentionManager) or (
+                    not g.dcp_sharded
+                ), (
+                    "DCP with hybrid KV cache layouts only supports "
+                    "full-attention, Mamba, and replicated draft groups, got: "
+                    f"{g.manager_cls.__name__}."
+                )
+
+        enable_partial_hash_hits = (
+            enable_caching
+            and len(groups) > 1
+            and partial_hash_hits_enabled(
+                groups,
+                hash_block_size,
+                dcp_world_size,
+                [g.manager_cls for g in groups],
+            )
+        )
+        mamba_shared_prefix_checkpoint = (
+            enable_mamba_shared_prefix_checkpoint and enable_partial_hash_hits
+        )
+
+        group_configs: list[_GroupConfigTuple] = []
+        effective_block_sizes: list[int] = []
+        group_dcp_world_sizes: list[int] = []
+
+        for group in groups:
+            group_dcp = dcp_world_size if group.dcp_sharded else 1
+            eff_bs = group.block_size * group_dcp
+            group_dcp_world_sizes.append(group_dcp)
+            effective_block_sizes.append(eff_bs)
+
+            mgr_cls = group.manager_cls
+            params = group.manager_config.params
+            cap = (
+                mgr_cls.max_admission_blocks(
+                    group.manager_config,
+                    group.block_size,
+                    max_in_flight_tokens=max_in_flight_tokens,
+                    max_model_len=max_model_len,
+                )
+                or 0
+            )
+
+            kind = _GROUP_FULL
+            cacheable = group.prefix_cacheable
+            window_size = 0
+            extra_retained = 0
+            tail_tokens = 0
+            num_spec_blocks = 0
+            num_ckpt_blocks = 0
+            ckpt_align: int | None = None
+            shared_ckpt = False
+
+            if mgr_cls is MambaManager:
+                assert isinstance(params, MambaManager.Params)
+                assert params.enable_prefix_caching or not enable_caching, (
+                    "Mamba prefix caching requires a group built with prefix caching"
+                )
+                kind = _GROUP_MAMBA
+                cacheable = params.enable_prefix_caching
+                num_spec_blocks = params.num_speculative_blocks
+                num_ckpt_blocks = params.num_prefill_checkpoint_blocks
+                ckpt_align = params.prefill_checkpoint_alignment
+                shared_ckpt = mamba_shared_prefix_checkpoint
+            elif mgr_cls is CircularBufferManager:
+                kind = _GROUP_CIRCULAR
+                cacheable = False
+            elif mgr_cls is CrossAttentionManager:
+                kind = _GROUP_CROSS_ATTENTION
+                cacheable = False
+            elif mgr_cls is DFlashSlidingWindowManager:
+                assert isinstance(params, DFlashSlidingWindowManager.Params)
+                kind = _GROUP_DFLASH
+                window_size = params.sliding_window
+                extra_retained = params.extra_retained_tokens
+                tail_tokens = params.tail_tokens
+            elif mgr_cls is SlidingWindowManager:
+                assert isinstance(params, SlidingWindowManager.Params)
+                kind = _GROUP_SLIDING
+                window_size = params.sliding_window
+                extra_retained = params.extra_retained_tokens
+            elif mgr_cls is ChunkedLocalAttentionManager:
+                assert isinstance(params, ChunkedLocalAttentionManager.Params)
+                kind = _GROUP_CHUNKED_LOCAL
+                window_size = params.attention_chunk_size
+            elif mgr_cls is RSWAManager:
+                assert isinstance(params, RSWAManager.Params)
+                kind = _GROUP_RSWA
+                window_size = params.rswa_window
+            elif mgr_cls is SinkFullAttentionManager:
+                assert isinstance(params, SinkFullAttentionManager.Params)
+                assert params.sink_len > 0 and params.sink_len % eff_bs == 0
+
+            group_configs.append(
+                (
+                    kind,
+                    eff_bs,
+                    cacheable,
+                    window_size,
+                    extra_retained,
+                    tail_tokens,
+                    cap,
+                    num_spec_blocks,
+                    num_ckpt_blocks,
+                    ckpt_align,
+                    shared_ckpt,
+                )
+            )
+
+        if enable_caching and len(groups) == 1:
+            assert hash_block_size == effective_block_sizes[0], (
+                "Single-group prefix caching assumes hash_block_size == block_size"
+            )
+
+        return (
+            group_configs,
+            effective_block_sizes,
+            group_dcp_world_sizes,
+            enable_partial_hash_hits,
+            mamba_shared_prefix_checkpoint,
+        )
+
+    # ------------------------------------------------------------------
+    # Metrics / reuse-watcher synchronization (zero cost when off)
+    # ------------------------------------------------------------------
+
+    def _flush_metrics(self) -> None:
+        collector = self.metrics_collector
+        if collector is None:
+            return
+        blocks = self.block_pool.blocks
+        for op_kind, block_id in self._core.take_metrics_ops():
+            blk = blocks[block_id]
+            if op_kind == _METRIC_ALLOCATED:
+                collector.on_block_allocated(blk)
+            elif op_kind == _METRIC_ACCESSED:
+                collector.on_block_accessed(blk)
+            elif op_kind == _METRIC_EVICTED:
+                collector.on_block_evicted(blk)
+
+    def _flush_post_hooks(self) -> None:
+        if not self._has_post_hooks:
+            return
+        if self.metrics_collector is not None:
+            self._flush_metrics()
+        if self.block_pool._reuse_watchers:
+            self.block_pool._notify_triggered_reuse()
+
+    def _free_args(self, request: Request) -> tuple[str, Any, int, int, int, bool]:
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        pass_hashes = self.enable_caching and self._has_prefix_cached_mamba
+        return (
+            request.request_id,
+            request.block_hashes if pass_hashes else None,
+            processed,
+            request.num_prompt_tokens,
+            request.shared_prefix_boundary,
+            request.status in _FINISHED_NORMAL_STATUSES,
+        )
+
+    # ------------------------------------------------------------------
+    # Public KVCacheManager API
+    # ------------------------------------------------------------------
+
+    @property
+    def usage(self) -> float:
+        return self._core.usage
+
+    def prefix_cache_lookup_enabled(self, request: Request) -> bool:
+        return self.enable_caching and request.prefix_cache_hit_limit != 0
+
+    def get_num_cached_tokens(self, request: Request) -> int:
+        if not self.prefix_cache_lookup_enabled(request) or not request.block_hashes:
+            return 0
+        max_len = max(0, request.num_tokens - 1)
+        return self._core.probe_prefix(request.block_hashes, max_len) if max_len else 0
+
+    def get_num_cached_tokens_batch(self, requests: list[Request]) -> list[int]:
+        if not self.enable_caching or not requests:
+            return [0] * len(requests)
+        return self._core.probe_prefix_batch(requests)
+
+    def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
+        if not self.enable_caching or request.prefix_cache_hit_limit == 0:
+            return num_tokens
+        block_hashes = request.block_hashes
+        max_tokens = request.num_tokens - 1
+        if not block_hashes or num_tokens + self._hash_block_size > max_tokens:
+            return num_tokens
+        return self._core.extend_cached_prefix(block_hashes, num_tokens, max_tokens)
+
+    def _wrap_view(self, view: _NativeBlockView) -> KVCacheBlocks:
+        return (
+            self.empty_kv_cache_blocks
+            if view.is_empty()
+            else _NativeKVCacheBlocks(view, self.block_pool.blocks)
+        )
+
+    def get_computed_blocks(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, int]:
+        if not self.prefix_cache_lookup_enabled(request):
+            return self.empty_kv_cache_blocks, 0, 0
+        max_len = request.get_max_cache_hit_length(max_cache_hit_length)
+        if max_len <= 0:
+            return self.empty_kv_cache_blocks, 0, 0
+        view, num_computed_tokens, num_uncached = self._core.match_prefix(
+            request.block_hashes, max_len, request.num_tokens
+        )
+        shared_prefix_boundary = (
+            num_computed_tokens + num_uncached if num_uncached else 0
+        )
+        return self._wrap_view(view), num_computed_tokens, shared_prefix_boundary
+
+    def get_computed_blocks_for_connector(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, int, bool]:
+        fa_group_id = self._core.full_attention_group_id
+        if not (
+            self.kv_cache_config.has_mamba_layers
+            and self.enable_caching
+            and self._num_groups > 1
+            and fa_group_id is not None
+        ):
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
+
+        if not self.prefix_cache_lookup_enabled(request):
+            return self.empty_kv_cache_blocks, 0, 0, False
+
+        max_len = request.get_max_cache_hit_length(max_cache_hit_length)
+        if max_len <= 0:
+            return self.empty_kv_cache_blocks, 0, 0, False
+
+        view, per_group_hits = self._core.match_prefix_per_group(
+            request.block_hashes, max_len, request.num_tokens
+        )
+        fa_hit = per_group_hits[fa_group_id]
+        if any(hit > fa_hit for hit in per_group_hits):
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
+
+        return self._wrap_view(view), fa_hit, 0, min(per_group_hits) < fa_hit
+
+    def allocate_slots(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_new_computed_tokens: int = 0,
+        new_computed_blocks: KVCacheBlocks | None = None,
+        num_lookahead_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+        num_encoder_tokens: int = 0,
+        full_sequence_must_fit: bool = False,
+        reserved_blocks: int = 0,
+        has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
+    ) -> KVCacheBlocks | None:
+        if (
+            num_new_tokens == 0
+            and num_external_computed_tokens == 0
+            and num_new_computed_tokens == 0
+        ):
+            raise ValueError(
+                "num_new_tokens must be greater than 0 when there are no "
+                "computed tokens to adopt"
+            )
+        computed_view: _NativeBlockView | None = None
+        computed_lists: tuple[list[int], ...] | None = None
+        if new_computed_blocks is not None and (
+            new_computed_blocks is not self.empty_kv_cache_blocks
+        ):
+            if isinstance(new_computed_blocks, _NativeKVCacheBlocks):
+                computed_view = new_computed_blocks._view
+            else:
+                computed_lists = new_computed_blocks.get_block_ids()
+
+        num_local_computed_tokens = (
+            request.num_computed_tokens + num_new_computed_tokens
+        )
+        total_computed_tokens = min(
+            num_local_computed_tokens + num_external_computed_tokens,
+            self.max_model_len,
+        )
+        num_tokens_main_model = total_computed_tokens + num_new_tokens
+        num_tokens_need_slot = min(
+            num_tokens_main_model + num_lookahead_tokens, self.max_model_len
+        )
+        cache_now = self.enable_caching and not delay_cache_blocks
+        num_tokens_to_cache = (
+            min(num_tokens_main_model, request.num_tokens) if cache_now else 0
+        )
+        watermark_blocks = (
+            self.watermark_blocks
+            if has_scheduled_reqs
+            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            else 0
+        )
+        full_num_tokens = (
+            min(request.num_tokens, self.max_model_len)
+            if full_sequence_must_fit
+            else None
+        )
+        view = self._core.allocate_slots(
+            request.request_id,
+            num_tokens_need_slot,
+            num_tokens_main_model,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            num_encoder_tokens,
+            computed_view,
+            computed_lists,
+            request.block_hashes if cache_now else None,
+            num_tokens_to_cache,
+            delay_cache_blocks,
+            max(0, total_computed_tokens - request.num_in_flight_tokens),
+            request.num_prompt_tokens,
+            max(request.num_prompt_tokens, request.num_tokens - 1),
+            request.shared_prefix_boundary,
+            request.num_computed_tokens,
+            reserved_blocks,
+            watermark_blocks,
+            full_num_tokens,
+            list(skip_zeroing_group_ids),
+            self.reclaim_blocks,
+        )
+        if self._has_post_hooks:
+            self._flush_post_hooks()
+        if view is None:
+            return None
+        return self._wrap_view(view)
+
+    def allocate_running_batch(
+        self,
+        requests: list[Request],
+        num_new_tokens_list: list[int],
+        num_lookahead_tokens: int,
+    ) -> tuple[int, dict[int, KVCacheBlocks]]:
+        """Allocate slots for a batch of already-running requests in one FFI call."""
+        allocated_count, non_empty_indices, raw, flat_lens = (
+            self._core.allocate_running_batch(
+                requests, num_new_tokens_list, num_lookahead_tokens
+            )
+        )
+        if self._has_post_hooks:
+            self._flush_post_hooks()
+        if not non_empty_indices:
+            return allocated_count, {}
+        buf = np.frombuffer(raw, dtype=np.int32)
+        num_groups = self._num_groups
+        block_lookup = self.block_pool.blocks
+        non_empty: dict[int, KVCacheBlocks] = {}
+        offset = 0
+        len_pos = 0
+        for req_idx in non_empty_indices:
+            groups: list[npt.NDArray[np.int32]] = []
+            for _ in range(num_groups):
+                end = offset + flat_lens[len_pos]
+                len_pos += 1
+                groups.append(buf[offset:end])
+                offset = end
+            inst = KVCacheBlockIds.__new__(KVCacheBlockIds)
+            inst._worker_block_ids = tuple(groups)
+            inst._list_block_ids = None
+            inst._blocks_view = None
+            inst._block_lookup = block_lookup
+            non_empty[req_idx] = inst
+        return allocated_count, non_empty
+
+    def free(self, request: Request) -> None:
+        self._core.free(*self._free_args(request))
+        if self._has_post_hooks:
+            self._flush_post_hooks()
+
+    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+        block_ids = self._core.pop_blocks_for_free(*self._free_args(request))
+        if self._has_post_hooks:
+            self._flush_post_hooks()
+        blocks = self.block_pool.blocks
+        return [blocks[bid] for bid in block_ids]
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> None:
+        self._core.remove_skipped_blocks(
+            request_id, processed_computed_tokens, num_prompt_tokens
+        )
+
+    def get_blocks(self, request_id: str) -> KVCacheBlocks:
+        raw, lens = self._core.export_request_blocks(request_id)
+        if not raw:
+            return self.empty_kv_cache_blocks
+        return KVCacheBlockIds.from_packed_buffer(raw, lens, self.block_pool.blocks)
+
+    def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
+        return tuple(self._core.get_block_ids(request_id))
+
+    def get_block_ids_for_computed_tokens(
+        self, request_id: str, num_computed_tokens: int
+    ) -> tuple[list[int], ...]:
+        return tuple(
+            group[: cdiv(num_computed_tokens, block_size)] if clip else group
+            for group, block_size, clip in zip(
+                self._core.get_block_ids(request_id),
+                self._raw_group_block_sizes,
+                self._group_clips_computed,
+                strict=True,
+            )
+        )
+
+    def estimate_cached_tokens(self, request: Request) -> int:
+        return self._core.estimate_cached_tokens(request.request_id)
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        if self.enable_caching and num_computed_tokens > 0:
+            self._core.cache_blocks(
+                request.request_id,
+                request.block_hashes,
+                num_computed_tokens,
+                request.num_prompt_tokens,
+                request.shared_prefix_boundary,
+                request.num_computed_tokens,
+            )
+            if self._has_post_hooks:
+                self._flush_post_hooks()
+
+    def evict_blocks(self, block_ids: set[int]) -> None:
+        self._core.evict_blocks(list(block_ids))
+        if self._has_post_hooks:
+            self._flush_post_hooks()
+
+    def reset_prefix_cache(self) -> bool:
+        reset = self._core.reset_prefix_cache()
+        if reset:
+            if self.metrics_collector is not None:
+                self.metrics_collector.reset()
+            if self.prefix_cache_stats is not None:
+                self.prefix_cache_stats.reset = True
+            if self._has_post_hooks:
+                self._flush_post_hooks()
+        return reset
+
+    def record_prefix_cache_stats(self, request: Request, num_hits: int) -> None:
+        if not self.collect_stats or not self.prefix_cache_lookup_enabled(request):
+            return
+        assert self.prefix_cache_stats is not None
+        self.prefix_cache_stats.record(
+            num_tokens=request.num_tokens,
+            num_hits=num_hits,
+            preempted=request.num_preemptions > 0,
+        )
+
+    def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
+        if not self.collect_stats:
+            return None
+        stats = self.prefix_cache_stats
+        self.prefix_cache_stats = PrefixCacheStats()
+        return stats
+
+    def truncate_computed_blocks(
+        self, blocks: KVCacheBlocks, num_computed_tokens: int
+    ) -> KVCacheBlocks:
+        if isinstance(blocks, _NativeKVCacheBlocks):
+            return self._wrap_view(
+                self._core.truncate_view(blocks._view, num_computed_tokens)
+            )
+
+        groups = blocks.get_block_ids()
+        result: list[list[int]] = []
+        for group, block_size, kv_group in zip(
+            groups,
+            self.group_block_sizes,
+            self.kv_cache_config.kv_cache_groups,
+            strict=True,
+        ):
+            if not kv_group.prefix_cacheable:
+                if group:
+                    raise AssertionError(
+                        "non-cacheable group must have no computed blocks"
+                    )
+                result.append([])
+                continue
+            if num_computed_tokens % block_size:
+                raise ValueError("num_computed_tokens must be block aligned")
+            num_blocks = num_computed_tokens // block_size
+            if issubclass(kv_group.manager_cls, MambaManager):
+                num_blocks = min(num_blocks, len(group))
+            else:
+                assert num_blocks <= len(group)
+            result.append(group[:num_blocks])
+        if not any(result):
+            return self.empty_kv_cache_blocks
+        return KVCacheBlockIds(tuple(result), self.block_pool.blocks)
+
+    def take_events(self) -> list[KVCacheEvent]:
+        return []
+
+    def take_new_block_ids(self) -> list[int]:
+        return self._core.take_new_block_ids()
+
+    def take_kv_cache_block_copies(
+        self,
+    ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
+        pending = self._core.take_pending_cow_copies()
+        if not pending:
+            return [], []
+        blocks = self.block_pool.blocks
+        copies = [
+            KVCacheBlockCopy(src_block_id=src_id, dst_block_id=dst_id)
+            for src_id, dst_id in pending
+        ]
+        retained = [
+            blocks[bid] for src_id, dst_id in pending for bid in (src_id, dst_id)
+        ]
+        return copies, retained
+
+    def take_mamba_prefill_checkpoints(
+        self,
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
+        pending = self._core.take_pending_prefill_checkpoints()
+        if not pending:
+            return {}, []
+        blocks = self.block_pool.blocks
+        checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
+        retained: list[KVCacheBlock] = []
+        for group_id, entries in pending:
+            checkpoints[group_id] = {
+                req_id: (offset, bid) for req_id, offset, bid in entries
+            }
+            retained.extend(blocks[bid] for _, _, bid in entries)
+        return checkpoints, retained
+
+    def take_boundary_state_offloads(self) -> dict[str, list[tuple[int, int, int]]]:
+        offloads: dict[str, list[tuple[int, int, int]]] = {}
+        for (
+            req_id,
+            group_id,
+            bid,
+            boundary_tokens,
+        ) in self._core.take_pending_boundary_state_offloads():
+            offloads.setdefault(req_id, []).append((group_id, bid, boundary_tokens))
+        return offloads
+
+    def finalize_partial_tail_offloads(
+        self, request: Request
+    ) -> list[tuple[int, int, int]]:
+        return self._core.finalize_partial_tail_offloads(
+            request.request_id,
+            request.num_computed_tokens,
+            request.num_in_flight_tokens,
+        )
+
+    def get_state_checkpoint_tokens(self, num_tokens: int) -> int:
+        if self.state_checkpoint_alignment is None:
+            return 0
+        return get_reusable_prefix_length(
+            num_tokens,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+            alignment_tokens=self.state_checkpoint_alignment,
+        )
+
+    def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
+        self._core.record_blocks_for_zeroing(request_id, start_token)
+
+    def new_step_starts(self) -> None:
+        self._core.new_step_starts()
+
+
+RustFullAttentionKVCacheManager = RustKVCacheManager
+RustHybridMambaKVCacheManager = RustKVCacheManager
+
+
+def create_rust_kv_cache_manager(
+    **kwargs: Any,
+) -> RustKVCacheManager | KVCacheManager:
+    """Construct the unified native KV cache manager, falling back cleanly to
+    Python `KVCacheManager` for unsupported groups or KV cache events."""
+    kv_cache_config: KVCacheConfig = kwargs["kv_cache_config"]
+    enable_kv_cache_events = bool(kwargs.get("enable_kv_cache_events", False))
+    if not RustKVCacheManager.is_supported(
+        kv_cache_config, enable_kv_cache_events=enable_kv_cache_events
+    ):
+        reasons = sorted(
+            {
+                (
+                    f"{g.manager_cls.__name__}(host_resident)"
+                    if g.host_resident
+                    else g.manager_cls.__name__
+                )
+                for g in kv_cache_config.kv_cache_groups
+                if g.host_resident or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
+            }
+        )
+        if enable_kv_cache_events:
+            reasons.append("enable_kv_cache_events=True")
+        logger.warning_once(
+            "VLLM_USE_RUST_KV_CACHE_MANAGER=1 falling back to Python "
+            "KVCacheManager (%s).",
+            ", ".join(reasons),
+        )
+        return KVCacheManager(**kwargs)
+    return RustKVCacheManager(**kwargs)
