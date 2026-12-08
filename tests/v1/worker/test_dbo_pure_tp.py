@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DBO under pure tensor parallelism (one DP rank, no EP), without GPUs."""
+"""DBO under tensor parallelism on one DP rank (with or without EP), without GPUs."""
 
 import threading
 from types import SimpleNamespace
@@ -61,7 +61,8 @@ def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
     [
         (4, 1, False, "all-reduce-overlap"),
         (4, 2, False, "dispatch-combine-overlap"),
-        (4, 1, True, "dispatch-combine-overlap"),
+        (4, 1, True, "all-reduce-overlap"),
+        (4, 2, True, "dispatch-combine-overlap"),
         (1, 1, False, "dispatch-combine-overlap"),
     ],
 )
@@ -69,7 +70,7 @@ def test_default_dbo_schedule(tp, dp, ep, schedule):
     assert _parallel_config(tp, dp, ep).dbo_schedule == schedule
 
 
-@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(ep=True), dict(tp=1)])
+@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(dp=2, ep=True), dict(tp=1)])
 def test_all_reduce_overlap_rejected_outside_pure_tp(kwargs):
     with pytest.raises(ValueError, match="all-reduce-overlap"):
         _parallel_config(schedule="all-reduce-overlap", **kwargs)
@@ -96,12 +97,13 @@ def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
 @pytest.mark.parametrize(
     ("kwargs", "rejected"),
     [
-        # pure TP: the vision encoder runs outside the split
+        # TP on one DP rank: the vision encoder runs outside the split
         (dict(mm=True), None),
         (dict(spec=True, mm=True), None),
-        # anything that is not pure TP keeps the old restrictions
+        (dict(mm=True, ep=True), None),
+        # anything else keeps the old restrictions
         (dict(mm=True, dp=2), "multimodal"),
-        (dict(mm=True, ep=True), "multimodal"),
+        (dict(mm=True, dp=2, ep=True), "multimodal"),
         (dict(mm=True, tp=1), "multimodal"),
         # encoder-decoder models stay out under pure TP too
         (dict(enc_dec=True), "multimodal"),

@@ -416,8 +416,8 @@ class ParallelConfig:
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
     TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
-    without expert parallelism and is the default there; everywhere else the
-    default is `dispatch-combine-overlap`."""
+    (with or without expert parallelism) and is the default there; everywhere
+    else the default is `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -1427,11 +1427,9 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
-        pure_tp = (
-            self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
-        )
+        # With one DP rank, expert parallelism shards the experts over the TP
+        # group without all-to-all kernels: the MoE output is a TP all-reduce.
+        pure_tp = self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         if self.dbo_schedule is None:
             self.dbo_schedule = (
                 "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
@@ -1439,7 +1437,7 @@ class ParallelConfig:
         elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank."
             )
 
         return self
