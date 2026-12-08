@@ -357,7 +357,8 @@ def test_adapted_fp8_layer_keeps_its_own_product(vllm_config):
         current_platform.is_device_capability_family(100)
         or current_platform.is_device_capability_family(120)
     ),
-    reason="SoloSpec is tested on compute capability 10.x and 12.x.",
+    reason="SoloSpec's draft block needs a FULL CUDA graph of non-causal "
+    "attention, which FlashInfer has on compute capability 10.x and 12.x.",
 )
 def test_greedy_output_is_the_same_with_and_without_solospec(vllm_runner, tmp_path):
     """End to end, on a target with LIGHTNING's sizes and dummy weights: the

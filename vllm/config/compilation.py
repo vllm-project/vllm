@@ -972,8 +972,6 @@ class CompilationConfig:
         "vllm::unified_attention_with_output",
         "vllm::unified_mla_attention_with_output",
         "vllm::mamba_mixer2",
-        # The SoloSpec draft pass's fused Mamba2 conv, SSM and gated norm.
-        "vllm::solospec_nemotron_h_fused_mamba",
         "vllm::short_conv",
         "vllm::zaya_cca",
         # Qwen4Exp's AMD backend still uses these splitting ops.
