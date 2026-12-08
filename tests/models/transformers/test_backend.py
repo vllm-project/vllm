@@ -1045,7 +1045,8 @@ def test_attention_scale_rejects_unresolvable_expression():
 
 class EchoQueryAttention(nn.Module):
     """Stand-in for vLLM's attention layer that returns each head's query, in the
-    layout the real layer returns."""
+    layout the real layer returns. It ignores the other inputs (keys and values, or
+    MLA's latent and rope key), so the test passes stand-ins for them."""
 
     def __init__(self, v_head_dim: int):
         super().__init__()
