@@ -64,9 +64,27 @@ def test_counter_metric(test_registry, num_engines):
         assert isinstance(m, Counter)
         assert m.name == "vllm:test_counter"
         assert m.value == 19
+        # Integral counters keep their int type for existing consumers.
+        assert isinstance(m.value, int)
         assert m.labels["model"] == "bar"
         assert m.labels["engine_index"] in engine_labels
         engine_labels.remove(m.labels["engine_index"])
+
+
+def test_counter_metric_preserves_fractional_value(test_registry):
+    c = prometheus_client.Counter(
+        "vllm:test_fractional_counter",
+        "Test counter with fractional increments",
+        registry=test_registry,
+    )
+    c.inc(1.5)
+    c.inc(2.25)
+
+    metrics = get_metrics_snapshot()
+    assert len(metrics) == 1
+    m = metrics[0]
+    assert isinstance(m, Counter)
+    assert m.value == 3.75
 
 
 @pytest.mark.parametrize("num_engines", [1, 4])

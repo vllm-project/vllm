@@ -23,9 +23,9 @@ class Metric:
 
 @dataclass
 class Counter(Metric):
-    """A monotonically increasing integer counter."""
+    """A monotonically increasing counter, integer or fractional."""
 
-    value: int
+    value: int | float
 
 
 @dataclass
@@ -111,8 +111,15 @@ def get_metrics_snapshot() -> list[Metric]:
                     )
             else:
                 for s in samples:
+                    # Prometheus stores counter values as float64, so keep
+                    # fractional counters (e.g. accumulated seconds) intact.
+                    value = s.value
                     collected.append(
-                        Counter(name=metric.name, labels=s.labels, value=int(s.value))
+                        Counter(
+                            name=metric.name,
+                            labels=s.labels,
+                            value=int(value) if value.is_integer() else value,
+                        )
                     )
 
         elif metric.type == "histogram":
