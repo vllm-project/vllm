@@ -87,4 +87,4 @@ Payload fields:
 - `apply_at`, `blocks`, and `location` follow the same rules as `vllm.set_priority` (`token_range` and `output_tokens` need `completion`).
 - `extra_args` is optional. It carries options for the executor, and the executor decides what they mean.
 
-G1 executors implement `KvHintExecutor[SetPriority]` and `KvHintExecutor[ClearPriority]` in `dispatch.py` for the `GPU` location. Until they are registered, the scheduler registers an `UnsupportedExecutor` for both, which reports each valid hint as `unsupported` at its hook.
+With prefix caching enabled, the scheduler registers the G1 executors in `vllm/v1/core/kv_priority_executor.py` for the `GPU` location. They run `token_range` and `output_tokens` as holds of the request's session ID on its cached GPU blocks; a later hint from the same session replaces that session's hold, and `block_hashes` is `unsupported` for now. Without prefix caching, both actions are `unsupported`.

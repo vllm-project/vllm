@@ -11,6 +11,7 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     partial_hash_hits_enabled,
 )
+from vllm.v1.core.priority_eviction_queue import RetainDirective
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -326,33 +327,32 @@ class KVCacheCoordinator(ABC):
         """Return the prefix eligible for hashing."""
         return num_computed_tokens
 
-    def apply_retention_to_computed_blocks(
+    def apply_priority_directives(
         self,
-        request: Request,
-        computed_blocks: tuple[Sequence[KVCacheBlock], ...],
-        num_computed_tokens: int,
+        request_id: str,
+        directives: Sequence[RetainDirective],
+        scope: str | None,
     ) -> None:
-        """Apply hints to adopted full-attention hits, without republishing them.
+        """Apply retention directives to the request's cached full blocks.
 
-        This does not extend retention support to sparse or partial checkpoints.
-        Keep each group's positional layout and exclude its partial tail.
+        Only full-attention groups take part: their lookups walk the hash
+        chain from the first block, so a token range maps to whole blocks.
+        Sparse and partial checkpoints are not supported.
         """
-        for group, manager, blocks in zip(
-            self.kv_cache_config.kv_cache_groups,
-            self.single_type_managers,
-            computed_blocks,
+        for group, manager in zip(
+            self.kv_cache_config.kv_cache_groups, self.single_type_managers
         ):
             if not manager.enable_caching or get_kv_cache_kind(
                 group.manager_config, group.distinct_specs
             ) not in (KVCacheSpecKind.FULL_ATTENTION, KVCacheSpecKind.MLA_ATTENTION):
                 continue
-            num_full_blocks = min(
-                num_computed_tokens // manager.block_size, len(blocks)
+            num_cached_blocks = manager.num_cached_block.get(request_id, 0)
+            if not num_cached_blocks:
+                continue
+            blocks = manager.req_to_blocks.get(request_id, [])[:num_cached_blocks]
+            manager.block_pool.apply_priority_directives(
+                blocks, directives, scope, manager.block_size
             )
-            if num_full_blocks:
-                manager.block_pool.apply_retention_to_cached_blocks(
-                    request, blocks[:num_full_blocks], manager.block_size
-                )
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request.

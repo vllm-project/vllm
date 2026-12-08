@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.priority_eviction_queue import RetainDirective
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -681,14 +682,6 @@ class KVCacheManager:
             num_encoder_tokens,
         )
 
-        # A cache-hit request can finish without publishing another full block.
-        # Apply its intent only after admission succeeds and the local hits have
-        # been touched. Remote slots are not reusable content until loaded.
-        if request.kv_hints is not None and num_new_computed_tokens > 0:
-            self.coordinator.apply_retention_to_computed_blocks(
-                request, new_computed_block_list, num_new_computed_tokens
-            )
-
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
@@ -717,6 +710,18 @@ class KVCacheManager:
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
+
+    def apply_priority_directives(
+        self,
+        request: Request,
+        directives: Sequence[RetainDirective],
+        scope: str | None,
+    ) -> None:
+        """Apply retention directives to the request's cached full blocks
+        (adopted prefix-cache hits included), as `scope`'s holds."""
+        self.coordinator.apply_priority_directives(
+            request.request_id, directives, scope
+        )
 
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.

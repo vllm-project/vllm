@@ -3,7 +3,6 @@
 import time
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import replace
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -32,8 +31,10 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     to_event_extra_keys,
 )
-from vllm.v1.core.priority_eviction_queue import PriorityEvictionQueue
-from vllm.v1.kv_hints.retain import RetainDirective, parse_retain_actions
+from vllm.v1.core.priority_eviction_queue import (
+    PriorityEvictionQueue,
+    RetainDirective,
+)
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -184,7 +185,7 @@ class BlockPool:
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
         # Sidecar storage for priority-based KV-cache eviction (empty until a
-        # kv.retain hint is applied).
+        # priority hint is applied).
         self.priority_eviction_queue = PriorityEvictionQueue()
         # Hash chain as a tree: parent block hash -> the ids of the cached
         # blocks whose content follows it, and each cached block's parent hash.
@@ -192,7 +193,7 @@ class BlockPool:
         # of a hash leaves the cache its children are dead weight (reaped at
         # once), and a scope lowering its hold on a block caps its holds on
         # the block's descendants.
-        # Both are kept from the first kv.retain hint on (see
+        # Both are kept from the first KV hint on (see
         # PriorityEvictionQueue.ever_used): blocks cached before that carry
         # no links, so a cascade or reap does not reach them.
         self._children: dict[BlockHashWithGroupId, set[int]] = {}
@@ -277,7 +278,9 @@ class BlockPool:
         new_block_hashes = block_hashes[num_cached_blocks:]
         pq = self.priority_eviction_queue
         if request.kv_hints is not None:
-            pq.ever_used = True  # link this request's blocks before its hook
+            # Link this request's blocks so its completion hints can cap the
+            # holds of their descendants.
+            pq.ever_used = True
         chain = pq.active
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
@@ -324,8 +327,6 @@ class BlockPool:
                 self._children.setdefault(parent_key, set()).add(blk.block_id)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
-
-        self._apply_retention_hook(request, blocks, num_full_blocks, block_size)
 
         if self.enable_kv_cache_events:
             if num_cached_blocks == 0:
@@ -766,53 +767,22 @@ class BlockPool:
     def _owns(self, block: KVCacheBlock) -> bool:
         return block.pool is None or block.pool is self._weak_self
 
-    def apply_retention_to_cached_blocks(
+    def apply_priority_directives(
         self,
-        request: Request,
         blocks: Sequence[KVCacheBlock],
+        directives: Sequence[RetainDirective],
+        scope: str | None,
         block_size: int,
     ) -> None:
-        """Update adopted cache hits, retaining their original token offsets."""
-        cached_blocks = [
-            block
-            if self._owns(block) and block.block_hash is not None
-            else self.null_block
-            for block in blocks
-        ]
-        self._apply_retention_hook(
-            request, cached_blocks, len(cached_blocks), block_size
-        )
+        """Update `scope`'s holds on a request's cached full blocks.
 
-    def _apply_retention_hook(
-        self,
-        request: Request,
-        blocks: list[KVCacheBlock],
-        num_full_blocks: int,
-        block_size: int,
-    ) -> None:
-        """Apply the request's kv.retain directives to its full blocks.
-
-        A request without hints returns before anything is touched. A
-        covers_output directive protects the generated tail, so it resolves
-        to [num_prompt_tokens, None) rather than defaulting to start=0 (which
-        would pin the whole prompt).
+        `blocks` are the request's blocks from its first one, so block `i`
+        covers tokens `[i * block_size, (i + 1) * block_size)`. Blocks of
+        another pool (a HiSparse host group) are not this pool's to protect or
+        route; the null block keeps their token offsets.
         """
-        if request.kv_hints is None:
-            return
-        parsed = parse_retain_actions(request.kv_hints, strict=False)
-        if parsed is None:
-            return
-        scope = parsed.scope if parsed.scope is not None else request.session_id
-        directives: list[RetainDirective] = [
-            replace(d, start=request.num_prompt_tokens, end=None)
-            if d.covers_output
-            else d
-            for d in parsed.directives
-        ]
-        full_blocks = blocks[:num_full_blocks]
+        full_blocks = list(blocks)
         if any(not self._owns(block) for block in full_blocks):
-            # Another pool's blocks (a HiSparse host group) are not this pool's
-            # to protect or route; the null block keeps the token offsets.
             full_blocks = [
                 block if self._owns(block) else self.null_block for block in full_blocks
             ]

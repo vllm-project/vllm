@@ -16,7 +16,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.kv_hints.retain import RetainDirective
+
+
+@dataclass(frozen=True, slots=True)
+class RetainDirective:
+    """One token range of a request and how strongly to keep its blocks.
+
+    `end` None means the end of the sequence, generated tokens included.
+    Priority 1-100 sets the scope's hold, 0 drops it. `duration` is seconds
+    until the hold lapses, None for never.
+    """
+
+    priority: int
+    start: int = 0
+    end: int | None = None
+    duration: float | None = None
 
 
 @dataclass(slots=True)
@@ -88,7 +102,7 @@ class PriorityEvictionQueue:
     _COMPACT_SLACK = 4096
 
     def __init__(self) -> None:
-        # Set by the first kv.retain directive and never cleared: until then
+        # Set by the first retention directive and never cleared: until then
         # the block pool skips every retention check and keeps no chain
         # bookkeeping, so a deployment that sends no hints runs the upstream
         # LRU path at upstream cost.

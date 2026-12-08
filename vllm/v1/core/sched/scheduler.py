@@ -46,6 +46,10 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_priority_executor import (
+    G1ClearPriorityExecutor,
+    G1PriorityExecutor,
+)
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -75,7 +79,11 @@ from vllm.v1.kv_cache_interface import (
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.kv_hints.actions import ClearPriority, SetPriority
-from vllm.v1.kv_hints.dispatch import KvHintDispatcher, UnsupportedExecutor
+from vllm.v1.kv_hints.dispatch import (
+    KvHintDispatcher,
+    KvHintExecutor,
+    UnsupportedExecutor,
+)
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
     make_scheduled_workload,
@@ -412,23 +420,22 @@ class Scheduler(SchedulerInterface):
             if not isinstance(manager, MambaManager)
         )
         self.kv_hint_dispatcher = KvHintDispatcher()
-        # Placeholders until a G1 priority executor exists; hints run through
-        # their hooks and report unsupported.
+        # The G1 executors hold the request's cached GPU blocks for its
+        # session; without prefix caching there is nothing to hold.
+        set_executor: KvHintExecutor[SetPriority]
+        clear_executor: KvHintExecutor[ClearPriority]
+        if self.cache_config.enable_prefix_caching:
+            set_executor = G1PriorityExecutor(self.kv_cache_manager)
+            clear_executor = G1ClearPriorityExecutor(self.kv_cache_manager)
+        else:
+            set_executor = clear_executor = UnsupportedExecutor(
+                frozenset({"GPU"}), reason="prefix caching is disabled"
+            )
         self.kv_hint_dispatcher.register(
-            "vllm.set_priority",
-            "1.0",
-            SetPriority,
-            UnsupportedExecutor(
-                frozenset({"GPU"}), reason="No G1 priority executor is configured"
-            ),
+            "vllm.set_priority", "1.0", SetPriority, set_executor
         )
         self.kv_hint_dispatcher.register(
-            "vllm.clear_priority",
-            "1.0",
-            ClearPriority,
-            UnsupportedExecutor(
-                frozenset({"GPU"}), reason="No G1 priority executor is configured"
-            ),
+            "vllm.clear_priority", "1.0", ClearPriority, clear_executor
         )
         # TODO: Let KV connectors offer executors for vllm.* actions (for
         # example Mooncake Store or CPU offload) and register them here.

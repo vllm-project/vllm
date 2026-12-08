@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
-from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
@@ -11,10 +10,10 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, init_none_hash
 from vllm.v1.core.priority_eviction_queue import (
     PriorityEvictionQueue,
+    RetainDirective,
     RetentionMeta,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
-from vllm.v1.kv_hints.retain import RetainDirective
 
 from .test_prefix_caching import (
     make_kv_cache_config,
@@ -27,35 +26,30 @@ def _d(**kwargs) -> RetainDirective:
     return RetainDirective(**kwargs)
 
 
-def make_retain_envelope(directives, scope=None) -> KvHintsEnvelope:
-    """Accepts dicts or RetainDirective values (the port converts literals)."""
-    payload_directives = [
-        asdict(d) if isinstance(d, RetainDirective) else d for d in directives
-    ]
+def _completion_hints() -> KvHintsEnvelope:
+    """An envelope with a completion-time set_priority, as a hinted request
+    carries. The pool only checks that a request has hints (to link its blocks
+    into the hash chain); the holds are applied with apply_priority_directives,
+    as the G1 executor does at completion."""
     return KvHintsEnvelope(
         protocol_version="0.1",
         message_id="m",
         actions=[
             KvHintAction(
                 action_id="a",
-                action_type="kv.retain",
+                action_type="vllm.set_priority",
                 action_version="1.0",
-                payload={"scope": scope, "directives": payload_directives},
+                payload={
+                    "apply_at": "completion",
+                    "blocks": {"type": "token_range", "start": 0, "end": None},
+                    "location": "GPU",
+                    "priority": 50,
+                    "ttl_unit": "sec",
+                    "ttl_value": 60,
+                },
             )
         ],
     )
-
-
-class _HintedRequest:
-    """Minimal stand-in for the parts of Request the retention hook reads."""
-
-    def __init__(self, directives, scope, session_id=None, num_prompt_tokens=16):
-        self.kv_hints = (
-            make_retain_envelope(directives, scope) if directives is not None else None
-        )
-        self.session_id = session_id
-        self.num_prompt_tokens = num_prompt_tokens
-        self.block_hashes: list = []
 
 
 @pytest.fixture(autouse=True)
@@ -758,27 +752,17 @@ class TestBlockPoolPriorityEviction:
         blocks = pool.get_new_blocks(num_free_before)
         assert len(blocks) == num_free_before
 
-    def test_cache_full_blocks_routes_directives_to_queue(self):
+    def test_apply_priority_directives_routes_holds_to_queue(self):
         pool = self._make_pool(num_blocks=8, block_size=16)
-        request = _HintedRequest([{"start": 0, "end": 16, "priority": 80}], "alice")
-
         blocks = [pool.blocks[1]]
-        # Drive the hook directly to isolate its behavior from the rest of
-        # cache_full_blocks.
-        pool._apply_retention_hook(request, blocks, num_full_blocks=1, block_size=16)
+        pool.apply_priority_directives(
+            blocks, [_d(start=0, end=16, priority=80)], "alice", 16
+        )
 
         meta = pool.priority_eviction_queue._meta.get(blocks[0].block_id)
         assert meta is not None
         assert meta.priority == 80
         assert "alice" in meta.holds
-
-    def test_no_hints_zero_overhead_path(self):
-        pool = self._make_pool()
-        request = _HintedRequest(None, None)
-        blocks = [pool.blocks[1]]
-        pool._apply_retention_hook(request, blocks, num_full_blocks=1, block_size=16)
-        assert pool.priority_eviction_queue.num_blocks == 0
-        assert blocks[0].block_id not in pool.priority_eviction_queue._meta
 
     def test_eviction_drains_lru_before_priority(self):
         pool = self._make_pool(num_blocks=8, block_size=16)
@@ -1113,11 +1097,9 @@ class TestBlockPoolPriorityEviction:
         raw_new = BlockHash((456).to_bytes(32, "little"))
         h_new = make_block_hash_with_group_id(raw_new, 0)
 
-        # Minimal stub request — same pattern as
-        # test_cache_full_blocks_routes_directives_to_queue. Without
-        # kv_hints the retention hook is a no-op, and with
-        # enable_kv_cache_events=False the events branch is skipped, so
-        # only block_hashes is load-bearing.
+        # Minimal stub request. Without kv_hints the pool links no hash
+        # chain, and with enable_kv_cache_events=False the events branch is
+        # skipped, so only block_hashes is load-bearing.
         class _Req:
             kv_hints: None
             block_hashes: list
@@ -1195,28 +1177,6 @@ class TestBlockPoolPriorityEviction:
             "that up.)"
         )
 
-    def test_scope_falls_back_to_session_id(self):
-        pool = self._make_pool(num_blocks=8, block_size=16)
-        request = _HintedRequest(
-            [{"start": 0, "end": 16, "priority": 80}], scope=None, session_id="sess-7"
-        )
-        blocks = [pool.blocks[1]]
-        pool._apply_retention_hook(request, blocks, num_full_blocks=1, block_size=16)
-        meta = pool.priority_eviction_queue._meta[blocks[0].block_id]
-        assert "sess-7" in meta.holds
-
-    def test_covers_output_resolves_to_prompt_tail(self):
-        pool = self._make_pool(num_blocks=8, block_size=16)
-        request = _HintedRequest(
-            [{"covers_output": True, "priority": 70}], "s", num_prompt_tokens=32
-        )
-        blocks = pool.blocks[1:5]  # tokens 0..63; output starts at 32
-        pool._apply_retention_hook(request, blocks, num_full_blocks=4, block_size=16)
-        meta = pool.priority_eviction_queue._meta
-        assert blocks[0].block_id not in meta and blocks[1].block_id not in meta
-        assert meta[blocks[2].block_id].priority == 70
-        assert meta[blocks[3].block_id].priority == 70
-
     def test_evict_blocks_routes_protected_free_block_to_lru(self):
         pool = self._make_pool(num_blocks=8, block_size=16)
         block = pool.blocks[1]
@@ -1291,11 +1251,8 @@ class TestReleaseRouting:
         computed, _, _ = manager.get_computed_blocks(request)
         (hit,) = computed.blocks
         for priority in (75, 0):
-            pool._apply_retention_hook(
-                _HintedRequest([_d(start=0, end=48, priority=priority)], "s"),
-                list(hit),
-                len(hit),
-                16,
+            pool.apply_priority_directives(
+                list(hit), [_d(start=0, end=48, priority=priority)], "s", 16
             )
 
     @staticmethod
@@ -1334,8 +1291,8 @@ class TestReleaseRouting:
         )
         free_before = pool.free_block_queue.num_free_blocks
 
-        pool._apply_retention_hook(
-            _HintedRequest([_d(start=0, end=16, priority=0)], "s"), [block], 1, 16
+        pool.apply_priority_directives(
+            [block], [_d(start=0, end=16, priority=0)], "s", 16
         )
 
         assert block.block_id not in pool.priority_eviction_queue._meta
@@ -1386,7 +1343,7 @@ class TestStructuralInvariants:
 
 
 class TestHintFreePath:
-    """Without kv.retain hints the manager must behave like plain LRU and
+    """Without KV hints the manager must behave like plain LRU and
     leave no retention state behind, even after eviction has happened."""
 
     BLOCK_SIZE = 16
@@ -1541,11 +1498,8 @@ def test_pool_returns_a_released_free_block_to_the_lru_list():
     assert pq.try_insert(block) is True
     reachable_before = pool.get_num_free_blocks()
 
-    pool._apply_retention_hook(
-        _HintedRequest([_d(start=0, end=16, priority=0)], "sess"),
-        [block],
-        1,
-        16,
+    pool.apply_priority_directives(
+        [block], [_d(start=0, end=16, priority=0)], "sess", 16
     )
 
     assert block not in pq
@@ -1605,14 +1559,15 @@ def test_reading_a_claimed_block_keeps_the_claim():
     assert block not in pq  # suspended while referenced
 
 
-def test_retention_hook_skips_another_pools_blocks():
+def test_apply_priority_directives_skips_another_pools_blocks():
     """A HiSparse host group's blocks come from a separate pool; this pool must
     neither protect them nor route a device block that shares their id."""
     pool, other = _small_pool(), _small_pool()
     foreign, own = other.blocks[1], pool.blocks[2]
-    request = _HintedRequest([_d(start=0, end=32, priority=50)], "s")
 
-    pool._apply_retention_hook(request, [foreign, own], 2, 16)
+    pool.apply_priority_directives(
+        [foreign, own], [_d(start=0, end=32, priority=50)], "s", 16
+    )
 
     assert foreign.block_id not in pool.priority_eviction_queue._meta
     assert own.block_id in pool.priority_eviction_queue._meta
@@ -1775,12 +1730,15 @@ def _chain_pool(num_blocks=32):
     return pool
 
 
-def _cache_chain(pool, request, blocks, num_full):
+def _cache_chain(pool, request, blocks, num_full, directives, scope):
+    """Cache the request's blocks, then apply its directives the way the G1
+    executor does at completion, before the blocks are freed."""
     for b in blocks:
         if b.prev_free_block is not None or b.next_free_block is not None:
             pool.free_block_queue.remove(b)
         b.ref_cnt = 1
     pool.cache_full_blocks(request, blocks, 0, num_full, 16, 0)
+    pool.apply_priority_directives(blocks[:num_full], directives, scope, 16)
 
 
 def _free_chain(pool, blocks):
@@ -1788,27 +1746,29 @@ def _free_chain(pool, blocks):
 
 
 class TestChainCascades:
-    def _request(self, directives, scope, num_blocks):
+    def _request(self, num_blocks):
+        """The parts of a hinted Request that cache_full_blocks reads."""
         from vllm.v1.core.kv_cache_utils import BlockHash
 
-        req = _HintedRequest(directives, scope, num_prompt_tokens=16 * num_blocks)
-        req.block_hashes = [BlockHash(bytes([i]) * 4) for i in range(num_blocks)]
-        return req
+        return SimpleNamespace(
+            kv_hints=_completion_hints(),
+            block_hashes=[BlockHash(bytes([i]) * 4) for i in range(num_blocks)],
+        )
 
     def test_lowering_a_block_caps_the_scopes_holds_below_it(self):
         pool = _chain_pool()
         pq = pool.priority_eviction_queue
         trunk = pool.blocks[1:5]  # b1..b4, one chain
-        req = self._request([_d(start=0, end=None, priority=80)], "a", 4)
-        _cache_chain(pool, req, trunk, 4)
+        req = self._request(4)
+        _cache_chain(pool, req, trunk, 4, [_d(start=0, end=None, priority=80)], "a")
         # another scope holds b3..b4 (a sibling branch would share b1..b2)
         pq.apply_directives(trunk[2:], [_d(start=0, end=None, priority=60)], "b", 16)
         _free_chain(pool, trunk)
         assert all(b in pq for b in trunk)
         # a new turn of scope "a" that only contains b1 lowers it to 20
-        again = self._request([_d(start=0, end=16, priority=20)], "a", 1)
-        again.block_hashes = req.block_hashes[:1]
-        pool._apply_retention_hook(again, trunk[:1], 1, 16)
+        pool.apply_priority_directives(
+            trunk[:1], [_d(start=0, end=16, priority=20)], "a", 16
+        )
         holds = {b.block_id: pq._meta[b.block_id].holds for b in trunk}
         assert holds[trunk[0].block_id]["a"].priority == 20
         assert holds[trunk[1].block_id]["a"].priority == 20
@@ -1820,13 +1780,14 @@ class TestChainCascades:
         pool = _chain_pool()
         pq = pool.priority_eviction_queue
         trunk = pool.blocks[1:4]
-        req = self._request([_d(start=0, end=None, priority=80)], "a", 3)
-        _cache_chain(pool, req, trunk, 3)
+        req = self._request(3)
+        _cache_chain(pool, req, trunk, 3, [_d(start=0, end=None, priority=80)], "a")
         _free_chain(pool, trunk)
         free_before = pool.get_num_free_blocks()
-        again = self._request([_d(start=0, end=16, priority=0)], "a", 1)
-        again.block_hashes = req.block_hashes[:1]
-        pool._apply_retention_hook(again, trunk[:1], 1, 16)
+        # a new turn of scope "a" that only contains b1
+        pool.apply_priority_directives(
+            trunk[:1], [_d(start=0, end=16, priority=0)], "a", 16
+        )
         assert all(b.block_id not in pq._meta for b in trunk)
         assert all(b not in pq for b in trunk)
         assert pool.get_num_free_blocks() == free_before, "blocks left both lists"
@@ -1835,8 +1796,8 @@ class TestChainCascades:
         pool = _chain_pool()
         pq = pool.priority_eviction_queue
         trunk = pool.blocks[1:4]
-        req = self._request([_d(start=0, end=None, priority=80)], "a", 3)
-        _cache_chain(pool, req, trunk, 3)
+        req = self._request(3)
+        _cache_chain(pool, req, trunk, 3, [_d(start=0, end=None, priority=80)], "a")
         _free_chain(pool, trunk)
         keys = [b.block_hash for b in trunk]
         free_before = pool.get_num_free_blocks()
@@ -1859,8 +1820,8 @@ class TestChainCascades:
         pool.chain_group_ids = frozenset()
         pq = pool.priority_eviction_queue
         trunk = pool.blocks[1:4]
-        req = self._request([_d(start=0, end=None, priority=80)], "a", 3)
-        _cache_chain(pool, req, trunk, 3)
+        req = self._request(3)
+        _cache_chain(pool, req, trunk, 3, [_d(start=0, end=None, priority=80)], "a")
         _free_chain(pool, trunk)
         keys = [b.block_hash for b in trunk]
         pq.unprotect(trunk[0].block_id)
@@ -1873,8 +1834,8 @@ class TestChainCascades:
     def test_descendants_survive_while_another_copy_remains(self):
         pool = _chain_pool()
         trunk = pool.blocks[1:4]
-        req = self._request([_d(start=0, end=None, priority=80)], "a", 3)
-        _cache_chain(pool, req, trunk, 3)
+        req = self._request(3)
+        _cache_chain(pool, req, trunk, 3, [_d(start=0, end=None, priority=80)], "a")
         _free_chain(pool, trunk)
         # a second copy of the head (a duplicate prefill)
         dup = pool.blocks[10]
@@ -1889,8 +1850,8 @@ class TestChainCascades:
     def test_referenced_descendants_are_left_alone(self):
         pool = _chain_pool()
         trunk = pool.blocks[1:4]
-        req = self._request([_d(start=0, end=None, priority=80)], "a", 3)
-        _cache_chain(pool, req, trunk, 3)
+        req = self._request(3)
+        _cache_chain(pool, req, trunk, 3, [_d(start=0, end=None, priority=80)], "a")
         # free only the head; b2, b3 stay referenced by a running request
         pool.free_blocks([trunk[0]])
         pool.priority_eviction_queue.unprotect(trunk[0].block_id)
@@ -1899,6 +1860,9 @@ class TestChainCascades:
 
 
 class TestRetentionOnAdoptedCacheHits:
+    """A request that only hits cached blocks publishes no new full block; its
+    completion hints must still reach the blocks it adopted."""
+
     @pytest.fixture
     def now(self, monkeypatch):
         import vllm.v1.core.priority_eviction_queue as eviction
@@ -1917,23 +1881,15 @@ class TestRetentionOnAdoptedCacheHits:
         )
         producer = make_request("producer", list(range(64)), 16, sha256)
         if with_hint:
-            producer.kv_hints = make_retain_envelope(
-                [dict(start=0, end=None, priority=50, duration=30)], scope="owner"
-            )
+            producer.kv_hints = _completion_hints()
         assert manager.allocate_slots(producer, 64) is not None
+        if with_hint:
+            manager.apply_priority_directives(
+                producer, [_d(start=0, end=None, priority=50, duration=30)], "owner"
+            )
         blocks = list(manager.get_blocks(producer.request_id).blocks[0])
         manager.free(producer)
         return manager, blocks
-
-    @staticmethod
-    def _consumer(priority=50):
-        request = make_request(
-            "consumer", list(range(66)), 16, sha256, session_id="owner"
-        )
-        request.kv_hints = make_retain_envelope(
-            [dict(start=0, end=None, priority=priority, duration=60)]
-        )
-        return request
 
     @staticmethod
     def _adopt(manager, request):
@@ -1947,9 +1903,17 @@ class TestRetentionOnAdoptedCacheHits:
     def test_hit_only_continuation_applies_its_retention_intent(self, now, action):
         manager, blocks = self._cached_prefix(with_hint=action != "set")
         priority = 0 if action == "release" else 20 if action == "lower" else 50
-        request = self._consumer(priority)
+        request = make_request(
+            "consumer", list(range(66)), 16, sha256, session_id="owner"
+        )
+        request.kv_hints = _completion_hints()
         now[0] = 10
         assert self._adopt(manager, request) is not None
+        manager.apply_priority_directives(
+            request,
+            [_d(start=0, end=None, priority=priority, duration=60)],
+            request.session_id,
+        )
         pool = manager.block_pool
         queue = pool.priority_eviction_queue
         for block in blocks:
@@ -1962,28 +1926,6 @@ class TestRetentionOnAdoptedCacheHits:
         manager.free(request)
         assert queue.num_blocks == (0 if action == "release" else 4)
         assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
-
-    def test_failed_admission_does_not_renew_hits(self, now):
-        manager, blocks = self._cached_prefix(num_blocks=6)
-        pressure = manager.block_pool.get_new_blocks(1)
-        now[0] = 10
-        assert self._adopt(manager, self._consumer()) is None
-        meta = manager.block_pool.priority_eviction_queue._meta
-        assert all(meta[b.block_id].holds["owner"].expiry == 30 for b in blocks)
-        manager.block_pool.free_blocks(pressure)
-
-    def test_decode_inside_a_block_does_not_repeat_the_adoption_update(self, now):
-        manager, blocks = self._cached_prefix()
-        request = self._consumer()
-        now[0] = 10
-        assert self._adopt(manager, request) is not None
-        request.num_computed_tokens = 66
-        request.append_output_token_ids([100])
-        now[0] = 20
-        assert manager.allocate_slots(request, 1) is not None
-        meta = manager.block_pool.priority_eviction_queue._meta
-        assert all(meta[b.block_id].holds["owner"].expiry == 70 for b in blocks)
-        manager.free(request)
 
 
 class TestRetentionOnDuplicateReplacement:
@@ -2020,10 +1962,11 @@ class TestRetentionOnDuplicateReplacement:
             enable_caching=True,
         )
         first = make_request("first", list(range(64)), 16, sha256, session_id="A")
-        first.kv_hints = make_retain_envelope(
-            [dict(start=0, end=None, priority=80, duration=100)]
-        )
+        first.kv_hints = _completion_hints()
         assert manager.allocate_slots(first, 64) is not None
+        manager.apply_priority_directives(
+            first, [_d(start=0, end=None, priority=80, duration=100)], "A"
+        )
         old = manager.get_blocks(first.request_id).blocks[0][3]
         key = old.block_hash
         manager.free(first)
@@ -2037,6 +1980,7 @@ class TestRetentionOnDuplicateReplacement:
             sha256,
             session_id="A" if same_scope else "B",
         )
+        directives = []
         if action in (
             "other_set",
             "other_release",
@@ -2051,9 +1995,8 @@ class TestRetentionOnDuplicateReplacement:
                 if action == "same_short_ttl"
                 else 20
             )
-            second.kv_hints = make_retain_envelope(
-                [dict(start=0, end=None, priority=priority, duration=30)]
-            )
+            second.kv_hints = _completion_hints()
+            directives = [_d(start=0, end=None, priority=priority, duration=30)]
         computed, hit, _ = manager.get_computed_blocks(second)
         assert hit == (64 if action == "control65" else 48)
         assert (
@@ -2071,6 +2014,10 @@ class TestRetentionOnDuplicateReplacement:
         if replacement is not old:
             assert old.block_hash is None
             assert old.block_id not in manager.block_pool.priority_eviction_queue._meta
+        # Completion: the request's own intent runs after the replacement
+        # inherited the other holds, before the blocks are freed.
+        if directives:
+            manager.apply_priority_directives(second, directives, second.session_id)
         manager.free(second)
         pool = manager.block_pool
         queue = pool.priority_eviction_queue
