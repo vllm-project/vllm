@@ -62,7 +62,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from .._mxfp8 import Mxfp8LayoutError, mxfp8_linear_nk
-from .host import HIDDEN, INTER, NUM_EXPERTS
+from .host import HIDDEN, INTERS, NUM_EXPERTS
 
 FC2_SCALE_Q = 16.0  # mode Q fixed FC2 input global (encode) scale; exact power of two
 FC1_QAT_MAX = (
@@ -114,8 +114,18 @@ class MoeWeights:
     def shared(self) -> tuple:
         return (self.shared_gu_w, self.shared_gu_s, self.shared_dn_w, self.shared_dn_s)
 
+    @property
+    def inter(self) -> int:
+        """The per-rank intermediate (routed = shared): 768 at TP4, 384 at TP8 (from
+        the FC2 weight's K)."""
+        return int(self.w2.shape[-1]) * 2
+
     def validate(self) -> None:
-        e, i, h = NUM_EXPERTS, INTER, HIDDEN
+        e, i, h = NUM_EXPERTS, self.inter, HIDDEN
+        if i not in INTERS:
+            raise MoeWeightError(
+                f"MoE per-rank intermediate {i} not in {INTERS} (TP4 / TP8)"
+            )
         want = {
             "w13": (self.w13, (e, 2 * i, h // 2)),
             "w13_scale": (self.w13_scale, (e, 2 * i, h // 16)),
@@ -253,11 +263,15 @@ def from_vllm_moe(moe) -> MoeWeights:
         raise MoeWeightError(
             "SwiGLU-OAI alpha / clamp limit missing (not a swigluoai MoE?)"
         )
+    # the per-rank intermediate (TP4 768, TP8 384); validate() checks the rest
+    inter = int(w2.shape[-1]) * 2
+    if inter not in INTERS:
+        raise MoeWeightError(f"routed per-rank intermediate {inter} not in {INTERS}")
     gu_w, gu_s = _linear_mxfp8(
-        moe.shared_experts.gate_up_proj, "shared gate_up_proj", (2 * INTER, HIDDEN)
+        moe.shared_experts.gate_up_proj, "shared gate_up_proj", (2 * inter, HIDDEN)
     )
     dn_w, dn_s = _linear_mxfp8(
-        moe.shared_experts.down_proj, "shared down_proj", (HIDDEN, INTER)
+        moe.shared_experts.down_proj, "shared down_proj", (HIDDEN, inter)
     )
     w = MoeWeights(
         w13=w13.view(torch.uint8),

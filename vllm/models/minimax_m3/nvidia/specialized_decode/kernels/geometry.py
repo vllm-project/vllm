@@ -145,6 +145,9 @@ class RankGeometry:
 # shared-expert CTAs beside the routed CTAs (grid = one CTA per SM)
 # --------------------------------------------------------------------------------------
 MOE_VALID_N_SHARED = (24, 48)  # what the shared tiling admits at I = 768 per rank
+# by per-rank intermediate: at I = 384 (TP8) 48 CTAs would own 8 positions (8 K
+# slices, not built)
+MOE_VALID_N_SHARED_BY_INTER = {768: (24, 48), 384: (24,)}
 MOE_MIN_ROUTED_CTAS = 64  # the fused router takes at most 2 experts per routed CTA
 MOE_MAX_ROWS = 8
 
@@ -192,11 +195,17 @@ def moe_step_cost(
 
 
 def moe_n_shared_model(
-    rows: int, sm_count: int, routed_cost: float = MOE_ROUTED_COST
+    rows: int, sm_count: int, routed_cost: float = MOE_ROUTED_COST, inter: int = _I
 ) -> int:
     """The valid shared-CTA count with the lowest modelled cost (ties: more
-    shared CTAs) that leaves at least `MOE_MIN_ROUTED_CTAS` routed CTAs."""
-    ok = [s for s in MOE_VALID_N_SHARED if sm_count - s >= MOE_MIN_ROUTED_CTAS]
+    shared CTAs) that leaves at least `MOE_MIN_ROUTED_CTAS` routed CTAs.
+    Routed and shared bytes both scale with `inter`, so the cost ranking
+    is the TP4 one over the counts valid at `inter`."""
+    ok = [
+        s
+        for s in MOE_VALID_N_SHARED_BY_INTER[inter]
+        if sm_count - s >= MOE_MIN_ROUTED_CTAS
+    ]
     if not ok:
         raise ValueError(
             f"moe: {sm_count} SMs cannot hold {MOE_MIN_ROUTED_CTAS} routed CTAs beside "
@@ -205,13 +214,17 @@ def moe_n_shared_model(
     return min(ok, key=lambda s: (moe_step_cost(rows, sm_count, s, routed_cost), -s))
 
 
-def moe_n_shared(rows: int, sm_count: int) -> int:
+def moe_n_shared(rows: int, sm_count: int, inter: int = _I) -> int:
     """Shared-expert CTAs of the engine for `rows` tokens on `sm_count`
     (live) SMs: the model, unless a measured override exists for that count."""
     if not 1 <= rows <= MOE_MAX_ROWS:
         raise ValueError(f"moe: rows {rows} outside 1..{MOE_MAX_ROWS}")
-    tab = MOE_N_SHARED_OVERRIDES.get(sm_count)
-    nsh = tab[rows - 1] if tab is not None else moe_n_shared_model(rows, sm_count)
+    tab = MOE_N_SHARED_OVERRIDES.get(sm_count) if inter == _I else None
+    nsh = (
+        tab[rows - 1]
+        if tab is not None
+        else moe_n_shared_model(rows, sm_count, inter=inter)
+    )
     if sm_count - nsh < MOE_MIN_ROUTED_CTAS:
         raise ValueError(
             f"moe: {sm_count} SMs leave {sm_count - nsh} routed CTAs beside {nsh} "

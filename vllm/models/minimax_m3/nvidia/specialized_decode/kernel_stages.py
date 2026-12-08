@@ -856,8 +856,14 @@ class KernelContext:
     def _build_moe(self) -> None:
         from .kernels.moe import FusedMoeConfig, FusedMoeStage, from_vllm_moe
 
+        assert self.geom is not None
         for lk in self.layers.values():
             weights = from_vllm_moe(lk.block_sparse_moe)
+            if weights.inter != self.geom.moe_inter:
+                raise ValueError(
+                    f"layer {lk.layer_id}: MoE intermediate {weights.inter} per rank, "
+                    f"the geometry says {self.geom.moe_inter}"
+                )
             # Per-layer tensors the engine derives from the weights alike for every row
             # count (the 75 MB pre-spliced FC1 scale image, the pre-tiled shared
             # expert): kept once per layer.

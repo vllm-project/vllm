@@ -16,6 +16,8 @@ import torch
 
 HIDDEN = 6144
 INTER = 768  # routed intermediate per TP rank at TP4 (MiniMax-M3: 3072 / 4)
+# The per-rank intermediates the engine builds: TP4, TP8 (routed = shared).
+INTERS = (768, 384)
 NUM_EXPERTS = 128
 SHARED_INTER = INTER  # the shared expert's intermediate per TP rank
 SHARED_CTAS = 24  # the kernel's default shared-expert CTA count
@@ -26,6 +28,20 @@ MIN_CTAS = 64
 
 _UNIT_BYTES = 32 * (HIDDEN // 2 + HIDDEN // 16)  # one FC1 unit's weight + scale bytes
 _ROW2_BYTES = INTER // 2 + INTER // 16  # one FC2 weight row's bytes (values + scales)
+
+
+def _row2_bytes(inter: int) -> int:
+    return inter // 2 + inter // 16
+
+
+def check_inter(inter: int) -> int:
+    if inter not in INTERS:
+        raise ValueError(
+            f"m3_moe: per-rank intermediate {inter} not in {INTERS} (TP4 / TP8)"
+        )
+    return int(inter)
+
+
 _S1 = 6  # FC1 stages (items) per unit
 _ITEM_BYTES = _UNIT_BYTES // _S1
 _modules: dict[tuple, object] = {}
@@ -157,16 +173,14 @@ def push_arp(ws, device) -> tuple[torch.Tensor, torch.Tensor]:
     return arp, peers
 
 
-def _shared_views(shared_weights, who):
+def _shared_views(shared_weights, who, shared_inter: int = SHARED_INTER):
     """(gate_up, its scales, down, its scales) of the shared expert as flat uint8 views,
     checked."""
     if shared_weights is None:
         raise ValueError(f"{who} (shared): shared_weights are required")
     gu_w, gu_sf, dn_w, dn_sf = shared_weights
-    want = {
-        "gate_up": (gu_w, (2 * SHARED_INTER, HIDDEN)),
-        "down": (dn_w, (HIDDEN, SHARED_INTER)),
-    }
+    si = shared_inter
+    want = {"gate_up": (gu_w, (2 * si, HIDDEN)), "down": (dn_w, (HIDDEN, si))}
     for name, (t, shape) in want.items():
         if (
             t.dtype != torch.float8_e4m3fn
@@ -176,10 +190,7 @@ def _shared_views(shared_weights, who):
             raise ValueError(
                 f"{who} (shared): {name} weight must be contiguous e4m3 {shape}"
             )
-    if (
-        gu_sf.numel() != 2 * SHARED_INTER * HIDDEN // 32
-        or dn_sf.numel() != HIDDEN * SHARED_INTER // 32
-    ):
+    if gu_sf.numel() != 2 * si * HIDDEN // 32 or dn_sf.numel() != HIDDEN * si // 32:
         raise ValueError(
             f"{who} (shared): the UE8M0 scales must be the swizzled [N, K / 32] buffers"
         )
@@ -191,7 +202,9 @@ def _shared_views(shared_weights, who):
     )
 
 
-def _pretile_shared(gu8, gusf8, dn8, dnsf8, n_cta: int = 24) -> torch.Tensor:
+def _pretile_shared(
+    gu8, gusf8, dn8, dnsf8, n_cta: int = 24, shared_inter: int = SHARED_INTER
+) -> torch.Tensor:
     """The shared expert's weights as m3_moe's shared CTAs stream them (SH_PRETILE): per
     CTA s, per stage g, the 16 KB
     shared-memory image (128-byte swizzle: 16-byte chunk j of row r at j ^ (r % 8)) of
@@ -205,7 +218,7 @@ def _pretile_shared(gu8, gusf8, dn8, dnsf8, n_cta: int = 24) -> torch.Tensor:
     k-tiles each). Built once per
     layer."""  # noqa: E501
     dev = gu8.device
-    H_, I_ = HIDDEN, SHARED_INTER
+    H_, I_ = HIDDEN, shared_inter
     P = I_ // n_cta
     split = 128 // (2 * P)
     gt = H_ // 128 // split
@@ -278,7 +291,9 @@ def _pretile_shared(gu8, gusf8, dn8, dnsf8, n_cta: int = 24) -> torch.Tensor:
 _PRETILED: dict[tuple, tuple] = {}
 
 
-def _pretiled(gu8, gusf8, dn8, dnsf8, n_cta: int = SHARED_CTAS) -> torch.Tensor:
+def _pretiled(
+    gu8, gusf8, dn8, dnsf8, n_cta: int = SHARED_CTAS, shared_inter: int = SHARED_INTER
+) -> torch.Tensor:
     key = (
         gu8.device,
         gu8.data_ptr(),
@@ -286,12 +301,13 @@ def _pretiled(gu8, gusf8, dn8, dnsf8, n_cta: int = SHARED_CTAS) -> torch.Tensor:
         dn8.data_ptr(),
         dnsf8.data_ptr(),
         n_cta,
+        shared_inter,
     )
     hit = _PRETILED.get(key)
     if hit is None:
         hit = _PRETILED[key] = (
             (gu8, gusf8, dn8, dnsf8),
-            _pretile_shared(gu8, gusf8, dn8, dnsf8, n_cta),
+            _pretile_shared(gu8, gusf8, dn8, dnsf8, n_cta, shared_inter),
         )
     return hit[1]
 
@@ -331,6 +347,7 @@ def make_phase_plan(
     ioff: int = 0,
     boff: int = 0,
     zero_ok: bool = False,
+    row2_bytes: int = _ROW2_BYTES,
 ):
     """The work split of `m3_moe` for each distinct-expert count G (4 .. 4 m_max): FC2
     32-row output blocks in
@@ -351,7 +368,7 @@ def make_phase_plan(
     plan = torch.zeros(gcap + 1, num_ctas, m_max + 1, dtype=torch.int32)
     nbs = [nb2 // num_ctas + (1 if c < nb2 % num_ctas else 0) for c in range(num_ctas)]
     b0s = [sum(nbs[:c]) for c in range(num_ctas)]
-    blk_bytes = 32 * _ROW2_BYTES  # one block, one slot
+    blk_bytes = 32 * row2_bytes  # one block, one slot
     for g in range(TOP_K, gcap + 1):
         ng = (g + 3) // 4
         for c in range(num_ctas):
@@ -433,6 +450,7 @@ def build_config(
     n_shared: int,
     extra_cfg: dict,
     push_world: int = 0,
+    inter: int = INTER,
 ) -> dict:
     """The engine's trace-time config (`M3_CONFIG` of kernel.py) for one state;
     pure (no device), so the configurations can be traced and checked without a
@@ -446,20 +464,26 @@ def build_config(
         "num_ctas": num_ctas,
         "nb2_cap": nb_cap,
         "fused_router": 1,
-        "i_tp": INTER,
+        "i_tp": check_inter(inter),
     }
     if HB_REPL_BY_M[num_tokens - 1] > 1:
         config["hb_repl"] = HB_REPL_BY_M[num_tokens - 1]
     if num_tokens <= LG_REPL_MAX_TOKENS:
         config["lg_repl"] = LG_REPL
     if shared:
-        config["sh_i"] = SHARED_INTER
+        # the shared intermediate per rank = the routed one (3072 / TP)
+        config["sh_i"] = inter
         config["shared"] = 1
         # the shared expert's SiLU exactly as vLLM's silu_and_mul_with_clamp (bit-exact
         # h)
         config["silu_vllm"] = 1
         if n_shared != SHARED_CTAS:
             config["nsh"] = n_shared
+    if inter != INTER:
+        # TP8: the FC2 B image is a third smaller, so one more 18 KB ring stage would
+        # fit at <= 4 rows and leave no room for a co-resident post CTA: cap the ring
+        # so that 6 KB stay free
+        config["smem_budget"] = 221 * 1024
     config["sfa_cp"] = SFA_CP_BY_M[num_tokens - 1]
     config["b2img"] = B2IMG_BY_M[num_tokens - 1]
     config["ar_pre"] = AR_PRE_BY_M[num_tokens - 1]
@@ -510,6 +534,7 @@ class M3MoeState:
         n_shared: int = SHARED_CTAS,
         extra_cfg: dict | None = None,
         push_ws=None,
+        inter: int = INTER,
     ):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -533,6 +558,7 @@ class M3MoeState:
                 f"the {sms} SMs (one CTA per SM, all resident at once)"
             )
         self.m = num_tokens
+        self.inter = check_inter(inter)
         extra_cfg = dict(extra_cfg or {})
         plan, nb_cap = make_phase_plan(
             self.num_ctas,
@@ -541,6 +567,8 @@ class M3MoeState:
             0.0 if num_tokens == 1 else 1.0,
             True,
             zero_ok=bool(extra_cfg.get("bal")),
+            units=2 * self.inter // 32,
+            row2_bytes=_row2_bytes(self.inter),
         )
         self.shared = shared
         self.push_ws = push_ws
@@ -552,6 +580,7 @@ class M3MoeState:
             self.n_shared,
             extra_cfg,
             push_world=int(push_ws.ndst) if push_ws is not None else 0,
+            inter=self.inter,
         )
         # ext_route: routes from outside (1 = the post's tagged route lines, 2 = a
         # static table)
@@ -606,7 +635,7 @@ class M3MoeState:
         )
         self.cnt = torch.zeros(mod.B2CNT_WORDS, dtype=torch.int32, **kw)
         # shared expert: h and y_sh as (call tag << 16 | bf16), tag 0 = never written
-        self.hx = torch.zeros(num_tokens * SHARED_INTER, dtype=torch.int32, **kw)
+        self.hx = torch.zeros(num_tokens * self.inter, dtype=torch.int32, **kw)
         self.dnx = torch.zeros(num_tokens * HIDDEN, dtype=torch.int32, **kw)
         self._fn: Any = None
 
@@ -686,13 +715,13 @@ class M3MoeState:
         if x4 is not None or x4sf is not None:
             self._x4_args(x4, x4sf)
         if self.shared:
-            layer.shared_weights = _shared_views(shared_weights, "m3_moe")
+            layer.shared_weights = _shared_views(shared_weights, "m3_moe", self.inter)
             layer.shared_mxfp8 = tuple(shared_weights)
             if self.mod.SH_PRETILE:
                 gu8, _, dn8, _ = layer.shared_weights
                 layer.shared_weights = (
                     gu8,
-                    _pretiled(*layer.shared_weights, self.n_shared),  # type: ignore[call-arg]
+                    _pretiled(*layer.shared_weights, self.n_shared, self.inter),  # type: ignore[call-arg]
                     dn8,
                     self._dummy.view(torch.uint8),
                 )
@@ -952,11 +981,12 @@ class M3MoeLayer:
         fc31_input_scale=None,
     ):
         e = NUM_EXPERTS
+        i = state.inter
         expected = {
-            "w3_w1_weight": (w3_w1_weight, (e, 2 * INTER, HIDDEN // 2)),
-            "w3_w1_weight_scale": (w3_w1_weight_scale, (e, 2 * INTER, HIDDEN // 16)),
-            "w2_weight": (w2_weight, (e, HIDDEN, INTER // 2)),
-            "w2_weight_scale": (w2_weight_scale, (e, HIDDEN, INTER // 16)),
+            "w3_w1_weight": (w3_w1_weight, (e, 2 * i, HIDDEN // 2)),
+            "w3_w1_weight_scale": (w3_w1_weight_scale, (e, 2 * i, HIDDEN // 16)),
+            "w2_weight": (w2_weight, (e, HIDDEN, i // 2)),
+            "w2_weight_scale": (w2_weight_scale, (e, HIDDEN, i // 16)),
         }
         for name, (t, shape) in expected.items():
             if (

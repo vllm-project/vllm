@@ -713,6 +713,287 @@ def test_front_tp8_rows_capped():
 
 
 # ======================================================================================
+# MoE engine at I = 384 per rank (one GPU, static route table: ext_route=2)
+# ======================================================================================
+# The engine's I = 384 build (FC2 K = one full 256-K tile and a half one, 24 shared
+# CTAs of 16 positions) is checked against its TP4 (I = 768) build on the same experts
+# zero-padded to 768: the padded FC1 rows give h = 0 and the padded FC2 columns add
+# exact zeros, so the routed partial must be the same bit for bit. The shared expert's
+# GEMV splits K 4 ways at 384 and 2 ways at 768 (another fp32 order), so it is
+# checked within `MOE_SHARED_TOL`.
+
+MOE_E, MOE_H = 128, 6144
+MOE_POOL = (3, 17, 64, 90, 101, 127)
+E4M3_ONE = 0x38
+# rel. L2 per row: two fp32 summation orders of the shared GEMVs, BF16 outputs (2^-9)
+# and the rare MXFP8 code of the down input that flips between them
+MOE_SHARED_TOL = 5e-3
+
+
+def _e4m3_scale_bytes(*shape, gen):
+    """Valid E4M3 scale bytes 0.5 .. 1.875 (exponents 6..7, any mantissa)."""
+    return torch.randint(0x30, 0x40, shape, generator=gen, device="cuda").to(
+        torch.uint8
+    )
+
+
+def _moe_logical(inter: int, seed: int, routed: bool = True):
+    """Logical NVFP4 experts (vLLM's layout before the TRT-LLM shuffle): FC1
+    [E, 2I, H/2] (two halves of I rows), FC2 [E, H, I/2], E4M3 block scales;
+    random on the pool's experts (zero when not `routed`), zero elsewhere."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    dev = "cuda"
+    w13 = torch.zeros(MOE_E, 2 * inter, MOE_H // 2, dtype=torch.uint8, device=dev)
+    s13 = torch.full(
+        (MOE_E, 2 * inter, MOE_H // 16), E4M3_ONE, dtype=torch.uint8, device=dev
+    )
+    w2 = torch.zeros(MOE_E, MOE_H, inter // 2, dtype=torch.uint8, device=dev)
+    s2 = torch.full(
+        (MOE_E, MOE_H, inter // 16), E4M3_ONE, dtype=torch.uint8, device=dev
+    )
+    if routed:
+        for e in MOE_POOL:
+            w13[e] = torch.randint(0, 256, w13[e].shape, generator=g, device=dev)
+            s13[e] = _e4m3_scale_bytes(*s13[e].shape, gen=g)
+            w2[e] = torch.randint(0, 256, w2[e].shape, generator=g, device=dev)
+            s2[e] = _e4m3_scale_bytes(*s2[e].shape, gen=g)
+    return w13, s13, w2, s2
+
+
+def _pad_moe(w13, s13, w2, s2, inter: int, to: int):
+    """The same experts at intermediate `to`: zero FC1 rows after each half's
+    `inter` rows, zero FC2 columns after `inter`."""
+    e, _, k = w13.shape
+    w13p = torch.zeros(e, 2 * to, k, dtype=torch.uint8, device=w13.device)
+    s13p = torch.full(
+        (e, 2 * to, s13.shape[2]), E4M3_ONE, dtype=torch.uint8, device=w13.device
+    )
+    for half in range(2):
+        w13p[:, half * to : half * to + inter] = w13[
+            :, half * inter : (half + 1) * inter
+        ]
+        s13p[:, half * to : half * to + inter] = s13[
+            :, half * inter : (half + 1) * inter
+        ]
+    w2p = torch.zeros(e, w2.shape[1], to // 2, dtype=torch.uint8, device=w2.device)
+    s2p = torch.full(
+        (e, w2.shape[1], to // 16), E4M3_ONE, dtype=torch.uint8, device=w2.device
+    )
+    w2p[..., : inter // 2] = w2
+    s2p[..., : inter // 16] = s2
+    return w13p, s13p, w2p, s2p
+
+
+def _moe_weights(logical, inter: int, shared):
+    """`MoeWeights` in the TRT-LLM layout vLLM serves (its own weight prep),
+    mode-Q scalars sized for O(1) outputs."""
+    from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+        prepare_static_weights_for_trtllm_fp4_moe,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import moe as M
+
+    w13, s13, w2, s2 = logical
+    a, b, c, d = prepare_static_weights_for_trtllm_fp4_moe(
+        w13, w2, s13, s2,
+        hidden_size=MOE_H, intermediate_size=inter, num_experts=MOE_E,
+        is_gated_activation=True,
+    )  # fmt: skip
+    dev = w13.device
+    a13, a2 = 1.0 / (64.0 * (MOE_H / 256) ** 0.5), 1.0 / (64.0 * (384 / 64) ** 0.5)
+
+    def per_expert(v):
+        return torch.full((MOE_E,), v, dtype=torch.float32, device=dev)
+
+    return M.MoeWeights(
+        w13=a.view(torch.uint8),
+        w13_scale=b.view(torch.float8_e4m3fn),
+        w2=c.view(torch.uint8),
+        w2_scale=d.view(torch.float8_e4m3fn),
+        g1_alphas=per_expert(a13),
+        g1_scale_c=per_expert(a13),
+        act_alpha=per_expert(1.702),
+        act_beta=per_expert(1.0 / a13),
+        act_clamp=per_expert(7.0 / a13),
+        g2_alphas=per_expert(a2),
+        a1_gscale=torch.ones(1, dtype=torch.float32, device=dev),
+        router=torch.zeros(MOE_E, MOE_H, dtype=torch.float32, device=dev),
+        bias=torch.zeros(MOE_E, dtype=torch.float32, device=dev),
+        shared_gu_w=shared[0],
+        shared_gu_s=shared[1],
+        shared_dn_w=shared[2],
+        shared_dn_s=shared[3],
+        fc2_enc=1.0,
+    )
+
+
+def _moe_shared(inter: int, seed: int | None):
+    """MXFP8 shared expert ([gate | up] x 6144, 6144 x I; 128x4-swizzled UE8M0
+    scales): random, or zero when `seed` is None."""
+    dev = "cuda"
+    if seed is None:
+        return (
+            torch.zeros(2 * inter, MOE_H, dtype=torch.float8_e4m3fn, device=dev),
+            torch.full((2 * inter * MOE_H // 32,), 127, dtype=torch.uint8, device=dev),
+            torch.zeros(MOE_H, inter, dtype=torch.float8_e4m3fn, device=dev),
+            torch.full((MOE_H * inter // 32,), 127, dtype=torch.uint8, device=dev),
+        )
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    gu = torch.randn(2 * inter, MOE_H, generator=g, device=dev).to(torch.float8_e4m3fn)
+    dn = torch.randn(MOE_H, inter, generator=g, device=dev).to(torch.float8_e4m3fn)
+    gus = torch.randint(116, 120, (2 * inter, MOE_H // 32), generator=g, device=dev)
+    dns = torch.randint(116, 120, (MOE_H, inter // 32), generator=g, device=dev)
+    return gu, gus.to(torch.uint8), dn, dns.to(torch.uint8)
+
+
+def _pad_shared(sh, inter: int, to: int):
+    """The shared expert at intermediate `to`: zero gate / up rows and down
+    columns past `inter` (unit scales there)."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    gu, gus, dn, dns = sh
+    gup = torch.zeros(2 * to, MOE_H, dtype=gu.dtype, device=gu.device)
+    gusp = torch.full((2 * to, MOE_H // 32), 127, dtype=torch.uint8, device=gu.device)
+    for half in range(2):
+        gup[half * to : half * to + inter] = gu[half * inter : (half + 1) * inter]
+        gusp[half * to : half * to + inter] = gus[half * inter : (half + 1) * inter]
+    dnp = torch.zeros(MOE_H, to, dtype=dn.dtype, device=dn.device)
+    dnsp = torch.full((MOE_H, to // 32), 127, dtype=torch.uint8, device=dn.device)
+    dnp[:, :inter] = dn
+    dnsp[:, : inter // 32] = dns
+    return gup, hw.swizzle_128x4(gusp), dnp, hw.swizzle_128x4(dnsp)
+
+
+def _swizzled_shared(sh):
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    gu, gus, dn, dns = sh
+    if gus.dim() == 1:
+        return sh
+    return gu, hw.swizzle_128x4(gus), dn, hw.swizzle_128x4(dns)
+
+
+def _moe_inputs(rows: int, seed: int):
+    """The post's hand-off for a static route table: NVFP4 FC1 input (x4 [16,
+    H/2], x4sf [17, H/16] with row 16 = fp32 s_t), routes over the pool."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    dev = "cuda"
+    x4 = torch.zeros(16, MOE_H // 2, dtype=torch.uint8, device=dev)
+    x4[:rows] = torch.randint(0, 256, (rows, MOE_H // 2), generator=g, device=dev)
+    x4sf = torch.zeros(17, MOE_H // 16, dtype=torch.uint8, device=dev)
+    x4sf[:rows] = _e4m3_scale_bytes(rows, MOE_H // 16, gen=g)
+    s_t = torch.zeros(MOE_H // 64, dtype=torch.float32, device=dev)
+    s_t[:rows] = 0.02 + 0.03 * torch.rand(rows, generator=g, device=dev)
+    x4sf[16] = s_t.view(torch.uint8)
+    pool = torch.tensor(MOE_POOL, device=dev)
+    ids = torch.stack(
+        [
+            pool[torch.randperm(len(MOE_POOL), generator=g, device=dev)[:4]]
+            for _ in range(rows)
+        ]
+    )
+    w = torch.rand(rows, 4, generator=g, device=dev)
+    w = (2.0 * w / w.sum(-1, keepdim=True)).to(torch.bfloat16)
+    rt = (ids.to(torch.int32) << 16) | (w.view(torch.int16).to(torch.int32) & 0xFFFF)
+    hidden = torch.randn(rows, MOE_H, generator=g, device=dev).to(torch.bfloat16)
+    return x4, x4sf, rt.contiguous(), hidden
+
+
+def _moe_run(weights, rows: int, inputs):
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import moe as M
+
+    x4, x4sf, rt, hidden = inputs
+    st = M.FusedMoeStage(
+        M.FusedMoeConfig(rows=rows, ext_route=2, push=False),
+        weights,
+        rt_tab=rt,
+        x4=x4,
+        x4sf=x4sf,
+    )
+    st.warmup()
+    outs = []
+    for _ in range(2):
+        out = torch.empty(rows, MOE_H, dtype=torch.bfloat16, device="cuda")
+        st(hidden=hidden, out=out, rt_tab=rt)
+        torch.accelerator.synchronize()
+        outs.append(out)
+    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+    return st, outs[0]
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_moe_engine_configs_tp8(rows):
+    """Every TP8 engine configuration (I = 384, 24 shared CTAs, push to 8
+    ranks or once through multicast) passes the kernel's trace-time asserts
+    and leaves room for a co-resident post CTA."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _arch
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import moe as M
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.moe import (
+        host as MH,
+    )
+
+    sms = _arch.device_spec().sm_count
+    nsh = M.default_n_shared(rows, sms, 384)
+    assert nsh == 24
+    for push_world in (8, 1):
+        cfg = MH.build_config(
+            rows, sms - nsh, MH.nb2_cap(sms - nsh), True, nsh,
+            M.engine_config(M.FusedMoeConfig(rows=rows, ext_route=1)),
+            push_world=push_world, inter=384,
+        )  # fmt: skip
+        mod = MH._kernel_module(
+            {k: v for k, v in cfg.items() if k != "maxnreg"}, MH._ENGINE_PATH
+        )
+        assert mod.I_TP == 384 and mod.KT2 == 2 and mod.KB2_LAST == 2
+        assert mod.FC2_PARTIAL and mod.SH_SPLIT == 4
+        smem = mod.STAGES * mod._STAGE_SMEM + mod._FIXED_SMEM + 128
+        assert smem + 2 * _arch.RESERVED_SMEM_PER_CTA + 4096 <= 228 * 1024, smem
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_moe_engine_384_routed_matches_768_padded(rows):
+    """The routed partial (shared expert zero) of the I = 384 build equals the
+    I = 768 build on the same experts zero-padded to 768, bit for bit."""
+    logical = _moe_logical(384, seed=31 + rows)
+    inputs = _moe_inputs(rows, seed=500 + rows)
+    st8, out8 = _moe_run(
+        _moe_weights(logical, 384, _moe_shared(384, None)), rows, inputs
+    )
+    assert st8.inter == 384 and st8.n_shared == 24
+    st4, out4 = _moe_run(
+        _moe_weights(_pad_moe(*logical, 384, 768), 768, _moe_shared(768, None)),
+        rows,
+        inputs,
+    )
+    assert st4.inter == 768
+    assert torch.isfinite(out8.float()).all() and out8.float().abs().amax() > 0
+    assert torch.equal(out8.view(torch.int16), out4.view(torch.int16))
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_moe_engine_384_shared_matches_768_padded(rows):
+    """The shared expert (routed experts zero) of the I = 384 build against the
+    I = 768 build on the zero-padded shared weights."""
+    logical = _moe_logical(384, seed=7, routed=False)
+    inputs = _moe_inputs(rows, seed=900 + rows)
+    sh = _moe_shared(384, seed=11)
+    _, out8 = _moe_run(_moe_weights(logical, 384, _swizzled_shared(sh)), rows, inputs)
+    _, out4 = _moe_run(
+        _moe_weights(_pad_moe(*logical, 384, 768), 768, _pad_shared(sh, 384, 768)),
+        rows,
+        inputs,
+    )
+    g, w = out8.float(), out4.float()
+    assert torch.isfinite(g).all() and w.abs().amax() > 0
+    rel = (g - w).norm(dim=-1) / w.norm(dim=-1)
+    assert float(rel.max()) <= MOE_SHARED_TOL, rel.tolist()
+    print(f"moe shared rows {rows}: rel. L2 per row {rel.tolist()}")
+
+
+# ======================================================================================
 # 8 ranks: the peer transport and the peer logits
 # ======================================================================================
 
