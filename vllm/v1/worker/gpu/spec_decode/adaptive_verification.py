@@ -29,6 +29,8 @@ _PROFILE_REPLAYS = 5
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
@@ -476,16 +478,30 @@ class AdaptiveVerificationManager:
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
 
-    def refill_draft_budget(self, max_num_tokens: int) -> int:
-        """Admit more scheduled drafts within the selected decode graph."""
+    def refill_draft_budget(
+        self,
+        batch_desc: "BatchExecutionDescriptor",
+        dp_sync_state: "DPSyncState | None",
+        num_tokens: int,
+        has_prefill: bool = False,
+    ) -> int:
+        """Admit more scheduled drafts within a DP-synced varlen decode graph."""
         batch_budget = self._batch_budget
-        assert batch_budget is not None
+        if (
+            batch_budget is None
+            or dp_sync_state is None
+            or has_prefill
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.max_query_len is None
+            or num_tokens >= batch_desc.num_tokens
+        ):
+            return num_tokens
         drafts, non_drafts, budget = batch_budget
         num_non_draft_tokens = sum(non_drafts.values())
         budget_limit = min(
             sum(drafts.values()),
             self._max_total_logits - len(drafts) * self.num_bonus_tokens,
-            max_num_tokens - num_non_draft_tokens,
+            batch_desc.num_tokens - num_non_draft_tokens,
         )
         if budget_limit > budget:
             self._batch_budget = (drafts, non_drafts, budget_limit)

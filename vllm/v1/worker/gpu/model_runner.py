@@ -1956,24 +1956,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         cudagraph_stats = None
         if not dummy_run:
             assert batch_req_state is not None
-            # A varlen decode graph can verify extra scheduled drafts within
-            # the padded shape already agreed across DP ranks.
-            if (
-                self.speculative_config is not None
-                and self.speculative_config.method == "dspark"
-                and self.adaptive_verification is not None
-                and scheduler_output.scheduled_spec_decode_tokens
-                and dp_sync_state is not None
-                and batch_desc.cg_mode == CUDAGraphMode.FULL
-                and batch_desc.max_query_len is not None
-                and batch_desc.num_reqs is not None
-                and batch_desc.num_reqs >= dp_sync_state.num_reqs
-                and self.pcp_manager is None
-                and not batch_req_state.has_prefill
-                and num_toks < batch_desc.num_tokens
-            ):
+            if self.adaptive_verification is not None and self.pcp_manager is None:
                 num_toks = self.adaptive_verification.refill_draft_budget(
-                    batch_desc.num_tokens
+                    batch_desc, dp_sync_state, num_toks, batch_req_state.has_prefill
                 )
                 batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
