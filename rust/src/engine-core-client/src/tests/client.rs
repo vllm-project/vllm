@@ -24,6 +24,9 @@ use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, Zmq
 
 use crate::metrics::SchedulerStatsRecorder;
 use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
+use crate::protocol::fault_tolerance::{
+    FT_STATUS_CALL_ID, FT_UTILITY_METHOD, FaultToleranceResult,
+};
 use crate::protocol::handshake::{
     EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
     ReadyMessage,
@@ -3985,6 +3988,9 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
         lines.next().expect("missing multipart packed logprobs fixture line");
+    let ft_status_push_hex = lines.next().expect("missing FT status push fixture line");
+    let ft_failed_reply_hex = lines.next().expect("missing failed FT reply fixture line");
+    let ft_succeeded_reply_hex = lines.next().expect("missing succeeded FT reply fixture line");
 
     let request_bytes = hex::decode(request_hex).unwrap();
     let multimodal_request_bytes = hex::decode(multimodal_request_hex).unwrap();
@@ -4567,6 +4573,67 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             is_3d_lora_weight: false,
         },
     );
+
+    assert_python_fault_tolerance_fixtures(
+        ft_status_push_hex,
+        ft_failed_reply_hex,
+        ft_succeeded_reply_hex,
+    );
+}
+
+/// Decode the fault-tolerance status push and `handle_fault_tolerance` replies
+/// built as Python's `EngineCoreSentinel` builds them.
+fn assert_python_fault_tolerance_fixtures(
+    status_push_hex: &str,
+    failed_reply_hex: &str,
+    succeeded_reply_hex: &str,
+) {
+    let decode_utility = |hex_frame: &str| {
+        let frame = bytes::Bytes::from(hex::decode(hex_frame).unwrap());
+        EngineCoreOutputs::from_frames(&[frame]).unwrap().into_utility().unwrap()
+    };
+
+    let status_push = decode_utility(status_push_hex);
+    assert_eq!(status_push.engine_index, 1);
+    assert_eq!(status_push.output.call_id.as_i64(), Some(FT_STATUS_CALL_ID));
+    let status: serde_json::Map<String, serde_json::Value> =
+        status_push.output.into_typed_result("fault_tolerance_status").unwrap();
+    assert_eq!(
+        serde_json::Value::Object(status),
+        serde_json::json!({
+            "id": 1,
+            "status": "unhealthy",
+            "fault_info": "NCCL watchdog timeout",
+            "mask": [1, 0],
+        })
+    );
+
+    for (reply_hex, call_id, expected) in [
+        (
+            failed_reply_hex,
+            7,
+            FaultToleranceResult {
+                request_id: "ft-1".to_string(),
+                success: false,
+                reason: Some("rank 1 did not respond".to_string()),
+            },
+        ),
+        (
+            succeeded_reply_hex,
+            8,
+            FaultToleranceResult {
+                request_id: "ft-2".to_string(),
+                success: true,
+                reason: None,
+            },
+        ),
+    ] {
+        let reply = decode_utility(reply_hex);
+        assert_eq!(reply.output.call_id, call_id);
+        let result: FaultToleranceResult =
+            reply.output.into_typed_result(FT_UTILITY_METHOD).unwrap();
+        assert_eq!(result, expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

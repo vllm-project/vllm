@@ -166,6 +166,36 @@ class EngineCoreOutputs(
     packed_logprobs: object | None = None
 
 
+# Mirror of `UtilityOutput`; `result` holds a `UtilityResult`.
+class UtilityOutput(msgspec.Struct, array_like=True):
+    call_id: int
+    failure_message: str | None = None
+    result: object | None = None
+
+
+class UtilityResult:
+    def __init__(self, r: object = None):
+        self.result = r
+
+
+def utility_enc_hook(obj):
+    # `MsgpackEncoder.enc_hook` without VLLM_ALLOW_INSECURE_SERIALIZATION:
+    # no type info, just the result.
+    if isinstance(obj, UtilityResult):
+        return None, obj.result
+    raise NotImplementedError(type(obj))
+
+
+# Fault-tolerance messages from `EngineCoreSentinel`.
+FT_STATUS_CALL_ID = -2
+
+
+class FaultToleranceResult(msgspec.Struct):
+    request_id: str
+    success: bool
+    reason: str | None = None
+
+
 def token_ids(ids: list[int]) -> list:
     # Prompt token ids as the Python frontend sends them, an int32 ndarray.
     array = np.array(ids, dtype=np.int32)
@@ -798,3 +828,33 @@ print(
         )
     )
 )
+
+# As built by `EngineCoreSentinel._push_status` for an unhealthy engine.
+ft_status_push = EngineCoreOutputs(
+    utility_output=UtilityOutput(
+        call_id=FT_STATUS_CALL_ID,
+        result=UtilityResult(
+            {
+                "id": 1,
+                "status": "unhealthy",
+                "fault_info": "NCCL watchdog timeout",
+                "mask": [1, 0],
+            }
+        ),
+    )
+)
+ft_status_push.engine_index = 1
+print(msgspec.msgpack.encode(ft_status_push, enc_hook=utility_enc_hook).hex())
+
+# As built by `EngineCoreSentinel.handle_command` for a failed and a
+# successful recovery.
+for call_id, ft_result in [
+    (7, FaultToleranceResult("ft-1", False, "rank 1 did not respond")),
+    (8, FaultToleranceResult("ft-2", True)),
+]:
+    ft_reply = EngineCoreOutputs(
+        utility_output=UtilityOutput(
+            call_id, result=UtilityResult(msgspec.structs.asdict(ft_result))
+        )
+    )
+    print(msgspec.msgpack.encode(ft_reply, enc_hook=utility_enc_hook).hex())
