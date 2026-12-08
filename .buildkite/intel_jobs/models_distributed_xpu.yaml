@@ -106,5 +106,4 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'cd tests &&
-    VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest --continue-on-collection-errors -v -s models/test_pp_equivalence.py -m distributed(num_gpus=4) --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT || true'
+    'VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest --continue-on-collection-errors -v -s tests/models/test_pp_equivalence.py -m distributed(num_gpus=4) --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT || true'
