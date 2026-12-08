@@ -2407,6 +2407,7 @@ class NixlBaseConnectorWorker:
         """Zero the tokens of a request's local blocks that reads by token
         layout leave unwritten: those past the last run. The scheduler skips
         zeroing blocks a connector loads."""
+        spans: list[torch.Tensor] = []
         for pair in pairs:
             layout, view = pair.local_layout, pair.local_blocks
             local = local_block_ids[pair.local_group]
@@ -2429,13 +2430,14 @@ class NixlBaseConnectorWorker:
                     segment = tail
                     for nbytes in layout.segment_bytes:
                         end = segment + layout.page_tokens * nbytes
-                        row[segment + offset * nbytes : end].zero_()
+                        spans.append(row[segment + offset * nbytes : end])
                         segment = end
                     tail += layout.page_stride
-                row[tail:].zero_()
+                spans.append(row[tail:])
                 block += 1
-            if block < len(local):
-                view[async_tensor_h2d(local[block:], view.device, torch.long)] = 0
+            spans.extend(view[b] for b in local[block:])
+        if spans:
+            torch._foreach_zero_(spans)
 
     def _split_remote_blocks(self, meta: NixlAgentMetadata) -> None:
         """View remote blocks as gcd-sized kernel blocks when the local block
