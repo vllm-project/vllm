@@ -41,8 +41,8 @@ DEFAULT_TRANSFER_TIMEOUT_S = 60.0
 # Both errors below report a missing or outdated TENT build, so they share the fix.
 _TENT_BUILD_HINT = (
     "Install a Mooncake wheel that provides 'mooncake.tent', or build "
-    "Mooncake from source with -DUSE_TENT=ON at commit e136fcf "
-    "(kvcache-ai/Mooncake#5882) or later for the top-level 'tent' module."
+    "Mooncake from source with -DUSE_TENT=ON at commit 98cf1a1 "
+    "(kvcache-ai/Mooncake#5886) or later for the top-level 'tent' module."
 )
 _TENT_MODULE_NAMES = ("mooncake.tent", "tent")
 
@@ -65,7 +65,6 @@ class TentTransferBackend(TransferBackend):
         protocol: str,
         device_name: str,
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
-        enable_sleep_mode: bool = False,
         overrides: Mapping[str, Any] | None = None,
     ) -> None:
         if (
@@ -85,7 +84,6 @@ class TentTransferBackend(TransferBackend):
             hostname=hostname,
             protocol=protocol,
             device_name=device_name,
-            enable_sleep_mode=enable_sleep_mode,
             overrides=overrides,
         )
         advertised_hostname = str(config["rpc_server_hostname"])
@@ -150,11 +148,9 @@ class TentTransferBackend(TransferBackend):
         if not regions:
             return
         try:
-            # Addresses only: NVLink rewrites sub-allocated buffers to the
-            # enclosing cudaMalloc until kvcache-ai/Mooncake#5886, so the
-            # per-region sizes would not match the registered entries.
             self._engine.unregister_local_memory_batch(
-                [region.base_addr for region in regions]
+                [region.base_addr for region in regions],
+                [region.length for region in regions],
             )
         except Exception as error:
             raise RuntimeError(

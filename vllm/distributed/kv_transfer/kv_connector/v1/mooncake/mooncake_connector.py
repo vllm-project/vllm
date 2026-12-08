@@ -2143,7 +2143,6 @@ class MooncakeConnectorWorker:
             transfer_timeout_s=kv_transfer_config.kv_connector_extra_config.get(
                 "transfer_timeout_s"
             ),
-            enable_sleep_mode=vllm_config.model_config.enable_sleep_mode,
             overrides=kv_transfer_config.kv_connector_extra_config.get("tent_config"),
         )
         self.rpc_port = self.transfer_backend.rpc_port

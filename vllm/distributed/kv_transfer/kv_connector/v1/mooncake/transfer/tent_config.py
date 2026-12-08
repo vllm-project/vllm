@@ -16,7 +16,6 @@ def build_tent_config(
     hostname: str,
     protocol: str,
     device_name: str,
-    enable_sleep_mode: bool = False,
     overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Builds the TENT config vLLM owns.
@@ -30,9 +29,7 @@ def build_tent_config(
             f"{', '.join(SUPPORTED_PROTOCOLS)}, got protocol {protocol!r}."
         )
     disabled = set(DISABLED_TRANSPORTS)
-    if protocol != "rdma" or enable_sleep_mode:
-        # NVLink is only used with RDMA, and sleep mode disables it until
-        # kvcache-ai/Mooncake#5886 preserves sub-allocated buffer ranges.
+    if protocol != "rdma":
         disabled.add("nvlink")
     config: dict[str, Any] = {
         # Peers are addressed through the connector, so no metadata service.
@@ -42,7 +39,7 @@ def build_tent_config(
             **{name: {"enable": False} for name in disabled},
             **{name: {"enable": protocol == name} for name in SUPPORTED_PROTOCOLS},
         },
-        "metrics": {"enabled": False, "http_port": 0},
+        "metrics": {"enabled": False},
     }
     devices = [name.strip() for name in device_name.split(",") if name.strip()]
     if devices:

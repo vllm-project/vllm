@@ -47,8 +47,8 @@ class Segment:
         self.peer = peer
 
 
-class Engine:
-    instances: list["Engine"] = []
+class BaseEngine:
+    instances: list["BaseEngine"] = []
     next_available = True
 
     def __init__(self, config_path: str) -> None:
@@ -60,8 +60,8 @@ class Engine:
         self.array_calls: list[tuple[int, str, object, int]] = []
         self.statuses: list[int] = []
         self.submit_error: Exception | None = None
-        self._available = Engine.next_available
-        Engine.instances.append(self)
+        self._available = BaseEngine.next_available
+        BaseEngine.instances.append(self)
 
     def available(self) -> bool:
         return self._available
@@ -85,6 +85,8 @@ class Engine:
     def close_segment(self, segment: Segment) -> None:
         self.closed.append(segment.peer)
 
+
+class Engine(BaseEngine):
     def transfer_sync_arrays(
         self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
     ):
@@ -94,12 +96,12 @@ class Engine:
         return np.asarray(self.statuses, dtype=np.uint8)
 
 
-class MissingArraysEngine(Engine):
-    transfer_sync_arrays = None  # type: ignore[assignment]
+class MissingArraysEngine(BaseEngine):
+    pass
 
 
-class UntimedArraysEngine(Engine):
-    def transfer_sync_arrays(self, src, dst, lengths, target_id, opcode):  # type: ignore[override]
+class UntimedArraysEngine(BaseEngine):
+    def transfer_sync_arrays(self, src, dst, lengths, target_id, opcode):
         return np.asarray(self.statuses, dtype=np.uint8)
 
 
@@ -119,7 +121,7 @@ def _make_pybind_callable(doc: str, impl):
     return PybindMethod()
 
 
-def fake_tent_module(engine_cls: type[Engine] = Engine) -> Any:
+def fake_tent_module(engine_cls: type[BaseEngine] = Engine) -> Any:
     module: Any = types.ModuleType("tent")
     module.TransferEngine = engine_cls
     module.OpCode = OpCode
@@ -129,8 +131,8 @@ def fake_tent_module(engine_cls: type[Engine] = Engine) -> Any:
 
 @pytest.fixture(autouse=True)
 def engine(monkeypatch) -> None:
-    Engine.instances = []
-    Engine.next_available = True
+    BaseEngine.instances = []
+    BaseEngine.next_available = True
     monkeypatch.delitem(sys.modules, "mooncake.tent", raising=False)
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module())
 
@@ -153,7 +155,7 @@ def two_ranges() -> list[RangeRequest]:
 
 def test_missing_or_untimed_arrays_binding_is_rejected(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module(MissingArraysEngine))
-    with pytest.raises(RuntimeError, match="Mooncake#5882"):
+    with pytest.raises(RuntimeError, match="Mooncake#5886"):
         make_backend()
 
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module(UntimedArraysEngine))
@@ -166,7 +168,7 @@ def test_missing_or_untimed_arrays_binding_is_rejected(monkeypatch) -> None:
 def test_docstring_timeout_probe_for_pybind_callable(monkeypatch) -> None:
     calls: list[tuple[int, str, object, int]] = []
 
-    class DocProbedEngine(Engine):
+    class DocProbedEngine(BaseEngine):
         def __init__(self, config_path: str) -> None:
             super().__init__(config_path)
 
@@ -174,7 +176,7 @@ def test_docstring_timeout_probe_for_pybind_callable(monkeypatch) -> None:
                 calls.append((len(src), target_id.peer, opcode, timeout_ms))
                 return np.asarray(self.statuses, dtype=np.uint8)
 
-            self.transfer_sync_arrays = _make_pybind_callable(  # type: ignore[method-assign]
+            self.transfer_sync_arrays = _make_pybind_callable(
                 "transfer_sync_arrays(src, dst, lengths, target_id, opcode, "
                 "timeout_ms: int = 0) -> numpy.ndarray",
                 _sync_arrays,
@@ -187,10 +189,10 @@ def test_docstring_timeout_probe_for_pybind_callable(monkeypatch) -> None:
     assert [event.state for event in events] == [TransferState.COMPLETED] * 2
     assert calls == [(2, "peer", OpCode.WRITE, 2500)]
 
-    class OldDocEngine(Engine):
+    class OldDocEngine(BaseEngine):
         def __init__(self, config_path: str) -> None:
             super().__init__(config_path)
-            self.transfer_sync_arrays = _make_pybind_callable(  # type: ignore[method-assign]
+            self.transfer_sync_arrays = _make_pybind_callable(
                 "transfer_sync_arrays(src, dst, lengths, target_id, opcode) "
                 "-> numpy.ndarray\n\nThis build does not support timeout_ms.",
                 lambda *_args: np.asarray([], dtype=np.uint8),
@@ -202,7 +204,7 @@ def test_docstring_timeout_probe_for_pybind_callable(monkeypatch) -> None:
 
 
 def test_unavailable_engine_is_rejected(engine) -> None:
-    Engine.next_available = False
+    BaseEngine.next_available = False
     with pytest.raises(RuntimeError, match="not available"):
         make_backend()
 
@@ -454,16 +456,10 @@ def test_nvlink_follows_the_rdma_protocol(engine) -> None:
     )
     assert "nvlink" not in rdma._engine.config["transports"]
     assert rdma._engine.config["transports"]["memfabric"] == {"enable": False}
+    assert rdma._engine.config["metrics"] == {"enabled": False}
     tcp = make_backend()
     assert tcp._engine.config["transports"]["nvlink"] == {"enable": False}
     assert tcp._engine.config["transports"]["memfabric"] == {"enable": False}
-    sleeping = TentTransferBackend(
-        hostname="127.0.0.1",
-        protocol="rdma",
-        device_name="",
-        enable_sleep_mode=True,
-    )
-    assert sleeping._engine.config["transports"]["nvlink"] == {"enable": False}
 
 
 def test_memfabric_protocol_config_and_validation(engine) -> None:
@@ -544,7 +540,7 @@ def test_register_and_unregister_delegate(engine) -> None:
     backend.register_regions([MemoryRegion(base_addr=1, length=64)] * 2)
     backend.unregister_regions([MemoryRegion(base_addr=1, length=64)])
     assert backend._engine.registered == [(2, 2)]
-    assert backend._engine.unregistered == [(1, None)]
+    assert backend._engine.unregistered == [(1, 1)]
 
 
 def test_shutdown_closes_open_segments(engine) -> None:
