@@ -3,7 +3,9 @@
 RL frameworks update a running model's weights many times without restarting
 vLLM. By default (`VLLM_RELOAD_MODE=auto`) these updates
 [reload directly](../../training/weight_updates/direct_reload.md), unless the
-configuration is refused:
+configuration is refused (see the
+[Support Matrix](../../training/weight_updates/direct_reload.md#support-matrix)
+for what is tested and what is refused):
 
 1. **Cold start** loads the checkpoint and records each tensor's checkpoint
    layout. Then it runs post-load processing: each quant method's
