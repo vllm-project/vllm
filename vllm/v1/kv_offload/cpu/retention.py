@@ -79,6 +79,7 @@ class RetentionLeases:
             if (chunk := self._policy.get(key)) is not None:
                 # Update lease_cnt first: policies read chunk.retained in the hook.
                 chunk.lease_cnt -= 1
+                assert chunk.lease_cnt >= 0
                 if chunk.lease_cnt == 0:
                     self._retained_resident.discard(key)
                     self._policy.on_retention_changed(key, False)
