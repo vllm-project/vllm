@@ -1,6 +1,6 @@
 # CPU EC Connector Usage Guide
 
-`ECCPUConnector` extends the GPU-based encoder cache with a CPU tier: it offloads encoder outputs (`encoder_cache[mm_hash]`) to a shared `/dev/shm` mmap region so later steps and later requests reuse them instead of recomputing.
+`ECCPUConnector` extends the GPU-based encoder cache with a CPU tier: it offloads encoder outputs (`encoder_cache[mm_hash]`) to a shared mmap region (backed by `/dev/shm` when available, otherwise the platform temp directory) so later steps and later requests reuse them instead of recomputing.
 GPU↔CPU copies run on pooled CUDA streams via `swap_blocks_batch`, asynchronously with model compute.
 
 Setting `ec_enable_p2p: true` in `ec_connector_extra_config` additionally enables peer-to-peer (P2P) transfer: a consumer instance pulls an encoding directly out of a producer instance's CPU tier over RDMA instead of recomputing it locally — for E/PD disaggregation or encoder/decoder-instance sharing.
@@ -29,11 +29,11 @@ vllm serve <model> --ec-transfer-config '{
 ```
 
 - `ec_role="ec_both"`: the same process offloads to and reloads from the CPU tier.
-- The tier is one mmap region (`/dev/shm/vllm_ec_{instance_id}_dp{dp_rank}.mmap`) shared by every TP/PCP worker of the instance; only TP rank 0 / PCP rank 0 writes on save, since all ranks hold identical encoder output.
+- The tier is one mmap region (`/dev/shm/vllm_ec_{instance_id}_dp{dp_rank}.mmap`, or `<tempdir>/vllm_ec_{instance_id}_dp{dp_rank}.mmap` on hosts without `/dev/shm`) shared by every TP/PCP worker of the instance; only TP rank 0 / PCP rank 0 writes on save, since all ranks hold identical encoder output.
 - Entries are keyed by `mm_hash`; `EmbeddingCache` evicts ready+unpinned entries FIFO when space is needed.
 - The runner cache and CPU tier can evict independently. When a scheduled chunk uses a runner-cached output that is missing from the CPU tier, the producer saves the existing tensor again without rerunning the encoder. The scheduler pins the step's CPU loads before reserving blocks for these saves. If no blocks are available, the existing missing-entry behavior still applies.
 - Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
-- The region is unlinked from `/dev/shm` in `shutdown()`.
+- The region is unlinked from its backing directory in `shutdown()`.
 
 ## Usage With P2P NIXL
 
@@ -131,7 +131,7 @@ For fixed ports, assign non-overlapping ranges to independent instances sharing 
 ## Limitations
 
 - No mechanism to notify an orchestrator or peer instance when an encoding is evicted from the CPU tier before it's consumed. A consumer only discovers a miss when its `XferReq` is NACKed (`NACK_MISSING`) and falls back to local recompute.
-- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `/dev/shm/vllm_ec_*.mmap` file leaks and must be removed manually.
+- At the moment, Mmap cleanup on process shutdown is best-effort: if the creating process is `SIGKILL`ed before `ECSharedRegion.cleanup()` runs, the `vllm_ec_*.mmap` file leaks in `/dev/shm` (or the platform temp directory) and must be removed manually.
 - `NixlDataTransport` hardcodes the `UCX` backend.
 - A retried read releases its destination blocks and re-allocates them on the next step, so a producer whose save is slow to land makes the consumer evict ready entries to win the same blocks back, once per engine step.
 - Falling back to local encoding requires the media to still be on the request. Announcing an encoding only when it can be served keeps an orchestrator from rewriting the media away for one that cannot, but an encoding lost *after* it was announced — evicted between the announcement and the consumer's read — leaves a rewritten request with nothing to embed, and it fails in the worker's `sanity_check_mm_encoder_outputs`. `ensure_cache_available()` can only defer a request, not fail it, so reporting this cleanly needs a scheduler-side failure path.

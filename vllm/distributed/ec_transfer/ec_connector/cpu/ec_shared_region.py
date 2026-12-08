@@ -9,6 +9,7 @@ for EC: flat shared layout, no multi-tensor cursor, no block_size_factor.
 import errno
 import mmap
 import os
+import tempfile
 import time
 from collections.abc import Callable
 
@@ -65,6 +66,23 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0):
         time.sleep(0.005)
 
 
+def _default_shm_dir() -> str:
+    """Directory that backs the shared EC region.
+
+    `/dev/shm` is the fast tmpfs on Linux. Some supported hosts do not mount
+    it (e.g. macOS), so fall back to the platform temp directory, which is
+    still shared by every process of the engine.
+    """
+    if os.path.isdir("/dev/shm"):
+        return "/dev/shm"
+    logger.warning_once(
+        "/dev/shm is unavailable; placing the EC shared region in %s. "
+        "It may be disk-backed and slower than tmpfs.",
+        tempfile.gettempdir(),
+    )
+    return tempfile.gettempdir()
+
+
 class ECSharedRegion:
     """Flat mmap-backed memory region shared across TP workers for
     encoder cache blocks.
@@ -72,7 +90,8 @@ class ECSharedRegion:
     Layout: (num_blocks, block_size_bytes) — contiguous, no per-worker
     interleaving. All workers map the same file and see identical data.
 
-    File path: /dev/shm/vllm_ec_{engine_id}.mmap
+    File path: `/dev/shm/vllm_ec_{engine_id}.mmap` when `/dev/shm` exists,
+    otherwise `<tempdir>/vllm_ec_{engine_id}.mmap`.
 
     This class owns only the shared memory substrate (mmap lifecycle, the
     `blocks` view, CUDA host registration). Block allocation and eviction
@@ -89,8 +108,8 @@ class ECSharedRegion:
         self.block_size_bytes = block_size_bytes
 
         total_size_bytes = num_blocks * block_size_bytes
-        # Path in /dev/shm (tmpfs); unique per engine instance.
-        self._mmap_path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
+        # Unique per engine instance; tmpfs when available.
+        self._mmap_path = os.path.join(_default_shm_dir(), f"vllm_ec_{engine_id}.mmap")
         # True for the process that created the file (responsible for unlink).
         self._is_creator = False
         # True after successful cudaHostRegister (cleanup must unregister).

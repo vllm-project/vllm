@@ -150,6 +150,42 @@ def test_only_creator_unlinks_file_on_cleanup():
     assert not os.path.exists(path), "creator cleanup must unlink the file"
 
 
+# ── backing directory selection ─────────────────────────────────────────────
+
+
+def test_prefers_dev_shm_when_available(monkeypatch):
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    monkeypatch.setattr(esr.os.path, "isdir", lambda p: p == "/dev/shm")
+    assert esr._default_shm_dir() == "/dev/shm"
+
+
+def test_region_falls_back_to_tempdir_without_dev_shm(monkeypatch, tmp_path):
+    """Hosts without /dev/shm (e.g. macOS) must still get a usable shared
+    region; the backing file simply lives in the platform temp directory."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    real_isdir = os.path.isdir
+    monkeypatch.setattr(
+        esr.os.path,
+        "isdir",
+        lambda p: False if p == "/dev/shm" else real_isdir(p),
+    )
+    monkeypatch.setattr(esr.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    engine_id = "no-dev-shm"
+    region = ECSharedRegion(engine_id=engine_id, num_blocks=4, block_size_bytes=64)
+    expected = tmp_path / f"vllm_ec_{engine_id}.mmap"
+    try:
+        assert region._mmap_path == str(expected)
+        assert expected.exists()
+        region.blocks[2, 3] = 0x5A
+        assert region.blocks[2, 3] == 0x5A
+    finally:
+        region.cleanup()
+    assert not expected.exists(), "creator cleanup must unlink the fallback file"
+
+
 # ── _wait_for_file_size ──────────────────────────────────────────────────────
 
 
@@ -331,9 +367,9 @@ def test_madvise_unexpected_oserror_propagates(monkeypatch):
         assert exc_info.value.errno == errno.EIO
     finally:
         # __init__ raised past the unlink-owning cleanup(), so drop the
-        # backing file here rather than leaking it into /dev/shm.
+        # backing file here rather than leaking it into the shm directory.
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(f"/dev/shm/vllm_ec_{engine_id}.mmap")
+            os.unlink(os.path.join(esr._default_shm_dir(), f"vllm_ec_{engine_id}.mmap"))
 
 
 # ── pin_memory ───────────────────────────────────────────────────────────────
