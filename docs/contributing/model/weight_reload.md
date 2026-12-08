@@ -38,12 +38,14 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
   the parameter's loader; where you must copy yourself, use `copy_weight_`.
 - **Keep no state across calls.** Don't hold a tensor until its partner
   arrives (a weight and its scale), and don't count what arrived so far. An
-  update may split them across calls.
+  update may split them across calls. (The online NVFP4 loader is the one
+  exception; see [Direct Weight Reload](../../training/weight_updates/direct_reload.md#online-quantization).)
 - **Don't modify the incoming tensor.** It may be the trainer's buffer:
   use `torch.zeros_like(w)`, not `w.zero_()`.
-- **Prefer plain copies.** A loader that only copies can be replayed by a
-  load plan. One that transforms each tensor on its own (a permute, a fixed
-  scale) still works, but its tensors are sent in full. Derive values that
+- **Prefer plain copies.** A loader that only copies, slices, reshapes or
+  transposes can be replayed by a load plan. One that computes on each tensor
+  (a fixed scale, a reorder by index) still works, but its tensors are sent in
+  full. Derive values that
   depend on other tensors (a scale from an `amax`) in post-load processing.
 - **Return the loaded parameter names.** Return a `set[str]` of the
   parameters you wrote. Finish raises if an update skipped one that cold
@@ -160,13 +162,14 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
   `check_plannable` before `start_reload`, `plan_loads` after it at the first
   update, then `load_planned` on every update. Keep each tensor you pass
   `load_planned` unchanged until it returns. If you write a tensor in place
-  yourself, report it with `mark_loaded(model, name)`.
+  yourself, report it with `mark_loaded(model, param_name)`, using the
+  model's parameter name, not the checkpoint name.
 - **Order your streams.** Writes on a side stream must wait on the caller's
   stream, which begin uses to zero-fill padding.
 - **Send every weight.** Each update covers every checkpoint parameter the
   model owns, with the exceptions listed in
   [Direct Weight Reload](../../training/weight_updates/direct_reload.md#how-it-works).
-  Finish raises otherwise.
+  Finish raises otherwise, if the model reports what it loads.
 
 ## Anti-Patterns We Have Fixed
 
