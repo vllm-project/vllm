@@ -1,0 +1,8 @@
+{
+  "id": "glm53-int4-moe",
+  "key": "glm53_int4_moe_6e2b923940fb",
+  "kernel": "vllm/model_executor/layers/fused_moe/experts/glm53_int4_moe_tkdsl.py",
+  "task_file": "glm53_int4_moe_6e2b923940fb.py",
+  "kind": "module",
+  "gpu": "B300"
+}
