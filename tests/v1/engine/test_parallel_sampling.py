@@ -3,6 +3,8 @@
 
 from copy import copy
 
+import pytest
+
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind
@@ -82,6 +84,34 @@ def test_parallel_sampling_child_requests_preserve_session_id() -> None:
         child_request.sampling_params = child_params
 
         assert child_request.session_id == "session-1"
+
+
+@pytest.mark.parametrize("seed", [None, 7])
+def test_parallel_sampling_children_get_their_own_kv_transfer_params(seed) -> None:
+    kv_transfer_params = {"transfer_id": "xfer"}
+    extra_args = {"kv_transfer_params": kv_transfer_params, "other": 1}
+    parent_request = ParentRequest(
+        make_request(SamplingParams(n=2, seed=seed, extra_args=extra_args))
+    )
+
+    children = [parent_request.get_child_info(i)[1] for i in range(2)]
+
+    assert [c.extra_args for c in children] == [
+        {"kv_transfer_params": {"transfer_id": "xfer", "sampling_index": i}, "other": 1}
+        for i in range(2)
+    ]
+    assert [c.seed for c in children] == (
+        [None, None] if seed is None else [seed, seed + 1]
+    )
+    assert kv_transfer_params == {"transfer_id": "xfer"}
+
+
+def test_parallel_sampling_children_without_kv_transfer_share_params() -> None:
+    parent_request = ParentRequest(make_request(SamplingParams(n=2)))
+
+    first, second = (parent_request.get_child_info(i)[1] for i in range(2))
+
+    assert first is second
 
 
 def make_request(sampling_params: SamplingParams) -> EngineCoreRequest:

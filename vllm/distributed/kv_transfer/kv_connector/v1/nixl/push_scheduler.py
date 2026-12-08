@@ -192,7 +192,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # reverse handshake before WRITE-ing.
         self._push_pending_registrations[request.request_id] = {
             "request_id": request.request_id,
-            "transfer_id": params["transfer_id"],
+            "transfer_id": get_transfer_id(params),
             "decode_engine_id": self.engine_id,
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,

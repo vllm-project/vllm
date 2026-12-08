@@ -84,8 +84,20 @@ def kv_lease_extension(kv_lease_duration: int) -> int:
 
 
 def get_transfer_id(kv_transfer_params: dict[str, Any]) -> TransferId | None:
-    """Id the router sets on the prefill and decode request of one dispatch."""
+    """Id the router sets on the prefill and decode request of one dispatch.
+
+    The `n` children of a parallel sampling request share the router's id.
+    `ParentRequest` sets `sampling_index` on each child, so child `i > 0` pairs by
+    the escaped id followed by `#i`.
+    Escaping `%` and `#` keeps those keys apart from every router id.
+    Child 0 keeps the escaped router id, so it still pairs with a P that ran
+    `n = 1`.
+    """
     transfer_id = kv_transfer_params.get("transfer_id")
-    if isinstance(transfer_id, str) and transfer_id:
-        return transfer_id
-    return None
+    if not isinstance(transfer_id, str) or not transfer_id:
+        return None
+    key = transfer_id.replace("%", "%25").replace("#", "%23")
+    index = kv_transfer_params.get("sampling_index")
+    if type(index) is int and index > 0:
+        return f"{key}#{index}"
+    return key
