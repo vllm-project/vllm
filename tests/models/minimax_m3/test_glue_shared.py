@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The MiniMax-M3.1 decode glue's fused shared expert against the installed AITER.
-
-AITER's A16W4 stage wrappers drop keyword arguments they do not know, so the
-glue has to use their argument names both to detect the dense shared expert and
-to pass its weights: a name they lack turns the fusion off, or loses the shared
-expert, without an error.
-"""
+"""The MiniMax-M3.1 decode glue's fused shared expert against the installed
+AITER, whose A16W4 stage wrappers drop keyword arguments they do not know."""
 
 import inspect
 from types import SimpleNamespace

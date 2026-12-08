@@ -30,9 +30,8 @@ SWIGLU_BLOCK_M = 16  # rows a program of the fused swiglu + MXFP8 quant
 # these widths, vLLM's Triton dot_scaled one at the others
 AITER_DOWN_MAX_ROWS = 72
 AITER_DOWN_EXTRA_ROWS = (160,)
-# the dense shared expert's weight and scale arguments of AITER's A16W4 stage-1 /
-# stage-2 wrappers (ROCm/aiter#7773). The wrappers drop unknown keyword arguments,
-# so the probe and the weights below must use the same names.
+# the dense shared expert's arguments of AITER's A16W4 stage wrappers, which drop
+# unknown keyword arguments: the probe and the weights share these names
 FUSED_STAGE1_ARGS = ("fused_shared_w1", "fused_shared_w1_scale")
 FUSED_STAGE2_ARGS = ("fused_shared_w2", "fused_shared_w2_scale")
 
