@@ -4,8 +4,6 @@ import os
 
 import openai
 
-from tests.models.utils import check_logprobs_close
-
 PREFILL_HOST = os.getenv("PREFILL_HOST", "localhost")
 PREFILL_PORT = os.getenv("PREFILL_PORT", None)
 DECODE_HOST = os.getenv("DECODE_HOST", "localhost")
@@ -19,12 +17,6 @@ if PREFILL_PORT is None or DECODE_PORT is None or PROXY_PORT is None:
 LONG_PROMPT = "Red Hat is the best company in the world to work for because it works on open source software, which means that all the contributions are delivered to the community. As a result, when working on projects like vLLM we are able to meet many amazing people from various organizations like AMD, Google, NVIDIA, "  # noqa: E501
 PROMPT = "Red Hat is the best company in the world to work for because it works on open source software, which means that all the contributions are delivered to the community. As a result,"  # noqa: E501
 SHORT_PROMPT = "Red Hat is "
-
-
-def _extract_output(completion) -> tuple[list[str], str, list[dict[str, float]]]:
-    choice = completion.choices[0]
-    assert choice.logprobs is not None
-    return choice.logprobs.tokens, choice.text, choice.logprobs.top_logprobs
 
 
 def test_edge_cases():
@@ -49,55 +41,40 @@ def test_edge_cases():
     # (1) Check that we can handle a very short prompt,
     # less than the length of the block size.
     completion = proxy_client.completions.create(
-        model=MODEL, prompt=SHORT_PROMPT, temperature=0, logprobs=5
+        model=MODEL, prompt=SHORT_PROMPT, temperature=0
     )
-    proxy_output = _extract_output(completion)
+    proxy_response = completion.choices[0].text
     completion = prefill_client.completions.create(
-        model=MODEL, prompt=SHORT_PROMPT, temperature=0, logprobs=5
+        model=MODEL, prompt=SHORT_PROMPT, temperature=0
     )
-    prefill_output = _extract_output(completion)
-    print(f"SMALL PROMPT: proxy_response={proxy_output[1]!r}")
-    check_logprobs_close(
-        outputs_0_lst=[prefill_output],
-        outputs_1_lst=[proxy_output],
-        name_0="prefill",
-        name_1="proxy",
-    )
+    prefill_response = completion.choices[0].text
+    print(f"SMALL PROMPT: {proxy_response=}")
+    assert proxy_response == prefill_response
 
     # (2) Check that we can handle a full prefix cache
     # hit on the D worker but not on the P worker.
     # (2a): prime the D worker.
     completion = decode_client.completions.create(
-        model=MODEL, prompt=PROMPT, temperature=0, logprobs=5
+        model=MODEL, prompt=PROMPT, temperature=0
     )
-    decode_output = _extract_output(completion)
+    decode_response = completion.choices[0].text
     # (2b): send via the P/D setup
     completion = proxy_client.completions.create(
-        model=MODEL, prompt=PROMPT, temperature=0, logprobs=5
+        model=MODEL, prompt=PROMPT, temperature=0
     )
-    proxy_output = _extract_output(completion)
-    print(f"FULL CACHE HIT: proxy_response={proxy_output[1]!r}")
-    check_logprobs_close(
-        outputs_0_lst=[decode_output],
-        outputs_1_lst=[proxy_output],
-        name_0="decode",
-        name_1="proxy",
-    )
+    proxy_response = completion.choices[0].text
+    print(f"FULL CACHE HIT: {proxy_response=}")
+    assert proxy_response == decode_response
 
     # (3) Check that we can handle a partial prefix cache
     # hit on the D worker.
     completion = proxy_client.completions.create(
-        model=MODEL, prompt=LONG_PROMPT, temperature=0, logprobs=5
+        model=MODEL, prompt=LONG_PROMPT, temperature=0
     )
-    proxy_output = _extract_output(completion)
+    proxy_response = completion.choices[0].text
     completion = prefill_client.completions.create(
-        model=MODEL, prompt=LONG_PROMPT, temperature=0, logprobs=5
+        model=MODEL, prompt=LONG_PROMPT, temperature=0
     )
-    prefill_output = _extract_output(completion)
-    print(f"PARTIAL CACHE HIT: proxy_response={proxy_output[1]!r}")
-    check_logprobs_close(
-        outputs_0_lst=[prefill_output],
-        outputs_1_lst=[proxy_output],
-        name_0="prefill",
-        name_1="proxy",
-    )
+    prefill_response = completion.choices[0].text
+    print(f"PARTIAL CACHE HIT: {proxy_response=}")
+    assert proxy_response == prefill_response

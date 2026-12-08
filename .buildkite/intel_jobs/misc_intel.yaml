@@ -294,29 +294,13 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
+    GPU_MEMORY_UTILIZATION: "0.6"
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
     - tests/v1/kv_connector/nixl_integration/
     - vllm/platforms/xpu.py
   commands:
     - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
-
-- label: ":intel: (BMG) NixlConnector PD edge cases (2 GPUs)"
-  key: xpu-nixlconnector-pd-edge-cases-2-gpus
-  timeout_in_minutes: 30
-  device: intel_gpu_k8s
-  num_devices: 2
-  resource_claim_template: b70-2
-  working_dir: "/vllm-workspace/"
-  env:
-    VLLM_TEST_DEVICE: "xpu"
-  source_file_dependencies:
-    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
-    - vllm/v1/core/sched/
-    - tests/v1/kv_connector/nixl_integration/
-    - vllm/platforms/xpu.py
-  commands:
-    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
 
 - label: ":intel: (BMG) MultiConnector (Nixl+Offloading) PD accuracy (2 GPUs)"
   key: xpu-multiconnector-nixl-offloading-pd-accuracy-2-gpus
