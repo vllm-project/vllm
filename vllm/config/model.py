@@ -2109,6 +2109,17 @@ class ModelConfig:
 
         return config.to_diff_dict()
 
+    def generation_defaults(self) -> dict[str, Any]:
+        """The default sampling parameters, and where they come from."""
+        if self.generation_config == "vllm":
+            source = "vLLM defaults"
+        else:
+            source = self.load_generation_config()[1]
+        return {
+            "generation_config_source": source,
+            "default_sampling_params": self.get_diff_sampling_param(),
+        }
+
     def load_generation_config(self) -> tuple["GenerationConfig | None", str]:
         """The generation config and where it came from."""
         if self.generation_config in {"auto", "vllm"}:
