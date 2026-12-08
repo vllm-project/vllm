@@ -11,6 +11,9 @@ checkpoint is downloaded.
 
 CI sets `VLLM_TRITON_FORCE_FIRST_CONFIG=1`: Triton autotuning picks configs per
 process by timing, so two engines could otherwise run different kernels.
+Inductor does the same for the reductions of functions compiled with
+`torch.compile` (Cohere's norms), so this module puts Inductor in its
+deterministic mode, which picks one config without timing.
 """
 
 import contextlib
@@ -24,6 +27,7 @@ from functools import partial
 import numpy as np
 import pytest
 import torch
+import torch._inductor.config as inductor_config
 
 from vllm import ModelRegistry, SamplingParams
 from vllm.config.load import LoadConfig
@@ -63,7 +67,7 @@ MINIMAL_PP_ARCH_LIST = [
 KNOWN_PP_DEFECTS: dict[str, str] = {
     "Glm5NextForCausalLM": "Declares PP without implementing it; fixed by #57121",
     "LongcatFlashNgramForCausalLM": "Later stages build n-gram embeddings; see #66290",
-    "NemotronLabsDiffusionModel": "Prompt logprobs arrive on a step with no output",
+    "NemotronLabsDiffusionModel": "Diffusion mode rejects PP; see #52015",
 }
 # Decoders that modify their input before the layers, run with the Transformers
 # modeling backend
@@ -117,6 +121,12 @@ def _sparse_mla_supported() -> bool:
         return rocm_aiter_ops.is_enabled()
     return current_platform.has_device_capability(90)
 
+
+# `TORCHINDUCTOR_DETERMINISTIC=1` alone does not last: Dynamo resets the setting
+# after the first compiled frame (pytorch/pytorch#198563). A forced value
+# survives. The workers import this module (`LoaderInWorkers`), so it applies
+# to every process that runs the model.
+inductor_config._config["deterministic"].env_value_force = True
 
 # A spawned test child reads the cache its pytest parent filled.
 if os.environ.get(_SPAWN_CHILD_ENV) != "1":
