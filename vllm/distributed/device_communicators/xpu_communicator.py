@@ -16,6 +16,9 @@ logger = init_logger(__name__)
 # Small inputs use all-gather to avoid all-to-all launch overhead on PCIe XPUs.
 # Above 4 MiB, sharding reduces communication volume and redundant summation.
 _BATCH_INVARIANT_GATHER_MAX_BYTES = 4 * 1024 * 1024
+# XCCL exchanges IPC handles of the user buffers for messages above 4 MiB,
+# so those outputs come from a dedicated pool to keep their addresses stable.
+_ALL_REDUCE_IPC_MIN_BYTES = 4 * 1024 * 1024
 
 
 class XpuCommunicator(DeviceCommunicatorBase):
@@ -31,6 +34,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             cpu_group, device, device_group, unique_name, use_all2all=use_all2all
         )
         self.ca_comm: None = None
+        self.all_reduce_pool = torch.xpu.MemPool()
         if self.use_all2all:
             if self.all2all_backend in (
                 "naive",
@@ -161,7 +165,11 @@ class XpuCommunicator(DeviceCommunicatorBase):
             else:
                 return self._fixed_rank_sum_sharded(input_)
 
-        output = input_.clone()
+        if input_.numel() * input_.element_size() > _ALL_REDUCE_IPC_MIN_BYTES:
+            with torch.xpu.use_mem_pool(self.all_reduce_pool):
+                output = input_.clone()
+        else:
+            output = input_.clone()
         dist.all_reduce(output, group=self.device_group)
         return output
 
