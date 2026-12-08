@@ -40,7 +40,14 @@ PLAN_SCHEMA_VERSION = 2
 
 
 def _pp_transport_in_use(worker: "Worker") -> str:
-    return "nccl" if worker._pp_transport is None else worker._pp_transport.name
+    from vllm.distributed.pp_transport.copy_engine import CopyEngineTransport
+    from vllm.distributed.pp_transport.mori_io import MoriIOTransport
+
+    if isinstance(worker._pp_transport, CopyEngineTransport):
+        return "copy_engine"
+    if isinstance(worker._pp_transport, MoriIOTransport):
+        return "mori_io"
+    return "nccl"
 
 
 def compute_plan_fingerprint(

@@ -58,19 +58,11 @@ vllm serve gpt2 \
 
 ## Pipeline transport on ROCm
 
-Set `VLLM_PP_TRANSPORT=mori_io` on every worker to send pipeline intermediate
-tensors with [MoRI-IO](https://github.com/ROCm/mori). This requires ROCm and
-MoRI. A pipeline chain on one node uses xGMI; a chain spanning nodes uses
-RDMA. The default `VLLM_PP_TRANSPORT=auto` continues to use NCCL on ROCm.
-
-MoRI-IO reserves three receive slots per pipeline boundary and matching send
-slots on the preceding stage. Their size follows the model's maximum
-intermediate tensors, including auxiliary hidden states for speculative
-decoding. Reducing `--max-num-batched-tokens` reduces this memory reservation.
-The transport supports a separate pipeline chain for each tensor-parallel
-rank. Pipeline activation transport is configured independently of the KV
-connector used for disaggregated serving; the connector's own topology
-restrictions still apply.
+Set `VLLM_PP_TRANSPORT=mori_io` to send pipeline intermediate tensors with
+[MoRI-IO](https://github.com/ROCm/mori) (requires ROCm and MoRI): over xGMI on
+one node, over RDMA across nodes. Each pipeline boundary reserves three slots
+sized for the largest intermediate tensors on both stages; reducing
+`--max-num-batched-tokens` reduces this memory.
 
 ## Multi-node deployment
 

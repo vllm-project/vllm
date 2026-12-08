@@ -7,7 +7,7 @@ last stage's per-step broadcasts to the earlier stages."""
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -98,9 +98,6 @@ class AsyncIntermediateTensors(IntermediateTensors):
 class PPTransport(ABC):
     """One rank's side of its PP stage boundaries."""
 
-    # Its `VLLM_PP_TRANSPORT` value.
-    name: ClassVar[str]
-
     @abstractmethod
     def send(self, tensors: dict, pp_group: "GroupCoordinator") -> None:
         """Send this step's outputs to the next stage."""
@@ -112,17 +109,11 @@ class PPTransport(ABC):
     def wait_sends(self) -> None:  # noqa: B027
         """Wait until this rank's earlier sends no longer read their tensors."""
 
-    def close(self) -> None:
-        """Release transport resources after the last step has completed."""
-        return None
-
 
 class NcclTransport(PPTransport):
     """`PPTransport` over the PP group's own send and receive. Each TP rank
     sends its rows of a sequence-parallel tensor, and a slice of any other
     tensor, which the next stage all-gathers."""
-
-    name = "nccl"
 
     def __init__(
         self,
@@ -252,7 +243,7 @@ def create_pp_transport(
     if mode == "mori_io":
         from vllm.distributed.pp_transport.mori_io import MoriIOTransport
 
-        return MoriIOTransport(vllm_config, pp_group, persistent, specs)
+        return MoriIOTransport(pp_group, persistent, specs)
     from vllm.distributed.pp_transport.copy_engine import (
         CopyEngineTransport,
         CopyEngineUnavailable,
