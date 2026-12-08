@@ -3,10 +3,13 @@
 """Step-5 CSA as one graph-splitting custom op: region summaries, scoring,
 top-k and sparse attention over the paged K/V."""
 
+import functools
+import importlib
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.models.step5.amd.csa_cache import Step5CSAMetadata
@@ -34,6 +37,64 @@ from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadata
 
 if TYPE_CHECKING:
     from vllm.models.step5.amd.model import Step5Attention
+
+
+@functools.cache
+def _aiter_paged_mqa_logits():
+    """AITER's paged MQA logits op, or None when it cannot be used.
+
+    Used only on gfx942, and only when AITER has the `triton` backend (the
+    only one that reads the e4m3fn indexer cache there).
+    """
+    from vllm.platforms.rocm import on_gfx942
+
+    if not (rocm_aiter_ops.is_enabled() and on_gfx942()):
+        return None
+    try:
+        module = importlib.import_module("aiter.paged_mqa_logits")
+    except ImportError:
+        return None
+    if "triton" not in getattr(module, "BACKENDS", ()):
+        return None
+    return module.paged_mqa_logits
+
+
+def _prefill_region_scores(
+    q: torch.Tensor,
+    packed: torch.Tensor,
+    weights: torch.Tensor,
+    chunk: Any,
+    num_regions: int,
+) -> torch.Tensor:
+    """Score the packed summary pages of one prefill chunk and query group."""
+    aiter_logits = _aiter_paged_mqa_logits()
+    if aiter_logits is None:
+        return paged_mqa_logits_sm90(
+            q=q,
+            kv_fused=packed,
+            weights=weights,
+            seq_lens=chunk.lengths,
+            block_tables=chunk.block_table,
+            max_seq_len=num_regions,
+        )
+    # The AITER op leaves columns past each row's bound untouched.
+    out_logits = torch.full(
+        (q.shape[0] * q.shape[1], num_regions),
+        float("-inf"),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    return aiter_logits(
+        q,
+        packed,
+        weights,
+        out_logits,
+        chunk.lengths.to(torch.int32).contiguous(),
+        chunk.block_table.to(torch.int32).contiguous(),
+        num_regions,
+        Preshuffle=False,
+        KVBlockSize=int(packed.shape[1]),
+    )
 
 
 @eager_break_during_capture
@@ -154,13 +215,12 @@ def step5_csa_attention(
         for chunk in md.prefill_indexer:
             end = start + chunk.current.numel()
             for g in range(groups):
-                scores = paged_mqa_logits_sm90(
-                    q=q8[start:end, g].unsqueeze(1),
-                    kv_fused=packed,
-                    weights=w[start:end, g],
-                    seq_lens=chunk.lengths,
-                    block_tables=chunk.block_table,
-                    max_seq_len=md.num_regions,
+                scores = _prefill_region_scores(
+                    q8[start:end, g].unsqueeze(1),
+                    packed,
+                    w[start:end, g],
+                    chunk,
+                    md.num_regions,
                 )
                 regions[start:end, g] = select_regions(
                     scores,
