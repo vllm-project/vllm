@@ -7,10 +7,13 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 from .chunk import chunk_gated_delta_rule
-from .fused_gdn_prefill_post_conv import fused_post_conv_prep
+from .fused_gdn_prefill_post_conv import fused_post_conv_gating, fused_post_conv_prep
 from .fused_recurrent import (
     fused_recurrent_gated_delta_rule,
     fused_recurrent_gated_delta_rule_packed_decode,
+)
+from .fused_recurrent_replayssm import (
+    fused_recurrent_gated_delta_rule_replayssm,
 )
 from .fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update
 from .layernorm_guard import RMSNormGated
@@ -20,6 +23,8 @@ __all__ = [
     "chunk_gated_delta_rule",
     "fused_recurrent_gated_delta_rule",
     "fused_recurrent_gated_delta_rule_packed_decode",
+    "fused_recurrent_gated_delta_rule_replayssm",
+    "fused_post_conv_gating",
     "fused_post_conv_prep",
     "fused_sigmoid_gating_delta_rule_update",
 ]
