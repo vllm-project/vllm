@@ -168,6 +168,10 @@ K2_OPT = (
     | OPT_SGU_REGS
     | OPT_FIN_ONE
 )
+# the bits ``VLLM_KIMI_SD_K2_OPT_BITS`` selects among (``runtime.layers.k2_opt``)
+K2_OPT_NEW = (
+    OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
+)
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
 
 _STREAM = fx.Stream(None)

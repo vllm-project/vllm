@@ -137,6 +137,13 @@ requests) and `VLLM_KIMI_SD_DSA_PROLOGUE_INDEXER` (the last only with `VLLM_KIMI
 which defaults to 0, and `VLLM_K3_FUSED_INDEXER_PREP=1`). Set one to 0 to turn
 that lever off.
 
+Kernel build options, the build without them one value away:
+`VLLM_KIMI_SD_K2_OPT_BITS` (K2's `K2Build.opt` bits past 512: -1 all of
+`layer.K2_OPT`, 0 none, else the bits given), `VLLM_KIMI_SD_DSA_PROLOGUE_OPT`
+(D1a's `DsaPreBuild.opt`: -1 `dsa_pre.DSA_PRE_OPT`, 0 none) and
+`VLLM_KIMI_SD_COMPILED_LAUNCH` (0: the attention launchers as JIT function
+calls).
+
 ## Drafters
 
 The specialized decode serves the target model's layers. The draft runs vLLM's

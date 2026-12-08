@@ -25,13 +25,33 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.kimi_k3.amd import akr_k1k2
 from vllm.models.kimi_k3.amd.specialized_decode.levers import KDAK1, lever_on
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
 
+logger = init_logger(__name__)
+
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
+
+
+def k2_opt() -> int:
+    """``K2Build.opt`` of the served K2s (``VLLM_KIMI_SD_K2_OPT_BITS``): -1 the
+    build's default (``layer.K2_OPT``); else that default with only the given
+    ``layer.K2_OPT_NEW`` bits (0: none of them)."""
+    import vllm.envs as envs
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+
+    bits = envs.VLLM_KIMI_SD_K2_OPT_BITS
+    if bits < 0:
+        return k2.K2_OPT
+    if bits & ~k2.K2_OPT_NEW:
+        raise ValueError(
+            f"VLLM_KIMI_SD_K2_OPT_BITS={bits}: bits outside {k2.K2_OPT_NEW}"
+        )
+    return (k2.K2_OPT & ~k2.K2_OPT_NEW) | bits
 
 
 def _k2_key(
@@ -92,6 +112,7 @@ def _k2_key(
         ln_eps=m.routed_expert_norm.variance_epsilon,
         experts=experts,
         timeline=getattr(runner, "k2_tl", None) is not None,
+        opt=k2_opt(),
         **fused,
         **runner.fault,
     )
@@ -160,6 +181,12 @@ def _k2(
         dsa,
         front is None,
         uv_bf16,
+    )
+    logger.info_once(
+        "Kimi-K3 specialized decode: K2 opt %d (VLLM_KIMI_SD_K2_OPT_BITS: %d of %d)",
+        key.opt,
+        key.opt & k2.K2_OPT_NEW,
+        k2.K2_OPT_NEW,
     )
     # amd_kernels K2 (VLLM_KIMI_AKR_K2=1) takes the launches without an MLA / DSA M1b
     tl = getattr(runner, "k2_tl", None)

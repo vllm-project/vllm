@@ -1263,6 +1263,10 @@ class DsaM1Layer(MlaOpsLayer):
                 iw_out=prep[2],
             )
         pw = pre_weights(w)
+        logger.info_once(
+            "Kimi-K3 specialized decode: D1a opt %d (VLLM_KIMI_SD_DSA_PROLOGUE_OPT)",
+            pre_opt(),
+        )
         for r, n, slot in self.chunks:
             rs = slice(r, r + n)
             dsa_pre.dsa_pre(

@@ -260,6 +260,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_SD_DSA_PROLOGUE: bool = False
     VLLM_KIMI_SD_DSA_PROLOGUE_INDEXER: bool = True
     VLLM_KIMI_SD_DSA_PROLOGUE_OPT: int = -1
+    VLLM_KIMI_SD_K2_OPT_BITS: int = -1
+    VLLM_KIMI_SD_COMPILED_LAUNCH: bool = True
     VLLM_KIMI_SD_DSA_FRONT: bool = False
     VLLM_K3_DSA_FUSED_NORM_GATE: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
@@ -1994,6 +1996,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # D1a's DsaPreBuild.opt bits (dsa_pre.OPT_*); -1: dsa_pre.DSA_PRE_OPT.
     "VLLM_KIMI_SD_DSA_PROLOGUE_OPT": lambda: int(
         os.getenv("VLLM_KIMI_SD_DSA_PROLOGUE_OPT", "-1")
+    ),
+    # K2's K2Build.opt bits past 512 (layer.K2_OPT_NEW: 1024 LDS padding,
+    # 2048 down batch of two, 4096 / 8192 / 16384 / 65536 the 9 .. 16-row
+    # options); -1: all of layer.K2_OPT, 0: none, else only the bits given.
+    "VLLM_KIMI_SD_K2_OPT_BITS": lambda: int(
+        os.getenv("VLLM_KIMI_SD_K2_OPT_BITS", "-1"), 0
+    ),
+    # The specialized decode's attention launchers (D1a, dsa_attn, dsa_front,
+    # M1a / M1b / M1c, the wide KDA launch) through their compiled form;
+    # 0: the JIT function call.
+    "VLLM_KIMI_SD_COMPILED_LAUNCH": lambda: bool(
+        int(os.getenv("VLLM_KIMI_SD_COMPILED_LAUNCH", "1"))
     ),
     # The DSA layers' prologue, MXFP4 indexer scoring and exact top-k as one
     # launch (dsa_front), where it serves the layer and the step; elsewhere

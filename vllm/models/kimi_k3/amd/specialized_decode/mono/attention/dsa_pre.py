@@ -119,6 +119,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     first_task,
     key_tuple,
     pair_layout,
+    run_launch,
     source_digest,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
@@ -127,7 +128,6 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     sreg,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv
-from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 IKD = 128  # the indexer's head dim (wk rows)
 IVN = 32  # the indexer's heads (wv rows)
@@ -1337,7 +1337,7 @@ def dsa_pre(
         ):
             assert o.dtype == dt and o.is_contiguous(), o.dtype
             assert tuple(o.shape) == shape, (tuple(o.shape), shape)
-    _run_compiled(
+    run_launch(
         build(key),
         prefix.data_ptr(),
         ptr(delta),

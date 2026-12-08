@@ -92,11 +92,11 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     KernelAbi,
     first_task,
     key_tuple,
+    run_launch,
     source_digest,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import peer_bases
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import Mailbox, preg
-from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 VD = 128  # v_head_dim
 CW = KVL // 2 + 2  # CMB pairs a (source, token, head): 256 o words, the LSE, pad
@@ -877,7 +877,7 @@ def mla_post(
     ``core`` [S, 1536] bf16, dense."""
     del scratch
     assert core.is_contiguous()
-    _run_compiled(
+    run_launch(
         build(key),
         *host_args(key.ranks, o, lse, seq_lens, qsl, w_v, w_v_scale, gate),
         core.data_ptr(),
