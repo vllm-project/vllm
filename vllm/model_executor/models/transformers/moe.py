@@ -200,8 +200,12 @@ def _fusable_shared_expert(
 
 def moe_hidden_size(experts: nn.Module, is_transposed: bool, default: int) -> int:
     """Hidden size of Transformers `experts`, read from their stacked `down_proj`
-    in the layout the loader uses: latent MoEs (e.g. Nemotron-H) run their experts
-    narrower than the model. `default` for experts without one."""
+    in the layout the loader uses, or from a naive expert's: latent MoEs (e.g.
+    Nemotron-H) run their experts narrower than the model. `default` for experts
+    without one."""
+    if isinstance(experts, nn.ModuleList):
+        down_proj = getattr_iter(experts[0], ("down_proj", "w2"), None)
+        return getattr(down_proj, "out_features", default)
     if (down_proj := getattr(experts, "down_proj", None)) is None:
         return default
     return down_proj.shape[2 if is_transposed else 1]

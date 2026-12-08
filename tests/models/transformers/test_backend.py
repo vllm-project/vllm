@@ -54,6 +54,7 @@ from vllm.model_executor.models.transformers.causal import (
 )
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.moe import moe_hidden_size
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -76,6 +77,7 @@ from ...conftest import HfRunner, VllmRunner
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
 from ..registry import HF_EXAMPLE_MODELS
 from ..utils import check_embeddings_close, check_logprobs_close
+from .fusers.test_linear import GLUMLP
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1047,13 +1049,16 @@ MOE_HIDDEN_SIZES = [
 )
 def test_moe_hidden_size_is_the_experts_own(model_type, overrides, expected):
     """The experts' width is read from their weights, in either layout."""
-    from vllm.model_executor.models.transformers.moe import moe_hidden_size
-
     model = build_model(model_type, **overrides)
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
     is_transposed = getattr(experts, "is_transposed", False)
     hidden_size = model.config.get_text_config().hidden_size
     assert moe_hidden_size(experts, is_transposed, hidden_size) == expected
+
+
+def test_moe_hidden_size_of_naive_experts():
+    """`nn.ModuleList` experts are as wide as their `down_proj`."""
+    assert moe_hidden_size(nn.ModuleList([GLUMLP(hidden=16)]), False, 64) == 16
 
 
 class _ImageOnlyMRoPEModel:
