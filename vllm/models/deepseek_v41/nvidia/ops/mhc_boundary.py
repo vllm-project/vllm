@@ -1166,9 +1166,9 @@ def mhc_shifted_post_pre_boundary(
     norm_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """`mhc_shifted_post_pre_deep_gemm` with `weight = prepare_boundary_weight(fn)` in
-    place of `fn`, or None for more than `MAX_TOKENS` tokens. Each token tile compiles
-    on its first call, which vLLM's eager run before each graph capture makes; a
-    capture that would have to compile returns None too."""
+    place of `fn`, or None for more than `MAX_TOKENS` tokens. Capture-size token tiles
+    are precompiled by `warmup_mhc_boundary` before graph capture; a capture for an
+    uncompiled tile returns None too."""
     tokens, mult, hidden = residual.shape
     if not 0 < tokens <= MAX_TOKENS:
         return None
