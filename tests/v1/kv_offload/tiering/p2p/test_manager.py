@@ -169,6 +169,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._finished_jobs = []
     mgr._failed_req_ids = set()
     mgr._fetching = {}
+    mgr._load_job_to_req_id = {}
     mgr._sessions = {}
     mgr._reaped_sessions = []
     mgr._reconnect_backoff = {}
@@ -4532,3 +4533,128 @@ class TestFailedRequestIsolation:
         assert "no active probes" in caplog.text
         assert mgr.has_pending_work()
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=2, success=False)]
+
+    def _shared_kv_id_double_fetch(self, caplog):
+        """Drive two live requests sharing (session, kv_request_id='shared')
+        through double fetch, stopping after B's job 2 fails while A's job 1
+        remains in flight."""
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
+            FetchMsg,
+            LookupRespMsg,
+        )
+
+        mgr = _make_manager()
+        _attach_fake_transports(mgr)
+        peer = "10.0.0.1:8000"
+        session, conn = self._ready_session(mgr, peer)
+        mgr._sessions[peer] = session
+        params = _remote_kv_source_kv_params(
+            remote_host="10.0.0.1", remote_port=8000, kv_request_id="shared"
+        )
+        key = OffloadKey(b"k1")
+
+        ctx_a = _req_context(params, req_id="req-A")
+        ctx_b = _req_context(params, req_id="req-B")
+        mgr.on_new_request(ctx_a)
+        mgr.on_new_request(ctx_b)
+        assert mgr.lookup(key, ctx_a) is LookupResult.RETRY
+        mgr.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        conn.enqueue(
+            {
+                TYPE_KEY: LookupRespMsg.TYPE,
+                LookupRespMsg.KV_REQUEST_ID: "shared",
+                LookupRespMsg.KEYS: [b"k1"],
+                LookupRespMsg.HITS: [True],
+            }
+        )
+        list(mgr.get_finished_jobs())
+        assert mgr.lookup(key, ctx_a) is LookupResult.HIT
+        assert mgr.lookup(key, ctx_b) is LookupResult.HIT
+
+        mgr.submit_load(
+            _job_metadata(job_id=1, keys=[key], kv_params=params, req_id="req-A")
+        )
+        with caplog.at_level(logging.ERROR):
+            mgr.submit_load(
+                _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-B")
+            )
+        assert "no active probes" in caplog.text
+        assert list(mgr.get_finished_jobs()) == [JobResult(job_id=2, success=False)]
+
+        assert any(
+            m[TYPE_KEY] == FetchMsg.TYPE
+            and m[FetchMsg.KV_REQUEST_ID] == "shared"
+            and m[FetchMsg.ROUND_SEQ] == 0
+            and m[FetchMsg.KEYS]
+            for m in conn._sent
+        )
+        load_a = session._client._requests["shared"].loads[0]
+        assert load_a.job_id == 1
+        assert load_a.aborted_at is None
+        return mgr, session, conn, ctx_a, ctx_b, load_a
+
+    def test_failed_duplicate_fetch_does_not_poison_original_request(self, caplog):
+        """Failing req-B's job 2 must only mark req-B failed, never req-A."""
+        mgr, *_ = self._shared_kv_id_double_fetch(caplog)
+        assert "req-B" in mgr._failed_req_ids
+        assert "req-A" not in mgr._failed_req_ids
+
+    def test_finishing_failed_duplicate_request_does_not_abort_original_load(
+        self, caplog
+    ):
+        """Finishing req-B while req-A still owns an active load on the same
+        (session, kv_request_id) must not emit AbortFetch for req-A."""
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import AbortFetchMsg
+
+        mgr, _, conn, _, ctx_b, load_a = self._shared_kv_id_double_fetch(caplog)
+        sent_before = len(conn._sent)
+        mgr.on_request_finished(ctx_b)
+        aborts = [
+            m
+            for m in conn._sent[sent_before:]
+            if m[TYPE_KEY] == AbortFetchMsg.TYPE
+            and m[AbortFetchMsg.KV_REQUEST_ID] == "shared"
+            and m[AbortFetchMsg.ROUND_SEQ] == 0
+        ]
+        assert aborts == []
+        assert load_a.aborted_at is None
+
+    def test_original_load_completes_after_failed_duplicate_request_finishes(
+        self, caplog
+    ):
+        """After req-B finishes, req-A's in-flight job 1 must still complete
+        with success=True when TransferDone arrives, and req-A finishing later
+        must clean up session state."""
+        from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
+            AbortAckMsg,
+            AbortFetchMsg,
+            TransferDoneMsg,
+        )
+
+        mgr, session, conn, ctx_a, ctx_b, _ = self._shared_kv_id_double_fetch(caplog)
+        mgr.on_request_finished(ctx_b)
+        results = list(mgr.get_finished_jobs())
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "shared",
+                TransferDoneMsg.SUCCESS: True,
+                TransferDoneMsg.ROUND_SEQ: 0,
+            }
+        )
+        if any(m[TYPE_KEY] == AbortFetchMsg.TYPE for m in conn._sent):
+            conn.enqueue(
+                {
+                    TYPE_KEY: AbortAckMsg.TYPE,
+                    AbortAckMsg.KV_REQUEST_ID: "shared",
+                    AbortAckMsg.ROUND_SEQ: 0,
+                }
+            )
+        for _ in range(3):
+            results.extend(mgr.get_finished_jobs())
+        job1 = [(r.job_id, r.success) for r in results if r.job_id == 1]
+        assert job1 == [(1, True)]
+
+        # When the original request finally finishes, session state is pruned.
+        mgr.on_request_finished(ctx_a)
+        assert "shared" not in session._client._requests

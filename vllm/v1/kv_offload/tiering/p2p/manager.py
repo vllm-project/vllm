@@ -430,6 +430,11 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # on_request_finished. A req_id is assumed unique for the lifetime of
         # its request.
         self._fetching: dict[str, _FetchingRequest] = {}
+        # Load job_id -> owning engine req_id, populated on submit_load and
+        # popped when the load settles (poll / session close) so a failed load
+        # only marks its owning engine request even if two live requests share
+        # (session, kv_request_id).
+        self._load_job_to_req_id: dict[int, str] = {}
         # Synthetic lookup ctxs from reaped sessions still owing a
         # ``parent.on_request_finished`` (the session's failed_serves). The
         # dead session had no parent handle at teardown; these are flushed
@@ -557,8 +562,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         source_session = None
         if source is not None:
             candidate = self._sessions.get(source.peer_id)
-            if candidate is not None and (
-                request is None or request.session is candidate
+            if (
+                candidate is not None
+                and (request is None or request.session is candidate)
+                and not self._has_active_sibling(candidate, source.kv_request_id)
             ):
                 source_session = candidate
                 # A submitted PD fetch closes its own round; symmetric
@@ -739,6 +746,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             len(block_ids),
             session.ready,
         )
+        self._load_job_to_req_id[job_id] = req_id
         session.request_blocks(job_id, kv_request_id, keys, block_ids)
         if request is not None and not source.do_probe:
             request.pd_fetch_submitted = True
@@ -1011,6 +1019,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 del self._kv_to_session[kid]
             close_result = session.close()
             for job_id in close_result.failed_jobs:
+                self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
             for job_id in close_result.failed_stores:
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
@@ -1038,6 +1047,19 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 session.death_reason,
                 fault_info,
             )
+
+    def _has_active_sibling(
+        self,
+        session: P2PSession,
+        kv_request_id: str,
+    ) -> bool:
+        """True if another non-failed live request uses *(session, kv_request_id)*."""
+        return any(
+            req.session is session
+            and req.source.kv_request_id == kv_request_id
+            and req_id not in self._failed_req_ids
+            for req_id, req in self._fetching.items()
+        )
 
     def _fail_requests_for_session(
         self,
@@ -1230,6 +1252,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 del self._kv_to_session[kid]
             close_result = session.close()
             for job_id in close_result.failed_jobs:
+                self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
             for job_id in close_result.failed_stores:
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
@@ -1279,6 +1302,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         for session in self._sessions.values():
             result = session.poll()
             for lr in result.loads:
+                owner_req_id = self._load_job_to_req_id.pop(lr.job_id, None)
                 self._finished_jobs.append(
                     JobResult(
                         job_id=lr.job_id,
@@ -1287,9 +1311,13 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     )
                 )
                 if not lr.success and not lr.request_finished:
-                    self._fail_requests_for_session(
-                        session, kv_request_id=lr.kv_request_id
-                    )
+                    if owner_req_id is not None:
+                        if owner_req_id in self._fetching:
+                            self._failed_req_ids.add(owner_req_id)
+                    else:
+                        self._fail_requests_for_session(
+                            session, kv_request_id=lr.kv_request_id
+                        )
             for sr in result.stores:
                 self._finished_jobs.append(
                     JobResult(job_id=sr.job_id, success=sr.success)
@@ -1361,6 +1389,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._sessions.clear()
         self._kv_to_session.clear()
         self._fetching.clear()
+        self._load_job_to_req_id.clear()
         self._failed_req_ids.clear()
         # Surface buffered store jobs as failed so the engine doesn't
         # leak them; the manager is going away after this call.
