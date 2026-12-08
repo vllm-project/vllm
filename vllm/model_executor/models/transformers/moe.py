@@ -205,40 +205,36 @@ def _fusable_shared_expert(
     return gate.weight.shape[0] == intermediate_size * num_shared_experts
 
 
-def moe_hidden_size(experts: nn.Module, is_transposed: bool, default: int) -> int:
-    """Hidden size of Transformers `experts`, read from their stacked `down_proj`
-    in the layout the loader uses, or from a naive expert's: latent MoEs (e.g.
-    Nemotron-H) run their experts narrower than the model. `default` for experts
-    without one."""
-    if isinstance(experts, nn.ModuleList):
-        down_proj = getattr_iter(experts[0], ("down_proj", "w2"), None)
-        return getattr(down_proj, "out_features", default)
-    if (down_proj := getattr(experts, "down_proj", None)) is None:
-        return default
-    return down_proj.shape[2 if is_transposed else 1]
-
-
 def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str, Any]:
-    """`FusedMoE` kwargs read from Transformers `experts`: the activation of their
-    `act_fn`, on the gate if they have one (plus the checkpoint names of a lone
-    `up_proj` if not), or a softcapped SwiGLU. The clamp and SwiGLU-OAI
-    parameters of an overridden `_apply_gate` are read as Transformers' own
-    `FP8Experts._apply_gate` reads them."""
+    """`FusedMoE` kwargs read from Transformers `experts`: the width of their
+    `down_proj` (latent MoEs, e.g. Nemotron-H, run their experts narrower than
+    the model), and the activation of their `act_fn`, on the gate if they have
+    one (plus the checkpoint names of a lone `up_proj` if not), or a softcapped
+    SwiGLU. The clamp and SwiGLU-OAI parameters of an overridden `_apply_gate`
+    are read as Transformers' own `FP8Experts._apply_gate` reads them."""
     from transformers.integrations.moe import _default_apply_gate
 
-    if not getattr(experts, "is_concatenated", True):
-        return dict(activation="swigluoai")  # gpt-oss interleaves gate and up
+    hidden_size = config.hidden_size
     if isinstance(experts, nn.ModuleList):
         # Naive experts: the activation of a GLU, else SiLU
         expert, has_gate = experts[0], True
         glu = get_fuser(expert, GLUFuser)
         act_fn = expert.get_submodule(glu.act_name) if glu else F.silu
+        down_proj = getattr_iter(expert, ("down_proj", "w2"), None)
+        hidden_size = getattr(down_proj, "out_features", hidden_size)
     else:
         expert, has_gate = experts, getattr(experts, "has_gate", True)
         act_fn = getattr(experts, "act_fn", F.silu)
+        # In the layout the loader uses
+        if (down_proj := getattr(experts, "down_proj", None)) is not None:
+            is_transposed = getattr(experts, "is_transposed", False)
+            hidden_size = down_proj.shape[2 if is_transposed else 1]
+    kwargs: dict[str, Any] = dict(hidden_size=hidden_size)
+    if not getattr(experts, "is_concatenated", True):
+        return kwargs | dict(activation="swigluoai")  # gpt-oss interleaves gate and up
     if (betas := get_situ_betas(act_fn)) is not None:
         beta, linear_beta = betas
-        return dict(
+        return kwargs | dict(
             activation="situ",
             activation_situ_beta=beta,
             activation_situ_linear_beta=linear_beta,
@@ -253,7 +249,7 @@ def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str
             experts, ("swiglu_alpha", "alpha"), getattr(config, "swiglu_alpha", None)
         )
         if alpha is not None:
-            return dict(
+            return kwargs | dict(
                 activation="swigluoai_uninterleave",
                 swiglu_limit=limit,
                 swiglu_alpha=alpha,
@@ -274,17 +270,19 @@ def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str
             f"{type(expert).__name__} runs {name!r}, which `FusedMoE` doesn't have"
         ) from e
     if not has_gate:
-        return dict(
+        return kwargs | dict(
             activation=activation.without_mul().value,
             ckpt_names=("up_proj", "down_proj", None),
         )
     if limit is None:
-        return dict(activation=activation.value)
+        return kwargs | dict(activation=activation.value)
     if activation is not MoEActivation.SILU:
         raise ValueError(
             f"{type(expert).__name__} clips {name!r}, but `FusedMoE` only clips SiLU"
         )
-    return dict(activation="swiglustep" if after_act else "silu", swiglu_limit=limit)
+    return kwargs | dict(
+        activation="swiglustep" if after_act else "silu", swiglu_limit=limit
+    )
 
 
 class TransformersRoutedExperts(RoutedExperts):
@@ -533,9 +531,6 @@ class MoEMixin(MixtureOfExperts, Base):
                     kwargs: dict[str, Any] = dict(
                         num_experts=num_experts,
                         top_k=layer_top_k,
-                        hidden_size=moe_hidden_size(
-                            experts, is_transposed, text_config.hidden_size
-                        ),
                         intermediate_size=maybe_per_layer(intermediate_size, layer_idx),
                         renormalize=layer_renormalize,
                         quant_config=self.quant_config,

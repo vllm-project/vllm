@@ -61,7 +61,6 @@ from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_I
 from vllm.model_executor.models.transformers.moe import (
     TransformersRoutedExperts,
     experts_moe_kwargs,
-    moe_hidden_size,
 )
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
@@ -1042,43 +1041,22 @@ def test_attention_scale_rejects_unresolvable_expression():
         fuser.scale(Attention())
 
 
-MOE_HIDDEN_SIZES = [
-    # Transposed weights
-    ("aria_text", {}, 64),
-    # Non-gated experts in a latent space
-    ("nemotron_h", {"layers_block_type": ["moe"], "moe_latent_size": 32}, 32),
-]
-
-
-@pytest.mark.parametrize(
-    ("model_type", "overrides", "expected"),
-    MOE_HIDDEN_SIZES,
-    ids=[model_type for model_type, *_ in MOE_HIDDEN_SIZES],
-)
-def test_moe_hidden_size_is_the_experts_own(model_type, overrides, expected):
-    """The experts' width is read from their weights, in either layout."""
-    model = build_model(model_type, **overrides)
-    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
-    is_transposed = getattr(experts, "is_transposed", False)
-    hidden_size = model.config.get_text_config().hidden_size
-    assert moe_hidden_size(experts, is_transposed, hidden_size) == expected
-
-
-def test_moe_hidden_size_of_naive_experts():
-    """`nn.ModuleList` experts are as wide as their `down_proj`."""
-    assert moe_hidden_size(nn.ModuleList([GLUMLP(hidden=16)]), False, 64) == 16
-
-
-MOE_ACTIVATIONS = [
+MOE_KWARGS = [
     ("qwen3_moe", {}, {"activation": "silu"}),
     pytest.param(
         "qwen3_moe", {"hidden_act": "swish"}, {"activation": "silu"}, id="swish"
     ),
-    # Non-gated, so the stacked `up_proj` is the whole of `w13`
+    # Transposed weights
+    ("aria_text", {}, {"activation": "silu"}),
+    # Non-gated, so the stacked `up_proj` is the whole of `w13`; in a latent space
     (
         "nemotron_h",
-        {"layers_block_type": ["full_attention", "moe"]},
-        {"activation": "relu2_no_mul", "ckpt_names": ("up_proj", "down_proj", None)},
+        {"layers_block_type": ["full_attention", "moe"], "moe_latent_size": 32},
+        {
+            "hidden_size": 32,
+            "activation": "relu2_no_mul",
+            "ckpt_names": ("up_proj", "down_proj", None),
+        },
     ),
     # Interleaves gate and up
     ("gpt_oss", {}, {"activation": "swigluoai"}),
@@ -1136,15 +1114,17 @@ MOE_ACTIVATIONS = [
 
 @pytest.mark.parametrize(
     ("model_type", "overrides", "expected"),
-    MOE_ACTIVATIONS,
-    ids=[getattr(case, "values", case)[0] for case in MOE_ACTIVATIONS],
+    MOE_KWARGS,
+    ids=[getattr(case, "values", case)[0] for case in MOE_KWARGS],
 )
-def test_moe_activation_is_the_experts_own(model_type, overrides, expected):
-    """The `FusedMoE` activation kwargs are those of each experts family's gate."""
+def test_moe_kwargs_are_the_experts_own(model_type, overrides, expected):
+    """The `FusedMoE` kwargs are those of each experts family: its gate's
+    activation, and its width (the model's, unless a case says otherwise)."""
     model = build_model(model_type, **overrides)
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
-    kwargs = experts_moe_kwargs(experts, model.config.get_text_config())
-    assert kwargs == expected
+    config = model.config.get_text_config()
+    kwargs = experts_moe_kwargs(experts, config)
+    assert kwargs == {"hidden_size": config.hidden_size} | expected
 
 
 def test_moe_layer_runs_the_experts_activation(tmp_path, tp_init):
@@ -1208,14 +1188,16 @@ def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
     ]
 
 
-def test_moe_activation_of_naive_experts():
-    """`nn.ModuleList` experts run the activation of their GLU."""
-    expert = GLUMLP()
+def test_moe_kwargs_of_naive_experts():
+    """`nn.ModuleList` experts run the activation of their GLU, as wide as its
+    `down_proj`."""
+    config = PreTrainedConfig(hidden_size=64)
+    expert = GLUMLP(hidden=16)
     expert.act_fn = nn.GELU(approximate="tanh")
-    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
-    assert kwargs == {"activation": "gelu_tanh"}
+    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), config)
+    assert kwargs == {"hidden_size": 16, "activation": "gelu_tanh"}
     expert = SoftcappedGLUMLP()
-    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
+    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), config)
     assert kwargs["activation"] == "situ"
 
 
