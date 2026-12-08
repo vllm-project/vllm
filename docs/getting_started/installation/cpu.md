@@ -81,7 +81,7 @@ For example, the nightly build index is: `https://wheels.vllm.ai/nightly/cpu/`.
 
 This method requires [pre-built wheels](#pre-built-wheels) for your platform.
 
-Please refer to the instructions for [Python-only build on GPU](./gpu.md#python-only-build), and replace the build commands with:
+Please refer to the instructions for [Python-only build on GPU](./gpu.md#build-wheel-from-source), and replace the build commands with:
 
 ```bash
 VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_VARIANT=cpu VLLM_TARGET_DEVICE=cpu uv pip install --editable .
