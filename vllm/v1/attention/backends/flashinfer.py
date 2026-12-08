@@ -2234,15 +2234,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     o_dtype = (
                         FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
                     )
-                    # Outside SM90 (fa3), FlashInfer's own prefill is fa2, which
-                    # takes no FP8 query: forward casts it back to the model dtype.
-                    q_data_type = self.q_data_type_prefill
-                    if (
-                        q_data_type == FP8_DTYPE
-                        and self.cache_dtype.startswith("fp8")
-                        and not current_platform.is_device_capability(90)
-                    ):
-                        q_data_type = self.model_config.dtype
                     prefill_wrapper.plan(
                         qo_indptr=qo_indptr_prefill_cpu,
                         paged_kv_indptr=paged_kv_indptr_prefill_cpu,
@@ -2257,7 +2248,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         sm_scale=self.sm_scale,
                         window_left=self.window_left,
                         logits_soft_cap=self.logits_soft_cap,
-                        q_data_type=q_data_type,
+                        q_data_type=self.q_data_type_prefill,
                         kv_data_type=self.kv_cache_dtype,
                         o_data_type=o_dtype,
                         fixed_split_size=self.prefill_fixed_split_size,
@@ -2939,16 +2930,10 @@ class FlashInferImpl(AttentionImpl):
                             out=out_prefill,
                         )
                     else:
-                        # An FP8 query goes back to the planned model dtype
-                        # losslessly, with its scale (see build).
-                        q_scale = self.get_q_scale(layer, prefill_query.dtype)
-                        q_dtype = prefill_wrapper._cached_q_data_type
-                        if prefill_query.dtype != q_dtype:
-                            prefill_query = prefill_query.to(q_dtype)
                         prefill_wrapper.run(
                             prefill_query,
                             kv_cache_for_fi,
-                            q_scale=q_scale,
+                            q_scale=self.get_q_scale(layer, prefill_query.dtype),
                             k_scale=layer._k_scale_float,
                             v_scale=layer._v_scale_float,
                             out=out_prefill,
