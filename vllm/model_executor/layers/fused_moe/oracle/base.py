@@ -372,13 +372,18 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         kept: list[BackendT] = []
         for backend in backends:
             executed_activation_key = self.backend_activation_key(backend)
-            # The backend runs the activation the layer asks for.
-            if (
-                activation_key == executed_activation_key
-                or activation_key is not None
-                and executed_activation_key is None
-            ):
+            # The backend runs the activation the layer asks for
+            runs_requested = activation_key == executed_activation_key
+
+            # The backend falls back to unquantized activations for a layer asking
+            # for a quantization, which `check_activation_fallback` warns about or
+            # forbids under `VLLM_STRICT_QUANT_SCHEME`.
+            fallback_to_unquantized = (
+                activation_key is not None and executed_activation_key is None
+            )
+            if runs_requested or fallback_to_unquantized:
                 kept.append(backend)
+
         return kept
 
     def check_activation_fallback(
