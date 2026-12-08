@@ -251,7 +251,7 @@ def test_log_balancedness_from_physical_load(monkeypatch):
     state.expert_load_window_step = state.expert_rearrangement_step = 0
     state.is_async, state.should_record_tensor = False, None
     state._pending_balancedness = deque()
-    state._allreduce_list = lambda tensors: tensors
+    monkeypatch.setattr(state, "_allreduce_list", lambda tensors: tensors)
     # Rank 0 holds [e0, e1], rank 1 holds [e2, e0], all of e0 goes to rank 0.
     model_state = _make_model_state(
         phy2log=torch.tensor([[0, 1, 2, 0]]),
@@ -291,7 +291,7 @@ def test_window_keeps_logical_load_after_map_change(monkeypatch, log_balancednes
     state.expert_load_window_size = state.expert_rearrangement_step_interval = 2
     state.expert_load_window_step = state.expert_rearrangement_step = 0
     state.is_async, state.should_record_tensor = False, None
-    state._allreduce_list = lambda tensors: tensors
+    monkeypatch.setattr(state, "_allreduce_list", lambda tensors: tensors)
     state.policy = MagicMock()
     state.policy.rebalance_experts.side_effect = lambda stats, old_map: old_map
     model_state = _make_model_state(
