@@ -83,6 +83,8 @@ class ErgoMLP(nn.Module):
             config.first_dense_intermediate_size,
             config.hidden_size,
             bias=False,
+            # The block boundary reduces it.
+            reduce_results=False,
             quant_config=quant_config,
             prefix=f"{prefix}.down",
         )
@@ -176,6 +178,15 @@ class ErgoMoE(nn.Module):
                     "parallelism; enable expert parallelism instead."
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
+        # Otherwise the block boundary reduces both outputs, unless the experts
+        # gather or combine theirs themselves.
+        self.partial_outputs = not (
+            self.tp_experts
+            or self.is_sequence_parallel
+            or moe_parallel.use_all2all_kernels
+        )
+        if self.partial_outputs:
+            routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
@@ -223,7 +234,7 @@ class ErgoMoE(nn.Module):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts,
+            reduce_results=not (self.tp_experts or self.partial_outputs),
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )

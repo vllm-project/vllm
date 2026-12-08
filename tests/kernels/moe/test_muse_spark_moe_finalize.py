@@ -182,3 +182,93 @@ def test_triton_finalize_masks_remote_experts(
     ).to(output.dtype)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
     assert torch.isfinite(output).all()
+
+
+@torch.inference_mode()
+def test_triton_finalize_per_expert_weight_skips_padding_routes():
+    """Padding rows carry `topk_ids == -1`; without an expert map (TP-sharded
+    experts) they must not index the per-expert norm weight."""
+    torch.manual_seed(0)
+    tokens, topk, hidden, num_experts = 6, 8, 4096, 16
+    routed = torch.randn(tokens, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(tokens, topk, device="cuda")
+    ids = torch.randint(
+        0, num_experts, (tokens, topk), device="cuda", dtype=torch.int32
+    )
+    ids[2] = -1
+    norm_weight = torch.rand(num_experts, hidden, device="cuda")
+    output = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    fused_post_expert_finalize(
+        routed,
+        norm_weight,
+        weights,
+        1e-12,
+        0.0,
+        False,
+        output,
+        topk_ids=ids,
+        round_routes=True,
+    )
+    real = torch.tensor([0, 1, 3, 4, 5], device="cuda")
+    expected = torch.empty(real.numel(), hidden, device="cuda", dtype=torch.bfloat16)
+    fused_post_expert_finalize(
+        routed[real],
+        norm_weight,
+        weights[real],
+        1e-12,
+        0.0,
+        False,
+        expected,
+        topk_ids=ids[real],
+        round_routes=True,
+    )
+    assert torch.equal(output[real], expected)
+    assert not output[2].any()
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("tokens", [1, 7, 64])
+@pytest.mark.parametrize("layout", ["dense", "expert_map", "permuted"])
+@pytest.mark.parametrize("weight_mode", [None, "first", "last", "per_expert"])
+@pytest.mark.parametrize("round_routes", [False, True])
+def test_triton_finalize_split_matches_single_pass(
+    monkeypatch, tokens, layout, weight_mode, round_routes
+):
+    """Small batches precompute the route rstds and split the sum by columns;
+    the result must be bit-identical to the one-program-per-token pass."""
+    import vllm.model_executor.layers.fused_moe.post_expert_norm as pen
+
+    torch.manual_seed(0)
+    topk, hidden, num_experts = 8, 8192, 16
+    routed = torch.randn(tokens, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(tokens, topk, device="cuda")
+    ids = torch.randint(-1, num_experts, (tokens, topk), device="cuda").int()
+    expert_map = torch.arange(num_experts, device="cuda").int().roll(3)
+    expert_map[1::2] = -1
+    kwargs = {"topk_ids": ids}
+    rows = routed
+    if layout == "expert_map":
+        kwargs["expert_map"] = expert_map
+    elif layout == "permuted":
+        idx = torch.randperm(tokens * topk, device="cuda").int().view(tokens, topk)
+        idx = idx.masked_fill(ids < 0, -1)
+        rows = routed.view(tokens * topk, hidden)
+        kwargs["permuted_idx"] = idx
+    weight = {
+        None: None,
+        "first": torch.rand(hidden, device="cuda"),
+        "last": torch.rand(hidden, device="cuda"),
+        "per_expert": torch.rand(num_experts, hidden, device="cuda"),
+    }[weight_mode]
+
+    def run():
+        out = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        fused_post_expert_finalize(
+            rows, weight, weights, 1e-6, 0.5, weight_mode == "first", out,
+            round_routes=round_routes, **kwargs,
+        )  # fmt: skip
+        return out
+
+    split = run()
+    monkeypatch.setattr(pen, "_SPLIT_MAX_TOKENS", 0)
+    assert torch.equal(split, run())

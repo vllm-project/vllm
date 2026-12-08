@@ -6,6 +6,11 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+# Batches up to this size compute the route rstds in a separate pass so the
+# weighted sum can be split across `_SPLIT_BLOCK_H`-wide column tiles.
+_SPLIT_MAX_TOKENS = 128
+_SPLIT_BLOCK_H = 1024
+
 
 @triton.jit
 def _post_expert_finalize_kernel(
@@ -70,6 +75,89 @@ def _post_expert_finalize_kernel(
 
 
 @triton.jit
+def _load_route(
+    x_ptr,
+    w_ptr,
+    expert_ids_ptr,
+    expert_map_ptr,
+    idx_ptr,
+    t,
+    k,
+    offs,
+    mask,
+    gain_center,
+    stride_ids,
+    stride_idx,
+    stride_xt,
+    stride_xk,
+    stride_w,
+    HAS_EXPERT_MAP: tl.constexpr,
+    PERMUTED: tl.constexpr,
+    PER_EXPERT_WEIGHT: tl.constexpr,
+):
+    """Route (t, k) in fp32, zero unless local, and its per-expert weight."""
+    local = tl.full((), True, tl.int1)
+    if HAS_EXPERT_MAP or PER_EXPERT_WEIGHT:
+        slot = tl.load(expert_ids_ptr + t * stride_ids + k)
+        if HAS_EXPERT_MAP:
+            slot = tl.load(expert_map_ptr + slot, mask=slot >= 0, other=-1)
+        local = slot >= 0
+    if PERMUTED:
+        row = tl.load(idx_ptr + t * stride_idx + k)
+        local = local & (row >= 0)
+        x_k = x_ptr + row.to(tl.int64) * stride_xt
+    else:
+        x_k = x_ptr + t * stride_xt + k * stride_xk
+    x = tl.load(x_k + offs, mask=mask & local, other=0.0).to(tl.float32)
+    w = x
+    if PER_EXPERT_WEIGHT:
+        w_k = w_ptr + slot.to(tl.int64) * stride_w + offs
+        w = tl.load(w_k, mask=mask & local, other=0.0).to(tl.float32) + gain_center
+    return x, w
+
+
+@triton.jit
+def _post_expert_rstd_kernel(
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    expert_ids_ptr,
+    expert_map_ptr,
+    HAS_EXPERT_MAP: tl.constexpr,
+    stride_ids,
+    idx_ptr,
+    PERMUTED: tl.constexpr,
+    stride_idx,
+    K,
+    H,
+    eps,
+    gain_center,
+    stride_xt,
+    stride_xk,
+    BLOCK_H: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    WEIGHT_FIRST: tl.constexpr,
+    stride_w,
+    PER_EXPERT_WEIGHT: tl.constexpr,
+):
+    t = tl.program_id(0)
+    k = tl.program_id(1)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    x, w = _load_route(
+        x_ptr, w_ptr, expert_ids_ptr, expert_map_ptr, idx_ptr, t, k, offs, mask,
+        gain_center, stride_ids, stride_idx, stride_xt, stride_xk, stride_w,
+        HAS_EXPERT_MAP, PERMUTED, PER_EXPERT_WEIGHT,
+    )  # fmt: skip
+    if HAS_WEIGHT and WEIGHT_FIRST:
+        if not PER_EXPERT_WEIGHT:
+            w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            w = w + gain_center
+        x = x * w
+    tl.store(rstd_ptr + t * K + k, tl.rsqrt(tl.sum(x * x, axis=0) / H + eps))
+
+
+@triton.jit
 def _post_expert_finalize_loop_kernel(
     x_ptr,
     w_ptr,
@@ -90,41 +178,37 @@ def _post_expert_finalize_loop_kernel(
     stride_xk,
     stride_twt,
     stride_out,
+    rstd_ptr,
     BLOCK_H: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
     stride_w,
     PER_EXPERT_WEIGHT: tl.constexpr,
     ROUND_ROUTES: tl.constexpr,
+    HAS_RSTD: tl.constexpr,
 ):
+    """Column tile `program_id(1)` of token `t`; without `HAS_RSTD` (rstd
+    precomputed per route) the tile must span the whole row."""
     t = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_H)
+    offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = offs < H
     if HAS_WEIGHT and not PER_EXPERT_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + gain_center
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
-    x_row = x_ptr + t * stride_xt
     for k in range(K):
-        local = tl.full((), True, tl.int1)
-        if HAS_EXPERT_MAP or PER_EXPERT_WEIGHT:
-            slot = tl.load(expert_ids_ptr + t * stride_ids + k)
-            if HAS_EXPERT_MAP:
-                slot = tl.load(expert_map_ptr + slot, mask=slot >= 0, other=-1)
-                local = slot >= 0
-        if PERMUTED:
-            row = tl.load(idx_ptr + t * stride_idx + k)
-            local = local & (row >= 0)
-            x_k = x_ptr + row.to(tl.int64) * stride_xt
-        else:
-            x_k = x_row + k * stride_xk
-        x = tl.load(x_k + offs, mask=mask & local, other=0.0).to(tl.float32)
+        x, w_k = _load_route(
+            x_ptr, w_ptr, expert_ids_ptr, expert_map_ptr, idx_ptr, t, k, offs,
+            mask, gain_center, stride_ids, stride_idx, stride_xt, stride_xk,
+            stride_w, HAS_EXPERT_MAP, PERMUTED, PER_EXPERT_WEIGHT,
+        )  # fmt: skip
         if PER_EXPERT_WEIGHT:
-            w_k = w_ptr + slot.to(tl.int64) * stride_w + offs
-            w = tl.load(w_k, mask=mask & local, other=0.0).to(tl.float32) + gain_center
+            w = w_k
         if HAS_WEIGHT and WEIGHT_FIRST:
             x = x * w
-        var = tl.sum(x * x, axis=0) / H
-        y = x * tl.rsqrt(var + eps)
+        if HAS_RSTD:
+            y = x * tl.load(rstd_ptr + t * K + k)
+        else:
+            y = x * tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
         if HAS_WEIGHT and not WEIGHT_FIRST:
             y = y * w
         if ROUND_ROUTES:
@@ -178,22 +262,8 @@ def fused_post_expert_finalize(
     assert block_h <= 16384, "row too wide for the single-tile finalize"
     block_k = triton.next_power_of_2(K)
     tiled = not (per_expert_weight or round_routes) and block_k * block_h <= 65536
-    if tiled:
-        kernel = _post_expert_finalize_kernel
-        kernel_kwargs = {"BLOCK_K": block_k}
-    else:
-        assert weight is None or weight.stride(-1) == 1
-        kernel = _post_expert_finalize_loop_kernel
-        kernel_kwargs = {
-            "stride_w": 0 if weight is None else weight.stride(0),
-            "PER_EXPERT_WEIGHT": per_expert_weight,
-            "ROUND_ROUTES": round_routes,
-        }
-    kernel[(T,)](
-        routed,
-        weight if weight is not None else routed,
-        topk_weights,
-        out,
+    w = weight if weight is not None else routed
+    common = (
         topk_ids if topk_ids is not None else topk_weights,
         expert_map if expert_map is not None else topk_weights,
         expert_map is not None,
@@ -207,12 +277,59 @@ def fused_post_expert_finalize(
         gain_center,
         stride_xt,
         stride_xk,
+    )
+    weight_kwargs: dict[str, bool | int] = {
+        "HAS_WEIGHT": weight is not None,
+        "WEIGHT_FIRST": weight_first,
+    }
+    if tiled:
+        _post_expert_finalize_kernel[(T,)](
+            routed,
+            w,
+            topk_weights,
+            out,
+            *common,
+            topk_weights.stride(0),
+            out.stride(0),
+            BLOCK_K=block_k,
+            BLOCK_H=block_h,
+            num_warps=8 if block_k * block_h >= 4096 else 4,
+            **weight_kwargs,
+        )
+        return out
+    assert weight is None or weight.stride(-1) == 1
+    weight_kwargs |= {
+        "stride_w": 0 if weight is None else weight.stride(0),
+        "PER_EXPERT_WEIGHT": per_expert_weight,
+    }
+    # One program per token leaves most SMs idle on small batches: compute each
+    # route's rstd first, then split the weighted sum across column tiles.
+    split = T <= _SPLIT_MAX_TOKENS and block_h > _SPLIT_BLOCK_H
+    rstd = routed.new_empty((T, K), dtype=torch.float32) if split else out
+    if split:
+        _post_expert_rstd_kernel[(T, K)](
+            routed,
+            w,
+            rstd,
+            *common,
+            BLOCK_H=block_h,
+            num_warps=8 if block_h >= 4096 else 4,
+            **weight_kwargs,
+        )
+    tile_h = _SPLIT_BLOCK_H if split else block_h
+    _post_expert_finalize_loop_kernel[(T, triton.cdiv(H, tile_h))](
+        routed,
+        w,
+        topk_weights,
+        out,
+        *common,
         topk_weights.stride(0),
         out.stride(0),
-        BLOCK_H=block_h,
-        HAS_WEIGHT=weight is not None,
-        WEIGHT_FIRST=weight_first,
-        num_warps=8 if (block_k * block_h if tiled else block_h) >= 4096 else 4,
-        **kernel_kwargs,
+        rstd,
+        BLOCK_H=tile_h,
+        ROUND_ROUTES=round_routes,
+        HAS_RSTD=split,
+        num_warps=8 if tile_h >= 4096 else 4,
+        **weight_kwargs,
     )
     return out

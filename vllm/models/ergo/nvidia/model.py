@@ -6,12 +6,14 @@ The residual stream stays in fp32 and is rounded to the model dtype only at
 projection inputs. Module names follow the checkpoint.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import partial
 
 import torch
 from torch import nn
 
 from vllm.config import VllmConfig
+from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -30,6 +32,7 @@ from ..configs import ErgoConfig
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.allreduce_norm import ErgoAllReduceWorkspace, allreduce_residual_norm
 from .ops.norm import residual_norm
 
 
@@ -39,8 +42,13 @@ class ErgoDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         layer_id: int,
         prefix: str,
+        allreduce_workspace: ErgoAllReduceWorkspace | None,
     ) -> None:
         super().__init__()
+        # Reduces a partial (TP-sharded) branch at the boundary.
+        self.reduce_boundary = partial(
+            allreduce_residual_norm, workspace=allreduce_workspace
+        )
         config: ErgoConfig = vllm_config.model_config.hf_config
         hidden_size = config.hidden_size
         eps = config.rms_norm_eps
@@ -84,7 +92,7 @@ class ErgoDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head)."""
-        residual, ffn_input = residual_norm(
+        residual, ffn_input = self.reduce_boundary(
             self.attention(positions, attention_input),
             residual,
             self.post_attention_norm.weight,
@@ -94,12 +102,16 @@ class ErgoDecoderLayer(nn.Module):
             self.post_attention_norm.variance_epsilon,
         )
         shared = shared_scale = None
+        boundary: Callable[..., tuple[torch.Tensor, torch.Tensor]]
+        boundary = self.reduce_boundary
         if isinstance(self.feed_forward, ErgoMoE):
             ffn_output, shared = self.feed_forward(ffn_input)
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
+            if not self.feed_forward.partial_outputs:
+                boundary = residual_norm
         else:
             ffn_output = self.feed_forward(ffn_input)
-        return residual_norm(
+        return boundary(
             ffn_output,
             residual,
             self.post_ffn_norm.weight,
@@ -126,11 +138,15 @@ class ErgoModel(nn.Module, EagleModelMixin):
             params_dtype=torch.float32,
             prefix=f"{prefix}.embed_tokens",
         )
+        self.allreduce_workspace = ErgoAllReduceWorkspace.create(
+            get_tp_group().cpu_group, config.hidden_size
+        )
         self.layers = nn.ModuleList(
             ErgoDecoderLayer(
                 vllm_config,
                 layer_id,
                 prefix=f"{prefix}.layers.{layer_id}",
+                allreduce_workspace=self.allreduce_workspace,
             )
             for layer_id in range(config.num_hidden_layers)
         )

@@ -503,6 +503,32 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=8, static_k=8192),
         8: SkinnyGemmConfig(8, 128, 2, k_unroll=1, vector_width=8, static_k=8192),
     },
+    # Ergo attention and shared-expert input projections (B300 only).
+    # TP8 shared_up.
+    (1024, 8192): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=2, static_k=8192),
+        4: SkinnyGemmConfig(4, 256, 4, vector_width=4, static_k=8192),
+        8: SkinnyGemmConfig(8, 128, 4, k_unroll=4, static_k=8192),
+    },
+    # TP8 qkv.
+    (1280, 8192): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=4, static_k=8192),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=2, vector_width=4, static_k=8192),
+        8: SkinnyGemmConfig(8, 128, 4, k_unroll=4, static_k=8192),
+    },
+    # TP4 shared_up.
+    (2048, 8192): {
+        1: SkinnyGemmConfig(1, 256, 2, static_k=8192),
+        2: SkinnyGemmConfig(2, 256, 2, k_unroll=4, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 4, vector_width=4, static_k=8192),
+    },
+    # TP4 qkv.
+    (2560, 8192): {
+        1: SkinnyGemmConfig(1, 256, 2, static_k=8192),
+        2: SkinnyGemmConfig(2, 256, 2, vector_width=4, static_k=8192),
+    },
 }
 
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[

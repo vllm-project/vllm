@@ -518,6 +518,21 @@ void beam_allreduce(torch::stable::Tensor const& input,
                     int64_t world, int64_t rank);
 #endif
 
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+void ergo_allreduce_norm(torch::stable::Tensor const& branch,
+                         std::optional<torch::stable::Tensor> shared,
+                         std::optional<torch::stable::Tensor> shared_scale,
+                         torch::stable::Tensor const& post_weight,
+                         torch::stable::Tensor const& branch_coef,
+                         torch::stable::Tensor const& residual_coef,
+                         torch::stable::Tensor const& residual,
+                         torch::stable::Tensor const& next_weight, double eps,
+                         torch::stable::Tensor& residual_out,
+                         torch::stable::Tensor& next_input, int64_t buffer_ptrs,
+                         torch::stable::Tensor& flags, int64_t multicast_ptr,
+                         int64_t world, int64_t rank);
+#endif
+
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
 void inkling2_allreduce_conv_mix(
     std::optional<torch::stable::Tensor> x,

@@ -47,6 +47,8 @@ class ErgoAttention(nn.Module):
             config.num_attention_heads * config.head_dim,
             config.hidden_size,
             bias=False,
+            # The block boundary reduces it.
+            reduce_results=False,
             quant_config=quant_config,
             prefix=f"{prefix}.wo",
         )
