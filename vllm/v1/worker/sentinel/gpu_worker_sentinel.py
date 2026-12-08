@@ -19,6 +19,7 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
+from vllm.distributed.eplb.eplb_communicator import NixlEplbCommunicator
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
@@ -212,6 +213,16 @@ class WorkerSentinel:
         # group reinit; placement is fixed by the redistribution below.
         model_runner.eep_eplb_suppressed = True
         self.retry(ft_request)
+        eplb_state = model_runner.eplb_state
+        async_worker = eplb_state.async_worker
+        eplb_state.stop_async_loop()
+        if async_worker is not None and async_worker.is_alive():
+            raise RuntimeError(
+                "[FT] Cannot disconnect EPLB peers with transfers running"
+            )
+        for ms in eplb_state.model_states.values():
+            if isinstance(ms.communicator, NixlEplbCommunicator):
+                ms.communicator.disconnect_ranks(sorted(dead_ep_ranks))
         if self.worker.parallel_config.all2all_backend == "nixl_ep":
             newly_dead_ep_ranks = compute_dead_ep_ranks(
                 ft_request.params["newly_dead_dp_ranks"], tp_size, pcp_size
