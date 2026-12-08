@@ -507,6 +507,50 @@ def test_has_pending_push_work_tracks_inflight_load(monkeypatch):
     s.shutdown()
 
 
+def test_request_shutdown_drops_p2p_keep_alive(monkeypatch):
+    """With P2P enabled an idle scheduler keeps the engine stepping; once a
+    shutdown is requested it must let the engine quiesce."""
+    s = _make_scheduler(monkeypatch)
+    s._nixl_enabled = True
+    assert s.has_pending_push_work() is True
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is False
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_request_shutdown_keeps_inflight_work_pending(monkeypatch):
+    """A shutdown request drops only the keep-alive: an unconfirmed save still
+    holds the engine until the worker reports it."""
+    s = _make_scheduler(monkeypatch)
+    s._nixl_enabled = True
+    s.update_state_after_alloc(_Request([_Feature("h1", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    s.update_connector_output(_WorkerOutput(saves=["h1"]))
+    assert s.has_pending_push_work() is False
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_connector_forwards_request_shutdown(monkeypatch):
+    c = _make_events_connector(monkeypatch, num_blocks=4)
+    c.connector_scheduler._nixl_enabled = True
+    assert c.has_pending_push_work() is True
+
+    c.request_shutdown()
+    assert c.has_pending_push_work() is False
+
+    c.connector_scheduler._nixl_enabled = False
+    c.shutdown()
+
+
 # ── reset ───────────────────────────────────────────────────────────────────
 
 

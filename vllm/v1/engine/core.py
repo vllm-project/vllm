@@ -2028,6 +2028,8 @@ class EngineCoreProc(EngineCore):
                     )
 
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            if (ec_connector := self.scheduler.get_ec_connector()) is not None:
+                ec_connector.request_shutdown()
 
         # Exit when no work remaining
         if not self.has_work():

@@ -194,6 +194,10 @@ class ECCPUConnector(ECConnectorBase):
             return self.connector_scheduler.has_pending_push_work()
         return False
 
+    def request_shutdown(self) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.request_shutdown()
+
     def take_events(self) -> Iterable["ECCacheEvent"]:
         if self.connector_scheduler is not None:
             return self.connector_scheduler.take_events()
