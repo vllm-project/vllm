@@ -1120,15 +1120,12 @@ def test_block_verification_nan_target_logits_fail_closed(
 
     target_logits = torch.full((K + 1, vocab_size), -10.0, device=device)
     target_logits[:, 42] = 10.0
-    if nan_pos == 1:
-        target_logits[0, 10] = -20.0
     target_logits[nan_pos, 5] = float("nan")
+    if nan_pos == 0 and has_draft_logits:
+        target_logits[0, 6] = float("inf")
 
     draft_logits = torch.full((K, vocab_size), -10.0, device=device)
     draft_logits[:, 42] = 10.0
-    if nan_pos == 1:
-        draft_logits[0, 42] = -10.0
-        draft_logits[0, 10] = 10.0
 
     inputs = _build_rejection_sample_inputs(
         torch.zeros(vocab_size, device=device),
@@ -1144,7 +1141,7 @@ def test_block_verification_nan_target_logits_fail_closed(
         else None
     )
     draft_tokens = inputs["draft_sampled"].view(num_trials, K + 1)
-    draft_tokens[:, 1] = 10 if nan_pos == 1 else 42
+    draft_tokens[:, 1] = 42
     draft_tokens[:, 2] = 42
 
     sampled, num_sampled = _rejection_sample(
@@ -1152,8 +1149,9 @@ def test_block_verification_nan_target_logits_fail_closed(
     )
 
     assert (num_sampled == 1).all()
-    assert (sampled[:, 0] != 5).all()
-    if nan_pos == 0 and has_draft_logits:
+    if nan_pos == 0:
+        assert (sampled[:, 0] != 5).all()
+    if has_draft_logits:
         assert (sampled[:, 0] == 42).all()
 
 

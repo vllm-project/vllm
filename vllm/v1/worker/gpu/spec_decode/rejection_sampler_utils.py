@@ -525,7 +525,8 @@ def _compute_local_residual_mass_kernel(
     p = tl.exp(tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32))
     m_b = tl.exp(target_log_probs)
     m_s = tl.exp(draft_log_probs)
-    partial = tl.sum(tl.maximum(p * m_b - m_s, 0.0), axis=0)
+    residual = tl.maximum(p * m_b - m_s, 0.0, propagate_nan=tl.PropagateNan.ALL)
+    partial = tl.sum(tl.where(mask, residual, 0.0), axis=0)
     tl.store(
         local_residual_mass_ptr + logit_idx * local_residual_mass_stride + block_idx,
         partial,
@@ -855,12 +856,6 @@ def _resample_kernel(
     # [num_reqs, num_blocks]
     resampled_local_max_ptr,
     resampled_local_max_stride,
-    # [num_reqs, num_blocks]
-    target_fallback_local_argmax_ptr,
-    target_fallback_local_argmax_stride,
-    # [num_reqs, num_blocks]
-    target_fallback_local_max_ptr,
-    target_fallback_local_max_stride,
     # [num_logits, V]
     target_logits_ptr,
     target_logits_stride,
@@ -952,18 +947,6 @@ def _resample_kernel(
         )
         tl.store(
             resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
-            float("-inf"),
-        )
-        tl.store(
-            target_fallback_local_argmax_ptr
-            + req_idx * target_fallback_local_argmax_stride
-            + block_idx,
-            block_idx * BLOCK_SIZE,
-        )
-        tl.store(
-            target_fallback_local_max_ptr
-            + req_idx * target_fallback_local_max_stride
-            + block_idx,
             float("-inf"),
         )
         return
@@ -1102,24 +1085,23 @@ def _resample_kernel(
         resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
         value,
     )
-    finite_target = tl.where(
-        target_logits == target_logits,
-        target_logits,
-        float("-inf"),
-    )
-    fb_val, fb_idx = tl.max(finite_target, axis=0, return_indices=True)
-    tl.store(
-        target_fallback_local_argmax_ptr
-        + req_idx * target_fallback_local_argmax_stride
-        + block_idx,
-        block_idx * BLOCK_SIZE + fb_idx,
-    )
-    tl.store(
-        target_fallback_local_max_ptr
-        + req_idx * target_fallback_local_max_stride
-        + block_idx,
-        fb_val,
-    )
+
+
+@triton.jit
+def _finite_target_argmax(row_ptr, vocab_size, BLOCK_SIZE: tl.constexpr):
+    best_value = float("-inf")
+    best_token = 0
+    for start in range(0, vocab_size, BLOCK_SIZE):
+        tokens = start + tl.arange(0, BLOCK_SIZE)
+        logits = tl.load(
+            row_ptr + tokens, mask=tokens < vocab_size, other=-float("inf")
+        ).to(tl.float32)
+        logits = tl.where(tl.abs(logits) < float("inf"), logits, -float("inf"))
+        value, index = tl.max(logits, axis=0, return_indices=True)
+        if value > best_value:
+            best_value = value
+            best_token = start + index
+    return best_token
 
 
 @triton.jit
@@ -1135,12 +1117,9 @@ def _insert_resampled_kernel(
     # [num_reqs, num_blocks]
     resampled_local_max_ptr,
     resampled_local_max_stride,
-    # [num_reqs, num_blocks]
-    target_fallback_local_argmax_ptr,
-    target_fallback_local_argmax_stride,
-    # [num_reqs, num_blocks]
-    target_fallback_local_max_ptr,
-    target_fallback_local_max_stride,
+    target_logits_ptr,
+    target_logits_stride,
+    vocab_size,
     resample_num_blocks,
     # [num_reqs + 1]
     cu_num_logits_ptr,
@@ -1152,7 +1131,7 @@ def _insert_resampled_kernel(
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
-    start_idx = tl.load(cu_num_logits_ptr + req_idx)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     resample_token_idx = start_idx + num_sampled
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
@@ -1183,30 +1162,18 @@ def _insert_resampled_kernel(
         float("-inf"),
         resampled_local_max,
     )
-    if not (tl.max(resampled_local_max, axis=0) > float("-inf")):
-        # Fall back to finite target argmax when residual_logits is -inf
-        # everywhere (e.g., fp32 saturation or NaN target_lse) instead of
-        # emitting token 0.
-        fb_max = tl.load(
-            target_fallback_local_max_ptr
-            + req_idx * target_fallback_local_max_stride
-            + block,
-            mask=mask,
-            other=float("-inf"),
-        )
-        fb_max = tl.where(fb_max != fb_max, float("-inf"), fb_max)
-        fb_block_idx = tl.argmax(fb_max, axis=0)
-        resampled = tl.load(
-            target_fallback_local_argmax_ptr
-            + req_idx * target_fallback_local_argmax_stride
-            + fb_block_idx,
-        )
+    max_value, max_block_idx = tl.max(resampled_local_max, axis=0, return_indices=True)
+    if max_value == float("-inf"):
+        resampled = _finite_target_argmax(
+            target_logits_ptr + resample_token_idx * target_logits_stride,
+            vocab_size,
+            BLOCK_SIZE=1024,
+        ).to(tl.int64)
     else:
-        resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
         resampled = tl.load(
             resampled_local_argmax_ptr
             + req_idx * resampled_local_argmax_stride
-            + resampled_max_block_idx,
+            + max_block_idx,
         )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
@@ -1510,21 +1477,11 @@ def rejection_sample(
         resample_num_blocks,
         dtype=torch.float64 if use_fp64 else torch.float32,
     )
-    target_fallback_local_argmax = target_logits.new_empty(
-        num_reqs, resample_num_blocks, dtype=torch.int64
-    )
-    target_fallback_local_max = target_logits.new_empty(
-        num_reqs, resample_num_blocks, dtype=torch.float32
-    )
     _resample_kernel[(num_reqs, resample_num_blocks)](
         resampled_local_argmax,
         resampled_local_argmax.stride(0),
         resampled_local_max,
         resampled_local_max.stride(0),
-        target_fallback_local_argmax,
-        target_fallback_local_argmax.stride(0),
-        target_fallback_local_max,
-        target_fallback_local_max.stride(0),
         target_logits,
         target_logits.stride(0),
         target_rejected_logsumexp,
@@ -1569,10 +1526,9 @@ def rejection_sample(
         resampled_local_argmax.stride(0),
         resampled_local_max,
         resampled_local_max.stride(0),
-        target_fallback_local_argmax,
-        target_fallback_local_argmax.stride(0),
-        target_fallback_local_max,
-        target_fallback_local_max.stride(0),
+        target_logits,
+        target_logits.stride(0),
+        vocab_size,
         resample_num_blocks,
         cu_num_logits,
         expanded_idx_mapping,
