@@ -2834,6 +2834,50 @@ async fn completions_reject_missing_prompt() {
     engine_task.abort_and_join().await;
 }
 
+/// A non-`text` `response_format` together with `structured_outputs` names two
+/// constraints and is a 400 on chat and completions, also when both are of the
+/// same kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_and_completions_reject_response_format_with_structured_outputs() {
+    let response_format = json!({
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "schema": {"type": "integer"}},
+    });
+    let structured_outputs = json!({"json": {"type": "string"}});
+    let mut results = Vec::new();
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "prompt": "hi",
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+    ] {
+        // A fresh app per route: the mock engine answers one request, so an
+        // accepted pair would leave a second request on the same app hanging.
+        let (mut app, engine_task) = test_app().await;
+        let (status, json) = post_json(&mut app, route, body).await;
+        results.push(format!("{route} -> {status} {json}"));
+        engine_task.abort_and_join().await;
+    }
+    expect_test::expect![[r#"
+        /v1/chat/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}
+        /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
+}
+
 /// A request over a queue limit gets a retryable 503 before it reaches the
 /// engine, on both the text and the chat path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
