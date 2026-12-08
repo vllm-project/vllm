@@ -35,7 +35,7 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
 - **Write checkpoint tensors through the weight loader.** Begin hands the
   loaders tensors at fixed addresses, so rebinding `param.data` or creating
   parameters here breaks captured graphs and the next reload. Instead, call
-  the parameter's `weight_loader` (else `default_weight_loader`), register
+  the parameter's `weight_loader` (else `default_weight_loader`), and register
   every parameter in `__init__` or the quant method's `create_weights`.
   Where you must copy by hand, which skips the loader's sharding, padding
   and quantize-on-load logic, use `copy_weight_` rather than
@@ -43,13 +43,13 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
 - **Write each tensor as it arrives; combine them after loading.** An update
   may send a weight and its partner (its scale, `w1` and `w3`) in separate
   calls, in either order, so a loader that holds one until the other arrives
-  can wait forever. Instead, load each into its own parameter, or its slice
+  may never write it. Instead, load each into its own parameter, or its slice
   of a fused one, and compute what needs both in
   `process_weights_after_loading`, which runs once after the whole update.
   Don't count what arrived either: return the names you loaded and let
-  finish check completeness. (The online NVFP4 MoE loader holds `w1` until
-  `w3` because both are quantized with one global scale; it raises at finish
-  if a partner never came. See
+  finish check completeness. (The online NVFP4 MoE loader holds the first of
+  `w1`/`w3` until the other arrives, because both are quantized with one
+  global scale; it raises at finish if a partner never came. See
   [Direct Weight Reload](../../training/weight_updates/direct_reload.md#online-quantization).)
 - **Leave the incoming tensor untouched.** It may be the trainer's buffer,
   which the trainer reuses. Instead, write it into the parameter and modify
@@ -68,7 +68,8 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
 - **Accept partial calls.** An update may call `load_weights` once per chunk,
   so an "every weight arrived" check inside it fails on the first chunk.
   Instead, skip such checks while `weight_update_active()` is true and rely
-  on the names you return: finish checks them once the whole update is in.
+  on the names you return: a direct reload's finish checks them once the
+  whole update is in.
 - **Do post-load work in `process_weights_after_loading`, not
   `load_weights`.** Fusing, stacking or caching inside `load_weights` runs
   per chunk on partial weights, and not at all after a dummy-weight start.
