@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 from vllm.config.kernel import PASSTHROUGH_ALL2ALL_BACKEND, QWEN4_MEGA_MOE
 from vllm.config.parallel import _ep_spans_hosts, _is_gb200_gb300_or_vr200
 from vllm.logger import init_logger
@@ -148,6 +149,10 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
         reasons.append("elastic EP")
     if vllm_config.lora_config is not None:
         reasons.append("LoRA")
+    # bf16 atomics sum the expert partials, and the kernel variants follow the
+    # batch size.
+    if envs.VLLM_BATCH_INVARIANT:
+        reasons.append("VLLM_BATCH_INVARIANT=1")
     if capability is None:
         reasons.append("no CUDA device capability (needs SM100 or SM103)")
     elif (capability.major, capability.minor) not in SUPPORTED_CAPABILITIES:

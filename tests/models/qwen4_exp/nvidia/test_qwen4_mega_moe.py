@@ -366,13 +366,18 @@ def _quantization(quantization_config: dict) -> dict:
             ("all2all backend", "micro-batching", "elastic EP"),
         ),
         ({"capability": DeviceCapability(9, 0)}, ("device capability 9.0",)),
+        ({"batch_invariant": True}, ("VLLM_BATCH_INVARIANT=1",)),
     ],
 )
-def test_deployment_requirements(qwen4_checkpoint, other_model_config, change, reasons):
+def test_deployment_requirements(
+    qwen4_checkpoint, other_model_config, change, reasons, monkeypatch
+):
     """`auto` picks the megakernel exactly where no requirement is unmet, and
     an explicit qwen4_mega_moe fails naming every unmet one. Each row changes
     the NVFP4 Qwen4Exp on DEP4 on one SM100 host."""
     change = dict(change)
+    if change.pop("batch_invariant", False):
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     if change.pop("other_model", False):
         model_config = other_model_config
     else:
