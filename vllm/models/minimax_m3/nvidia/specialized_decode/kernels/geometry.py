@@ -42,6 +42,9 @@ from dataclasses import dataclass
 HEADS_PER_KV = (16, 8)
 # Exchange buckets of the kernel front (rows of its bucket-8 and bucket-16 builds).
 FRONT_BUCKETS = (8, 16)
+# CTAs per head cluster of the kernel front (its GEMV's K split); the grid holds one CTA
+# per SM and every CTA spins, so all of them must be resident at once.
+FRONT_CLUSTER = 4
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,8 @@ class RankGeometry:
                                           router
     front_max_rows      16    16    8     the kernel front's largest bucket
                                           (one boundary row per head cluster)
+    front_ctas          156   80    48    the kernel front's grid (one CTA per
+                                          SM: TP2 needs 156 SMs)
     ==================  ====  ====  ====  ====================================
     """
 
@@ -98,6 +103,12 @@ class RankGeometry:
         """The largest front bucket with one head cluster per boundary row
         (0: none)."""
         return max((b for b in FRONT_BUCKETS if b <= self.qkv_heads), default=0)
+
+    @property
+    def front_ctas(self) -> int:
+        """The kernel front's grid: one cluster of `FRONT_CLUSTER` CTAs per head,
+        one CTA per SM, all resident."""
+        return FRONT_CLUSTER * self.qkv_heads
 
     def covered(self) -> bool:
         """Whether the kernels are written for this geometry."""
@@ -313,6 +324,7 @@ def sparse_cluster_size(
 
 __all__ = [
     "FRONT_BUCKETS",
+    "FRONT_CLUSTER",
     "HEADS_PER_KV",
     "MOE_N_SHARED_OVERRIDES",
     "MOE_VALID_N_SHARED",

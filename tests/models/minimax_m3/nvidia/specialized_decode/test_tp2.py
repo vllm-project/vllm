@@ -49,6 +49,7 @@ pytestmark = pytest.mark.skipif(
 
 # The kernel stages that run at TP2 (registry `tps`), with their largest rows.
 TP2_KERNELS: dict[tuple[str, str], int] = {
+    ("front", ""): 16,
     ("index_score", ""): 64,
     ("page_topk", ""): 64,
     ("sparse_decode", ""): 64,
@@ -110,12 +111,13 @@ def test_registry_tp2():
         assert K.select(stage, ARCH or "sm_103a", 2, rows, variant) is not None
 
 
-def _context(tp: int, step_rows=(1, 2, 4, 7, 8, 16, 24, 32, 64)):
+def _context(tp: int, sm_count: int, step_rows=(1, 2, 4, 7, 8, 16, 24, 32, 64)):
     """A `KernelContext` with only the host state the envelope reads."""
     from vllm.models.minimax_m3.nvidia.specialized_decode import kernel_stages as ks
 
     ctx = object.__new__(ks.KernelContext)
     ctx.arch, ctx.tp, ctx.built = ARCH or "sm_103a", tp, False
+    ctx.sm_count = sm_count
     ctx.layers = {3: None}
     ctx.geom = RankGeometry.for_tp(tp)
     ctx.enabled = frozenset(ks.KERNEL_STAGES)
@@ -124,11 +126,17 @@ def _context(tp: int, step_rows=(1, 2, 4, 7, 8, 16, 24, 32, 64)):
     return ctx
 
 
-def test_envelope_tp2():
+@pytest.mark.parametrize("sm_count", [152, 212])
+def test_envelope_tp2(sm_count):
     """At TP2 every stage outside `TP2_KERNELS` is out of its envelope
     (stock), the pair's stages only at powers of two, and the wide variants
-    never."""
-    ctx = _context(2)
+    never. The kernel front's 156 CTAs (39 head clusters of 4, one CTA per
+    SM) need 156 SMs: on fewer (GB300's 152) the front runs stock at every
+    row count."""
+    ctx = _context(2, sm_count)
+    front_rows = 16 if sm_count >= 156 else 0
+    assert RankGeometry.for_tp(2).front_ctas == 156
+    assert ctx.front_max_rows == front_rows
     for stage in (
         "front",
         "index_score",
@@ -139,6 +147,8 @@ def test_envelope_tp2():
         "moe",
     ):
         want = TP2_KERNELS.get((stage, ""), 0)
+        if stage == "front":
+            want = min(want, front_rows)
         for rows in (1, 7, 8, 9, 16, 64):
             pair_ok = stage not in ("o_proj", "allreduce_norm", "moe") or rows in (
                 1,
@@ -152,6 +162,9 @@ def test_envelope_tp2():
             )
     for stage in ("front_wide", "o_proj_wide"):
         assert not any(ctx._envelope(stage, r) for r in (9, 16, 17, 64))
+    fallbacks = ctx.row_fallbacks()
+    assert ("front" in fallbacks.get(8, ())) == (front_rows == 0)
+    assert "front" in fallbacks[24]
 
 
 # ======================================================================================
@@ -364,6 +377,185 @@ def test_sparse_decode_tp2_stage_one_wave():
     ).build()
     assert 8 not in stage.multi_wave_rows
     print(f"tp2 sparse decode: multi-wave rows from {stage.multi_wave_rows[:1]}")
+
+
+# ======================================================================================
+# front at TP2 (32 / 2 / 2 heads: 39 head clusters, 156 CTAs at one per SM)
+# ======================================================================================
+# The TP8 module's comparator with TP2's two KV and two index heads: the boundary (the
+# ranks' BF16 partials summed in rank order, as FlashInfer's one-shot all-reduce)
+# bit for bit; q, index q, both KV heads' K / V and the index K against the stock
+# epilogue op (`fused_minimax_m3_qknorm_rope_kv_insert`) on a float64 projection of
+# the kernel's own boundary output, at most one E4M3 step apart on a small share of
+# the values. The grid must be resident: GPUs with fewer than 156 SMs (GB300) run the
+# stock front at TP2 and skip these tests.
+
+
+def _front_resident() -> bool:
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _arch
+
+    return RankGeometry.for_tp(2).front_ctas <= _arch.device_spec().sm_count
+
+
+def _front_buffers(c: dict) -> dict:
+    T8, geom, rows = _t8(), c["geom"], c["rows"]
+    return dict(
+        out_residual=torch.empty(rows, 6144, dtype=torch.bfloat16, device="cuda"),
+        kv=torch.zeros(
+            T8.FRONT_BLOCKS,
+            geom.num_kv_heads,
+            T8.FRONT_PAGE,
+            256,
+            dtype=torch.float8_e4m3fn,
+            device="cuda",
+        ),
+        index_cache=torch.zeros(
+            T8.FRONT_BLOCKS,
+            T8.FRONT_PAGE,
+            128,
+            dtype=torch.float8_e4m3fn,
+            device="cuda",
+        ),
+        q=torch.zeros(
+            rows, geom.num_heads * 128, dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+        index_q=torch.zeros(
+            rows, geom.num_idx_heads * 128, dtype=torch.float8_e4m3fn, device="cuda"
+        ),
+    )
+
+
+def _front_ref(c: dict, residual_mid: torch.Tensor) -> dict:
+    """The stock epilogue op (two KV and two index heads) on a float64
+    projection of `residual_mid`."""
+    from vllm import _custom_ops as ops
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    T8, geom = _t8(), c["geom"]
+    x = residual_mid.float()
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + T8.FRONT_EPS)
+    normed = (normed * (1.0 + c["norm_w"].float())).to(torch.bfloat16).float()
+    xq, code = hw.mxfp8_quant_rows(normed)
+    xd = hw.mxfp8_dequant(xq, code)
+    qkv = (xd @ hw.mxfp8_dequant(c["w"], c["sf"]).t()).to(torch.bfloat16)
+    ref = _front_buffers(c)
+    ops.fused_minimax_m3_qknorm_rope_kv_insert(
+        qkv, c["hw"][0], c["hw"][1], c["cos_sin"], c["positions"], geom.num_heads,
+        geom.num_kv_heads, T8.FRONT_ROT, T8.FRONT_EPS, c["hw"][2], c["hw"][3],
+        geom.num_idx_heads, c["slots"], c["islots"], ref["kv"].view(torch.uint8),
+        ref["index_cache"], T8.FRONT_PAGE, None, ref["index_q"], "fp8",
+        q_fp8_out=ref["q"], q_fp8_scale=T8.FRONT_Q_SCALE, write_qkv=False,
+    )  # fmt: skip
+    return ref
+
+
+def _front_check(c: dict, out: dict) -> dict:
+    T8 = _t8()
+    torch.accelerator.synchronize()
+    want_mid = T8._boundary_ref(c)
+    assert torch.equal(
+        out["out_residual"].view(torch.int16), want_mid.view(torch.int16)
+    ), "boundary (rank-order all-reduce + residual) differs"
+    ref = _front_ref(c, out["out_residual"])
+    blk, off = c["slots"] // T8.FRONT_PAGE, c["slots"] % T8.FRONT_PAGE
+    iblk, ioff = c["islots"] // T8.FRONT_PAGE, c["islots"] % T8.FRONT_PAGE
+    shares = {
+        "q": T8._e4m3_close(out["q"], ref["q"], "q"),
+        "index_q": T8._e4m3_close(out["index_q"], ref["index_q"], "index_q"),
+        "index_k": T8._e4m3_close(
+            out["index_cache"][iblk, ioff], ref["index_cache"][iblk, ioff], "index_k"
+        ),
+    }
+    for h in range(c["geom"].num_kv_heads):
+        for name, cols in (("k", slice(0, 128)), ("v", slice(128, 256))):
+            shares[f"{name}{h}"] = T8._e4m3_close(
+                out["kv"][blk, h, off, cols], ref["kv"][blk, h, off, cols], name
+            )
+    return shares
+
+
+def _front_stage(geom: RankGeometry, workspace, prepushed: bool, max_rows: int, **kw):
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.front import (
+        QkvFrontStage,
+    )
+
+    T8 = _t8()
+    kw.setdefault("q_scale", T8.FRONT_Q_SCALE)
+    return QkvFrontStage(
+        nq=geom.num_heads,
+        nkv=geom.num_kv_heads,
+        niq=geom.num_idx_heads,
+        rot=T8.FRONT_ROT,
+        block_size=T8.FRONT_PAGE,
+        prepushed=prepushed,
+        max_rows=max_rows,
+        eps=T8.FRONT_EPS,
+        head_eps=T8.FRONT_EPS,
+        with_step_meta=False,
+        workspace=workspace,
+        **kw,
+    )
+
+
+def test_front_tp2_residency():
+    """The TP2 front's grid is 156 CTAs; a device with fewer SMs refuses it
+    at construction (the executor's envelope keeps it stock there)."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _arch
+
+    T8 = _t8()
+    geom = RankGeometry.for_tp(2)
+    ex = T8._LocalExchange(world=WORLD)
+    if _front_resident():
+        stage = _front_stage(geom, ex.ws, False, 8, transport=None, ndst=1)
+        assert stage.grid == geom.front_ctas == 156
+    else:
+        with pytest.raises(_arch.ResidencyError):
+            _front_stage(geom, ex.ws, False, 8, transport=None, ndst=1)
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["landed", "late"])
+@pytest.mark.parametrize(
+    "bucket,prepushed", [(8, False), (8, True), (16, False)], ids=["8", "8p", "16"]
+)
+def test_front_fake_world2(bucket, prepushed, late):
+    """The kernel front at TP2's geometry and world on one GPU, three calls
+    (both exchange parities) per build (bucket 8, A in shared memory; bucket
+    16, A in TMEM; the prepushed bucket-8 build the MoE pushes into): the
+    boundary bit for bit, the heads against the stock epilogue op. `late`:
+    the other rank's partial lands while the front polls."""
+    if not _front_resident():
+        pytest.skip("the TP2 front's 156 CTAs exceed this device's SMs")
+    T8 = _t8()
+    geom = RankGeometry.for_tp(2)
+    ex = T8._LocalExchange(world=WORLD, maxt=bucket)
+    stage = _front_stage(geom, ex.ws, prepushed, bucket, transport=None, ndst=1)
+    stage.precompile()
+    for step, rows in enumerate((8, 1, 5) if bucket == 8 else (16, 9, 12)):
+        c = T8._front_case(geom, rows, WORLD, seed=3000 + 10 * step + rows)
+        out = _front_buffers(c)
+        parity = ex.parities()
+        peers = range(0 if prepushed else 1, WORLD)
+
+        def land(c=c, parity=parity, peers=peers):
+            for r in peers:
+                ex.write(c["partials"][r], r, parity)
+
+        if late:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                torch.cuda._sleep(20_000_000)
+                land()
+        else:
+            land()
+        T8._front_call(stage, c, out, None if prepushed else c["partials"][0])
+        shares = _front_check(c, out)
+        now = ex.parities()
+        assert all(now[t] != parity[t] for t in range(rows))
+        assert now[rows:] == parity[rows:]
+        print(f"tp2 bucket {bucket} rows {rows}: differing E4M3 shares {shares}")
 
 
 # ======================================================================================
@@ -746,6 +938,20 @@ def _chain_worker(rank: int, port: int, rows_list: tuple[int, ...]) -> None:
     sf = hw.unswizzle_128x4(o_s, h, ko // 32)
     a, r, _, _ = hw.blobs(moe.gate.weight.detach(), post_w, o_w, sf, rank, WORLD)
     blobs = (a.to(dev), r.to(dev))
+    # The next layer's front, polling the MoE's push (the "g3" bucket-8 exchange the
+    # o_proj also pushes into), where its grid is resident.
+    front = front_pushed = None
+    if _front_resident():
+        front = _front_case_tp2()(rank, config, seed=3)
+        front_pushed = _front_stage(
+            RankGeometry.for_tp(2),
+            None,
+            True,
+            8,
+            transport=transport,
+            q_scale=TK.Q_SCALE,
+        )
+        front_pushed.precompile()
     for rows in rows_list:
         what = f"rank {rank} rows {rows}"
         rx = RouterExchangeSlot(transport, layer_idx=3 * 16 + rows, maxt=8)
@@ -767,7 +973,7 @@ def _chain_worker(rank: int, port: int, rows_list: tuple[int, ...]) -> None:
         )  # fmt: skip
         o_proj.build()
         engine = FusedMoeStage(
-            FusedMoeConfig(rows=rows, push=False),
+            FusedMoeConfig(rows=rows, push=True),
             weights,
             transport=transport,
             handoff=post.out,
@@ -834,8 +1040,96 @@ def _chain_worker(rank: int, port: int, rows_list: tuple[int, ...]) -> None:
                     w[t].sort().values, want_wts[t].sort().values, rtol=0, atol=2.0**-7
                 )
         TK._assert_moe_close(out[clear], want[clear], f"{what} moe")
+
+        if front is not None:
+            # 2. The same step with the MoE pushing into the next layer's front, which
+            # lands both ranks' pushes, adds the post's residual and runs the front.
+            inp = front.call_inputs(rows)
+            inp.residual = res_out
+            transport.barrier()
+            o_proj()
+            post(residual)
+            out2 = torch.empty(rows, h, dtype=torch.bfloat16, device=dev)
+            engine(out=out2, push=True)
+            got = front.kernel(front_pushed, rows, inp, None)
+            torch.accelerator.synchronize()
+            assert torch.equal(out2, out), f"{what}: the pushing MoE call differs"
+            stock = front.stock(rows, inp, out)
+            torch.accelerator.synchronize()
+            front.check(got, stock, _gather(out), f"{what} pushed front")
         transport.barrier()
     transport.close()
+
+
+def _front_case_tp2():
+    """test_kernels' `_FrontCase` (one rank's QKV / index projection, norms,
+    RoPE cache, the kernel launch and the stock chain) at TP2's heads."""
+    from tests.models.minimax_m3.nvidia.specialized_decode import test_kernels as TK
+
+    g = RankGeometry.for_tp(2)
+
+    class FrontCaseTP2(TK._FrontCase):
+        def __init__(self, rank: int, config, seed: int):
+            self.config, self.dev = config, torch.device("cuda", rank)
+            shared = TK._gen(seed, self.dev)
+            self.lin = TK._Mxfp8Linear(
+                g.qkv_heads * 128, 6144, TK._gen(seed + 1 + rank, self.dev)
+            )
+            self.w, self.wsf = self.lin.nk()
+            self.norm_w, self.q_w, self.k_w, self.iq_w, self.ik_w = (
+                self._small(shared, 6144),
+                *(self._small(shared, 128) for _ in range(4)),
+            )
+            self.cos_sin = TK._cos_sin()
+            self.norm = TK._gemma_norm_module(self.norm_w, config)
+            self.g = TK._gen(seed + 100, self.dev)
+
+        def outputs(self, rows: int) -> SimpleNamespace:
+            dev = self.dev
+            return SimpleNamespace(
+                kv=torch.zeros(
+                    self.BLOCKS, g.num_kv_heads, TK.PAGE, 256, dtype=torch.uint8,
+                    device=dev,
+                ),
+                ix=torch.zeros(
+                    self.BLOCKS, TK.PAGE, 128, dtype=torch.float8_e4m3fn, device=dev
+                ),
+                q=torch.zeros(
+                    rows, g.num_heads * 128, dtype=torch.float8_e4m3fn, device=dev
+                ),
+                iq=torch.zeros(
+                    rows, g.num_idx_heads * 128, dtype=torch.float8_e4m3fn, device=dev
+                ),
+                res=torch.zeros(rows, 6144, dtype=torch.bfloat16, device=dev),
+            )  # fmt: skip
+
+        def stock(self, rows: int, inp, partial: torch.Tensor):
+            """The stock chain on this rank's FFN partial: FlashInfer all-reduce
+            + residual + Gemma norm (vLLM's TP2 group), the MXFP8 QKV linear,
+            the fused q/k norm + RoPE + FP8 KV / index-K cache insert."""
+            from vllm import _custom_ops as ops
+            from vllm.config import set_current_vllm_config
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
+            with set_current_vllm_config(self.config):
+                normed, res = fused_allreduce_gemma_rms_norm(
+                    partial.clone(), inp.residual.clone(), self.norm
+                )
+                qkv = self.lin(normed)
+            out = self.outputs(rows)
+            out.res.copy_(res)
+            ops.fused_minimax_m3_qknorm_rope_kv_insert(
+                qkv, self.q_w, self.k_w, self.cos_sin, inp.positions, g.num_heads,
+                g.num_kv_heads, TK.ROT, TK.EPS, self.iq_w, self.ik_w,
+                g.num_idx_heads, inp.slot, inp.islot, out.kv, out.ix, TK.PAGE, None,
+                out.iq, "fp8", q_fp8_out=out.q, q_fp8_scale=TK.Q_SCALE,
+                write_qkv=False,
+            )  # fmt: skip
+            return out
+
+    return FrontCaseTP2
 
 
 def test_post_attention_chain_tp2_matches_stock():
@@ -844,8 +1138,58 @@ def test_post_attention_chain_tp2_matches_stock():
     engine (I = 1536) on the post's hand-off, called twice (the same bytes),
     against the stock o_proj, FlashInfer all-reduce + Gemma norm, FP32 router
     and TRT-LLM-gen + shared experts on vLLM's TP2 group (test_kernels'
-    tolerances)."""
+    tolerances). Where the TP2 front is resident, then the MoE pushing its
+    partial into the next layer's front (prepushed build) against the stock
+    all-reduce + norm + QKV + cache insert on those partials."""
     _run_tp2(_chain_worker, (1, 2, 4, 8))
+
+
+def _front_world2_worker(rank: int, port: int) -> None:
+    from vllm.distributed import get_tp_group
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import (
+        _comm,
+        _exchange,
+    )
+
+    T8 = _t8()
+    _tp2_env(rank, port)
+    group = get_tp_group()
+    t = _comm.make_transport(
+        "auto",
+        group=group.device_group,
+        cpu_group=group.cpu_group,
+        rank=rank,
+        world=WORLD,
+        capacity=sum(4 * _exchange.exchange_words(WORLD, b) for b in (8, 16)) + 8192,
+    )
+    geom = RankGeometry.for_tp(2)
+    for bucket in (8, 16):
+        ws = _exchange.push_workspace(t, bucket, "front")
+        assert ws.ndst == WORLD  # unicast (CUDA IPC has no multicast address)
+        stage = _front_stage(geom, ws, False, bucket, transport=t)
+        stage.precompile()
+        t.barrier()
+        for step, rows in enumerate((8, 1, 5, 8) if bucket == 8 else (16, 9)):
+            c = T8._front_case(geom, rows, WORLD, seed=7000 + 10 * step + rows)
+            out = _front_buffers(c)
+            T8._front_call(stage, c, out, c["partials"][rank])
+            shares = _front_check(c, out)
+            mids = _gather(out["out_residual"])
+            assert all(torch.equal(m, mids[0]) for m in mids)
+            if rank == 0:
+                print(f"world2 bucket {bucket} rows {rows}: {shares}")
+    torch.accelerator.synchronize()
+    t.barrier()
+    t.close()
+
+
+def test_front_world2():
+    """The kernel front on two GPUs, each pushing its own partial (unicast):
+    both ranks' boundaries are the rank-order sum, bit for bit and the same
+    on both; the heads match the stock epilogue op."""
+    if not _front_resident():
+        pytest.skip("the TP2 front's 156 CTAs exceed this device's SMs")
+    _run_tp2(_front_world2_worker)
 
 
 # ======================================================================================

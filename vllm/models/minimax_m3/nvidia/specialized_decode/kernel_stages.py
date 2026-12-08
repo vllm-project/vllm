@@ -259,8 +259,12 @@ class KernelContext:
         self.device_group = group.device_group
         self.rank = group.rank_in_group
         self.tp = group.world_size
+        # The live SM count (None when the device is not one the kernels run on).
+        self.sm_count: int | None = None
         try:
-            self.arch: str | None = _arch.device_spec().arch
+            spec = _arch.device_spec()
+            self.arch: str | None = spec.arch
+            self.sm_count = spec.sm_count
         except Exception as err:  # UnsupportedArch, no CUDA
             logger.warning("MiniMax-M3.1 specialized decode kernels off: %s", err)
             self.arch = None
@@ -342,8 +346,12 @@ class KernelContext:
     @property
     def front_max_rows(self) -> int:
         """The kernel front's rows: its registry rows, at most one boundary row
-        per head cluster (TP4 16, TP8 8: its 12 clusters hold bucket 8 only)."""
+        per head cluster (TP4 16, TP8 8: its 12 clusters hold bucket 8 only);
+        0 when its grid cannot be resident on this device's SMs (TP2's 39 head
+        clusters need 156: the front then runs stock)."""
         if self.geom is None:
+            return 0
+        if self.sm_count is not None and self.geom.front_ctas > self.sm_count:
             return 0
         return min(FRONT_MAX_ROWS, self.geom.front_max_rows)
 

@@ -47,7 +47,9 @@ front                 16    the "wide" variant to 64 (the kernel's activation
                             rows): stock AR + norm, MXFP8 quantize, the GEMV
                             QKV / index projection (rows = MMA N), the stock
                             q/k norm + RoPE + cache insert op. TP8: 8 rows
-                            (12 boundary clusters: bucket 8 only), stock above
+                            (12 boundary clusters: bucket 8 only), stock above.
+                            TP2: 39 head clusters, 156 CTAs at one per SM;
+                            stock on GPUs with fewer SMs
 index_score           64    (grid = requests; only heads x qlen <= 32 binds)
 page_topk             64    (grid = rows x heads)
 sparse_decode         64    (grid = rows x heads clusters; beyond one wave of
@@ -73,7 +75,8 @@ TP sizes (`tps`): every stage was written for TP4. At TP8 (two trays; per rank
 rank two KV and two index heads of 16 query heads each, o_proj K 4096, MoE
 intermediate 1536) a stage runs its kernel once its port to that TP size is
 validated, stock until then; at TP8 the kernel front holds 8 rows (its 12 head
-clusters cannot hold bucket 16), and the wide variants stay TP4-only.
+clusters cannot hold bucket 16), at TP2 it runs where its 156 CTAs are resident
+(VR200, not GB300), and the wide variants stay TP4-only.
 """
 
 from __future__ import annotations
@@ -139,7 +142,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "qkv-front-mxfp8-smem-a",
             "front:QkvFrontStage",
             BLACKWELL,
-            (4, 8),
+            (2, 4, 8),
             FRONT_MAX_ROWS,
             "CuTe DSL",
             ("fp8_e4m3",),

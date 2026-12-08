@@ -177,6 +177,7 @@ def _context(tp: int, step_rows=(1, 2, 4, 7, 8, 16, 24, 32, 64)):
 
     ctx = object.__new__(ks.KernelContext)
     ctx.arch, ctx.tp, ctx.built = ARCH, tp, False
+    ctx.sm_count = None  # no residency bound on the front's grid
     ctx.layers = {3: None}
     ctx.geom = RankGeometry.for_tp(tp)
     ctx.enabled = frozenset(ks.KERNEL_STAGES)
