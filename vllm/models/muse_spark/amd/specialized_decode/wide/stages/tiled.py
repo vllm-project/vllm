@@ -100,7 +100,13 @@ def koff(m, g):
 class Weights(TraceInvariant):
     """A row-major `[rows, cols]` matrix of `elem` bytes an element (1:
     e4m3fnuz, 2: bf16) at byte address `addr`. `issue` returns a lane's two
-    16-byte loads of a chunk; `operand` slice `m`'s 8 bytes of them."""
+    16-byte loads of a chunk; `operand` slice `m`'s 8 bytes of them.
+
+    `shuffled`: the matrix in AITER's `shuffle_weight` (16, 16) layout
+    instead: each 16-row tile contiguous, its 16-byte column pieces in K
+    order, each piece's 16 rows in order. Row `n`'s bytes `k .. k + 15`
+    (`k % 16 == 0`) are at `n // 16 * 16 * row_bytes + k // 16 * 256 + n %
+    16 * 16`."""
 
     def __init__(
         self,
@@ -110,6 +116,7 @@ class Weights(TraceInvariant):
         elem: int,
         cm: int = CM_NT,
         row_bytes: int | None = None,
+        shuffled: bool = False,
     ):
         if cols * elem % CHUNK_BYTES:
             raise ValueError(f"K {cols} is not whole {CHUNK_BYTES}-byte chunks")
@@ -124,6 +131,21 @@ class Weights(TraceInvariant):
         self.row_bytes = cols * elem if row_bytes is None else row_bytes
         assert self.row_bytes % 16 == 0 and self.row_bytes >= cols * elem
         self.nbytes = rows * self.row_bytes
+        self.shuffled = shuffled
+        if shuffled:
+            assert rows % TILE == 0 and self.row_bytes == cols * elem
+            assert self.row_bytes % 32 == 0
+
+    def _at(self, row, byte):
+        """The i32 word of row `row`'s 16 bytes from `byte` (16-aligned)."""
+        if self.shuffled:
+            tile_bytes = i32(TILE * self.row_bytes)
+            return (
+                row // i32(TILE) * tile_bytes
+                + byte // i32(16) * i32(TILE * 16)
+                + row % i32(TILE) * i32(16)
+            ) // i32(4)
+        return (row * i32(self.row_bytes) + byte) // i32(4)
 
     def issue(self, row, chunk, g, mask=None, chunk_bytes=CHUNK_BYTES):
         """With `mask` false, no request (zeros); a row past `rows` reads the
@@ -131,9 +153,7 @@ class Weights(TraceInvariant):
         row = (row < i32(self.rows)).select(row, i32(self.rows - 1))
         out = []
         for j in range(chunk_bytes // 64):
-            at = (
-                row * i32(self.row_bytes) + chunk * i32(chunk_bytes) + koff(2 * j, g)
-            ) // i32(4)
+            at = self._at(row, chunk * i32(chunk_bytes) + koff(2 * j, g))
             if mask is None:
                 out.append(ld_i32x4(self.addr, at, self.cm))
             else:
@@ -156,8 +176,8 @@ class Weights(TraceInvariant):
         return (w[2 * (m % 2)], w[2 * (m % 2) + 1])
 
 
-def fp8_weights(addr, rows, cols, cm=CM_NT, row_bytes=None):
-    return Weights(addr, rows, cols, 1, cm, row_bytes)
+def fp8_weights(addr, rows, cols, cm=CM_NT, row_bytes=None, shuffled=False):
+    return Weights(addr, rows, cols, 1, cm, row_bytes, shuffled)
 
 
 def bf16_weights(addr, rows, cols, cm=CM_NT):

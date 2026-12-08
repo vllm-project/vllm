@@ -111,6 +111,7 @@ class LayerTable:
         self.addresses = [t[n].data_ptr() for n in wide.WEIGHTS]
         self.w13_ld = experts.w13_weight.stride(1)
         self.w2_ld = experts.w2_weight.stride(1)
+        self.shuffled = bool(getattr(experts.w13_weight, "is_shuffled", False))
 
 
 # --------------------------------------------------------------------------
@@ -202,11 +203,21 @@ class SpecializedDecode:
     ):
         self.rank, self.group, self.device = rank, group, device
         self.refresh_weights(model)
-        ld13, ld2 = self.tables[FIRST_LAYER].w13_ld, self.tables[FIRST_LAYER].w2_ld
-        assert all(t.w13_ld == ld13 and t.w2_ld == ld2 for t in self.tables.values())
+        first = self.tables[FIRST_LAYER]
+        ld13, ld2, shuffled = first.w13_ld, first.w2_ld, first.shuffled
+        assert all(
+            (t.w13_ld, t.w2_ld, t.shuffled) == (ld13, ld2, shuffled)
+            for t in self.tables.values()
+        )
         self.bufs = Buffers(device, group, TP)
         self.widths = {
-            rows: wide.build(rows, route_scale=route_scale, w13_ld=ld13, w2_ld=ld2)[0]
+            rows: wide.build(
+                rows,
+                route_scale=route_scale,
+                w13_ld=ld13,
+                w2_ld=ld2,
+                experts_shuffled=shuffled,
+            )[0]
             for rows in widths
         }
         self._fallbacks: set[str] = set()

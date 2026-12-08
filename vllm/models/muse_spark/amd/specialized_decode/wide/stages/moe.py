@@ -155,7 +155,8 @@ class MoEBufs(TraceInvariant):
     `[rows * 8, 64]`); the weights: `w13` FP8 `[32, 8192, 4096]` (gate
     rows then up rows), `w13s` f32 `[32, 8192]`, `w2` FP8 `[32, 4096,
     4096]`, `w2s` f32 `[32, 4096]`, the router bias f32 `[256]`, the
-    pre- and post-expert norm gains `w + 1` (f32 `[4096]`)."""
+    pre- and post-expert norm gains `w + 1` (f32 `[4096]`). `shuffled`: each
+    expert's w13 and w2 in AITER's (16, 16) layout (`tiled.Weights`)."""
 
     def __init__(
         self,
@@ -177,6 +178,7 @@ class MoEBufs(TraceInvariant):
         route_scale: float,
         w13_ld: int = POOLED,
         w2_ld: int = INTER,
+        shuffled: bool = False,
     ):
         (
             self.ids,
@@ -217,6 +219,7 @@ class MoEBufs(TraceInvariant):
         self.route_scale = route_scale
         # the expert matrices' row strides in bytes (FP8), padding included
         self.w13_ld, self.w2_ld = w13_ld, w2_ld
+        self.shuffled = shuffled
 
 
 def _ballot(pred):
@@ -441,6 +444,7 @@ def up_weights(g, sh, lp, b, u):
         POOLED,
         cm=EXPERT_CM,
         row_bytes=b.w13_ld,
+        shuffled=b.shuffled,
     )
     base = g.wave // 2 * i32(INTER) + u % i32(UP_PIECES) * i32(PIECE)
     firsts = [base + (g.wave % 2 + i32(2 * mt)) * i32(TILE) for mt in range(MT)]
@@ -609,6 +613,7 @@ def down_weights(g, sh, lp, b, u):
         INTER,
         cm=EXPERT_CM,
         row_bytes=b.w2_ld,
+        shuffled=b.shuffled,
     )
     base = u % i32(DOWN_OWNERS) * i32(OWNER) + g.wave * i32(TILE)
     return blk, w, [base + i32(64 * mt) for mt in range(MT)]

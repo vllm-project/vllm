@@ -249,14 +249,17 @@ def build(
     route_scale: float = 1.0,
     w13_ld: int = POOLED,
     w2_ld: int = INTER,
+    experts_shuffled: bool = False,
     raw: bool = False,
 ):
     """The launcher of width `rows`: `launch(wtab, stab, peers, attn,
     qkv_in, qkv_out, epoch, layer, rank, sync, sync_next, folds, health,
     stream)`. `phases`: a subset of the module doc's phases to build (the
     others are left out: a measurement aid, not a working layer). The
-    checkpoint's `route_scale` and the expert matrices' row strides (bytes)
-    are compiled in. `raw`: the `@flyc.jit` function itself."""
+    checkpoint's `route_scale`, the expert matrices' row strides (bytes) and
+    their layout (`experts_shuffled`: AITER's (16, 16) shuffle, as
+    `--moe-backend aiter` loads them) are compiled in. `raw`: the
+    `@flyc.jit` function itself."""
     lds = LdsPlan(rows)
     sh = lds.moe
     plans = Plans(rows)
@@ -275,7 +278,7 @@ def build(
         plans.fold_qkvg,
     )
     key = (_SOURCE_KEY, *sorted(phases))
-    split_key = plans.splits
+    split_key = (*plans.splits, int(experts_shuffled))
 
     @fx.struct
     class Smem:
@@ -283,6 +286,8 @@ def build(
         page: fx.Array[fx.Int32, lds.words, 16]
 
     name = f"muse942_layer_s{rows}_k" + "_".join(str(s) for s in plans.splits)
+    if experts_shuffled:
+        name += "_shuf"
     if phases != ALL_PHASES:
         name += "_p" + "_".join(str(p) for p in sorted(phases))
 
@@ -302,7 +307,7 @@ def build(
         folds: Int64,
         health: Int64,
     ):
-        assert const_expr(len(split_key) == 5)  # keys the compile cache
+        assert const_expr(len(split_key) == 6)  # keys the compile cache
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         alloc = fx.SharedAllocator()
@@ -352,6 +357,7 @@ def build(
             route_scale=route_scale,
             w13_ld=w13_ld,
             w2_ld=w2_ld,
+            shuffled=experts_shuffled,
         )
         moe_sc = xch(MOE_SC, "scatter", _owner(POOL_OWNED))
         moe_ga = xch(MOE_GA, "gather", _owner(POOL_OWNED))

@@ -203,8 +203,20 @@ def layer_refusals(model: nn.Module) -> list[str]:
                     or w.stride(0) != rows * w.stride(1)
                 ):
                     bad.append(f"experts {nm}: {None if w is None else tuple(w.shape)}")
-                elif getattr(w, "is_shuffled", False):
-                    bad.append(f"experts {nm}: weight shuffled (kernels: row-major)")
+                elif getattr(w, "is_shuffled", False) and (
+                    tuple(getattr(w, "aiter_shuffle_layout", (16, 16))) != (16, 16)
+                    or getattr(w, "aiter_shuffle_is_guinterleave", False)
+                    or w.stride(1) != k
+                ):
+                    bad.append(
+                        f"experts {nm}: shuffle layout "
+                        f"{getattr(w, 'aiter_shuffle_layout', None)} (kernels: "
+                        "row-major or AITER (16, 16))"
+                    )
+                elif getattr(w, "is_shuffled", False) != getattr(
+                    experts.w13_weight, "is_shuffled", False
+                ):
+                    bad.append("experts w13 and w2 in different layouts")
                 elif (
                     s is None or s.dtype != torch.float32 or s.numel() != E_LOCAL * rows
                 ):

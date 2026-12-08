@@ -15,7 +15,9 @@ not cover run vLLM's stock path.
   no sequence-parallel MoE), no PP / DP / DCP / PCP, no speculative decoding
   or LoRA, bf16. Dense layers: FP8 per-channel weights in the row-major
   layout (not AITER's preshuffled kernels), dynamic per-token inputs. Experts:
-  row-major FP8 `w13` / `w2` with per-channel scales (Triton MoE).
+  FP8 `w13` / `w2` with per-channel scales, row-major (Triton MoE) or in
+  AITER's (16, 16) shuffle (`--moe-backend aiter`; the kernels address the
+  16-row x 16-byte tiles, the math is the same).
 - Steps (checked every forward; anything else runs stock): decode-only
   batches whose row count is a built width (the CUDA graph capture sizes up to
   `MAX_ROWS` = 64), FULL CUDA graph or eager, no aux hidden states. The

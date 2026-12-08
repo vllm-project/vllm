@@ -12,7 +12,9 @@ stock layer.
   kernel's top-k agreement with the exact routing is at least stock's.
 
 Every rank builds its own weights (shared seeds for the replicated tensors) and
-runs the kernel twice (fresh epochs: bitwise equal). The references' TP sums
+runs the kernel twice (fresh epochs: bitwise equal), then the
+`experts_shuffled` build on the experts in AITER's (16, 16) layout (the
+`--moe-backend aiter` weights: bitwise equal again). The references' TP sums
 are rank-order sums of the bf16 partials with one rounding; the stock layer's
 are vLLM's all-reduce. Also prints the launch time. Run:
 `pytest -s test_layer_tp8.py` or, from the repo root,
@@ -370,10 +372,11 @@ class StockLayer:
 # --------------------------------------------------------------------------
 
 
-def _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev):
+def _width(rank, rows, seed, iters, w, rw, stock, wtab, wtab_sh, bufs, launches, dev):
     """One width's launches on this rank: the metrics. `launches` counts every
     launch of the rank: they alternate barrier slots (a launch zeroes the next
-    one's)."""
+    one's). `wtab_sh`: the same weights with the experts in AITER's (16, 16)
+    layout, for the `experts_shuffled` build."""
     from vllm.models.muse_spark.amd.specialized_decode.wide import layer as wide
     from vllm.models.muse_spark.amd.specialized_decode.wide.abi import FAILED
     from vllm.models.muse_spark.amd.specialized_decode.wide.layout import (
@@ -387,6 +390,7 @@ def _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev):
     from vllm.utils.torch_utils import current_stream
 
     launch, _ = wide.build(rows)
+    launch_sh, _ = wide.build(rows, experts_shuffled=True)
     g = Gen(seed * 7 + rows, dev)  # same inputs on every rank (replicated x)
     stream0 = g.randn(rows, HIDDEN)
     heads = Gen(seed * 11 + rows * 100 + rank, dev)  # the rank's heads
@@ -395,13 +399,13 @@ def _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev):
     og = qkv_in[:, Q_ROWS + 2 * KV_ROWS :]
     stream = bufs.stream(rows)
 
-    def run(out, reset=True):
+    def run(out, reset=True, shuffled=False):
         if reset:
             stream.copy_(stream0)
         bufs.epoch.add_(1)
         sync, sync_next, folds = bufs.slots(next(launches))
-        launch(
-            wtab.data_ptr(),
+        (launch_sh if shuffled else launch)(
+            (wtab_sh if shuffled else wtab).data_ptr(),
             bufs.stab.data_ptr(),
             bufs.ptab.data_ptr(),
             attn.data_ptr(),
@@ -432,6 +436,9 @@ def _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev):
     torch.accelerator.synchronize()
     kern = dict(x2=x2, ids=ids, stream=stream_a, qkv=outs[0])
     repeat = torch.equal(outs[0], outs[1]) and torch.equal(stream_a, stream)
+    run(outs[1], shuffled=True)
+    torch.accelerator.synchronize()
+    shuffled = torch.equal(outs[0], outs[1]) and torch.equal(stream_a, stream)
 
     args = (rank, attn, og, stream0, gather_sum, E_LOCAL)
     qdq = ref.layer(ref.STOCK, rw, *args)
@@ -448,6 +455,7 @@ def _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev):
     m = {
         "health": int(bufs.health[FAILED]),
         "repeat": repeat,
+        "shuffled": shuffled,
         "x2": rel(kern["x2"], qdq["x2"]),
         "ids": float(ok[clear].float().mean()) if clear.any() else 1.0,
         "update": rel(update(kern)[ok], update(qdq)[ok]),
@@ -488,6 +496,7 @@ def failures(m: dict) -> list[str]:
     checks = {
         "health": m["health"] == 0 and m["health_timed"] == 0,
         "repeat": m["repeat"],
+        "shuffled": m["shuffled"],
         "x2": m["x2"] <= X2_TOL,
         "ids": m["ids"] == 1.0,
         "update": m["update"] <= max(UPDATE_TOL, FLOOR_MULT * m["update_floor"]),
@@ -506,6 +515,7 @@ def _rank(rank: int, widths, port: int, seed: int, iters: int):
     torch.accelerator.set_device_index(rank)
     dev = torch.device("cuda", rank)
 
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import (
         destroy_distributed_environment,
@@ -542,11 +552,20 @@ def _rank(rank: int, widths, port: int, seed: int, iters: int):
         wtab = torch.tensor(
             [[t[n].data_ptr() for n in wide.WEIGHTS]], dtype=torch.int64, device=dev
         )
+        # the experts as `--moe-backend aiter` loads them
+        t_sh = dict(t)
+        t_sh["w13"], t_sh["w2"] = rocm_aiter_ops.shuffle_weights(t["w13"], t["w2"])
+        wtab_sh = torch.tensor(
+            [[t_sh[n].data_ptr() for n in wide.WEIGHTS]], dtype=torch.int64, device=dev
+        )
         bufs = Buffers(dev, cpu_group, TP)
         launches = itertools.count()
         for rows in widths:
             assert rows <= MAX_TOKENS
-            m = _width(rank, rows, seed, iters, w, rw, stock, wtab, bufs, launches, dev)
+            tabs = (wtab, wtab_sh)
+            m = _width(
+                rank, rows, seed, iters, w, rw, stock, *tabs, bufs, launches, dev
+            )
             failed = failures(m)
             if rank == 0 or failed:
                 print(f"rank {rank} rows {rows}: {failed} {m}", flush=True)
