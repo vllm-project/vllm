@@ -26,6 +26,8 @@ front                 AR land + residual + RMSNorm + MXFP8 + QKV/index GEMV
 index_score           upstream `minimax_m3_index_decode_score_cutedsl`
 page_topk             top-16 pages per (row, index head)
 sparse_decode         16-CTA cluster FP8 sparse decode with MXFP8 output
+                      (TP8: 8 query heads per KV head, the MMA tile's other 8
+                      rows zero)
 o_proj                MXFP8 o_proj GEMV + router CTAs, Lamport push
 allreduce_norm        AR land + residual + norm + NVFP4/MXFP8 quant + top-4
 moe                   fused NVFP4 routed + MXFP8 shared experts, push
@@ -156,7 +158,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "stock-cutedsl",
             "index_score:StockIndexScoreStage",
             BLACKWELL,
-            (4,),
+            (4, 8),
             MAX_ROWS,
             "upstream (vLLM minimax_m3_index_decode_score_cutedsl)",
             ("fp8_e4m3",),
@@ -168,7 +170,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "page-top16",
             "page_topk:PageTopkStage",
             BLACKWELL,
-            (4,),
+            (4, 8),
             MAX_ROWS,
             "CuTe DSL",
         ),
@@ -179,7 +181,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "cluster16-mxfp8-out",
             "sparse_decode:ClusterSparseDecodeStage",
             BLACKWELL,
-            (4,),
+            (4, 8),
             MAX_ROWS,
             "CuTe DSL, fp16-P online softmax",
             ("fp8_e4m3",),

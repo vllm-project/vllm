@@ -272,7 +272,7 @@ on every rank if their setup fails anywhere.
 | stage | TP8 |
 | --- | --- |
 | front | stock |
-| index_score, page_topk, sparse_decode | stock |
+| index_score, page_topk, sparse_decode | kernel, 1..64 rows (per rank the same KV and index head as at TP4; the sparse decode's 8-head build) |
 | o_proj + allreduce_norm (pair) | stock |
 | moe | stock |
 | wide front / o_proj | stock (TP4 only) |
