@@ -833,20 +833,19 @@ def test_batch_sharded_sampling_enabled_checks_delegated_language_model():
     """A VLM wrapper delegating compute_logits_local must expose it on
     language_model."""
 
-    def _make_mod(
-        *,
-        has_local: bool,
-        has_head: bool,
-        lm: torch.nn.Module | None = None,
-    ) -> torch.nn.Module:
-        mod = torch.nn.Module()
-        if has_head:
-            setattr(mod, "lm_head", torch.nn.Linear(4, 8))
-        if has_local:
-            setattr(mod, "compute_logits_local", lambda x: x)
-        if lm is not None:
-            setattr(mod, "language_model", lm)
-        return mod
+    class _DummyModel(torch.nn.Module):
+        def __init__(
+            self, *, has_head: bool, lm: torch.nn.Module | None = None
+        ) -> None:
+            super().__init__()
+            if has_head:
+                self.lm_head = torch.nn.Linear(4, 8)
+            if lm is not None:
+                self.language_model = lm
+
+    class _DummyLocalModel(_DummyModel):
+        def compute_logits_local(self, x: torch.Tensor) -> torch.Tensor:
+            return x
 
     cfg_on = SimpleNamespace(
         parallel_config=SimpleNamespace(enable_batch_sharded_sampling=True)
@@ -854,11 +853,11 @@ def test_batch_sharded_sampling_enabled_checks_delegated_language_model():
     cfg_off = SimpleNamespace(
         parallel_config=SimpleNamespace(enable_batch_sharded_sampling=False)
     )
-    text_ok = _make_mod(has_local=True, has_head=True)
-    text_no = _make_mod(has_local=False, has_head=True)
-    vlm_ok = _make_mod(has_local=True, has_head=False, lm=text_ok)
-    vlm_broken = _make_mod(has_local=True, has_head=False, lm=text_no)
-    vlm_direct = _make_mod(has_local=True, has_head=True, lm=text_no)
+    text_ok = _DummyLocalModel(has_head=True)
+    text_no = _DummyModel(has_head=True)
+    vlm_ok = _DummyLocalModel(has_head=False, lm=text_ok)
+    vlm_broken = _DummyLocalModel(has_head=False, lm=text_no)
+    vlm_direct = _DummyLocalModel(has_head=True, lm=text_no)
 
     assert batch_shard.batch_sharded_sampling_enabled(cfg_on, text_ok) is True
     assert batch_shard.batch_sharded_sampling_enabled(cfg_off, text_ok) is False
