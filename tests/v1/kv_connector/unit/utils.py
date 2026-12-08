@@ -868,6 +868,7 @@ def make_nixl_push_scheduler(
     # Push-specific state.
     sched._push_pending_registrations = {}
     sched._push_registration_deadlines = {}
+    sched._bypassed_remote_prefill_reqs = set()
     sched._finished_request_blocks = {}
     sched._newly_finished_push_blocks = {}
     sched._push_registration_timeout = (
