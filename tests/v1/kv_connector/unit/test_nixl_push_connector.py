@@ -428,6 +428,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._reqs_to_process = set()
         w._reqs_to_send = {}
         w._remote_stages = {}
+        w._layout_reads = set()
         w._local_desc_lists = {}
         w._physical_blocks_per_group = [1]
         w._remote_physical_blocks_per_group = {}

@@ -465,12 +465,21 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         meta.remote.block_ids = self._logical_to_kernel_block_ids(
             meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
         )
-        local_ids, remote_ids = self._layout_desc_ids(
-            layout_pairs,
-            meta.local_physical_block_ids,
-            meta.remote.block_ids,
-            meta.remote.num_tokens,
+        try:
+            local_ids, remote_ids = self._layout_desc_ids(
+                layout_pairs,
+                meta.local_physical_block_ids,
+                meta.remote.block_ids,
+                meta.remote.num_tokens,
+            )
+        except ValueError as e:
+            logger.error("Declining remote read of request %s: %s", req_id, e)
+            self._handle_failed_transfer(req_id, None, self._recv_failures)
+            return
+        self._zero_unread_layout_tokens(
+            layout_pairs, meta.local_physical_block_ids, meta.remote.num_tokens
         )
+        self._layout_reads.add(req_id)
         ((remote_rank,), *_) = self.source_ranks[engine_id]
         (stage,) = self._remote_stages[engine_id].values()
         self._read_blocks(

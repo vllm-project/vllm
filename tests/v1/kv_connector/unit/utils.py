@@ -964,6 +964,7 @@ def remote_stage(worker: Any, engine_id: str, pp_rank: int = 0) -> "_RemoteStage
 
     if not isinstance(getattr(worker, "_remote_stages", None), dict):
         worker._remote_stages = {}
+        worker._layout_reads = set()
     return worker._remote_stages.setdefault(engine_id, {}).setdefault(
         pp_rank,
         _RemoteStage(

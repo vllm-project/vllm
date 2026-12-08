@@ -540,6 +540,7 @@ def _register_overlaid_mla_worker(
     worker._registered_descs = []
     worker.dst_num_blocks = {}
     worker._remote_stages = {}
+    worker._layout_reads = set()
     worker.kv_caches_base_addr = defaultdict(dict)
     worker.kv_cache_layout = "LBNHC"
     worker.host_buffer_kv_cache_layout = "LBNHC"
@@ -2960,13 +2961,15 @@ def test_pull_into_hisparse_host_pool_of_mla_kda_hybrid():
     assert not any(t.any() for t in d_pages.values()), "D bytes outside the request"
 
 
-def _layout_paired_side(engine_id, hisparse, mamba=True):
+def _layout_paired_side(
+    engine_id, hisparse, mamba=True, indexer_backend=DeepseekV32IndexerBackend
+):
     """GLM-5.3-Flash in miniature: two sparse MLA layers, their FP8 indexers
-    (4 tokens per row: a page holds its rows' values, then their scales) and
-    two KDA layers. P plans plain groups of 12-token blocks. D plans as
-    HiSparse does: MLA in a host pool of 4-token blocks its kernels split in
-    two, indexers in 8-token blocks of two padded 4-token pages, and a group
-    per KDA layer."""
+    (4 tokens per row: a page holds its rows' values, then their scales), an
+    indexer tail ring and two KDA layers. P plans plain groups of 12-token
+    blocks. D plans as HiSparse does: MLA in a host pool of 4-token blocks its
+    kernels split in two, indexers in 8-token blocks of two padded 4-token
+    pages, and a group per KDA layer."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
     )
@@ -2994,15 +2997,22 @@ def _layout_paired_side(engine_id, hisparse, mamba=True):
         page_size_padded=128,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
+    tail_spec = AttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=8, head_size_v=0, dtype=torch.uint8
+    )
     mla, idx, kda = (
         [f"{kind}.{i}" for i in range(2 if mamba or kind != "kda" else 0)]
         for kind in ("mla", "idx", "kda")
     )
-    specs: dict[str, MLAAttentionSpec | MambaSpec] = {
+    specs: dict[str, AttentionSpec | MambaSpec] = {
         **dict.fromkeys(mla, mla_spec),
         **dict.fromkeys(idx, idx_spec),
         **dict.fromkeys(kda, kda_spec),
+        "tail": tail_spec,
     }
+    tail_group = make_kv_cache_group(
+        ["tail"], CircularBufferManager.layer_config(tail_spec)
+    )
     num_blocks = {name: gpu_num_blocks for name in specs}
     if hisparse:
         num_blocks |= dict.fromkeys(mla, host_num_blocks)
@@ -3010,6 +3020,7 @@ def _layout_paired_side(engine_id, hisparse, mamba=True):
             make_kv_cache_group(mla, mla_spec, host_resident=True),
             make_kv_cache_group(idx, idx_spec),
             *(make_kv_cache_group([name], kda_spec) for name in kda),
+            tail_group,
         ]
     else:
         full = FullAttentionManager.config()
@@ -3018,6 +3029,7 @@ def _layout_paired_side(engine_id, hisparse, mamba=True):
                 {name: KVCacheLayerConfig(full, specs[name]) for name in mla + idx}
             ),
             *([make_kv_cache_group(kda, kda_spec)] if kda else []),
+            tail_group,
         ]
     kv_cache_config = KVCacheConfig(
         num_blocks=gpu_num_blocks,
@@ -3051,7 +3063,7 @@ def _layout_paired_side(engine_id, hisparse, mamba=True):
     for name in mla + idx:
         layer = MagicMock(spec=AttentionLayerBase)
         layer.get_attn_backend.return_value = (
-            mla_backend if name in mla else DeepseekV32IndexerBackend
+            mla_backend if name in mla else indexer_backend
         )
         if name in idx:
             # The kernel view the model runner binds: 4-token rows in pages.
@@ -3091,14 +3103,16 @@ def _layout_paired_side(engine_id, hisparse, mamba=True):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("cached_tokens", [0, 8])
+@pytest.mark.parametrize("num_tokens", [22, 17])
 def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
-    cached_tokens,
+    num_tokens, cached_tokens
 ):
     """A HiSparse decoder of GLM-5.3-Flash plans other cache groups and block
     sizes than its prefiller (8-token indexer blocks against 12-token ones), so
     D pairs each layer's blocks by token position: every token D does not
-    hold yet of every MLA and indexer layer (values and scales) and every KDA
-    state arrives where D keeps it, and nothing else in D changes. A prefix
+    hold yet of every MLA and indexer layer (values and scales), every KDA
+    state and the tail ring's block arrive where D keeps them. The rest of
+    the request's blocks is zeroed and nothing else in D changes. A prefix
     hit leaves D's lists without the blocks of the cached tokens."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
@@ -3106,11 +3120,16 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
 
     p, p_pages, kda_spec = _layout_paired_side("P", hisparse=False)
     d, d_pages, _ = _layout_paired_side("D", hisparse=True)
-    num_tokens = 22
-    p_ids = [[1, 2], [3]]
-    d_ids = [list(range(19, 7, -1)), [5, 3, 1], [2], [4]]
-    d_ids[0] = d_ids[0][cached_tokens // 2 :]
-    d_ids[1] = d_ids[1][cached_tokens // 8 :]
+    for pages in d_pages.values():
+        pages.fill_(0xEE)
+    p_ids = [[1, 2], [3], [4, 5]]
+    d_ids = [
+        list(range(19, 19 - 2 * math.ceil(num_tokens / 4), -1))[cached_tokens // 2 :],
+        [5, 3, 1][cached_tokens // 8 : math.ceil(num_tokens / 8)],
+        [2],
+        [4],
+        [3],
+    ]
     state_bytes = sum(
         math.prod(shape) * dtype.itemsize
         for shape, dtype in zip(kda_spec.shapes, kda_spec.dtypes)
@@ -3146,6 +3165,7 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
     for name in ("kda.0", "kda.1"):
         state = p_pages[name][p_ids[1][0]][:state_bytes]
         state.copy_(tag(state, name))
+    p_pages["tail"][p_ids[2][-1]].copy_(tag(p_pages["tail"][0], "tail"))
 
     meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
         p.xfer_handshake_metadata.agent_metadata_bytes
@@ -3190,8 +3210,21 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
         if not torch.equal(state, tag(state, name)):
             wrong.append(name)
         state.zero_()
+    tail = d_pages["tail"][d_ids[4][0]]
+    if not torch.equal(tail, tag(tail, "tail")):
+        wrong.append("tail")
+    tail.zero_()
     assert not wrong, wrong[:8]
-    assert not any(t.any() for t in d_pages.values()), "D bytes outside the request"
+    # Bytes no kernel reads: indexer page padding, Mamba page padding.
+    read_bytes = {"idx": lambda rows: rows.view(len(rows), -1, 136)[..., :132]}
+    read_bytes["kda"] = lambda rows: rows[:, :state_bytes]
+    for name, group in {**d_group, "kda.0": 2, "kda.1": 3, "tail": 4}.items():
+        rows, ids = d_pages[name], d_ids[group]
+        others = torch.ones(len(rows), dtype=torch.bool)
+        others[ids] = False
+        assert (rows[others] == 0xEE).all(), f"{name}: D bytes outside the request"
+        content = read_bytes.get(name[:3], lambda rows: rows)(rows[ids])
+        assert not content.any(), f"{name}: stale bytes in the request's blocks"
 
 
 @pytest.mark.cpu_test
@@ -3204,6 +3237,23 @@ def test_token_layout_pairing_is_only_for_mamba_hybrids():
         p.xfer_handshake_metadata.agent_metadata_bytes
     )
     with pytest.raises(AssertionError, match="not divisible by remote block size"):
+        _register_remote_agents(d, meta, 1)
+
+
+@pytest.mark.cpu_test
+def test_token_layout_pairing_refuses_undeclared_positional_layers():
+    """Positional layers whose backend does not declare its page layout (here
+    an indexer subclass) are refused rather than paired as whole blocks."""
+    p, _, _ = _layout_paired_side(
+        "P", hisparse=False, indexer_backend=KimiK3IndexerBackend
+    )
+    d, _, _ = _layout_paired_side(
+        "D", hisparse=True, indexer_backend=KimiK3IndexerBackend
+    )
+    meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+        p.xfer_handshake_metadata.agent_metadata_bytes
+    )
+    with pytest.raises(NotImplementedError, match="do not both declare"):
         _register_remote_agents(d, meta, 1)
 
 
