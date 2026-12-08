@@ -1621,6 +1621,9 @@ class _SparseDiskServer:
     def resume_generation(self):
         pass
 
+    def is_paused(self):
+        return False
+
 
 @pytest.fixture
 def _sparse_disk(tmp_path, monkeypatch):
@@ -2503,6 +2506,13 @@ class TestTrainerManagedPause:
         engine.send_weights()
         assert client.order == ["pause:keep", "start", "update", "finish", "resume"]
         assert not client.paused
+
+        # A pause the caller made before the update outlasts it.
+        client.paused = True
+        client.order.clear()
+        engine.send_weights()
+        assert client.order == ["pause:keep", "start", "update", "finish"]
+        assert client.paused
 
 
 class TestModuleSource:

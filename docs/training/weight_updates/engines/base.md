@@ -238,7 +238,7 @@ type, constructed by the `trainer_init` classmethod factory, and driven by `send
 
 `send_weights` must wrap the apply in `self._pause_for_update()`, which pauses
 generation through the client per `TrainerInitInfo.pause_mode` and resumes it on
-success. Keep trainer-side work that does not touch the live weights outside it.
+success, unless generation was already paused. Keep trainer-side work that does not touch the live weights outside it.
 If the worker side of your `init_transfer_engine` runs a collective (for example
 creating an NCCL group), wrap the sender's `init_weight_transfer_engine` call in
 `self._pause_for_init()`: a collective running alongside live traffic can

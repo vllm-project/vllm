@@ -304,6 +304,9 @@ def trainer_broadcast_tensor_uid(
         def resume_generation(self):
             pass
 
+        def is_paused(self):
+            return False
+
     dtype = getattr(torch, tensor_dtype)
     model = torch.nn.Module()
     test_module = torch.nn.Module()

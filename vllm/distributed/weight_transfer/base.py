@@ -702,6 +702,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         self.source = source
         self.pause_mode: PauseMode = "keep"
         self.pause_clear_cache = True
+        # Set while a failed update leaves its own pause in place.
+        self._holds_pause = False
 
     def _apply_pause_config(self, init_info: TrainerInitInfo) -> None:
         """Validate and take the pause settings; call early in `trainer_init`."""
@@ -717,7 +719,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
 
     @contextmanager
     def _pause_for_update(self) -> Generator[None]:
-        """Pause generation on the sender around the apply; resume on success.
+        """Pause generation on the sender around the apply; resume on success
+        unless the caller had already paused it.
 
         Stays paused on failure, so partial weights never serve.
         """
@@ -725,9 +728,12 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
             yield
             return
         client = self.client
+        caller_paused = not self._holds_pause and client.is_paused()
+        # Pause even if already paused, so the configured cache clear still runs.
         client.pause_generation(
             mode=self.pause_mode, clear_cache=self.pause_clear_cache
         )
+        self._holds_pause = not caller_paused
         try:
             yield
         except Exception:
@@ -737,6 +743,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
                 "call resume_generation on the client."
             )
             raise
+        if caller_paused:
+            return
         try:
             client.resume_generation()
         except Exception as e:
@@ -744,6 +752,7 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
                 "Weights were installed but resume_generation failed; "
                 "generation is still paused."
             ) from e
+        self._holds_pause = False
 
     @contextmanager
     def _pause_for_init(self) -> Generator[None]:
