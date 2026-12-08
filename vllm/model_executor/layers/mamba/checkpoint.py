@@ -109,6 +109,7 @@ class MambaPrefillCheckpointExporter:
         recurrent_state: torch.Tensor | None = None,
         recurrent_rows: torch.Tensor | None = None,
         token_indices: torch.Tensor | None = None,
+        trackers: torch.Tensor | None = None,
     ) -> None:
         state_len = (
             self.state_len if self.state_len is not None else conv_state.shape[-1]
@@ -130,6 +131,13 @@ class MambaPrefillCheckpointExporter:
         else:
             assert recurrent_state is not None
             recurrent_row_size = recurrent_checkpoint[0].numel()
+        if trackers is not None:
+            assert (
+                trackers.ndim == 2
+                and trackers.shape[1] == 2
+                and trackers.stride(1) == 1
+                and trackers.dtype == torch.int32
+            )
         block_size = 512
         store_cache_checkpoints_kernel[
             (
@@ -149,6 +157,7 @@ class MambaPrefillCheckpointExporter:
             token_indices
             if token_indices is not None
             else cu_seqlens.new_empty(0, dtype=torch.int64),
+            trackers if trackers is not None else conv_state,
             raw_qkv.stride(0),
             raw_qkv.stride(1),
             conv_state.stride(0),
@@ -157,12 +166,14 @@ class MambaPrefillCheckpointExporter:
             recurrent_checkpoint.stride(0),
             recurrent_state.stride(0),
             checkpoint.checkpoint_offsets.stride(0),
+            trackers.stride(0) if trackers is not None else 0,
             state_len,
             width,
             recurrent_row_size,
             NULL_BLOCK_ID,
             has_recurrent,
             recurrent_rows is not None,
+            trackers is not None,
             int(token_indices is not None),
             block_size,
         )
@@ -170,7 +181,11 @@ class MambaPrefillCheckpointExporter:
 
 @triton.jit(
     do_not_specialize=["has_token_map"],
-    do_not_specialize_on_alignment=["token_indices_ptr", "recurrent_rows_ptr"],
+    do_not_specialize_on_alignment=[
+        "token_indices_ptr",
+        "recurrent_rows_ptr",
+        "trackers_ptr",
+    ],
 )
 def store_cache_checkpoints_kernel(
     x_ptr,
@@ -182,6 +197,7 @@ def store_cache_checkpoints_kernel(
     checkpoint_state_indices_ptr,
     recurrent_rows_ptr,
     token_indices_ptr,
+    trackers_ptr,
     x_stride_0,
     x_stride_1,
     state_stride_0,
@@ -190,12 +206,14 @@ def store_cache_checkpoints_kernel(
     checkpoint_stride_0,
     recurrent_state_stride_0,
     checkpoint_offset_stride,
+    tracker_stride_0,
     STATE_LEN: tl.constexpr,
     WIDTH: tl.constexpr,
     RECURRENT_ROW_SIZE: tl.constexpr,
     NULL_STATE_IDX: tl.constexpr,
     HAS_RECURRENT: tl.constexpr,
     HAS_RECURRENT_ROWS: tl.constexpr,
+    HAS_TRACKERS: tl.constexpr,
     has_token_map,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -206,6 +224,11 @@ def store_cache_checkpoints_kernel(
         checkpoint_offsets_ptr + seq_idx * checkpoint_offset_stride
     )
     valid_checkpoint = (state_idx != NULL_STATE_IDX) & (checkpoint_offset > 0)
+    if HAS_TRACKERS and tl.program_id(1) == 0:
+        # Detached checkpoints are canonical, so clear any recycled slot's ring tracker.
+        tracker_row = trackers_ptr + state_idx * tracker_stride_0
+        tl.store(tracker_row, 0, mask=valid_checkpoint)
+        tl.store(tracker_row + 1, 0, mask=valid_checkpoint)
     # Only the leading programs cover conv columns; the rest skip the window.
     if tl.program_id(1) * BLOCK_SIZE < WIDTH * STATE_LEN:
         valid_conv = (

@@ -162,9 +162,13 @@ def test_exporter_stores_each_callers_checkpoints(
     ]
     expected_conv = conv_state.clone()
     expected_recurrent = recurrent_state.clone()
+    tracker_page = torch.full((NUM_SLOTS, 8), 7, dtype=torch.int32, device=device)
+    expected_page = tracker_page.clone()
     for i, (offset, slot) in enumerate(zip(OFFSETS, STATE_SLOTS)):
         if offset == 0 or slot == NULL_BLOCK_ID:
             continue
+        if caller == "glm5next-flashkda":
+            expected_page[slot, 2:4] = 0
         end = int(cu_seqlens[i]) + offset
         window = token_indices[end - c.conv_window : end]
         expected_conv[slot, :, : c.conv_window] = raw_qkv[window].T
@@ -177,6 +181,8 @@ def test_exporter_stores_each_callers_checkpoints(
         torch.tensor(STATE_SLOTS, dtype=torch.int32, device=device),
     )
     kwargs: dict = {}
+    if caller == "glm5next-flashkda":
+        kwargs["trackers"] = tracker_page[:, 2:4]
     if c.recurrent != "none":
         kwargs.update(recurrent_checkpoint=emitted, recurrent_state=recurrent_state)
     if c.recurrent == "rows":
@@ -193,6 +199,7 @@ def test_exporter_stores_each_callers_checkpoints(
 
     assert torch.equal(conv_state, expected_conv)
     assert torch.equal(recurrent_state, expected_recurrent)
+    assert torch.equal(tracker_page, expected_page)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")

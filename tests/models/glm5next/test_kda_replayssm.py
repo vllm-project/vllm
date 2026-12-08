@@ -12,6 +12,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
 )
 from vllm.config import SpeculativeConfig, set_current_vllm_config
+from vllm.forward_context import set_forward_context
 from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
 from vllm.models.glm5next.common.model import Glm5NextForCausalLM
 from vllm.models.glm5next.nvidia import kda_replayssm
@@ -319,23 +320,91 @@ def test_materialize_matches_fp64_replay(replay_layers):
         torch.testing.assert_close(state, expected, atol=1e-5, rtol=1e-5)
 
 
-@requires_replayssm_gpu
-def test_ring_block_folds_before_precopy_and_publishes(replay_layers):
-    config, layers = replay_layers
-    layer = layers[0]
+def _precopy_context(config, layer, table, num_blocks):
     group = KVCacheGroup.from_layers({layer.prefix: layer.get_kv_cache_config(config)})
-    device = torch.device("cuda")
-    kv_config = get_kv_cache_config_from_groups(config, [group], num_blocks=4)
+    device = table.device
+    kv_config = get_kv_cache_config_from_groups(config, [group], num_blocks=num_blocks)
     forward_context = {layer.prefix: layer}
     bind_kv_cache_to_layers(
         allocate_kv_cache(kv_config, device, KVCacheLayout.LBNHC), forward_context
     )
     copy = Glm5NextForCausalLM.get_mamba_state_copy_funcs({layer.mamba_type})
-    ctx = MambaSpecDecodeGPUContext.create(1, kv_config, copy, forward_context, device)
-    table = torch.tensor([[1, 2, 3]], dtype=torch.int32, device=device)
+    ctx = MambaSpecDecodeGPUContext.create(
+        len(table), kv_config, copy, forward_context, device
+    )
     ctx.initialize_from_forward_context(
         kv_config, forward_context, copy, [table], [table]
     )
+    return ctx
+
+
+@requires_replayssm_gpu
+@pytest.mark.parametrize("stale", [[31, 2], [-1090470143, 1065353216]])
+@torch.inference_mode()
+def test_detached_prefill_checkpoint_survives_precopy(
+    replay_layers, workspace_init, stale
+):
+    config, (layer, _) = replay_layers
+    device = torch.device("cuda")
+    config.cache_config.mamba_block_size = 64
+    table = torch.tensor([[0, 3, 0], [4, 0, 0]], dtype=torch.int32, device=device)
+    ctx = _precopy_context(config, layer, table, num_blocks=5)
+    assert ctx.replayssm is not None
+    _, state, u, k, g, trackers = layer.kv_cache
+    for weight in layer.parameters():
+        weight.zero_()
+    layer.process_weights_after_loading()
+    state[1].fill_(9)
+    state[2].fill_(5)
+    u[2].fill_(1)
+    k[2].fill_(2)
+    g[2].zero_()
+    trackers[:2] = trackers.new_tensor([[7, 3], stale])
+    lens = [70, 8]
+    common = create_common_attn_metadata(BatchSpec(lens, lens), 64, device)
+    common.block_table_tensor = table
+    common.mamba_prefill_checkpoints = {0: (64, 1)}
+    builder = layer.get_attn_backend().get_builder_cls()(
+        layer.get_kv_cache_spec(config), [layer.prefix], config, device
+    )
+    meta = builder.build(0, common)
+    hidden = torch.zeros(
+        78, config.model_config.get_hidden_size(), dtype=torch.bfloat16, device=device
+    )
+    with (
+        set_current_vllm_config(config),
+        set_forward_context({layer.prefix: meta}, config),
+    ):
+        layer(hidden, torch.arange(len(hidden), device=device))
+    one = table.new_ones(2)
+    zero = torch.zeros_like(one)
+    query = table.new_tensor(lens)
+    ctx.replayssm.postprocess(
+        idx_mapping=None,
+        query_metadata=query,
+        query_metadata_is_cumulative=False,
+        num_computed_tokens=query,
+        num_computed_is_post_step=True,
+        num_accepted_tokens=one,
+        is_prefilling=one.bool(),
+        live_cols=table.new_tensor([1, 0]),
+        num_reqs=2,
+    )
+    assert trackers[:2].tolist() == [[7, 3], [0, 0]]
+    table[0] = table.new_tensor([1, 2, 3])
+    ctx.run_fused_precopy(1, one, zero, one, None)
+    ctx.replayssm.reset_new_slots(
+        idx_mapping=None, src_cols=zero, dst_cols=one, num_reqs=1
+    )
+    assert (state[1:3] == 0).all()
+
+
+@requires_replayssm_gpu
+def test_ring_block_folds_before_precopy_and_publishes(replay_layers):
+    config, (layer, _) = replay_layers
+    device = torch.device("cuda")
+    table = torch.tensor([[1, 2, 3]], dtype=torch.int32, device=device)
+    ctx = _precopy_context(config, layer, table, num_blocks=4)
     conv, state, u, k, g, trackers = layer.kv_cache
     conv[1].fill_(3)
     state[1].fill_(1)

@@ -821,6 +821,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 recurrent_checkpoint=checkpoint_state,
                 recurrent_state=recurrent_state,
                 cu_seqlens=cu_seqlens,
+                trackers=self.kv_cache[-1] if self.use_replayssm else None,
             )
         return out, final_state
 
@@ -1164,6 +1165,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 recurrent_state=state,
                 cu_seqlens=cu_seqlens,
                 recurrent_rows=plan.rows,
+                trackers=self.kv_cache[-1] if self.use_replayssm else None,
             )
         return out
 
@@ -1545,6 +1547,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                             recurrent_checkpoint=checkpoint_state,
                             recurrent_state=recurrent_state,
                             cu_seqlens=prefill_query_start_loc,
+                            trackers=self.kv_cache[-1] if self.use_replayssm else None,
                         )
                 # Init cache
                 scatter_states(

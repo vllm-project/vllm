@@ -238,7 +238,14 @@ def _plan_folds_before_copy(
         tl.store(sources + offset, tl.where(fold, src, PAD))
         tl.store(targets + offset, tl.where(fold, src, PAD))
     _store_trackers(
-        tracker_ptrs, tracker_strides, first, layers, src, (start + count) % R, 0, fold
+        tracker_ptrs,
+        tracker_strides,
+        first,
+        layers,
+        src,
+        (start + count) & (R - 1),
+        0,
+        fold,
     )
 
 
@@ -277,7 +284,7 @@ def _materialize_kernel(
     records = rows[:, None] < count
     req_idx = req if idx_mapping is None else tl.load(idx_mapping + req)
     live_col = 0 if live_cols is None else tl.load(live_cols + req_idx)
-    ring_rows = (tl.load(ring_start + req) + rows) % R
+    ring_rows = (tl.load(ring_start + req) + rows) & (R - 1)
     ring = head * R * D + ring_rows[:, None] * D + offs[None, :]
     state = head * D * D + offs[:, None] * D + offs[None, :]
     for layer in range(first_layer, min(first_layer + LAYERS, num_layers)):
