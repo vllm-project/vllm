@@ -985,4 +985,41 @@ body or thread was read: frame = account-owned repositories this record never na
 counted 33, pool = 25 units by the C4 proxy rule, gold blind by two independent readers, C5 drawn from that gold).
 **If bar 1 fails there, S1 is parked as a reading list — decision, cited passages, draft ask — never a sender.**
 
+## C5: the fifth blind corpus, built and golded before any pass
+
+`c5-preregistration.md` is committed here verbatim (sha256 `271f5d15bc95…`), written at 08:05Z before any
+repository count, title, body or thread of C5 was read. The v15 smoke and its two view corrections were written
+above before it.
+
+**Frame.** Every account-owned repository this record never named (the four it has named are excluded), one
+search each: `is:open author:jsboige updated:<2026-12-06`. Counts: `livresagites` **33**, `MetaGeneticSharp` 2,
+`IISManagement` 1, `jsboige-mcp-servers` 1, `safari3-ia` 1, the other eight 0. `livresagites` is chosen on the
+pre-registered rule (most matches).
+
+**Pool.** 25 units: the frame holds exactly **one** artifact matching the P proxy, and 24 of the 32 without,
+seed 20261208. Frozen, dumped, then briefed.
+
+**An instrument defect caught before any reader ran.** The first brief at a 400 000-byte limit packed all 25 units
+into one group, so partitions A and B were the *same* file and reader independence was nil. Re-run at 60 000:
+8 + 17 and 13 + 12, "B groups identical to an A group: 0 of 2". No reader had started; the defect costs nothing
+but a re-run.
+
+**Gold, 8 blind `sol` readers, two differently composed partitions per corpus half.** The 25: 24 agreed, one
+disagreement (`#155`, `registre` vs `relancer`) sent to a third reader, who answered `relancer`; majority, 2 of 3.
+
+**Pool gold: 22 `relancer`, 2 `pause`, 1 `registre`** — 3 non-`relancer` (12 %), below the pre-registered floor of
+9, so the one enlargement applies. The pre-registration asks for 24 more units; **the frame only held 8** (0 with P,
+8 without), and its own rule says a smaller half gives all its units. 8 drawn, each read by two blind readers:
+**8 of 8 agreed, no adjudication**, 5 `relancer`, 2 `pause`, 1 `registre`.
+
+**Enlarged pool = the whole frame**: 33 units, gold 27 `relancer`, 4 `pause`, 2 `registre`; 6 non-`relancer`
+(**18.2 %**), exactly the floor of 6, so the corpus runs.
+
+**C5 = 24 units**: the 6 non-`relancer` + 18 `relancer` drawn from the 27, seed 20261208. Constant-`relancer`
+baseline **75.0 %**; confidence 16 high, 7 medium, 1 low; `who` 22 `us`, 2 `user`.
+
+**Disclosure, for the bars' reading**: C5's threads are **thin** — 35 comments over 24 units, largest 5, none
+reaching 10. It tests the reading of a short thread's last exchange, not navigation of a long one. A bar passed
+here does not transfer to long threads without a corpus that has them.
+
 
