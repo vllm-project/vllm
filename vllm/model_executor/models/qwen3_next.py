@@ -18,7 +18,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
-from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
+from vllm.kernels.triton.fused_sigmoid_gate_mul import (
+    fused_sigmoid_gate_mul,
+    fused_sigmoid_gate_mul_fp8_block,
+)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -55,6 +58,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     get_quark_ocp_mx_group_size,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
 )
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -494,6 +498,18 @@ class Qwen3NextAttention(nn.Module):
                     orig_dtype=attn_output.dtype,
                     orig_shape=attn_output.shape,
                     quant_key=kFp8StaticTensorSym,
+                )
+            elif (
+                current_platform.is_cuda()
+                and get_input_quant_key(self.o_proj) == kFp8Dynamic128Sym
+            ):
+                data, scale = fused_sigmoid_gate_mul_fp8_block(attn_output, gate)
+                attn_output = QuantizedActivation(
+                    data=data,
+                    scale=scale,
+                    orig_dtype=attn_output.dtype,
+                    orig_shape=attn_output.shape,
+                    quant_key=kFp8Dynamic128Sym,
                 )
             else:
                 attn_output = fused_sigmoid_gate_mul(attn_output, gate)

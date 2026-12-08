@@ -4,7 +4,10 @@
 import pytest
 import torch
 
-from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
+from vllm.kernels.triton.fused_sigmoid_gate_mul import (
+    fused_sigmoid_gate_mul,
+    fused_sigmoid_gate_mul_fp8_block,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -138,3 +141,46 @@ def test_fused_sigmoid_gate_mul_fp8_strided_gate_falls_back():
 
     assert q.dtype == torch.float8_e4m3fn
     assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
+    reason="FP8 (e4m3fn) output requires NVIDIA SM89+",
+)
+@pytest.mark.parametrize(
+    "shape", [(1, 6144), (17, 6144), (5, 3072), (37, 1792), (0, 128)]
+)
+@pytest.mark.parametrize("strided_gate", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_fused_sigmoid_gate_mul_block_fp8_matches_chain(shape, strided_gate, dtype):
+    """Block FP8 preserves the rounded gate product and CUTLASS scale layout."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(shape[0])
+    x = torch.randn(shape, generator=generator, dtype=dtype, device="cuda")
+    x[:, :128] = 0
+    gate_shape = (shape[0], shape[1] * 2) if strided_gate else shape
+    gate = torch.randn(gate_shape, generator=generator, dtype=dtype, device="cuda")[
+        :, : shape[1]
+    ]
+    q, scale = fused_sigmoid_gate_mul_fp8_block(x, gate)
+    assert q.shape == x.shape
+    assert q.dtype == torch.float8_e4m3fn
+    assert scale.shape == (shape[0], shape[1] // 128)
+    if not q.numel():
+        return
+    ref_q, ref_scale = per_token_group_quant_fp8(
+        fused_sigmoid_gate_mul(x, gate),
+        128,
+        column_major_scales=True,
+        use_ue8m0=False,
+    )
+    torch.testing.assert_close(scale, ref_scale, atol=1e-7, rtol=1e-6)
+    assert scale.stride() == (1, shape[0])
+    dist = (_fp8_codes(q) - _fp8_codes(ref_q)).abs()
+    assert dist.max().item() <= 1
+    assert (dist > 0).float().mean().item() <= 1e-4
