@@ -457,7 +457,7 @@ def has_deep_ep_v1() -> bool:
 
 
 DEEPEP_V2_1_MIN_NCCL_VERSION_RAW = 23004  # 2.30.4
-DEEPEP_V2_5_MIN_NCCL_VERSION_RAW = 23203  # 2.32.3
+DEEPEP_EPBUFFER_MIN_NCCL_VERSION_RAW = 23203  # 2.32.3
 
 
 def _get_runtime_nccl_version() -> int | None:
@@ -488,7 +488,7 @@ def _format_nccl_raw_version(raw: int) -> str:
 def get_deep_ep_v2_buffer_class() -> type | None:
     """Return the installed DeepEP v2 buffer class, if any.
 
-    DeepEP 2.1 exposes `ElasticBuffer` and DeepEP 2.5 exposes `EPBuffer`.
+    DeepEP 2.1 exposes `ElasticBuffer` and DeepEP 2.6 exposes `EPBuffer`.
     """
     if not _has_module("deep_ep"):
         return None
@@ -504,8 +504,7 @@ def get_deep_ep_v2_buffer_class() -> type | None:
 def deep_ep_v2_unavailable_reason() -> str | None:
     """Why the DeepEP v2 API cannot be used, or None if it can.
 
-    Supports both the DeepEP 2.1 `ElasticBuffer` and DeepEP 2.5
-    `EPBuffer` APIs, each with its required runtime NCCL version.
+    Supports `ElasticBuffer` and `EPBuffer` with their required NCCL versions.
     """
     install_doc = "See tools/ep_kernels/README.md."
     if not _has_module("deep_ep"):
@@ -519,7 +518,7 @@ def deep_ep_v2_unavailable_reason() -> str | None:
             f"{install_doc}"
         )
     min_nccl_raw = (
-        DEEPEP_V2_5_MIN_NCCL_VERSION_RAW
+        DEEPEP_EPBUFFER_MIN_NCCL_VERSION_RAW
         if hasattr(deep_ep, "EPBuffer")
         else DEEPEP_V2_1_MIN_NCCL_VERSION_RAW
     )

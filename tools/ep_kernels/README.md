@@ -4,7 +4,7 @@ Large-scale cluster-level expert parallel, as described in the [DeepSeek-V3 Tech
 
 Here we break down the requirements in 2 steps:
 
-1. Build and install the Python libraries ([DeepEP](https://github.com/deepseek-ai/DeepEP)). The default revision is DeepEP 2.1; a 2.5 revision also initializes the bundled [DeepJIT](https://github.com/deepseek-ai/DeepJIT) submodule. This step does not require any privileged access. Any user can do it.
+1. Build and install the Python libraries ([DeepEP](https://github.com/deepseek-ai/DeepEP)). The default revision is DeepEP 2.1. The opt-in 2.6 build initializes the bundled [DeepJIT](https://github.com/deepseek-ai/DeepJIT) submodule.
 2. Configure NVIDIA driver to enable IBGDA. This step requires root access, and must be done on the host machine.
 
 Step 2 is necessary for multi-node deployment.
@@ -18,12 +18,10 @@ Step 2 is necessary for multi-node deployment.
 
 ## DeepEP versions
 
-The installer inspects the checked-out source and selects the 2.1 path when it
-finds `ElasticBuffer` or the 2.5 path when it finds `EPBuffer`. Only one
-`deep_ep` installation can exist in a Python environment because DeepEP 2.1
-and 2.5 provide the same package name but different v2 APIs. Use separate
-environments, or reinstall `deep_ep` when switching revisions. vLLM runtime
-detection accepts either v2 API.
+The installer selects build dependencies based on whether the checked-out
+source provides `ElasticBuffer` or `EPBuffer`. Both revisions install the
+same `deep_ep` package. Use separate environments or reinstall the package
+when switching revisions. vLLM detects either buffer API at runtime.
 
 ### DeepEP 2.1 (default)
 
@@ -38,24 +36,24 @@ with NVSHMEM. It requires:
 * NCCL 2.30.4 or newer
 * NVSHMEM 3.3.24 or newer
 
-### DeepEP 2.5
+### DeepEP 2.6
 
-The supported DeepEP 2.5 commit is
-`f6aa38fe06cd4a0489e7730365d4e0114970a2f3`, initializes DeepJIT, and does not
-install NVSHMEM. It requires:
+The opt-in DeepEP 2.6 pin is `7131f4b54a0cd354e41a879fae57830678583099`.
+Its build initializes DeepJIT and skips NVSHMEM setup. It requires:
 
 * Linux with Python 3.10 or newer
 * NVIDIA Hopper or newer GPUs
 * CUDA Toolkit 13.1 or newer, with support for the target GPU
 * A C++20 compiler and standard library with `std::format` support
+* elfutils development headers (`elfutils-devel` on RHEL or `libdw-dev` on Ubuntu)
 * PyTorch 2.10 or newer with CUDA support
 * NCCL 2.32.3 or newer
 * NVLink for intranode communication
 * RDMA networking for internode communication
 
-DeepEP upstream documents CUDA Toolkit 13.1 as its minimum supported version.
-For validation only, this branch was also built and tested successfully with
-CUDA Toolkit 13.0.88 on Hopper H200 GPUs.
+For elfutils headers in a user-managed directory, add its `include` directory
+to `CPLUS_INCLUDE_PATH` before building. If you use a separate GCC installation,
+include its `libstdc++.so.6` directory in `LD_LIBRARY_PATH` when running vLLM.
 
 The installer builds DeepEP's host extension against CUDA and NCCL. DeepJIT
 compiles the GPU communication kernels for the current device at runtime, so
@@ -65,11 +63,10 @@ CUDA toolkit and host compiler available at runtime for DeepJIT compilation.
 ## NCCL version requirement for DeepEPv2
 
 DeepEPv2 (`--all2all-backend deepep_v2`) uses the NCCL GIN (GPU-Initiated
-Networking) backend. DeepEP 2.1 requires NCCL >= 2.30.4 and DeepEP 2.5
+Networking) backend. DeepEP 2.1 requires NCCL >= 2.30.4 and DeepEP 2.6
 requires NCCL >= 2.32.3, both when DeepEP is built and at runtime. PyTorch
-pins an older release as a dependency (PyTorch 2.13 pins
-`nvidia-nccl-cu13==2.29.7`), so a plain install of vLLM is not enough. The
-default vLLM Docker image overrides NCCL for DeepEP 2.1.
+can pin an older NCCL version. The default vLLM Docker image overrides NCCL
+for DeepEP 2.1.
 
 Upgrade NCCL before running `install_python_libraries.sh`. Use
 `nvidia-nccl-cu12` on CUDA 12. For a custom NCCL installation, set
@@ -78,8 +75,9 @@ Upgrade NCCL before running `install_python_libraries.sh`. Use
 **With uv** (recommended):
 
 ```bash
-# Create an override file
-echo "nvidia-nccl-cu13>=2.30.4" > /tmp/nccl-override.txt
+# Use 2.32.3 for DeepEP 2.6.
+NCCL_MIN_VERSION=2.30.4
+echo "nvidia-nccl-cu13>=${NCCL_MIN_VERSION}" > /tmp/nccl-override.txt
 export UV_OVERRIDE=/tmp/nccl-override.txt
 
 # All subsequent uv pip install commands will respect the override
@@ -92,7 +90,9 @@ it, any `uv pip install` that resolves PyTorch again restores the pinned NCCL.
 To fix an existing environment:
 
 ```bash
-uv pip install "nvidia-nccl-cu13>=2.30.4" --no-deps
+# Use 2.32.3 for DeepEP 2.6.
+NCCL_MIN_VERSION=2.30.4
+uv pip install "nvidia-nccl-cu13>=${NCCL_MIN_VERSION}" --no-deps
 ```
 
 `install_python_libraries.sh` warns when the installed NCCL is too old. If
@@ -118,16 +118,15 @@ TORCH_CUDA_ARCH_LIST="9.0" bash tools/ep_kernels/install_python_libraries.sh
 TORCH_CUDA_ARCH_LIST="10.0" bash tools/ep_kernels/install_python_libraries.sh
 ```
 
-To build DeepEP 2.5, append
-`--deepep-ref f6aa38fe06cd4a0489e7730365d4e0114970a2f3` to either command.
+To build DeepEP 2.6, append
+`--deepep-ref 7131f4b54a0cd354e41a879fae57830678583099` to either command.
 The installer uses the buffer API to select NVSHMEM and the NCCL requirement.
 It applies the vendored GIN barrier and CUDA 13.5 symbol-parser patches only to
 the default DeepEP 2.1 pin.
 
-The Docker image builds the default DeepEP 2.1 commit. To use DeepEP 2.5,
-pass `--build-arg DEEPEP_COMMIT_HASH=f6aa38fe06cd4a0489e7730365d4e0114970a2f3`
-and `--build-arg NCCL_VERSION=2.32.3`. Use CUDA 13.1 or newer unless
-reproducing the tested CUDA 13.0.88 Hopper H200 build.
+The Docker image builds the default DeepEP 2.1 commit. To use DeepEP 2.6,
+pass `--build-arg DEEPEP_COMMIT_HASH=7131f4b54a0cd354e41a879fae57830678583099`
+and `--build-arg NCCL_VERSION=2.32.3` with a CUDA 13.1 or newer toolkit.
 
 Additional step for multi-node deployment:
 

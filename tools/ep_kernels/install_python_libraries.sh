@@ -138,19 +138,19 @@ clone_repo \
 
 if [[ -f DeepEP/deep_ep/buffers/ep.py ]] && \
     grep -q "class EPBuffer" DeepEP/deep_ep/buffers/ep.py; then
-    DEEPEP_API="2.5"
+    DEEPEP_API="EPBuffer"
     DEEPEP_V2_MIN_NCCL="2.32.3"
 elif [[ -f DeepEP/deep_ep/buffers/elastic.py ]] && \
     grep -q "class ElasticBuffer" DeepEP/deep_ep/buffers/elastic.py; then
-    DEEPEP_API="2.1"
+    DEEPEP_API="ElasticBuffer"
     DEEPEP_V2_MIN_NCCL="2.30.4"
 else
     echo "Error: Unsupported DeepEP revision; expected ElasticBuffer or EPBuffer." >&2
     exit 1
 fi
 
-if [[ "$DEEPEP_API" == "2.5" && "$NVSHMEM_VER_SPECIFIED" -eq 1 ]]; then
-    echo "Error: --nvshmem-ver is only valid with a DeepEP 2.1 revision." >&2
+if [[ "$DEEPEP_API" == "EPBuffer" && "$NVSHMEM_VER_SPECIFIED" -eq 1 ]]; then
+    echo "Error: --nvshmem-ver requires an NVSHMEM-based DeepEP revision." >&2
     exit 1
 fi
 
@@ -175,7 +175,7 @@ and then run this script again. See tools/ep_kernels/README.md."
     echo "$NCCL_WARNING" >&2
 fi
 
-if [[ "$DEEPEP_API" == "2.1" ]]; then
+if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
     # fetch nvshmem
     ARCH=$(uname -m)
     case "${ARCH,,}" in
@@ -206,7 +206,7 @@ fi
 
 cd DeepEP
 
-if [[ "$DEEPEP_API" == "2.1" ]]; then
+if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
     # Upstream supplies the NVLink fence, but completion still signals only QP 0.
     # Cover every context carrying RDMA puts until upstream provides that ordering.
     # Apply only to the pinned source revision; skip loudly on any other ref.
@@ -278,7 +278,7 @@ fi
 cuda_driver_stub_dir=$(dirname "$cuda_driver_stub")
 export LIBRARY_PATH="${cuda_driver_stub_dir}${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
-if [[ "$DEEPEP_API" == "2.1" ]]; then
+if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
     # DeepEP 2.1 links NCCL by SONAME, so pip installs need a search path.
     nccl_root_dir=${EP_NCCL_ROOT_DIR:-${NCCL_DIR:-}}
     if [[ -z "$nccl_root_dir" ]]; then

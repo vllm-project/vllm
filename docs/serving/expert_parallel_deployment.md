@@ -13,7 +13,7 @@ Before using EP, you need to install the necessary dependencies. We are actively
 
 !!! note "NCCL version (CUDA 13+)"
     The `deepep_v2` backend requires NCCL >= 2.30.4 with DeepEP 2.1 and
-    NCCL >= 2.32.3 with DeepEP 2.5. PyTorch ships an older NCCL, so you must
+    NCCL >= 2.32.3 with DeepEP 2.6. PyTorch ships an older NCCL, so you must
     upgrade it before building or running DeepEP. See the
     [EP kernels guide](../../tools/ep_kernels) for instructions.
 
@@ -26,7 +26,7 @@ DeepEP after changing that version.
 barrier visibility patch to pinned DeepEP 2.1 (`a56d6156`). It reports when the patch
 is already applied, warns when it skips the patch on a different ElasticBuffer
 revision, and aborts the build if application fails. Use a fresh build
-workspace before retrying a failed application. DeepEP 2.5 uses its own GIN
+workspace before retrying a failed application. DeepEP 2.6 uses its own GIN
 completion ordering.
 
 ### Backend Selection Guide

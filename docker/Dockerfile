@@ -548,7 +548,9 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         --mode wheel \
         ${DEEPEP_COMMIT_HASH:+--deepep-ref "$DEEPEP_COMMIT_HASH"} \
         ${NVSHMEM_VER:+--nvshmem-ver "$NVSHMEM_VER"} && \
-    find /tmp/ep_kernels_workspace/nvshmem -name '*.a' -delete
+    if [ -d /tmp/ep_kernels_workspace/nvshmem ]; then \
+        find /tmp/ep_kernels_workspace/nvshmem -name '*.a' -delete; \
+    fi
 #################### EXTENSIONS BUILD IMAGE ####################
 
 #################### WHEEL BUILD IMAGE ####################
