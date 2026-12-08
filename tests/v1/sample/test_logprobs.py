@@ -28,6 +28,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
 from ...conftest import HfRunner, VllmRunner
 
@@ -38,6 +39,16 @@ NONE = BatchLogprobsComposition.NONE
 SAMPLE = BatchLogprobsComposition.SAMPLE
 PROMPT = BatchLogprobsComposition.PROMPT
 SAMPLE_PROMPT = BatchLogprobsComposition.SAMPLE_PROMPT
+TRACE_TOKEN_ID = 100
+
+
+class _MaskTraceTokenLogitsProcessor(LogitsProcessor):
+    """Mask the trace token so replay ranks a `-inf` logit."""
+
+    def apply(self, logits: torch.Tensor, ctx) -> torch.Tensor:
+        logits[:, TRACE_TOKEN_ID] = float("-inf")
+        return logits
+
 
 # On ROCm, floating-point reductions in attention and GEMM kernels are
 # non-associative and sensitive to batch geometry. If the ref LLM and
@@ -1621,24 +1632,41 @@ def test_token_logprobs_large_batch_int64_row_offset():
     )
 
 
-def test_selected_token_rank_masks_padding_for_neg_inf_logit():
-    """Padding lanes must not count when the selected logit is -inf."""
+def test_trace_replay_rank_masks_padding_for_neg_inf_logit():
+    """Public trace replay rank must ignore padding for a -inf token."""
     if not current_platform.is_cuda_alike():
         pytest.skip("the logprob kernels are Triton")
-    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 
-    vocab_size = 32000
-    selected_token = 0
-    device = torch.device(current_platform.device_type)
-    logits = torch.zeros((1, vocab_size), device=device, dtype=torch.float32)
-    logits[0, selected_token] = float("-inf")
-    sampled_token_ids = torch.tensor(
-        [selected_token], device=logits.device, dtype=torch.int64
-    )
+    processor = "tests.v1.sample.test_logprobs:_MaskTraceTokenLogitsProcessor"
+    with VllmRunner(
+        "facebook/opt-125m",
+        max_model_len=16,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.1,
+        load_format="dummy",
+        enforce_eager=True,
+        enable_trace_replay=True,
+        logprobs_mode="processed_logits",
+        logits_processors=[processor],
+    ) as runner:
+        result = runner.llm.generate(
+            "Hello",
+            SamplingParams(
+                temperature=0,
+                max_tokens=1,
+                logprobs=0,
+                ignore_eos=True,
+                trace_decode_token_ids=[TRACE_TOKEN_ID],
+            ),
+        )[0]
+        vocab_size = runner.llm.llm_engine.vllm_config.model_config.get_vocab_size()
 
-    result = compute_topk_scores(logits, 0, sampled_token_ids)
-
-    assert result.selected_token_ranks.item() == vocab_size
+    logprobs = result.outputs[0].logprobs
+    assert logprobs is not None
+    assert logprobs[0] is not None
+    rank = logprobs[0][TRACE_TOKEN_ID].rank
+    assert rank is not None
+    assert rank == vocab_size
 
 
 @pytest.mark.parametrize("split_topk", [False, True])
