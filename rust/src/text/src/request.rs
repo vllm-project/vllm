@@ -162,6 +162,20 @@ pub struct SamplingParams {
     /// values below it are clamped up to it. The first and final outputs are
     /// always emitted immediately.
     pub stream_interval: Option<NonZeroU32>,
+    /// How output logprobs are returned; frontend-only, never sent to the
+    /// engine. `None` means `objects`.
+    pub logprobs_format: Option<LogprobsFormat>,
+}
+
+/// Response encoding of output (sample) logprobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogprobsFormat {
+    /// Per-token logprob objects.
+    #[default]
+    Objects,
+    /// Base64 `.npy` arrays: `sampled`, then `token_ids` and `logprobs`.
+    Arrays,
 }
 
 #[allow(clippy::derivable_impls)] // more explicit
@@ -197,6 +211,7 @@ impl Default for SamplingParams {
             routed_experts_prompt_start: None,
             vllm_xargs: None,
             stream_interval: None,
+            logprobs_format: None,
         }
     }
 }

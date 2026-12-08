@@ -179,6 +179,8 @@ pub fn lower_sampling_params(
         routed_experts_prompt_start,
         vllm_xargs,
         stream_interval,
+        // Frontend-only.
+        logprobs_format: _,
     } = sampling_params;
 
     validate_logprobs(

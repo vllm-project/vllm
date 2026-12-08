@@ -17089,7 +17089,7 @@ async fn raw_http_post(addr: &str, path: &str, body: String) -> (String, Vec<u8>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn raw_generate_npy_logprobs_http_framing_through_production_serve_loop() {
+async fn raw_generate_logprobs_arrays_http_framing_through_production_serve_loop() {
     // 20,000 positions: several encoded segments.
     let tokens: Vec<u32> = (100..20_100).collect();
     // Caller order, not rank order: the engine scores these in slots `1..=k`.
@@ -17115,7 +17115,7 @@ async fn raw_generate_npy_logprobs_http_framing_through_production_serve_loop() 
             .collect(),
     };
     let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
-        b"engine-raw-generate-npy-framing".to_vec(),
+        b"engine-raw-generate-arrays-framing".to_vec(),
         move |request_id| {
             RequestBatchOutputs {
                 outputs: vec![request_output_with_logprobs(
@@ -17169,12 +17169,15 @@ async fn raw_generate_npy_logprobs_http_framing_through_production_serve_loop() 
         },
     ));
 
-    // `npy` block: exact Content-Length.
+    // `arrays` block: exact Content-Length.
     let request = json!({
         "model": "Qwen/Qwen1.5-0.5B-Chat",
         "token_ids": [11, 22],
-        "sampling_params": {"max_tokens": 20_000, "logprob_token_ids": label_ids},
-        "logprobs_format": "npy"
+        "sampling_params": {
+            "max_tokens": 20_000,
+            "logprob_token_ids": label_ids,
+            "logprobs_format": "arrays"
+        }
     });
     let (head, body) = raw_http_post(&addr, "/inference/v1/generate", request.to_string()).await;
     assert!(head.starts_with("http/1.1 200"), "{head}");
@@ -17186,12 +17189,15 @@ async fn raw_generate_npy_logprobs_http_framing_through_production_serve_loop() 
     let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
     let logprobs = &json["choices"][0]["logprobs"];
     assert!(logprobs["content"].is_null());
-    let npy = BASE64
-        .decode(logprobs["npy"]["token_ids"].as_str().expect("token_ids"))
-        .expect("base64");
-    let ids = npy
-        .strip_prefix(crate::utils::npy_header("<i4", &[20_000, 3]).as_slice())
-        .expect("npy header");
+    let array = |key: &str, descr: &str, shape: &[usize]| {
+        let npy = BASE64.decode(logprobs["arrays"][key].as_str().expect(key)).expect("base64");
+        npy.strip_prefix(crate::utils::npy_header(descr, shape).as_slice())
+            .expect("npy header")
+            .to_vec()
+    };
+    let sampled = array("sampled", "<f4", &[20_000]);
+    assert!(sampled.chunks_exact(4).all(|word| word == (-0.1_f32).to_le_bytes()));
+    let ids = array("token_ids", "<i4", &[20_000, 3]);
     assert_eq!(ids.len(), 4 * 3 * 20_000);
     let row: Vec<u8> = label_ids.iter().flat_map(|&id| (id as i32).to_le_bytes()).collect();
     assert!(ids.chunks_exact(row.len()).all(|chunk| chunk == row));

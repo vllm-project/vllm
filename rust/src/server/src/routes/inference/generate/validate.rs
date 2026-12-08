@@ -3,7 +3,9 @@
 
 use vllm_llm::LlmInfo;
 
-use super::types::{GenerateOutputMode, GenerateRequest, LogprobsFormat};
+use vllm_text::LogprobsFormat;
+
+use super::types::{GenerateOutputMode, GenerateRequest};
 use crate::error::{ApiError, bail_invalid_request};
 
 /// Validate raw token-generate protocol invariants and reject unimplemented
@@ -22,31 +24,24 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
         );
     }
 
-    if request.logprobs_format == Some(LogprobsFormat::Npy) {
-        if request.stream {
-            bail_invalid_request!(
-                param = "logprobs_format",
-                "logprobs_format='npy' is not supported with stream=true"
-            );
-        }
+    let params = &request.sampling_params.inner;
+    if params.logprobs_format == Some(LogprobsFormat::Arrays) {
         if request.output_mode.unwrap_or_default() != GenerateOutputMode::Tokens {
             bail_invalid_request!(
                 param = "logprobs_format",
-                "logprobs_format='npy' requires output_mode='tokens'"
+                "logprobs_format='arrays' requires output_mode='tokens'"
             );
         }
-        let k = request.sampling_params.inner.num_logprobs();
-        if k.is_none_or(|k| k < 1) {
+        if params.num_logprobs().is_none() {
             bail_invalid_request!(
                 param = "logprobs_format",
-                "logprobs_format='npy' requires sampling_params.logprobs >= 1 or logprob_token_ids, got {}",
-                k.map_or("None".to_string(), |k| k.to_string())
+                "logprobs_format='arrays' requires sampling_params.logprobs or logprob_token_ids"
             );
         }
-        if request.sampling_params.inner.prompt_logprobs.is_some() {
+        if params.prompt_logprobs.is_some() {
             bail_invalid_request!(
                 param = "logprobs_format",
-                "logprobs_format='npy' is not supported with sampling_params.prompt_logprobs"
+                "logprobs_format='arrays' is not supported with sampling_params.prompt_logprobs"
             );
         }
     }
@@ -204,72 +199,52 @@ mod tests {
     }
 
     #[test]
-    fn validate_request_npy_logprobs_format() {
-        const K: &str = "logprobs_format='npy' requires sampling_params.logprobs >= 1 or logprob_token_ids, got";
-        for (stream, output_mode, sampling_params, expected) in [
-            (false, "tokens", json!({"logprobs": 1}), None),
-            (false, "tokens", json!({"logprobs": 128}), None),
-            (false, "tokens", json!({"logprob_token_ids": [7, 8]}), None),
+    fn validate_request_arrays_logprobs_format() {
+        const NO_LOGPROBS: &str =
+            "logprobs_format='arrays' requires sampling_params.logprobs or logprob_token_ids";
+        const PROMPT: &str =
+            "logprobs_format='arrays' is not supported with sampling_params.prompt_logprobs";
+        for (output_mode, sampling_params, expected) in [
+            ("tokens", json!({"logprobs": 0}), None),
+            ("tokens", json!({"logprobs": -1}), None),
+            ("tokens", json!({"logprob_token_ids": [7, 8]}), None),
             (
-                false,
-                "tokens",
-                json!({"logprobs": 2, "logprob_token_ids": [7, 8]}),
-                None,
-            ),
-            (
-                true,
-                "tokens",
-                json!({"logprobs": 5}),
-                Some("logprobs_format='npy' is not supported with stream=true".to_string()),
-            ),
-            (
-                false,
                 "text",
-                json!({"logprobs": 5}),
-                Some("logprobs_format='npy' requires output_mode='tokens'".to_string()),
+                json!({"prompt_logprobs": 1}),
+                Some("logprobs_format='arrays' requires output_mode='tokens'"),
             ),
-            (false, "tokens", json!({}), Some(format!("{K} None"))),
+            ("tokens", json!({"prompt_logprobs": 1}), Some(NO_LOGPROBS)),
             (
-                false,
                 "tokens",
                 json!({"logprob_token_ids": []}),
-                Some(format!("{K} None")),
+                Some(NO_LOGPROBS),
             ),
             (
-                false,
-                "tokens",
-                json!({"logprobs": 0}),
-                Some(format!("{K} 0")),
-            ),
-            (
-                false,
-                "tokens",
-                json!({"logprobs": -1}),
-                Some(format!("{K} -1")),
-            ),
-            (
-                false,
                 "tokens",
                 json!({"logprobs": 5, "prompt_logprobs": 1}),
-                Some(
-                    "logprobs_format='npy' is not supported with sampling_params.prompt_logprobs"
-                        .to_string(),
-                ),
+                Some(PROMPT),
             ),
         ] {
+            let mut sampling_params = sampling_params;
+            sampling_params["logprobs_format"] = json!("arrays");
             let request: GenerateRequest = serde_json::from_value(json!({
                 "token_ids": [11, 22],
-                "logprobs_format": "npy",
-                "stream": stream,
+                "stream": true,
                 "output_mode": output_mode,
                 "sampling_params": sampling_params
             }))
             .expect("parse request");
             let result = validate_request(&request).map_err(|error| {
                 assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
-                error.to_error_response().error.message
+                let error = error.to_error_response().error;
+                assert_eq!(error.param.as_deref(), Some("logprobs_format"));
+                error.message
             });
-            assert_eq!(result.err(), expected, "{output_mode} {sampling_params}");
+            assert_eq!(
+                result.err().as_deref(),
+                expected,
+                "{output_mode} {sampling_params}"
+            );
         }
     }
 

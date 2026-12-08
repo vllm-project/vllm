@@ -3,7 +3,7 @@
 
 mod convert;
 mod features;
-mod npy_logprobs;
+mod logprobs_arrays;
 mod types;
 mod validate;
 
@@ -31,7 +31,9 @@ use vllm_text::{
 
 use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
-use self::npy_logprobs::{NpyLogprobsAccumulator, npy_logprobs_response};
+use self::logprobs_arrays::{
+    LogprobsArraysAccumulator, chunk_logprobs_arrays, logprobs_arrays_response,
+};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
     GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
@@ -98,7 +100,13 @@ pub async fn generate(
         .then(|| extract_mm_response_info(mm_features.as_deref()))
         .flatten();
 
-    let prepared = prepare_generate_request(body, &lora_resolution, request_context, mm_features)?;
+    let prepared = prepare_generate_request(
+        body,
+        &lora_resolution,
+        request_context,
+        mm_features,
+        state.chat.text().model_vocab_size(),
+    )?;
     let request_span = tracing::info_span!(
         "generate",
         request_id = %prepared.request_id,
@@ -193,17 +201,17 @@ async fn collect_response(
     )
     .await
     .map_err(|error| text_request_error("failed to collect raw generate response", error))?;
-    let (collected, npy): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
-    let npy = npy
+    let (collected, arrays): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
+    let arrays = arrays
         .into_iter()
         .flatten()
-        .map(NpyLogprobsAccumulator::finish)
+        .map(LogprobsArraysAccumulator::finish)
         .collect::<Result<Vec<_>, _>>()
         .map_err(ApiError::server_error)?;
 
-    // The `npy` block replaces the rendered `content`.
+    // The `arrays` block replaces the rendered `content`.
     let render_options = ResponseOptions {
-        include_logprobs: options.include_logprobs && options.npy_logprobs.is_none(),
+        include_logprobs: options.include_logprobs && options.arrays_logprobs.is_none(),
         ..options
     };
     let responses = collected
@@ -221,38 +229,38 @@ async fn collect_response(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let response = merge_choice_responses(responses);
-    Ok(match options.npy_logprobs {
+    Ok(match options.arrays_logprobs {
         None => Json(response).into_response(),
-        Some(_) => npy_logprobs_response(response, npy),
+        Some(_) => logprobs_arrays_response(response, arrays),
     })
 }
 
-/// Collect one choice, encoding its `npy` logprobs as they arrive when
+/// Collect one choice, encoding its `arrays` logprobs as they arrive when
 /// requested.
 async fn collect_choice(
     text_stream: impl TextOutputStream,
     options: ResponseOptions,
-) -> vllm_text::Result<(CollectedTextOutput, Option<NpyLogprobsAccumulator>)> {
+) -> vllm_text::Result<(CollectedTextOutput, Option<LogprobsArraysAccumulator>)> {
     // Shared because `collect_output` takes a `'static` stream.
-    let npy = (options.npy_logprobs)
-        .map(|k| Arc::new(std::sync::Mutex::new(NpyLogprobsAccumulator::new(k))));
-    let sink = npy.clone();
+    let arrays = (options.arrays_logprobs)
+        .map(|k| Arc::new(std::sync::Mutex::new(LogprobsArraysAccumulator::new(k))));
+    let sink = arrays.clone();
     let collected = text_stream
         .map_ok(move |mut event| {
             if let (Some(sink), DecodedTextEvent::TextDelta { sampled, .. }) = (&sink, &mut event) {
-                (sink.lock().expect("npy accumulator lock"))
+                (sink.lock().expect("arrays accumulator lock"))
                     .push(sampled.token_ids.len(), sampled.logprobs.take());
             }
             event
         })
         .collect_output()
         .await?;
-    let npy = npy.map(|npy| {
-        (Arc::into_inner(npy).expect("the collected stream is dropped"))
+    let arrays = arrays.map(|arrays| {
+        (Arc::into_inner(arrays).expect("the collected stream is dropped"))
             .into_inner()
-            .expect("npy accumulator lock")
+            .expect("arrays accumulator lock")
     });
-    Ok((collected, npy))
+    Ok((collected, arrays))
 }
 
 impl ChoiceResponse for GenerateResponse {
@@ -311,8 +319,7 @@ async fn generate_chunk_stream(
         prompt_logprob_start: _,
         return_token_ids,
         output_mode,
-        // Rejected for streaming at validation.
-        npy_logprobs: _,
+        arrays_logprobs,
     }: ResponseOptions,
     mut mm_info: Option<MmResponseInfo>,
     mut y: TryYielder<GenerateStreamResponse, ApiError>,
@@ -387,14 +394,18 @@ async fn generate_chunk_stream(
             continue;
         }
 
-        let logprobs = if include_logprobs && !token_ids.is_empty() {
-            Some(choice_logprobs(
+        let logprobs = match arrays_logprobs {
+            // Every chunk carries arrays, empty ones included.
+            Some(k) => Some(
+                chunk_logprobs_arrays(k, token_ids.len(), logprobs)
+                    .map_err(ApiError::server_error)?,
+            ),
+            None if include_logprobs && !token_ids.is_empty() => Some(choice_logprobs(
                 logprobs.as_ref(),
                 output_mode,
                 default_return_tokens_as_token_ids,
-            )?)
-        } else {
-            None
+            )?),
+            None => None,
         };
 
         // Like Python, the spans and the routed-expert rows cover the whole
@@ -491,8 +502,8 @@ fn collect_generate(
         prompt_logprob_start,
         return_token_ids,
         output_mode,
-        // The caller renders output logprobs as the `npy` block instead.
-        npy_logprobs: _,
+        // The caller renders output logprobs as the `arrays` block instead.
+        arrays_logprobs: _,
     }: ResponseOptions,
     mm_info: Option<MmResponseInfo>,
 ) -> Result<GenerateResponse, ApiError> {
@@ -767,7 +778,7 @@ mod tests {
     use vllm_text::tokenizer::UnavailableTokenizer;
     use vllm_text::{DecodedTokenLogprob, TextDecodeOptions};
 
-    use super::npy_logprobs::tests::{decode_npy, engine_slots};
+    use super::logprobs_arrays::tests::{decode_arrays, engine_rows};
     use super::*;
 
     pub(super) fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
@@ -1643,7 +1654,7 @@ mod tests {
     ) -> Result<String, axum::http::StatusCode> {
         let response = collect_response(
             choices.into_iter().map(text_events).collect(),
-            "npy-1".to_string(),
+            "arrays-1".to_string(),
             "model".to_string(),
             0,
             ApiServerOptions::default(),
@@ -1660,7 +1671,7 @@ mod tests {
             "application/json"
         );
         // Every response carries a Content-Length: set explicitly for the
-        // streamed `npy` body, from the exact size of a buffered one.
+        // streamed `arrays` body, from the exact size of a buffered one.
         let length = (response.headers().get("content-length"))
             .map(|length| length.to_str().unwrap().parse().unwrap())
             .or(http_body::Body::size_hint(response.body()).exact());
@@ -1669,16 +1680,24 @@ mod tests {
         Ok(String::from_utf8(body.to_vec()).unwrap())
     }
 
-    fn npy_options(k: usize) -> ResponseOptions {
+    fn arrays_options(k: usize) -> ResponseOptions {
         ResponseOptions {
             include_logprobs: true,
-            npy_logprobs: Some(k),
+            arrays_logprobs: Some(k),
             ..Default::default()
         }
     }
 
+    /// The JSON of `choices[0].logprobs` built from `arrays` of base64 `.npy`
+    /// strings, the goldens being `np.save` output of the noted arrays.
+    fn arrays_json(sampled: &str, token_ids: &str, logprobs: &str) -> String {
+        format!(
+            r#"{{"content":null,"arrays":{{"sampled":"{sampled}","token_ids":"{token_ids}","logprobs":"{logprobs}"}}}}"#
+        )
+    }
+
     #[tokio::test]
-    async fn npy_body_is_exact() {
+    async fn arrays_body_is_exact() {
         let steps = |row: &[(u32, f32, u32)]| {
             vec![vec![step(
                 Some(&[11]),
@@ -1689,22 +1708,24 @@ mod tests {
         };
         let body = response_body(
             steps(&[(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)]),
-            npy_options(1),
+            arrays_options(2),
         )
         .await
-        .expect("npy response");
+        .expect("arrays response");
         assert_eq!(
             body,
             [
-                r#"{"request_id":"npy-1","model":"model","created":0,"usage":{"#,
+                r#"{"request_id":"arrays-1","model":"model","created":0,"usage":{"#,
                 r#""prompt_tokens":1,"total_tokens":2,"completion_tokens":1,"#,
                 r#""completion_tokens_details":null},"output_mode":"tokens","#,
-                r#""choices":[{"index":0,"logprobs":{"#,
-                r#""content":null,"npy":{"#,
-                // numpy2base64(np.array([[3]], "<i4")), (np.array([[-1.0]], "<f4"))
-                r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
-                r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/"}},"#,
-                r#""finish_reason":"length","stop_reason":null,"token_ids":[7],"#,
+                r#""choices":[{"index":0,"logprobs":"#,
+                // [-0.5] <f4, [[3, 9]] <i4, [[-1.0, -2.0]] <f4
+                &arrays_json(
+                    "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/",
+                    "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAACQAAAA==",
+                    "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/AAAAwA==",
+                ),
+                r#","finish_reason":"length","stop_reason":null,"token_ids":[7],"#,
                 r#""routed_experts":null,"sampling_mask":null,"weight_versions":null}],"#,
                 r#""prompt_logprobs":null,"prompt_token_id_logprobs":null,"#,
                 r#""prompt_token_ids":null,"mm_placeholders":null,"mm_hashes":null,"#,
@@ -1712,28 +1733,61 @@ mod tests {
             ]
             .concat()
         );
-        // Raw engine bits: the -inf candidate is not clamped.
+        // Raw engine bits: the NaN sampled logprob and -inf candidate are kept.
         let body = response_body(
             steps(&[(7, f32::NAN, 0), (3, f32::NEG_INFINITY, 1)]),
-            npy_options(1),
+            arrays_options(1),
         )
         .await
-        .expect("npy response");
-        assert!(
-            body.contains(concat!(
-                r#""logprobs":{"content":null,"npy":{"#,
-                r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
-                // numpy2base64(np.array([[-np.inf]], "<f4"))
-                r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAID/"}},"#
-            )),
-            "{body}"
+        .expect("arrays response");
+        // [nan] <f4, [[3]] <i4, [[-inf]] <f4
+        let expected = arrays_json(
+            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAMB/",
+            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA",
+            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAID/",
+        );
+        assert!(body.contains(&expected), "{body}");
+    }
+
+    #[tokio::test]
+    async fn arrays_with_k_zero_and_no_tokens_keep_their_shapes() {
+        // n = 2: one token, and a choice aborted before its first token.
+        let choices = vec![
+            vec![step(
+                Some(&[11]),
+                vec![7],
+                Some(&[position(&[(7, -0.5, 1), (8, -0.9, 2)])]),
+                Some(FinishReason::Length),
+            )],
+            vec![step(Some(&[11]), vec![], None, Some(FinishReason::Abort))],
+        ];
+        let body = response_body(choices, arrays_options(0)).await.expect("arrays response");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let logprobs = |index: usize| json["choices"][index]["logprobs"].to_string();
+        // [-0.5] <f4, zeros((1, 0)) <i4, zeros((1, 0)) <f4
+        assert_eq!(
+            logprobs(0),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+            )
+        );
+        // zeros((0,)) <f4, zeros((0, 0)) <i4, zeros((0, 0)) <f4
+        assert_eq!(
+            logprobs(1),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+            )
         );
     }
 
     #[tokio::test]
-    async fn npy_matches_default_render_of_the_same_rows() {
+    async fn arrays_match_default_render_and_streamed_chunks() {
         // Greedy rows (sampled token = top-1), so the default `top_logprobs`
-        // and the `npy` engine slots 1..=k name the same candidates.
+        // and the engine columns 1..=k name the same candidates.
         let rows: Vec<DecodedPositionLogprobs> = (0..300_u32)
             .map(|i| {
                 let mut entries = vec![(i, -0.1 - i as f32 * 1e-3, 1)];
@@ -1762,7 +1816,7 @@ mod tests {
             .unwrap(),
         );
         // Two choices (n = 2), each with its own block.
-        let npy = parse(response_body(vec![steps(), steps()], npy_options(3)).await.unwrap());
+        let arrays = parse(response_body(vec![steps(), steps()], arrays_options(3)).await.unwrap());
 
         let content = default["choices"][0]["logprobs"]["content"].as_array().unwrap();
         let default_top: Vec<(i32, f32)> = content
@@ -1775,24 +1829,61 @@ mod tests {
                 )
             })
             .collect();
-        let choices = npy["choices"].as_array().unwrap();
+        let choices = arrays["choices"].as_array().unwrap();
         assert_eq!(choices.len(), 2);
+        let expected = engine_rows(&rows, 3);
         for choice in choices {
             let logprobs = &choice["logprobs"];
             assert!(logprobs["content"].is_null());
             assert_eq!(choice["token_ids"], default["choices"][0]["token_ids"]);
             assert_eq!(choice["finish_reason"], "abort");
-            let (token_ids, bits) = decode_npy(&logprobs["npy"], [300, 3]);
-            assert_eq!((token_ids.clone(), bits.clone()), engine_slots(&rows, 3));
-            let npy_top: Vec<(i32, f32)> =
-                token_ids.into_iter().zip(bits.into_iter().map(f32::from_bits)).collect();
-            assert_eq!(npy_top, default_top);
+            let decoded = decode_arrays(&logprobs["arrays"], 300, 3);
+            assert_eq!(decoded, expected);
+            let arrays_top: Vec<(i32, f32)> =
+                decoded.1.into_iter().zip(decoded.2.into_iter().map(f32::from_bits)).collect();
+            assert_eq!(arrays_top, default_top);
         }
+
+        // Streamed chunks concatenate to the same arrays.
+        let chunks: Vec<GenerateStreamResponse> = generate_chunk_stream(
+            text_events(steps()),
+            "raw-stream".to_string(),
+            ApiServerOptions::default(),
+            arrays_options(3),
+            None,
+        )
+        .try_collect()
+        .await
+        .expect("collect chunks");
+        let mut streamed = (Vec::new(), Vec::new(), Vec::new());
+        for chunk in &chunks {
+            let choice = serde_json::to_value(&chunk.choices[0]).unwrap();
+            let decoded = decode_arrays(
+                &choice["logprobs"]["arrays"],
+                chunk.choices[0].token_ids.len(),
+                3,
+            );
+            streamed.0.extend(decoded.0);
+            streamed.1.extend(decoded.1);
+            streamed.2.extend(decoded.2);
+        }
+        assert_eq!(streamed, expected);
+        // The abort chunk: zeros((0,)) <f4, zeros((0, 3)) <i4, zeros((0, 3)) <f4
+        let last = serde_json::to_value(&chunks.last().unwrap().choices[0]).unwrap();
+        assert_eq!(last["token_ids"], serde_json::json!([]));
+        assert_eq!(
+            last["logprobs"].to_string(),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDMpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDMpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+            )
+        );
     }
 
     /// Outputs the layout cannot represent fail the request with a 500.
     #[tokio::test]
-    async fn npy_malformed_outputs_fail_the_request() {
+    async fn arrays_malformed_outputs_fail_the_request() {
         let row = |id: u32, width: u32| {
             position(
                 &(0..width)
@@ -1842,9 +1933,9 @@ mod tests {
             (2, -0.3, 2),
             (u32::MAX, -1.0, 3),
         ]);
-        assert!(response_body(vec![last(1, &[wide])], npy_options(2)).await.is_ok());
+        assert!(response_body(vec![last(1, &[wide])], arrays_options(2)).await.is_ok());
         for (name, steps) in cases {
-            let status = response_body(vec![steps], npy_options(2)).await.expect_err(name);
+            let status = response_body(vec![steps], arrays_options(2)).await.expect_err(name);
             assert_eq!(
                 status,
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,

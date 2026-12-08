@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! `logprobs_format='npy'` encoding of raw generate output logprobs (the
-//! `NpyLogprobs` layout, base64 `.npy` arrays). Every engine step is encoded as
-//! it arrives, and the encoded segments are sent in the response body without
+//! `logprobs_format='arrays'` encoding of raw generate output logprobs as
+//! base64 `.npy` arrays. Non-streaming output is encoded step by step as it
+//! arrives, and the encoded segments are sent in the response body without
 //! being copied into one buffer.
 
 use std::convert::Infallible;
@@ -19,7 +19,7 @@ use base64::write::EncoderWriter;
 use bytes::Bytes;
 use vllm_text::DecodedLogprobs;
 
-use super::types::{GenerateChoiceLogProbs, GenerateLogProbs, GenerateResponse, NpyLogprobs};
+use super::types::{GenerateChoiceLogProbs, GenerateLogProbs, GenerateResponse, LogprobsArrays};
 use crate::error::ApiError;
 use crate::utils::npy_header;
 
@@ -78,6 +78,8 @@ fn finish_encoder(mut encoder: Encoder) -> Vec<Bytes> {
 /// encoded with the header at the end; the rest is encoded as it arrives.
 struct NpyEncoder {
     descr: &'static str,
+    /// `None` for shape `[N]`, else `[N, k]`.
+    columns: Option<usize>,
     /// Data bytes held back to complete the header's last base64 group.
     lead: Vec<u8>,
     lead_len: usize,
@@ -85,10 +87,11 @@ struct NpyEncoder {
 }
 
 impl NpyEncoder {
-    fn new(descr: &'static str, k: usize) -> Self {
-        let header_len = npy_header(descr, &[0, k]).len();
+    fn new(descr: &'static str, columns: Option<usize>) -> Self {
+        let header_len = npy_header(descr, &shape(0, columns)).len();
         Self {
             descr,
+            columns,
             lead: Vec::new(),
             lead_len: (3 - header_len % 3) % 3,
             data: EncoderWriter::new(Segments::default(), &STANDARD),
@@ -102,9 +105,9 @@ impl NpyEncoder {
         self.data.write_all(bytes).expect("encoding into memory cannot fail");
     }
 
-    /// The base64 segments of the whole `.npy` file of `shape`.
-    fn finish(self, shape: &[usize]) -> Vec<Bytes> {
-        let mut head = npy_header(self.descr, shape);
+    /// The base64 segments of the whole `.npy` file of `rows` rows.
+    fn finish(self, rows: usize) -> Vec<Bytes> {
+        let mut head = npy_header(self.descr, &shape(rows, self.columns));
         head.extend_from_slice(&self.lead);
         let mut segments = vec![Bytes::from(STANDARD.encode(head))];
         segments.extend(finish_encoder(self.data));
@@ -112,26 +115,31 @@ impl NpyEncoder {
     }
 }
 
-/// Accumulates sample logprobs directly into the `npy` encoding.
-pub(super) struct NpyLogprobsAccumulator {
-    /// Engine row width `k + 1`. Wider (padded) rows are truncated to it;
-    /// narrower rows are an error.
-    width: usize,
+fn shape(rows: usize, columns: Option<usize>) -> Vec<usize> {
+    std::iter::once(rows).chain(columns).collect()
+}
+
+/// Accumulates sample logprobs directly into the `arrays` encoding.
+pub(super) struct LogprobsArraysAccumulator {
+    /// Alternatives per position: engine columns `1..=k`. Wider (padded) rows
+    /// are truncated; narrower rows are an error.
+    k: usize,
     num_positions: usize,
+    sampled: NpyEncoder,
     token_ids: NpyEncoder,
     logprobs: NpyEncoder,
     row: Vec<u8>,
     error: Option<String>,
 }
 
-impl NpyLogprobsAccumulator {
-    /// `k` is the request's `num_logprobs`.
+impl LogprobsArraysAccumulator {
     pub(super) fn new(k: usize) -> Self {
         Self {
-            width: k + 1,
+            k,
             num_positions: 0,
-            token_ids: NpyEncoder::new("<i4", k),
-            logprobs: NpyEncoder::new("<f4", k),
+            sampled: NpyEncoder::new("<f4", None),
+            token_ids: NpyEncoder::new("<i4", Some(k)),
+            logprobs: NpyEncoder::new("<f4", Some(k)),
             row: Vec::new(),
             error: None,
         }
@@ -163,19 +171,22 @@ impl NpyLogprobsAccumulator {
             return Ok(());
         };
         let rows = &logprobs.positions;
-        if let Some(narrow) = rows.iter().find(|p| p.entries.len() < self.width) {
+        let width = self.k + 1;
+        if let Some(narrow) = rows.iter().find(|p| p.entries.len() < width) {
             return Err(format!(
-                "raw generate logprobs row has {} candidates, expected at least {}",
+                "raw generate logprobs row has {} candidates, expected at least {width}",
                 narrow.entries.len(),
-                self.width
             ));
         }
-        let slots = || rows.iter().flat_map(|p| &p.entries[1..self.width]);
+        let slots = || rows.iter().flat_map(|p| &p.entries[1..width]);
         if let Some(id) = slots().map(|e| e.token_id).find(|&id| i32::try_from(id).is_err()) {
             return Err(format!(
                 "raw generate logprobs token id {id} does not fit int32"
             ));
         }
+        self.row.clear();
+        self.row.extend(rows.iter().flat_map(|p| p.entries[0].logprob.to_le_bytes()));
+        self.sampled.write(&self.row);
         self.row.clear();
         self.row.extend(slots().flat_map(|e| e.token_id.to_le_bytes()));
         self.token_ids.write(&self.row);
@@ -187,48 +198,73 @@ impl NpyLogprobsAccumulator {
     }
 
     /// Finish encoding and return the logprobs of the choice.
-    pub(super) fn finish(self) -> Result<NpySegments, String> {
+    pub(super) fn finish(self) -> Result<LogprobsArraysSegments, String> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        let shape = [self.num_positions, self.width - 1];
-        Ok(NpySegments {
-            token_ids: self.token_ids.finish(&shape),
-            logprobs: self.logprobs.finish(&shape),
+        let rows = self.num_positions;
+        Ok(LogprobsArraysSegments {
+            sampled: self.sampled.finish(rows),
+            token_ids: self.token_ids.finish(rows),
+            logprobs: self.logprobs.finish(rows),
         })
     }
 }
 
-/// Finished `npy` output for one choice, with the arrays as base64 segments.
-pub(super) struct NpySegments {
+/// Finished `arrays` output for one choice, with the arrays as base64 segments.
+pub(super) struct LogprobsArraysSegments {
+    pub sampled: Vec<Bytes>,
     pub token_ids: Vec<Bytes>,
     pub logprobs: Vec<Bytes>,
 }
 
+/// The `arrays` logprobs of one streamed chunk's `new_tokens` tokens.
+pub(super) fn chunk_logprobs_arrays(
+    k: usize,
+    new_tokens: usize,
+    logprobs: Option<DecodedLogprobs>,
+) -> Result<GenerateChoiceLogProbs, String> {
+    let mut accumulator = LogprobsArraysAccumulator::new(k);
+    accumulator.push(new_tokens, logprobs);
+    let segments = accumulator.finish()?;
+    let base64 =
+        |segments: Vec<Bytes>| String::from_utf8(segments.concat()).expect("base64 is ASCII");
+    Ok(GenerateChoiceLogProbs::Tokens(GenerateLogProbs {
+        content: None,
+        arrays: Some(LogprobsArrays {
+            sampled: base64(segments.sampled),
+            token_ids: base64(segments.token_ids),
+            logprobs: base64(segments.logprobs),
+        }),
+    }))
+}
+
 /// Build the HTTP response for a non-streaming generate request whose choices
-/// carry `logprobs` as `npy` blocks, one per choice in order.
+/// carry `logprobs` as `arrays` blocks, one per choice in order.
 ///
 /// The response is serialized by serde with a random placeholder for each
 /// encoded array; the body then sends the encoded segments in place of the
 /// placeholders, with an exact `Content-Length`.
-pub(super) fn npy_logprobs_response(
+pub(super) fn logprobs_arrays_response(
     mut response: GenerateResponse,
-    npy: Vec<NpySegments>,
+    choices: Vec<LogprobsArraysSegments>,
 ) -> Response {
     let tag = uuid::Uuid::new_v4().simple();
-    let mut arrays = Vec::with_capacity(2 * npy.len());
-    for (index, (choice, logprobs)) in response.choices.iter_mut().zip(npy).enumerate() {
-        let ids_placeholder = format!("vllm-npy-{index}-token-ids-{tag}");
-        let logprobs_placeholder = format!("vllm-npy-{index}-logprobs-{tag}");
+    let mut arrays = Vec::with_capacity(3 * choices.len());
+    for (index, (choice, segments)) in response.choices.iter_mut().zip(choices).enumerate() {
+        let mut placeholder = |name: &str, segments: Vec<Bytes>| {
+            let placeholder = format!("vllm-arrays-{index}-{name}-{tag}");
+            arrays.push((placeholder.clone(), segments));
+            placeholder
+        };
         choice.logprobs = Some(GenerateChoiceLogProbs::Tokens(GenerateLogProbs {
-            npy: Some(NpyLogprobs {
-                token_ids: ids_placeholder.clone(),
-                logprobs: logprobs_placeholder.clone(),
+            content: None,
+            arrays: Some(LogprobsArrays {
+                sampled: placeholder("sampled", segments.sampled),
+                token_ids: placeholder("token-ids", segments.token_ids),
+                logprobs: placeholder("logprobs", segments.logprobs),
             }),
-            ..Default::default()
         }));
-        arrays.push((ids_placeholder, logprobs.token_ids));
-        arrays.push((logprobs_placeholder, logprobs.logprobs));
     }
     let Ok(body) = serde_json::to_vec(&response) else {
         return serialize_error();
@@ -274,34 +310,46 @@ pub(super) mod tests {
     use super::super::tests::position;
     use super::*;
 
-    /// Decoded `npy` arrays: (token_ids, logprob bits).
-    pub(crate) fn decode_npy(block: &serde_json::Value, shape: [usize; 2]) -> (Vec<i32>, Vec<u32>) {
-        let words = |key: &str, descr: &str| {
+    /// Decoded arrays of `rows` positions: (sampled bits, token ids, logprob bits).
+    pub(crate) fn decode_arrays(
+        block: &serde_json::Value,
+        rows: usize,
+        k: usize,
+    ) -> (Vec<u32>, Vec<i32>, Vec<u32>) {
+        let words = |key: &str, descr: &str, shape: &[usize]| {
             let bytes = STANDARD
                 .decode(block[key].as_str().expect("base64 string"))
                 .expect("valid base64");
-            let header = npy_header(descr, &shape);
+            let header = npy_header(descr, shape);
             assert_eq!(bytes[..header.len()], header);
             let data = &bytes[header.len()..];
-            assert_eq!(data.len(), 4 * shape[0] * shape[1]);
+            assert_eq!(data.len(), 4 * shape.iter().product::<usize>());
             data.chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect::<Vec<_>>()
         };
-        let ids = words("token_ids", "<i4").into_iter().map(|w| w as i32).collect();
-        (ids, words("logprobs", "<f4"))
+        let ids = words("token_ids", "<i4", &[rows, k]);
+        (
+            words("sampled", "<f4", &[rows]),
+            ids.into_iter().map(|w| w as i32).collect(),
+            words("logprobs", "<f4", &[rows, k]),
+        )
     }
 
-    /// Engine slots `1..=k` of each row: (ids, logprob bits).
-    pub(crate) fn engine_slots(rows: &[DecodedPositionLogprobs], k: usize) -> (Vec<i32>, Vec<u32>) {
+    /// Engine column 0 and columns `1..=k` of each row, as `decode_arrays`.
+    pub(crate) fn engine_rows(
+        rows: &[DecodedPositionLogprobs],
+        k: usize,
+    ) -> (Vec<u32>, Vec<i32>, Vec<u32>) {
         let slots = || rows.iter().flat_map(|p| &p.entries[1..=k]);
         (
+            rows.iter().map(|p| p.entries[0].logprob.to_bits()).collect(),
             slots().map(|e| e.token_id as i32).collect(),
             slots().map(|e| e.logprob.to_bits()).collect(),
         )
     }
 
-    fn push_rows(accumulator: &mut NpyLogprobsAccumulator, rows: Vec<DecodedPositionLogprobs>) {
+    fn push_rows(accumulator: &mut LogprobsArraysAccumulator, rows: Vec<DecodedPositionLogprobs>) {
         accumulator.push(rows.len(), Some(DecodedLogprobs { positions: rows }));
     }
 
@@ -310,7 +358,7 @@ pub(super) mod tests {
         // Empty, one position, and several segments long.
         for positions in [0_usize, 1, 1_750_001] {
             let data: Vec<u8> = (0..4 * positions as u32).map(|i| (i * 31 + 7) as u8).collect();
-            let mut encoder = NpyEncoder::new("<i4", 1);
+            let mut encoder = NpyEncoder::new("<i4", Some(1));
             let mut offset = 0;
             // Tiny writes (carry across groups) and writes several segments long.
             for size in [1_usize, 2, 300_000, 5, 3_000_001, 700_000, 1].iter().cycle() {
@@ -321,7 +369,7 @@ pub(super) mod tests {
                 encoder.write(&data[offset..end]);
                 offset = end;
             }
-            let segments = encoder.finish(&[positions, 1]);
+            let segments = encoder.finish(positions);
             assert!(segments.iter().all(|s| !s.is_empty() && s.len() <= TARGET_BYTES));
             let mut npy = npy_header("<i4", &[positions, 1]);
             npy.extend_from_slice(&data);
@@ -330,7 +378,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn npy_round_trip_preserves_engine_rows_and_raw_bits() {
+    fn arrays_round_trip_preserves_engine_rows_and_raw_bits() {
         let nan_payload = f32::from_bits(0x7fc0_1234);
         // The first row is padded to a wider batch-wide top-k and truncated.
         let rows = [
@@ -342,24 +390,30 @@ pub(super) mod tests {
                 (4, -9.0, 9),
             ]),
             position(&[
-                (11, f32::NEG_INFINITY, 40),
+                (11, nan_payload, 40),
                 (1, -0.0, 1),
                 (2, f32::NEG_INFINITY, 2),
                 (3, nan_payload, 3),
             ]),
         ];
-        let mut accumulator = NpyLogprobsAccumulator::new(3);
+        let mut accumulator = LogprobsArraysAccumulator::new(3);
         push_rows(&mut accumulator, rows[..1].to_vec());
         push_rows(&mut accumulator, rows[1..].to_vec());
-        let logprobs = accumulator.finish().unwrap();
+        let segments = accumulator.finish().unwrap();
+        let base64 = |segments: Vec<Bytes>| String::from_utf8(segments.concat()).unwrap();
         let value = serde_json::json!({
-            "token_ids": String::from_utf8(logprobs.token_ids.concat()).unwrap(),
-            "logprobs": String::from_utf8(logprobs.logprobs.concat()).unwrap(),
+            "sampled": base64(segments.sampled),
+            "token_ids": base64(segments.token_ids),
+            "logprobs": base64(segments.logprobs),
         });
-        let (token_ids, bits) = decode_npy(&value, [2, 3]);
-        assert_eq!((token_ids.clone(), bits.clone()), engine_slots(&rows, 3));
-        // Engine slots `1..=k` only, in engine order.
+        let (sampled, token_ids, bits) = decode_arrays(&value, 2, 3);
+        assert_eq!(
+            (sampled.clone(), token_ids.clone(), bits.clone()),
+            engine_rows(&rows, 3)
+        );
+        // Engine columns `1..=k` only, in engine order; column 0 is `sampled`.
         assert_eq!(token_ids, vec![9, 7, 5, 1, 2, 3]);
+        assert_eq!(sampled, vec![(-0.25_f32).to_bits(), 0x7fc0_1234]);
         // No clamp: -0.0 sign, -inf and the NaN payload are preserved.
         assert_eq!(bits[3], (-0.0_f32).to_bits());
         assert_eq!(f32::from_bits(bits[4]), f32::NEG_INFINITY);
