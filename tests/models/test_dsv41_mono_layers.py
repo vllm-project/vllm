@@ -267,6 +267,7 @@ class MonoProbe:
         self._captured: dict = {}
         self._pinned: dict = {}
         self._pin, self._pinning = pin, False
+        self._positions: torch.Tensor | None = None
         lens = sorted(lens)
 
         def hook(layer_id):
@@ -307,6 +308,7 @@ class MonoProbe:
                 mid = score[:, k - 1 : k + 1].mean(-1, keepdim=True)
                 near, order = ((score - mid).abs() < width).cpu(), order.cpu()
                 saved = bias.data.clone()
+                assert self._positions is not None
                 self._pinning = True
                 try:
                     for row, p in enumerate(self._positions.tolist()):

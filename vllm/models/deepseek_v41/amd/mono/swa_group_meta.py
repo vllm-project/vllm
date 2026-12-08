@@ -10,7 +10,7 @@ the builders' launch of an already written group return.
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -302,7 +302,7 @@ def skip_builders_launch(written: set[int]):
             return None
         return original(slot_mapping, is_valid, indices, *args, **kwargs)
 
-    swa_decode_meta.launch = launch
+    swa_decode_meta.launch = cast(Any, launch)
     try:
         yield
     finally:
