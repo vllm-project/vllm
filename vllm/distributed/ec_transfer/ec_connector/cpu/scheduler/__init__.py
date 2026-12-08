@@ -756,6 +756,9 @@ class ECCPUScheduler:
             self._pending_saves = {}
         if self._is_consumer:
             if self._nixl_enabled:
+                # No request was admitted this step, so poll reads here.
+                if self._first_in_batch and self._transport is not None:
+                    self._poll_step()
                 self._promote_completed_reads()
             meta.loads = self._pending_loads
             self._pending_loads = {}

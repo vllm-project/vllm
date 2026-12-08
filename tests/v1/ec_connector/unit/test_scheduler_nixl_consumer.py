@@ -177,6 +177,32 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
     s.shutdown()
 
 
+def test_in_flight_read_settles_without_requests_after_shutdown(monkeypatch):
+    """An in-flight read still settles after its request is aborted."""
+    s = _consumer_sched(monkeypatch)
+    fake = _FakeSession()
+
+    def _fake_start(mm_hash, info, size, shape):
+        assert s._cache.alloc(mm_hash, size // _BS, shape) is not None
+        fake.started.append(mm_hash)
+        return True
+
+    monkeypatch.setattr(s, "_start_xfer", _fake_start)
+    req = _Request([_feature("h1")], params=_params("h1", 1))
+    assert s.ensure_cache_available(req, 0) is False
+    s._sessions[("h", 1)] = fake
+    s.build_connector_meta(scheduler_output=None)
+
+    # The request is aborted; the read is still in flight.
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    fake._results.completed.add("h1")
+    s.build_connector_meta(scheduler_output=None)
+    assert s.has_pending_push_work() is False
+    s.shutdown()
+
+
 @pytest.mark.parametrize("params", [None, {"x": 123}])
 def test_no_remote_announcement_is_ready(monkeypatch, params):
     s = _consumer_sched(monkeypatch)
