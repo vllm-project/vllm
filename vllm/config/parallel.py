@@ -46,7 +46,7 @@ DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
-DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
+DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap", "tp-ep-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
 ]
@@ -149,7 +149,9 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
         return "allgather_reducescatter"
 
     if requested == "auto":
-        if not _prefers_one_sided_all2all(config):
+        if config.dbo_schedule == "tp-ep-overlap" or not _prefers_one_sided_all2all(
+            config
+        ):
             return "allgather_reducescatter"
         requested = "flashinfer_nvlink_one_sided"
 
@@ -452,9 +454,10 @@ class ParallelConfig:
     dbo_schedule: DBOSchedule | None = None
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
-    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
-    without expert parallelism and is the default there; everywhere else the
-    default is `dispatch-combine-overlap`."""
+    TP all-reduces, and `tp-ep-overlap` its TP and EP collectives.
+    `all-reduce-overlap` needs tensor parallelism on one DP rank without expert
+    parallelism and is the default there; everywhere else the default is
+    `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -1055,7 +1058,7 @@ class ParallelConfig:
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
-            and self.data_parallel_size > 1
+            and (self.data_parallel_size > 1 or self.dbo_schedule == "tp-ep-overlap")
         )
 
     @property
@@ -1491,6 +1494,18 @@ class ParallelConfig:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
                 "DP rank without expert parallelism."
+            )
+        elif self.dbo_schedule == "tp-ep-overlap" and (
+            self.tensor_parallel_size <= 1
+            or self.data_parallel_size != 1
+            or not self.enable_expert_parallel
+            or self.all2all_backend != "allgather_reducescatter"
+            or (self.use_ubatching and self.num_ubatches != 2)
+        ):
+            raise ValueError(
+                "dbo_schedule=tp-ep-overlap needs tensor and expert parallelism "
+                "on one DP rank with allgather_reducescatter and, when enabled, "
+                "two microbatches."
             )
 
         return self

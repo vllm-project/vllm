@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+import math
 import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -529,6 +530,139 @@ def run_context_prefill_warmup(
     return True
 
 
+def run_dbo_prefill_warmup(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+    *,
+    step_context: AbstractContextManager[Any] | None = None,
+    include_shape_transitions: bool = False,
+) -> bool:
+    """Warm up `tp-ep-overlap` prefill kernels and size two-stream headroom."""
+    ubatch_runner = getattr(model_runner, "ubatch_runner", None)
+    pc = getattr(model_runner, "parallel_config", None)
+    if (
+        ubatch_runner is None
+        or pc is None
+        or pc.dbo_schedule != "tp-ep-overlap"
+        or model_runner.is_encoder_decoder
+        or model_runner.is_pooling_model
+        or model_runner.max_num_reqs < 2
+    ):
+        return False
+
+    max_toks = model_runner.scheduler_config.max_num_batched_tokens
+    max_req_len = min(model_runner.max_model_len - 1, max_toks // 2)
+    min_req_len = ubatch_runner.decode_threshold
+    if max_toks < pc.dbo_prefill_token_threshold or max_req_len <= min_req_len:
+        return False
+
+    kv_groups = model_runner.kv_cache_config.kv_cache_groups
+    block_count = _warmup_block_counter(model_runner)
+    num_reqs = min(
+        max(2, cdiv(max_toks, max_req_len)),
+        _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, max_req_len),
+    )
+    total = min(max_toks, num_reqs * max_req_len)
+    bcounts = [block_count(cdiv(total, num_reqs), g) for g in kv_groups]
+    if any(bcounts):
+        num_reqs = min(
+            num_reqs, _WarmupBlockIds(model_runner).num_reqs_fitting(bcounts)
+        )
+    if num_reqs < 2:
+        return False
+    total = min(max_toks, num_reqs * max_req_len)
+    q, r = divmod(total, num_reqs)
+    balanced_lens = [q + (i < r) for i in range(num_reqs)]
+    if total < pc.dbo_prefill_token_threshold or min(balanced_lens) <= min_req_len:
+        return False
+
+    sampling = SamplingParams(max_tokens=1, temperature=0.0, watermarking=False)
+    ctx_align = math.lcm(*(g.block_size for g in kv_groups if g.block_size > 0), 1)
+    max_len_cap = model_runner.max_model_len - 1
+
+    def _build(
+        prefix: str, lens: list[int], cached: bool
+    ) -> tuple[SchedulerOutput, SchedulerOutput] | None:
+        blk = _WarmupBlockIds(model_runner)
+        ctx_len = (
+            ((max(0, max_len_cap - max(lens)) // ctx_align) * ctx_align)
+            if cached
+            else 0
+        )
+        counts = [block_count(ctx_len + max(lens), g) for g in kv_groups]
+        if ctx_len and any(counts) and blk.num_reqs_fitting(counts) < len(lens):
+            ctx_len, counts = 0, [block_count(max(lens), g) for g in kv_groups]
+        if any(counts) and blk.num_reqs_fitting(counts) < len(lens):
+            return None
+        if any(counts):
+            blk.ensure(len(lens), counts)
+
+        out = SchedulerOutput.make_empty()
+        out.num_spec_tokens_to_schedule = (
+            model_runner.vllm_config.num_scheduled_spec_tokens
+        )
+        out.scheduled_new_reqs = []
+        out.num_scheduled_tokens = {}
+        for i, n in enumerate(lens):
+            rid = f"{prefix}_{i}_"
+            toks = _warmup_token_ids(model_runner, ctx_len + n)
+            req_counts = [block_count(ctx_len + n, g) for g in kv_groups]
+            out.scheduled_new_reqs.append(
+                NewRequestData(
+                    req_id=rid,
+                    prompt_token_ids=toks,
+                    mm_features=[],
+                    sampling_params=sampling,
+                    pooling_params=None,
+                    block_ids=blk.alloc(req_counts),
+                    num_computed_tokens=ctx_len,
+                    lora_request=None,
+                    prefill_token_ids=toks,
+                )
+            )
+            out.num_scheduled_tokens[rid] = n
+        out.total_num_scheduled_tokens = sum(lens)
+        cleanup = SchedulerOutput.make_empty()
+        cleanup.finished_req_ids = set(out.num_scheduled_tokens)
+        return out, cleanup
+
+    use_cached_ctx = bool(model_runner.vllm_config.cache_config.enable_prefix_caching)
+    specs: list[tuple[str, list[int], bool]] = []
+    if (
+        include_shape_transitions
+        and (single := min(max_toks, max_len_cap)) > min_req_len
+    ):
+        specs.append(("_dbo_single", [single], False))
+    specs.append(("_dbo_bal", balanced_lens, use_cached_ctx))
+    if include_shape_transitions and model_runner.model_config.is_hybrid:
+        align = max(1, pc.tensor_parallel_size)
+        for tag, num, den, big_first in (
+            ("_dbo_a", 3, 5, True),
+            ("_dbo_b", 13, 20, False),
+            ("_dbo_c", 13, 20, True),
+        ):
+            big = (total * num // den) // align * align
+            small = total - big
+            if big > small > min_req_len and big <= min(max_len_cap, 2 * small):
+                specs.append(
+                    (tag, [big, small] if big_first else [small, big], use_cached_ctx)
+                )
+
+    steps = [s for args in specs if (s := _build(*args)) is not None]
+    if not steps:
+        return False
+    model_runner.kv_connector.set_disabled(True)
+    try:
+        with step_context or nullcontext():
+            for step_out, step_clean in steps:
+                _run_step(worker_execute_model, worker_sample_tokens, step_out)
+                _run_step(worker_execute_model, None, step_clean)
+    finally:
+        model_runner.kv_connector.set_disabled(False)
+    return True
+
+
 @contextmanager
 def _measure_sizing_step(model_runner: GPUModelRunner) -> Generator[None]:
     """Record how far a sizing step grows torch's reservation from an emptied
@@ -615,6 +749,13 @@ def run_kv_cache_sizing_warmup(
         spread_prefills=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
+    run_dbo_prefill_warmup(
+        model_runner,
+        worker_execute_model,
+        worker_sample_tokens,
+        step_context=_measure_sizing_step(model_runner),
+        include_shape_transitions=True,
+    )
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
             MLACommonMetadataBuilder,
@@ -653,6 +794,7 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+    run_dbo_prefill_warmup(model_runner, worker_execute_model, worker_sample_tokens)
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()

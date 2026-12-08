@@ -759,9 +759,14 @@ class GroupCoordinator:
         # stream while the other microbatch computes. Under the vllm.all_reduce
         # custom op, so compiled graphs reach it too; no-ops outside a microbatch.
         from vllm.v1.worker.ubatching import (
+            dbo_enabled,
             dbo_switch_to_comm_sync,
+            dbo_tp_ep_comm,
             dbo_yield_and_switch_from_comm_to_compute,
         )
+
+        if self is _TP and dbo_enabled("tp-ep-overlap"):
+            return dbo_tp_ep_comm(self.device_communicator.all_reduce, input_)
 
         # Launch before yielding: the comm stream then waits on a compute event
         # recorded after every read of whichever freed block the output reuses.
@@ -789,6 +794,10 @@ class GroupCoordinator:
     def _all_gather_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        if self is _TP:
+            from vllm.v1.worker.ubatching import dbo_tp_ep_comm
+
+            return dbo_tp_ep_comm(self.device_communicator.all_gather, input_, dim)
         return self.device_communicator.all_gather(input_, dim)
 
     def all_gatherv(
@@ -840,6 +849,10 @@ class GroupCoordinator:
     def _reduce_scatter_out_place(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        if self is _TP:
+            from vllm.v1.worker.ubatching import dbo_tp_ep_comm
+
+            return dbo_tp_ep_comm(self.device_communicator.reduce_scatter, input_, dim)
         return self.device_communicator.reduce_scatter(input_, dim)
 
     def gather(

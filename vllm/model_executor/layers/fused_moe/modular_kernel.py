@@ -1437,7 +1437,10 @@ class FusedMoEKernelModularImpl:
             # support async prepare/finalize
             # TODO(lucas): enable in follow-up
             assert (
-                not dbo_enabled("dispatch-combine-overlap")
+                not (
+                    dbo_enabled("dispatch-combine-overlap")
+                    or dbo_enabled("tp-ep-overlap")
+                )
                 or self.prepare_finalize.supports_dbo()
             )
 
@@ -1625,7 +1628,10 @@ class FusedMoEKernelModularImpl:
         """
         if not self.prepare_finalize.supports_async():
             assert (
-                not dbo_enabled("dispatch-combine-overlap")
+                not (
+                    dbo_enabled("dispatch-combine-overlap")
+                    or dbo_enabled("tp-ep-overlap")
+                )
                 or self.prepare_finalize.supports_dbo()
             )
 

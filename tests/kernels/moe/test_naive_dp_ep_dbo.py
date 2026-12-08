@@ -90,12 +90,77 @@ def test_comm_region_restores_compute_stream_on_error(dbo_mocks):
 @pytest.mark.parametrize("is_rocm", [True, False])
 def test_supports_dbo_only_on_rocm(is_rocm):
     inst = MoEPrepareAndFinalizeNaiveDPEPModular()
-    platform = SimpleNamespace(is_rocm=lambda: is_rocm)
-    with patch.object(naive_dp_ep, "current_platform", platform):
+    platform = SimpleNamespace(is_rocm=lambda: is_rocm, is_cuda=lambda: not is_rocm)
+    with (
+        patch.object(naive_dp_ep, "current_platform", platform),
+        patch.object(naive_dp_ep, "get_current_vllm_config_or_none", return_value=None),
+    ):
         assert inst.supports_dbo() is is_rocm
         # supports_async() also drives MK-internal shared-expert overlap, so
         # it must not change with DBO support.
         assert not inst.supports_async()
+
+
+@pytest.mark.parametrize(
+    ("schedule", "expected"),
+    [
+        ("tp-ep-overlap", True),
+        ("dispatch-combine-overlap", False),
+        ("all-reduce-overlap", False),
+    ],
+)
+def test_supports_dbo_on_cuda_only_for_tp_ep_overlap(schedule, expected):
+    inst = MoEPrepareAndFinalizeNaiveDPEPModular()
+    platform = SimpleNamespace(is_rocm=lambda: False, is_cuda=lambda: True)
+    config = SimpleNamespace(parallel_config=SimpleNamespace(dbo_schedule=schedule))
+    with (
+        patch.object(naive_dp_ep, "current_platform", platform),
+        patch.object(
+            naive_dp_ep, "get_current_vllm_config_or_none", return_value=config
+        ),
+    ):
+        assert inst.supports_dbo() is expected
+
+
+def test_prepare_and_finalize_use_tp_ep_comm_under_tp_ep_overlap():
+    from vllm.model_executor.layers.fused_moe.config import (
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceNoOP,
+    )
+
+    pf = MoEPrepareAndFinalizeNaiveDPEPModular(is_sequence_parallel=True)
+    ep_group = MagicMock()
+    a1 = torch.randn(4, 8)
+    weights = torch.rand(4, 2)
+    ids = torch.randint(0, 4, (4, 2), dtype=torch.int32)
+    ep_group.dispatch.return_value = (a1, weights, ids)
+    ep_group.allocate_combine_input.return_value = None
+
+    comm_calls = []
+
+    def fake_comm(fn, *args, **kwargs):
+        comm_calls.append((fn, args))
+        return fn(*args, **kwargs)
+
+    with (
+        patch.object(naive_dp_ep, "get_ep_group", return_value=ep_group),
+        patch.object(
+            naive_dp_ep, "dbo_enabled", side_effect=lambda s=None: s == "tp-ep-overlap"
+        ),
+        patch.object(naive_dp_ep, "dbo_tp_ep_comm", side_effect=fake_comm),
+    ):
+        out = pf.prepare(a1, weights, ids, 4, None, False, FUSED_MOE_UNQUANTIZED_CONFIG)
+        assert len(out) == 5
+        output = torch.empty(4, 8)
+        fused = torch.randn(4, 8)
+        pf.finalize(output, fused, weights, ids, False, TopKWeightAndReduceNoOP())
+
+    assert len(comm_calls) == 2
+    assert comm_calls[0][0] is ep_group.dispatch
+    assert comm_calls[1][0] is ep_group.combine_into_output
+    assert any(t is output for t in comm_calls[1][1])
 
 
 @pytest.mark.parametrize("is_rocm", [True, False])
