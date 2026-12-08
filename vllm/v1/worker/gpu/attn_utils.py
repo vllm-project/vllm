@@ -426,7 +426,13 @@ def init_kv_cache(
 
 
 def _rows_per_block(attn_groups: Sequence[AttentionGroup], block_size: int) -> int:
-    rows = {group.rows_per_block or block_size for group in attn_groups}
+    # Compressed and self-addressed caches compute their own slots.
+    rows = {
+        group.rows_per_block or block_size
+        for group in attn_groups
+        if group.kv_cache_spec.tokens_per_state <= 1
+        and group.kv_cache_spec.uses_slot_mapping
+    }
     if len(rows) > 1:
         raise ValueError(
             "Attention backends sharing a KV cache group address its "

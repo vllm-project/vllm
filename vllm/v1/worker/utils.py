@@ -267,7 +267,7 @@ class AttentionGroup:
     # Set when the backend's kernels read each block as several kernel blocks.
     # Only its layers' bound KV cache views and block tables address them.
     kernel_block_size: int | None = None
-    # Token rows a block spans in those views, which slots index.
+    # Rows a block spans in those views, counted in tokens, which slots index.
     rows_per_block: int | None = None
     # Persistent per ubatch: CUDA graphs capture the mapped block table.
     kernel_block_table: torch.Tensor | None = None
@@ -374,31 +374,41 @@ class AttentionGroup:
     def map_kv_cache_to_kernel_blocks(
         self, kv_cache: torch.Tensor, kv_transfer: bool = False
     ) -> torch.Tensor:
-        """View a layer's `[blocks, H, block_size, C]` KV cache as kernel blocks of
-        `size` tokens. With strided kernel blocks, kernels read a block's token
+        """View a layer's `[blocks, H, states, C]` KV cache as kernel blocks of
+        `size` tokens. With strided kernel blocks, kernels read a block's state
         rows in place, so its bytes do not depend on the kernel block size;
         otherwise a block holds its kernel blocks as dense pages. A block spans
-        `rows_per_block` rows of the view: its kernel blocks are
-        `b * rows_per_block // size + j`, and slot `b * rows_per_block + i` is its
-        token `i`."""
+        `rows_per_block` rows of the view, counted in tokens: its kernel blocks
+        are `b * rows_per_block // size + j`, and slot `b * rows_per_block + i`
+        is its token `i`. Compressed caches take their states' rows from those
+        kernel blocks; pooled ones expand slots into their states' rows."""
         size = self.kernel_block_size
         assert size is not None
         spec = self.kv_cache_spec
         name = self.backend.get_name()
-        num_blocks, num_heads, block_size, content = kv_cache.shape
-        block_stride, head_stride, token_stride, content_stride = kv_cache.stride()
+        num_blocks, num_heads, states, content = kv_cache.shape
+        block_stride, head_stride, state_stride, content_stride = kv_cache.stride()
+        page = spec.copy_with_new_block_size(size).num_states
         pages = not self.backend.supports_strided_kernel_blocks()
-        head_major = num_heads > 1 and head_stride > token_stride
-        row, fits = token_stride, block_size == spec.block_size
+        head_major = num_heads > 1 and head_stride > state_stride
+        row = state_stride
+        fits = states == spec.num_states and page * spec.block_size == size * states
         if pages and head_major:
-            # A dense page holds each head as a run of its tokens.
-            fits &= head_stride == block_size * token_stride
-            head_stride, row = size * token_stride, num_heads * token_stride
+            # A dense page holds each head as a run of its states.
+            fits &= head_stride == states * state_stride
+            head_stride, row = page * state_stride, num_heads * state_stride
         rows, rem = divmod(block_stride, row)
-        if not fits or rem or rows % size or self.rows_per_block not in (None, rows):
+        tokens, token_rem = divmod(rows * spec.block_size, states)
+        if (
+            not fits
+            or rem
+            or token_rem
+            or rows % page
+            or self.rows_per_block not in (None, tokens)
+        ):
             raise ValueError(
                 f"{name} reads {size}-token kernel blocks, which the KV cache "
-                f"layout cannot address in {block_size}-token blocks. "
+                f"layout cannot address in {spec.block_size}-token blocks. "
                 f"Set --block-size {size}."
             )
         moves_heads = pages and (head_major or isinstance(spec, MultiComponentSpec))
@@ -408,11 +418,11 @@ class AttentionGroup:
                 f"its KV cache spec, by which KV connectors shard it. "
                 f"Set --block-size {size}."
             )
-        self.rows_per_block = rows
+        self.rows_per_block = tokens
         return kv_cache.as_strided(
-            ((num_blocks - 1) * rows // size + block_size // size, num_heads)
-            + (size, content),
-            (size * row, head_stride, token_stride, content_stride),
+            ((num_blocks - 1) * rows // page + states // page, num_heads)
+            + (page, content),
+            (page * row, head_stride, state_stride, content_stride),
         )
 
     def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:
@@ -442,10 +452,14 @@ def groups_with_metadata_builders(
 def customize_attention_spec(
     backend: type[AttentionBackend], spec: AttentionSpec, layer_name: str
 ) -> AttentionSpec:
-    """The backend's spec. Every layer keeps the global block size, which
-    `AttentionGroup.create_metadata_builders` splits into kernel blocks the
-    backend supports."""
-    return backend.customize_spec(spec)
+    """The backend's spec. Blocks larger than every kernel block size a backend
+    takes are split into kernel blocks, which packed blocks must keep whole."""
+    spec = backend.customize_spec(spec)
+    sizes = backend.get_supported_kernel_block_sizes_for_layers(spec, [layer_name])
+    fixed_sizes = [s for s in sizes if isinstance(s, int)]
+    if spec.block_stride_alignment is None and sizes and fixed_sizes == sizes:
+        spec = replace(spec, block_stride_alignment=MultipleOf(max(fixed_sizes)))
+    return spec
 
 
 def customize_layer_config(

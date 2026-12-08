@@ -8,7 +8,9 @@ never addressed by the logical view.
 """
 
 import importlib
+import math
 from dataclasses import dataclass
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -29,6 +31,7 @@ from tests.v1.core.utils import (
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -1140,9 +1143,11 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 
 
-def _attention_group(supported_sizes, block_size=1024, strided=False):
+def _attention_group(supported_sizes, block_size=1024, strided=False, **spec_fields):
     spec = AttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.bfloat16
+        **dict(block_size=block_size, num_kv_heads=1, head_size=1)
+        | dict(dtype=torch.bfloat16)
+        | spec_fields
     )
     backend = SimpleNamespace(
         get_supported_kernel_block_sizes=lambda *_: supported_sizes,
@@ -1236,6 +1241,74 @@ def test_kernel_blocks_need_addressable_blocks(cache, strided):
     group.kernel_block_size = 4
     with pytest.raises(ValueError, match="cannot address"):
         group.map_kv_cache_to_kernel_blocks(cache)
+
+
+def test_packed_blocks_are_strided_by_whole_kernel_blocks():
+    """Packed layers of 4- and 12-byte token rows leave a block that spans no
+    whole number of the wider layer's rows, until the block stride is padded to
+    the kernel block alignment of every spec that is split."""
+    groups = [_attention_group([4], block_size=8, head_size=h) for h in (1, 3)]
+    specs = [
+        customize_attention_spec(group.backend, group.kv_cache_spec, "layer.0")
+        for group in groups
+    ]
+    assert [spec.block_stride_alignment for spec in specs] == [MultipleOf(4)] * 2
+    page_bytes = sum(spec.page_size_bytes for spec in specs)
+    alignment = math.lcm(*(spec.get_block_stride_alignment() for spec in specs))
+    for stride, addressable in (
+        (page_bytes, [True, False]),
+        (round_up(page_bytes, alignment), [True, True]),
+    ):
+        storage = torch.zeros(4 * stride, dtype=torch.uint8)
+        offset = 0
+        for group, spec, ok in zip(groups, specs, addressable):
+            group.kernel_block_size, group.rows_per_block = 4, None
+            row = spec.page_size_bytes // 8
+            cache = storage.as_strided(
+                (4, 1, 8, row), (stride, 8 * row, row, 1), offset
+            )
+            offset += spec.page_size_bytes
+            if not ok:
+                with pytest.raises(ValueError, match="cannot address"):
+                    group.map_kv_cache_to_kernel_blocks(cache)
+                continue
+            view = group.map_kv_cache_to_kernel_blocks(cache)
+            # Kernel block 0 of block 1.
+            assert view[group.rows_per_block // 4].data_ptr() == cache[1].data_ptr()
+
+
+@pytest.mark.parametrize(
+    "tokens_per_state", [2, Fraction(1, 2)], ids=["compressed", "pooled"]
+)
+def test_kernel_blocks_of_state_caches(tokens_per_state):
+    """Kernel blocks of a cache with a state per several tokens, or several per
+    token, hold their tokens' states; block tables and slots stay in tokens."""
+    group = _attention_group([4], block_size=8, tokens_per_state=tokens_per_state)
+    group.kernel_block_size = 4
+    states = 8 // tokens_per_state
+    # The second of two layers packed per block.
+    cache = torch.arange(4 * 2 * states).view(4, 2, states, 1)[:, 1:]
+    view = group.map_kv_cache_to_kernel_blocks(cache)
+    page = view.shape[2]
+    assert group.rows_per_block == 16
+    for block in range(4):
+        kernel_blocks = block * group.rows_per_block // 4 + torch.arange(2)
+        torch.testing.assert_close(
+            view[kernel_blocks].flatten(), cache[block].flatten()
+        )
+        # A pooled layer writes the states of token i at slot * 2 + q.
+        for i in range(8) if tokens_per_state < 1 else ():
+            for q in range(2):
+                row = (block * group.rows_per_block + i) * 2 + q
+                assert view[row // page, 0, row % page] == cache[block, 0, 2 * i + q]
+    # A compressed cache computes its own slots, so only the layers writing
+    # through the KV cache group's slots must agree on its rows per block.
+    native = _attention_group([8], block_size=8)
+    if tokens_per_state > 1:
+        assert attn_utils._rows_per_block([native, group], 8) == 8
+    else:
+        with pytest.raises(ValueError, match="different token rows"):
+            attn_utils._rows_per_block([native, group], 8)
 
 
 def test_kernel_pages_that_move_heads_refuse_kv_transfer():
