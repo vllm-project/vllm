@@ -2900,13 +2900,10 @@ class CohereAsrForConditionalGeneration(
 
     @classmethod
     def validate_language(cls, language: str | None) -> str | None:
-        if language is None:
-            logger.warning(
-                "Defaulting to language='en'. If you wish to transcribe "
-                "audio in a different language, pass the `language` field "
-                "in the TranscriptionRequest."
-            )
-            language = "en"
+        # No language means automatic detection; checkpoints whose prompt
+        # template has no "auto" entry reject it when the prompt is built.
+        if language is None or language == "auto":
+            return "auto"
         return super().validate_language(language)
 
     @classmethod
@@ -2949,8 +2946,27 @@ class CohereAsrForConditionalGeneration(
     ) -> tuple[str, ...]:
         # Use token-level control tags so fast tokenizers do not have to parse
         # the raw string form of the decoder prefix.
-        prompt_template = getattr(hf_config, "prompt_template", None) or {}
-        if (template := prompt_template.get("language_known")) is not None:
+        prompt_template = getattr(hf_config, "prompt_template", None)
+        if language == "auto":
+            # Automatic language detection: the decoder prompt leaves the
+            # language open (e.g. "<|unklang|>") and the model infers it.
+            if prompt_template is not None:
+                if (template := prompt_template.get("auto")) is None:
+                    raise ValueError(
+                        "This CohereASR checkpoint does not support automatic "
+                        "language detection; pass `language`."
+                    )
+                return tuple(
+                    token.format(language=language, is_punctuated="pnc")
+                    for token in template
+                )
+            logger.warning_once(
+                "Defaulting to language='en'. This CohereASR checkpoint has no "
+                "automatic language detection; pass the `language` field in "
+                "the TranscriptionRequest to transcribe other languages."
+            )
+            language = "en"
+        if (template := (prompt_template or {}).get("language_known")) is not None:
             return tuple(
                 token.format(language=language, is_punctuated="pnc")
                 for token in template
