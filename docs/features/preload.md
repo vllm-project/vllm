@@ -23,7 +23,7 @@ Key benefits:
 
 !!! note
     Weight preloading supports tensor, pipeline, expert and data parallelism
-    on CUDA and ROCm, including across nodes. With pipeline parallelism,
+    on CUDA, ROCm and XPU, including across nodes. With pipeline parallelism,
     target daemons serve every stage and draft daemons serve the last stage.
 
 ## Quick start
@@ -57,8 +57,8 @@ exports GPU weights:
 
 | Backend | Storage and sharing | Platforms |
 | --- | --- | --- |
-| `torch_ipc` (default) | PyTorch CUDA IPC handles over the local Unix socket | CUDA and ROCm |
-| `vmm_ipc` | CUDA/HIP VMM allocations exported as POSIX file descriptors | CUDA and ROCm on Linux |
+| `torch_ipc` (default on CUDA and ROCm) | PyTorch CUDA IPC handles over the local Unix socket | CUDA and ROCm |
+| `vmm_ipc` (default on XPU) | CUDA/HIP/Level Zero VMM allocations exported as POSIX file descriptors | CUDA, ROCm and XPU on Linux |
 
 For example:
 
@@ -523,7 +523,8 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
 
 ## Limitations
 
-- **Platform**: CUDA and ROCm only; other platforms raise
+- **Platform**: CUDA, ROCm and XPU (`vmm_ipc` only, selected by default
+  there); other platforms raise
   `UnsupportedPlatformForIPCError` even when `fallback` is enabled, since it
   is a permanent misconfiguration rather than a transient daemon outage.
 - **Parallelism**: tensor, expert, pipeline and data parallelism are

@@ -126,6 +126,7 @@ from vllm.preload.protocol import (
     WeightCacheState,
     WeightCacheUnavailableError,
     check_ipc_quant_support,
+    default_ipc_backend,
     ensure_private_socket_dir,
     get_current_device_uuid,
     get_socket_path,
@@ -169,10 +170,12 @@ class WeightCacheDaemon:
         seed_config: SeedConfig | None = None,
         device_index: int | None = None,
         warmup_cache_stores: Iterable[str] = (),
-        weight_cache_backend: str = "torch_ipc",
+        weight_cache_backend: str | None = None,
     ):
         from vllm.preload.ipc_backends import IPC_BACKENDS
 
+        if weight_cache_backend is None:
+            weight_cache_backend = default_ipc_backend()
         self.backend_name = weight_cache_backend
         self.backend = IPC_BACKENDS[weight_cache_backend]()
         parallel_config = vllm_config.parallel_config
@@ -611,7 +614,7 @@ def _run_daemon(
     seed_config: SeedConfig | None = None,
     device_index: int | None = None,
     warmup_cache_stores: Iterable[str] = (),
-    weight_cache_backend: str = "torch_ipc",
+    weight_cache_backend: str | None = None,
 ) -> None:
     # Spawned daemons start with logging unconfigured, like engine workers.
     if logging_config := getattr(vllm_config, "logging_config", None):

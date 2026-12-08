@@ -182,10 +182,10 @@ class PreloadSubcommand(CLISubcommand):
         parser.add_argument(
             "--weight-cache-backend",
             choices=IPC_BACKENDS,
-            default="torch_ipc",
-            help="Local weight-sharing backend (default: torch_ipc). "
-            "vmm_ipc uses CUDA/HIP VMM allocations and POSIX file descriptors "
-            "on Linux.",
+            default=None,
+            help="Local weight-sharing backend (default: torch_ipc on CUDA "
+            "and ROCm, vmm_ipc on XPU). vmm_ipc uses CUDA/HIP/Level Zero VMM "
+            "allocations and POSIX file descriptors on Linux.",
         )
         parser.add_argument(
             "--weight-cache-socket-dir",
@@ -311,7 +311,7 @@ class PreloadSubcommand(CLISubcommand):
         # Config-only so it can fail before any model loading; the quant
         # method check needs the created model and runs in
         # WeightCacheDaemon.get_model.
-        check_ipc_platform_support()
+        check_ipc_platform_support(args.weight_cache_backend)
         parallel_config = vllm_config.parallel_config
         tp_size = parallel_config.tensor_parallel_size
         pp_size = parallel_config.pipeline_parallel_size
