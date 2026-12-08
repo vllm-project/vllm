@@ -805,11 +805,6 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     There is no need to place image placeholders in the text content of the API request - they are already represented by the image content.
     In fact, you can place image placeholders in the middle of the text by interleaving text and image content.
 
-Kimi K3 renders parallel tool results in the assistant's tool-call order when
-each result's `tool_call_id` matches a call. For example, if the assistant
-calls A then B and B's image arrives first, the renderer places A's image
-before B's and returns their image UUIDs in that same order.
-
 !!! note
     By default, the timeout for fetching images through HTTP URL is `5` seconds.
     You can override this by setting the environment variable:
