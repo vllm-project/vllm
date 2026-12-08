@@ -12,6 +12,7 @@ from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
     ensure_model_parallel_initialized,
+    get_tp_group,
     init_distributed_environment,
 )
 from vllm.forward_context import set_forward_context
@@ -79,6 +80,15 @@ def _selection_round_trip(rank, world, port, num_pools):
         mine = torch.from_numpy(split.local_token_ids).cuda()
         got = torch.full_like(expected, -7)
         got[: mine.numel()] = _top_pools(scores[mine], num_valid[mine], num_pools)
+        group = get_tp_group()
+        sent_dtypes = []
+        original = group.all_gatherv
+
+        def record(tensor, *args, **kwargs):
+            sent_dtypes.append(tensor.dtype)
+            return original(tensor, *args, **kwargs)
+
+        group.all_gatherv = record
         with set_forward_context(None, cfg):
             exchange_shardq_topk(
                 PREFIX,
@@ -87,13 +97,16 @@ def _selection_round_trip(rank, world, port, num_pools):
                 SELECT_K,
                 num_pools,
             )
+        group.all_gatherv = original
+        narrow = num_pools <= torch.iinfo(torch.int16).max
+        assert sent_dtypes == [torch.float16 if narrow else torch.int32]
         assert torch.equal(got, expected)
         destroy_model_parallel()
         destroy_distributed_environment()
 
 
 @pytest.mark.distributed(num_gpus=2)
-@pytest.mark.parametrize("num_pools", [32767, 40000])
+@pytest.mark.parametrize("num_pools", [32767, 40000, 65535, 65536])
 def test_shardq_selection_matches_unsharded(num_pools):
     """Scoring only a rank's own tokens and gathering selects the same pools."""
     world = 2
@@ -298,28 +311,31 @@ def _shared_split_round_trip(rank, world, port, num_spec):
                 ).clone()
                 for op in ops
             ]
-            # The Indexer projects only this rank's rows in a ShardQ step and
-            # says so; the op scores them without slicing again.
-            assert ops[0].k_cache.shardq_split_scores
-            assert not getattr(ops[1].k_cache, "shardq_split_scores", False)
-            ops[0].k_cache.shardq_q_compact = True
-            compact = ops[0](
-                hidden,
-                q[rows],
-                k,
-                weights[rows],
-                index_kpool=KPOOL,
-                positions=positions,
-            )
-            ops[0].k_cache.shardq_q_compact = False
+            # Both layers project only this rank's rows in a ShardQ step and
+            # say so; the op scores them without slicing again.
+            compacts = []
+            for op in ops[:2]:
+                assert op.k_cache.shardq_split_scores
+                op.k_cache.shardq_q_compact = True
+                compacts.append(
+                    op(
+                        hidden,
+                        q[rows],
+                        k,
+                        weights[rows],
+                        index_kpool=KPOOL,
+                        positions=positions,
+                    ).clone()
+                )
+                op.k_cache.shardq_q_compact = False
         expected = outs[2].sort(dim=-1).values
         assert (expected[:, -1] >= 0).all()
         differing = [
             int((out.sort(dim=-1).values != expected).any(dim=-1).sum())
-            for out in (outs[0], outs[1], compact)
+            for out in (*outs[:2], *compacts)
         ]
-        assert differing == [0, 0, 0], (
-            f"rows differing (opted in, not, compact q): {differing}"
+        assert differing == [0, 0, 0, 0], (
+            f"rows differing (opted in, not, both with a compact q): {differing}"
         )
         destroy_model_parallel()
         destroy_distributed_environment()
