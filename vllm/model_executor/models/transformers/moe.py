@@ -205,6 +205,15 @@ def _fusable_shared_expert(
     return gate.weight.shape[0] == intermediate_size * num_shared_experts
 
 
+def moe_hidden_size(experts: nn.Module, is_transposed: bool, default: int) -> int:
+    """Hidden size of Transformers `experts`, read from their stacked `down_proj`
+    in the layout the loader uses: latent MoEs (e.g. Nemotron-H) run their experts
+    narrower than the model. `default` for experts without one."""
+    if (down_proj := getattr(experts, "down_proj", None)) is None:
+        return default
+    return down_proj.shape[2 if is_transposed else 1]
+
+
 def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str, Any]:
     """`FusedMoE` kwargs read from Transformers `experts`: the activation of their
     `act_fn`, on the gate if they have one (plus the checkpoint names of a lone
@@ -407,7 +416,6 @@ class MoEMixin(MixtureOfExperts, Base):
         top_k_names = CONFIG_FIELD_ALIASES["num_experts_per_token"]
         top_k = getattr_iter(text_config, top_k_names, None)
         assert top_k is not None
-        hidden_size = text_config.hidden_size
         intermediate_size_names = CONFIG_FIELD_ALIASES["moe_intermediate_size"]
         intermediate_size = getattr_iter(text_config, intermediate_size_names, None)
         assert intermediate_size is not None
@@ -478,7 +486,7 @@ class MoEMixin(MixtureOfExperts, Base):
                 is_modulelist = isinstance(child_module, nn.ModuleList)
                 # Packed implementations will have experts as 3D tensors of shapes like:
                 # gate_up_proj = (num_experts, 2 * intermediate_size, hidden_size)
-                # down_proj = (num_experts, intermediate_size, hidden_size)
+                # down_proj = (num_experts, hidden_size, intermediate_size)
                 params = list(child_module.parameters())
                 is_3d = len(params) > 0 and all(p.ndim == 3 for p in params)
                 if child_name == experts_name and (is_modulelist or is_3d):
@@ -521,7 +529,9 @@ class MoEMixin(MixtureOfExperts, Base):
                     kwargs: dict[str, Any] = dict(
                         num_experts=num_experts,
                         top_k=layer_top_k,
-                        hidden_size=hidden_size,
+                        hidden_size=moe_hidden_size(
+                            experts, is_transposed, text_config.hidden_size
+                        ),
                         intermediate_size=maybe_per_layer(intermediate_size, layer_idx),
                         renormalize=layer_renormalize,
                         quant_config=self.quant_config,
