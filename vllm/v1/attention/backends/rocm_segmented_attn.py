@@ -128,7 +128,6 @@ class RocmSegmentedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
             max_seq_len=common.max_seq_len,
             seq_lens=common.seq_lens,
             block_table=common.block_table_tensor,
-            slot_mapping=common.slot_mapping,
             causal=common.causal,
             mm_prefix_range_tensor=compute_mm_prefix_range_tensor(
                 ranges, common.num_reqs, common.seq_lens.device

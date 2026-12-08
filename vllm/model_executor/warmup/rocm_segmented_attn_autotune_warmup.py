@@ -1765,26 +1765,30 @@ def warmup_segmented_attention(
     )
     if memory_budget_bytes is None:
         memory_budget_bytes = _memory_budget(device)
-    workload_args = dict(
-        memory_budget_bytes=memory_budget_bytes,
-        dtype=dtype,
-        kv_dtype=kv_dtype,
-        heads=heads,
-        kv_heads=kv_heads,
-        dim=dim,
-        page=page,
-        cache_layouts=cache_layouts,
-        cache_budget_bytes=cache_budget_bytes,
-        max_query_len=max_query_len,
-        physical_max_len=(
-            physical_max_len if has_sinks and sliding_window >= 0 else None
-        ),
-        mm_prefix_mode=mm_prefix_mode,
-        mm_prefix_max_span=mm_prefix_max_span,
-        mm_prefix_max_ranges=mm_prefix_max_ranges,
-        sliding_window=sliding_window if mm_prefix_mode != "none" else -1,
+    workloads = list(
+        _workloads(
+            max_tokens,
+            max_len,
+            max_seqs,
+            memory_budget_bytes=memory_budget_bytes,
+            dtype=dtype,
+            kv_dtype=kv_dtype,
+            heads=heads,
+            kv_heads=kv_heads,
+            dim=dim,
+            page=page,
+            cache_layouts=cache_layouts,
+            cache_budget_bytes=cache_budget_bytes,
+            max_query_len=max_query_len,
+            physical_max_len=(
+                physical_max_len if has_sinks and sliding_window >= 0 else None
+            ),
+            mm_prefix_mode=mm_prefix_mode,
+            mm_prefix_max_span=mm_prefix_max_span,
+            mm_prefix_max_ranges=mm_prefix_max_ranges,
+            sliding_window=sliding_window if mm_prefix_mode != "none" else -1,
+        )
     )
-    workloads = list(_workloads(max_tokens, max_len, max_seqs, **workload_args))
     active = _TABLES.get(key)
     warmed = (
         {tuple(record["workload"]) for record in active.get("records", [])}
