@@ -13,7 +13,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version
+from vllm.platforms.rocm import get_cdna_version, on_gfx1100
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -1283,6 +1283,14 @@ def qsa_sparse_paged_attention(
         if cdna_version in (3, 4):
             # FP8 K/V on CDNA3 and CDNA4 is faster with one warp per program.
             partial_warps = 1
+        elif (
+            base_programs >= 1024
+            and 128 <= head_dim <= 256
+            and logical_indices.shape[1] >= 256
+            and on_gfx1100()
+        ):
+            # Narrower tiles win on sufficiently large gfx1100 grids.
+            block_n = 32
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2

@@ -27,6 +27,7 @@ from vllm.models.qwen4_exp.amd.qsa_indexer import (
     apply_qsa_rope,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx1100
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
 
@@ -894,6 +895,33 @@ def test_qsa_sparse_paged_attention_matches_reference(
     )
 
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(not on_gfx1100(), reason="Sparse GQA tuning is gfx1100 only")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fp8", [False, True], ids=["native-kv", "fp8-kv"])
+def test_gfx1100_sparse_gqa_matches_reference(dtype: torch.dtype, fp8: bool) -> None:
+    set_random_seed(2)
+    rows, width, head_dim, page_size = 512, 256, 128, 544
+    num_pages, heads, kv_heads = 8, 4, 2
+    q = torch.randn(rows, heads, head_dim, device="cuda", dtype=dtype)
+    kv = torch.randn(num_pages, page_size, kv_heads, 2 * head_dim, device="cuda")
+    kv = kv.to(current_platform.fp8_dtype() if fp8 else dtype)
+    k, v = kv.split(head_dim, dim=-1)
+    table = torch.randperm(num_pages, device="cuda", dtype=torch.int32)[None]
+    requests = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    indices = torch.randint(
+        num_pages * page_size, (rows, width), device="cuda", dtype=torch.int32
+    )
+    indices[0, -5:] = -1
+    indices[1] = -1
+
+    actual = qsa_ops.qsa_sparse_paged_attention(q, k, v, indices, table, requests)
+    expected = _qsa_sparse_paged_attention_reference(
+        q[:2], k.float(), v.float(), indices[:2], table, requests[:2], head_dim**-0.5
+    )
+    torch.testing.assert_close(actual[:2], expected, rtol=0.025, atol=0.006)
 
 
 @requires_qsa_kernels
