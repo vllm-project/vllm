@@ -23,7 +23,12 @@ from transformers import PreTrainedConfig
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    ParallelConfig,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -88,6 +93,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
+    MixtureOfExperts,
     MultiModalEmbeddings,
     SupportsEagle3,
     SupportsMultiModal,
@@ -291,6 +297,27 @@ def _row_parallel_reduce_scatter(
 # MiniMax-M3.1 QAT quantizes the FC2 input with a fixed global scale of 16;
 # checkpoints carry a placeholder ``w2.input_global_scale`` of 1.0.
 MEGA_MOE_FC2_INPUT_SCALE = 1.0 / 16.0
+
+
+def mega_moe_expert_counts(
+    num_experts: int,
+    ep_size: int,
+    parallel_config: ParallelConfig,
+) -> tuple[int, int, int]:
+    """Redundant, physical and per-EP-rank expert counts for a MoE layer."""
+    num_redundant = (
+        (parallel_config.eplb_config.num_redundant_experts or 0)
+        if parallel_config.enable_eplb
+        else 0
+    )
+    num_physical = num_experts + num_redundant
+    if num_physical % ep_size != 0:
+        raise ValueError(
+            f"MiniMax M3 physical experts {num_physical} "
+            f"(num_experts={num_experts} + num_redundant_experts="
+            f"{num_redundant}) must be divisible by EP size {ep_size}."
+        )
+    return num_redundant, num_physical, num_physical // ep_size
 
 
 def _mega_moe_expert_params_mapping(
@@ -543,6 +570,19 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
         )
 
+        parallel_config = get_current_vllm_config().parallel_config
+        ep_size = (
+            get_ep_group().world_size if parallel_config.enable_expert_parallel else 1
+        )
+        self.n_logical_experts = config.num_local_experts
+        self.n_routed_experts = config.num_local_experts
+        self.n_shared_experts = getattr(config, "n_shared_experts", 1) or 0
+        (
+            self.n_redundant_experts,
+            self.n_physical_experts,
+            self.n_local_physical_experts,
+        ) = mega_moe_expert_counts(config.num_local_experts, ep_size, parallel_config)
+
         self.experts = FusedMoEFactory(
             num_experts=config.num_local_experts,
             top_k=config.num_experts_per_tok,
@@ -567,6 +607,8 @@ class MiniMaxM3MoE(nn.Module):
             shared_experts=self.shared_experts,
             quant_config=quant_config,
             reduce_results=reduce_results,
+            enable_eplb=parallel_config.enable_eplb,
+            num_redundant_experts=self.n_redundant_experts,
             ckpt_names=("w1", "w2", "w3"),
             prefix=f"{prefix}.experts",
         )
@@ -598,18 +640,25 @@ class MiniMaxM3MoE(nn.Module):
         with torch.device("meta"):
             shared_experts = replicated_shared_experts()
         ep_group = get_ep_group()
+        vllm_config = get_current_vllm_config()
         num_experts = config.num_local_experts
-        if num_experts % ep_group.world_size != 0:
-            raise ValueError(
-                f"MiniMax M3 MegaMoE needs num_experts={num_experts} divisible "
-                f"by the EP size {ep_group.world_size}."
-            )
-        num_local_experts = num_experts // ep_group.world_size
+        self.n_logical_experts = num_experts
+        self.n_routed_experts = num_experts
+        self.n_shared_experts = getattr(config, "n_shared_experts", 1) or 0
+        (
+            self.n_redundant_experts,
+            self.n_physical_experts,
+            num_local_experts,
+        ) = mega_moe_expert_counts(
+            num_experts, ep_group.world_size, vllm_config.parallel_config
+        )
+        self.n_local_physical_experts = num_local_experts
         self.experts = DeepGemmMegaMoEExperts(
-            get_current_vllm_config(),
-            num_experts=num_experts,
+            vllm_config,
+            num_experts=self.n_physical_experts,
             num_local_experts=num_local_experts,
             experts_start_idx=ep_group.rank_in_group * num_local_experts,
+            num_logical_experts=num_experts,
             top_k=self.top_k,
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
@@ -1655,6 +1704,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         if self.use_mega_moe:
             return _mega_moe_expert_params_mapping(self.config.num_local_experts)
+        parallel_config = get_current_vllm_config().parallel_config
+        num_redundant = (
+            (parallel_config.eplb_config.num_redundant_experts or 0)
+            if parallel_config.enable_eplb
+            else 0
+        )
         # Checkpoint experts use w1=gate, w2=down, w3=up.
         return fused_moe_make_expert_params_mapping(
             self,
@@ -1662,10 +1717,13 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
             num_experts=self.config.num_local_experts,
+            num_redundant_experts=num_redundant,
         )
 
 
-class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
+class MiniMaxM3SparseForCausalLM(
+    nn.Module, SupportsPP, SupportsEagle3, MixtureOfExperts
+):
     """MiniMax M3 (sparse/dense backbone) for causal language modeling."""
 
     packed_modules_mapping = {
@@ -1724,6 +1782,67 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
+        self.set_moe_parameters(vllm_config)
+
+    def set_moe_parameters(self, vllm_config: VllmConfig) -> None:
+        """Register MoE layers with EPLB (`MixtureOfExperts`) under `--enable-eplb`."""
+        parallel_config = vllm_config.parallel_config
+        self.expert_weights = []
+        self.moe_layers = []
+        self.moe_mlp_layers: list[MiniMaxM3MoE] = []
+        self.num_expert_groups = 1
+        example: MiniMaxM3MoE | None = None
+        if parallel_config.enable_eplb:
+            for layer in self.model.layers:
+                moe = getattr(layer, "block_sparse_moe", None)
+                if isinstance(moe, MiniMaxM3MoE):
+                    example = moe
+                    self.moe_mlp_layers.append(moe)
+                    self.moe_layers.append(moe.experts)
+        self.num_moe_layers = len(self.moe_layers)
+        if (
+            example is not None
+            and example.use_mega_moe
+            and parallel_config.enable_elastic_ep
+        ):
+            raise NotImplementedError(
+                "MiniMax M3 MegaMoE does not support elastic EP: a MegaMoE layer "
+                "sizes its expert slots and symmetric buffer once at construction."
+            )
+        if example is None:
+            self.num_logical_experts = 0
+            self.num_physical_experts = 0
+            self.num_local_physical_experts = 0
+            self.num_routed_experts = 0
+            self.num_shared_experts = 0
+            self.num_redundant_experts = 0
+            return
+        self.num_logical_experts = example.n_logical_experts
+        self.num_physical_experts = example.n_physical_experts
+        self.num_local_physical_experts = example.n_local_physical_experts
+        self.num_routed_experts = example.n_routed_experts
+        self.num_shared_experts = example.n_shared_experts
+        self.num_redundant_experts = example.n_redundant_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        if self.model.use_mega_moe:
+            raise NotImplementedError(
+                "MiniMax M3 MegaMoE layers cannot change their physical expert count."
+            )
+        if self.num_local_physical_experts == num_local_physical_experts:
+            return
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_routed_experts
+        for moe in self.moe_mlp_layers:
+            moe.n_local_physical_experts = num_local_physical_experts
+            moe.n_physical_experts = num_physical_experts
+            moe.n_redundant_experts = self.num_redundant_experts
+            moe.experts.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1870,6 +1989,9 @@ class MiniMaxM3SparseForConditionalGeneration(
     @property
     def lm_head(self) -> nn.Module:
         return self.language_model.lm_head
+
+    def get_language_model(self) -> nn.Module:
+        return self.language_model
 
     def _parse_and_validate_image_input(self, **kwargs: object) -> dict | None:
         pixel_values = kwargs.pop("pixel_values", None)

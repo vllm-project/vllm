@@ -90,11 +90,20 @@ def _fuse_experts(
     return fused
 
 
-def _mega_moe_block(num_experts=8, top_k=2, hidden_size=512, intermediate_size=256):
+def _mega_moe_block(
+    num_experts=8,
+    top_k=2,
+    hidden_size=512,
+    intermediate_size=256,
+    enable_eplb=False,
+    num_redundant_experts=0,
+):
     """An SM100 MiniMax-M3.1 MoE block on MegaMoE with an MXFP8 shared expert."""
     if not current_platform.is_device_capability_family(100):
         pytest.skip("DeepGEMM NVFP4 MegaMoE requires SM100")
-    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.eplb import EPLBConfig
+
+    from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
     from vllm.config.kernel import KernelConfig
     from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
     from vllm.models.minimax_m3.nvidia.model import MiniMaxM3MoE
@@ -117,7 +126,11 @@ def _mega_moe_block(num_experts=8, top_k=2, hidden_size=512, intermediate_size=2
         moe_quant_algo="NVFP4",
     )
     vllm_config = VllmConfig(
-        kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe")
+        kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
+        parallel_config=ParallelConfig(
+            enable_eplb=enable_eplb,
+            eplb_config=EPLBConfig(num_redundant_experts=num_redundant_experts),
+        ),
     )
     vllm_config.scheduler_config.max_num_batched_tokens = 256
     with set_current_vllm_config(vllm_config), torch.device("cuda"):
@@ -279,3 +292,198 @@ def test_mega_moe_block_matches_the_qat_reference(
     # Per row: a missing per-token scale would only show in the small rows.
     row_error = (out.float() - ref).norm(dim=-1) / ref.norm(dim=-1)
     assert row_error.max() < 0.02, row_error
+
+
+def test_mega_moe_block_with_eplb_redundant_experts_matches_reference(dist_init):
+    """Enabling EPLB with redundant experts loads both primary and replica
+    slots, records token loads on replicas, and preserves exact output."""
+    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
+    from vllm.third_party.deep_gemm.utils.nvfp4 import per_token_cast_to_nvfp4
+
+    from vllm.distributed.eplb.eplb_state import EplbState
+
+    torch.manual_seed(7)
+    num_redundant = 2
+    moe_ref, cfg = _mega_moe_block(num_experts=8)
+    moe_eplb, _ = _mega_moe_block(
+        num_experts=8, enable_eplb=True, num_redundant_experts=num_redundant
+    )
+    assert moe_eplb.n_logical_experts == 8
+    assert moe_eplb.n_redundant_experts == num_redundant
+    assert moe_eplb.n_physical_experts == 8 + num_redundant
+    assert moe_eplb.experts.num_local_experts == 8 + num_redundant
+
+    hidden_size, intermediate_size = cfg.hidden_size, cfg.intermediate_size
+    prefix = "layers.0.block_sparse_moe"
+    checkpoint: dict[str, torch.Tensor] = {}
+    for e in range(cfg.num_local_experts):
+        for shard_id, n, k in (
+            ("w1", intermediate_size, hidden_size),
+            ("w3", intermediate_size, hidden_size),
+            ("w2", hidden_size, intermediate_size),
+        ):
+            w = torch.randn(n, k, device="cuda") * k**-0.5
+            gs = w.abs().max().item() / (6 * 448)
+            packed, sf = per_token_cast_to_nvfp4(w, gs)
+            name = f"{prefix}.experts.{e}.{shard_id}"
+            checkpoint[f"{name}.weight_packed"] = packed.view(torch.uint8)
+            checkpoint[f"{name}.weight_scale"] = sf.view(torch.float8_e4m3fn)
+            checkpoint[f"{name}.weight_global_scale"] = torch.tensor(1 / gs)
+            checkpoint[f"{name}.input_global_scale"] = torch.tensor(1.0)
+    for proj, (n, k) in (
+        ("gate_proj", (intermediate_size, hidden_size)),
+        ("up_proj", (intermediate_size, hidden_size)),
+        ("down_proj", (hidden_size, intermediate_size)),
+    ):
+        w = torch.randn(n, k, device="cuda") * k**-0.5
+        fp8, sf = per_token_cast_to_fp8(w, use_ue8m0=True, gran_k=32)
+        checkpoint[f"{prefix}.shared_experts.{proj}.weight"] = fp8
+        checkpoint[f"{prefix}.shared_experts.{proj}.weight_scale"] = (
+            sf.view(torch.int32) >> 23
+        ).to(torch.uint8)
+
+    _load_checkpoint(moe_ref, dict(checkpoint))
+    _load_checkpoint(moe_eplb, dict(checkpoint))
+
+    phys_to_log = EplbState.build_initial_global_physical_to_logical_map(
+        8, num_redundant
+    )
+    max_replicas = 2
+    log_to_phys = torch.full((8, max_replicas), -1, dtype=torch.long, device="cuda")
+    replica_cnt = torch.zeros(8, dtype=torch.long, device="cuda")
+    for phys_idx, log_idx in enumerate(phys_to_log):
+        slot = int(replica_cnt[log_idx].item())
+        log_to_phys[log_idx, slot] = phys_idx
+        replica_cnt[log_idx] += 1
+    load_view = torch.zeros(8 + num_redundant, dtype=torch.int64, device="cuda")
+    moe_eplb.experts.set_eplb_state(
+        moe_layer_idx=0,
+        expert_load_view=load_view,
+        logical_to_physical_map=log_to_phys,
+        logical_replica_count=replica_cnt,
+    )
+
+    x = torch.randn(64, hidden_size, device="cuda", dtype=torch.bfloat16)
+    scores = torch.randn(64, 8, device="cuda").sigmoid()
+    topk_weights, topk_ids = scores.topk(cfg.num_experts_per_tok, dim=-1)
+    topk_weights *= cfg.routed_scaling_factor / topk_weights.sum(-1, keepdim=True)
+    # Ensure logical experts 0 and 1 (which have replicas at 8 and 9) receive traffic.
+    topk_ids[:16, 0] = 0
+    topk_ids[16:32, 0] = 1
+
+    out_ref = moe_ref.experts(x, topk_weights, topk_ids)
+    out_eplb = moe_eplb.experts(x, topk_weights, topk_ids)
+    torch.testing.assert_close(out_eplb, out_ref, rtol=1e-2, atol=1e-2)
+    assert int(load_view[8:].sum().item()) > 0
+    weights_views = moe_eplb.experts.get_expert_weights()
+    assert all(
+        w.shape[0] == 8 + num_redundant and w.is_contiguous() for w in weights_views
+    )
+
+
+def test_minimax_m3_causal_lm_and_vl_register_with_eplb(dist_init, tmp_path):
+    """`MiniMaxM3SparseForCausalLM` and `MiniMaxM3SparseForConditionalGeneration`
+    expose `MixtureOfExperts` under `--enable-eplb`."""
+    from transformers import MiniMaxM3VLConfig, MiniMaxM3VLTextConfig
+    from vllm.config.eplb import EPLBConfig
+
+    from vllm.config import (
+        ModelConfig,
+        ParallelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.config.kernel import KernelConfig
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+    from vllm.model_executor.models.interfaces import (
+        get_mixture_of_experts_model,
+        is_mixture_of_experts,
+    )
+    from vllm.models.minimax_m3.nvidia.model import (
+        MiniMaxM3SparseForCausalLM,
+        MiniMaxM3SparseForConditionalGeneration,
+    )
+
+    if not current_platform.is_device_capability_family(100):
+        pytest.skip("DeepGEMM NVFP4 MegaMoE requires SM100")
+
+    text_cfg = MiniMaxM3VLTextConfig(
+        vocab_size=1024,
+        hidden_size=512,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=128,
+        num_local_experts=8,
+        num_experts_per_tok=2,
+        layer_types=["full_attention", "full_attention"],
+        mlp_layer_types=["dense", "sparse"],
+    )
+    MiniMaxM3VLConfig(
+        architectures=["MiniMaxM3SparseForConditionalGeneration"],
+        text_config=text_cfg.to_dict(),
+        vision_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "depth": 1,
+            "num_heads": 2,
+        },
+    ).save_pretrained(tmp_path)
+    model_cfg = ModelConfig(
+        model=str(tmp_path),
+        tokenizer=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=512,
+    )
+
+    def build_vllm_config(
+        enable_eplb: bool, num_redundant: int = 0, elastic: bool = False
+    ) -> VllmConfig:
+        vcfg = VllmConfig(
+            model_config=model_cfg,
+            kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"),
+            parallel_config=ParallelConfig(
+                enable_expert_parallel=True,
+                enable_eplb=enable_eplb,
+                enable_elastic_ep=elastic,
+                eplb_config=EPLBConfig(num_redundant_experts=num_redundant),
+            ),
+        )
+        vcfg.quant_config = ModelOptMxFp8Config(
+            is_checkpoint_mxfp8_serialized=True,
+            kv_cache_quant_algo=None,
+            exclude_modules=[],
+            moe_quant_algo="NVFP4",
+        )
+        vcfg.scheduler_config.max_num_batched_tokens = 256
+        return vcfg
+
+    vcfg_off = build_vllm_config(enable_eplb=False)
+    with set_current_vllm_config(vcfg_off), torch.device("cuda"):
+        model_off = MiniMaxM3SparseForCausalLM(vllm_config=vcfg_off)
+    assert not is_mixture_of_experts(model_off)
+    assert get_mixture_of_experts_model(model_off) is None
+
+    vcfg_on = build_vllm_config(enable_eplb=True, num_redundant=2)
+    with set_current_vllm_config(vcfg_on), torch.device("cuda"):
+        vl_on = MiniMaxM3SparseForConditionalGeneration(vllm_config=vcfg_on)
+    lm_on = get_mixture_of_experts_model(vl_on)
+    assert lm_on is vl_on.get_language_model()
+    assert is_mixture_of_experts(lm_on)
+    assert lm_on.num_moe_layers == 1
+    assert lm_on.num_logical_experts == 8
+    assert lm_on.num_redundant_experts == 2
+    assert lm_on.num_physical_experts == 10
+    assert lm_on.num_local_physical_experts == 10
+
+    vcfg_elastic = build_vllm_config(enable_eplb=True, elastic=True)
+    with (
+        pytest.raises(NotImplementedError, match="elastic EP"),
+        set_current_vllm_config(vcfg_elastic),
+        torch.device("cuda"),
+    ):
+        MiniMaxM3SparseForCausalLM(vllm_config=vcfg_elastic)
+    with pytest.raises(NotImplementedError):
+        lm_on.update_physical_experts_metadata(12, 12)
