@@ -25,6 +25,7 @@ from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
 from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
@@ -417,30 +418,6 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     _warmup_flashinfer_attention(worker)
 
 
-def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
-    if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
-        return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
-
-    from vllm.model_executor.kernels.linear import (
-        FlashInferCuteDslNvFp4LinearKernel,
-    )
-
-    skip_ops: set[str] = set()
-    if runner.cache_config.enable_extensible_kv_cache:
-        # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
-        # an extensible KV cache has not committed yet.
-        skip_ops.add("trtllm_batch_decode_mla")
-    for module in runner.get_model().modules():
-        for holder_name in ("quant_method", "scheme"):
-            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
-            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
-            # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
-                skip_ops.add("fp4_gemm")
-    return skip_ops or None
-
-
 def _flashinfer_deferred_moe_token_counts(
     runner: "GPUModelRunner",
 ) -> tuple[int, ...]:
@@ -655,7 +632,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     tuner = AutoTuner.get()
 
     autotune_kwargs: dict = {}
-    skip_ops = _flashinfer_autotune_skip_ops(runner)
+    skip_ops = flashinfer_autotune_skip_ops(runner)
     if skip_ops:
         logger.info_once(
             "Skipping FlashInfer autotuning for ops %s",
