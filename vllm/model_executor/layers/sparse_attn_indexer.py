@@ -861,7 +861,7 @@ def sparse_attn_indexer(
                 attn_metadata[mla_layer_name].block_table,  # type: ignore[attr-defined]
                 kv_cache,
                 attn_metadata_narrowed.block_table,
-                mla_new_tokens=mla_layer.kv_sharing_target_layer_name is not None,
+                mla_new_tokens=not mla_layer.writes_kv_cache,
             )
             prefill_chunks = gathered_context.indexer_chunks
             prefill_dcp_world_size = 1
