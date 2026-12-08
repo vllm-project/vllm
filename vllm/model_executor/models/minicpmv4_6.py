@@ -83,11 +83,11 @@ from .vision import is_vit_use_data_parallel
 def _minicpmv4_6_field_config(hf_inputs: Mapping[str, torch.Tensor]):
     fields = dict(
         pixel_values=MultiModalFieldConfig.batched("image"),
-        tgt_sizes=MultiModalFieldConfig.batched("image"),
+        tgt_sizes=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
         image_embeds=MultiModalFieldConfig.batched("image"),
         video_pixel_values=MultiModalFieldConfig.batched("video"),
         video_image_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
-        video_tgt_sizes=MultiModalFieldConfig.batched("video"),
+        video_tgt_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
         video_embeds=MultiModalFieldConfig.batched("video"),
     )
     if "use_vit_merger" in hf_inputs:
@@ -1358,7 +1358,9 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
         # Build new attention mask after spatial downsampling
         new_attention_mask: torch.Tensor | None = None
         if attention_mask is not None:
-            new_num_patches = torch.tensor(win_counts, device=device, dtype=torch.long)
+            new_num_patches = torch.tensor(win_counts, dtype=torch.long)
+            if device.type != "cpu":
+                new_num_patches = async_tensor_h2d(new_num_patches, device)
             mask = (
                 torch.arange(new_max_patches, device=device) < new_num_patches[:, None]
             )

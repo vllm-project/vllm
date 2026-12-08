@@ -18,14 +18,15 @@ def test_canvas_mrope_sizes_survive_prefix_cache_stripping():
     """A cached image must keep `tgt_sizes`, or canvas M-RoPE falls back.
 
     `strip_covered_mm_data` drops the payload of a prefix-cache-covered item and
-    keeps only CPU-side metadata. Canvas M-RoPE places slices from `tgt_sizes`,
-    so 4.7 marks it `keep_on_cpu` while the shared 4.6 config stays as it was.
+    keeps only CPU-side metadata. Both the shared 4.6 field config (to avoid
+    device-to-host syncs in the vision mergers) and 4.7 keep `tgt_sizes` and
+    `video_tgt_sizes` on CPU.
     """
     from vllm.model_executor.models.minicpmv4_6 import _minicpmv4_6_field_config
 
     shared = _minicpmv4_6_field_config({})
-    assert shared["tgt_sizes"].field.keep_on_cpu is False
-    assert shared["video_tgt_sizes"].field.keep_on_cpu is False
+    assert shared["tgt_sizes"].field.keep_on_cpu is True
+    assert shared["video_tgt_sizes"].field.keep_on_cpu is True
 
     processor = MiniCPMV4_7MultiModalProcessor.__new__(MiniCPMV4_7MultiModalProcessor)
     fields = processor._get_mm_fields_config({}, {})
@@ -350,6 +351,29 @@ def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
     assert len(outputs[0].outputs[0].token_ids) > 0
 
 
+@pytest.fixture
+def _single_rank_dist_init():
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed.parallel_state import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.utils.network_utils import get_open_port
+
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"tcp://127.0.0.1:{get_open_port()}",
+            local_rank=0,
+            backend="gloo",
+        )
+        initialize_model_parallel(1, 1)
+        yield
+    cleanup_dist_env_and_memory()
+
+
 @pytest.mark.parametrize(
     "sizes",
     [
@@ -359,86 +383,99 @@ def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
 )
 @pytest.mark.parametrize("with_mask", [False, True])
 def test_vit_window_attention_merger_batched_matches_per_slice(
-    sizes: list[list[int]], with_mask: bool
+    _single_rank_dist_init, sizes: list[list[int]], with_mask: bool
 ):
-    import torch.nn as nn
-    import torch.nn.functional as F
+    from transformers import MiniCPMV4_6Config
 
-    from vllm.model_executor.layers.activation import get_act_fn
     from vllm.model_executor.models.minicpmv4_6 import (
         MiniCPMV4_6ViTWindowAttentionMerger,
     )
 
-    torch.manual_seed(0)
-    embed_dim = 16
-    inter_dim = 24
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    atol = 1e-2 if dtype == torch.bfloat16 else 1e-5
+    rtol = 1e-2 if dtype == torch.bfloat16 else 1e-5
 
-    class _StubWindowAttn(nn.Module):
-        def __init__(self, dim: int):
-            super().__init__()
-            self.qkv = nn.Linear(dim, dim * 3)
-            self.out = nn.Linear(dim, dim)
-            self.calls = 0
+    embed_dim = 32
+    vision_cfg = MiniCPMV4_6Config(
+        vision_config={
+            "hidden_size": embed_dim,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "image_size": 28,
+            "patch_size": 14,
+            "num_channels": 3,
+        }
+    ).vision_config
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            self.calls += 1
-            q, k, v = self.qkv(x).chunk(3, dim=-1)
-            return self.out(F.scaled_dot_product_attention(q, k, v))
-
-    merger = MiniCPMV4_6ViTWindowAttentionMerger.__new__(
-        MiniCPMV4_6ViTWindowAttentionMerger
+    merger = (
+        MiniCPMV4_6ViTWindowAttentionMerger(vision_cfg)
+        .to(device=device, dtype=dtype)
+        .eval()
     )
-    nn.Module.__init__(merger)
-    merger.window_kernel_size = (2, 2)
-    merger.embed_dim = embed_dim
-    merger.self_attn = _StubWindowAttn(embed_dim)
-    merger.layer_norm1 = nn.LayerNorm(embed_dim, eps=1e-6)
-    merger.pre_norm = nn.LayerNorm(embed_dim * 4, eps=1e-6)
-    merger.linear_1 = nn.Linear(embed_dim * 4, inter_dim * 4)
-    merger.act = get_act_fn("gelu_pytorch_tanh")
-    merger.linear_2 = nn.Linear(inter_dim * 4, embed_dim)
-    merger.eval()
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for name, param in merger.named_parameters():
+            if param.ndim >= 2:
+                val = (
+                    torch.randn(param.shape, generator=gen, dtype=torch.float32) * 0.02
+                )
+                param.copy_(val.to(device=device, dtype=param.dtype))
+            elif "weight" in name:
+                param.fill_(1.0)
+            else:
+                param.zero_()
+
+    attn_calls = 0
+
+    def _inc_counter(*_args):
+        nonlocal attn_calls
+        attn_calls += 1
+
+    hook = merger.self_attn.register_forward_pre_hook(_inc_counter)
 
     tgt_sizes = torch.tensor(sizes, dtype=torch.long)
     max_patches = max(h * w for h, w in sizes)
-    hidden = torch.randn(len(sizes), max_patches, embed_dim)
-    # Fill padding positions with large garbage to verify they never leak in.
+    torch.manual_seed(1)
+    hidden = torch.randn(len(sizes), max_patches, embed_dim, dtype=dtype, device=device)
+    # Fill padding positions with large values to verify they never leak in.
     for b, (h, w) in enumerate(sizes):
         if h * w < max_patches:
-            hidden[b, h * w :] = 1e4
-    attn_mask = torch.zeros(len(sizes), 1, 1, max_patches) if with_mask else None
+            hidden[b, h * w :] = 1e3
+    attn_mask = (
+        torch.zeros(len(sizes), 1, 1, max_patches, dtype=dtype, device=device)
+        if with_mask
+        else None
+    )
 
-    with torch.no_grad():
-        got_h, got_sizes, got_mask = merger(hidden, tgt_sizes, attn_mask)
-        assert merger.self_attn.calls == 1
+    try:
+        with torch.no_grad():
+            got_h, got_sizes, got_mask = merger(hidden, tgt_sizes, attn_mask)
+            assert attn_calls == 1
 
-        # Per-slice reference using the exact same module weights.
-        ref_slices = []
-        ref_new_sizes = []
-        for b, (h, w) in enumerate(sizes):
-            nh, nw = h // 2, w // 2
-            hs = hidden[b, : h * w]
-            normed = merger.layer_norm1(hs)
-            win = normed.view(nh, 2, nw, 2, embed_dim).permute(0, 2, 1, 3, 4)
-            attn_out = merger.self_attn(win.reshape(nh * nw, 4, embed_dim))
-            attn_out = (
-                attn_out.view(nh, nw, 2, 2, embed_dim)
-                .permute(0, 2, 1, 3, 4)
-                .reshape(h * w, embed_dim)
-            )
-            hs = hs + attn_out
-            win2 = hs.view(nh, 2, nw, 2, embed_dim).permute(0, 2, 1, 3, 4)
-            res = win2.reshape(nh * nw, 4, embed_dim).mean(dim=1)
-            mlp_in = win2.reshape(nh * nw, 4 * embed_dim)
-            ref_slices.append(
-                merger.linear_2(merger.act(merger.linear_1(merger.pre_norm(mlp_in))))
-                + res
-            )
-            ref_new_sizes.append([nh, nw])
+            # Per-slice reference through the exact same real merger module.
+            ref_slices = []
+            ref_new_sizes = []
+            for b, (h, w) in enumerate(sizes):
+                mask_b = (
+                    torch.zeros(1, 1, 1, h * w, dtype=dtype, device=device)
+                    if with_mask
+                    else None
+                )
+                hs_b, ts_b, _ = merger(
+                    hidden[b : b + 1, : h * w], tgt_sizes[b : b + 1], mask_b
+                )
+                ref_slices.append(hs_b[0])
+                ref_new_sizes.append(ts_b[0].tolist())
+    finally:
+        hook.remove()
 
     assert torch.equal(got_sizes, torch.tensor(ref_new_sizes, dtype=torch.long))
     for b, ref_s in enumerate(ref_slices):
-        assert torch.allclose(got_h[b, : ref_s.shape[0]], ref_s, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            got_h[b, : ref_s.shape[0]], ref_s, atol=atol, rtol=rtol
+        )
         if ref_s.shape[0] < got_h.shape[1]:
             assert torch.equal(
                 got_h[b, ref_s.shape[0] :],
@@ -448,16 +485,19 @@ def test_vit_window_attention_merger_batched_matches_per_slice(
     if with_mask:
         assert got_mask is not None
         assert got_mask.shape == (len(sizes), 1, 1, got_h.shape[1])
-        min_val = torch.finfo(hidden.dtype).min
+        min_val = torch.finfo(dtype).min
         for b, (nh, nw) in enumerate(ref_new_sizes):
             valid = nh * nw
             assert torch.equal(
-                got_mask[b, 0, 0, :valid], torch.zeros(valid, dtype=hidden.dtype)
+                got_mask[b, 0, 0, :valid],
+                torch.zeros(valid, dtype=dtype, device=device),
             )
             if valid < got_h.shape[1]:
                 assert torch.equal(
                     got_mask[b, 0, 0, valid:],
-                    torch.full((got_h.shape[1] - valid,), min_val, dtype=hidden.dtype),
+                    torch.full(
+                        (got_h.shape[1] - valid,), min_val, dtype=dtype, device=device
+                    ),
                 )
     else:
         assert got_mask is None
@@ -487,14 +527,12 @@ def test_merger_batched_matches_per_slice(sizes: list[list[int]], times: int):
         ).eval()
 
     mlp_calls = 0
-    orig_mlp0 = merger.mlp[0].forward
 
-    def counting_mlp0(x: torch.Tensor) -> torch.Tensor:
+    def _inc_mlp(*_args):
         nonlocal mlp_calls
         mlp_calls += 1
-        return orig_mlp0(x)
 
-    merger.mlp[0].forward = counting_mlp0
+    hook = merger.mlp[0].register_forward_pre_hook(_inc_mlp)
 
     tgt_sizes = torch.tensor(sizes, dtype=torch.long)
     max_patches = max(h * w for h, w in sizes)
@@ -503,25 +541,19 @@ def test_merger_batched_matches_per_slice(sizes: list[list[int]], times: int):
         if h * w < max_patches:
             hidden[b, h * w :] = 1e4
 
-    with torch.no_grad():
-        got = merger(hidden, tgt_sizes)
-        assert mlp_calls == 1
+    try:
+        with torch.no_grad():
+            got = merger(hidden, tgt_sizes)
+            assert mlp_calls == 1
 
-        ref = []
-        for b, (h, w) in enumerate(sizes):
-            hs = hidden[b, : h * w]
-            cur_h, cur_w = h, w
-            for mlp in merger.mlp:
-                cur_h, cur_w = cur_h // 2, cur_w // 2
-                hs = (
-                    hs.reshape(cur_h, 2, cur_w, 2, -1)
-                    .permute(0, 2, 1, 3, 4)
-                    .reshape(cur_h * cur_w, 4 * hs.shape[-1])
-                )
-                hs = mlp(hs)
-            ref.append(hs)
+            ref = [
+                merger(hidden[b : b + 1, : h * w], tgt_sizes[b : b + 1])[0]
+                for b, (h, w) in enumerate(sizes)
+            ]
+    finally:
+        hook.remove()
 
     assert len(got) == len(ref)
     for g, r in zip(got, ref):
         assert g.shape == r.shape
-        assert torch.allclose(g, r, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(g, r, atol=1e-5, rtol=1e-5)
