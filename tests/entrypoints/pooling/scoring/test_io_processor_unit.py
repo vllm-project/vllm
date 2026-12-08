@@ -2,16 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for ScoringIOProcessor helpers."""
 
+import asyncio
+import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 import torch
+from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
-from transformers import TokenizersBackend
+from transformers import (
+    Mistral3Config,
+    Qwen3Config,
+    Qwen3VLConfig,
+    TokenizersBackend,
+)
 
 from vllm import PoolingParams, TokensPrompt
+from vllm.config import ModelConfig, VllmConfig
+from vllm.connections import MediaRequestDownloadSizeExceededError
+from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.scoring.io_processor import (
     BiEncoderIOProcessor,
     CrossEncoderIOProcessor,
@@ -19,16 +30,39 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
-from vllm.entrypoints.pooling.scoring.types import ScoringData
-from vllm.entrypoints.pooling.scoring.utils import compress_token_type_ids
+from vllm.entrypoints.pooling.scoring.types import (
+    ScoreContentPartParam,
+    ScoreData,
+    ScoringData,
+)
+from vllm.entrypoints.pooling.scoring.utils import (
+    compress_token_type_ids,
+    score_data_to_prompts,
+)
 from vllm.entrypoints.pooling.types import (
+    EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
+    PoolingEngineInput,
     ScoringRenderParams,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
+from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.renderers import TokenizeParams
+from vllm.renderers.chat_utils import (
+    AsyncMultiModalItemTracker,
+    ChatTemplateConfig,
+    MultiModalItemTracker,
+)
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
+)
+from vllm.renderers.hf import HfRenderer
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -43,7 +77,7 @@ class _DummyTokenizer:
 
 
 @pytest.fixture
-def llm_reranker_processor() -> CrossEncoderIOProcessor:
+def scoring_tokenizer():
     vocab = {
         "[UNK]": 0,
         "[CLS]": 1,
@@ -60,20 +94,100 @@ def llm_reranker_processor() -> CrossEncoderIOProcessor:
         special_tokens=[("[CLS]", 1), ("[SEP]", 2)],
     )
 
-    processor = CrossEncoderIOProcessor.__new__(CrossEncoderIOProcessor)
-    processor.model_config = SimpleNamespace(enable_prompt_embeds=False)
-    processor.tokenizer = TokenizersBackend(
+    return TokenizersBackend(
         tokenizer_object=backend,
         unk_token="[UNK]",
         cls_token="[CLS]",
         sep_token="[SEP]",
     )
-    processor.supports_score_template = False
-    processor.use_sep_token = False
-    processor.model = None
-    processor.saved_chat_template = None
-    processor.saved_chat_template_kwargs = {}
-    return processor
+
+
+@pytest.fixture
+def llm_reranker_processor(tmp_path, scoring_tokenizer):
+    Qwen3Config(
+        architectures=["Qwen3ForSequenceClassification"], use_sep_token=False
+    ).save_pretrained(tmp_path)
+    scoring_tokenizer.save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            runner="pooling",
+            max_model_len=64,
+            enforce_eager=True,
+        )
+    )
+    tokenizer = get_cached_tokenizer(TokenizersBackend.from_pretrained(tmp_path))
+    renderer = HfRenderer(config, tokenizer)
+    try:
+        yield CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget_attr", "limit_env", "limit_setting", "limit_bytes", "error_type"),
+    [
+        ("decoded_budget", "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "8", 8, ValueError),
+        (
+            "download_budget",
+            "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB",
+            "1",
+            1 << 20,
+            MediaRequestDownloadSizeExceededError,
+        ),
+    ],
+)
+async def test_pooling_workers_share_only_their_request_media_budget(
+    llm_reranker_processor,
+    monkeypatch,
+    budget_attr,
+    limit_env,
+    limit_setting,
+    limit_bytes,
+    error_type,
+):
+    monkeypatch.setenv(limit_env, limit_setting)
+
+    class AccountingProcessor(PoolingIOProcessor):
+        def render(self, render_params):
+            tracker = MultiModalItemTracker(self.model_config)
+            getattr(tracker, budget_attr).charge(limit_bytes)
+            return super().render(render_params)
+
+    processor = AccountingProcessor(
+        llm_reranker_processor.vllm_config,
+        llm_reranker_processor.renderer,
+        ChatTemplateConfig(),
+    )
+    params = EncodeCMPLRenderParams(
+        prompts=TokensPrompt(prompt_token_ids=[3]),
+        tok_params=TokenizeParams(max_total_tokens=64),
+        prompt_extras=None,
+        params=PoolingParams(),
+        lora_requests=None,
+        priorities=0,
+    )
+
+    budget = MediaRequestBudgets()
+    with use_media_request_budgets(budget):
+        tracker = AsyncMultiModalItemTracker(processor.model_config)
+        getattr(tracker, budget_attr).charge(1)
+
+    rejected: PoolingEngineInput | BaseException
+    accepted: PoolingEngineInput | BaseException
+    rejected, accepted = await asyncio.gather(
+        processor.render_async(params, budget),
+        processor.render_async(params, MediaRequestBudgets()),
+        return_exceptions=True,
+    )
+    assert isinstance(rejected, error_type)
+    assert limit_env in str(rejected)
+    assert not isinstance(accepted, BaseException)
+    prompt = accepted["prompts"]
+    assert prompt["type"] == "token"
+    assert prompt["prompt_token_ids"] == [3]
+    assert getattr(MultiModalItemTracker(processor.model_config), budget_attr).used == 0
 
 
 def test_llm_reranker_tokenization_is_independent_of_nonbinding_doc_limit(
@@ -108,10 +222,7 @@ def test_offline_scoring_uses_default_template_unless_overridden(
     llm_reranker_processor, default_template, request_template, expected
 ):
     processor = llm_reranker_processor
-    processor.chat_template = default_template
-    processor.renderer = SimpleNamespace(
-        default_cmpl_tok_params=TokenizeParams(max_total_tokens=32)
-    )
+    processor.chat_template_config.chat_template = default_template
     ctx = OfflineScoringInputsContext(
         pooling_task="classify",
         tokenization_kwargs=None,
@@ -135,6 +246,29 @@ def test_offline_scoring_uses_default_template_unless_overridden(
 
 
 @pytest.mark.parametrize(
+    "request_kwargs,expected",
+    [(None, "a a bc"), ({"instruction": "bc"}, "bc a bc")],
+)
+def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
+    llm_reranker_processor, request_kwargs, expected
+):
+    """`--default-chat-template-kwargs` reaches `/score` and `/rerank` templates,
+    and request-level `chat_template_kwargs` still take precedence."""
+    processor = llm_reranker_processor
+    processor.chat_template_config.default_chat_template_kwargs = {"instruction": "a"}
+    text, _ = processor.get_score_prompt(
+        "a",
+        "bc",
+        {},
+        chat_template="{{ instruction }} {{ messages[0].content }} "
+        "{{ messages[1].content }}",
+        chat_template_kwargs=request_kwargs,
+    )
+
+    assert text == expected
+
+
+@pytest.mark.parametrize(
     "truncate_prompt_tokens,max_total_tokens,truncation_side",
     [(4, 32, None), (-1, 8, None), (4, 32, "right")],
 )
@@ -148,13 +282,13 @@ def test_truncation_keeps_jinavl_score_token(
     processor = llm_reranker_processor
     processor.supports_score_template = True
     processor.model = JinaVLForSequenceClassification
-    processor.renderer = SimpleNamespace(process_for_engine=lambda prompt, _: prompt)
 
     engine_input = processor.render(
         ScoringRenderParams(
             data_1="a",
             data_2="bc bc bc bc",
             chat_template=None,
+            chat_template_content_format="string",
             max_tokens_per_query=0,
             max_tokens_per_doc=0,
             tok_params=TokenizeParams(
@@ -163,7 +297,6 @@ def test_truncation_keeps_jinavl_score_token(
                 truncation_side=truncation_side,
             ),
             prompt_extras=None,
-            skip_mm_cache=False,
             params=PoolingParams(task="classify"),
             lora_requests=None,
             priorities=0,
@@ -297,3 +430,415 @@ def test_jina_scoring_preserves_request_error_before_indexing_output():
     failed = _pooling_output("request", torch.empty(0), error)
 
     assert processor._post_process([failed], n_queries=1) == [failed]
+
+
+_BLOCK_TEMPLATE = """
+{%- for message in messages -%}
+  {{- message.role + ':' -}}
+  {%- for part in message.content -%}
+    {%- if part.type == 'text' -%}
+      {{- part.text | replace('[IMG]', '[literal IMG]') -}}
+    {%- elif part.type == 'image' -%}
+      {{- '[IMG]' -}}
+    {%- endif -%}
+  {%- endfor -%}
+{%- endfor -%}
+"""
+
+
+@pytest.fixture
+def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
+    model_type = getattr(request, "param", "mistral3")
+    config_cls = Mistral3Config if model_type == "mistral3" else Qwen3VLConfig
+    architecture = (
+        f"{config_cls.__name__.removesuffix('Config')}ForConditionalGeneration"
+    )
+    config_cls(architectures=[architecture], use_sep_token=False).save_pretrained(
+        tmp_path
+    )
+    scoring_tokenizer.chat_template = _BLOCK_TEMPLATE
+    scoring_tokenizer.save_pretrained(tmp_path)
+    for filename, data in {
+        "config_sentence_transformers.json": {"model_type": "CrossEncoder"},
+        "modules.json": [
+            {"type": "sentence_transformers.models.Transformer", "path": ""}
+        ],
+        "sentence_bert_config.json": {
+            "transformer_task": "sequence-classification",
+            "modality_config": {"message": {"format": "flat"}},
+        },
+    }.items():
+        (tmp_path / filename).write_text(json.dumps(data))
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            runner="pooling",
+            convert="classify",
+            max_model_len=64,
+            enforce_eager=True,
+        )
+    )
+    tokenizer = get_cached_tokenizer(TokenizersBackend.from_pretrained(tmp_path))
+    renderer = HfRenderer(config, tokenizer)
+    try:
+        yield CrossEncoderIOProcessor(
+            config,
+            renderer,
+            ChatTemplateConfig(chat_template_content_format="openai"),
+        )
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.parametrize(
+    "multimodal_reranker_processor", ["mistral3", "qwen3_vl"], indirect=True
+)
+def test_scoring_template_keeps_images_distinct_from_literal_placeholder_text(
+    multimodal_reranker_processor,
+):
+    """Image identity must survive models with and without text placeholders."""
+    processor = multimodal_reranker_processor
+    document = [
+        {"type": "text", "text": "literal [IMG]"},
+        {
+            "type": "image_url",
+            "image_url": {"url": encode_image_url(Image.new("RGB", (2, 2), "red"))},
+            "uuid": "document-image",
+        },
+    ]
+    prompt, inputs = processor.get_score_prompt(
+        "a", document, {}, chat_template=_BLOCK_TEMPLATE
+    )
+    expected = "query:adocument:literal [literal IMG][IMG]"
+    assert prompt == expected
+    assert inputs["prompt_token_ids"] == processor.tokenizer.encode(expected)
+    assert inputs["multi_modal_data"]["image"][0].getpixel((0, 0)) == (255, 0, 0)
+    assert inputs["multi_modal_uuids"] == {"image": ["document-image"]}
+
+
+@pytest.mark.parametrize(
+    ("doc_limit", "expected_document"),
+    [(1, "a[IMG]"), (3, "a bc[IMG]bc")],
+)
+def test_scoring_text_limits_share_budget_across_blocks_and_keep_images(
+    multimodal_reranker_processor,
+    doc_limit,
+    expected_document,
+):
+    processor = multimodal_reranker_processor
+    last_text = {"type": "text", "text": "bc a"}
+    document = [
+        {"type": "text", "text": "a bc"},
+        {
+            "type": "image_url",
+            "image_url": {"url": encode_image_url(Image.new("RGB", (2, 2)))},
+        },
+        last_text,
+    ]
+    prompt, inputs = processor.get_score_prompt(
+        "a bc",
+        document,
+        {},
+        chat_template=_BLOCK_TEMPLATE,
+        max_tokens_per_query=1,
+        max_tokens_per_doc=doc_limit,
+    )
+    assert prompt == "query:adocument:" + expected_document
+    assert len(inputs["multi_modal_data"]["image"]) == 1
+    assert last_text["text"] == "bc a"
+
+
+def test_scoring_text_limit_is_independent_of_adjacent_block_boundaries(
+    multimodal_reranker_processor,
+):
+    processor = multimodal_reranker_processor
+    # This tokenizer splits "abc" into three tokens, but "a" and "bc" into one each.
+    for document in (
+        "abc",
+        [{"type": "text", "text": "a"}, {"type": "text", "text": "bc"}],
+    ):
+        prompt, _ = processor.get_score_prompt(
+            "a", document, {}, chat_template=_BLOCK_TEMPLATE, max_tokens_per_doc=2
+        )
+        assert prompt == "query:adocument:ab"
+
+    max_chars = 2 * processor.model_config.max_model_len
+    max_chars *= processor.tokenizer.max_chars_per_token
+    split_document: list[ScoreContentPartParam] = [
+        {"type": "text", "text": "a" * (max_chars // 2)},
+        {"type": "text", "text": "b" * (max_chars - max_chars // 2)},
+    ]
+    assert processor.valid_inputs("a", {"content": split_document}).data_2 == [
+        split_document
+    ]
+
+    split_document.append({"type": "text", "text": "b"})
+    with pytest.raises(VLLMValidationError, match="Scoring document contains"):
+        processor.valid_inputs("a", {"content": split_document})
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+def test_string_scoring_templates_keep_model_placeholders(
+    multimodal_reranker_processor,
+):
+    processor = multimodal_reranker_processor
+    prompt, _ = processor.get_score_prompt(
+        "a",
+        [
+            {
+                "type": "image_url",
+                "image_url": {"url": encode_image_url(Image.new("RGB", (2, 2)))},
+            }
+        ],
+        {},
+        chat_template="{{ messages[0].content + messages[1].content }}",
+        chat_template_content_format="string",
+    )
+    assert prompt == "a<|vision_start|><|image_pad|><|vision_end|>"
+
+
+def test_scoring_detects_structured_content_with_saved_template(
+    multimodal_reranker_processor,
+):
+    processor = multimodal_reranker_processor
+    prompt, _ = processor.get_score_prompt(
+        "a", "bc", {}, chat_template_content_format="auto"
+    )
+    assert prompt == "query:adocument:bc"
+
+    document = "bc"
+    max_chars = 2 * processor.model_config.max_model_len
+    max_chars *= processor.tokenizer.max_chars_per_token
+    # The inputs fit before the saved template adds the role labels.
+    query = "a" * (max_chars - len(document))
+    assert processor.valid_inputs(query, document).data_1 == [query]
+    with pytest.raises(VLLMValidationError, match="Scoring prompt contains"):
+        processor.get_score_prompt(
+            query, document, {}, chat_template_content_format="auto"
+        )
+
+
+# =============================================================================
+# Multimodal & caching parameters tests for CrossEncoderIOProcessor
+# =============================================================================
+
+
+def _make_render_params_with_extras(
+    *,
+    prompt_extras: dict[str, object] | None = None,
+) -> ScoringRenderParams:
+    return ScoringRenderParams(
+        data_1="a",
+        data_2="bc",
+        chat_template=None,
+        chat_template_content_format="string",
+        max_tokens_per_query=0,
+        max_tokens_per_doc=0,
+        tok_params=TokenizeParams(max_total_tokens=32),
+        prompt_extras=prompt_extras,  # type: ignore[arg-type]
+        params=PoolingParams(task="classify"),
+        lora_requests=None,
+        priorities=0,
+    )
+
+
+def _call_get_score_prompt_with_media_io(
+    processor: CrossEncoderIOProcessor,
+    media_io_kwargs: dict[str, dict[str, object]] | None,
+    *,
+    chat_template: str | None = None,
+):
+    return processor.get_score_prompt(
+        "a",
+        "bc",
+        {},
+        chat_template=chat_template,
+        media_io_kwargs=media_io_kwargs,  # type: ignore[arg-type]
+    )
+
+
+class TestCrossEncoderMediaIoKwargsFallback:
+    """`media_io_kwargs` reaches `parse_score_messages` on normal and fallback paths."""
+
+    def test_get_score_prompt_forwards_media_io_kwargs_on_template_fallback(
+        self, llm_reranker_processor: CrossEncoderIOProcessor, monkeypatch
+    ):
+        from vllm.entrypoints.pooling.scoring import io_processor as score_io_mod
+
+        seen_kwargs: list[object] = []
+        orig_parse = score_io_mod.parse_score_messages
+
+        def _spy_parse(
+            data_1,
+            data_2,
+            model_config,
+            content_format="string",
+            media_io_kwargs=None,
+        ):
+            seen_kwargs.append(media_io_kwargs)
+            return orig_parse(
+                data_1,
+                data_2,
+                model_config,
+                content_format=content_format,
+                media_io_kwargs=media_io_kwargs,
+            )
+
+        def _raise_template_error(*args, **kwargs):
+            raise score_io_mod.ChatTemplateResolutionError("fallback to default")
+
+        monkeypatch.setattr(score_io_mod, "parse_score_messages", _spy_parse)
+        monkeypatch.setattr(
+            score_io_mod, "safe_apply_chat_template", _raise_template_error
+        )
+
+        media_kwargs = {"image": {"resize": [32, 32]}}
+        _call_get_score_prompt_with_media_io(
+            llm_reranker_processor,
+            media_kwargs,
+            chat_template="{{ messages }}",
+        )
+
+        assert len(seen_kwargs) == 2
+        assert seen_kwargs[0] == media_kwargs
+        assert seen_kwargs[1] == media_kwargs
+
+
+class TestCrossEncoderRenderExtrasAndCacheFlags:
+    """`CrossEncoderIOProcessor.render` preserves prompt extras."""
+
+    def test_render_attaches_mm_processor_kwargs_and_cache_salt(
+        self, llm_reranker_processor: CrossEncoderIOProcessor, monkeypatch
+    ):
+        monkeypatch.setattr(
+            llm_reranker_processor.renderer,
+            "process_for_engine",
+            lambda prompt, arrival_time: prompt,
+        )
+
+        render_params = _make_render_params_with_extras(
+            prompt_extras={
+                "mm_processor_kwargs": {"do_rescale": False},
+                "cache_salt": "tenant-salt-01",
+            }
+        )
+        target_prompt = llm_reranker_processor.render(render_params)["prompts"]
+
+        assert target_prompt["mm_processor_kwargs"] == {  # type: ignore[typeddict-item]
+            "do_rescale": False,
+        }
+        assert target_prompt["cache_salt"] == "tenant-salt-01"  # type: ignore[typeddict-item]
+
+
+class TestOfflineScoreContextForwarding:
+    """`PoolingOfflineMixin.score` forwards new multimodal and cache options."""
+
+    def test_score_forwards_mm_and_cache_kwargs_to_context(self, monkeypatch):
+        from vllm.entrypoints.pooling.offline import PoolingOfflineMixin
+
+        captured: list[OfflineScoringInputsContext] = []
+
+        class _StubScoringProcessor(CrossEncoderIOProcessor):
+            def __init__(self):
+                pass
+
+            def valid_inputs(self, data_1, data_2):
+                d1 = data_1 if isinstance(data_1, list) else [data_1]
+                d2 = data_2 if isinstance(data_2, list) else [data_2]
+                return ScoringData(data_1=d1, data_2=d2)
+
+            def get_request_factory_offline(self, ctx):
+                captured.append(ctx)
+                return (lambda: iter(()), 0)
+
+            def post_process_offline(self, ctx):
+                return []
+
+        llm = PoolingOfflineMixin.__new__(PoolingOfflineMixin)
+        llm.runner_type = "pooling"
+        llm.pooling_task = "classify"
+        llm.model_config = SimpleNamespace(hf_config=SimpleNamespace(num_labels=1))
+        llm.pooling_io_processors = {"cross-encoder": _StubScoringProcessor()}
+        monkeypatch.setattr(llm, "_run_tiling_engine", lambda *args, **kwargs: [])
+
+        media_kwargs = {"image": {"fps": 1}}
+        mm_kwargs = {"do_crop": True}
+        llm.score(
+            "a",
+            "bc",
+            cache_salt="score-salt",
+            media_io_kwargs=media_kwargs,
+            mm_processor_kwargs=mm_kwargs,
+            use_tqdm=False,
+        )
+
+        assert len(captured) == 1
+        ctx = captured[0]
+        assert ctx.cache_salt == "score-salt"
+        assert ctx.media_io_kwargs == media_kwargs
+        assert ctx.mm_processor_kwargs == mm_kwargs
+
+
+# =============================================================================
+# score data media IO kwargs
+# =============================================================================
+
+
+def _make_rgba_score_data():
+    image = Image.new("RGBA", (2, 2), (255, 0, 0, 128))
+    return [
+        {
+            "type": "image_url",
+            "image_url": {"url": encode_image_url(image, image_mode=None)},
+        }
+    ]
+
+
+def _call_score_data_to_prompts(
+    processor: CrossEncoderIOProcessor,
+    data: ScoreData,
+    role: str,
+    media_io_kwargs: dict[str, dict[str, object]] | None = None,
+    default_media_io_kwargs: dict[str, dict[str, object]] | None = None,
+):
+    merged_media_io_kwargs = merge_media_io_kwargs(
+        default_media_io_kwargs, media_io_kwargs
+    )
+    return score_data_to_prompts(
+        [data],
+        role,
+        processor.model_config,
+        media_io_kwargs=merged_media_io_kwargs,
+    )
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+class TestScoreDataMediaIoKwargs:
+    """Request media options override model defaults before image loading."""
+
+    def test_default_image_mode_converts_rgba_to_rgb(
+        self, multimodal_reranker_processor
+    ):
+        (prompt,) = _call_score_data_to_prompts(
+            multimodal_reranker_processor,
+            _make_rgba_score_data(),
+            "document",
+        )
+
+        (loaded_image,) = prompt["multi_modal_data"]["image"]
+        assert loaded_image.mode == "RGB"
+
+    @pytest.mark.parametrize("role", ["query", "document"])
+    def test_request_none_overrides_default_rgb_for_both_roles(
+        self, multimodal_reranker_processor, role
+    ):
+        (prompt,) = _call_score_data_to_prompts(
+            multimodal_reranker_processor,
+            _make_rgba_score_data(),
+            role,
+            media_io_kwargs={"image": {"image_mode": None}},
+            default_media_io_kwargs={"image": {"image_mode": "RGB"}},
+        )
+
+        (loaded_image,) = prompt["multi_modal_data"]["image"]
+        assert loaded_image.mode == "RGBA"
