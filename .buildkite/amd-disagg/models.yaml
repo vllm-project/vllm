@@ -154,6 +154,23 @@ models:
       tp: "--gpu-memory-utilization 0.85"
       ep: '--gpu-memory-utilization 0.75 --compilation-config {"cudagraph_mode":"PIECEWISE"}'
 
+  - model: GLM-5.3-Quark-MXFP4-AttnFP8
+    env:
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_ROCM_USE_AITER_FP8BMM: "0"
+      VLLM_ROCM_USE_AITER_FP4BMM: "0"
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "4096"
+    ep_env:
+      VLLM_ROCM_USE_AITER_LINEAR: "0"
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+    base_flags: "--trust-remote-code --kv-cache-dtype fp8"
+    prefill:
+      tp: "--gpu-memory-utilization 0.85 --kv-cache-memory-bytes 68719476736"
+      ep: "--gpu-memory-utilization 0.6 --kv-cache-memory-bytes 34359738368 --enforce-eager --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 256"
+    decode:
+      tp: "--gpu-memory-utilization 0.85 --kv-cache-memory-bytes 68719476736"
+      ep: '--gpu-memory-utilization 0.6 --kv-cache-memory-bytes 34359738368 --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 256 --compilation-config {"cudagraph_mode":"FULL_AND_PIECEWISE","custom_ops":["+quant_fp8"]}'
+
   - model: Kimi-K3
     env:
       VLLM_ROCM_USE_AITER: "1"
@@ -171,6 +188,22 @@ models:
     decode:
       tp: '--gpu-memory-utilization 0.9 --enable-prefix-caching --prefix-match-unit 128 --max-num-seqs 128 --max-num-batched-tokens 512 --compilation-config {"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":128,"custom_ops":["+fused_rms_norm_gated","+quant_fp8","+grouped_topk","+sparse_attn_indexer","none"]}'
       ep: '--gpu-memory-utilization 0.80 --max-num-seqs 128 --max-num-batched-tokens 512 --compilation-config {"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":128,"custom_ops":["+fused_rms_norm_gated","+quant_fp8","+grouped_topk","+sparse_attn_indexer","none"]}'
+
+  - model: Kimi-K3.1-Pro
+    env:
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+      VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "NONE"
+      AITER_FLYDSL_STAGE2_FP8: "0"
+      SAFETENSORS_FAST_GPU: "1"
+      VLLM_SSM_CONV_STATE_LAYOUT: "DS"
+    base_flags: "--trust-remote-code --language-model-only --kv-cache-dtype fp8 --mamba-ssm-cache-dtype float32"
+    prefill:
+      tp: "--gpu-memory-utilization 0.9 --enforce-eager --kv-cache-memory-bytes 34359738368 --max-num-batched-tokens 8192"
+      ep: "--gpu-memory-utilization 0.82 --enforce-eager --kv-cache-memory-bytes 17179869184 --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 16"
+    decode:
+      tp: '--gpu-memory-utilization 0.9 --kv-cache-memory-bytes 34359738368 --max-num-seqs 128 --max-num-batched-tokens 512 --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":128}'
+      ep: '--gpu-memory-utilization 0.80 --kv-cache-memory-bytes 17179869184 --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 16 --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":128}'
 
   - model: MiniMax-M3.1-Flash-Quark-MXFP4
     env:

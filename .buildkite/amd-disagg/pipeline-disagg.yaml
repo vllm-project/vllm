@@ -138,6 +138,15 @@ steps:
   commands:
   - MODEL_NAME=GLM-5.2-FP8 NODES=2 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
 
+- label: "GLM-5.3-Quark-MXFP4-AttnFP8-PD-1P1D-TP8-MoRIIO-vllm-router"
+  agents:
+    queue: amd_mi350_ainic
+  timeout_in_minutes: 270
+  concurrency: 2
+  concurrency_group: "amd-disagg/mi350/2node"
+  commands:
+  - MODEL_NAME=GLM-5.3-Quark-MXFP4-AttnFP8 NODES=2 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
+
 - label: "Kimi-K3-PD-1P1D-TP8-MoRIIO-vllm-router"
   agents:
     queue: amd_mi350_ainic
@@ -146,6 +155,15 @@ steps:
   concurrency_group: "amd-disagg/mi350/2node"
   commands:
   - MODEL_NAME=Kimi-K3 NODES=2 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
+
+- label: "Kimi-K3.1-Pro-PD-1P1D-TP8-MoRIIO-vllm-router"
+  agents:
+    queue: amd_mi350_ainic
+  timeout_in_minutes: 270
+  concurrency: 2
+  concurrency_group: "amd-disagg/mi350/2node"
+  commands:
+  - MODEL_NAME=Kimi-K3.1-Pro NODES=2 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
 
 - label: "MiniMax-M3.1-Flash-Quark-MXFP4-PD-1P1D-TP8-MoRIIO-vllm-router"
   agents:
@@ -269,6 +287,15 @@ steps:
   commands:
   - MODEL_NAME=DeepSeek-V4.1-Flash xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
 
+- label: "GLM-5.3-Quark-MXFP4-AttnFP8-PD-2P2D-TP8-MoRIIO-vllm-router"
+  agents:
+    queue: amd_mi350_ainic
+  timeout_in_minutes: 270
+  concurrency: 1
+  concurrency_group: "amd-disagg/mi350/4node"
+  commands:
+  - MODEL_NAME=GLM-5.3-Quark-MXFP4-AttnFP8 xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
+
 - label: "Kimi-K3-PD-2P2D-TP8-MoRIIO-vllm-router"
   agents:
     queue: amd_mi350_ainic
@@ -277,6 +304,15 @@ steps:
   concurrency_group: "amd-disagg/mi350/4node"
   commands:
   - MODEL_NAME=Kimi-K3 xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
+
+- label: "Kimi-K3.1-Pro-PD-2P2D-TP8-MoRIIO-vllm-router"
+  agents:
+    queue: amd_mi350_ainic
+  timeout_in_minutes: 270
+  concurrency: 1
+  concurrency_group: "amd-disagg/mi350/4node"
+  commands:
+  - MODEL_NAME=Kimi-K3.1-Pro xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=0 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
 
 - wait: ~
   continue_on_failure: true
@@ -409,6 +445,15 @@ steps:
   commands:
   - MODEL_NAME=GLM-5.2-FP8 NODES=2 GPUS_PER_NODE=8 WIDE_EP_MODE=1 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
 
+- label: "GLM-5.3-Quark-MXFP4-AttnFP8-PD-1P1D-EP8/DP8-WideEP-MoRIIO-vllm-router"
+  agents:
+    queue: amd_mi350_ainic
+  timeout_in_minutes: 270
+  concurrency: 2
+  concurrency_group: "amd-disagg/mi350/2node"
+  commands:
+  - MODEL_NAME=GLM-5.3-Quark-MXFP4-AttnFP8 NODES=2 GPUS_PER_NODE=8 WIDE_EP_MODE=1 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
+
 - label: "MiniMax-M3.1-Flash-Quark-MXFP4-PD-1P1D-EP8/DP8-WideEP-MoRIIO-vllm-router"
   agents:
     queue: amd_mi350_ainic
@@ -495,6 +540,15 @@ steps:
   commands:
   - MODEL_NAME=GLM-5.2-FP8 xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=1 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
 
+- label: "GLM-5.3-Quark-MXFP4-AttnFP8-PD-2P2D-EP16/DP16-WideEP-MoRIIO-vllm-router"
+  agents:
+    queue: amd_mi350_ainic
+  timeout_in_minutes: 270
+  concurrency: 1
+  concurrency_group: "amd-disagg/mi350/4node"
+  commands:
+  - MODEL_NAME=GLM-5.3-Quark-MXFP4-AttnFP8 xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=1 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
+
 - label: "Kimi-K3-PD-2P2D-EP16/DP16-WideEP-MoRIIO-vllm-router"
   agents:
     queue: amd_mi350_ainic
@@ -503,6 +557,15 @@ steps:
   concurrency_group: "amd-disagg/mi350/4node"
   commands:
   - MODEL_NAME=Kimi-K3 xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=1 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
+
+- label: "Kimi-K3.1-Pro-PD-2P2D-EP16/DP16-WideEP-MoRIIO-vllm-router"
+  agents:
+    queue: amd_mi350_ainic
+  timeout_in_minutes: 270
+  concurrency: 1
+  concurrency_group: "amd-disagg/mi350/4node"
+  commands:
+  - MODEL_NAME=Kimi-K3.1-Pro xP=2 yD=2 NODES=4 GPUS_PER_NODE=8 WIDE_EP_MODE=1 MORIIO_READ_MODE=0 RUN_AFTER_HEALTH=accuracy ROUTER_TYPE=vllm-router WAIT=1 bash .buildkite/amd-disagg/run-slurm-disagg-test.sh
 
 - label: "MiniMax-M3.1-Flash-Quark-MXFP4-PD-2P2D-EP16/DP16-WideEP-MoRIIO-vllm-router"
   agents:
