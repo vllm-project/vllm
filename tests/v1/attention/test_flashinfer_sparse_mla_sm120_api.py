@@ -9,6 +9,7 @@ import torch
 
 from vllm.config import set_current_vllm_config
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
+    compute_sm120_split_decode_workspace_bytes,
     required_sm120_sparse_topk,
 )
 from vllm.platforms.interface import DeviceCapability
@@ -133,3 +134,12 @@ def test_sm120_dsv4_required_topk_tracks_dspark_width() -> None:
 
     assert required_sm120_sparse_topk(causal, 128) == 128
     assert required_sm120_sparse_topk(dspark, 128) == 192
+
+
+def test_dsv4_sm120_workspace_covers_flashinfer_split_decode_request() -> None:
+    """DeepSeek-V4-Flash TP=2 on two GB10s (32 q heads per rank) with
+    `--max-model-len 1048576`: FlashInfer's SM120 split-K decode requested
+    exactly this many workspace bytes for a 64-token call on a C128A layer
+    (128 SWA + 8192 compressed candidates). With the former fixed 128 MiB,
+    FULL CUDA graph capture failed with "attention workspace insufficient"."""
+    assert compute_sm120_split_decode_workspace_bytes(32, 128, 8192) == 273_702_912
