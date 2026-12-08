@@ -10,12 +10,10 @@ import functools
 import importlib
 import os
 import shutil
-import subprocess
 from collections.abc import Callable
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NoReturn
 
-import regex as re
 import torch
 
 import vllm.envs as envs
@@ -26,6 +24,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.math_utils import cdiv
+from vllm.utils.system_utils import get_nvcc_version
 
 if TYPE_CHECKING:
     from vllm.config import KernelConfig
@@ -150,18 +149,6 @@ def _deep_gemm_nvcc_path() -> str | None:
     return shutil.which(nvcc)
 
 
-def _nvcc_version(nvcc: str) -> tuple[int, int] | None:
-    """Return the (major, minor) release of `nvcc`, or None if unreadable."""
-    try:
-        out = subprocess.run(
-            [nvcc, "--version"], capture_output=True, text=True, timeout=60
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    match = re.search(r"release (\d+)\.(\d+)", out)
-    return (int(match[1]), int(match[2])) if match else None
-
-
 @functools.cache
 def is_deep_gemm_supported() -> bool:
     """Return `True` if DeepGEMM is supported on the current platform.
@@ -179,7 +166,7 @@ def is_deep_gemm_supported() -> bool:
         )
         return False
     # DeepGEMM's JIT asserts nvcc >= 12.9 and aborts the engine otherwise.
-    version = _nvcc_version(nvcc)
+    version = get_nvcc_version(nvcc)
     if version is not None and version < (12, 9):
         logger.warning_once(
             "DeepGEMM kernels are disabled: DeepGEMM's JIT needs nvcc 12.9 or "

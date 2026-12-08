@@ -45,6 +45,11 @@ installed, because FlashInfer does not publish `flashinfer-jit-cache` for it.
 For CUDA overrides and nightly kernels, use the
 [FlashInfer CLI](https://docs.flashinfer.ai/cli.html#download-kernels) directly.
 
+For Qwen3.5, vLLM falls back to Triton RMSNorm if FlashInfer needs to compile
+the norm kernel and the selected `nvcc` is older than 12.8. To use FlashInfer's
+CUDA norm kernel, provide a supported toolkit via `CUDA_HOME` (or select its
+compiler via `FLASHINFER_NVCC`) or install the matching precompiled kernels.
+
 We recommend leveraging `uv` to [automatically select the appropriate PyTorch index at runtime](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection) by inspecting the installed CUDA driver version via `--torch-backend=auto` (or `UV_TORCH_BACKEND=auto`). To select a specific backend (e.g., `cu132`), set `--torch-backend=cu132` (or `UV_TORCH_BACKEND=cu132`). If this doesn't work, try running `uv self update` to update `uv` first.
 
 !!! note
