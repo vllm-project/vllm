@@ -630,9 +630,10 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens: The total number of tokens that need to be cached
                 (including tokens that are already cached).
             retention_interval: Sparse local-checkpoint granularity. `None`
-                keeps dense checkpointing; `0` keeps only the latest replay
-                boundary; a positive multiple of `scheduler_block_size` keeps
-                a tail once per that-sized segment. Acts on SWA and Mamba.
+                keeps dense checkpointing; `0` keeps only semantic boundaries
+                (replay / shared-prefix); a positive multiple of
+                `scheduler_block_size` keeps a tail once per that-sized segment
+                (SWA only; Mamba accepts only `None` or `0`).
             replay_boundaries: Positions a later request replaying this prompt
                 can resume at, from `replay_boundaries`.
 
@@ -1902,7 +1903,7 @@ class MambaManager(SingleTypeKVCacheManager):
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
-                vllm_config.cache_config.prefix_cache_retention_interval is not None
+                vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
             return (
@@ -1954,7 +1955,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         # Sparse retention caches the latest decode state when freed.
         self.keep_decode_resume_state = (
-            self.enable_caching and self.retention_interval is not None
+            self.enable_caching and self.retention_interval == 0
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
@@ -2095,36 +2096,24 @@ class MambaManager(SingleTypeKVCacheManager):
 
           `None` -> dense (cache every block)
           `0`    -> keep only the `reachable_boundaries` states (default)
-          `> 0`  -> keep one state per `retention_interval`-sized segment
 
         `reachable_boundaries` are proven reuse points (the replay boundary and
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
         Decode states are handled by `cache_blocks_on_free` instead.
         """
+        if retention_interval not in (0, None):
+            raise ValueError(
+                f"prefix_cache_retention_interval ({retention_interval}) "
+                "must be 0 or None for Mamba KV cache groups."
+            )
         if retention_interval is None or alignment_tokens is None:
             # Dense caching or no alignment constraint imposed.
             return None
         mask = [False] * (end_block - start_block)
 
-        # (1) Segment-boundary states. Block ``i`` ends at token
-        # ``(i + 1) * block_size``.
-        segment_tokens = None if retention_interval == 0 else retention_interval
-        if segment_tokens is not None:
-            per_segment = segment_tokens // block_size
-            if per_segment <= 1:
-                # Interval at/below the block size: every block is a boundary.
-                return None
-            first_boundary = (
-                start_block + per_segment
-            ) // per_segment * per_segment - 1
-            for i in range(first_boundary - start_block, len(mask), per_segment):
-                mask[i] = True
-
-        # (2) Reachable-boundary states: the replay boundary (``num_prompt - 1``,
-        # capped by ``get_computed_blocks``) and any shared-prefix junction, both
-        # of which segments would otherwise skip under sparse retention. A Mamba
-        # hit needs exactly the single state block ending on the boundary.
+        # Keep the single state block ending on each reachable boundary (the
+        # replay boundary and any shared-prefix junction).
         for boundary_tokens in reachable_boundaries:
             aligned = boundary_tokens // alignment_tokens * alignment_tokens
             boundary_block = aligned // block_size - 1
@@ -2228,6 +2217,7 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None,
         retention_interval: int | None,
     ) -> int:
+        assert retention_interval in (0, None)
         if not self.has_prefill_checkpoint_blocks or not self._is_prefill_chunk(
             query_start, query_end, prefill_end, num_prompt_tokens
         ):
@@ -2240,9 +2230,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.cache_hit_alignment_tokens,
             )
         ]
-        if retention_interval != 0:
-            step = max(retention_interval or self.block_size, self.block_size)
-            candidates.append(get_reusable_prefix_length(query_end, lookahead, step))
+        if retention_interval is None:
+            candidates.append(
+                get_reusable_prefix_length(query_end, lookahead, self.block_size)
+            )
         return max(
             (
                 pos
@@ -2309,12 +2300,24 @@ class MambaManager(SingleTypeKVCacheManager):
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
             blocks_allocated = request_id in self._allocated_block_reqs
-            num_table_new_blocks = max(
-                num_required_blocks
-                - len(new_computed_blocks)
-                - len(self.req_to_blocks[request_id]),
-                0,
-            )
+            req_blocks = self.req_to_blocks[request_id]
+            num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
+            num_external_blocks = 0
+            if total_computed_tokens > num_local_computed_tokens and not req_blocks:
+                # Adopting an external hit: blocks before its last state are
+                # nulled, and the block holding that state is taken on top of
+                # the chunk's own blocks, so it stays outside the per-step cap.
+                num_skipped_blocks = (
+                    self.get_num_skipped_tokens(total_computed_tokens)
+                    // self.block_size
+                )
+                new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
+                num_local_blocks = num_skipped_blocks + len(new_computed_blocks)
+                num_hit_blocks = max(
+                    num_local_blocks, cdiv(total_computed_tokens, self.block_size)
+                )
+                num_external_blocks = num_hit_blocks - num_local_blocks
+            num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
             if num_table_new_blocks > 0:
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
@@ -2340,7 +2343,7 @@ class MambaManager(SingleTypeKVCacheManager):
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return num_new_blocks + num_evictable_computed_blocks
+            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
