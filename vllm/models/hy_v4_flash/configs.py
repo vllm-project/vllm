@@ -27,7 +27,7 @@ _SPARSE_ALIASES = {
 @strict
 class HYV4FlashConfig(HYV4Config):
     model_type = "hy_v4_flash"
-    base_config_key = "text_config"
+    base_config_key = "text_config"  # unref: ignore[unused-attribute]
     ignore_keys_at_rope_validation = {  # unref: ignore[unused-attribute]
         "mrope_section",
         "mrope_interleaved",

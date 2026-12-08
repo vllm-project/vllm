@@ -12,6 +12,7 @@ from vllm.models.hy_v4_flash.configs import SPARSE_ATTENTION
 
 class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
     target_model_type = "hy_v4_flash"
+    supports_adaptive_verification = True
 
     @classmethod
     def verify_target_parallel_config(cls, spec):
