@@ -2162,7 +2162,7 @@ class RocmImageCacheTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(
                     codeowners_for(codeowners, [path]),
-                    ["@tjtanaa", "@dllehr-amd", "@AndreasKaratzas"],
+                    ["@tjtanaa", "@dllehr-amd", "@AndreasKaratzas", "@Fangzhou-Ai"],
                 )
 
     def test_reconcile_creates_one_promote_build_at_the_merge_base(self) -> None:
