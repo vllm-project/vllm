@@ -56,9 +56,8 @@ from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
-# compress ratios of the target layers on the tuned paths, by TP size
-TUNED_RATIOS = {2: (2,), 4: (0, 1, 2), 8: (0, 1, 2)}
-# routed experts and top-k of the DSpark draft's layers, also on the tuned paths
+# routed experts and top-k of the DSpark draft's layers, on the tuned paths at
+# TP4 / TP8
 DRAFT_ROUTING = (128, 3)
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
@@ -110,23 +109,27 @@ class MonoBuild:
     # plain fp8 KV rows (--kv-cache-dtype fp8_e4m3) and fp8 q, with fp8 MFMAs in
     # the attention (`back.stage_split_plain`), instead of fp8_ds_mla records
     plain_fp8_kv: bool = False
-    # the FFN-only launch's build: generic scratch layout, never tuned
-    ffn_only: bool = False
+    # the FFN launch (`build_mono_ffn`): its MoE and scratch are the generic ones
+    ffn: bool = False
 
     @property
     def tuned(self) -> bool:
-        """A target or DSpark draft layer on gfx950 whose (TP size, compress
-        ratio) is in `TUNED_RATIOS`: its tuned paths are on (bit-exact against
-        the generic ones). Its scratch layout is its own (`scratch_layout`)."""
+        """A layer on gfx950 whose tuned paths are on (bit-exact against the
+        generic ones): a target layer at TP2, or a target or DSpark draft layer
+        at TP4 / TP8. No tuned path reads the compress ratio, so every ratio
+        takes them. Its scratch layout is its own (`scratch_layout`)."""
+        target = (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
         return (
             not GFX942
             and not self.generic
-            and not self.ffn_only
-            and self.ratio in TUNED_RATIOS.get(self.tp, ())
-            and self.ug_groups in (1, 2)
+            and not self.ffn
             and (
-                (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
-                or (self.experts, self.topk) == DRAFT_ROUTING
+                (self.tp == 2 and target and self.ug_groups == 2)
+                or (
+                    self.tp in (4, 8)
+                    and self.ug_groups in (1, 2)
+                    and (target or (self.experts, self.topk) == DRAFT_ROUTING)
+                )
             )
             # the shared offload needs that many CTAs (``moe.DSH_RANKS``)
             and moe.DSH_RANKS <= BLOCKS

@@ -474,7 +474,7 @@ class DSV41MonoLayer:
                     experts=experts,
                     topk=topk,
                     generic=self.generic,
-                    ffn_only=True,
+                    ffn=True,
                 )
             )
         return self._kernels[key]
