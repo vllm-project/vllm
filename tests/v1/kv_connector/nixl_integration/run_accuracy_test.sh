@@ -54,13 +54,23 @@ fi
 # Connector: default pull NixlConnector; NixlPushConnector enables PP prefill.
 KV_CONNECTOR=${KV_CONNECTOR:-NixlConnector}
 
+# Optional comma-separated NIXL transport backends (e.g. "LIBFABRIC" for EFA).
+# When unset, NixlConnector uses its default (UCX).
+NIXL_BACKENDS=${NIXL_BACKENDS:-}
+KV_CONFIG_EXTRA=""
+if [[ -n "$NIXL_BACKENDS" ]]; then
+  echo "Using NIXL backends: $NIXL_BACKENDS"
+  BACKENDS_JSON=$(python3 -c 'import json, sys; print(json.dumps([b.strip() for b in sys.argv[1].split(",") if b.strip()]))' "$NIXL_BACKENDS")
+  KV_CONFIG_EXTRA=",\"kv_connector_extra_config\":{\"backends\":${BACKENDS_JSON}}"
+fi
+
 # Build the kv-transfer-config for P and D
 if [[ "$KV_BUFFER_DEVICE" == "cuda" ]]; then
-  KV_CONFIG_P='{"kv_connector":"'"$KV_CONNECTOR"'","kv_role":"kv_producer"'${KV_CONFIG_HETERO_LAYOUT}'}'
-  KV_CONFIG_D='{"kv_connector":"'"$KV_CONNECTOR"'","kv_role":"kv_consumer"'${KV_CONFIG_HETERO_LAYOUT}'}'
+  KV_CONFIG_P='{"kv_connector":"'"$KV_CONNECTOR"'","kv_role":"kv_producer"'${KV_CONFIG_HETERO_LAYOUT}${KV_CONFIG_EXTRA}'}'
+  KV_CONFIG_D='{"kv_connector":"'"$KV_CONNECTOR"'","kv_role":"kv_consumer"'${KV_CONFIG_HETERO_LAYOUT}${KV_CONFIG_EXTRA}'}'
 else
-  KV_CONFIG_P="{\"kv_connector\":\"${KV_CONNECTOR}\",\"kv_role\":\"kv_producer\",\"kv_buffer_device\":\"${KV_BUFFER_DEVICE}\"${KV_CONFIG_HETERO_LAYOUT}}"
-  KV_CONFIG_D="{\"kv_connector\":\"${KV_CONNECTOR}\",\"kv_role\":\"kv_consumer\",\"kv_buffer_device\":\"${KV_BUFFER_DEVICE}\"${KV_CONFIG_HETERO_LAYOUT}}"
+  KV_CONFIG_P="{\"kv_connector\":\"${KV_CONNECTOR}\",\"kv_role\":\"kv_producer\",\"kv_buffer_device\":\"${KV_BUFFER_DEVICE}\"${KV_CONFIG_HETERO_LAYOUT}${KV_CONFIG_EXTRA}}"
+  KV_CONFIG_D="{\"kv_connector\":\"${KV_CONNECTOR}\",\"kv_role\":\"kv_consumer\",\"kv_buffer_device\":\"${KV_BUFFER_DEVICE}\"${KV_CONFIG_HETERO_LAYOUT}${KV_CONFIG_EXTRA}}"
 fi
 
 # Models to run

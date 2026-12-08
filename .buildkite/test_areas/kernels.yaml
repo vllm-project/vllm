@@ -1425,6 +1425,32 @@ steps:
       - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 pytest -v -s tests/kernels/moe/test_mori_moe.py
       - pytest -v -s tests/kernels/moe/test_mori_mxfp8_dispatch.py
 
+- label: ":nvidia: (p5en) [Nightly] DeepEP v2 EFA"
+  key: deepep-v2-efa-p5en
+  optional: true
+  automatic_shard: false
+  timeout_in_minutes: 30
+  device: p5en
+  num_devices: 2
+  env:
+    NCCL_NET_PLUGIN: "ofi"
+    NCCL_TUNER_PLUGIN: "ofi"
+    FI_PROVIDER: "efa"
+  source_file_dependencies:
+  - tests/kernels/moe/test_deepep_v2_moe.py
+  - tests/kernels/moe/test_deepep_v2_async_finalize.py
+  - tests/distributed/test_mnnvl_alltoall.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/distributed/device_communicators/
+  - vllm/utils/nccl.py
+  - vllm/config/
+  working_dir: "/vllm-workspace/"
+  commands:
+  - /opt/amazon/efa/bin/fi_info -p efa
+  - pytest -v -s tests/distributed/test_mnnvl_alltoall.py -k test_deepep_v2_manager_lifecycle
+  - pytest -v -s tests/kernels/moe/test_deepep_v2_moe.py
+  - pytest -v -s tests/kernels/moe/test_deepep_v2_async_finalize.py
+
 - label: ":amd: (MI355 DPX) Native Quantization Kernels"
   key: amd-native-quantization-kernels-mi355
   automatic_shard: true
