@@ -17,7 +17,7 @@ The draft pass runs the target's own layers, which here also verify trees.
 They take their tree path while `TreeState.active` holds the last verify
 step's value, so the draft pass clears it: a draft block is no tree. After a
 tree step, the carry reads the first-child chain below the node where
-acceptance stopped (`SoloSpecCarry.tree_block_rows`).
+acceptance stopped (`TopKCarry.tree_block_rows`).
 """
 
 from typing import TYPE_CHECKING, Any

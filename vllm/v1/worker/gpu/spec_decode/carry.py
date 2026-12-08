@@ -7,13 +7,13 @@ rejection. Those rows already predict the tokens the next block has to draft,
 so each draft row starts from the verifier's top-k distribution for its
 position, as a probability-weighted embedding, rather than from a mask token.
 
-`SoloSpecCarry` takes that top k (`torch.topk`) from the target's logits when
+`TopKCarry` takes that top k (`torch.topk`) from the target's logits when
 the model state computes them (`compute_sample_logits`), before the sampler's
 token masks or a grammar change them in place. It keeps the top k of every
-logits row; the next draft block reads the rows it carries.
-After a draft tree, the rows past the stop node can be on other branches:
-the carry then reads the first-child chain below that node
-(`SoloSpecCarry.tree_block_rows`).
+logits row; the next draft block reads the rows it carries. Nothing here
+depends on a drafter: SoloSpec uses it today. After a draft tree, the rows
+past the stop node can be on other branches: the carry then reads the
+first-child chain below that node (`TopKCarry.tree_block_rows`).
 """
 
 from collections.abc import Callable
@@ -49,7 +49,7 @@ def _tree_block_rows_kernel(
     CARRY_LAST_VERIFY_ROW: tl.constexpr,
 ):
     """Program `req` writes the carry of the draft rows of request `req` after
-    a tree step (see `SoloSpecCarry.tree_block_rows`). The vectors have one
+    a tree step (see `TopKCarry.tree_block_rows`). The vectors have one
     lane per node; node N stands for "no node"."""
     LANES: tl.constexpr = triton.next_power_of_2(N)
     req = tl.program_id(0).to(tl.int64)
@@ -84,13 +84,13 @@ def _tree_block_rows_kernel(
         tl.store(out_is_carry_ptr + req * NUM_STEPS + step, is_carry)
 
 
-class SoloSpecCarry:
-    """The SoloSpec add-on of a model state: the verifier's top k of each
-    logits row of the current step, for the carry rows of the next draft
-    block. A *carry row* is a draft row whose input is such a distribution;
-    the others are *mask rows*. Its top-k tensors are made once, for at most
-    `max_num_reqs` requests of `1 + num_steps` logits rows and at most
-    `max_num_tokens` logits rows in all."""
+class TopKCarry:
+    """An add-on of a model state: the verifier's top k of each logits row
+    of the current step, for the carry rows of the next draft block. A *carry
+    row* is a draft row whose input is such a distribution; the others are
+    *mask rows*. Its top-k tensors are made once, for at most `max_num_reqs`
+    requests of `1 + num_steps` logits rows and at most `max_num_tokens`
+    logits rows in all."""
 
     def __init__(
         self,
