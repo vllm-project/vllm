@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Intel XPU implementation of the CPU offload platform services."""
 
-from collections.abc import Sequence
+import functools
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -17,6 +18,20 @@ from vllm.v1.kv_offload.cpu.platforms.base import (
 )
 
 logger = init_logger(__name__)
+
+
+def _make_xpu_stream_factory() -> Callable[[], torch.Stream]:
+    @functools.cache
+    def get_stream() -> torch.Stream:
+        # PyTorch XPU's Stream() pool includes current_stream() at slot 31.
+        compute_stream = torch.xpu.current_stream()
+        stream = torch.xpu.Stream()
+        if stream == compute_stream:
+            stream = torch.xpu.Stream()
+        assert stream != compute_stream
+        return stream
+
+    return get_stream
 
 
 class XPURuntime(DeviceRuntime):
@@ -45,7 +60,7 @@ class XPURuntime(DeviceRuntime):
                 device_module=torch.xpu,
                 copy_fn=ops.swap_blocks_batch,
                 ptr_dtype=torch.uint64,
-                share_stream=True,
+                stream_factory=_make_xpu_stream_factory(),
             ),
             device_to_cpu=device_to_cpu,
         )

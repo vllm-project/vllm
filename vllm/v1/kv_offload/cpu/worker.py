@@ -532,9 +532,9 @@ class CopyPlanner:
 class SingleDirectionOffloadingHandler(CopyPlanner):
     """Handles transfers for a single direction, either CPU->device or
     device->CPU.
-    Transfers are guaranteed to be executed in order of their submission.
-    Each transfer uses a unique stream, and its stream will start
-    executing only after the streams of previous transfers have finished.
+    Transfers are guaranteed to be executed in order of their submission;
+    each transfer starts only after the previous one completes, either via
+    a stream wait or by sharing an in-order stream.
     """
 
     def __init__(

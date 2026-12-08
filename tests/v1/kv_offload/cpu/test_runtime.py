@@ -8,13 +8,10 @@ import pytest
 
 import vllm.v1.kv_offload.cpu.engines.torch as torch_engine_module
 import vllm.v1.kv_offload.cpu.platforms.factory as platform_module
+import vllm.v1.kv_offload.cpu.platforms.xpu as xpu_module
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
-from vllm.v1.kv_offload.cpu.engines.torch import (
-    TorchCopyEngine,
-    TorchCopyStream,
-    TorchEngineConfig,
-)
+from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchCopyStream
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import UnsupportedRuntime
@@ -96,37 +93,46 @@ def test_xpu_copy_engine_shares_single_non_default_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """XPU shares one non-default stream per engine and skips wait_event."""
-    xpu_engine = XPURuntime().create_copy_engine(
-        device_to_cpu=True, host_memory_is_pinned=True, page_sizes=[PAGE]
-    )
-    assert isinstance(xpu_engine, TorchCopyEngine)
-    assert xpu_engine.config.share_stream is True
-
+    compute_stream = MagicMock(name="compute_stream")
+    store_stream = MagicMock(name="store_stream")
+    load_stream = MagicMock(name="load_stream")
+    fake_xpu = MagicMock()
+    fake_xpu.current_stream.return_value = compute_stream
+    # First draw aliases current_stream() (PyTorch XPU NORMAL[31]); must advance.
+    fake_xpu.Stream.side_effect = [compute_stream, store_stream, load_stream]
+    monkeypatch.setattr(xpu_module.torch, "xpu", fake_xpu)
     monkeypatch.setattr(
         torch_engine_module.torch, "Event", lambda enable_timing=False: MagicMock()
     )
 
-    compute_stream = MagicMock(name="compute_stream")
-    dedicated_stream = MagicMock(name="dedicated_stream")
-    device_module = MagicMock()
-    device_module.current_stream.return_value = compute_stream
-    # First draw aliases current_stream() (PyTorch XPU NORMAL[31]); must advance.
-    device_module.Stream.side_effect = [compute_stream, dedicated_stream]
-
-    shared = TorchCopyEngine(
-        TorchEngineConfig(
-            device_module=device_module, copy_fn=MagicMock(), share_stream=True
-        ),
-        device_to_cpu=True,
+    runtime = XPURuntime()
+    store_engine = runtime.create_copy_engine(
+        device_to_cpu=True, host_memory_is_pinned=True, page_sizes=[PAGE]
     )
-    s1 = shared.new_stream()
-    s2 = shared.new_stream()
+    load_engine = runtime.create_copy_engine(
+        device_to_cpu=False, host_memory_is_pinned=True, page_sizes=[PAGE]
+    )
+
+    s1 = store_engine.new_stream()
+    s2 = store_engine.new_stream()
     assert isinstance(s1, TorchCopyStream)
     assert isinstance(s2, TorchCopyStream)
-    assert s1._stream is dedicated_stream
-    assert s2._stream is dedicated_stream
-    assert s1._start is not s2._start
-    assert s1._end is not s2._end
-    assert device_module.Stream.call_count == 2
+    assert s1._stream is store_stream
+    assert s2._stream is store_stream
+    assert fake_xpu.Stream.call_count == 2
     s2.wait_for(s1)
-    dedicated_stream.wait_event.assert_not_called()
+    store_stream.wait_event.assert_not_called()
+
+    # A separate direction's engine draws its own independent stream.
+    l1 = load_engine.new_stream()
+    assert isinstance(l1, TorchCopyStream)
+    assert l1._stream is load_stream
+    assert fake_xpu.Stream.call_count == 3
+
+    # If the second draw still matches current_stream(), fail loudly.
+    fake_xpu.Stream.side_effect = [compute_stream, compute_stream]
+    broken_engine = runtime.create_copy_engine(
+        device_to_cpu=True, host_memory_is_pinned=True, page_sizes=[PAGE]
+    )
+    with pytest.raises(AssertionError):
+        broken_engine.new_stream()
