@@ -2741,9 +2741,16 @@ class rocm_aiter_ops:
         that turns it off. AITER's FlyQuickAllReduce supports gfx942 and gfx950
         only (CDNA 3 and 4); `> 2` would also admit gfx1250.
         """
+        from importlib.util import find_spec
+
         from vllm.platforms.rocm import get_cdna_version
 
-        return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
+        if not cls._AITER_ENABLED or get_cdna_version() not in (3, 4):
+            return False
+        try:
+            return find_spec("aiter.ops.flydsl.quick_allreduce") is not None
+        except ModuleNotFoundError:
+            return False
 
     @staticmethod
     def create_flydsl_quick_all_reduce_int4(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib.machinery
 import multiprocessing
 import random
 import sys
@@ -331,6 +332,61 @@ def test_init_flydsl_pcie_stays_disabled_without_aiter(
 
     assert quick_reduce.disabled
     assert not quick_reduce.flydsl_only
+
+
+def _use_pinned_aiter_flydsl_layout(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    flydsl_path = tmp_path / "aiter" / "ops" / "flydsl"
+    flydsl_path.mkdir(parents=True)
+    for filename in ("quick_allreduce_int4.py", "quick_allreduce_int4_ipc.py"):
+        (flydsl_path / filename).touch()
+    for package, path in (
+        ("aiter", tmp_path / "aiter"),
+        ("aiter.ops", tmp_path / "aiter" / "ops"),
+        ("aiter.ops.flydsl", flydsl_path),
+    ):
+        module = types.ModuleType(package)
+        module.__path__ = [str(path)]
+        module.__spec__ = importlib.machinery.ModuleSpec(
+            package, loader=None, is_package=True
+        )
+        monkeypatch.setitem(sys.modules, package, module)
+    monkeypatch.delitem(sys.modules, "aiter.ops.flydsl.quick_allreduce", raising=False)
+    monkeypatch.setattr(aiter_ops, "is_aiter_found_and_supported", lambda: True)
+    monkeypatch.setattr(aiter_ops.rocm_aiter_ops, "_AITER_ENABLED", True)
+    rocm_module = types.ModuleType("vllm.platforms.rocm")
+    rocm_module.get_cdna_version = lambda: 3  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_module)
+
+
+def test_init_flydsl_int4_keeps_hip_quickreduce_with_pinned_aiter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _use_pinned_aiter_flydsl_layout(monkeypatch, tmp_path)
+    quick_reduce = _make_quick_allreduce_for_test()
+    quick_reduce.group = None
+    quick_reduce.device = torch.device("cpu")
+    quick_reduce.rank = 0
+
+    assert quick_reduce._init_flydsl_int4(None) is None
+    assert quick_reduce._flydsl_int4 is None
+    assert not quick_reduce.disabled
+
+
+def test_init_flydsl_pcie_stays_disabled_with_pinned_aiter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, envs_cache_disabled
+):
+    _use_pinned_aiter_flydsl_layout(monkeypatch, tmp_path)
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT6")
+    monkeypatch.setattr(
+        quick_all_reduce_module, "get_current_vllm_config_or_none", lambda: None
+    )
+    quick_reduce = _make_flydsl_pcie_init_for_test()
+
+    quick_reduce._init_flydsl_pcie()
+
+    assert quick_reduce.disabled
+    assert not quick_reduce.flydsl_only
+    assert quick_reduce._flydsl_int4 is None
 
 
 def test_should_quick_allreduce_uses_builtin_min_size_when_unset():
