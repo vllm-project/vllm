@@ -1141,4 +1141,62 @@ list, and prefers the beginning of a thread over its end.
 Records: answers and the scoring output stay outside the repository (C3 and C5 are private corpora); only the
 aggregate figures above are recorded. Instrument: `myia_vllm/scripts/testing/copy_bench_reader.py`.
 
+### The window and its reversal — the reader follows the display order, not the content (2026-12-08)
+
+po-2028 ran three readers on this bench with our scorer (FrogNano-4B 18/96, voltron-1.1-mini 10/96, Mellum 8/96)
+and proposed showing a reader only the last passages. Both tests below were **pre-registered on vllm#663 before
+any model call**: the bars in comment `7524667284`, the reversal criterion in comment `7525100339`. The facts
+without a model are recomputed here from the frozen file (sha256 `d1109d5a…8822`).
+
+**Facts without a model.** The gold passage is in the last four for **63/96** units (rank from the end:
+1 → 24, 2 → 18, 3 → 8, 4 → 13, further → 33). No unit has four passages or fewer. "Copy the last passage" scores
+24/96 in the window as on the full thread; a random pick in the window expects 15.75 (sd 3.44).
+
+| Setting — Mellum 12B, greedy, thinking off | pass 1 | pass 2 | prompt tokens per 96 units |
+|---|:--:|:--:|:--:|
+| Full thread (the run above) | 7 | — | 394 839 |
+| Window of 4, thread order | 22 | 23 | 51 776 |
+| Window of 4, newest first | 31 | 29 | 51 776 |
+
+**Test 1, thread order, against the pre-registered bars.** "Useful" (≥ 29) is not reached: both passes are under
+the floor of 24. "Better than chance" (≥ 23) is **INCONCLUSIVE**: 22 then 23, two units change between the passes
+and one of them changes its verdict.
+
+**Test 2, newest first, against the pre-registered criterion** — where the choices fall, over the 192 of two passes:
+
+| Chosen passage, rank from the end | Thread order | Newest first |
+|---|:--:|:--:|
+| 1 = the last passage, shown last / shown first | 20 | **90** |
+| 2 | 38 | 43 |
+| 3 | 26 | 30 |
+| 4, shown first / shown last | **106** | 24 |
+| an id that is not in the thread | 2 | 5 |
+| share on the first passage shown | **55.2 %** | **46.9 %** |
+
+The bar was 40 %. **The choice follows the display position.** Listing the last passage first multiplies by 4.5 the
+number of times it is chosen, with the same four passages and the same instruction.
+
+**Two readings that keep this honest.**
+
+- **The exact count alone would have misled.** 31 and 29 clear the "useful" bar of test 1. They reproduce the
+  "last passage" prior through the display order: the reader finds the last passage when it is gold (21 and 19 of
+  24) and also picks it when it is not (26 and 24 of 72).
+- **Outside the first passage shown, the picks are no better than chance.** Counting only the choices made where
+  that passage is not the gold: 26 of 79 are exact in thread order and 20 of 94 newest first, against 33 % for a
+  uniform pick among the other three.
+
+Between the two newest-first passes, 7 units change and 2 change their verdict. By decision, newest first:
+`pause` 6/21 on both passes, `registre` 1/7 on both, `relancer` 24 then 22 of 68.
+
+**Decision.** The windowed reader is not an S1 stage for this reader. What stays, for every next reader
+comparison, is the **reversal control**: a reader is credited with reading only if its rank distribution holds
+when the order flips. It costs two runs of 96 calls per order — 35 s for a pair here, 52 000 prompt tokens a run.
+
+**Limits.** One reader (Mellum-12B, thinking off), greedy, one bench. po-2028's readers have not been run through
+the reversal. A closed-field instruction and thinking on are untested. The window hides 33 golds by construction.
+
+Records: the four answer files, their scoring outputs and the counting script stay outside the repository and are
+preserved with the bench. Instruments: `copy_bench_reader.py --window N [--reverse]`,
+`.tmp/s1/window-analysis.py`.
+
 
