@@ -229,7 +229,11 @@ class DotsToolParser(ToolParser):
             )
 
         tool_calls: list[ToolCall] = []
+        normal_parts: list[str] = []
+        last_end = 0
         for block in self._block_regex.finditer(model_output):
+            normal_parts.append(model_output[last_end : block.start()])
+            last_end = block.end()
             try:
                 for parsed in self._parse_block(block.group(1), request.tools):
                     validated = self._validated_call(parsed, request.tools)
@@ -247,13 +251,11 @@ class DotsToolParser(ToolParser):
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 logger.warning("Failed to parse Dots tool call: %s", exc)
 
-        tool_calls_end = model_output.rfind(self.tool_call_end_token)
-        normal_text = model_output[:marker_index]
-        if tool_calls_end != -1:
-            normal_text += model_output[
-                tool_calls_end + len(self.tool_call_end_token) :
-            ]
-        normal_text = normal_text.strip()
+        normal_parts.append(model_output[last_end:])
+        normal_text = "".join(normal_parts)
+        unclosed = normal_text.find(self.tool_call_start_token)
+        if unclosed != -1:
+            normal_text = normal_text[:unclosed]
         if not tool_calls:
             return ExtractedToolCallInformation(
                 tools_called=False,

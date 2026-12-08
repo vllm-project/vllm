@@ -312,3 +312,40 @@ def test_stream_keeps_text_after_tool_call(parser: DotsToolParser) -> None:
     assert get_function_delta(calls[0]).name == "get_weather"
     streamed_args = "".join(get_function_delta(c).arguments or "" for c in calls)
     assert streamed_args == '{"city": "Paris"}'
+
+
+def test_non_stream_keeps_text_between_tool_calls(parser: DotsToolParser) -> None:
+    request = _request([_tool("f", {"x": {"type": "integer"}})])
+    call = (
+        '<dots_function_call>{"name": "f", "arguments": {"x": 1}}</dots_function_call>'
+    )
+    model_output = "A " + call + " B " + call + " Z"
+
+    result = parser.extract_tool_calls(model_output, request)
+    chunks = [model_output[i : i + 7] for i in range(0, len(model_output), 7)]
+    messages = _stream(parser, chunks, request)
+    streamed = "".join(message.content or "" for message in messages)
+
+    assert result.content == "A  B  Z"
+    assert streamed == result.content
+    assert len(result.tool_calls) == 2
+
+
+def test_non_stream_truncated_tool_call_does_not_leak_markup(
+    parser: DotsToolParser,
+) -> None:
+    request = _request([_tool("f", {"x": {"type": "integer"}})])
+    call = (
+        '<dots_function_call>{"name": "f", "arguments": {"x": 1}}</dots_function_call>'
+    )
+    model_output = call + ' Z <dots_function_call>{"name": "f", "argu'
+
+    result = parser.extract_tool_calls(model_output, request)
+    chunks = [model_output[i : i + 7] for i in range(0, len(model_output), 7)]
+    messages = _stream(parser, chunks, request)
+    streamed = "".join(message.content or "" for message in messages)
+
+    assert result.content == " Z "
+    assert streamed == result.content
+    assert "<dots_function_call>" not in (result.content or "")
+    assert len(result.tool_calls) == 1
