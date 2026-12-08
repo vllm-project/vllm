@@ -15,15 +15,17 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, ParallelConfig
     from vllm.config.cache import CacheConfig
-    from vllm.config.parallel import ParallelConfig
+    from vllm.config.compilation import CompilationConfig
     from vllm.config.scheduler import SchedulerConfig
     from vllm.config.speculative import SpeculativeConfig
     from vllm.sampling_params import SamplingParams
 else:
     ModelConfig = Any
+    ParallelConfig = Any
     CacheConfig = Any
+    CompilationConfig = Any
 
 logger = init_logger(__name__)
 
@@ -181,16 +183,14 @@ class LoRAConfig:
             )
         return self
 
-    def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
-        """Reject MegaMoE backends, which do not support LoRA."""
-        moe_backend = kernel_config.moe_backend
-        if moe_backend in MEGA_MOE_BACKENDS or moe_backend == "aiter_mega_moe":
+    def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
+        if parallel_config.enable_eplb:
             raise ValueError(
-                f"LoRA is not supported with moe_backend={moe_backend!r}. "
-                "Disable LoRA or select a MoE backend that supports LoRA."
+                "EPLB is not supported with LoRA: redundant experts are not "
+                "supported, and LoRA weights are not moved during expert "
+                "rebalancing. Disable --enable-eplb or --enable-lora."
             )
 
-    def verify_with_parallel_config(self, parallel_config: "ParallelConfig") -> None:
         if not parallel_config.enable_batch_sharded_sampling:
             return
         lm_head_enabled = (
@@ -202,6 +202,24 @@ class LoRAConfig:
             raise ValueError(
                 "`--enable-batch-sharded-sampling` is incompatible with lm_head LoRA "
                 "because it skips the TP logits gather required by the LoRA delta."
+            )
+
+    def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
+        """Reject MegaMoE backends, which do not support LoRA."""
+        moe_backend = kernel_config.moe_backend
+        if moe_backend in MEGA_MOE_BACKENDS or moe_backend == "aiter_mega_moe":
+            raise ValueError(
+                f"LoRA is not supported with moe_backend={moe_backend!r}. "
+                "Disable LoRA or select a MoE backend that supports LoRA."
+            )
+
+    def verify_with_compilation_config(
+        self, compilation_config: CompilationConfig
+    ) -> None:
+        if self.enable_tower_connector_lora and compilation_config.cudagraph_mm_encoder:
+            raise ValueError(
+                "`enable_tower_connector_lora` is incompatible with "
+                "`cudagraph_mm_encoder=True`. Please disable one of them."
             )
 
     def verify_with_speculative_config(
@@ -250,4 +268,16 @@ class LoRAConfig:
                 "fused-collective path bypasses the LoRA-wrapped wo_ud and dense "
                 "down_proj layers on decode-sized batches, silently dropping "
                 "their LoRA. Set INKLING_MULTIMEM_AR=0."
+            )
+
+        if not self.enable_tower_connector_lora:
+            return
+
+        mm_config = model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_encoder_tp_mode == "data":
+            # Each rank encodes a different subset of items, while the tower
+            # and connector LoRA mapping covers the whole batch.
+            raise ValueError(
+                "`--enable-tower-connector-lora` does not support "
+                "`--mm-encoder-tp-mode data`. Remove one of them."
             )

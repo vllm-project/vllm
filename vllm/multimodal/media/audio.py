@@ -650,6 +650,7 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                 audio = load_audio(
                     source,
                     sr=None,
+                    mono=False,
                     max_duration_s=envs.VLLM_MAX_AUDIO_DECODE_DURATION_S,
                     max_decode_bytes=reserved,
                     backend=self.audio_backend,
@@ -663,8 +664,14 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                         "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES."
                     ) from exc
                 raise
+            # Count the PCM the decoder allocated, before reducing channels:
+            # a multi-channel clip peaks at the channel count times the mono
+            # waveform the caller receives.
             decoded_bytes = audio[0].nbytes
-            return audio
+            waveform, sample_rate = audio
+            if waveform.ndim > 1:
+                waveform = np.mean(waveform, axis=tuple(range(waveform.ndim - 1)))
+            return waveform, sample_rate
         finally:
             budget.settle(reserved, decoded_bytes)
 

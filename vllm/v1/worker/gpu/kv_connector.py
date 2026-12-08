@@ -56,7 +56,14 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
 
 
 class KVConnector:
-    """KVConnector interface used by GPUModelRunner."""
+    """KVConnector interface used by GPUModelRunner.
+
+    The runner calls handle_preemptions before request-state updates can
+    overwrite KV cache blocks.
+    """
+
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        pass
 
     # Whether the connector may access a step's blocks without further GPU sync
     # once the scheduler has that step's output.
@@ -159,6 +166,14 @@ class ActiveKVConnector(KVConnector):
         self._last_step_time = 0.0
         self._next_poll_time = 0.0
 
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        if self._disabled:
+            return
+
+        kv_connector_metadata = scheduler_output.kv_connector_metadata
+        assert kv_connector_metadata is not None
+        self.kv_connector.handle_preemptions(kv_connector_metadata)
+
     def pre_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -173,7 +188,6 @@ class ActiveKVConnector(KVConnector):
         self._last_step_time = time.monotonic()
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
-        self.kv_connector.handle_preemptions(kv_connector_metadata)
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata
