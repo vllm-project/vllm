@@ -323,7 +323,12 @@ def test_evs_embeds_each_tubelet_after_its_timestamp(tmp_path, temporal_patch_si
         encode, timestamps.tolist(), temporal_patch_size, [full, empty, full, empty]
     )
     is_image = torch.tensor(expected) == hf_processor.image_token_id
-    assert len(expected) == out["mm_placeholders"]["video"][0].length
+    placeholder = out["mm_placeholders"]["video"][0]
+    assert len(expected) == placeholder.length
+    # Prompt IDs that are not image placeholders match the model's layout.
+    ids = torch.tensor(out["prompt_token_ids"][placeholder.offset :][: len(expected)])
+    is_text = ids != hf_processor.image_token_id
+    assert ids[is_text].tolist() == torch.tensor(expected)[is_text].tolist()
     torch.testing.assert_close(pruned[is_image], embeds[[0, 1, 2, 3, 8, 9, 10, 11]])
     assert pruned[~is_image, 0].tolist() == torch.tensor(expected)[~is_image].tolist()
 

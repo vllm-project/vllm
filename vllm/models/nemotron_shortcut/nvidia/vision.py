@@ -1063,20 +1063,24 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
                     "Nemotron Shortcut EVS needs every video frame to resize "
                     "to the same size."
                 )
-            # EVS drops image tokens. Only the length matters: the model embeds
-            # every position, as the per-grid kept counts move the timestamps.
+            # EVS drops image tokens and the model embeds every position, as
+            # the per-grid kept counts move the timestamps. EVS keeps the first
+            # grid whole, so the IDs before the second grid and after the last
+            # one are exact; the IDs in between are image placeholders.
             image_positions = [
                 i for i, t in enumerate(tokens) if t == processor.image_token_id
             ]
-            num_kept = compute_retained_tokens_count(
-                len(image_positions) // len(tubelet_tokens),
-                len(tubelet_tokens),
-                pruning_rate,
+            grid_size = len(image_positions) // len(tubelet_tokens)
+            num_dropped = len(image_positions) - compute_retained_tokens_count(
+                grid_size, len(tubelet_tokens), pruning_rate
             )
-            dropped = set(image_positions[num_kept:])
-            return PromptUpdateDetails.from_seq(
-                [t for i, t in enumerate(tokens) if i not in dropped]
-            )
+            if num_dropped:
+                start = image_positions[grid_size]
+                end = len(tokens) - tokens[::-1].index(processor.image_end_token_id)
+                tokens[start:end] = [processor.image_token_id] * (
+                    end - start - num_dropped
+                )
+            return PromptUpdateDetails.from_seq(tokens)
 
         return [
             PromptReplacement(
