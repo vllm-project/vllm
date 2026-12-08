@@ -68,7 +68,9 @@ def pin_mmap_region(
     """
     registrar = region.registrar
     rank = region.rank
-    base_ptr = region._base.data_ptr()
+    base = region._base
+    assert base is not None
+    base_ptr = base.data_ptr()
     total_size = region.total_size_bytes
     # Chunks end on block-row boundaries, which are page aligned, so neither the
     # driver's page rounding nor any single block transfer straddles two
