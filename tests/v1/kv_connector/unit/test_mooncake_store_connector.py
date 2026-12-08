@@ -1301,95 +1301,124 @@ def test_reset_cache_scheduler_role_clears_local_state():
     assert conn._kv_cache_events is None
 
 
-def test_lookup_key_server_reset_drains_send_queue_before_remove_all():
-    """LookupKeyServer RESET handler must drain the send thread's
-    request_queue BEFORE calling store.remove_all -- otherwise stale
-    puts that were already in flight when the caller paused generation
-    can land on the master AFTER remove_all and silently repopulate it
-    with KV hashed against the previous-policy weights.
-    """
-    # Exercise the handler logic directly with mocks for the send thread
-    # and store. We assert (a) join() is called, (b) remove_all is called,
-    # and (c) join() comes BEFORE remove_all in the call order. The full
-    # LookupKeyServer is heavy (binds a real ZMQ REP socket), so we drive
-    # just the dispatch branch here via a stub equivalent.
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
-        protocol,
-    )
-
+def _reset_server(connected: bool, send_thread: bool = True):
+    """A stand-in LookupKeyServer for `_handle_reset`, and its call order."""
     call_order: list[str] = []
-
-    fake_send_queue = MagicMock()
-    fake_send_queue.join.side_effect = lambda: call_order.append("join")
-
-    fake_store = MagicMock()
-    fake_store.remove_all.side_effect = lambda force: call_order.append(
+    store = MagicMock()
+    store.remove_all.side_effect = lambda force: call_order.append(
         f"remove_all(force={force})"
     )
+    send_thread_stub = None
+    if send_thread:
+        send_thread_stub = MagicMock()
+        send_thread_stub.request_queue.join.side_effect = lambda: call_order.append(
+            "join"
+        )
+    store_worker = SimpleNamespace(
+        _connected=connected, store=store, kv_send_thread=send_thread_stub
+    )
+    return SimpleNamespace(store_worker=store_worker), call_order
 
-    fake_send_thread = MagicMock()
-    fake_send_thread.request_queue = fake_send_queue
 
-    fake_store_worker = MagicMock()
-    fake_store_worker.kv_send_thread = fake_send_thread
-    fake_store_worker.store = fake_store
+def test_lookup_key_server_reset_drains_send_queue_before_remove_all():
+    """The RESET handler drains the send thread's request_queue before
+    remove_all; otherwise puts in flight when the caller paused generation
+    can land on the master after remove_all and repopulate it with KV hashed
+    against the previous weights.
+    """
+    server, call_order = _reset_server(connected=True)
 
-    fake_socket = MagicMock()
-    sent: list[bytes] = []
-    fake_socket.send.side_effect = lambda frame: sent.append(frame)
-
-    # Mirror the body of LookupKeyServer.process_request RESET_MSG branch.
-    # Keeping this inline (instead of importing the closure) keeps the
-    # test independent of the live thread lifecycle.
-    msg_type = protocol.RESET_MSG
-    if msg_type == protocol.RESET_MSG:
-        try:
-            if fake_store_worker.kv_send_thread is not None:
-                fake_store_worker.kv_send_thread.request_queue.join()
-            fake_store_worker.store.remove_all(force=True)
-            fake_socket.send(protocol.RESP_OK)
-        except Exception:
-            fake_socket.send(protocol.RESP_ERR)
-
-    # Drain must happen before remove_all.
+    assert worker.LookupKeyServer._handle_reset(server) == protocol.RESP_OK
     assert call_order == ["join", "remove_all(force=True)"]
-    # Worker reported success.
-    assert sent == [protocol.RESP_OK]
 
 
 def test_lookup_key_server_reset_skips_drain_when_no_send_thread():
-    """When the worker has no send thread (e.g. consumer-only role
-    configurations), the RESET handler must still call remove_all
-    instead of dereferencing a None send thread.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
-        protocol,
+    """With no send thread (consumer-only roles) the RESET handler still
+    calls remove_all instead of dereferencing a None send thread."""
+    server, call_order = _reset_server(connected=True, send_thread=False)
+
+    assert worker.LookupKeyServer._handle_reset(server) == protocol.RESP_OK
+    assert call_order == ["remove_all(force=True)"]
+
+
+def test_lookup_key_server_reset_reports_remove_all_failure():
+    server, _ = _reset_server(connected=True)
+    server.store_worker.store.remove_all.side_effect = RuntimeError("down")
+
+    assert worker.LookupKeyServer._handle_reset(server) == protocol.RESP_ERR
+
+
+def test_lookup_key_server_reset_without_store_connection_skips_client():
+    """A rank serving without the store (its master was unreachable at start
+    or restore) has no set-up client: calling it crashes the process. RESET
+    then acknowledges without touching the client."""
+    server, call_order = _reset_server(connected=False)
+
+    assert worker.LookupKeyServer._handle_reset(server) == protocol.RESP_OK
+    assert call_order == []
+    server.store_worker.store.remove_all.assert_not_called()
+
+
+def test_reset_cache_keeps_store_when_clear_store_on_reset_is_false():
+    """With clear_store_on_reset False, a prefix-cache reset, such as a
+    process checkpoint's prepare, clears this engine's references to the
+    store but sends no RESET, so the store keeps every key."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"clear_store_on_reset": False},
     )
+    kv_cache_config = _make_kv_cache_config()
 
-    call_order: list[str] = []
-    fake_store = MagicMock()
-    fake_store.remove_all.side_effect = lambda force: call_order.append("remove_all")
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+            "connector.MooncakeStoreScheduler"
+        ) as mock_scheduler_cls,
+    ):
+        conn = mooncake_store_connector.MooncakeStoreConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        )
+    sched_inst = mock_scheduler_cls.return_value
+    sched_inst.load_specs = {"req-1": object()}
+    conn._kv_cache_events = MagicMock()
 
-    fake_store_worker = MagicMock()
-    fake_store_worker.kv_send_thread = None
-    fake_store_worker.store = fake_store
+    assert conn.reset_cache() is True
+    sched_inst.reset_store.assert_not_called()
+    assert sched_inst.load_specs == {}
+    assert conn._kv_cache_events is None
 
-    fake_socket = MagicMock()
-    sent: list[bytes] = []
-    fake_socket.send.side_effect = lambda frame: sent.append(frame)
 
-    msg_type = protocol.RESET_MSG
-    if msg_type == protocol.RESET_MSG:
-        try:
-            if fake_store_worker.kv_send_thread is not None:
-                fake_store_worker.kv_send_thread.request_queue.join()
-            fake_store_worker.store.remove_all(force=True)
-            fake_socket.send(protocol.RESP_OK)
-        except Exception:
-            fake_socket.send(protocol.RESP_ERR)
+def test_reset_cache_through_multi_connector_keeps_store_and_resets_others():
+    """Inside a MultiConnector, a reset with clear_store_on_reset False
+    leaves the store's keys while the other children still reset, as a
+    process checkpoint's prepare needs for the native CPU tier."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"clear_store_on_reset": False},
+    )
+    kv_cache_config = _make_kv_cache_config()
 
-    assert call_order == ["remove_all"]
-    assert sent == [protocol.RESP_OK]
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+            "connector.MooncakeStoreScheduler"
+        ) as mock_scheduler_cls,
+    ):
+        store = mooncake_store_connector.MooncakeStoreConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        )
+    cpu_tier = MagicMock()
+    cpu_tier.reset_cache.return_value = True
+    multi = MultiConnector.__new__(MultiConnector)
+    multi._connectors = [cpu_tier, store]
+
+    assert multi.reset_cache() is True
+    cpu_tier.reset_cache.assert_called_once_with()
+    mock_scheduler_cls.return_value.reset_store.assert_not_called()
 
 
 def test_shutdown_closes_worker_store():

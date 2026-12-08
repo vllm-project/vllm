@@ -253,6 +253,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._validate_kv_cache_config(vllm_config, kv_cache_config)
         self._kv_cache_config = kv_cache_config
         self._kv_cache_events: MooncakeStoreKVEvents | None = None
+        # A store shared by several engines, or kept across this engine's
+        # process checkpoints, sets this False: a reset then leaves it intact.
+        self._clear_store_on_reset = bool(
+            extra_config.get("clear_store_on_reset", True)
+        )
 
         self.connector_scheduler: MooncakeStoreScheduler | None = None
         self.connector_worker: MooncakeStoreWorker | None = None
@@ -373,6 +378,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         Drains the worker send queue, then runs `remove_all` on the
         Mooncake master. Caller must first pause generation (e.g.
         `pause_generation`) so no new puts are enqueued during drain.
+        With `clear_store_on_reset` False only this engine's references
+        to the store are cleared, and the store keeps its keys: a process
+        checkpoint's prepare resets the connector too.
 
         Returns True on ack, False on failure, None for the worker role.
         """
@@ -381,6 +389,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # Clear local references to keys we're about to wipe.
             self.connector_scheduler.load_specs.clear()
             self._kv_cache_events = None
+            if not self._clear_store_on_reset:
+                return True
             return self.connector_scheduler.reset_store()
         return None
 

@@ -3184,19 +3184,7 @@ class LookupKeyServer:
                         self.socket.send(RESP_ERR)
 
                 elif msg_type == RESET_MSG:
-                    try:
-                        # Drain in-flight puts before wiping the master;
-                        # otherwise stale puts can repopulate it post-reset.
-                        # Safe across HMA: store.remove_all wipes the underlying
-                        # flat key space, clearing every (group_id, hash) entry.
-                        if self.store_worker.kv_send_thread is not None:
-                            self.store_worker.kv_send_thread.request_queue.join()
-                        self.store_worker.store.remove_all(force=True)
-                        logger.info("Mooncake store reset via remove_all succeeded.")
-                        self.socket.send(RESP_OK)
-                    except Exception as e:
-                        logger.error("Mooncake remove_all failed: %s", e)
-                        self.socket.send(RESP_ERR)
+                    self.socket.send(self._handle_reset())
 
                 else:
                     logger.warning(
@@ -3207,6 +3195,29 @@ class LookupKeyServer:
 
         self.thread = threading.Thread(target=process_request, daemon=True)
         self.thread.start()
+
+    def _handle_reset(self) -> bytes:
+        """Wipe the store for a RESET and return the reply frame.
+
+        A rank that serves without the store has no client to call, and
+        nothing it holds is in the store, so it acknowledges without one.
+        """
+        if not self.store_worker._connected:
+            logger.info("Mooncake store not connected; nothing to reset.")
+            return RESP_OK
+        try:
+            # Drain in-flight puts before wiping the master;
+            # otherwise stale puts can repopulate it post-reset.
+            # Safe across HMA: store.remove_all wipes the underlying
+            # flat key space, clearing every (group_id, hash) entry.
+            if self.store_worker.kv_send_thread is not None:
+                self.store_worker.kv_send_thread.request_queue.join()
+            self.store_worker.store.remove_all(force=True)
+            logger.info("Mooncake store reset via remove_all succeeded.")
+            return RESP_OK
+        except Exception as e:
+            logger.error("Mooncake remove_all failed: %s", e)
+            return RESP_ERR
 
     def close(self):
         self.socket.close(linger=0)
