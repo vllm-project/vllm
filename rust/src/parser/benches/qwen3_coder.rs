@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
-use tool_parser::parsers::QwenCoderParser as ExternalQwenCoderParser;
-use vllm_parser::tool::test_utils::{split_by_chars, test_tools};
-use vllm_parser::tool::{Qwen3CoderToolParser, Tool, ToolParser};
+use vllm_parser::tool::test_utils::test_tools;
+use vllm_parser::tool::{Qwen3CoderToolParser, Tool, ToolParser, ToolParserContext};
+use vllm_tokenizer::test_utils::TestTokenizer;
 
 mod utils;
-use utils::{feed_external_parser, feed_parser, openai_tools, test_tokenizer};
+use utils::{attributed_chunks, feed_attributed_parser};
 
 const CHUNK_CHARS: usize = 7;
 const LONG_NORMAL_TEXT_REPEATS: usize = 2048;
@@ -54,9 +55,20 @@ fn long_tool_call_fixture() -> String {
     )
 }
 
-fn native_parser(tools: &[Tool]) -> Box<dyn ToolParser> {
-    Qwen3CoderToolParser::create(tools, test_tokenizer())
-        .expect("Qwen Coder parser should initialize")
+/// The Qwen3 tokenizers have the tool-call wrappers as added tokens, so the
+/// parser guards them.
+fn tokenizer() -> TestTokenizer {
+    TestTokenizer::new()
+        .with_regular_token("<tool_call>", 256)
+        .with_regular_token("</tool_call>", 257)
+}
+
+fn native_parser(tools: &[Tool], tokenizer: &TestTokenizer) -> Box<dyn ToolParser> {
+    Qwen3CoderToolParser::create(ToolParserContext {
+        tools,
+        tokenizer: Arc::new(tokenizer.clone()),
+    })
+    .expect("Qwen Coder parser should initialize")
 }
 
 fn run_stream_group(
@@ -68,8 +80,14 @@ fn run_stream_group(
     expected_normal_text: &str,
     expected_native_calls_len: usize,
 ) {
-    let chunks = split_by_chars(text, chunk_chars);
-    let openai_tools = openai_tools(tools);
+    let tokenizer = tokenizer();
+    let attributed = attributed_chunks(&tokenizer, text, chunk_chars);
+
+    // Check the fixture once, outside the measurement: a marker lost to
+    // missing attribution would silently turn every call into text.
+    let result = feed_attributed_parser(&mut *native_parser(tools, &tokenizer), attributed.clone());
+    assert_eq!(result.0, expected_normal_text, "{name}");
+    assert_eq!(result.1, expected_native_calls_len, "{name}");
 
     let mut group = c.benchmark_group(name);
     group.sample_size(50);
@@ -78,44 +96,19 @@ fn run_stream_group(
     group.throughput(Throughput::Bytes(text.len() as u64));
 
     group.bench_function("native_reuse_parser", |b| {
-        let mut parser = native_parser(tools);
-        b.iter(|| {
-            let result = feed_parser(&mut *parser, black_box(&chunks));
-            debug_assert_eq!(result.0, expected_normal_text);
-            debug_assert_eq!(result.1, expected_native_calls_len);
-            black_box(result);
-        })
-    });
-
-    group.bench_function("native_create_parser", |b| {
+        let mut parser = native_parser(tools, &tokenizer);
         b.iter_batched(
-            || native_parser(tools),
-            |mut parser| {
-                let result = feed_parser(&mut *parser, black_box(&chunks));
-                debug_assert_eq!(result.0, expected_normal_text);
-                debug_assert_eq!(result.1, expected_native_calls_len);
-                black_box(result);
-            },
+            || attributed.clone(),
+            |chunks| black_box(feed_attributed_parser(&mut *parser, black_box(chunks))),
             BatchSize::SmallInput,
         )
     });
 
-    group.bench_function("external_reuse_parser", |b| {
-        let mut parser = ExternalQwenCoderParser::new();
-        b.iter(|| {
-            let result = feed_external_parser(&mut parser, &openai_tools, black_box(&chunks));
-            debug_assert_eq!(result.0, expected_normal_text);
-            black_box(result);
-        })
-    });
-
-    group.bench_function("external_create_parser", |b| {
+    group.bench_function("native_create_parser", |b| {
         b.iter_batched(
-            ExternalQwenCoderParser::new,
-            |mut parser| {
-                let result = feed_external_parser(&mut parser, &openai_tools, black_box(&chunks));
-                debug_assert_eq!(result.0, expected_normal_text);
-                black_box(result);
+            || (native_parser(tools, &tokenizer), attributed.clone()),
+            |(mut parser, chunks)| {
+                black_box(feed_attributed_parser(&mut *parser, black_box(chunks)))
             },
             BatchSize::SmallInput,
         )

@@ -68,7 +68,9 @@ class _PlainRealtimeModel(SupportsRealtime):
     realtime_max_tokens = 8
 
     @classmethod
-    async def buffer_realtime_audio(cls, audio_stream, input_stream, model_config):
+    def buffer_realtime_audio(
+        cls, audio_stream, input_stream, model_config, language=None, request_prompt=""
+    ):
         raise NotImplementedError
 
 
