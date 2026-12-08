@@ -77,6 +77,8 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm.models.qwen3_5.xpu.ops.ag_gemm import get_ag_gemm
+from vllm.models.qwen3_5.xpu.ops.gemm_rs import get_gemm_rs
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
@@ -172,6 +174,70 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
         "ple.value_proj": ("ple.kv_proj", 1),
     }
 )
+
+
+# The attention modules own their SP collectives: they gather a sharded input and
+# reduce-scatter the output. The model publishes the unpadded token count under
+# SP in the forward context.
+
+
+def get_full_num_tokens() -> int:
+    return get_forward_context().additional_kwargs["full_num_tokens"]
+
+
+def is_hc_sp_active() -> bool:
+    return get_forward_context().additional_kwargs.get("hc_sp_active", False)
+
+
+def update_hc_sp_state(hc_sp_active: bool, full_num_tokens: int) -> None:
+    get_forward_context().additional_kwargs.update(
+        hc_sp_active=hc_sp_active, full_num_tokens=full_num_tokens
+    )
+
+
+class Qwen4ExpNextAttention(Qwen3NextAttention):
+    """Full attention that, under SP, all-gathers its sharded input and
+    reduce-scatters the output."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.ag_gemm = get_ag_gemm(self.qkv_proj)
+        self.gemm_rs = get_gemm_rs(self.o_proj)
+
+    def forward(  # type: ignore[override]
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        if not is_hc_sp_active():
+            return super().forward(positions, hidden_states)
+        qkv = self.ag_gemm(hidden_states, get_full_num_tokens())
+        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        attn_output = self.attn(q, k, v)
+        if gate is not None:
+            attn_output = attn_output * torch.sigmoid(gate)
+        return self.gemm_rs(attn_output)
+
+
+class Qwen4ExpGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+    """GDN that, under SP, all-gathers its sharded input and reduce-scatters the
+    output."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.gemm_rs = get_gemm_rs(self.out_proj)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
+        if is_hc_sp_active():
+            # Gathered once: both in_proj_qkvz and in_proj_ba read the input.
+            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
+        return super().forward(hidden_states)
+
+    def _output_projection(
+        self, core_attn_out: torch.Tensor, z: torch.Tensor
+    ) -> torch.Tensor:
+        if not is_hc_sp_active():
+            return super()._output_projection(core_attn_out, z)
+        core_attn_out = self.norm(core_attn_out, z)
+        return self.gemm_rs(core_attn_out.flatten(-2))
 
 
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
@@ -288,7 +354,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
 
         if layer_type == "linear_attention":
-            self.linear_attn = QwenGatedDeltaNetAttention(
+            self.linear_attn = Qwen4ExpGatedDeltaNetAttention(
                 config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
@@ -299,7 +365,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         elif layer_type in _QSA_LAYER_TYPES:
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
             if not use_qsa:
-                self.self_attn = Qwen3NextAttention(
+                self.self_attn = Qwen4ExpNextAttention(
                     config,
                     model_config=vllm_config.model_config,
                     cache_config=vllm_config.cache_config,
@@ -385,9 +451,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
-        if self.use_hc_sequence_parallel:
-            # Positions retain the full token axis for both text and MRoPE inputs.
-            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in _QSA_LAYER_TYPES:
@@ -399,8 +462,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
             raise ValueError("Invalid layer_type")
 
         mlp_hc = self.mlp_hyper_connection
-        if self.use_hc_sequence_parallel:
-            attn_out = sp_reduce_scatter(attn_out)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
@@ -614,6 +675,7 @@ class Qwen4ExpModel(nn.Module):
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        update_hc_sp_state(self.use_hc_sequence_parallel, positions.shape[-1])
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
