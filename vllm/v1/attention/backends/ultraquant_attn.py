@@ -31,15 +31,18 @@ import torch.nn.functional as F
 from vllm.config import get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
-from vllm.v1.attention.backend import AttentionType, max_decode_query_len
+from vllm.v1.attention.backend import (
+    AttentionType,
+    CommonAttentionMetadata,
+    max_decode_query_len,
+)
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.turboquant_attn import (
     _CONTINUATION_DECODE_THRESHOLD,
     _HAS_FLASH_ATTN,
     TurboQuantAttentionBackend,
     TurboQuantAttentionImpl,
-    TurboQuantMetadata,
-    TurboQuantMetadataBuilder,
+    TurboQuantBatch,
     _build_hadamard,
 )
 from vllm.v1.attention.ops.flydsl_ultraquant_decode import (
@@ -66,56 +69,15 @@ logger = init_logger(__name__)
 _CK_MAX_HEAD_DIM = 256
 
 
-class UltraQuantMetadataBuilder(TurboQuantMetadataBuilder):
-    """Keep verify decode requests on the UltraQuant decode path.
-
-    The TurboQuant builder opts out of spec-as-decode, so a k-token verify
-    is marked prefill and falls into the continuation. UltraQuant re-enables
-    it for every config the FlyDSL decode kernel serves. A verify wider than
-    the kernel's 2..8 is split into one decode row per token by the impl.
-    Configs outside the FlyDSL gate keep the continuation path.
-    """
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        num_kv_heads = kv_cache_spec.num_kv_heads
-        num_heads = vllm_config.model_config.get_num_attention_heads(
-            vllm_config.parallel_config
-        )
-        flydsl_eligible = ultraquant_flydsl_decode_eligible(
-            head_size=kv_cache_spec.head_size,
-            num_kv_groups=num_heads // num_kv_heads,
-            has_sinks=False,
-            sliding_window=getattr(kv_cache_spec, "sliding_window", None),
-            flydsl_loaded=is_ultraquant_flydsl_available(),
-        )
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=flydsl_eligible)
-
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        """Keep a pure verify batch on the decode path.
-
-        The parent sets `is_prefill` from `max_query_len > 1`. A batch of
-        only verify requests has query length > 1 and no prefill requests, so
-        that flag sends it into the mixed branch, which then reads an empty
-        prefill slice of `seq_lens_cpu`.
-        """
-        meta = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        if meta.num_decodes == meta.seq_lens.shape[0]:
-            meta.is_prefill = False
-        return meta
-
-
-def _split_multi_query_decode(
-    num_rows: int, attn_metadata: TurboQuantMetadata
-) -> TurboQuantMetadata:
+def _split_multi_query_decode(num_rows: int, batch: TurboQuantBatch) -> TurboQuantBatch:
     """Rewrite a multi-token verify as one causal decode row per token.
 
     The shipping kernel scores one query per request. Row `j` of a request
     with `q` verify tokens attends to the first `seq_len - q + 1 + j`
     cached tokens. Rows past the last request are CUDA-graph padding.
     """
-    query_start_loc = attn_metadata.query_start_loc
-    seq_lens = attn_metadata.seq_lens
+    query_start_loc = batch.query_start_loc
+    seq_lens = batch.seq_lens
     query_ends = query_start_loc[1:]
     rows = torch.arange(num_rows, device=seq_lens.device, dtype=query_ends.dtype)
     req = torch.searchsorted(query_ends, rows, right=True).clamp_(
@@ -123,9 +85,9 @@ def _split_multi_query_decode(
     )
     rows_after = (query_ends[req] - 1 - rows).clamp_(min=0)
     return replace(
-        attn_metadata,
+        batch,
         seq_lens=(seq_lens[req] - rows_after).clamp_(min=1),
-        block_table=attn_metadata.block_table[req],
+        block_table=batch.block_table[req],
         query_start_loc=torch.arange(
             num_rows + 1, device=seq_lens.device, dtype=query_start_loc.dtype
         ),
@@ -136,7 +98,7 @@ def _split_multi_query_decode(
 class UltraQuantAttentionBackend(TurboQuantAttentionBackend):
     """Standalone backend for the `ultraquant_4bit` KV-cache dtype.
 
-    Subclasses `TurboQuantAttentionBackend` for the shared metadata and
+    Subclasses `TurboQuantAttentionBackend` for the shared step state, forward and
     cache-layout plumbing, and overrides identity, spec, impl, block size, and
     capabilities so no UltraQuant knowledge lives in the TurboQuant backend.
     """
@@ -167,10 +129,6 @@ class UltraQuantAttentionBackend(TurboQuantAttentionBackend):
     def get_impl_cls() -> type["UltraQuantAttentionImpl"]:
         return UltraQuantAttentionImpl
 
-    @staticmethod
-    def get_builder_cls() -> type[UltraQuantMetadataBuilder]:
-        return UltraQuantMetadataBuilder
-
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         return kv_cache_dtype == "ultraquant_4bit"
@@ -183,13 +141,52 @@ class UltraQuantAttentionBackend(TurboQuantAttentionBackend):
         # models at selection rather than returning silently wrong output.
         return False
 
+    def _supports_spec_as_decode(self) -> bool:
+        """Keep verify requests on the UltraQuant decode path.
+
+        TurboQuant opts out of spec-as-decode, so a k-token verify is a
+        prefill and falls into the continuation. UltraQuant re-enables it for
+        every config the FlyDSL decode kernel serves. A verify wider than the
+        kernel's 2..8 is split into one decode row per token by the impl.
+        Configs outside the FlyDSL gate keep the continuation path.
+        """
+        spec = self.kv_cache_spec
+        assert isinstance(spec, AttentionSpec)
+        num_heads = self.vllm_config.model_config.get_num_attention_heads(
+            self.vllm_config.parallel_config
+        )
+        return ultraquant_flydsl_decode_eligible(
+            head_size=spec.head_size,
+            num_kv_groups=num_heads // spec.num_kv_heads,
+            has_sinks=False,
+            sliding_window=getattr(spec, "sliding_window", None),
+            flydsl_loaded=is_ultraquant_flydsl_available(),
+        )
+
+    def _decode_slice_max_query_len(
+        self, common_attn_metadata: CommonAttentionMetadata, num_decodes: int
+    ) -> int:
+        """Longest query in the verify half of a mixed step.
+
+        KV8 reads this from the CPU query lengths of the decode requests.
+        The kernel then masks each request with `query_start_loc`, so a
+        slice such as `[2, 4]` scores every real row. Width 1 stays the
+        single-token decode. A width above the configured verify width fails
+        the verify gate and the per-token split runs.
+        """
+        qsl = common_attn_metadata.query_start_loc_cpu
+        if num_decodes <= 0:
+            return 1
+        lens = qsl[1 : num_decodes + 1] - qsl[:num_decodes]
+        return int(lens.max())
+
 
 class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
     """UltraQuant 4-bit KV-cache attention (FP4 E2M1 + UE8M0, rotated K).
 
     Overrides the init, on-device setup, store, decode, and prefill/continuation
-    seams of `TurboQuantAttentionImpl`; the shared `forward` /
-    `do_kv_cache_update` orchestration and metadata handling are inherited.
+    seams of `TurboQuantAttentionImpl`; `do_kv_cache_update` is inherited, and
+    the inherited `TurboQuantAttentionBackend.forward` drives the seams.
     """
 
     # FlyDSL D=256 decode loads query as bf16; fp16 is not supported.
@@ -252,21 +249,6 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             flydsl_loaded=self._use_ultraquant_flydsl,
         )
 
-    def _decode_slice_max_query_len(self, attn_metadata, num_decodes: int) -> int:
-        """Longest query in the verify half of a mixed step.
-
-        KV8 reads this from the CPU query lengths of the decode requests.
-        The kernel then masks each request with `query_start_loc`, so a
-        slice such as `[2, 4]` scores every real row. Width 1 stays the
-        single-token decode. A width above the configured verify width fails
-        the verify gate and the per-token split runs.
-        """
-        qsl = attn_metadata.query_start_loc_cpu
-        if qsl is None or num_decodes <= 0:
-            return 1
-        lens = qsl[1 : num_decodes + 1] - qsl[:num_decodes]
-        return int(lens.max())
-
     def _ensure_on_device(self, layer, device):
         """Build the shared Hadamard rotation and pre-warm FlyDSL buffers.
 
@@ -315,7 +297,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             layer._tq_PiT = H
             layer._tq_Pi = H
             layer._tq_Pi_half = H.to(torch.float16)
-            # Inherited TurboQuantAttentionImpl.forward reads _tq_centroids
+            # TurboQuantAttentionBackend.forward reads _tq_centroids
             # unconditionally; UltraQuant has no centroid table, so an empty
             # tensor satisfies the read.
             layer._tq_centroids = torch.empty(0, device=device, dtype=torch.float32)
@@ -344,7 +326,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         self,
         query: torch.Tensor,  # (B, Hq, D)
         kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size)
-        attn_metadata: TurboQuantMetadata,
+        batch: TurboQuantBatch,
         Pi: torch.Tensor,
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
@@ -354,10 +336,10 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         # only needs the output buffer; the mid_o/lse slots keep the triple
         # allocation identical to the base decode for buffer reuse).
         num_rows = query.shape[0]
-        num_reqs = int(attn_metadata.seq_lens.shape[0])
+        num_reqs = int(batch.seq_lens.shape[0])
         # A query longer than one token is a verify, scored at the configured
         # width. The kernel masks the rows of a narrower request.
-        max_q = int(attn_metadata.max_query_len)
+        max_q = int(batch.max_query_len)
         verify = (
             self._flydsl_decode_eligible
             and self._spec_decode
@@ -365,7 +347,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             and 2 <= max_q <= self._verify_width
         )
         if self._spec_decode and num_rows != num_reqs and not verify:
-            attn_metadata = _split_multi_query_decode(num_rows, attn_metadata)
+            batch = _split_multi_query_decode(num_rows, batch)
         B = query.shape[0]
         D = self.head_size
         S = self.max_num_kv_splits
@@ -389,7 +371,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                     self._verify_warmed = warmup_ultraquant_verify_kernels(
                         query=query,
                         kv_cache=kv_cache,
-                        block_table=attn_metadata.block_table,
+                        block_table=batch.block_table,
                         scale=self.scale,
                         PiT=PiT,
                         buf_holder=layer,
@@ -401,16 +383,16 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             return flydsl_ultraquant_decode_attention(
                 query=query,
                 kv_cache=kv_cache,
-                block_table=attn_metadata.block_table,
-                seq_lens=attn_metadata.seq_lens,
+                block_table=batch.block_table,
+                seq_lens=batch.seq_lens,
                 scale=self.scale,
                 PiT=PiT,
-                max_seq_len=attn_metadata.max_seq_len,
+                max_seq_len=batch.max_seq_len,
                 output_buf=output_buf,
                 buf_holder=layer,
                 max_num_kv_splits=self.max_num_kv_splits,
                 sinks=self.sinks,
-                query_start_loc=attn_metadata.query_start_loc if verify else None,
+                query_start_loc=batch.query_start_loc if verify else None,
                 num_verify_tokens=self._verify_width if verify else 1,
                 pool_rows=self._pool_rows,
             )
@@ -426,14 +408,14 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         return ultraquant_unified_attention(
             query=query,
             kv_cache=kv_cache,
-            block_table=attn_metadata.block_table,
-            seq_lens=attn_metadata.seq_lens,
-            query_start_loc=attn_metadata.query_start_loc,
+            block_table=batch.block_table,
+            seq_lens=batch.seq_lens,
+            query_start_loc=batch.query_start_loc,
             scale=self.scale,
             PiT=PiT,
             output=output_buf,
             max_query_len=1,
-            max_seq_len=attn_metadata.max_seq_len,
+            max_seq_len=batch.max_seq_len,
             sinks=self.sinks,
             sliding_window=self.sliding_window,
         )
@@ -444,7 +426,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         key: torch.Tensor,  # (N, Hk, D)
         value: torch.Tensor,  # (N, Hk, D)
         kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size)
-        attn_metadata: TurboQuantMetadata,
+        batch: TurboQuantBatch,
         Pi: torch.Tensor,
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
@@ -457,43 +439,43 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         # per-request unified-attention path below.
         if (
             _HAS_FLASH_ATTN
-            and attn_metadata.max_query_len == attn_metadata.max_seq_len
+            and batch.max_query_len == batch.max_seq_len
             and D <= _CK_MAX_HEAD_DIM
         ):
             return self._flash_attn_varlen(
                 q=query,
                 k=key,
                 v=value,
-                cu_seqlens_q=attn_metadata.query_start_loc,
-                cu_seqlens_k=attn_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.max_query_len,
-                max_seqlen_k=attn_metadata.max_query_len,
+                cu_seqlens_q=batch.query_start_loc,
+                cu_seqlens_k=batch.query_start_loc,
+                max_seqlen_q=batch.max_query_len,
+                max_seqlen_k=batch.max_query_len,
             )
 
         # Continuation or no flash_attn: per-request attention.
         Hk = key.shape[1]
         use_gqa = Hk < Hq
-        query_start_loc = attn_metadata.query_start_loc
+        query_start_loc = batch.query_start_loc
         num_reqs = query_start_loc.shape[0] - 1
 
         output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
 
-        if attn_metadata.query_start_loc_cpu is not None:
-            qsl = attn_metadata.query_start_loc_cpu.tolist()
+        if batch.query_start_loc_cpu is not None:
+            qsl = batch.query_start_loc_cpu.tolist()
         else:
             qsl = query_start_loc.tolist()
-        if attn_metadata.seq_lens_cpu is not None:
-            seq_lens_list = attn_metadata.seq_lens_cpu.tolist()
+        if batch.seq_lens_cpu is not None:
+            seq_lens_list = batch.seq_lens_cpu.tolist()
         else:
-            seq_lens_list = attn_metadata.seq_lens.tolist()
+            seq_lens_list = batch.seq_lens.tolist()
 
         if not hasattr(self, "_cu_2"):
             self._cu_2 = torch.zeros(2, device=query.device, dtype=torch.int32)
-        _max_seq = attn_metadata.max_seq_len
+        _max_seq = batch.max_seq_len
         _ac: torch.Tensor | None = getattr(self, "_arange_cache", None)
         if _ac is None or _ac.shape[0] <= _max_seq:
             _ac = torch.arange(
-                0, _max_seq + 1, device=query.device, dtype=attn_metadata.seq_lens.dtype
+                0, _max_seq + 1, device=query.device, dtype=batch.seq_lens.dtype
             )
             self._arange_cache = _ac
         _arange_cache: torch.Tensor = _ac
@@ -581,7 +563,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                 cached_len = seq_len - q_len
                 if q_len <= _CONTINUATION_DECODE_THRESHOLD:
                     synth_seq_lens = _arange_cache[cached_len + 1 : seq_len + 1]
-                    synth_bt = attn_metadata.block_table[i : i + 1].expand(q_len, -1)
+                    synth_bt = batch.block_table[i : i + 1].expand(q_len, -1)
                     out = ultraquant_unified_attention(
                         query=q_seq,
                         kv_cache=kv_cache,
@@ -602,7 +584,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                         key_chunk=k_seq,
                         val_chunk=v_seq,
                         kv_cache=kv_cache,
-                        block_table=attn_metadata.block_table[i : i + 1],
+                        block_table=batch.block_table[i : i + 1],
                         cached_len=cached_len,
                         seq_len=seq_len,
                         PiT=PiT,

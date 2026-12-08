@@ -6,11 +6,16 @@ or a step reads what an earlier step left behind, and must not reassign what
 `__init__` set."""
 
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 
+from tests.v1.attention.test_triton_attn_metadata_builder import (
+    TRITON_BACKENDS,
+    _draft_backend,
+)
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
@@ -19,6 +24,8 @@ from tests.v1.attention.utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.attention.backends.xpu_attn import XpuAttentionBackend
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 
 def _recording(backend: AttentionBackend) -> set[str]:
@@ -90,3 +97,41 @@ def test_flash_attn_prepare_assigns_the_same_state_on_every_path(
     paths = {name: prepare(batch) for name, batch in BATCHES.items()}
     paths["capture"] = prepare(BATCHES["decode"], capture=True)
     _check_prepare_paths(backend, paths)
+
+
+@pytest.mark.parametrize("backend_cls", TRITON_BACKENDS)
+@pytest.mark.parametrize("rswa_window", [None, 64])
+def test_triton_prepare_assigns_the_same_state_on_every_path(backend_cls, rswa_window):
+    backend = _draft_backend(backend_cls, rswa_window)
+
+    def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
+        common = create_common_attn_metadata(batch, 16, "cpu")
+        if rswa_window is not None:
+            common.rswa_prefix_lens = torch.zeros(batch.batch_size, dtype=torch.int32)
+        return lambda: backend.prepare(common, for_cudagraph_capture=capture)
+
+    paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+    paths["capture"] = prepare(BATCHES["decode"], capture=True)
+    _check_prepare_paths(backend, paths)
+
+
+def test_xpu_prepare_assigns_the_same_state_on_every_path():
+    vllm_config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+    )
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    backend = XpuAttentionBackend(spec, ["layer.0"], vllm_config, torch.device("cpu"))
+
+    def prepare(batch: BatchSpec) -> Callable[[], None]:
+        common = create_common_attn_metadata(batch, 16, "cpu")
+        return lambda: backend.prepare(common)
+
+    _check_prepare_paths(
+        backend, {name: prepare(batch) for name, batch in BATCHES.items()}
+    )

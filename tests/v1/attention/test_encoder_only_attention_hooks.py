@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Hooks that let a model (in-tree or a plugin) own its encoder attention:
-`EncoderOnlyAttention(attn_backend=...)`, `FlexAttentionMetadataBuilder.
-_make_metadata` and `register_model_config`."""
-
-from dataclasses import dataclass
+`EncoderOnlyAttention(attn_backend=...)`, a `FlexAttentionBackend` subclass's
+`get_mask_mod` and `register_model_config`."""
 
 import pytest
 import torch
@@ -24,11 +22,7 @@ from vllm.model_executor.models.config import (
 )
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends import flex_attention
-from vllm.v1.attention.backends.flex_attention import (
-    FlexAttentionBackend,
-    FlexAttentionMetadata,
-    FlexAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.flex_attention import FlexAttentionBackend
 
 pytestmark = pytest.mark.cpu_test
 
@@ -133,19 +127,14 @@ def _only_self(b, h, q_idx, kv_idx):
     return q_idx == kv_idx
 
 
-class _OwnMetadata(FlexAttentionMetadata):
+class _OwnBackend(FlexAttentionBackend):
     def get_mask_mod(self):
         return _only_self
 
 
-class _OwnBuilder(FlexAttentionMetadataBuilder):
-    def _make_metadata(self, **kwargs):
-        return _OwnMetadata(**kwargs)
-
-
-@dataclass
-class _LimitMetadata(FlexAttentionMetadata):
-    kv_limit: int = 0
+class _LimitBackend(FlexAttentionBackend):
+    # Per-instance data the mask reads.
+    kv_limit = 0
 
     def get_mask_mod(self):
         kv_limit = self.kv_limit
@@ -156,15 +145,7 @@ class _LimitMetadata(FlexAttentionMetadata):
         return below_limit
 
 
-class _LimitBuilder(FlexAttentionMetadataBuilder):
-    # Per-builder data the mask reads, set on each instance.
-    kv_limit = 0
-
-    def _make_metadata(self, **kwargs):
-        return _LimitMetadata(**kwargs, kv_limit=self.kv_limit)
-
-
-def _build(builder_cls, monkeypatch, configure=None):
+def _prepare(backend_cls, monkeypatch, configure=None):
     # CPU test: build the block mask eagerly, without torch.compile.
     monkeypatch.setattr(
         flex_attention, "create_block_mask_compiled", flex_attention.create_block_mask
@@ -175,49 +156,44 @@ def _build(builder_cls, monkeypatch, configure=None):
     with registered_attention_layers(
         vllm_config, layer_names, AttentionType.ENCODER_ONLY, None
     ):
-        builder = builder_cls(
+        backend = backend_cls(
             create_standard_kv_cache_spec(vllm_config),
             layer_names,
             vllm_config,
             device,
         )
         if configure is not None:
-            configure(builder)
-        return builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=create_common_attn_metadata(
+            configure(backend)
+        backend.prepare(
+            create_common_attn_metadata(
                 BatchSpec(seq_lens=[8, 5], query_lens=[8, 5]),
                 16,
                 device,
                 arange_block_indices=True,
-            ),
+            )
         )
+        return backend
 
 
-def test_flex_builder_builds_its_own_metadata(monkeypatch):
-    metadata = _build(_OwnBuilder, monkeypatch)
-    assert type(metadata) is _OwnMetadata
+def test_flex_backend_builds_its_own_mask(monkeypatch):
+    backend = _prepare(_OwnBackend, monkeypatch)
     # The block mask is built from the subclass's mask.
-    assert metadata.block_mask is not None
-    assert metadata.block_mask.mask_mod is _only_self
+    assert backend.block_mask.mask_mod is _only_self
 
 
-def test_flex_builders_keep_their_own_data(monkeypatch):
+def test_flex_backends_keep_their_own_data(monkeypatch):
     def limit(value):
-        def configure(builder):
-            builder.kv_limit = value
+        def configure(backend):
+            backend.kv_limit = value
 
         return configure
 
-    # Two builders of one class, each with its own data for its mask.
-    first = _build(_LimitBuilder, monkeypatch, limit(2))
-    second = _build(_LimitBuilder, monkeypatch, limit(5))
+    # Two instances of one class, each with its own data for its mask.
+    first = _prepare(_LimitBackend, monkeypatch, limit(2))
+    second = _prepare(_LimitBackend, monkeypatch, limit(5))
     q_idx, kv_idx = torch.tensor(0), torch.tensor(3)
-    for metadata, kv_limit in ((first, 2), (second, 5)):
-        assert type(metadata) is _LimitMetadata
-        assert metadata.kv_limit == kv_limit
-        assert metadata.block_mask is not None
-        allowed = metadata.block_mask.mask_mod(0, 0, q_idx, kv_idx)
+    for backend, kv_limit in ((first, 2), (second, 5)):
+        allowed = backend.block_mask.mask_mod(0, 0, q_idx, kv_idx)
         assert bool(allowed) == (kv_limit > 3)
 
 

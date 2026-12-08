@@ -92,9 +92,7 @@ def run_split(monkeypatch, query_lens, seq_lens, num_speculative_tokens=None):
     spec = AttentionSpec(
         block_size=BS, num_kv_heads=HKV, head_size=D, dtype=torch.float32
     )
-    builder = xpu_attn.XpuAttentionMetadataBuilder(
-        spec, [], vllm_config, torch.device("cpu")
-    )
+    backend = xpu_attn.XpuAttentionBackend(spec, [], vllm_config, torch.device("cpu"))
     impl = xpu_attn.XpuAttentionImpl(
         num_heads=HQ,
         head_size=D,
@@ -112,11 +110,12 @@ def run_split(monkeypatch, query_lens, seq_lens, num_speculative_tokens=None):
         torch.device("cpu"),
         max_block_idx=NUM_BLOCKS,
     )
-    attn_metadata = builder.build(0, common)
+    backend.prepare(common)
     q = torch.randn(sum(query_lens), HQ, D)
     kv_cache = torch.randn(NUM_BLOCKS, HKV, BS, 2 * D)
     out = torch.full_like(q, float("nan"))
-    impl.forward(LAYER, q, q[:, :HKV], q[:, :HKV], kv_cache, attn_metadata, out)
+    layer = SimpleNamespace(**vars(LAYER), kv_cache=kv_cache)
+    backend.forward(layer, impl, q, q[:, :HKV], q[:, :HKV], out)
     kernel_calls = list(calls)
 
     key_cache, value_cache = kv_cache.transpose(1, 2).split(D, dim=-1)
