@@ -520,9 +520,9 @@ def early_compute(c, kind, i, q, ops):
         if const_expr(tagged):
             poll_rows_to_lds(c, c["xt"], klen, n, c["xl"], xrow, HIDDEN, q * klen, t0)
         else:
-            gemv.rows_to_lds(
-                tid, src, klen, n, c["xl"], xrow, cm, ldk=HIDDEN, k0=q * klen, t0=t0
-            )
+            # (``loads_first``: the KDA run kernel's contexts)
+            copy = gemv.rows_to_lds_first if c.get("loads_first") else gemv.rows_to_lds
+            copy(tid, src, klen, n, c["xl"], xrow, cm, ldk=HIDDEN, k0=q * klen, t0=t0)
         acc = gemv.mfmas(lane, wave, c["xl"], xrow, klen, n, ops)
         fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
         gpu.barrier()

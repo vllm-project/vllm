@@ -30,9 +30,16 @@ The hand-offs (what a launch boundary was):
   o_proj CTA, its weights in flight, spins on the flags and then polls the
   tagged rows into LDS.
 
-The descriptor row is read with scalar loads from the constant address space
-(``s_load`` into SGPRs, wave-uniform by construction): a pointer is loaded where
-it is used and is no kernel argument held in a register for the whole launch.
+The descriptor table (and the peer bases) is copied into LDS at the launch's
+start (``tab`` 1) and a layer's body reads its row there (``RowArgs``): a
+pointer is read where it is used and is no kernel argument held in a register
+for the whole launch. Fields a hot loop uses are read once in front of it
+(``RowArgs.pin``; ``pre``). ``tab`` 0 reads the row with scalar loads from
+memory instead.
+
+Row copies into LDS are written loads-first (``gemv.rows_to_lds_first``; ``xb``,
+``xbn`` loads a batch): in this function the "load, then store under the
+thread's range test" form compiles to one memory round trip a chunk.
 """
 
 from dataclasses import dataclass
@@ -179,6 +186,13 @@ REGIONS: tuple[str, ...] = tuple(
 )
 
 
+# K2 option bits of DESIGN.md 7a that this tree's ``layer.py`` does not name
+# (the architect's branch does): a shared-down task ``up`` does not wait on
+# puts no flag and drains no store
+OPT_SD_NODRAIN = 524288
+K2_OPT_KNOWN = (1 << 17) - 1  # the bits ``layer.K2Build`` knows
+
+
 def tload(addr, words=2):
     """A scalar load (SMEM) of 8 or 4 bytes at ``addr`` (a wave-uniform i64)
     from the constant address space: straight into SGPRs."""
@@ -253,11 +267,38 @@ class RowArgs:
         self.env = env
         self.r0 = r0
         self.names = names or {}
+        self.pinned = {}
 
     def __getitem__(self, name):
         name = self.names.get(name, name)
+        if name in self.pinned:
+            return self.pinned[name]
         i = self.r0 + _AT[name] // 8
         return ent32(self.env, i) if name in ROW_INTS else ent64(self.env, i)
+
+    def pin(self, names):
+        """The fields read here, once (where every later use is dominated):
+        a field read inside a stage is an LDS read, a wait and a lane -> scalar
+        move on that stage's path (the recurrence's state address a token:
+        +0.67 us a KDA task)."""
+        for name in names:
+            name = self.names.get(name, name)
+            if name not in self.pinned:
+                self.pinned[name] = self[name]
+
+
+# the fields the KDA tasks / K1's slices / K2's stages read (``RowArgs.pin``)
+PIN_KDA = (
+    "conv_w", "conv_st", "a_log", "dt_bias", "on_w", "rstate", "st_idx",
+    "num_acc", "w_fb", "cs_seq", "cs_dim", "cs_tok", "rs_seq", "st_stride",
+)  # fmt: skip
+PIN_K1 = ("prefix", "delta", "blocks", "ares_nw", "ares_qk", "in_nw", "w_in",
+          "blk_sm", "blk_sr")  # fmt: skip
+PIN_K2 = (
+    "prefix", "blocks", "ares_nw", "ares_qk", "in_nw", "blk_sm", "blk_sr",
+    "w_o", "w_gate", "bias", "w_ld", "w_sgu", "w_sd", "w13", "w13s", "w2",
+    "w2s", "ln_w", "w_up",
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -282,7 +323,9 @@ class RunBuild:
     opt: int = k2.K2_OPT
     timeline: bool = False
     # in_proj's loads of layer i + 1 on a gemv CTA: 0 when its own K2 work of
-    # layer i ends, 2 once every attn CTA holds its delta (the HRDY flags)
+    # layer i ends, 1 once layer i's LN rows are published (its ``up`` is all
+    # the K2 tail still reads), 2 once every attn CTA holds its delta (the
+    # HRDY flags)
     late: int = 0
     # K2's tail on chip (1): every shared-down task (448, 11 MB) runs on the
     # stream CTAs (56 ..) behind their early work, in the window the route is
@@ -305,6 +348,34 @@ class RunBuild:
     # checks only: every layer's core and out also stored (the standalone
     # launches' buffers), not only what a next launch reads
     dbg: bool = False
+    # the row copies (K1's x, K2's shared gate / up x) written loads-first (1):
+    # in this kernel the compiler otherwise makes them load / wait / store a
+    # chunk, every wait behind the weight loads in flight
+    xb: int = 1
+    # K1's x copy: loads a batch (0: all 14 at 8 rows; a batch's 4 registers a
+    # load are held next to the in_proj operands in flight)
+    xbn: int = 7
+    # a layer's row fields read once where a body starts (``RowArgs.pin``): 1
+    # the KDA tasks', 2 K1's slices' and K2's too; 0 where a stage reads them
+    pre: int = 1
+    # (probe) o_proj's weights issued after the core flags, not before
+    ohold: int = 0
+    # a gemv CTA's XRDY wait: 0 the mailbox's spin, n > 0 a re-load every
+    # n x 64 clocks (``nap_wait``), then the mailbox's poll
+    xnap: int = 0
+    # o_proj's tasks: 0 the standalone placement (every CTA; a KDA CTA's
+    # weights are issued when its KDA task ends and its core poll waits behind
+    # them: 2.7 us on the last CTA), 1 on the CTAs behind the KDA tasks' only
+    # (``omap_of``), their weights in flight from their gemv's end
+    omap: int = 0
+    # a thread's wave / lane index: 1 the wave a scalar (the wave's first
+    # thread is wave-uniform), the lane ``lane_iota``; 0 both from the rebuilt
+    # thread index (per-lane arithmetic where the standalone bodies' is scalar)
+    wv: int = 0
+    # a CTA's K2 work ends with its stores drained (1): what a wave still has
+    # in flight where the next layer's K1 starts counts against that K1's
+    # first loads (``vmcnt`` counts stores)
+    kdr: int = 0
 
 
 ABI = KernelAbi(
@@ -350,7 +421,7 @@ def k2_key(key: RunBuild) -> k2.K2Build:
         eps=key.m_eps,
         out_eps=key.m_out_eps,
         ln_eps=key.ln_eps,
-        opt=key.opt,
+        opt=key.opt & K2_OPT_KNOWN,
     )
 
 
@@ -452,6 +523,7 @@ def kda_norm_run(c, c2, req, h, ch, task):
             [(c["onrm"], ((req * NH + h) * L + j) * NVCH + q, 1) for q in range(NVCH)]
             + [(c["proj"], (req * L + j) * kda.NPROJ + kda.G2_0 + h * kda.HD + vr, 1)]
         )
+        stamp(c["on"], c["rtl"], tid, 8)
         ss = kda.sum_polled(got[:NVCH])
         r = hw_rsq(ss * fx.Float32(1.0 / kda.HD) + fx.Float32(c["onorm_eps"]))
         y = (
@@ -476,6 +548,8 @@ def kda_norm_run(c, c2, req, h, ch, task):
 def kda_tasks_run(c, c2, on, tls):
     """``kda.kda_tasks`` with ``kda_norm_run``."""
     s, L, tid, bid = c["S"], c["L"], c["tid"], c["bid"]
+    if const_expr(c["pre"] >= 1):
+        c["args"].pin(PIN_KDA)
     for task in range(first_task(bid, c["kda0"]), (s // L) * NH * NVCH, BLOCKS):
         req = task // (NH * NVCH)
         h = (task // NVCH) % NH
@@ -521,38 +595,69 @@ def nap_wait(mb, a, i, nap):
         n = uniform(n + 1)
 
 
+def omap_of(ntask):
+    """``RunBuild.omap``: (first o_proj CTA, o_proj CTAs, rounds). o_proj's 448
+    tasks on the CTAs behind the KDA tasks' (CTAs 0 .. ntask - 1 are busy with
+    the KDA tail until the core rows exist; the others are idle from their
+    gemv's end and hold o_proj's weights by then). At most half the grid is
+    left out: past 128 KDA tasks the last KDA CTAs take o_proj tasks too."""
+    ob0 = min(ntask, BLOCKS // 2)
+    n_o = BLOCKS - ob0
+    return ob0, n_o, (k2.OTASKS + n_o - 1) // n_o
+
+
 @traced
-def stage_oproj_run(c, gi, on, rtl):
-    """``layer.stage_oproj`` on the core rows this launch's KDA tasks hand
-    over: the weights of both tasks in flight, then the tasks' flags (a thread
-    a flag), then the tagged rows -> LDS."""
-    ops = [
-        k2a.o_loads(
-            c,
-            fx.min(gi + k2.O_N * j, k2.OTASKS - 1),
-            (gi + k2.O_N * j < k2.OTASKS) if (j + 1) * k2.O_N > k2.OTASKS else None,
-        )
-        for j in range(k2.O_ROUNDS)
-    ]
+def oproj_tasks(c, g, step, rounds, on, rtl):
+    """o_proj tasks g, g + step, .. (``rounds``; past 447: none) on the core
+    rows this launch's KDA tasks hand over: the tasks' weights in flight, then
+    the KDA tasks' flags (a thread a flag), then the tagged rows -> LDS."""
     tid = c["tid"]
     nf = c["ntask"]
     assert nf <= THREADS
+
+    def loads():
+        return [
+            k2a.o_loads(
+                c,
+                fx.min(g + step * j, k2.OTASKS - 1),
+                (g + step * j < k2.OTASKS) if (j + 1) * step > k2.OTASKS else None,
+            )
+            for j in range(rounds)
+        ]
+
+    if const_expr(not c["ohold"]):
+        ops = loads()
     if const_expr(c["cflag"]):
         if tid < nf:
             if const_expr(c["nap"] > 0):
                 nap_wait(c["mb"], c["cf"], tid, c["nap"])
             c["poll"]([(c["cf"], tid, 1)])
         gpu.barrier()
+    if const_expr(c["ohold"]):
+        ops = loads()
     stamp(on, rtl, tid, 1)
     for t0, n in gemv.token_tiles(c["S"]):
         kda.poll_rows_to_lds(
             c, c["ct"], k2a.OK, n, c["xl"], k2a.OK + k2a.LDS_PAD, k2a.OK, 0, t0
         )
         stamp(on, rtl, tid, 2)
-        for j in range_constexpr(k2.O_ROUNDS):
-            t = gi + k2.O_N * j
+        for j in range_constexpr(rounds):
+            t = g + step * j
             if t < k2.OTASKS:
                 k2a.stage_o(c, t, ops[j], t0, n)
+
+
+@traced
+def stage_oproj_run(c, gi, on, rtl):
+    """``layer.stage_oproj`` in the run: ``gi`` the CTA's standalone o_proj
+    task index (``omap`` 0: tasks gi, gi + 256); ``omap`` 1: ``omap_of``'s
+    placement (a CTA in front of it has no o_proj task and no core poll)."""
+    if const_expr(c["omap"]):
+        ob0, step, rounds = omap_of(c["ntask"])
+        if c["bid"] >= ob0:
+            oproj_tasks(c, c["bid"] - ob0, step, rounds, on, rtl)
+    else:
+        oproj_tasks(c, gi, k2.O_N, k2.O_ROUNDS, on, rtl)
 
 
 @traced
@@ -582,6 +687,24 @@ def run_sdown_early(c, bid, w_sd):
 
 
 # ---------------------------------------------------------------- a layer
+def load_x(c, t0, n):
+    """``kda.load_x``; ``RunBuild.xb``: loads-first."""
+    if c["xb"]:
+        gemv.rows_to_lds_first(
+            c["tid"],
+            c["xbuf"],
+            HIDDEN,
+            n,
+            c["xl"],
+            HIDDEN + kda.LDS_PAD,
+            CM_DEV,
+            t0=t0,
+            batch=c["xbn"],
+        )
+    else:
+        kda.load_x(c, t0, n)
+
+
 @traced
 def k1_body(c, c2, cp, key, li):
     """K1 of the layer (``kda.build``'s kernel body, its stages) behind the
@@ -591,6 +714,8 @@ def k1_body(c, c2, cp, key, li):
     tid, bid = c["tid"], c["bid"]
     on, tls, rtl = c["on"], c["tls"], c["rtl"]
     hand = c["delta_lds"]
+    if const_expr(key.pre >= 2):
+        c["args"].pin(PIN_K1)
     if bid < NA:
         # the slice's loads first: in flight under the hand-off's poll
         sld = k2a.slice_loads(c, bid)
@@ -616,6 +741,11 @@ def k1_body(c, c2, cp, key, li):
         rg0 = 2 * gi
         rg1 = 2 * gi + 1
         stamp(on, rtl, tid, 7)
+        if const_expr(key.late == 1):
+            if li > 0:
+                if tid < s:
+                    cp["mb"].poll([(cp["lnrdy"], tid, 1)])
+            gpu.barrier()
         if const_expr(key.late == 2):
             if tid < NA:
                 c["poll"]([(c["hrdy"], tid, 1)])
@@ -625,9 +755,15 @@ def k1_body(c, c2, cp, key, li):
         pre = key.inproj if s <= kda.XT else 0
         ops1 = kda.gemv_loads(c, rg1, range(pre))
         stamp(on, rtl, tid, 5)
+        if const_expr(key.xnap > 0):
+            # the XRDY wait throttled: a gemv CTA is here long before x
+            # (``late`` 0), and its spin's loads share the path its own and
+            # the other CTAs' in_proj streams come in on
+            if tid < NA:
+                nap_wait(c["mb"], c["xrdy"], tid, key.xnap)
         kda.wait_x(c)
         if const_expr(s <= kda.XT):
-            kda.load_x(c, 0, s)
+            load_x(c, 0, s)
             stamp(on, tls, tid, 4)
             ops1 = ops1 + kda.gemv_loads(c, rg1, range(pre, max(pre, 4)))
             kda.stage_gemv(c, rg0, ops0, 0, s)
@@ -638,12 +774,12 @@ def k1_body(c, c2, cp, key, li):
         else:
             stamp(on, tls, tid, 4)
             for t0, n in gemv.token_tiles(s, kda.XT):
-                kda.load_x(c, t0, n)
+                load_x(c, t0, n)
                 kda.stage_gemv(c, rg0, ops0, t0, n)
             stamp(on, tls, tid, 5)
             ops1 = kda.gemv_loads(c, rg1, range(kda.PER_WAVE))
             for t0, n in gemv.token_tiles(s, kda.XT):
-                kda.load_x(c, t0, n)
+                load_x(c, t0, n)
                 kda.stage_gemv(c, rg1, ops1, t0, n)
             stamp(on, tls, tid, 6)
     kda_tasks_run(c, c2, on, tls)
@@ -658,6 +794,8 @@ def k2_body(c, key):
     tid, bid = c["tid"], c["bid"]
     on, tls, rtl = c["tl_on"], c["tls"], c["rtl"]
     a = c["args"]
+    if const_expr(key.pre >= 2):
+        a.pin(PIN_K2)
     sent = k2.k2_sent(k2_key(key))
     rlogp = c["rlog_parts"]
     h0 = 20 if key.opt & k2.OPT_H20 else k2.H0
@@ -771,6 +909,8 @@ def k2_body(c, key):
         k2b.run_up(c, bid)
     stamp(on, tls, tid, 6)
     stamp(on, rtl, tid, 3)
+    if const_expr(key.kdr):
+        rocdl.s_waitcnt(vmcnt=0)
 
 
 _BUILDS: dict = {}
@@ -786,7 +926,7 @@ def build(key: RunBuild):
     # the hand-off's reduce is the one-shot sentinel all-reduce
     assert k2.k2_sent(kk2) and (key.opt & k2.OPT_SENT_FINAL)
     assert s <= 8 or (key.opt & k2.OPT_FIN_ONE)
-    assert key.late in (0, 2)
+    assert key.late in (0, 1, 2)
     lay1 = k1s_layout(key)
     lay2 = k2.scratch_layout(kk2)
     play = k2.peer_layout(s)
@@ -903,6 +1043,7 @@ def build(key: RunBuild):
     name = (
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
+        f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}"
         + ("_ns" if key.stream_states else "")
         + ("_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
@@ -918,6 +1059,12 @@ def build(key: RunBuild):
         z = fx.Int32(z64)
         tid = (env["w64"] + lane_iota(z)) & (THREADS - 1)
         bid = (env["bid"] + z) & (BLOCKS - 1)
+        if const_expr(key.wv):
+            wave = (env["w64"] // 64 + z) & (THREADS // 64 - 1)
+            lane = lane_iota(z) & 63
+        else:
+            wave = tid // 64
+            lane = tid % 64
         scratch, k1s = env["scratch"] + z64, env["k1s"] + z64
         rank = env["rank"] + z
         tagbase, health, alarm = env["tagbase"], env["health"] + z64, env["alarm"] + z64
@@ -941,8 +1088,8 @@ def build(key: RunBuild):
             "SL": key.state_len,
             "tid": tid,
             "bid": bid,
-            "lane": tid % 64,
-            "wave": tid // 64,
+            "lane": lane,
+            "wave": wave,
             "delta": True,
             "delta_lds": env["hand"],
             "eps": key.eps,
@@ -957,6 +1104,7 @@ def build(key: RunBuild):
             "lines": key.lines,
             "put": mb1.put,
             "poll": mb1.poll,
+            "mb": mb1,
             "red": env["red"],
             "vals": env["k1_vals"],
             "xl": env["k1_xl"],
@@ -972,6 +1120,9 @@ def build(key: RunBuild):
             "tls": tl0,
             "rtl": tl0 + TL_RUN,
             "dbg": key.dbg,
+            "xb": key.xb,
+            "xbn": key.xbn,
+            "pre": key.pre,
         }
         for region in kda.REGIONS + ("hrdy",):
             c1[region] = sreg(k1s, lay1[region][0], region)
@@ -994,6 +1145,8 @@ def build(key: RunBuild):
                 fx.Int64((128 + pslot) % 2) * k2.sent_half_bytes(),
             ),
             "out_dbg": ent64(env, p0 + _AT["out"] // 8) if key.dbg else None,
+            # the layer before's LN flags (``late`` 1)
+            "lnrdy": sreg(scratch, lay2["lnrdy"][0], "lnrdy"),
         }
 
         # ---- K2's context (``layer.build``), built behind K1: a CTA's K2
@@ -1018,8 +1171,8 @@ def build(key: RunBuild):
                 "NB": key.nblocks,
                 "tid": tid,
                 "bid": bid,
-                "lane": tid % 64,
-                "wave": tid // 64,
+                "lane": lane,
+                "wave": wave,
                 "rank": rank,
                 "delta": True,
                 "reset": False,
@@ -1059,6 +1212,9 @@ def build(key: RunBuild):
                 "ntask": (s // L) * NH * NVCH,
                 "cflag": key.cflag,
                 "nap": key.nap,
+                "ohold": key.ohold,
+                "omap": key.omap,
+                "loads_first": bool(key.xb),
             }
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)
@@ -1066,6 +1222,7 @@ def build(key: RunBuild):
             c["pad_ip"] = pad_ip
             c["down_batch"] = 2 if key.opt & k2.OPT_DOWN2 else k2b.DOWN_BATCH
             c["sgu_regs"] = bool(key.opt & k2.OPT_SGU_REGS)
+            c["sd_nodrain"] = bool(key.opt & OPT_SD_NODRAIN)
             c["fin_one"] = bool(key.opt & k2.OPT_FIN_ONE) and s <= k2.SENT_ROWS
             c["front_only"] = False
             rlogp = k2.k2_rlogp(kk2)

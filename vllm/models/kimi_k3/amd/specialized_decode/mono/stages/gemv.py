@@ -183,6 +183,41 @@ def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0, t0=0):
     gpu.barrier()
 
 
+@traced
+def rows_to_lds_first(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0, t0=0, batch=0):
+    """``rows_to_lds``, written loads-first: the copy's loads issued (``batch``
+    at a time, 0: all), then their LDS stores. In a kernel that holds more than
+    one body the compiler turns ``rows_to_lds``'s loop (a load, then a store
+    under the thread's range test) into load / wait / store a chunk, and each
+    wait also waits for the weight loads in flight (the KDA run kernel,
+    ``mono/run.py``)."""
+    ldk = k if ldk is None else ldk
+    words = s * k // 8
+    per = (words + THREADS - 1) // THREADS
+    step = batch if batch else per
+    for b0 in range_constexpr(0, per, step):
+        ii = list(range(b0, min(per, b0 + step)))
+        es = [fx.min(tid + THREADS * i, words - 1) for i in ii]
+        tk = [(e // (k // 8), e % (k // 8) * 8) for e in es]
+        vs = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(src),
+                    ((t0 + t) * ldk + k0 + kk) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=cm,
+                )
+            )
+            for t, kk in tk
+        ]
+        for j in range_constexpr(len(ii)):
+            t, kk = tk[j]
+            if tid + THREADS * ii[j] < words:
+                fx.ptr_store(vs[j], xl + (t * xrow + kk) // 2)
+    gpu.barrier()
+
+
 def dev_rows_to_lds(tid, src, k, s, xl, xrow, t0=0):
     """``rows_to_lds`` at device scope: rows another CTA of this launch wrote."""
     rows_to_lds(tid, src, k, s, xl, xrow, CM_DEV, t0=t0)
