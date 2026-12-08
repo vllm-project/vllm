@@ -56,7 +56,11 @@ from vllm.model_executor.layers.attention import (
 )
 from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.layers.fused_moe import MoERunner, UnquantizedFusedMoEMethod
+from vllm.model_executor.layers.fused_moe import (
+    MoERunner,
+    RoutedExperts,
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.linear import (
     LinearBase,
     MergedColumnParallelLinear,
@@ -439,11 +443,11 @@ class Base(
             # Handle weights which have been renamed in Transformers
             if isinstance(mapping, WeightRenaming):
                 orig_to_new_renaming.append(mapping)
-            # Handle weights which Transformers splits or concatenates, except into
-            # or from a number of tensors read from the config
+            # Handle weights which Transformers splits, concatenates or transposes,
+            # except into or from a number of tensors read from the config
             # TODO: Use `isinstance` once the minimum Transformers version is >= 5.20
             elif isinstance(mapping, WeightConverter) and all(
-                type(op).__name__ in ("Chunk", "Split", "Concatenate")
+                type(op).__name__ in ("Chunk", "Split", "Concatenate", "Transpose")
                 and getattr(op, "num_shards_attribute", None) is None
                 for op in mapping.operations
             ):
@@ -1090,14 +1094,31 @@ class Base(
             # A LoRA layer wraps it after the first load (e.g. reloading weights)
             if isinstance(module, BaseLayerWithLoRA):
                 module = module.base_layer
+            # An MoE runner's weights load into its routed experts
+            if isinstance(module, MoERunner):
+                module = module.routed_experts
             return module, shard_id
 
         def get_parameter(name: str) -> torch.Tensor:
-            """A tensor with the full output size of the linear that loads `name`,
-            which `Split` reads. vLLM's linears keep it when sharded or fused."""
+            """A tensor shaped like the Transformers weight `name` (its module's, for
+            a bias), which `Split` and `Transpose(check_dims=True)` read. vLLM's
+            layers keep its full sizes when sharded or fused."""
             module, shard_id = loaded_by(name) or (None, None)
-            if isinstance(module, LinearBase) and shard_id is None:
-                size = module.output_size
+            shape = None
+            if isinstance(module, RoutedExperts):
+                mapping = module.get_expert_mapping(include_fused=True)
+                # All experts' gate and up (`w1`) or down (`w2`) weights in one tensor
+                shard = next((s for _, w, _, s in mapping if name.endswith(w)), None)
+                if shard is not None:
+                    cfg = module.moe_config
+                    hidden, inter = cfg.hidden_dim_unpadded, cfg.intermediate_size
+                    w13 = (cfg.w13_num_shards * inter, hidden)
+                    out_in = (hidden, inter) if shard == "w2" else w13
+                    if module.is_fused_checkpoint_transposed:
+                        out_in = out_in[::-1]
+                    shape = (cfg.num_logical_experts, *out_in)
+            elif isinstance(module, LinearBase) and shard_id is None:
+                shape = (module.output_size, module.input_size)
             elif isinstance(module, QKVParallelLinear) and isinstance(shard_id, str):
                 kv_heads = module.total_num_kv_heads
                 size = {
@@ -1105,13 +1126,17 @@ class Base(
                     "k": kv_heads * module.head_size,
                     "v": kv_heads * module.v_head_size,
                 }[shard_id]
+                shape = (size, module.input_size)
             elif isinstance(module, MergedColumnParallelLinear) and isinstance(
                 shard_id, int
             ):
-                size = module.output_sizes[shard_id]
-            else:
-                raise ValueError(f"Cannot size {name!r} for `Split` from {module}")
-            return torch.empty(size, device="meta")
+                shape = (module.output_sizes[shard_id], module.input_size)
+            if shape is None:
+                raise ValueError(
+                    f"Cannot size {name!r} for a weight converter from "
+                    f"{type(module).__name__}"
+                )
+            return torch.empty(shape, device="meta")
 
         def split_like_weight(
             name: str, tensor: torch.Tensor
@@ -1152,7 +1177,7 @@ class Base(
                 )
             return dict(zip(names, tensor.split(sizes, dim)))
 
-        # Stands in for the model whose parameters `Split` reads the sizes of
+        # Stands in for the model whose parameter shapes `Split` and `Transpose` read
         unfused = SimpleNamespace(get_parameter=get_parameter)
         # Each target collects its sources in its own converter copy, as in Transformers
         pending: dict[str, WeightConverter] = {}
@@ -1167,15 +1192,16 @@ class Base(
                 continue
             converter = pattern_to_converter[converter_pattern]
             quant_method = getattr(loader[0], "quant_method", None)
+            # MoE LoRA and elastic EP wrap the experts' method after the first load
+            quant_method = getattr(quant_method, "old_quant_method", quant_method)
             # Online quantization loads unquantized weights and quantizes them after
             online = getattr(quant_method, "uses_meta_device", False)
-            if not isinstance(quant_method, UNQUANTIZED_METHODS) and not online:
-                # Unlike a split's (above), a join's other tensors aren't converted
-                if len(converter.target_patterns) < 2:
-                    raise ValueError(
-                        f"Cannot convert {name!r} into {converter.target_patterns}: "
-                        "converting quantized tensors is not supported."
-                    )
+            quantized = not isinstance(quant_method, UNQUANTIZED_METHODS) and not online
+            # Only a split converts the other tensors (e.g. scales) of a quantized
+            # module too (above)
+            ops = {type(op).__name__ for op in converter.operations}
+            split = ops <= {"Chunk", "Split"}
+            if quantized and split:
                 # A tensor in another dtype isn't quantized like the module (e.g. one
                 # the quantization config ignores by its checkpoint name)
                 dtype = getattr(getattr(loader[0], "weight", None), "dtype", None)
@@ -1190,6 +1216,14 @@ class Base(
             target.add_tensor(renamed, name, converter_pattern, tensor)
             if len(target.collected_tensors) == len(converter.source_patterns):
                 converted = pending.pop(renamed).convert(renamed, unfused, self.config)
+                # Any other converter may only leave it as it is (e.g. a `Transpose`
+                # with `check_dims` of a tensor already laid out like the weight)
+                changed = any(t is not tensor for t in converted.values())
+                if quantized and not split and changed:
+                    raise ValueError(
+                        f"Cannot convert {name!r} into {converter.target_patterns}: "
+                        "converting into a quantized module is not supported."
+                    )
                 yield from converted.items()
 
     def _drop_ignored_unexpected(
