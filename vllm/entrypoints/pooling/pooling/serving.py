@@ -8,7 +8,7 @@ from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import PoolingRequestOutput
 from vllm.tasks import SupportedTask
-from vllm.utils.serial_utils import EmbedDType, Endianness
+from vllm.utils.serial_utils import EmbedDType, EncodingFormat, Endianness
 
 from ..base.io_processor import PoolingIOProcessor
 from ..base.serving import PoolingBaseServing
@@ -103,7 +103,7 @@ class ServingPooling(PoolingBaseServing):
             # for IOProcessorResponse
             return create_json_response(ctx.response)
 
-        encoding_format = ctx.request.encoding_format
+        encoding_format: EncodingFormat = ctx.request.encoding_format
         embed_dtype = ctx.request.embed_dtype
         endianness = ctx.request.endianness
 
