@@ -491,3 +491,20 @@ def test_get_attr_docs_rejects_non_class():
     untyped callers, so keep asserting the documented TypeError."""
     with pytest.raises(TypeError, match="Given object was not a class."):
         get_attr_docs(object())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_value", [0, -1])
+def test_cache_config_rejects_non_positive_kv_cache_memory_bytes(bad_value: int):
+    """Non-positive explicit kv_cache_memory_bytes must fail config validation."""
+    with pytest.raises(ValueError, match="kv_cache_memory_bytes") as exc_info:
+        CacheConfig(kv_cache_memory_bytes=bad_value)
+    err = str(exc_info.value)
+    assert "greater than 0" in err
+    assert str(bad_value) in err
+
+
+def test_cache_config_accepts_none_or_positive_kv_cache_memory_bytes():
+    """None (auto-sizing) and positive kv_cache_memory_bytes are accepted."""
+    assert CacheConfig().kv_cache_memory_bytes is None
+    assert CacheConfig(kv_cache_memory_bytes=None).kv_cache_memory_bytes is None
+    assert CacheConfig(kv_cache_memory_bytes=1024).kv_cache_memory_bytes == 1024
