@@ -54,3 +54,19 @@ def test_release_skips_missing_files(tmp_path, released):
 
     release_checkpoint_page_cache()
     assert released == [os.stat(present).st_ino]
+
+
+def test_release_counts_advised_bytes_and_skips_failures(tmp_path, monkeypatch):
+    advised = tmp_path / "model-0.safetensors"
+    advised.write_bytes(b"abc")
+    failing = tmp_path / "model-1.safetensors"
+    failing.write_bytes(b"abcde")
+
+    def fadvise(fd, offset, length, advice):
+        if os.fstat(fd).st_ino == failing.stat().st_ino:
+            raise OSError("fadvise failed")
+
+    monkeypatch.setattr(os, "posix_fadvise", fadvise, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    paths = [advised, failing, tmp_path / "missing.safetensors"]
+    assert weight_utils._release_page_cache(paths) == 3

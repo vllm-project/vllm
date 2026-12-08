@@ -11,7 +11,6 @@ import inspect
 import json
 import os
 import random
-import sys
 import tempfile
 import threading
 import time
@@ -863,12 +862,30 @@ def _local_snapshot_dirs(model_name_or_path: str, cache_dir: str | None) -> list
     return [path for path in snapshots.iterdir() if path.is_dir()]
 
 
+def _release_page_cache(paths: Iterable[str | Path]) -> int:
+    """Advise the kernel to drop each file from the OS page cache with
+    `posix_fadvise(POSIX_FADV_DONTNEED)` and return the total size in bytes of
+    the files advised. A file that cannot be opened or advised is logged and
+    skipped. Callers check that `os.posix_fadvise` exists."""
+    released_bytes = 0
+    for path in paths:
+        try:
+            with open(path, "rb") as file:
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                released_bytes += os.fstat(file.fileno()).st_size
+        except OSError as exc:
+            logger.warning(
+                "Could not release checkpoint page cache for %s: %s", path, exc
+            )
+    return released_bytes
+
+
 def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
     cache_dir: str | None = None,
 ) -> None:
-    if sys.platform != "linux":
+    if not hasattr(os, "posix_fadvise"):
         return
     checkpoint_dirs: list[Path] = []
     if os.path.isdir(model_name_or_path):
@@ -894,7 +911,6 @@ def drop_checkpoint_cache(
         )
         return
     for checkpoint_dir in checkpoint_dirs:
-        dropped_bytes = 0
         paths = set(checkpoint_dir.glob("*.safetensors"))
         # The index may list shards in a subdirectory, like tensors/.
         try:
@@ -907,16 +923,7 @@ def drop_checkpoint_cache(
             )
             index_files = None
         paths.update(Path(f) for f in index_files or () if os.path.isfile(f))
-        for path in paths:
-            try:
-                with path.open("rb") as file:
-                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError as exc:
-                logger.warning(
-                    "Could not release checkpoint page cache for %s: %s", path, exc
-                )
-            else:
-                dropped_bytes += path.stat().st_size
+        dropped_bytes = _release_page_cache(paths)
         logger.info(
             "Released %.2f GiB of checkpoint page cache in %s",
             dropped_bytes / 1024**3,
@@ -996,37 +1003,23 @@ def release_checkpoint_page_cache() -> None:
     page cache, then forget the files.
 
     The worker calls this once all its models are loaded, since a speculative
-    drafter such as MTP reads the same files as the target model.
+    drafter such as MTP reads the same files as the target model, and again
+    after a weight reload from disk.
     `POSIX_FADV_DONTNEED` frees clean, unmapped pages immediately and leaves
     dirty or mapped pages alone, so calling it while another process is still
     reading one of the files is safe: that reader re-reads from disk. Files
-    that cannot be opened are skipped. No-op on platforms without
+    that cannot be opened are logged and skipped. No-op on platforms without
     `posix_fadvise`.
     """
     files = list(_checkpoint_files)
     _checkpoint_files.clear()
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    if fadvise is None or dontneed is None:
+    if not files or not hasattr(os, "posix_fadvise"):
         return
     start = time.perf_counter()
-    released = 0
-    for path in files:
-        try:
-            fd = os.open(path, os.O_RDONLY)
-        except OSError as e:
-            logger.debug("Skipping page cache release for %s: %s", path, e)
-            continue
-        try:
-            fadvise(fd, 0, 0, dontneed)
-            released += 1
-        except OSError as e:
-            logger.debug("posix_fadvise(DONTNEED) failed for %s: %s", path, e)
-        finally:
-            os.close(fd)
+    released_bytes = _release_page_cache(files)
     logger.info(
-        "Released %d of %d checkpoint files from the page cache in %.2f seconds",
-        released,
+        "Released %.2f GiB of checkpoint page cache from %d files in %.2f seconds",
+        released_bytes / 1024**3,
         len(files),
         time.perf_counter() - start,
     )
