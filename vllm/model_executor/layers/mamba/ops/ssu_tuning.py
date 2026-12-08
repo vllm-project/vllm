@@ -53,10 +53,6 @@ class SSUTuningCase:
     def effective_batch(self) -> int:
         return self.batch * self.nheads
 
-    @property
-    def cache_dtype_name(self) -> str:
-        return str(self.state_dtype).removeprefix("torch.")
-
 
 def block_size_m_choices(headdim: int) -> list[int]:
     """Return candidate BLOCK_SIZE_M values worth sweeping for headdim."""

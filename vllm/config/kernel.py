@@ -393,7 +393,7 @@ class KernelConfig:
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
 
-    enable_triton_autotune: bool = None  # type: ignore[assignment]
+    enable_triton_autotune: bool = None  # type: ignore[assignment, ty:invalid-assignment]
     """Tune Triton launch configs that have no table yet during kernel warmup,
     and use the tables tuned by earlier runs. When off, tuned tables are not
     read: kernels use the bundled tables, or your own in
