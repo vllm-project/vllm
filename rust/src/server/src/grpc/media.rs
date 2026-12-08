@@ -85,12 +85,7 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
         )
     };
     let data = crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?;
-    // The wire has no metadata-only flag. The encoder input is never kept on
-    // the CPU, so a payload of only `keep_on_cpu` fields, possibly none, has
-    // none. With a multimodal processor, the model's encoder-input key
-    // decides instead.
-    let is_metadata_only = data.values().all(|elem| elem.field.keep_on_cpu());
-    Ok(MmFeatureSpec {
+    let mut feature = MmFeatureSpec {
         modality,
         data: Some(data),
         identifier: feature.identifier,
@@ -100,8 +95,11 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             length,
             is_embed,
         },
-        is_metadata_only,
-    })
+        is_metadata_only: false,
+    };
+    // The wire has no metadata-only flag; the kwargs tell.
+    feature.is_metadata_only = !feature.has_encoder_input();
+    Ok(feature)
 }
 
 /// The `media_io_kwargs` options the Rust media loader applies; any other
@@ -416,7 +414,8 @@ mod tests {
         "#]].assert_debug_eq(&messages);
     }
 
-    /// A payload of only `keep_on_cpu` fields, or none, is metadata-only.
+    /// A payload of only `keep_on_cpu` fields, or none, is metadata-only;
+    /// precomputed embeddings are an encoder input.
     #[test]
     fn features_without_gpu_fields_decode_as_metadata_only() {
         let feature = |fields: &[(&str, bool)]| {
@@ -442,6 +441,10 @@ mod tests {
         assert!(!feature(&[
             ("image_grid_thw", true),
             ("pixel_values", false)
+        ]));
+        assert!(!feature(&[
+            ("image_embeds", false),
+            ("image_grid_thw", true)
         ]));
     }
 

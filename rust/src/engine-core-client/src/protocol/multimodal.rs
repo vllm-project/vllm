@@ -67,6 +67,9 @@ pub struct MmFeatureSpec {
 
     /// Whether `data` only supplies the layout, not inputs for the encoder, so
     /// the embedding must come from an EC or KV transfer.
+    ///
+    /// TODO: derive this from `data` instead of storing it. Every producer
+    /// sets it to `!has_encoder_input()`, or to `true` for a CPU subset.
     #[serde(default)]
     pub is_metadata_only: bool,
 }
@@ -147,6 +150,18 @@ pub enum MmKwargValue {
 }
 
 impl MmFeatureSpec {
+    /// Whether `data` carries an input for the encoder, judged from the kwargs
+    /// alone: a field not marked `keep_on_cpu`, such as `pixel_values` or
+    /// precomputed `image_embeds`. The `keep_on_cpu` fields, such as grid
+    /// sizes, only describe the item's layout. Like Python's
+    /// `has_encoder_input` in the EC connector utilities, whose placeholder
+    /// metadata fields are all `keep_on_cpu`.
+    pub fn has_encoder_input(&self) -> bool {
+        self.data.as_ref().is_some_and(|data| {
+            data.values().any(|elem| !elem.field.keep_on_cpu() && elem.data.is_some())
+        })
+    }
+
     /// Clone this feature keeping only the kwargs fields marked `keep_on_cpu`,
     /// possibly none. These are the fields the engine still reads when it
     /// takes the encoder output from an EC or KV transfer instead of running
@@ -450,6 +465,8 @@ mod tests {
         };
 
         let subset = feature.cpu_subset();
+        assert!(feature.has_encoder_input());
+        assert!(!subset.has_encoder_input());
         assert_eq!(
             subset,
             MmFeatureSpec {

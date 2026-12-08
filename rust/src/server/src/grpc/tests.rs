@@ -1657,6 +1657,75 @@ async fn generate_accepts_features_without_encoder_input_only_on_ec_or_kv_consum
     }
 }
 
+/// Precomputed embeddings, such as Qwen-VL's `image_embeds` with the grid and
+/// no `pixel_values`, are an encoder input: any engine accepts them, and they
+/// are not metadata-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_features_with_precomputed_embeddings_on_any_engine() {
+    let kwargs = BTreeMap::from([
+        (
+            "image_embeds".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Tensor(
+                    WireTensor::from_f32(vec![1, 4], vec![0.0; 4]).unwrap(),
+                )),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+            },
+        ),
+        (
+            "image_grid_thw".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Tensor(
+                    WireTensor::from_u32(vec![3], vec![1, 2, 2]).unwrap(),
+                )),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+            },
+        ),
+    ]);
+    let mut request = preprocessed_grpc_request(vec![preprocessed_grpc_media(
+        pb::Modality::Image,
+        "image-a",
+        1,
+        2,
+    )]);
+    let Some(pb::media_item::Source::Features(feature)) = &mut request.media[0].source else {
+        unreachable!("preprocessed media");
+    };
+    feature.kwargs = Some(rmp_serde::to_vec_named(&kwargs).expect("encode kwargs"));
+
+    for allow_missing_mm_embeddings in [false, true] {
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = allow_missing_mm_embeddings;
+        let expected_kwargs = kwargs.clone();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-precomputed-embeddings",
+                ready,
+                default_stream_output_specs(),
+                multimodal_backend(),
+                move |request| {
+                    let features = request.mm_features.as_ref().expect("multimodal features");
+                    assert_eq!(features[0].data.as_ref(), Some(&expected_kwargs));
+                    assert!(!features[0].is_metadata_only);
+                },
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+
+        client.generate(request.clone()).await.expect("generate");
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unary_generate_rejects_preprocessed_features_for_text_only_model() {

@@ -518,9 +518,8 @@ impl ChatLlm {
     /// Raw content is preprocessed; inline features are checked against model
     /// capabilities, modality limits, and the final prompt positions. With
     /// both, raw content expands only the tokens after the last feature range.
-    /// Inline features without the model's encoder input are marked
-    /// metadata-only and need an engine that allows missing multimodal
-    /// embeddings.
+    /// Inline features without an encoder input are marked metadata-only and
+    /// need an engine that allows missing multimodal embeddings.
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
@@ -544,21 +543,12 @@ impl ChatLlm {
         self.processor.prepare_media(media, token_ids).await
     }
 
-    /// Mark inline features without the model's encoder input as
-    /// metadata-only, which the wire does not carry, and reject them unless
-    /// the engine allows missing multimodal embeddings, as an EC or KV
-    /// consumer does.
-    ///
-    /// Features prepared here from raw media are not checked: with the SHM
-    /// processor cache, their data is a cache address instead of the encoder
-    /// input.
+    /// Mark inline features without an encoder input as metadata-only, and
+    /// reject them unless the engine allows missing multimodal embeddings, as
+    /// an EC or KV consumer does.
     fn check_encoder_inputs(&self, features: &mut [MmFeatureSpec]) -> Result<()> {
-        // Without a processor, preparing the features reports the error.
-        let Some(info) = self.processor.backend.multimodal_model_info() else {
-            return Ok(());
-        };
         for feature in features.iter_mut() {
-            feature.is_metadata_only = info.lacks_encoder_input(feature);
+            feature.is_metadata_only = !feature.has_encoder_input();
         }
         if self.text.llm().info().allow_missing_mm_embeddings {
             return Ok(());
