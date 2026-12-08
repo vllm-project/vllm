@@ -161,14 +161,27 @@ def build(unit, now, lane=""):
     kept = latest(unit)
     blocks, source = [], None
     for pid, text in kept:
-        group = pid.split(".")[0]
+        group = pid.split(".")[0] if pid[0] in "CR" else pid[0]
         if group != source:
-            row = unit["comments"][int(group[1:]) - 1]
-            blocks.append("--- %s -- %s :" % (row.get("author"), row.get("created_at")))
+            if group[0] == "C":
+                row = unit["comments"][int(group[1:]) - 1]
+                blocks.append("--- %s -- %s :" % (row.get("author"), row.get("created_at")))
+            elif group[0] == "R":
+                row = (unit.get("reviews") or [])[int(group[1:]) - 1]
+                blocks.append("--- revue %s (%s) -- %s :" % (row.get("author"), row.get("state"), row.get("submitted_at")))
+            else:
+                blocks.append("TITRE :" if group == "T" else "CORPS :")
             source = group
         blocks.append("[%s] %s" % (pid, text))
     user = "\n\n".join(["\n".join(head), "FIN DU FIL, du plus ancien au plus récent :", "\n".join(blocks)])
     return system, user, [pid for pid, _ in kept]
+
+
+# 2026-12-08 00:3xZ: the experiment copy of build_prompt was stale -- it assumed every kept passage belongs to a
+# comment (`group = pid.split(".")[0]` then `int(group[1:])`), while latest() also keeps the title (T) and the body
+# (B). On any artifact whose kept set holds a T/B passage it raised `ValueError: invalid literal for int() with
+# base 10: ''` before the call: 4 of the 24 C3 units (#237 #429 #463 #547) in every pass. s1_stagnation.py:376
+# already carried the guard; the branch below is that guard, and no prompt line moves.
 
 
 def decide(state, unit, now, allow):
