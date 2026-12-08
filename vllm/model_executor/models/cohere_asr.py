@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, ClassVar
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn.functional as F
@@ -18,19 +19,28 @@ from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict, PromptType, TokensPrompt
 from vllm.logger import init_logger
-from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.activation import SiluAndMul, get_act_fn
 from vllm.model_executor.layers.attention import (
     Attention,
     CrossAttention,
 )
+from vllm.model_executor.layers.attention.mm_encoder_attention import (
+    MMEncoderAttention,
+)
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -63,10 +73,11 @@ from vllm.transformers_utils.processors.cohere_asr import (
     CohereASRProcessor,
 )
 from vllm.utils.collection_utils import is_list_of
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionType,
 )
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -94,6 +105,30 @@ ISO639_1_SUPPORTED_LANGS = {
     "ja": "Japanese",
     "vi": "Vietnamese",
     "zh": "Chinese",
+}
+
+_ASR_ARCH_VERSIONS = (1, 2)
+
+
+def get_asr_arch_version(hf_config: PreTrainedConfig) -> int:
+    """`asr_arch_version` of a CohereASR checkpoint; checkpoints without it
+    are version 1."""
+    version = getattr(hf_config, "asr_arch_version", 1)
+    if version not in _ASR_ARCH_VERSIONS:
+        raise ValueError(
+            f"Unsupported CohereASR asr_arch_version={version!r}; "
+            f"expected one of {_ASR_ARCH_VERSIONS}."
+        )
+    return version
+
+
+def _qk_norm_eps(enabled: bool, epsilon: float) -> float | None:
+    return epsilon if enabled else None
+
+
+_SUBSAMPLING_ACTIVATIONS: dict[str, Callable[[], nn.Module]] = {
+    "silu": nn.SiLU,
+    "relu": lambda: nn.ReLU(True),
 }
 
 
@@ -432,6 +467,8 @@ class TransformerEmbedding(nn.Module):
 
 @support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": -1})
 class CohereASRDecoder(nn.Module):
+    bridge_bias: ClassVar[bool] = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -456,7 +493,11 @@ class CohereASRDecoder(nn.Module):
             ),
             prefix=f"{prefix}.layers",
         )
-        self.final_layer_norm = nn.LayerNorm(self.hidden_size)
+        self.final_layer_norm = (
+            nn.LayerNorm(self.hidden_size)
+            if config.transf_decoder.get("pre_ln_final_layer_norm", True)
+            else nn.Identity()
+        )
 
     def forward(
         self,
@@ -478,6 +519,348 @@ class CohereASRDecoder(nn.Module):
         self, input_ids: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         return self.embedding(input_ids, positions)
+
+
+def _per_head_rms_norm(x: torch.Tensor, norm: RMSNorm, head_dim: int) -> torch.Tensor:
+    x_by_head = x.view(*x.shape[:-1], x.shape[-1] // head_dim, head_dim)
+    return norm(x_by_head).view(x.shape)
+
+
+class CohereASRRotarySelfAttention(nn.Module):
+    """Causal GQA self-attention with per-head QK RMSNorm before NeoX RoPE."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        rope_theta: float,
+        max_position: int,
+        qk_norm_epsilon: float | None,
+        bias: bool,
+        cache_config: CacheConfig | None,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        tp_size = get_tensor_model_parallel_world_size()
+        if num_heads % tp_size != 0:
+            raise ValueError(f"num_heads={num_heads} must divide by TP={tp_size}.")
+        if num_kv_heads >= tp_size:
+            assert num_kv_heads % tp_size == 0
+        else:
+            assert tp_size % num_kv_heads == 0
+        self.head_dim = head_dim
+        self.num_heads = num_heads // tp_size
+        self.num_kv_heads = max(1, num_kv_heads // tp_size)
+        self.q_size = self.num_heads * head_dim
+        self.kv_size = self.num_kv_heads * head_dim
+
+        self.qkv_proj = QKVParallelLinear(
+            hidden_size=hidden_size,
+            head_size=head_dim,
+            total_num_heads=num_heads,
+            total_num_kv_heads=num_kv_heads,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.qkv_proj",
+        )
+        self.o_proj = RowParallelLinear(
+            input_size=num_heads * head_dim,
+            output_size=hidden_size,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.o_proj",
+        )
+        self.q_norm: RMSNorm | None = None
+        self.k_norm: RMSNorm | None = None
+        if qk_norm_epsilon is not None:
+            self.q_norm = RMSNorm(head_dim, eps=qk_norm_epsilon)
+            self.k_norm = RMSNorm(head_dim, eps=qk_norm_epsilon)
+        self.rotary_emb = get_rope(
+            head_dim,
+            max_position=max_position,
+            is_neox_style=True,
+            rope_parameters={"rope_type": "default", "rope_theta": rope_theta},
+        )
+        self.attn = Attention(
+            self.num_heads,
+            head_dim,
+            head_dim**-0.5,
+            num_kv_heads=self.num_kv_heads,
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn",
+            attn_type=AttentionType.DECODER,
+        )
+
+    def forward(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.q_norm is not None and self.k_norm is not None:
+            q = _per_head_rms_norm(q, self.q_norm, self.head_dim)
+            k = _per_head_rms_norm(k, self.k_norm, self.head_dim)
+        q, k = self.rotary_emb(positions, q, k)
+        attn_output = self.attn(q, k, v)
+        output, _ = self.o_proj(attn_output)
+        return output
+
+
+class CohereASRQKNormCrossAttention(nn.Module):
+    """Cross-attention with per-head QK RMSNorm and no positional encoding."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        encoder_hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        qk_norm_epsilon: float | None,
+        bias: bool,
+        cache_config: CacheConfig | None,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        tp_size = get_tensor_model_parallel_world_size()
+        if num_heads % tp_size != 0 or num_kv_heads % tp_size != 0:
+            raise ValueError(
+                f"Cross-attention heads ({num_heads}, {num_kv_heads}) must "
+                f"divide by TP={tp_size}."
+            )
+        self.head_dim = head_dim
+        self.num_heads = num_heads // tp_size
+        self.num_kv_heads = num_kv_heads // tp_size
+        self.kv_size = self.num_kv_heads * head_dim
+
+        self.q_proj = ColumnParallelLinear(
+            input_size=hidden_size,
+            output_size=num_heads * head_dim,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.q_proj",
+        )
+        self.kv_proj = QKVParallelLinear(
+            hidden_size=encoder_hidden_size,
+            head_size=head_dim,
+            total_num_heads=0,
+            total_num_kv_heads=num_kv_heads,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.kv_proj",
+        )
+        self.o_proj = RowParallelLinear(
+            input_size=num_heads * head_dim,
+            output_size=hidden_size,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.o_proj",
+        )
+        self.q_norm: RMSNorm | None = None
+        self.k_norm: RMSNorm | None = None
+        if qk_norm_epsilon is not None:
+            self.q_norm = RMSNorm(head_dim, eps=qk_norm_epsilon)
+            self.k_norm = RMSNorm(head_dim, eps=qk_norm_epsilon)
+        self.attn = CrossAttention(
+            self.num_heads,
+            head_dim,
+            head_dim**-0.5,
+            num_kv_heads=self.num_kv_heads,
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn",
+            attn_type=AttentionType.ENCODER_DECODER,
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None,
+    ) -> torch.Tensor:
+        q, _ = self.q_proj(hidden_states)
+        if self.q_norm is not None:
+            q = _per_head_rms_norm(q, self.q_norm, self.head_dim)
+
+        # Encoder hidden states are only passed on the prefill step; afterwards
+        # the cross-attention keys and values come from the KV cache.
+        if encoder_hidden_states is not None:
+            kv, _ = self.kv_proj(encoder_hidden_states)
+            k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+            if self.k_norm is not None:
+                k = _per_head_rms_norm(k, self.k_norm, self.head_dim)
+        else:
+            k = v = None
+
+        attn_output = self.attn(q, k, v)
+        output, _ = self.o_proj(attn_output)
+        return output
+
+
+class CohereASRSwiGLUMLP(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        ffn_hidden_size: int,
+        bias: bool,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            input_size=hidden_size,
+            output_sizes=[ffn_hidden_size] * 2,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.gate_up_proj",
+        )
+        self.down_proj = RowParallelLinear(
+            input_size=ffn_hidden_size,
+            output_size=hidden_size,
+            bias=bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.down_proj",
+        )
+        self.act_fn = SiluAndMul()
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        gate_up, _ = self.gate_up_proj(hidden_states)
+        hidden_states, _ = self.down_proj(self.act_fn(gate_up))
+        return hidden_states
+
+
+class CohereASRRotaryDecoderLayer(nn.Module):
+    """Pre-RMSNorm self-attention, cross-attention and SwiGLU block."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        cfg = vllm_config.model_config.hf_config.transf_decoder["config_dict"]
+        cache_config = vllm_config.cache_config
+        quant_config = vllm_config.quant_config
+        hidden_size = cfg["hidden_size"]
+        norm_eps = cfg["norm_epsilon"]
+
+        self.self_norm = RMSNorm(hidden_size, eps=norm_eps)
+        self.self_attention = CohereASRRotarySelfAttention(
+            hidden_size=hidden_size,
+            num_heads=cfg["self_query_heads"],
+            num_kv_heads=cfg["self_kv_heads"],
+            head_dim=cfg["self_head_dim"],
+            rope_theta=cfg["self_rope_theta"],
+            max_position=cfg["max_sequence_length"],
+            qk_norm_epsilon=_qk_norm_eps(
+                cfg["self_qk_norm_enabled"], cfg["self_qk_norm_epsilon"]
+            ),
+            bias=cfg["self_attention_bias"],
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attention",
+        )
+        self.cross_norm = RMSNorm(hidden_size, eps=norm_eps)
+        self.cross_attention = CohereASRQKNormCrossAttention(
+            hidden_size=hidden_size,
+            # The encoder output is bridged to the decoder width before
+            # cross-attention (CohereASRModel.encoder_decoder_proj).
+            encoder_hidden_size=hidden_size,
+            num_heads=cfg["cross_query_heads"],
+            num_kv_heads=cfg["cross_kv_heads"],
+            head_dim=cfg["cross_head_dim"],
+            qk_norm_epsilon=_qk_norm_eps(
+                cfg["cross_qk_norm_enabled"], cfg["cross_qk_norm_epsilon"]
+            ),
+            bias=cfg["cross_attention_bias"],
+            cache_config=cache_config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.cross_attention",
+        )
+        self.ffn_norm = RMSNorm(hidden_size, eps=norm_eps)
+        self.ffn = CohereASRSwiGLUMLP(
+            hidden_size=hidden_size,
+            ffn_hidden_size=cfg["ffn_hidden_size"],
+            bias=cfg["ffn_bias"],
+            quant_config=quant_config,
+            prefix=f"{prefix}.ffn",
+        )
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None,
+    ) -> torch.Tensor:
+        hidden_states = hidden_states + self.self_attention(
+            positions, self.self_norm(hidden_states)
+        )
+        hidden_states = hidden_states + self.cross_attention(
+            self.cross_norm(hidden_states), encoder_hidden_states
+        )
+        return hidden_states + self.ffn(self.ffn_norm(hidden_states))
+
+
+class CohereASRTokenEmbedding(nn.Module):
+    """Token-only embedding (no positional table); scale 1.0."""
+
+    def __init__(self, vocab_size: int, hidden_size: int) -> None:
+        super().__init__()
+        self.token_embedding = VocabParallelEmbedding(vocab_size, hidden_size)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.token_embedding(input_ids)
+
+
+@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": -1})
+class CohereASRRotaryDecoder(nn.Module):
+    """Version-2 AED decoder: token-only embedding, rotary GQA self-attention,
+    QK-norm cross-attention, SwiGLU, and a final RMSNorm."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        transf_decoder = vllm_config.model_config.hf_config.transf_decoder
+        cfg = transf_decoder["config_dict"]
+        self.hidden_size = cfg["hidden_size"]
+        self.vocab_size = vllm_config.model_config.get_vocab_size()
+        self.bridge_bias = cfg["bridge_bias"]
+        self.tie_word_embeddings = cfg["tie_embeddings"]
+        self.output_bias = cfg["output_bias"]
+
+        self.embedding = CohereASRTokenEmbedding(self.vocab_size, self.hidden_size)
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            cfg["num_layers"],
+            lambda prefix: CohereASRRotaryDecoderLayer(
+                vllm_config=vllm_config, prefix=prefix
+            ),
+            prefix=f"{prefix}.layers",
+        )
+        self.final_norm = (
+            RMSNorm(self.hidden_size, eps=cfg["norm_epsilon"])
+            if transf_decoder["pre_ln_final_layer_norm"]
+            else nn.Identity()
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None,
+    ) -> torch.Tensor:
+        hidden_states = self.get_input_embeddings(input_ids, positions)
+        for decoder_layer in self.layers:
+            hidden_states = decoder_layer(
+                positions,
+                hidden_states,
+                encoder_hidden_states=encoder_hidden_states,
+            )
+        return self.final_norm(hidden_states)
+
+    def get_input_embeddings(
+        self, input_ids: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        return self.embedding(input_ids)
 
 
 # ----- Decoder END -----
@@ -517,6 +900,21 @@ class MaskedConvSequential(nn.Sequential):
         # Final masking
         x = self.apply_channel_mask(x, mask)
         return x, current_lengths.long()
+
+    def output_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
+        """The lengths `forward` returns, computed the same way without the
+        input; used on host-side lengths."""
+        current_lengths = lengths.clone().float()
+        for layer in self:
+            if hasattr(layer, "stride") and layer.stride != (1, 1):
+                if hasattr(layer, "_left_padding"):
+                    padding = (layer._left_padding, layer._right_padding)
+                else:
+                    padding = layer.padding
+                current_lengths = self.calculate_conv_output_size(
+                    current_lengths, layer.kernel_size[0], layer.stride[0], padding
+                )
+        return current_lengths.long()
 
     def _create_mask(self, tensor: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         """Create broadcastable mask from per-sample lengths.
@@ -689,6 +1087,9 @@ class ConvSubsampling(nn.Module):
             x = x.transpose(1, 2)
 
         return x, lengths
+
+    def output_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
+        return self.conv.output_lengths(lengths)
 
 
 class PositionalEncoding(torch.nn.Module):
@@ -978,6 +1379,20 @@ class ConformerConvolution(nn.Module):
         x = self.pointwise_conv2(x)
         x = x.transpose(1, 2)
         return x
+
+    def forward_packed(self, x: torch.Tensor, frames: "PackedFrames") -> torch.Tensor:
+        """`x`: (n_valid, d_model) packed frames. Only the depthwise conv runs
+        on the padded layout, with zeros at the padding."""
+        x = F.linear(
+            x, self.pointwise_conv1.weight.squeeze(-1), self.pointwise_conv1.bias
+        )
+        x = nn.functional.glu(x, dim=-1)
+        x = self.depthwise_conv(frames.unpack(x).transpose(1, 2))
+        x = frames.pack(x.transpose(1, 2))
+        x = self.activation(self.batch_norm(x))
+        return F.linear(
+            x, self.pointwise_conv2.weight.squeeze(-1), self.pointwise_conv2.bias
+        )
 
 
 class CohereASRMultiHeadAttention(nn.Module):
@@ -1355,6 +1770,238 @@ class ConformerLayer(torch.nn.Module):
         return x
 
 
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+class SwiGLUFeedForward(nn.Module):
+    """`down(SiLU(gate(x)) * up(x))` feed-forward block."""
+
+    def __init__(self, d_model: int, hidden_size: int, use_bias: bool) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(d_model, hidden_size, bias=use_bias)
+        self.up_proj = nn.Linear(d_model, hidden_size, bias=use_bias)
+        self.down_proj = nn.Linear(hidden_size, d_model, bias=use_bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+def _valid_frame_index(
+    lengths: torch.Tensor, starts: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """Host-side flat index of the valid frames of `rows`, in row order;
+    row `r` starts at `starts[r]`."""
+    row_lengths = lengths[rows].long().numpy()
+    row_offsets = np.cumsum(row_lengths) - row_lengths
+    # numpy, not torch: torch.repeat_interleave on CPU wakes every OpenMP
+    # thread, and they spin after each call.
+    index = np.arange(row_lengths.sum()) + np.repeat(
+        starts[rows].long().numpy() - row_offsets, row_lengths
+    )
+    return torch.from_numpy(index)
+
+
+class PackedFrames:
+    """The valid frames of a right-padded `(batch, time, ...)` batch, packed
+    as `(n_valid, ...)` in utterance order.
+
+    The version-2 layers run on the packed frames, so padding costs no compute;
+    only the depthwise convolution unpacks, with zeros at the padding.
+    `lengths` are on the host, so building the index does not wait for the
+    device.
+    """
+
+    def __init__(
+        self, lengths: torch.Tensor, max_length: int, device: torch.device
+    ) -> None:
+        self.lengths = lengths
+        self.batch = lengths.numel()
+        self.time = max_length
+        index = _valid_frame_index(
+            lengths, torch.arange(self.batch) * max_length, torch.arange(self.batch)
+        )
+        self.index = async_tensor_h2d(index, device=device)
+        self.positions = self.index % max_length
+        self.cu_seqlens = async_tensor_h2d(
+            F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)), device=device
+        )
+        self.max_seqlen = lengths.max().to(torch.int32)
+
+    def pack(self, x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(self.batch * self.time, *x.shape[2:]).index_select(
+            0, self.index
+        )
+
+    def unpack(self, x: torch.Tensor) -> torch.Tensor:
+        out = x.new_zeros(self.batch * self.time, *x.shape[1:])
+        out.index_copy_(0, self.index, x)
+        return out.view(self.batch, self.time, *x.shape[1:])
+
+
+_ROPE_MHA_BACKENDS = (
+    AttentionBackendEnum.FLASH_ATTN,
+    AttentionBackendEnum.ROCM_AITER_FA,
+    AttentionBackendEnum.TRITON_ATTN,
+    AttentionBackendEnum.TORCH_SDPA,
+)
+
+
+class RoPEMultiHeadAttention(nn.Module):
+    """Full bidirectional encoder self-attention with split-half RoPE.
+
+    Q/K are RMS-normalized per head before the rotation. Positions start at 0
+    on the first post-subsampling frame. Attention runs varlen over the packed
+    valid frames (see `PackedFrames`) with the `MMEncoderAttention` backend.
+    """
+
+    def __init__(
+        self,
+        n_head: int,
+        n_feat: int,
+        rope_theta: float,
+        qkv_bias: bool,
+        output_bias: bool,
+        qk_norm_epsilon: float | None,
+    ) -> None:
+        super().__init__()
+        if n_feat % n_head != 0:
+            raise ValueError(f"n_feat={n_feat} must be divisible by n_head={n_head}.")
+        self.h = n_head
+        self.d_k = n_feat // n_head
+        if self.d_k % 2 != 0:
+            raise ValueError(f"RoPE requires an even head dim, got {self.d_k}.")
+        self.linear_q = nn.Linear(n_feat, n_feat, bias=qkv_bias)
+        self.linear_k = nn.Linear(n_feat, n_feat, bias=qkv_bias)
+        self.linear_v = nn.Linear(n_feat, n_feat, bias=qkv_bias)
+        self.linear_out = nn.Linear(n_feat, n_feat, bias=output_bias)
+        self.q_norm: nn.RMSNorm | None = None
+        self.k_norm: nn.RMSNorm | None = None
+        if qk_norm_epsilon is not None:
+            self.q_norm = nn.RMSNorm(self.d_k, eps=qk_norm_epsilon)
+            self.k_norm = nn.RMSNorm(self.d_k, eps=qk_norm_epsilon)
+        self.rope_theta = float(rope_theta)
+        self.attn = MMEncoderAttention(
+            num_heads=self.h, head_size=self.d_k, scale=self.d_k**-0.5
+        )
+        if self.attn.attn_backend not in _ROPE_MHA_BACKENDS:
+            raise ValueError(
+                f"CohereASR encoder attention does not support the "
+                f"{self.attn.attn_backend} multimodal encoder backend; use one "
+                f"of {[b.name for b in _ROPE_MHA_BACKENDS]}."
+            )
+
+    def _cos_sin(
+        self, length: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Frequencies and the trigonometry are evaluated in fp32, then cast to
+        # the activation dtype.
+        inv_freq = 1.0 / (
+            self.rope_theta
+            ** (
+                torch.arange(0, self.d_k, 2, device=device, dtype=torch.float32)
+                / self.d_k
+            )
+        )
+        positions = torch.arange(length, device=device, dtype=torch.float32)
+        freqs = torch.outer(positions, inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(dtype), emb.sin().to(dtype)
+
+    def forward(self, x: torch.Tensor, frames: PackedFrames) -> torch.Tensor:
+        """`x`: (n_valid, n_feat) packed frames."""
+        n_valid = x.shape[0]
+        shape = (1, n_valid, self.h, self.d_k)
+        q = self.linear_q(x).view(shape)
+        k = self.linear_k(x).view(shape)
+        v = self.linear_v(x).view(shape)
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        cos, sin = self._cos_sin(frames.time, x.device, q.dtype)
+        cos = cos[frames.positions].unsqueeze(1)
+        sin = sin[frames.positions].unsqueeze(1)
+        q = q * cos + _rotate_half(q) * sin
+        k = k * cos + _rotate_half(k) * sin
+
+        out = self.attn(
+            q, k, v, cu_seqlens=frames.cu_seqlens, max_seqlen=frames.max_seqlen
+        )
+        return self.linear_out(out.reshape(n_valid, self.h * self.d_k))
+
+
+class MacaronConformerLayer(nn.Module):
+    """Offline Macaron Conformer layer of the version-2 encoder.
+
+    RMSNorm pre-norms, two half-scaled SwiGLU branches, RoPE self-attention and
+    the standard Conformer convolution module. There is no per-layer output
+    norm, so the layer output is the raw residual stream.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        config_dict: Mapping[str, Any],
+        conv_context_size: list[int],
+    ) -> None:
+        super().__init__()
+        ffn_cfg = config_dict["ffn"]
+        attn_cfg = config_dict["attention"]
+        conv_cfg = config_dict["convolution"]
+        qk_norm_cfg = config_dict["qk_norm"]
+        norm_eps = config_dict["norm"]["epsilon"]
+
+        self.fc_factor = ffn_cfg["residual_scale"]
+
+        self.norm_feed_forward1 = nn.RMSNorm(d_model, eps=norm_eps)
+        self.feed_forward1 = SwiGLUFeedForward(
+            d_model, ffn_cfg["hidden_size"], use_bias=ffn_cfg["bias"]
+        )
+
+        self.norm_self_att = nn.RMSNorm(d_model, eps=norm_eps)
+        self.self_attn = RoPEMultiHeadAttention(
+            n_head=n_heads,
+            n_feat=d_model,
+            rope_theta=attn_cfg["rope_theta"],
+            qkv_bias=attn_cfg["qkv_bias"],
+            output_bias=attn_cfg["output_bias"],
+            qk_norm_epsilon=_qk_norm_eps(
+                qk_norm_cfg["enabled"], qk_norm_cfg["epsilon"]
+            ),
+        )
+
+        self.norm_conv = nn.RMSNorm(d_model, eps=norm_eps)
+        self.conv = ConformerConvolution(
+            d_model=d_model,
+            kernel_size=conv_cfg["kernel_size"],
+            norm_type=conv_cfg["norm_type"],
+            conv_context_size=conv_context_size,
+            use_bias=conv_cfg["bias"],
+        )
+
+        self.norm_feed_forward2 = nn.RMSNorm(d_model, eps=norm_eps)
+        self.feed_forward2 = SwiGLUFeedForward(
+            d_model, ffn_cfg["hidden_size"], use_bias=ffn_cfg["bias"]
+        )
+
+    def forward(self, x: torch.Tensor, frames: PackedFrames) -> torch.Tensor:
+        """`x`: (n_valid, d_model) packed frames."""
+        residual = x
+        x = self.feed_forward1(self.norm_feed_forward1(x))
+        residual = residual + x * self.fc_factor
+
+        x = self.self_attn(self.norm_self_att(residual), frames)
+        residual = residual + x
+
+        x = self.conv.forward_packed(self.norm_conv(residual), frames)
+        residual = residual + x
+
+        x = self.feed_forward2(self.norm_feed_forward2(residual))
+        return residual + x * self.fc_factor
+
+
 class ConformerEncoder(nn.Module):
     """The encoder for ASR model of Conformer.
     Based on this paper:
@@ -1367,33 +2014,49 @@ class ConformerEncoder(nn.Module):
         super().__init__()
 
         self.hf_config = vllm_config.model_config.hf_config
+        encoder_cfg = self.hf_config.encoder
+        self.arch_version = get_asr_arch_version(self.hf_config)
 
-        feat_in = self.hf_config.encoder["feat_in"]
-        n_layers = self.hf_config.encoder["n_layers"]
-        d_model = self.hf_config.encoder["d_model"]
-        feat_out = self.hf_config.encoder["feat_out"]
-        causal_downsampling = self.hf_config.encoder["causal_downsampling"]
-        subsampling = self.hf_config.encoder["subsampling"]
-        subsampling_factor = self.hf_config.encoder["subsampling_factor"]
-        subsampling_conv_chunking_factor = self.hf_config.encoder.get(
+        feat_in = encoder_cfg["feat_in"]
+        n_layers = encoder_cfg["n_layers"]
+        d_model = encoder_cfg["d_model"]
+        feat_out = encoder_cfg["feat_out"]
+        causal_downsampling = encoder_cfg["causal_downsampling"]
+        subsampling = encoder_cfg["subsampling"]
+        subsampling_factor = encoder_cfg["subsampling_factor"]
+        subsampling_conv_chunking_factor = encoder_cfg.get(
             "subsampling_conv_chunking_factor", 1
         )
-        subsampling_conv_channels = self.hf_config.encoder["subsampling_conv_channels"]
-        ff_expansion_factor = self.hf_config.encoder["ff_expansion_factor"]
-        self_attention_model = self.hf_config.encoder["self_attention_model"]
-        n_heads = self.hf_config.encoder["n_heads"]
-        att_context_size = self.hf_config.encoder["att_context_size"]
-        att_context_probs = self.hf_config.encoder.get("att_context_probs", None)
-        att_context_style = self.hf_config.encoder.get("att_context_style", "regular")
-        xscaling = self.hf_config.encoder["xscaling"]
-        untie_biases = self.hf_config.encoder["untie_biases"]
-        pos_emb_max_len = self.hf_config.encoder["pos_emb_max_len"]
-        conv_kernel_size = self.hf_config.encoder["conv_kernel_size"]
-        conv_norm_type = self.hf_config.encoder["conv_norm_type"]
-        conv_context_size = self.hf_config.encoder["conv_context_size"]
-        use_bias = self.hf_config.encoder.get("use_bias", True)
+        subsampling_conv_channels = encoder_cfg["subsampling_conv_channels"]
+        self_attention_model = encoder_cfg["self_attention_model"]
+        n_heads = encoder_cfg["n_heads"]
+        att_context_size = encoder_cfg["att_context_size"]
+        att_context_probs = encoder_cfg.get("att_context_probs", None)
+        att_context_style = encoder_cfg.get("att_context_style", "regular")
+        xscaling = encoder_cfg["xscaling"]
+        pos_emb_max_len = encoder_cfg["pos_emb_max_len"]
+        if self.arch_version == 2:
+            # Settings added after version 1, grouped by component.
+            config_dict = encoder_cfg["config_dict"]
+            conv_kernel_size = config_dict["convolution"]["kernel_size"]
+            conv_context_size = list(config_dict["convolution"]["context_size"])
+            subsampling_activation = config_dict["subsampling"]["activation"]
+            if self_attention_model != "rope":
+                raise ValueError(
+                    "The version-2 encoder requires "
+                    "encoder.self_attention_model='rope'; got "
+                    f"{self_attention_model!r}."
+                )
+        else:
+            ff_expansion_factor = encoder_cfg["ff_expansion_factor"]
+            untie_biases = encoder_cfg["untie_biases"]
+            conv_kernel_size = encoder_cfg["conv_kernel_size"]
+            conv_norm_type = encoder_cfg["conv_norm_type"]
+            conv_context_size = encoder_cfg["conv_context_size"]
+            use_bias = encoder_cfg.get("use_bias", True)
+            d_ff = d_model * ff_expansion_factor
+            subsampling_activation = "relu"
 
-        d_ff = d_model * ff_expansion_factor
         self.d_model = d_model
         self._feat_in = feat_in
         self.att_context_style = att_context_style
@@ -1433,12 +2096,79 @@ class ConformerEncoder(nn.Module):
             feat_out=d_model,
             conv_channels=subsampling_conv_channels,
             subsampling_conv_chunking_factor=subsampling_conv_chunking_factor,
-            activation=nn.ReLU(True),
+            activation=_SUBSAMPLING_ACTIVATIONS[subsampling_activation](),
             is_causal=causal_downsampling,
         )
 
         self._feat_out = d_model
+        self.pos_emb_max_len = pos_emb_max_len
 
+        if self.arch_version == 2:
+            # RoPE is applied inside attention, so there is no positional
+            # encoding module; one RMSNorm follows the last layer.
+            self.pos_enc: RelPositionalEncoding | None = None
+            self.layers = nn.ModuleList(
+                MacaronConformerLayer(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    config_dict=config_dict,
+                    conv_context_size=self.conv_context_size,
+                )
+                for _ in range(n_layers)
+            )
+            self.final_norm: nn.Module | None = nn.RMSNorm(
+                d_model, eps=config_dict["norm"]["epsilon"]
+            )
+        else:
+            self._init_v1_layers(
+                d_model=d_model,
+                d_ff=d_ff,
+                n_layers=n_layers,
+                n_heads=n_heads,
+                self_attention_model=self_attention_model,
+                untie_biases=untie_biases,
+                conv_kernel_size=conv_kernel_size,
+                conv_norm_type=conv_norm_type,
+                use_bias=use_bias,
+            )
+            self.final_norm = None
+
+        if feat_out > 0 and feat_out != self._feat_out:
+            self.out_proj = nn.Linear(self._feat_out, feat_out)
+            self._feat_out = feat_out
+        else:
+            self.out_proj = None
+            self._feat_out = d_model
+        self.set_max_audio_length(self.pos_emb_max_len)
+        # Most padded post-subsampling frames (clips x longest clip) one
+        # subsampling pass may hold; see _pre_encode_bounded. The scheduler
+        # budgets real frames only, so without this a batch of short clips
+        # padded to one long clip can need several times the memory profiled.
+        # The memory profile runs as many of the longest clips as the encoder
+        # budget holds, which is this cap.
+        preprocessor = self.hf_config.preprocessor
+        hop_length = int(preprocessor["window_stride"] * preprocessor["sample_rate"])
+        max_clip_frames = math.ceil(
+            int(self.hf_config.max_audio_clip_s * preprocessor["sample_rate"])
+            // hop_length
+            / subsampling_factor
+        )
+        budget = vllm_config.scheduler_config.max_num_encoder_input_tokens
+        self.encoder_frame_cap = max(1, budget // max_clip_frames) * max_clip_frames
+
+    def _init_v1_layers(
+        self,
+        *,
+        d_model: int,
+        d_ff: int,
+        n_layers: int,
+        n_heads: int,
+        self_attention_model: str,
+        untie_biases: bool,
+        conv_kernel_size: int,
+        conv_norm_type: str,
+        use_bias: bool,
+    ) -> None:
         # Biases for relative positional encoding
         if not untie_biases and self_attention_model == "rel_pos":
             d_head = d_model // n_heads
@@ -1457,7 +2187,6 @@ class ConformerEncoder(nn.Module):
             pos_bias_v = None
 
         # Positional encodings
-        self.pos_emb_max_len = pos_emb_max_len
         assert self_attention_model == "rel_pos"
         self.pos_enc = RelPositionalEncoding(
             d_model=d_model,
@@ -1481,14 +2210,6 @@ class ConformerEncoder(nn.Module):
             )
             self.layers.append(layer)
 
-        if feat_out > 0 and feat_out != self._feat_out:
-            self.out_proj = nn.Linear(self._feat_out, feat_out)
-            self._feat_out = feat_out
-        else:
-            self.out_proj = None
-            self._feat_out = d_model
-        self.set_max_audio_length(self.pos_emb_max_len)
-
     def set_max_audio_length(self, max_audio_length: int) -> None:
         """Sets maximum input length.
         Pre-calculates internal seq_range mask.
@@ -1497,6 +2218,8 @@ class ConformerEncoder(nn.Module):
             max_audio_length (int): New maximum sequence length.
 
         """
+        if self.pos_enc is None:
+            return
         device = next(self.parameters()).device
         dtype = next(self.parameters()).dtype
         self.pos_enc.extend_pe(max_audio_length, device, dtype)
@@ -1505,6 +2228,8 @@ class ConformerEncoder(nn.Module):
         self,
         audio_signal: torch.Tensor,
         length: torch.Tensor,
+        length_cpu: torch.Tensor | None = None,
+        packed_output: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if audio_signal.shape[-2] != self._feat_in:
             raise ValueError(
@@ -1517,13 +2242,67 @@ class ConformerEncoder(nn.Module):
         return self.forward_internal(
             audio_signal,
             length,
+            length_cpu=length_cpu,
+            packed_output=packed_output,
         )
+
+    def _pre_encode_bounded(
+        self,
+        x: torch.Tensor,
+        length: torch.Tensor,
+        length_cpu: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`pre_encode` on `x` (batch, time, feat), split into sub-batches of
+        at most `encoder_frame_cap` padded output frames: its activations are
+        the encoder's peak memory and grow with clips x longest clip. Clips go
+        longest first and each sub-batch is trimmed to its longest clip. The mask
+        applied before every convolution makes a clip's output independent of
+        the other clips and of trailing padding, and padded output frames get
+        the output bias, as in a single pass."""
+        batch, time = x.shape[0], x.shape[1]
+        out_time = int(self.pre_encode.output_lengths(torch.tensor([time]))[0])
+        cap = self.encoder_frame_cap
+        if batch <= 1 or batch * out_time <= cap:
+            return self.pre_encode(x=x, lengths=length)
+        if length_cpu is None:
+            length_cpu = length.cpu()
+        out_lengths = self.pre_encode.output_lengths(length_cpu).tolist()
+        chunks: list[list[int]] = [[]]
+        for i in sorted(range(batch), key=lambda i: -out_lengths[i]):
+            if chunks[-1] and (len(chunks[-1]) + 1) * out_lengths[chunks[-1][0]] > cap:
+                chunks.append([])
+            chunks[-1].append(i)
+
+        proj = self.pre_encode.out
+        out = torch.empty(
+            batch, out_time, proj.out_features, device=x.device, dtype=proj.weight.dtype
+        )
+        if proj.bias is None:
+            out.zero_()
+        else:
+            out.copy_(proj.bias.expand_as(out))
+        for chunk in chunks:
+            rows = async_tensor_h2d(chunk, device=x.device, dtype=torch.long)
+            chunk_x = x[:, : int(length_cpu[chunk[0]])].index_select(0, rows)
+            chunk_out, _ = self.pre_encode(
+                x=chunk_x, lengths=length.index_select(0, rows)
+            )
+            out[:, : chunk_out.shape[1]].index_copy_(0, rows, chunk_out)
+        return out, self.pre_encode.output_lengths(length)
 
     def forward_internal(
         self,
         audio_signal: torch.Tensor,
         length: torch.Tensor | None = None,
+        length_cpu: torch.Tensor | None = None,
+        packed_output: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`length_cpu` is `length` on the host. With it, nothing here waits
+        for the device. `packed_output` (version 2 only) returns the valid
+        frames as `(n_valid, d)` and their host-side lengths instead of the
+        padded `(batch, d, time)` output and device-side lengths."""
+        if packed_output and self.arch_version != 2:
+            raise ValueError("packed_output requires the version-2 encoder.")
         if length is None:
             length = audio_signal.new_full(
                 (audio_signal.size(0),),
@@ -1535,33 +2314,62 @@ class ConformerEncoder(nn.Module):
         cur_att_context_size = self.att_context_size
         audio_signal = torch.transpose(audio_signal, 1, 2)
 
-        audio_signal, length = self.pre_encode(x=audio_signal, lengths=length)
+        audio_signal, length = self._pre_encode_bounded(
+            audio_signal, length, length_cpu
+        )
         length = length.to(torch.int64)
 
         max_audio_length = audio_signal.size(1)
 
         padding_length = length
 
-        audio_signal, pos_emb = self.pos_enc(x=audio_signal, cache_len=0)
+        if self.pos_enc is None:
+            if self.xscale:
+                audio_signal = audio_signal * self.xscale
+            pos_emb = None
+        else:
+            audio_signal, pos_emb = self.pos_enc(x=audio_signal, cache_len=0)
 
-        pad_mask, att_mask = self._create_masks(
-            att_context_size=cur_att_context_size,
-            padding_length=padding_length,
-            max_audio_length=max_audio_length,
-            offset=None,
-            device=audio_signal.device,
-        )
+        host_lengths: torch.Tensor | None = None
+        if length_cpu is not None:
+            host_lengths = self.pre_encode.output_lengths(length_cpu)
+        elif self.arch_version == 2:
+            host_lengths = length.cpu()
+        frames = None
+        layer_kwargs: dict[str, Any]
+        if self.arch_version == 2:
+            assert host_lengths is not None
+            frames = PackedFrames(host_lengths, max_audio_length, audio_signal.device)
+            audio_signal = frames.pack(audio_signal)
+            layer_kwargs = {"frames": frames}
+        else:
+            pad_mask, att_mask = self._create_masks(
+                att_context_size=cur_att_context_size,
+                padding_length=padding_length,
+                max_audio_length=max_audio_length,
+                offset=None,
+                device=audio_signal.device,
+            )
+            layer_kwargs = {
+                "att_mask": att_mask,
+                "pos_emb": pos_emb,
+                "pad_mask": pad_mask,
+            }
 
         for layer in self.layers:
-            audio_signal = layer(
-                x=audio_signal,
-                att_mask=att_mask,
-                pos_emb=pos_emb,
-                pad_mask=pad_mask,
-            )
+            audio_signal = layer(x=audio_signal, **layer_kwargs)
+
+        if self.final_norm is not None:
+            audio_signal = self.final_norm(audio_signal)
+        if frames is not None and not packed_output:
+            audio_signal = frames.unpack(audio_signal)
 
         if self.out_proj is not None:
             audio_signal = self.out_proj(audio_signal)
+
+        if packed_output:
+            assert frames is not None
+            return audio_signal, frames.lengths
 
         audio_signal = torch.transpose(audio_signal, 1, 2)
         length = length.to(dtype=torch.int64)
@@ -1742,19 +2550,26 @@ class CohereASRProjector(nn.Linear):
     pass
 
 
+_DECODER_CLASSES: dict[int, type[CohereASRDecoder | CohereASRRotaryDecoder]] = {
+    1: CohereASRDecoder,
+    2: CohereASRRotaryDecoder,
+}
+
+
 class CohereASRModel(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.encoder = ConformerEncoder(vllm_config=vllm_config)
-
-        self.decoder = CohereASRDecoder(
+        self.decoder = _DECODER_CLASSES[self.encoder.arch_version](
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "decoder"),
         )
 
         if self.encoder.d_model != self.decoder.hidden_size:
             self.encoder_decoder_proj = CohereASRProjector(
-                self.encoder.d_model, self.decoder.hidden_size
+                self.encoder.d_model,
+                self.decoder.hidden_size,
+                bias=self.decoder.bridge_bias,
             )
 
     def forward(
@@ -1781,9 +2596,28 @@ class CohereASRModel(nn.Module):
             return None
 
         if isinstance(input_features, torch.Tensor):
-            encoder_input_length = seq_lens
-            out, encoder_output_length = self.encoder(
-                input_features, length=encoder_input_length
+            assert seq_lens is not None
+            # Host-side lengths keep the encoder free of device-to-host syncs;
+            # device-side ones are copied back (a sync) for callers that only
+            # have those.
+            if seq_lens.device.type == "cpu":
+                seq_lens_cpu = seq_lens
+                seq_lens = async_tensor_h2d(seq_lens, device=input_features.device)
+            else:
+                seq_lens_cpu = seq_lens.cpu()
+            if self.encoder.arch_version == 2:
+                out, encoder_output_length = self.encoder(
+                    input_features,
+                    length=seq_lens,
+                    length_cpu=seq_lens_cpu,
+                    packed_output=True,
+                )  # n_valid x D
+                if hasattr(self, "encoder_decoder_proj"):
+                    out = self.encoder_decoder_proj(out)
+                return list(out.split(encoder_output_length.tolist()))
+
+            out, _ = self.encoder(
+                input_features, length=seq_lens, length_cpu=seq_lens_cpu
             )  # B x D x T
             out = out.permute(0, 2, 1)
 
@@ -1791,11 +2625,11 @@ class CohereASRModel(nn.Module):
                 out = self.encoder_decoder_proj(out)
 
             # Convert padded tensor to packed
-            with gpu_sync_allowed():
-                lengths = encoder_output_length.tolist()
-            outs = [feat[:length, :] for feat, length in zip(out, lengths)]
-
-            return outs
+            output_lengths = self.encoder.pre_encode.output_lengths(seq_lens_cpu)
+            return [
+                feat[:feat_len, :]
+                for feat, feat_len in zip(out, output_lengths.tolist())
+            ]
         else:
             raise NotImplementedError("List input_features not supported")
 
@@ -1807,6 +2641,14 @@ class CohereASRModel(nn.Module):
             (".first_sub_layer.qkv_proj", ".first_sub_layer.value_net", "v"),
             (".second_sub_layer.kv_proj", ".second_sub_layer.key_net", "k"),
             (".second_sub_layer.kv_proj", ".second_sub_layer.value_net", "v"),
+            # Version-2 decoder.
+            (".self_attention.qkv_proj", ".self_attention.q_proj", "q"),
+            (".self_attention.qkv_proj", ".self_attention.k_proj", "k"),
+            (".self_attention.qkv_proj", ".self_attention.v_proj", "v"),
+            (".cross_attention.kv_proj", ".cross_attention.k_proj", "k"),
+            (".cross_attention.kv_proj", ".cross_attention.v_proj", "v"),
+            (".ffn.gate_up_proj", ".ffn.gate_proj", 0),
+            (".ffn.gate_up_proj", ".ffn.up_proj", 1),
         ]
         params_dict = dict(self.named_parameters())
         buffers_dict = dict(self.named_buffers())
@@ -1987,7 +2829,9 @@ class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessing
     ) -> Mapping[str, MultiModalFieldConfig]:
         return dict(
             input_features=MultiModalFieldConfig.batched("audio"),
-            length=MultiModalFieldConfig.batched("audio"),
+            # Host-side lengths let the encoder size its packed frames without
+            # waiting for the device.
+            length=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
 
     def _get_prompt_updates(
@@ -2026,6 +2870,13 @@ class CohereAsrForConditionalGeneration(
             "self_attn.v_proj",
         ],
         "encoder_attn.kv_proj": ["encoder_attn.k_proj", "encoder_attn.v_proj"],
+        "self_attention.qkv_proj": [
+            "self_attention.q_proj",
+            "self_attention.k_proj",
+            "self_attention.v_proj",
+        ],
+        "cross_attention.kv_proj": ["cross_attention.k_proj", "cross_attention.v_proj"],
+        "ffn.gate_up_proj": ["ffn.gate_proj", "ffn.up_proj"],
     }
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -2044,7 +2895,7 @@ class CohereAsrForConditionalGeneration(
     supported_languages = ISO639_1_SUPPORTED_LANGS
     no_space_languages = {"ja", "zh"}
     _default_prompt_token_ids_cache: ClassVar[
-        dict[tuple[str | None, str | None, str], tuple[int, ...]]
+        dict[tuple[str | None, str | None, tuple[str, ...]], tuple[int, ...]]
     ] = {}
 
     @classmethod
@@ -2093,9 +2944,25 @@ class CohereAsrForConditionalGeneration(
         )
 
     @classmethod
-    def _get_default_prompt_tokens(cls, language: str) -> tuple[str, ...]:
+    def _get_default_prompt_tokens(
+        cls, hf_config: PreTrainedConfig, language: str
+    ) -> tuple[str, ...]:
         # Use token-level control tags so fast tokenizers do not have to parse
         # the raw string form of the decoder prefix.
+        prompt_template = getattr(hf_config, "prompt_template", None) or {}
+        if (template := prompt_template.get("language_known")) is not None:
+            return tuple(
+                token.format(language=language, is_punctuated="pnc")
+                for token in template
+            )
+        if getattr(hf_config, "prompt_defaults", None) is None:
+            return (
+                "▁",
+                "<|startofcontext|>",
+                "<|startoftranscript|>",
+                "<|pnc|>",
+                f"<|{language}|>",
+            )
         return (
             "▁",
             "<|startofcontext|>",
@@ -2116,14 +2983,14 @@ class CohereAsrForConditionalGeneration(
         model_config: ModelConfig,
         language: str,
     ) -> list[int]:
+        prompt_tokens = cls._get_default_prompt_tokens(model_config.hf_config, language)
         cache_key = (
             getattr(model_config, "tokenizer", None),
             getattr(model_config, "tokenizer_revision", None),
-            language,
+            prompt_tokens,
         )
         prompt_token_ids = cls._default_prompt_token_ids_cache.get(cache_key)
         if prompt_token_ids is None:
-            prompt_tokens = list(cls._get_default_prompt_tokens(language))
             token_ids = tokenizer.convert_tokens_to_ids(prompt_tokens)
             if not isinstance(token_ids, list):
                 token_ids = [token_ids]
@@ -2139,6 +3006,11 @@ class CohereAsrForConditionalGeneration(
             cls._default_prompt_token_ids_cache[cache_key] = prompt_token_ids
 
         return list(prompt_token_ids)
+
+    @classmethod
+    def post_process_output(cls, text: str, model_config: ModelConfig) -> str:
+        # The first generated piece carries a word boundary, i.e. a leading space.
+        return text.strip()
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -2189,24 +3061,38 @@ class CohereAsrForConditionalGeneration(
 
         with self._mark_composite_model(
             vllm_config,
-            language_targets=CohereASRDecoder,
+            language_targets=(CohereASRDecoder, CohereASRRotaryDecoder),
             tower_targets={"audio": (ConformerEncoder, CohereASRProjector)},
         ):
             self.model = CohereASRModel(vllm_config=vllm_config, prefix=prefix)
 
-        head_config = config.head
+        decoder = self.model.decoder
+        if isinstance(decoder, CohereASRRotaryDecoder):
+            self.proj_out = ParallelLMHead(
+                decoder.vocab_size,
+                decoder.hidden_size,
+                quant_config=quant_config,
+                bias=decoder.output_bias,
+            )
+            if decoder.tie_word_embeddings:
+                self.proj_out = self.proj_out.tie_weights(
+                    decoder.embedding.token_embedding
+                )
+            self.logits_processor = LogitsProcessor(decoder.vocab_size)
+        else:
+            head_config = config.head
 
-        self.proj_out = ParallelLMHead(
-            head_config["num_classes"],
-            head_config["hidden_size"],
-            quant_config=quant_config,
-            bias=True,
-        )  # NOTE: bias is True
+            self.proj_out = ParallelLMHead(
+                head_config["num_classes"],
+                head_config["hidden_size"],
+                quant_config=quant_config,
+                bias=True,
+            )  # NOTE: bias is True
 
-        logit_scale = getattr(head_config, "logit_scale", 1.0)
-        self.logits_processor = LogitsProcessor(
-            head_config["num_classes"], scale=logit_scale
-        )
+            logit_scale = getattr(head_config, "logit_scale", 1.0)
+            self.logits_processor = LogitsProcessor(
+                head_config["num_classes"], scale=logit_scale
+            )
 
     def forward(
         self,
@@ -2284,6 +3170,10 @@ class CohereAsrForConditionalGeneration(
         def transform(inputs):
             name, loaded_weight = inputs
 
+            if name.startswith("transf_decoder._decoder.encoder_bridge."):
+                name = name.replace(
+                    "transf_decoder._decoder.encoder_bridge", "encoder_decoder_proj"
+                )
             if name.startswith("transf_decoder._decoder"):
                 name = name.replace("transf_decoder._decoder", "decoder")
             if name.startswith("transf_decoder._embedding"):
@@ -2301,7 +3191,8 @@ class CohereAsrForConditionalGeneration(
             return name, loaded_weight
 
         loader = AutoWeightsLoader(self)
-
+        # Auxiliary CTC heads, if the checkpoint has them, are not used.
+        weights = (weight for weight in weights if not weight[0].startswith("aux_ctc."))
         return loader.load_weights(
             map(transform, weights), mapper=self.hf_to_vllm_mapper
         )
