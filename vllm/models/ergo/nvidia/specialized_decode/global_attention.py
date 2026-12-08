@@ -30,7 +30,17 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Boolean, Float16, Float32, Int32, Int64, Uint8, Uint32, const_expr
+from cutlass import (
+    Boolean,
+    Float16,
+    Float32,
+    Int32,
+    Int64,
+    Uint8,
+    Uint16,
+    Uint32,
+    const_expr,
+)
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, nvvm, vector
 from cutlass.cute.runtime import make_fake_stream
@@ -44,6 +54,7 @@ from cutlass.experimental.cuda import (
 )
 
 from vllm.cute_utils import _tcgen05 as tcgen05
+from vllm.cute_utils import recast_val
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (  # noqa: E501
     _asm,
     _ir,
@@ -107,11 +118,6 @@ def _unpack_u32x4(vec, *, loc=None, ip=None) -> tuple:
 
 
 @dsl_user_op
-def prmt(a: Uint32, b: Uint32, selector: int, *, loc=None, ip=None) -> Uint32:
-    return Uint32(cute.arch.prmt(Uint32(a), Uint32(b), selector, loc=loc, ip=ip))
-
-
-@dsl_user_op
 def pack_f16x2_rn(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
     v = vector.from_elements(
         ir.VectorType.get([2], T.f16()),
@@ -160,15 +166,6 @@ def load_global_cg_u32x4(address: Int64, *, loc=None, ip=None) -> tuple:
 
 
 @dsl_user_op
-def load_global_cg_f32(address: Int64, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        cute.arch.load(
-            _gptr(address, loc=loc, ip=ip), Float32, cop="cg", loc=loc, ip=ip
-        )
-    )
-
-
-@dsl_user_op
 def store_global_u32x4_words(address: Int64, words, *, loc=None, ip=None) -> None:
     v = vector.from_elements(
         ir.VectorType.get([4], T.i32()),
@@ -177,10 +174,6 @@ def store_global_u32x4_words(address: Int64, words, *, loc=None, ip=None) -> Non
         ip=ip,
     )
     cute.arch.store(_gptr(address, loc=loc, ip=ip), v, loc=loc, ip=ip)
-
-
-def fence_proxy_async_shared() -> None:
-    cute.arch.fence_view_async_shared()
 
 
 @dsl_user_op
@@ -196,22 +189,6 @@ def bulk_copy_to_peer(
         loc,
         ip,
     )
-
-
-def mask_score(x: Float32, key: Int32, last: Int32) -> Float32:
-    return cutlass.select_(key <= last, x, Float32(NEG_INF))
-
-
-def warp_any(pred: Int32) -> Int32:
-    return Int32(cute.arch.vote_any_sync(Boolean(pred != Int32(0))))
-
-
-def lg2_approx_ftz(x: Float32) -> Float32:
-    return cute.math.log2(x, fastmath=True)
-
-
-def positive_or_zero(x: Float32, y: Float32) -> Float32:
-    return cutlass.select_(x > Float32(0.0), y, Float32(0.0))
 
 
 @cute.jit
@@ -299,10 +276,6 @@ DESC_P = _desc(
 # --- PTX wrappers ------------------------------------------------------------
 
 
-def bar_sync(bar_id: Int32, count: int) -> None:
-    cute.arch.barrier(barrier_id=bar_id, number_of_threads=count)
-
-
 @dsl_user_op
 def tmem_alloc(dst: Int32, *, loc=None, ip=None) -> None:
     nvvm.tcgen05_alloc(
@@ -314,10 +287,6 @@ def tmem_alloc(dst: Int32, *, loc=None, ip=None) -> None:
     )
 
 
-def tmem_relinquish() -> None:
-    cute.arch.relinquish_tmem_alloc_permit()
-
-
 @dsl_user_op
 def tmem_dealloc(taddr: Int32, *, loc=None, ip=None) -> None:
     nvvm.tcgen05_dealloc(
@@ -327,15 +296,6 @@ def tmem_dealloc(taddr: Int32, *, loc=None, ip=None) -> None:
         loc=loc,
         ip=ip,
     )
-
-
-tc_fence_before = tcgen05.fence_before_thread_sync
-
-tc_fence_after = tcgen05.fence_after_thread_sync
-
-tmem_wait_ld = tcgen05.wait_ld
-
-tmem_wait_st = tcgen05.wait_st
 
 
 @dsl_user_op
@@ -376,22 +336,6 @@ def _tmem_st(taddr: Int32, values, n: int, *, loc=None, ip=None) -> None:
         loc=loc,
         ip=ip,
     )
-
-
-def tmem_ld8(taddr: Int32) -> tuple:
-    return _tmem_ld(taddr, 8)
-
-
-def tmem_ld4(taddr: Int32) -> tuple:
-    return _tmem_ld(taddr, 4)
-
-
-def tmem_st4(taddr: Int32, values) -> None:
-    _tmem_st(taddr, values, 4)
-
-
-def tmem_st8(taddr: Int32, values) -> None:
-    _tmem_st(taddr, values, 8)
 
 
 @dsl_user_op
@@ -446,24 +390,6 @@ def quant_hilo_f32(x0: Float32, x1: Float32, *, loc=None, ip=None) -> tuple:
 
 
 @dsl_user_op
-def f32_from_bits(bits: Int32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        arith.bitcast(T.f32(), Int32(bits).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
-    )
-
-
-@dsl_user_op
-def f32_to_bits(x: Float32, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        arith.bitcast(T.i32(), Float32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
-    )
-
-
-def max_abs(a: Float32, b: Float32) -> Float32:
-    return cute.arch.fmax(Float32(a), cute.math.absf(Float32(b)), ftz=True)
-
-
-@dsl_user_op
 def store_shared_u32x4(address: Int32, words, *, loc=None, ip=None) -> None:
     _ordered(
         "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
@@ -471,44 +397,6 @@ def store_shared_u32x4(address: Int32, words, *, loc=None, ip=None) -> None:
         (Int32(address), *(Uint32(w) for w in words)),
         loc,
         ip,
-    )
-
-
-@dsl_user_op
-def store_shared_u32(address: Int32, w: Uint32, *, loc=None, ip=None) -> None:
-    _ordered("st.shared.u32 [$0], $1;", "r,r", (Int32(address), Uint32(w)), loc, ip)
-
-
-@dsl_user_op
-def store_shared_f16(address: Int32, x: Float32, *, loc=None, ip=None) -> None:
-    _ordered(
-        "{\n\t.reg .b16 h;\n\tcvt.rn.f16.f32 h, $1;\n\tst.shared.b16 [$0], h;\n\t}",
-        "r,f",
-        (Int32(address), Float32(x)),
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def load_shared_u32_address(address: Int32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        _ordered("ld.shared.u32 $0, [$1];", "=r,r", (Int32(address),), loc, ip, T.i32())
-    )
-
-
-def fma2(a0, a1, b0, b1, c0, c1) -> tuple:
-    return cute.arch.fma_packed_f32x2(
-        (Float32(a0), Float32(a1)),
-        (Float32(b0), Float32(b1)),
-        (Float32(c0), Float32(c1)),
-        ftz=True,
-    )
-
-
-def add2(a0, a1, b0, b1) -> tuple:
-    return cute.arch.add_packed_f32x2(
-        (Float32(a0), Float32(a1)), (Float32(b0), Float32(b1)), ftz=True
     )
 
 
@@ -526,10 +414,6 @@ def max3(a, b, c, *, loc=None, ip=None) -> Float32:
             ip=ip,
         )
     )
-
-
-def redux_max(x) -> Float32:
-    return Float32(cute.arch.warp_redux_sync(Float32(x), "fmax"))
 
 
 @dsl_user_op
@@ -703,8 +587,10 @@ class ErgoAttnTcKernel:
                     entry = load_global_nc_s32_or(
                         bt + Int64(tile // tiles_per_page) * 4, Int32(1), Int32(0)
                     )
-                    store_shared_u32(
-                        smem + S_BT + 4 * idx,
+                    cute.arch.store(
+                        cute.make_ptr(
+                            Uint32, smem + S_BT + 4 * idx, cute.AddressSpace.smem
+                        ),
                         Uint32(entry * self.page + (tile % tiles_per_page) * TILE),
                     )
             cute.arch.sync_warp()
@@ -716,7 +602,16 @@ class ErgoAttnTcKernel:
                     tile = t_begin + i
                     if (tile + 1) * TILE > new_from:
                         cute.arch.griddepcontrol_wait()
-                    row = Int32(load_shared_u32_address(smem + S_BT + 4 * i))
+                    row = Int32(
+                        Uint32(
+                            cute.arch.load(
+                                cute.make_ptr(
+                                    Uint32, smem + S_BT + 4 * i, cute.AddressSpace.smem
+                                ),
+                                Uint32,
+                            )
+                        )
+                    )
                     bar = full + 8 * s
                     dst = ring + s * STAGE_BYTES
                     mbarrier_arrive_expect_tx_address(bar, Int32(STAGE_BYTES))
@@ -727,41 +622,79 @@ class ErgoAttnTcKernel:
             # may still need columns.
             cute.arch.griddepcontrol_wait()
             tmem_alloc(smem + S_TADDR)
-            tmem_relinquish()
-            tc_fence_before()
+            cute.arch.relinquish_tmem_alloc_permit()
+            tcgen05.fence_before_thread_sync()
             if lane == Int32(0):
                 mbarrier_arrive_address(smem + B_TMEM)
-                tbase = Int32(load_shared_u32_address(smem + S_TADDR))
+                tbase = Int32(
+                    Uint32(
+                        cute.arch.load(
+                            cute.make_ptr(
+                                Uint32, smem + S_TADDR, cute.AddressSpace.smem
+                            ),
+                            Uint32,
+                        )
+                    )
+                )
                 self.qk_loop(smem, tbase, count)
             cute.arch.sync_warp()
         elif warp == Int32(PV_WARP):
             if lane == Int32(0):
                 mbarrier_wait_address(smem + B_TMEM, 0)
-                tc_fence_after()
-                tbase = Int32(load_shared_u32_address(smem + S_TADDR))
+                tcgen05.fence_after_thread_sync()
+                tbase = Int32(
+                    Uint32(
+                        cute.arch.load(
+                            cute.make_ptr(
+                                Uint32, smem + S_TADDR, cute.AddressSpace.smem
+                            ),
+                            Uint32,
+                        )
+                    )
+                )
                 self.pv_loop(smem, tbase, count)
             cute.arch.sync_warp()
         else:
             cute.arch.griddepcontrol_wait()
             self.prep_q(smem, q, tid, warp, lane, scale_log2)
-            fence_proxy_async_shared()
+            cute.arch.fence_view_async_shared()
             cute.arch.sync_warp()
             if lane == Int32(0):
                 mbarrier_arrive_address(smem + B_QFULL)
-            bar_sync(Int32(BAR_SOFT), 32 * SOFT)  # S_C
+            cute.arch.barrier(
+                barrier_id=Int32(BAR_SOFT), number_of_threads=32 * SOFT
+            )  # S_C
             mbarrier_wait_address(smem + B_TMEM, 0)
-            tc_fence_after()
-            tbase = Int32(load_shared_u32_address(smem + S_TADDR))
+            tcgen05.fence_after_thread_sync()
+            tbase = Int32(
+                Uint32(
+                    cute.arch.load(
+                        cute.make_ptr(Uint32, smem + S_TADDR, cute.AddressSpace.smem),
+                        Uint32,
+                    )
+                )
+            )
             self.softmax(smem, tbase, warp, lane, count, t_begin, new_from)
 
         if const_expr(not self.early and not self.end):
             cute.arch.griddepcontrol_launch_dependents()
-        fence_proxy_async_shared()
-        tc_fence_before()
+        cute.arch.fence_view_async_shared()
+        tcgen05.fence_before_thread_sync()
         cute.arch.barrier()
         if warp == Int32(MMA_WARP):
-            tc_fence_after()
-            tmem_dealloc(Int32(load_shared_u32_address(smem + S_TADDR)))
+            tcgen05.fence_after_thread_sync()
+            tmem_dealloc(
+                Int32(
+                    Uint32(
+                        cute.arch.load(
+                            cute.make_ptr(
+                                Uint32, smem + S_TADDR, cute.AddressSpace.smem
+                            ),
+                            Uint32,
+                        )
+                    )
+                )
+            )
 
         # --- merge tail (as ergo_attn.py) ---
         stage_a = ring
@@ -810,7 +743,16 @@ class ErgoAttnTcKernel:
                     head_parts + Int64(z * QT + qt) * SLOT_BYTES
                     for z in range(self.ncl)
                 ]
-                lses = [load_global_cg_f32(row + LSE) for row in rows]
+                lses = [
+                    Float32(
+                        cute.arch.load(
+                            cute.make_ptr(Float32, row + LSE, cute.AddressSpace.gmem),
+                            Float32,
+                            cop="cg",
+                        )
+                    )
+                    for row in rows
+                ]
                 vs = [load_global_cg_u32x4(row + Int64(16 * d8)) for row in rows]
                 mx = Float32(NEG_BIG)
                 for z in cutlass.range_constexpr(self.ncl):
@@ -846,7 +788,7 @@ class ErgoAttnTcKernel:
         """One thread: QK(i) once tile i landed and softmax(i - 2) read its S."""
         q_desc = Int64(DESC_KMAJ) | Int64(((smem + S_Q) >> 4) & 0x3FFF)
         mbarrier_wait_address(smem + B_QFULL, 0)
-        tc_fence_after()
+        tcgen05.fence_after_thread_sync()
         for i in range(count):
             if i >= 2:
                 mbarrier_wait_address(smem + B_SEMPTY + 8 * (i % 2), ((i - 2) // 2) & 1)
@@ -859,7 +801,7 @@ class ErgoAttnTcKernel:
             b = j % PBUF
             sj = j % STAGES
             mbarrier_wait_address(smem + B_PFULL + 8 * b, (j // PBUF) & 1)
-            tc_fence_after()
+            tcgen05.fence_after_thread_sync()
             v_desc = Int64(DESC_V) | Int64(
                 ((smem + S_RING + sj * STAGE_BYTES + TILE * 128) >> 4) & 0x3FFF
             )
@@ -878,7 +820,7 @@ class ErgoAttnTcKernel:
         s = i % STAGES
         b = i % 2
         mbarrier_wait_address(smem + B_FULL + 8 * s, (i // STAGES) & 1)
-        tc_fence_after()
+        tcgen05.fence_after_thread_sync()
         k_desc = Int64(DESC_KMAJ) | Int64(
             ((smem + S_RING + s * STAGE_BYTES) >> 4) & 0x3FFF
         )
@@ -912,25 +854,25 @@ class ErgoAttnTcKernel:
             x0, x1 = bf16x2_to_f32x2(w)
             xs += [x0, x1]
         amax = Float32(0.0)
-        for k in cutlass.range_constexpr(16):
-            amax = max_abs(max_abs(amax, xs[2 * k]), xs[2 * k + 1])
+        for k in cutlass.range_constexpr(32):
+            amax = cute.arch.fmax(amax, cute.math.absf(xs[k]), ftz=True)
         if item >= Int32(4 * ROWS):
             amax = Float32(0.0)
-        amax = redux_max(amax)
+        amax = Float32(cute.arch.warp_redux_sync(amax, "fmax"))
         if lane == Int32(0):
             store_shared_f32_address(smem + S_C + 16 + 4 * warp, amax, Int32(1))
-        bar_sync(Int32(BAR_SOFT), 32 * SOFT)
+        cute.arch.barrier(barrier_id=Int32(BAR_SOFT), number_of_threads=32 * SOFT)
         am = []
         for k in cutlass.range_constexpr(SOFT // 4):
             am.extend(load_shared_f32x4_address(smem + S_C + 16 + 16 * k))
         gm = Float32(0.0)
         for k in cutlass.range_constexpr(SOFT // 2):
             gm = max3(gm, am[2 * k], am[2 * k + 1])
-        e = (f32_to_bits(gm) >> 23) & 0xFF  # biased exponent of the max
+        e = (recast_val(Float32(gm), Int32) >> 23) & 0xFF  # biased exponent of the max
         sig_e = Int32(127 + 127 + 7) - e
         if sig_e > Int32(254):
             sig_e = Int32(254)
-        sigma = f32_from_bits(sig_e << 23)
+        sigma = recast_val(Int32(sig_e << 23), Float32)
         if item < Int32(4 * ROWS):
             his = []
             los = []
@@ -940,8 +882,14 @@ class ErgoAttnTcKernel:
                 )
                 his.append(h)
                 los.append(l_)
-            hw = [prmt(his[2 * k], his[2 * k + 1], 0x5410) for k in range(8)]
-            lw = [prmt(los[2 * k], los[2 * k + 1], 0x5410) for k in range(8)]
+            hw = [
+                Uint32(cute.arch.prmt(his[2 * k], his[2 * k + 1], 0x5410))
+                for k in range(8)
+            ]
+            lw = [
+                Uint32(cute.arch.prmt(los[2 * k], los[2 * k + 1], 0x5410))
+                for k in range(8)
+            ]
             for part, ws in ((0, hw), (2, lw)):
                 n = 4 * (r // 2) + (r % 2) + part
                 rowbase = smem + S_Q + (n // 8) * 1024 + (n % 8) * 128
@@ -961,9 +909,9 @@ class ErgoAttnTcKernel:
         """RH rows' (hi, lo) columns of this thread's lane: 2 RH values."""
         v = []
         for k in range(2 * RH // 8):
-            v.extend(tmem_ld8(taddr + 8 * k))
+            v.extend(_tmem_ld(taddr + 8 * k, 8))
         if (2 * RH) % 8:
-            v.extend(tmem_ld4(taddr + 8 * (2 * RH // 8)))
+            v.extend(_tmem_ld(taddr + 8 * (2 * RH // 8), 4))
         return v
 
     @cute.jit
@@ -990,35 +938,49 @@ class ErgoAttnTcKernel:
         for i in range(count):
             b = i % 2
             mbarrier_wait_address(smem + B_SFULL + 8 * b, (i // 2) & 1)
-            tc_fence_after()
+            tcgen05.fence_after_thread_sync()
             v = self.ld_rows(lane_t + T_S + b * NCOL + 2 * RH * rg)
-            tmem_wait_ld()
-            tc_fence_before()
+            tcgen05.wait_ld()
+            tcgen05.fence_before_thread_sync()
             cute.arch.sync_warp()
             if lane == Int32(0):
                 mbarrier_arrive_address(smem + B_SEMPTY + 8 * b)
             for jp in cutlass.range_constexpr(RH // 2):
                 j = 2 * jp
-                a0, a1 = fma2(v[4 * jp], v[4 * jp + 1], cc, cc, negm[j], negm[j + 1])
-                x0, x1 = fma2(v[4 * jp + 2], v[4 * jp + 3], c16, c16, a0, a1)
+                a0, a1 = cute.arch.fma_packed_f32x2(
+                    (v[4 * jp], v[4 * jp + 1]),
+                    (cc, cc),
+                    (negm[j], negm[j + 1]),
+                    ftz=True,
+                )
+                x0, x1 = cute.arch.fma_packed_f32x2(
+                    (v[4 * jp + 2], v[4 * jp + 3]), (c16, c16), (a0, a1), ftz=True
+                )
                 s[j] = x0
                 s[j + 1] = x1
             key = (t_begin + i) * TILE + t
             if (t_begin + i + 1) * TILE > new_from:
                 for j in cutlass.range_constexpr(RH):
-                    s[j] = mask_score(s[j], key, new_from + (RH * rg + j) // 8)
+                    s[j] = cutlass.select_(
+                        key <= new_from + (RH * rg + j) // 8, s[j], Float32(NEG_INF)
+                    )
             worst = Float32(NEG_INF)
             for jp in cutlass.range_constexpr(RH // 2):
                 worst = max3(worst, s[2 * jp], s[2 * jp + 1])
             need = Int32(worst > Float32(RESCALE))
             if i == 0:
                 need = Int32(1)
-            vote = warp_any(need)
+            vote = Int32(cute.arch.vote_any_sync(Boolean(need != Int32(0))))
             if lane == Int32(0):
-                store_shared_u32(
-                    vote_at + (i % 2) * (GROUPS * 16) + 4 * qw, Uint32(vote)
+                cute.arch.store(
+                    cute.make_ptr(
+                        Uint32,
+                        vote_at + (i % 2) * (GROUPS * 16) + 4 * qw,
+                        cute.AddressSpace.smem,
+                    ),
+                    Uint32(vote),
                 )
-            bar_sync(1 + rg, 128)
+            cute.arch.barrier(barrier_id=1 + rg, number_of_threads=128)
             votes = load_shared_u32x4_unpacked(vote_at + (i % 2) * (GROUPS * 16))
             if (votes[0] | votes[1] | votes[2] | votes[3]) != Uint32(0):
                 self.rescale(smem, lane_t, rg, qw, lane, i, negm, lsum, s)
@@ -1033,15 +995,20 @@ class ErgoAttnTcKernel:
                 j = 2 * jp
                 if const_expr(EX2_F16):
                     w, l0, l1 = p_ex2_hilo(s[j], s[j + 1], lsum[j], lsum[j + 1], k16)
-                    word = Uint32(f32_to_bits(w))
+                    word = Uint32(recast_val(Float32(w), Int32))
                 else:
                     p0 = ex2_approx_ftz(s[j])
                     p1 = ex2_approx_ftz(s[j + 1])
-                    l0, l1 = add2(lsum[j], lsum[j + 1], p0, p1)
+                    l0, l1 = cute.arch.add_packed_f32x2(
+                        (lsum[j], lsum[j + 1]), (p0, p1), ftz=True
+                    )
                     word = p_hilo_word2(p0, p1, k16)
                 lsum[j] = l0
                 lsum[j + 1] = l1
-                store_shared_u32(pbase + p_off[jp], word)
+                cute.arch.store(
+                    cute.make_ptr(Uint32, pbase + p_off[jp], cute.AddressSpace.smem),
+                    word,
+                )
             # Zero unused FP8 V rows beyond seq_len on the final tile so PV MMA
             # cannot propagate 0 * NaN from uninitialized tail slots.
             if (t_begin + i + 1) * TILE > new_from + QT:  # noqa: SIM102
@@ -1055,20 +1022,25 @@ class ErgoAttnTcKernel:
                         + rg * 32
                     )
                     for k in cutlass.range_constexpr(8):
-                        store_shared_u32(v_row + 4 * k, Uint32(0))
-            fence_proxy_async_shared()
-            tc_fence_before()
+                        cute.arch.store(
+                            cute.make_ptr(
+                                Uint32, v_row + 4 * k, cute.AddressSpace.smem
+                            ),
+                            Uint32(0),
+                        )
+            cute.arch.fence_view_async_shared()
+            tcgen05.fence_before_thread_sync()
             cute.arch.sync_warp()
             if lane == Int32(0):
                 mbarrier_arrive_address(smem + B_PFULL + 8 * pb)
         # l per row over the 128 tokens (transposed through the free ring),
         # then O / l (F16) and lse into stage_a.
         mbarrier_wait_address(smem + B_ODONE, 0)
-        tc_fence_after()
+        tcgen05.fence_after_thread_sync()
         lt = smem + S_RING + 32768 + rg * (RH * 128 * 4)
         for j in cutlass.range_constexpr(RH):
             store_shared_f32_address(lt + (j * 128 + t) * 4, lsum[j], Int32(1))
-        bar_sync(1 + rg, 128)
+        cute.arch.barrier(barrier_id=1 + rg, number_of_threads=128)
         # Row sums: 4 threads a row (32 tokens each, 8 LDS.128), two shuffle
         # levels; 1 / l and log2 l once per row (S_LSUM, S_RMAX). Shuffles
         # and LDS share the MIO pipe, so fewer shuffles is the point.
@@ -1087,20 +1059,20 @@ class ErgoAttnTcKernel:
         x = add_ftz_f32(x, cute.arch.shuffle_sync_bfly(x, offset=1))
         x = add_ftz_f32(x, cute.arch.shuffle_sync_bfly(x, offset=2))
         ok = Int32((item % 4 == Int32(0)) & (item < Int32(4 * RH)))
-        inv = positive_or_zero(x, rcp_approx_ftz(x))
+        inv = cutlass.select_(x > Float32(0.0), rcp_approx_ftz(x), Float32(0.0))
         store_shared_f32_address(smem + S_LSUM + 4 * (RH * rg + jr), inv, ok)
         # log2 l into this group's own (now idle) row-max scratch
         store_shared_f32_address(
-            smem + S_RMAX + 4 * (4 * RH * rg + jr), lg2_approx_ftz(x), ok
+            smem + S_RMAX + 4 * (4 * RH * rg + jr), cute.math.log2(x, fastmath=True), ok
         )
-        bar_sync(1 + rg, 128)
+        cute.arch.barrier(barrier_id=1 + rg, number_of_threads=128)
         invs = []
         for k in cutlass.range_constexpr(RH // 2):
             invs.extend(
                 load_shared_f32x2_address(smem + S_LSUM + 4 * (RH * rg + 2 * k))
             )
         o = self.ld_rows(lane_t + T_O + 2 * RH * rg)
-        tmem_wait_ld()
+        tcgen05.wait_ld()
         stage_a = smem + S_RING
         have = Float32(count)
         for j in cutlass.range_constexpr(RH):
@@ -1109,9 +1081,12 @@ class ErgoAttnTcKernel:
             val = mul_ftz_f32(
                 fma_ftz_f32(o[hi_at + 2], Float32(1.0 / 16), o[hi_at]), invs[j]
             )
-            val = positive_or_zero(have, val)
+            val = cutlass.select_(have > Float32(0.0), val, Float32(0.0))
             slot = stage_a + ((r % 8) * QT + r // 8) * SLOT_BYTES
-            store_shared_f16(slot + 2 * t, val)
+            cute.arch.store(
+                cute.make_ptr(Uint16, slot + 2 * t, cute.AddressSpace.smem),
+                recast_val(Float16(val), Uint16),
+            )
         if t == Int32(0):
             for j in cutlass.range_constexpr(RH):
                 r = RH * rg + j
@@ -1127,9 +1102,9 @@ class ErgoAttnTcKernel:
         the first tile), rescale l and (after PV(i - 1)) this group's O."""
         rmax = smem + S_RMAX + 4 * (rg * 4 * RH)
         for j in cutlass.range_constexpr(RH):
-            mx = redux_max(sub_ftz_f32(s[j], negm[j]))
+            mx = Float32(cute.arch.warp_redux_sync(sub_ftz_f32(s[j], negm[j]), "fmax"))
             store_shared_f32_address(rmax + 4 * (4 * j + qw), mx, Int32(lane == 0))
-        bar_sync(1 + rg, 128)
+        cute.arch.barrier(barrier_id=1 + rg, number_of_threads=128)
         first = i == 0
         corr = []
         for j in cutlass.range_constexpr(RH):
@@ -1154,29 +1129,31 @@ class ErgoAttnTcKernel:
             mbarrier_wait_address(
                 smem + B_PEMPTY + 8 * ((i - 1) % PBUF), ((i - 1) // PBUF) & 1
             )
-            tc_fence_after()
+            tcgen05.fence_after_thread_sync()
             ocol = lane_t + T_O + 2 * RH * rg
             o = self.ld_rows(ocol)
-            tmem_wait_ld()
+            tcgen05.wait_ld()
             row_of = [2 * (q // 4) + q % 2 for q in range(2 * RH)]
             for k in cutlass.range_constexpr(2 * RH // 8):
-                tmem_st8(
+                _tmem_st(
                     ocol + 8 * k,
                     [
                         mul_ftz_f32(o[8 * k + e], corr[row_of[8 * k + e]])
                         for e in range(8)
                     ],
+                    8,
                 )
             if const_expr((2 * RH) % 8):
                 k = 2 * RH // 8
-                tmem_st4(
+                _tmem_st(
                     ocol + 8 * k,
                     [
                         mul_ftz_f32(o[8 * k + e], corr[row_of[8 * k + e]])
                         for e in range(4)
                     ],
+                    4,
                 )
-            tmem_wait_st()
+            tcgen05.wait_st()
 
     def merge8(self, lses, vs, dst, dst_lse, write_lse) -> None:
         mx = Float32(NEG_BIG)
@@ -1191,7 +1168,7 @@ class ErgoAttnTcKernel:
                 x0, x1 = f16x2_to_f32x2(vs[z][k])
                 acc[2 * k] = fma_ftz_f32(w, x0, acc[2 * k])
                 acc[2 * k + 1] = fma_ftz_f32(w, x1, acc[2 * k + 1])
-        inv = positive_or_zero(sw, rcp_approx_ftz(sw))
+        inv = cutlass.select_(sw > Float32(0.0), rcp_approx_ftz(sw), Float32(0.0))
         store_global_u32x4_words(
             dst,
             [
@@ -1202,7 +1179,9 @@ class ErgoAttnTcKernel:
             ],
         )
         store_global_f32_address(
-            dst_lse, add_ftz_f32(mx, lg2_approx_ftz(sw)), Int32(write_lse)
+            dst_lse,
+            add_ftz_f32(mx, cute.math.log2(sw, fastmath=True)),
+            Int32(write_lse),
         )
 
 
