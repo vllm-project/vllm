@@ -10,6 +10,7 @@ import importlib
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -188,7 +189,6 @@ def test_scaled_mm_td_matches_plain(M, N, K, in_dtype, use_scalar_scale_a, use_b
 def test_triton_int8_linear_asymmetric_matches_exact(M, static):
     # An outlier channel gives a large zero point whose term nearly cancels
     # A_q @ B_q; subtracting it after rounding to bf16 loses the result.
-    from vllm import _custom_ops as ops
     from vllm.model_executor.kernels.linear.int8 import (
         Int8LinearLayerConfig,
         TritonInt8LinearKernel,
@@ -230,3 +230,52 @@ def test_triton_int8_linear_asymmetric_matches_exact(M, static):
     acc = (x_q.double() - x_zp.double()) @ w_q.double()
     ref = x_s.double().reshape(-1, 1) * acc * w_s.double().T
     torch.testing.assert_close(out, ref.to(out.dtype), rtol=2**-7, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Asymmetric int8 activation quantization runs on CUDA-alike.",
+)
+@pytest.mark.parametrize("m,n,k", [(1, 16, 4096), (65, 17, 4097)])
+def test_triton_dynamic_int8_large_zero_point_correction(m, n, k):
+    x = torch.ones((m, k), device=device, dtype=torch.bfloat16)
+    x[:, k // 2 :] = 1.0625
+    x[1::3].neg_()
+    x[2::3].sub_(1.0)
+    a, a_scale, azp = ops.scaled_int8_quant(x, symmetric=False)
+    assert azp is not None
+    b = torch.full((n, k), 127, device=device, dtype=torch.int8).t()
+    b[:, 1::2].neg_()
+    b_scale = torch.full((n, 1), 1 / 127, device=device)
+    colsum = b.sum(dim=0, dtype=torch.int32)
+
+    out = triton_scaled_mm(a, b, a_scale, b_scale, x.dtype, azp_adj=colsum, azp=azp)
+    b_i64 = b.cpu().to(torch.int64)
+    azp_i64 = azp.cpu().to(torch.int64)
+    assert azp_i64[0, 0] * b_i64[:, 0].sum() < torch.iinfo(torch.int32).min
+    acc = (a.cpu().to(torch.int64) - azp_i64) @ b_i64
+    ref = acc.double() * a_scale.cpu().double() * b_scale.cpu().double().T
+    torch.testing.assert_close(out.cpu(), ref.to(x.dtype), rtol=0, atol=0)
+
+
+def test_triton_int8_zero_point_correction_before_scaling():
+    k, n = 4096, 16
+    a = torch.full((2, k), 127, device=device, dtype=torch.int8)
+    a[:, 0] = 126
+    b = torch.full((n, k), 127, device=device, dtype=torch.int8).t()
+    b[0, :] = 1
+    # The first row has a corrected dot product of -1 despite both terms
+    # exceeding FP32's exact integer precision. The second row overflows
+    # INT32 only in the subtraction.
+    azp = torch.tensor([[127], [-4096]], device=device, dtype=torch.int32)
+    a_scale = torch.full((2, 1), 2**-10, device=device)
+    b_scale = torch.full((n, 1), 2**-11, device=device)
+    colsum = b.sum(dim=0, dtype=torch.int32)
+
+    out = triton_scaled_mm(
+        a, b, a_scale, b_scale, torch.float32, azp_adj=colsum, azp=azp
+    )
+    centered = a.cpu().to(torch.int64) - azp.cpu().to(torch.int64)
+    acc = centered @ b.cpu().to(torch.int64)
+    ref = acc.double() * a_scale.cpu().double() * b_scale.cpu().double().T
+    torch.testing.assert_close(out.cpu(), ref.float(), rtol=0, atol=0)

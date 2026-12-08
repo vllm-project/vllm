@@ -573,6 +573,51 @@ def test_cutlass_int8_azp(
         )
 
 
+@pytest.mark.skipif(
+    not 75 <= capability_int < 100,
+    reason="CUTLASS INT8 zero-point epilogues target Turing through Hopper.",
+)
+@pytest.mark.parametrize("offset", [0.0, 1.0], ids=["ordinary", "large-correction"])
+def test_cutlass_dynamic_int8_zero_point_correction(offset):
+    m, n, k = 1, 16, 4096
+    x = torch.full((m, k), offset, device="cuda", dtype=torch.bfloat16)
+    x[:, k // 2 :] = offset + 0.0625
+    a, a_scale, azp = ops.scaled_int8_quant(x, symmetric=False)
+    assert azp is not None
+    b = torch.full((n, k), 127, device="cuda", dtype=torch.int8).t()
+    b_scale = torch.full((n,), 1 / 127, device="cuda")
+    colsum = b.sum(dim=0, dtype=torch.int32)
+
+    out = ops.cutlass_scaled_mm_azp(a, b, a_scale, b_scale, x.dtype, colsum, azp)
+    centered = a.cpu().to(torch.int64) - azp.cpu().to(torch.int64)
+    acc = centered @ b.cpu().to(torch.int64)
+    ref = acc.double() * a_scale.cpu().double() * b_scale.cpu().double()
+    torch.testing.assert_close(out.cpu(), ref.to(x.dtype), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not 75 <= capability_int < 100,
+    reason="CUTLASS INT8 zero-point epilogues target Turing through Hopper.",
+)
+def test_cutlass_int8_zero_point_correction_before_scaling():
+    n, k = 16, 4096
+    a = torch.full((2, k), 127, device="cuda", dtype=torch.int8)
+    a[:, 0] = 126
+    b = torch.full((n, k), 127, device="cuda", dtype=torch.int8).t()
+    b[0, :] = 1
+    # Cover cancellation below FP32's resolution and subtraction overflow.
+    azp = torch.tensor([[127], [-4096]], device="cuda", dtype=torch.int32)
+    a_scale = torch.full((2, 1), 2**-10, device="cuda")
+    b_scale = torch.full((n,), 2**-11, device="cuda")
+    colsum = b.sum(dim=0, dtype=torch.int32)
+    out_dtype = torch.bfloat16
+    out = ops.cutlass_scaled_mm_azp(a, b, a_scale, b_scale, out_dtype, colsum, azp)
+    centered = a.cpu().to(torch.int64) - azp.cpu().to(torch.int64)
+    acc = centered @ b.cpu().to(torch.int64)
+    ref = acc.double() * a_scale.cpu().double() * b_scale.cpu().double()
+    torch.testing.assert_close(out.cpu(), ref.to(out_dtype), rtol=0, atol=0)
+
+
 # Test working with a subset of A and B
 def test_cutlass_subset():
     big_m, big_n, big_k = 1024, 1024, 1024

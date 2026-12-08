@@ -239,24 +239,58 @@ __global__ void dynamic_scaled_int8_azp_quant_kernel(
 
   __shared__ float scale_sh;
   __shared__ azp_t azp_sh;
+  __shared__ double wide_inv_s_sh;
   if (tid == 0) {
     float s = (mm.max - mm.min) / 255.f;
-    float zp = nearbyintf(-128.f - mm.min / s);  // round-to-even
+    const float zp = s > 0.f ? nearbyintf(-128.f - mm.min / s) : 0.f;
+    wide_inv_s_sh = 0.0;
+    // Large offsets need more fractional precision when rounding x / s.
+    if (s >= std::numeric_limits<float>::min() && isfinite(s) &&
+        fabsf(zp) < 0x1p16f) {
+      azp_sh = static_cast<azp_t>(zp);
+    } else {
+      const double range = static_cast<double>(mm.max) - mm.min;
+      if (range == 0.0) {
+        // A constant row is exactly representable with code 0 or +/-1.
+        s = mm.max == 0.f ? 1.f : fabsf(mm.max);
+        azp_sh = 0;
+      } else {
+        s = static_cast<float>(range / 255.0);
+        if (s < std::numeric_limits<float>::min() && 255.0 * s < range) {
+          // Round subnormal scales up so that the range still fits.
+          s = nextafterf(s, std::numeric_limits<float>::infinity());
+        }
+        double wide_zp = nearbyint(-128.0 - mm.min / static_cast<double>(s));
+        if (wide_zp < std::numeric_limits<azp_t>::min() ||
+            wide_zp > std::numeric_limits<azp_t>::max()) {
+          // Reserve headroom for rounding the FP32 scale and zero point.
+          s = fmaxf(fabsf(mm.min), fabsf(mm.max)) * 0x1p-30f;
+          wide_zp = nearbyint(-128.0 - mm.min / static_cast<double>(s));
+        }
+        azp_sh = static_cast<azp_t>(wide_zp);
+      }
+      wide_inv_s_sh = 1.0 / s;
+    }
     scale_sh = s;
-    azp_sh = azp_t(zp);
     scale_out[blockIdx.x] = s;
     azp_out[blockIdx.x] = azp_sh;
   }
   __syncthreads();
 
   const float inv_s = 1.f / scale_sh;
+  const double wide_inv_s = wide_inv_s_sh;
   const azp_t azp = azp_sh;
 
   vectorize_with_alignment<16>(
       row_in, row_out, hidden_size, tid, stride,
       [=] __device__(int8_t& dst, const scalar_t& src) {
-        const auto v = static_cast<float>(src) * inv_s;
-        dst = int32_to_int8(float_to_int32_rn(v) + azp);
+        const float v = static_cast<float>(src);
+        if (wide_inv_s != 0.0) {
+          const double code = nearbyint(v * wide_inv_s) + azp;
+          dst = float_to_int8_rn(static_cast<float>(code));
+        } else {
+          dst = int32_to_int8(float_to_int32_rn(v * inv_s) + azp);
+        }
       });
 }
 

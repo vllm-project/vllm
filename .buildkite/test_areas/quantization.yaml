@@ -18,6 +18,7 @@ steps:
   - vllm/models/deepseek_v41/quant_config.py
   - vllm/utils/humming.py
   - vllm/v1/attention/ops/int4_per_token_head.py
+  - tests/kernels/quantization/test_cutlass_scaled_mm.py
   - tests/quantization
   - tests/single_rank_group.py
   - requirements/test/quantization_deps_cuda.txt
@@ -30,6 +31,7 @@ steps:
   # The SM90-only checkpoint currently contains a removed weight_chan_scale
   # parameter. It was not exercised by the previous L4 job.
   - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
+  - pytest -v -s tests/kernels/quantization/test_cutlass_scaled_mm.py -k zero_point_correction
   mirror:
     amd:
       label: ":amd: (MI300) Quantization"

@@ -138,14 +138,14 @@ def scaled_mm_kernel(
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
-    # Asymmetric int8: subtract the zero-point term while the accumulator is
-    # still exact int32, giving A_q @ B_q - azp * azp_adj. Without a per-token
-    # azp, azp_adj already has the per-tensor azp folded in.
+    # Apply the integer zero-point correction before floating-point scaling.
+    # Without a per-token azp, azp_adj already has the per-tensor azp folded in.
     if azp_adj_ptr is not None:
         azp_adj = tl.load(azp_adj_ptr + offsets_bn, mask=masks_bn, other=0)
         if azp_ptr is not None:
             azp = tl.load(azp_ptr + offsets_am, mask=masks_am, other=0)
-            accumulator -= azp[:, None] * azp_adj[None, :]
+            correction = azp[:, None].to(tl.int64) * azp_adj[None, :]
+            accumulator = accumulator.to(tl.int64) - correction
         else:
             accumulator -= azp_adj[None, :]
 

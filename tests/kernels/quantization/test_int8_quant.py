@@ -102,6 +102,47 @@ def test_dynamic_scaled_int8_azp_quant(
     opcheck_int8_quant_dynamic(ops_out, x, False)
 
 
+@pytest.mark.parametrize(
+    "lo,hi,keep_scale",
+    [
+        pytest.param(0.0, 0.0, False, id="zero"),
+        pytest.param(1.5, 1.5, False, id="positive-constant"),
+        pytest.param(-1.5, -1.5, False, id="negative-constant"),
+        pytest.param(1.0, 1.0625, True, id="positive-shift"),
+        pytest.param(-1.0625, -1.0, True, id="negative-shift"),
+        pytest.param(1.0, 1.0 + 2**-23, True, id="int32-zero-point"),
+        pytest.param(1.5, 1.5 + 2**-23, False, id="below-int32"),
+        pytest.param(-1.5 - 2**-23, -1.5, False, id="above-int32"),
+        pytest.param(0.0, 300 * 2**-149, False, id="subnormal-scale"),
+        pytest.param(
+            -torch.finfo(torch.float32).max,
+            torch.finfo(torch.float32).max,
+            True,
+            id="overflowing-range",
+        ),
+    ],
+)
+def test_dynamic_scaled_int8_azp_quant_narrow_range(lo, hi, keep_scale):
+    x = torch.tensor([[lo, hi] * 8 + [lo]], device="cuda", dtype=torch.float32)
+    q, scale, azp = scaled_int8_quant(x, symmetric=False)
+
+    assert scale.dtype == torch.float32
+    assert (torch.isfinite(scale) & (scale > 0)).all()
+    assert azp is not None and azp.dtype == torch.int32
+    dq = (q.to(torch.int64) - azp.to(torch.int64)).double() * scale.double()
+    if lo == hi:
+        torch.testing.assert_close(dq, x.double(), rtol=0, atol=0)
+    else:
+        # Allow FP32 normalization error in addition to rounding by half a step.
+        error_bound = (0.51 * scale.double()).clamp(max=hi - lo)
+        assert ((dq - x.double()).abs() <= error_bound).all()
+        assert q[0, 0] != q[0, 1]
+    if keep_scale:
+        torch.testing.assert_close(
+            scale, torch.full_like(scale, (hi - lo) / 255), rtol=2**-22, atol=0
+        )
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
