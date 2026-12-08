@@ -330,25 +330,40 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
 
 ## How to Test
 
-- **Refit test (models).** Add a case to `REFIT_CASES` in
-  [tests/model_executor/model_loader/test_reload_refit.py](../../../tests/model_executor/model_loader/test_reload_refit.py).
-  It cold-starts on checkpoint A with CUDA graphs, reloads B and then A, and
-  checks that every reachable tensor equals a fresh start, that no tensor
-  moved, and that outputs match. Mark slow cases `marks=NIGHTLY`.
-- **Quant methods and kernels.** Add your method to `CASES` (and
-  `RELOAD_CASES` for a kernel backend) in
-  [test_keep_param_objects.py](../../../tests/quantization/test_keep_param_objects.py),
-  which checks that parameter objects and kernel tensor addresses are kept.
-  [test_reload_moe_kernels.py](../../../tests/model_executor/model_loader/test_reload_moe_kernels.py)
-  serves an MoE model and checks that kernel tensors stay put across a reload.
-- **Toy model.**
-  [test_direct_reload.py](../../../tests/model_executor/model_loader/test_direct_reload.py)
-  covers each hazard on a small model, without a checkpoint.
-- **Strict mode.** `VLLM_RELOAD_MODE=direct` raises on most refused
-  configurations (see
-  [Refused Configurations](../../training/weight_updates/direct_reload.md#refused-configurations)),
-  so you know your setup is not silently reloading layerwise.
-- **On a server.** The [Weight Checker](../../training/weight_updates/weight_checker.md)
-  confirms an update landed on every rank. To push a checkpoint without a
-  trainer, see
-  [Verifying a New Model Without a Trainer](../../training/weight_updates/README.md#verifying-a-new-model-without-a-trainer).
+1. **Refit test, for a model.** Add a case to `REFIT_CASES` in
+   [tests/model_executor/model_loader/test_reload_refit.py](../../../tests/model_executor/model_loader/test_reload_refit.py),
+   with a small checkpoint where you can (mark slow cases `marks=NIGHTLY`).
+   This is the check that proves a model reload-safe. The engine cold-starts
+   on checkpoint A with CUDA graphs, reloads a perturbed B, then A, in
+   chunks and optionally inside a level-2 sleep. After each reload, on every
+   rank:
+
+    | Checks | Catches |
+    | - | - |
+    | Every tensor and scalar reachable from the model, buffers and kernel state included, equals a fresh engine started on the same weights | Missed writes, and derived state that post-load processing did not rebuild |
+    | No tensor moved | Captured CUDA graphs reading freed memory |
+    | No allocator block appeared or disappeared; peak memory stays bounded | Reallocation and leaks |
+    | Reloaded A decodes exactly as cold A, reloaded B close to a fresh B | End-to-end output errors |
+
+2. **Quant methods and kernels.** Add your method to `CASES` (and
+   `RELOAD_CASES` for a kernel backend) in
+   [test_keep_param_objects.py](../../../tests/quantization/test_keep_param_objects.py),
+   which reloads one layer and checks parameter objects, kernel tensor
+   addresses and values against a fresh start.
+   [test_reload_moe_kernels.py](../../../tests/model_executor/model_loader/test_reload_moe_kernels.py)
+   does the same on a served MoE model.
+3. **Toy model.**
+   [test_direct_reload.py](../../../tests/model_executor/model_loader/test_direct_reload.py)
+   covers each hazard on a small model, without a checkpoint.
+4. **Strict mode.** Run with `VLLM_RELOAD_MODE=direct`, which raises on most
+   refused configurations (see
+   [Refused Configurations](../../training/weight_updates/direct_reload.md#refused-configurations))
+   instead of silently reloading layerwise.
+5. **On your deployment.** The
+   [Weight Checker](../../training/weight_updates/weight_checker.md) is a
+   smoke test of your trainer and transport: it hashes the parameters, zeroes
+   them, and checks that resending the same weights restores them. It checks
+   parameters only, and only a same-weight round trip, so it misses stale
+   derived state and moved tensors; it does not replace the refit test. To
+   push a checkpoint without a trainer, see
+   [Verifying a New Model Without a Trainer](../../training/weight_updates/README.md#verifying-a-new-model-without-a-trainer).

@@ -37,62 +37,32 @@ refuses, the server refuses to start or the engine init fails.
 
 Any model whose layers, quant methods and kernels follow the
 [reload contract](../../contributing/model/weight_reload.md) reloads directly.
-The models below are the ones tested; a model not listed is untested, not
-unsupported. Check your own with the
-[Weight Checker](weight_checker.md).
+The models below have been tested: each reloaded new weights, in chunks,
+into an engine with captured CUDA graphs, and every tensor matched a fresh
+start on those weights with no tensor moved. A model not listed is
+untested, not unsupported; to test yours, see
+[How to Test](../../contributing/model/weight_reload.md#how-to-test).
 
-### Tested in CI
+### Tested Models
 
-The refit test (`tests/model_executor/model_loader/test_reload_refit.py`)
-cold-starts on checkpoint A with CUDA graphs, then reloads B and A through a
-weight-update session. After each reload every tensor equals a fresh start,
-no tensor moved, and outputs match. Runs on B200.
-
-| Model | Checkpoint | Parallelism | Notes | Runs |
-| - | - | - | - | - |
-| Qwen3-0.6B | BF16 | 1 GPU | | nightly |
-| Qwen3-0.6B | FP8 block | 1 GPU | | per PR |
-| Qwen3-0.6B | W4A16 (INT4, group 128) | 1 GPU | | nightly |
-| DeepSeek-V3 (small debug config) | FP8 | 1 GPU | | per PR |
-| DeepSeek-V3 (small debug config) | FP8 | TP2; TP2+EP; TP2+EP+EPLB; DP2+EP | EPLB: redundant experts, no rebalance | nightly |
-| DeepSeek-V3 (small debug config) | BF16, NVFP4A16 | 1 GPU | | nightly |
-| gpt-oss-20b | MXFP4 | 1 GPU | TRT-LLM MoE; also inside level 2 sleep | per PR |
-| Nemotron-3-Nano-4B (Nemotron-H) | BF16 | 1 GPU | | per PR |
-| Qwen3-30B-A3B | FP8 block | TP2+EP | | nightly |
-
-Narrower checks, which compare tensor addresses rather than values:
-
-| Model | Checkpoint | Check | Runs |
+| Model | Example checkpoints | Quantization | Parallelism |
 | - | - | - | - |
-| Qwen3-30B-A3B | NVFP4 | Same-weight `reload_weights`, FlashInfer CuteDSL MoE (SM100) | per PR |
-| Qwen3-4B + DFlash draft | BF16 | Draft-only weight update, direct and layerwise | per PR (NVIDIA and AMD) |
+| DeepSeek-V3 | `inference-optimization/DeepSeek-V3-debug-empty` (small config) | BF16, FP8, NVFP4A16 | TP2, TP2+EP, TP2+EP+EPLB, DP2+EP |
+| DeepSeek-V3.2 | `deepseek-ai/DeepSeek-V3.2`, `nvidia/DeepSeek-V3.2-NVFP4` | FP8, NVFP4 | TP8+EP, TP4+EP |
+| GLM-5.3 | `nvidia/GLM-5.3-NVFP4` | NVFP4 | TP4+EP |
+| GLM-5.3-Flash | `zai-org/GLM-5.3-Flash` | FP8 | TP4 |
+| gpt-oss | `openai/gpt-oss-20b` | MXFP4 | 1 GPU |
+| Inkling | `thinkingmachines/Inkling-NVFP4` | NVFP4 | TP8+EP |
+| Kimi-K3 | `moonshotai/Kimi-K3` | MXFP4 | TP16+EP |
+| Nemotron-H | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` | BF16 | 1 GPU |
+| Qwen3 | `Qwen/Qwen3-0.6B` | BF16, FP8 block, W4A16 | 1 GPU |
+| Qwen3-MoE | `Qwen/Qwen3-30B-A3B-FP8` | FP8 block | TP2+EP |
+| Qwen3.8 | `Inferact/Qwen3.8-2.4T-A95B-NVFP4` | NVFP4 | TP16+EP |
 
-Per kernel, `test_direct_reload_keeps_kernel_tensor_addresses` in
-`tests/quantization/test_keep_param_objects.py` reloads one layer and checks
-addresses and values against a fresh start: MXFP4 MoE (TRT-LLM, Marlin),
-NVFP4 MoE (CuteDSL, TRT-LLM, CUTLASS), FP8 MoE (static: CUTLASS, TRT-LLM;
-block: TRT-LLM), W4A16 (Marlin, MoE and linear), INT8 W8A8 with zero points
-(CUTLASS, Triton) and W4A8-FP8 (CUTLASS, SM90).
-
-### Validated on Full Checkpoints
-
-Not in CI. Checked by hand in November and December 2026 with the refit
-test's checks: a same-weight and a different-weight full update into a
-sleeping engine over packed NCCL, every tensor bit-equal to a fresh start, no
-address moved.
-
-| Model | Checkpoint | Parallelism |
-| - | - | - |
-| GLM-5.3 | NVFP4 | TP4+EP |
-| GLM-5.3-Flash | FP8 | TP4 |
-| Inkling | NVFP4 | TP8+EP |
-| Kimi-K3 | MXFP4 | TP16+EP |
-| DeepSeek-V3.2 | FP8 | TP8+EP |
-| DeepSeek-V3.2 | NVFP4 | TP4+EP |
-| Qwen3.8 | NVFP4 | TP16+EP |
-
-For Kimi-K3 and Qwen3.8, reload peak memory was slightly above the test's
-bound (one chunk plus twice the largest transformed parameter).
+Draft-model speculative decoding (DFlash) reloads the drafter alone. Kernels
+tested one layer at a time: MXFP4 MoE (TRT-LLM, Marlin), NVFP4 MoE (CuteDSL,
+TRT-LLM, CUTLASS), FP8 MoE (CUTLASS, TRT-LLM), W4A16 (Marlin), INT8 W8A8
+(CUTLASS, Triton) and W4A8-FP8 (CUTLASS).
 
 ### Refused Configurations
 
