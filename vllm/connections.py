@@ -3,12 +3,21 @@
 
 import asyncio
 import functools
+import inspect
 import socket
 import threading
 import time
-from collections.abc import Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    MutableMapping,
+)
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
+from urllib.parse import urljoin
 
 import aiohttp
 import requests
@@ -18,6 +27,12 @@ from urllib3.util.ssltransport import SSLTransport
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.utils.media_address_pinning import (
+    pin_addresses,
+    pinned_async_session,
+    pinned_sync_session,
+    proxy_applies,
+)
 from vllm.utils.mem_constants import KiB_bytes, MiB_bytes
 from vllm.version import __version__ as VLLM_VERSION
 
@@ -31,6 +46,29 @@ _T = TypeVar("_T")
 # per-attempt timeout and sleeps _RETRY_BACKOFF_FACTOR ** N seconds.
 _RETRY_BACKOFF_FACTOR = 4
 _RESPONSE_READ_CHUNK_SIZE = 64 * KiB_bytes
+
+# Cap on hops followed by the guarded (validate_url) fetch path below.
+_MEDIA_MAX_REDIRECTS = 5
+_MEDIA_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+def _next_redirect_url(current_url: str, location: str | None) -> str:
+    """Resolve a redirect Location against the URL that produced it."""
+    if not location:
+        raise ValueError(f"Redirect from {current_url} has no Location header")
+    return urljoin(current_url, location)
+
+
+def _dial_url(url: str) -> str:
+    """Re-serialize a URL from its urllib3 parse before dialing it.
+
+    Callers validate the urllib3 parse of a URL, but the HTTP clients may
+    parse the same text differently (aiohttp uses yarl; e.g. backslash-@
+    attacks dial a different host than urllib3 reports). Dialing the
+    re-serialized URL guarantees the dialed host is the validated one.
+    Same defense as run_batch's URL normalization.
+    """
+    return parse_url(url).url or url
 
 
 class HTTPResponseSizeExceededError(VLLMValidationError):
@@ -485,6 +523,8 @@ class HTTPConnection:
 
         self._sync_client: requests.Session | None = None
         self._async_client: aiohttp.ClientSession | None = None
+        self._pinned_sync_client: requests.Session | None = None
+        self._pinned_async_client: aiohttp.ClientSession | None = None
 
     def get_sync_client(self) -> requests.Session:
         if self._sync_client is None or not self.reuse_client:
@@ -499,6 +539,18 @@ class HTTPConnection:
             self._async_client = aiohttp.ClientSession(trust_env=True)
 
         return self._async_client
+
+    def get_pinned_sync_client(self) -> requests.Session:
+        if self._pinned_sync_client is None or not self.reuse_client:
+            self._pinned_sync_client = pinned_sync_session()
+
+        return self._pinned_sync_client
+
+    async def get_pinned_async_client(self) -> aiohttp.ClientSession:
+        if self._pinned_async_client is None or not self.reuse_client:
+            self._pinned_async_client = pinned_async_session()
+
+        return self._pinned_async_client
 
     def _validate_http_url(self, url: str):
         parsed_url = parse_url(url)
@@ -520,10 +572,11 @@ class HTTPConnection:
         extra_headers: Mapping[str, str] | None = None,
         allow_redirects: bool = True,
         deadline: float | None = None,
+        pinned: bool = False,
     ):
         self._validate_http_url(url)
 
-        client = self.get_sync_client()
+        client = self.get_pinned_sync_client() if pinned else self.get_sync_client()
         extra_headers = extra_headers or {}
         # Requests can consume redirect bodies before returning the response.
         hooks = None
@@ -551,10 +604,15 @@ class HTTPConnection:
         timeout: float | None = None,
         extra_headers: Mapping[str, str] | None = None,
         allow_redirects: bool = True,
+        pinned: bool = False,
     ):
         self._validate_http_url(url)
 
-        client = await self.get_async_client()
+        client = (
+            await self.get_pinned_async_client()
+            if pinned
+            else await self.get_async_client()
+        )
         extra_headers = extra_headers or {}
 
         return client.get(
@@ -574,17 +632,54 @@ class HTTPConnection:
         max_bytes: int | None = None,
         request_budget: MediaRequestDownloadBudget | None = None,
         deadline: float | None = None,
+        validate_url: Callable[[str], Iterable[str] | None] | None = None,
     ) -> bytes:
-        with self.get_response(
-            url,
-            stream=True,
-            timeout=timeout,
-            allow_redirects=allow_redirects,
-            deadline=deadline,
-        ) as r:
-            r.raise_for_status()
+        if validate_url is None:
+            with self.get_response(
+                url,
+                stream=True,
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+                deadline=deadline,
+            ) as r:
+                r.raise_for_status()
 
-            return _read_response_bytes(r, max_bytes, request_budget, deadline)
+                return _read_response_bytes(r, max_bytes, request_budget, deadline)
+
+        # Guarded fetch: redirects are followed manually so `validate_url`
+        # can check (e.g. DNS-resolve and filter) every hop *before* it is
+        # requested. A 3xx reached with redirects disabled is returned as
+        # the body, matching the unguarded path.
+        current_url = url
+        for _ in range(_MEDIA_MAX_REDIRECTS + 1):
+            approved = validate_url(current_url)
+            # Dial the validated, re-serialized URL (see _dial_url), and
+            # resolve the next Location against what we actually dialed.
+            request_url = _dial_url(current_url)
+            # Pin the addresses the validator approved so the connection is
+            # dialed to one of them and not to a rebound answer.
+            pinned = not proxy_applies(request_url) and pin_addresses(
+                parse_url(request_url).host, approved
+            )
+            with self.get_response(
+                request_url,
+                stream=True,
+                timeout=timeout,
+                allow_redirects=False,
+                deadline=deadline,
+                pinned=pinned,
+            ) as r:
+                if allow_redirects and r.status_code in _MEDIA_REDIRECT_STATUSES:
+                    current_url = _next_redirect_url(
+                        request_url, r.headers.get("Location")
+                    )
+                    continue
+                r.raise_for_status()
+                return _read_response_bytes(r, max_bytes, request_budget, deadline)
+        raise ValueError(
+            f"Too many redirects (more than {_MEDIA_MAX_REDIRECTS}) "
+            f"while fetching {url}"
+        )
 
     @_async_retry
     async def async_get_bytes(
@@ -596,15 +691,52 @@ class HTTPConnection:
         max_bytes: int | None = None,
         request_budget: MediaRequestDownloadBudget | None = None,
         deadline: float | None = None,
+        validate_url: (
+            Callable[[str], Awaitable[Iterable[str] | None] | Iterable[str] | None]
+            | None
+        ) = None,
     ) -> bytes:
-        async with await self.get_async_response(
-            url,
-            timeout=timeout,
-            allow_redirects=allow_redirects,
-        ) as r:
-            r.raise_for_status()
+        if validate_url is None:
+            async with await self.get_async_response(
+                url,
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+            ) as r:
+                r.raise_for_status()
 
-            return await _async_read_response_bytes(r, max_bytes, request_budget)
+                return await _async_read_response_bytes(r, max_bytes, request_budget)
+
+        # Guarded fetch: see get_bytes. The validator may be a sync callable
+        # or a coroutine function; DNS work must run off the event loop.
+        current_url = url
+        for _ in range(_MEDIA_MAX_REDIRECTS + 1):
+            approved = validate_url(current_url)
+            if inspect.isawaitable(approved):
+                approved = await approved
+            # Dial the validated, re-serialized URL (see _dial_url), and
+            # resolve the next Location against what we actually dialed.
+            # This closes the urllib3/yarl backslash-@ parser differential.
+            request_url = _dial_url(current_url)
+            pinned = not proxy_applies(request_url) and pin_addresses(
+                parse_url(request_url).host, approved
+            )
+            async with await self.get_async_response(
+                request_url,
+                timeout=timeout,
+                allow_redirects=False,
+                pinned=pinned,
+            ) as r:
+                if allow_redirects and r.status in _MEDIA_REDIRECT_STATUSES:
+                    current_url = _next_redirect_url(
+                        request_url, r.headers.get("Location")
+                    )
+                    continue
+                r.raise_for_status()
+                return await _async_read_response_bytes(r, max_bytes, request_budget)
+        raise ValueError(
+            f"Too many redirects (more than {_MEDIA_MAX_REDIRECTS}) "
+            f"while fetching {url}"
+        )
 
     def get_text(self, url: str, *, timeout: float | None = None) -> str:
         with self.get_response(url, timeout=timeout) as r:

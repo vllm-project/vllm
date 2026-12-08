@@ -8,6 +8,7 @@ HTTP 422 instead of 500.
 """
 
 import errno
+import socket
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -200,6 +201,9 @@ class TestMediaConnectorErrorHandling:
 
     def test_fetch_image_dns_error_retried_then_422(self, monkeypatch):
         """The retry loop in HTTPConnection runs before the error is wrapped."""
+        # Exercise the unguarded transport: with per-hop validation on, the
+        # host is resolved by the validator before this request is made.
+        monkeypatch.setenv("VLLM_MEDIA_EGRESS_BLOCK_PRIVATE", "0")
         monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "3")
         monkeypatch.setattr("vllm.connections.time.sleep", lambda _: None)
         connector = MediaConnector(connection=HTTPConnection())
@@ -214,6 +218,26 @@ class TestMediaConnectorErrorHandling:
             connector.fetch_image("https://nonexistent.example/image.jpg")
 
         assert mock_get.call_count == 3
+
+    def test_fetch_image_dns_error_in_guard_retried_then_422(self, monkeypatch):
+        """DNS failures inside the per-hop validator are retried as well."""
+        monkeypatch.setenv("VLLM_MEDIA_EGRESS_BLOCK_PRIVATE", "1")
+        monkeypatch.setenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "3")
+        monkeypatch.setattr("vllm.connections.time.sleep", lambda _: None)
+
+        calls = {"n": 0}
+
+        def failing_getaddrinfo(*args, **kwargs):
+            calls["n"] += 1
+            raise socket.gaierror("Name or service not known")
+
+        monkeypatch.setattr(socket, "getaddrinfo", failing_getaddrinfo)
+        connector = MediaConnector(connection=HTTPConnection())
+
+        with pytest.raises(VLLMUnprocessableEntityError):
+            connector.fetch_image("https://nonexistent.example/image.jpg")
+
+        assert calls["n"] == 3
 
     def test_fetch_image_download_size_limit_error(self):
         connector = MediaConnector()
