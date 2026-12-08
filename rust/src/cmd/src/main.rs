@@ -173,7 +173,7 @@ fn model_registry() -> ModelRegistry {
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Frontend(args) => {
-            args.into_config().into_server(model_registry()).serve(shutdown_signal()).await
+            args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
         }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
