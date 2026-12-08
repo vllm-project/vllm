@@ -76,12 +76,15 @@ def test_flash_attn_prepare_assigns_the_same_state_on_every_path(
     vllm_config = create_vllm_config()
     monkeypatch.setattr(type(vllm_config.model_config), "rswa_window", rswa_window)
     spec = create_standard_kv_cache_spec(vllm_config)
-    backend = FlashAttentionBackend(spec, ["layer.0"], vllm_config, "cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    backend = FlashAttentionBackend(spec, ["layer.0"], vllm_config, device)
 
     def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
-        common = create_common_attn_metadata(batch, spec.block_size, "cpu")
+        common = create_common_attn_metadata(batch, spec.block_size, device)
         if rswa_window is not None:
-            common.rswa_prefix_lens = torch.zeros(batch.batch_size, dtype=torch.int32)
+            common.rswa_prefix_lens = torch.zeros(
+                batch.batch_size, dtype=torch.int32, device=device
+            )
         return lambda: backend.prepare(common, for_cudagraph_capture=capture)
 
     paths = {name: prepare(batch) for name, batch in BATCHES.items()}
