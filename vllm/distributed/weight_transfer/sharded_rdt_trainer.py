@@ -24,7 +24,6 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.sharded_rdt_engine import (
     ShardedRDTWeightTransferInitInfo,
-    ShardedRDTWeightTransferUpdateInfo,
     check_ray_rdt_version,
     deregister_nixl_memory,
     register_nixl_memory,
@@ -119,7 +118,6 @@ class ShardedRDTTrainerWeightTransferEngine(
     backend_label = "Sharded RDT"
     backend_tag = "rdt"
     worker_init_info_cls = ShardedRDTWeightTransferInitInfo
-    worker_update_info_cls = ShardedRDTWeightTransferUpdateInfo
 
     def _remote(self, method: str, *args: Any) -> Any:
         """Call a server method; return its ref. The seam tests replace."""

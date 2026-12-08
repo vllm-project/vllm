@@ -20,7 +20,6 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from vllm.distributed.weight_transfer.base import TrainerInitInfo
 from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     ShardedNIXLWeightTransferInitInfo,
-    ShardedNIXLWeightTransferUpdateInfo,
     _NIXLAgent,
     blob_to_text,
     text_to_blob,
@@ -195,7 +194,6 @@ class ShardedNIXLTrainerWeightTransferEngine(
     backend_label = "Sharded NIXL"
     backend_tag = "nixl"
     worker_init_info_cls = ShardedNIXLWeightTransferInitInfo
-    worker_update_info_cls = ShardedNIXLWeightTransferUpdateInfo
 
     def _reach(self) -> dict:
         return dict(trainer_blobs=self._server_names)

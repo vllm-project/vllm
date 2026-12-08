@@ -52,6 +52,9 @@ from vllm.distributed.weight_transfer.sharded_common import (
     piece_nbytes,
     validate_int,
 )
+from vllm.distributed.weight_transfer.sharded_engine import (
+    ShardedWeightTransferUpdateInfo,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
 
@@ -815,9 +818,8 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
     # How a backend names itself in messages and in log tags; each sets them.
     backend_label: str
     backend_tag: str
-    # The init and update info of its workers; each backend sets them.
+    # The init info of its workers; each backend sets it.
     worker_init_info_cls: type[Any]
-    worker_update_info_cls: type[Any]
 
     def __init__(
         self,
@@ -1060,10 +1062,6 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             )
         )
 
-    def _update_payload(self) -> dict:
-        """The update info of this sync, for the workers."""
-        return asdict(self.worker_update_info_cls(sync_idx=self._sync_idx))
-
     # ---------------- per sync ----------------
 
     def send_weights(self, live_consumer_ids: Collection[int] | None = None) -> None:
@@ -1093,7 +1091,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             # the other ranks are gathering this sync: fail it on their producers
             self._fail_producers(f"start_weight_update failed: {e!r}")
             raise
-        update = self._update_payload()
+        update = asdict(ShardedWeightTransferUpdateInfo(sync_idx=self._sync_idx))
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             # the workers pull inside update_weights, alongside the gathers

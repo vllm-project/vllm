@@ -265,11 +265,6 @@ class ShardedNIXLWeightTransferInitInfo(ShardedWeightTransferInitInfo):
     """The trainer servers' NIXL blobs as text, ordered by trainer rank."""
 
 
-@dataclass
-class ShardedNIXLWeightTransferUpdateInfo(ShardedWeightTransferUpdateInfo):
-    """Update info for the sharded NIXL backend."""
-
-
 class _Pull:
     """One pull in flight: whom it asks, and what came back."""
 
@@ -442,7 +437,7 @@ class NIXLConsumerAPI(ConsumerAPI):
 class ShardedNIXLWeightTransferEngine(
     ShardedWeightTransferEngine[
         ShardedNIXLWeightTransferInitInfo,
-        ShardedNIXLWeightTransferUpdateInfo,
+        ShardedWeightTransferUpdateInfo,
     ]
 ):
     """Pull-based NIXL backend that moves only the boxes each worker's load
@@ -451,7 +446,7 @@ class ShardedNIXLWeightTransferEngine(
     """
 
     init_info_cls = ShardedNIXLWeightTransferInitInfo
-    update_info_cls = ShardedNIXLWeightTransferUpdateInfo
+    update_info_cls = ShardedWeightTransferUpdateInfo
     backend_label = "Sharded NIXL"
 
     def __init__(
