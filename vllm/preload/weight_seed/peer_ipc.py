@@ -37,7 +37,9 @@ class PeerIpcMover(WeightMover):
             torch.accelerator.set_device_index(self._device_index)
         index = torch.accelerator.current_device_index()
         gpu_uuid = None
-        if torch.accelerator.device_count() > 0 and current_platform.is_cuda_alike():
+        if torch.accelerator.device_count() > 0 and (
+            current_platform.is_cuda_alike() or current_platform.is_xpu()
+        ):
             gpu_uuid = current_platform.get_device_uuid(index)
         entries = [self._ipc_backend.export_storage(record) for record in storages]
         return {

@@ -68,23 +68,39 @@ class UnsupportedPlatformForIPCError(Exception):
     """Raised when the current platform cannot share CUDA IPC handles."""
 
 
-def check_ipc_platform_support() -> None:
-    """Hard-error unless the current platform can share CUDA IPC handles.
+def default_ipc_backend() -> str:
+    """Name of the weight-sharing backend used when none is requested.
+
+    `torch_ipc` has no XPU implementation, so XPU defaults to `vmm_ipc`.
+    """
+    return "vmm_ipc" if current_platform.is_xpu() else "torch_ipc"
+
+
+def check_ipc_platform_support(backend: str | None = None) -> None:
+    """Hard-error unless the current platform can share device memory.
 
     Only CUDA/ROCm storages get a real IPC handle from `TensorEntry`; other
-    platforms (e.g. XPU) would silently ship every storage by value instead.
+    platforms would silently ship every storage by value instead. XPU is
+    therefore limited to `vmm_ipc`.
 
     Raises:
-        UnsupportedPlatformForIPCError: If the current platform is not
-            CUDA/ROCm.
+        UnsupportedPlatformForIPCError: If the current platform does not
+            support `backend` (or any backend, when `backend` is None).
 
     """
     if current_platform.is_cuda_alike():
         return
+    if current_platform.is_xpu():
+        if backend in (None, "vmm_ipc"):
+            return
+        raise UnsupportedPlatformForIPCError(
+            f"weight cache backend {backend!r} is not supported on XPU; "
+            "use --weight-cache-backend vmm_ipc."
+        )
     raise UnsupportedPlatformForIPCError(
-        f"platform {current_platform.device_name!r} does not support CUDA IPC "
-        "weight sharing; only CUDA and ROCm are supported. Use the default "
-        "--load-format for this platform."
+        f"platform {current_platform.device_name!r} does not support IPC "
+        "weight sharing; only CUDA, ROCm and XPU are supported. Use the "
+        "default --load-format for this platform."
     )
 
 
