@@ -158,11 +158,19 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     # apply_model sends realistic_weights to the workers by pickle.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # Prompt 0's GDP in_proj GEMM rounds one way at its own 300 rows and another
+    # when Inductor pads the 2316 columns per rank (a timing choice in each
+    # compile) or when prompt 1's first block joins its step (out of process,
+    # a matter of when the engine core sees prompt 1). Both engines pad every
+    # eligible matmul, which also keeps the fused GDP front path engaged, and
+    # run the engine core in process.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    padded = {"inductor_compile_config": {"force_shape_pad": True}}
     save_tiny_checkpoint(tmp_path)
 
     mtp = {"method": "mtp", "num_speculative_tokens": 2}
-    sdsa, metrics = run(tmp_path, K, speculative_config=mtp)
-    full, _ = run(tmp_path, None)
+    sdsa, metrics = run(tmp_path, K, speculative_config=mtp, compilation_config=padded)
+    full, _ = run(tmp_path, None, compilation_config=padded)
 
     for sdsa_prompt, full_prompt in zip(sdsa, full):
         difference = prompt_logprobs(sdsa_prompt) - prompt_logprobs(full_prompt)
