@@ -22,6 +22,58 @@ from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
 
+_IM_END = "<|im_end|>"
+_THINK_CLOSE = "</think>"
+
+
+def _has_assistant_content(message: ConversationMessage) -> bool:
+    content = message.get("content")
+    if isinstance(content, str):
+        return True
+    if isinstance(content, list):
+        return len(content) > 0
+    return False
+
+
+def _keep_thinking_open(message: ConversationMessage) -> bool:
+    reasoning = message.get("reasoning") or message.get("reasoning_content")
+    return (
+        bool(reasoning)
+        and not _has_assistant_content(message)
+        and not message.get("tool_calls")
+    )
+
+
+def _strip_trailing_tokens(token_ids: list[int], suffix: list[int]) -> list[int] | None:
+    if suffix and len(token_ids) >= len(suffix) and token_ids[-len(suffix) :] == suffix:
+        return token_ids[: -len(suffix)]
+    return None
+
+
+def _strip_final_turn_terminator(
+    token_ids: list[int],
+    tokenizer: HfTokenizer,
+    *,
+    keep_thinking_open: bool,
+) -> list[int]:
+    im_end_ids = tokenizer.encode(_IM_END, add_special_tokens=False)
+    newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    stripped = _strip_trailing_tokens(token_ids, im_end_ids + newline_ids)
+    if stripped is None:
+        stripped = _strip_trailing_tokens(token_ids, im_end_ids)
+    if stripped is None:
+        raise VLLMValidationError(
+            "Qwen4 native chat encoding did not end with the expected turn "
+            "terminator for `continue_final_message`.",
+            parameter="continue_final_message",
+        )
+    if keep_thinking_open:
+        think_close_ids = tokenizer.encode(_THINK_CLOSE, add_special_tokens=False)
+        without_think_close = _strip_trailing_tokens(stripped, think_close_ids)
+        if without_think_close is not None:
+            stripped = without_think_close
+    return stripped
+
 
 def _reorder_tool_results(
     messages: list[ChatCompletionMessageParam],
@@ -100,17 +152,31 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
                 "Qwen4 native chat encoding does not accept a Jinja chat template.",
                 parameter="chat_template",
             )
-        if kwargs.pop("continue_final_message", False):
-            raise VLLMValidationError(
-                "Qwen4 native chat encoding does not support continuing "
-                "a final message.",
-                parameter="continue_final_message",
-            )
+        continue_final_message = bool(kwargs.pop("continue_final_message", False))
+        if continue_final_message:
+            if kwargs.get("add_generation_prompt", False):
+                raise VLLMValidationError(
+                    "Cannot set both `continue_final_message` and "
+                    "`add_generation_prompt` to True.",
+                    parameter="continue_final_message",
+                )
+            if not conversation or conversation[-1].get("role") != "assistant":
+                raise VLLMValidationError(
+                    "Cannot set `continue_final_message` to True when the "
+                    "last message is not from the assistant.",
+                    parameter="continue_final_message",
+                )
+            kwargs["add_generation_prompt"] = False
         if "thinking" in kwargs:
             kwargs["enable_thinking"] = kwargs.pop("thinking")
         if kwargs.get("reasoning_effort") == "none":
             kwargs["reasoning_effort"] = "off"
         tools = kwargs.pop("tools", None)
+        native_continue = continue_final_message and supports_kw(
+            tokenizer_cls.apply_chat_template,
+            "continue_final_message",
+            allow_var_kwargs=False,
+        )
         kwargs = {
             key: value
             for key, value in kwargs.items()
@@ -118,8 +184,17 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
                 tokenizer_cls.apply_chat_template, key, allow_var_kwargs=False
             )
         }
+        if native_continue:
+            kwargs["continue_final_message"] = True
         kwargs["tokenize"] = True
-        return tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
+        token_ids = tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
+        if continue_final_message and not native_continue:
+            return _strip_final_turn_terminator(
+                list(token_ids),
+                tokenizer,
+                keep_thinking_open=_keep_thinking_open(conversation[-1]),
+            )
+        return token_ids
 
     def render_messages(
         self,

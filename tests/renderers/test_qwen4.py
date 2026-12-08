@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from vllm.exceptions import VLLMValidationError
+from vllm.inputs import TokensPrompt
 from vllm.renderers import ChatParams
 from vllm.renderers.qwen4 import Qwen4Renderer, _reorder_tool_results
 from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
@@ -162,14 +163,9 @@ def test_apply_chat_template_uses_native_signature_through_pool_wrapper():
     assert kwargs["add_generation_prompt"] is False
 
 
-@pytest.mark.parametrize("key", ["chat_template", "continue_final_message"])
-def test_apply_chat_template_rejects_unsupported_options(key):
+def test_apply_chat_template_rejects_jinja_chat_template():
     renderer = _make_renderer(StubTokenizer())
-    values = {
-        "chat_template": "{{ messages }}",
-        "continue_final_message": True,
-    }
-    params = ChatParams(chat_template_kwargs={key: values[key]})
+    params = ChatParams(chat_template_kwargs={"chat_template": "{{ messages }}"})
     with pytest.raises(VLLMValidationError, match="Qwen4"):
         renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
 
@@ -274,3 +270,278 @@ def test_render_coerces_replayed_malformed_tool_arguments(arguments):
     _make_renderer(tokenizer).render_messages(messages, ChatParams())
     _, assistant = tokenizer.conversations[-1]
     assert assistant["tool_calls"][0]["function"]["arguments"] == {}
+
+
+class Qwen4ProtocolStubTokenizer(StubTokenizer):
+    """Minimal Qwen4 native encoder emitting real turn/think control token IDs."""
+
+    IM_START = 256
+    IM_END = 257
+    THINK_OPEN = 260
+    THINK_CLOSE = 261
+    NEWLINE = 10
+    TOOL_CALL = 258
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        special = {
+            "<|im_start|>": [self.IM_START],
+            "<|im_end|>": [self.IM_END],
+            "<think>": [self.THINK_OPEN],
+            "</think>": [self.THINK_CLOSE],
+            "\n": [self.NEWLINE],
+        }
+        if text in special:
+            return list(special[text])
+        return [ord(ch) for ch in text]
+
+    def apply_chat_template(
+        self,
+        conversation,
+        tools=None,
+        add_generation_prompt=True,
+        tokenize=False,
+        return_dict=False,
+        enable_thinking=None,
+        reasoning_effort=None,
+        preserve_thinking=True,
+        **kwargs,
+    ) -> list[int]:
+        super().apply_chat_template(
+            conversation,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=tokenize,
+            return_dict=return_dict,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
+            **kwargs,
+        )
+        ids: list[int] = []
+        for msg in conversation:
+            role = msg["role"]
+            ids.append(self.IM_START)
+            if role == "assistant":
+                ids.append(self.THINK_OPEN)
+                reasoning = msg.get("reasoning") or msg.get("reasoning_content")
+                if reasoning:
+                    ids.extend(self.encode(reasoning, add_special_tokens=False))
+                ids.append(self.THINK_CLOSE)
+            content = msg.get("content")
+            if isinstance(content, str):
+                ids.extend(self.encode(content, add_special_tokens=False))
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        ids.extend(self.encode(part["text"], add_special_tokens=False))
+            if role == "assistant" and msg.get("tool_calls"):
+                ids.append(self.TOOL_CALL)
+            ids.extend([self.IM_END, self.NEWLINE])
+        if add_generation_prompt:
+            ids.extend([self.IM_START, self.THINK_OPEN])
+        return ids
+
+
+class NativeContinueStubTokenizer(Qwen4ProtocolStubTokenizer):
+    def apply_chat_template(
+        self,
+        conversation,
+        tools=None,
+        add_generation_prompt=True,
+        tokenize=False,
+        return_dict=False,
+        enable_thinking=None,
+        reasoning_effort=None,
+        preserve_thinking=True,
+        *,
+        continue_final_message=False,
+        **kwargs,
+    ) -> list[int]:
+        ids = super().apply_chat_template(
+            conversation,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=tokenize,
+            return_dict=return_dict,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
+            continue_final_message=continue_final_message,
+            **kwargs,
+        )
+        if continue_final_message:
+            return ids[:-2]
+        return ids
+
+
+@pytest.mark.parametrize(
+    ("assistant_msg", "expected_tail"),
+    [
+        (
+            {"role": "assistant", "reasoning": "ok", "content": ""},
+            [
+                Qwen4ProtocolStubTokenizer.THINK_OPEN,
+                ord("o"),
+                ord("k"),
+                Qwen4ProtocolStubTokenizer.THINK_CLOSE,
+            ],
+        ),
+        (
+            {"role": "assistant", "reasoning": "ok", "content": "ans"},
+            [
+                Qwen4ProtocolStubTokenizer.THINK_OPEN,
+                ord("o"),
+                ord("k"),
+                Qwen4ProtocolStubTokenizer.THINK_CLOSE,
+                ord("a"),
+                ord("n"),
+                ord("s"),
+            ],
+        ),
+        (
+            {"role": "assistant", "content": "ans"},
+            [
+                Qwen4ProtocolStubTokenizer.THINK_OPEN,
+                Qwen4ProtocolStubTokenizer.THINK_CLOSE,
+                ord("a"),
+                ord("n"),
+                ord("s"),
+            ],
+        ),
+    ],
+)
+def test_continue_final_message_leaves_assistant_turn_open(
+    assistant_msg, expected_tail
+):
+    messages = [{"role": "user", "content": "hi"}, assistant_msg]
+    params = ChatParams(
+        chat_template_kwargs={
+            "continue_final_message": True,
+            "add_generation_prompt": False,
+        }
+    )
+    for render in ("sync", "async"):
+        tokenizer = Qwen4ProtocolStubTokenizer()
+        renderer = _make_renderer(tokenizer)
+        if render == "sync":
+            _, prompt = renderer.render_messages(messages, params)
+        else:
+            _, prompt = asyncio.run(renderer.render_messages_async(messages, params))
+        token_ids = cast(TokensPrompt, prompt)["prompt_token_ids"]
+        assert token_ids[-len(expected_tail) :] == expected_tail
+        assert token_ids[-1] != Qwen4ProtocolStubTokenizer.IM_END
+        assert tokenizer.calls[-1]["add_generation_prompt"] is False
+
+
+def test_continue_final_message_keeps_thinking_open_for_reasoning_only():
+    tokenizer = Qwen4ProtocolStubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(chat_template_kwargs={"continue_final_message": True})
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "reasoning": "step1", "content": None},
+    ]
+
+    _, prompt = renderer.render_messages(messages, params)
+    token_ids = cast(TokensPrompt, prompt)["prompt_token_ids"]
+    expected_tail = [
+        Qwen4ProtocolStubTokenizer.THINK_OPEN,
+        *[ord(ch) for ch in "step1"],
+    ]
+    assert token_ids[-len(expected_tail) :] == expected_tail
+    assert Qwen4ProtocolStubTokenizer.THINK_CLOSE not in token_ids
+    assert tokenizer.calls[-1]["add_generation_prompt"] is False
+
+
+def test_continue_final_message_keeps_think_closed_when_tool_calls_present():
+    tokenizer = Qwen4ProtocolStubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(chat_template_kwargs={"continue_final_message": True})
+    messages = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "reasoning": "plan",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "f", "arguments": "{}"},
+                }
+            ],
+        },
+    ]
+
+    _, prompt = renderer.render_messages(messages, params)
+    token_ids = cast(TokensPrompt, prompt)["prompt_token_ids"]
+    assert token_ids[-2:] == [
+        Qwen4ProtocolStubTokenizer.THINK_CLOSE,
+        Qwen4ProtocolStubTokenizer.TOOL_CALL,
+    ]
+
+
+def test_continue_final_message_validation_errors():
+    renderer = _make_renderer(Qwen4ProtocolStubTokenizer())
+
+    # Rejects conflict with add_generation_prompt=True.
+    with pytest.raises(VLLMValidationError, match="Cannot set both"):
+        renderer.render_messages(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ans"},
+            ],
+            ChatParams(
+                chat_template_kwargs={
+                    "continue_final_message": True,
+                    "add_generation_prompt": True,
+                }
+            ),
+        )
+
+    # Rejects non-assistant final message and empty conversation.
+    params = ChatParams(chat_template_kwargs={"continue_final_message": True})
+    with pytest.raises(VLLMValidationError, match="not from the assistant"):
+        renderer.render_messages([{"role": "user", "content": "hi"}], params)
+    with pytest.raises(VLLMValidationError, match="not from the assistant"):
+        renderer._apply_chat_template([], params)
+
+    # Rejects unexpected output without <|im_end|> terminator.
+    class BadTerminatorTokenizer(Qwen4ProtocolStubTokenizer):
+        def apply_chat_template(self, *args, **kwargs) -> list[int]:
+            return [1, 2, 3]
+
+    bad_renderer = _make_renderer(BadTerminatorTokenizer())
+    with pytest.raises(VLLMValidationError, match="turn terminator"):
+        bad_renderer.render_messages(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ans"},
+            ],
+            params,
+        )
+
+
+def test_continue_final_message_forwards_when_tokenizer_supports_it():
+    tokenizer = NativeContinueStubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(
+        chat_template_kwargs={
+            "continue_final_message": True,
+            "add_generation_prompt": False,
+        }
+    )
+    _, prompt = renderer.render_messages(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ans"},
+        ],
+        params,
+    )
+    assert tokenizer.calls[-1]["continue_final_message"] is True
+    assert tokenizer.calls[-1]["add_generation_prompt"] is False
+    assert cast(TokensPrompt, prompt)["prompt_token_ids"][-3:] == [
+        ord("a"),
+        ord("n"),
+        ord("s"),
+    ]
