@@ -198,7 +198,7 @@ class Rdna4Mxfp4LinearKernel(MxFp4LinearKernel):
     def executed_activation_key(
         cls, activation_quant_key: QuantKey | None
     ) -> QuantKey | None:
-        if activation_quant_key in (None, kMxfp4Dynamic):
+        if activation_quant_key == kMxfp4Dynamic:
             return kFp8DynamicTokenSym
         return activation_quant_key
 

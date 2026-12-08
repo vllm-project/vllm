@@ -39,10 +39,11 @@ and static per-tensor or dynamic per-token FP8 E4M3 activations. Compatible
 Quark and compressed-tensors checkpoints use the shared MXFP4 kernel interface.
 
 vLLM ships the RDNA4 MXFP4 kernels. Install the released `flydsl>=0.4.0`
-compiler/runtime to enable them. This is the default dense MXFP4 backend on
-RDNA4 when that runtime is available. Automatic selection uses per-token FP8
-activations for checkpoints declaring MXFP4 or unquantized activations. Checkpoints with a supported FP8 activation scheme use
-that scheme.
+compiler/runtime to enable them. On RDNA4, automatic selection prefers FlyDSL
+for checkpoints with a supported FP8 activation scheme and can use per-token FP8
+for checkpoints declaring MXFP4 activations. Weight-only MXFP4 (W4A16) requires
+a different backend. Automatic selection can fall back to a compatible backend
+such as emulation, while explicitly requesting FlyDSL for W4A16 raises an error.
 
 ```bash
 vllm serve <model>

@@ -87,17 +87,24 @@ def test_flydsl_static_fp8_requires_checkpoint_input_scale(has_static_input_scal
         assert reason is not None and "requires a checkpoint input_scale" in reason
 
 
-@pytest.mark.parametrize("activation_key", [None, kMxfp4Dynamic])
-def test_flydsl_converts_implicit_activation_defaults_only(activation_key):
-    config = MxFp4LinearLayerConfig(activation_quant_key=activation_key)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_flydsl_rejects_weight_only_mxfp4(explicit):
+    config = MxFp4LinearLayerConfig(activation_override_is_set=explicit)
+    assert not Rdna4Mxfp4LinearKernel.can_implement(config)[0]
+    assert not Rdna4Mxfp4LinearKernel._supports_quant_scheme(kMxfp4Static, None)
+    assert Rdna4Mxfp4LinearKernel.executed_activation_key(None) is None
+
+
+def test_flydsl_converts_implicit_mxfp4_activations_only():
+    config = MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
     supported, reason = Rdna4Mxfp4LinearKernel.can_implement(config)
     assert supported, reason
-    assert Rdna4Mxfp4LinearKernel.executed_activation_key(activation_key) == (
+    assert Rdna4Mxfp4LinearKernel.executed_activation_key(kMxfp4Dynamic) == (
         kFp8DynamicTokenSym
     )
 
     explicit_config = MxFp4LinearLayerConfig(
-        activation_quant_key=activation_key, activation_override_is_set=True
+        activation_quant_key=kMxfp4Dynamic, activation_override_is_set=True
     )
     supported, _ = Rdna4Mxfp4LinearKernel.can_implement(explicit_config)
     assert not supported
