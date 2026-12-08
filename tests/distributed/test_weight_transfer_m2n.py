@@ -2199,7 +2199,11 @@ def test_m2n_llm_repeated_updates_keep_captured_graphs(trainers):
         for token in (11, 12):
             ray.get([sender.send.remote(token) for sender in senders], timeout=300)
             assert ray.get(receiver.check.remote(token), timeout=300)[1] == graphs
-        ray.get([sender.close.remote() for sender in senders], timeout=60)
+        ray.get(
+            [sender.close.remote() for sender in senders]
+            + [receiver.shutdown_weight_transfer_engine.remote()],
+            timeout=60,
+        )
     finally:
         for sender in senders:
             ray.kill(sender)

@@ -471,8 +471,11 @@ ADD ./docs/mkdocs/gen_files/generate_argparse.py \
     ./docs/mkdocs/gen_files/generate_argparse.py
 ADD ./requirements/test/cuda.txt ./requirements/test/cuda.txt
 ADD ./requirements/build/hybrid-test-deps.txt ./requirements/build/hybrid-test-deps.txt
-# tests/v1/core/test_prompt_block_hash_vectors.py checks the engine against the
-# prompt block hash vectors that the Rust frontend's unit tests also use.
+# tests/v1/core/test_prompt_block_hash_vectors.py and
+# tests/v1/core/test_kv_cache_utils.py check the engine against vectors that
+# the Rust frontend's unit tests also use.
+ADD ./rust/src/engine-core-client/src/tests/kv_event_batch_vector.json \
+    ./rust/src/engine-core-client/src/tests/kv_event_batch_vector.json
 ADD ./rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json \
     ./rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
 
