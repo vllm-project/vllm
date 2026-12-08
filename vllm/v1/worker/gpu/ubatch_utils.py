@@ -3,7 +3,7 @@
 """Microbatching (DBO) helpers for the V2 GPU model runner."""
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -31,9 +31,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlice,
     UBatchSlices,
-    create_blas_handles,
     create_sm_control_context,
-    find_model_streams,
     maybe_create_ubatch_slices,
 )
 from vllm.v1.worker.ubatching import (
@@ -307,6 +305,24 @@ def merge_ubatch_outputs(outputs: list[Any]) -> Any:
     return torch.cat(outputs, dim=0)
 
 
+def _find_model_streams(model: Any) -> list[torch.cuda.Stream]:
+    """Side streams the model's modules hold, e.g. to overlap work in capture."""
+    streams: dict[int, torch.cuda.Stream] = {}
+    if not isinstance(model, torch.nn.Module):
+        return []
+    for module in model.modules():
+        for value in vars(module).values():
+            values: Iterable[Any] = (value,)
+            if isinstance(value, dict):
+                values = value.values()
+            elif isinstance(value, (list, tuple)):
+                values = value
+            for v in values:
+                if isinstance(v, torch.cuda.Stream):
+                    streams.setdefault(v.cuda_stream, v)
+    return list(streams.values())
+
+
 class UBatchRunner:
     """Runs the model on two or more microbatches that overlap each other.
 
@@ -518,7 +534,7 @@ class UBatchRunner:
         blas_streams = [compute_stream, self.comm_stream]
         if for_capture:
             if self._model_streams is None:
-                self._model_streams = find_model_streams(model)
+                self._model_streams = _find_model_streams(model)
             blas_streams += self._model_streams
         ubatch_contexts = make_ubatch_contexts(
             num_micro_batches=self.num_ubatches,
@@ -541,7 +557,15 @@ class UBatchRunner:
                 torch.accelerator.set_device_index(self.device.index)
                 if for_capture:
                     # Allocate cuBLAS workspaces before capture.
-                    create_blas_handles(blas_streams, dtype)
+                    for stream in blas_streams:
+                        with torch.cuda.stream(stream):
+                            torch.cuda.current_blas_handle()
+                            if current_platform.is_rocm():
+                                # hipBLASLt handles are per thread and stream and
+                                # only a GEMM creates one; creating it in capture
+                                # fails.
+                                x = torch.zeros(1, 1, dtype=dtype, device=self.device)
+                                torch.mm(x, x)
                 with ubatch_context:
                     outputs[ubatch_context.id] = model(**inputs)
             except BaseException as e:  # noqa: BLE001

@@ -1593,7 +1593,7 @@ def _mori_epv2_unsupported_reason(
         )
     if sdma_moves_tokens and _mori_sdma_enabled() and not envs.VLLM_MORI_EP_V2:
         # EPv1 keeps serving MORI_ENABLE_SDMA=1 by default until EPv2's AsyncLL
-        # path runs every model EPv1 does (e.g. Quark MXFP4, #66733 and #66734).
+        # path runs every model EPv1 does.
         return "MORI_ENABLE_SDMA=1 unless VLLM_MORI_EP_V2=1 opts in to AsyncLL"
     if moe_backend == "aiter_mega_moe":
         return "moe_backend=aiter_mega_moe (MegaMoE runs on MoRI EPv1 shmem)"
