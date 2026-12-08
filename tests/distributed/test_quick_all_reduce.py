@@ -354,7 +354,7 @@ def _use_pinned_aiter_flydsl_layout(monkeypatch: pytest.MonkeyPatch, tmp_path) -
     monkeypatch.setattr(aiter_ops, "is_aiter_found_and_supported", lambda: True)
     monkeypatch.setattr(aiter_ops.rocm_aiter_ops, "_AITER_ENABLED", True)
     rocm_module = types.ModuleType("vllm.platforms.rocm")
-    rocm_module.get_cdna_version = lambda: 3  # type: ignore[attr-defined]
+    rocm_module.get_cdna_version = lambda: 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", rocm_module)
 
 
