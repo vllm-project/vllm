@@ -6621,3 +6621,20 @@ steps:
   - pytest -v -s tests/kernels/attention/test_rocm_octave.py
   - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
   - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
+
+- label: ":amd: (R9700) Qwen4 Exp HC Kernels"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - vllm/models/qwen4_exp/amd/hyperconnection.py
+  - vllm/models/qwen4_exp/amd/ops/hc.py
+  - vllm/models/qwen4_exp/amd/ops/hc_rdna4.py
+  - tests/models/qwen4_exp/test_hc_ops_amd.py
+  commands:
+  - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
