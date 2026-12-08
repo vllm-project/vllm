@@ -273,8 +273,8 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
-    /// Python's media fetching and decoding settings, each set only through
-    /// its environment variable; the render server fetches media too.
+    /// Python's media access, fetching and decoding settings; the render
+    /// server fetches media too.
     #[command(flatten)]
     pub media: MediaArgs,
     /// TLS options for HTTPS/mTLS.
@@ -322,6 +322,7 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            media_access: self.media.media_access(),
             tls,
         }
     }
@@ -599,8 +600,7 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
 
-    /// Python's media fetching and decoding settings, each set only through
-    /// its environment variable.
+    /// Python's media access, fetching and decoding settings.
     #[command(flatten)]
     #[serde(flatten)]
     pub media: MediaArgs,
@@ -1203,6 +1203,7 @@ impl SharedRuntimeArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            media_access: self.media.media_access(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
