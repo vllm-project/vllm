@@ -349,7 +349,6 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             [m.name for m in metas],
             workers_per_replica=per_replica,
         )
-        router.validate()
         num_producers = self._api.connect(init_info, consumer_id)
 
         self._drop_plan()

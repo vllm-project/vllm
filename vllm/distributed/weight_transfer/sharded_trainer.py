@@ -1007,16 +1007,14 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
     def _pullers(self) -> list[int]:
         """Consumers that may pull from this rank."""
         ii = self._init_info
-        router = ShardedRouter(
+        return ShardedRouter(
             self._world,
             ii.num_consumers,
             self._owner_sets,
             self._name_owner_class,
             [m.name for m in self._meta],
             workers_per_replica=ii.workers_per_replica,
-        )
-        router.validate()
-        return router.consumers_of(self.rank)
+        ).consumers_of(self.rank)
 
     def _server_settings(self) -> dict:
         """What this rank's server is made with, whatever the transport."""

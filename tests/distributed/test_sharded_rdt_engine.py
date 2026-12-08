@@ -602,6 +602,6 @@ def test_router_owner_sets_fan_in_and_components():
 )
 def test_router_validate(owner_sets, classes, match):
     with pytest.raises(ValueError, match=match):
-        ShardedRouter(2, 1, owner_sets, classes, ["w"]).validate()
+        ShardedRouter(2, 1, owner_sets, classes, ["w"])
     with pytest.raises(ValueError, match="uniform"):
         ShardedRouter(2, 3, workers_per_replica=2)
