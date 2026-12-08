@@ -384,6 +384,7 @@ def test_lazy_offload_restores_reused_blocks(umbp_llm):
 _UNIT16 = {"prefix_match_unit": 16, "enable_partial_hash_hits": True}
 
 
+@pytest.mark.skip(reason="prefix_match_unit is deprecated: hits land on whole blocks")
 @pytest.mark.parametrize(
     "umbp_hybrid_llm",
     [

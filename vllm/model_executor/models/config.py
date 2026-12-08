@@ -1800,9 +1800,6 @@ def _verify_prefix_lm_serving(
             or vllm_config.parallel_config.decode_context_parallel_size > 1
         ),
         "micro-batching": vllm_config.parallel_config.use_ubatching,
-        "--prefix-match-unit": (
-            cache_config.enable_prefix_caching and cache_config.prefix_match_unit
-        ),
         "--scheduler-cls": (
             scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
         ),

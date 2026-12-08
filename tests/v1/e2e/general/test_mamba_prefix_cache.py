@@ -943,6 +943,7 @@ def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatc
     )
 
 
+@pytest.mark.skip(reason="prefix_match_unit is deprecated: hits land on whole blocks")
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (

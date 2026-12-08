@@ -60,18 +60,6 @@ A chunk holds blocks from one KV cache group. CPU-only offloading can pack
 chunks from smaller groups into a shared slab. Tiered offloading stores one
 chunk per CPU row so secondary tiers can transfer the row as a unit.
 
-## Hybrid attention and recurrent models
-
-With prefix caching enabled, the CPU tier can
-restore retained prompt-tail checkpoints between full-attention block
-boundaries, including with decode context parallelism (DCP). Use
-`blocks_per_chunk: 1` and a `prefix_match_unit` supported by the model's KV
-cache groups. Under DCP, each recurrent block must divide the full-attention
-block, and the hash unit must be divisible by the DCP size.
-
-Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
-resolved by the core prefix cache.
-
 ## Single-Tier Setup (CPU Only)
 
 ```bash
@@ -687,13 +675,6 @@ For chunked-local attention, CPU cache reuse requires the GPU-local prefix to
 end at an attention-chunk boundary for every chunked-local cache group. Otherwise,
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
-
-## Fine-grained CPU hits with lazy `SimpleCPUOffloadConnector`
-
-With prefix caching and a `prefix_match_unit` finer than the Mamba block, lazy
-offload, like eager offload, can serve a CPU hit up to the prompt's last
-`prefix_match_unit` boundary, even when that boundary is not a multiple of the
-scheduler block size.
 
 ## Core dumps
 

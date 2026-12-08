@@ -2369,6 +2369,12 @@ class EngineArgs:
         assert self.enable_prefix_caching is not None, (
             "enable_prefix_caching must be set by this point"
         )
+        if self.prefix_match_unit is not None:
+            logger.warning_once(
+                "prefix_match_unit (--prefix-match-unit) is deprecated and has no "
+                "effect: prefix-cache hits land on whole KV cache blocks. It will "
+                "be removed in a future release."
+            )
 
         cache_config = CacheConfig(
             block_size=self.block_size,  # type: ignore[arg-type]
@@ -2388,7 +2394,6 @@ class EngineArgs:
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             mamba_block_size=self.mamba_block_size,
-            prefix_match_unit=self.prefix_match_unit,
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
             ),

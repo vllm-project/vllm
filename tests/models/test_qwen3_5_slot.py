@@ -147,7 +147,6 @@ def test_config_prefills_each_prompt_in_one_step(
             "TRITON_ATTN attention backend for full attention, not FLASH_ATTN",
         ),
         ({"max_num_scheduled_tokens": 8192}, "max-num-scheduled"),
-        ({"prefix_match_unit": 32}, "prefix-match-unit"),
         ({"kv_offloading_size": 1.0}, "kv-offloading-size"),
         (
             {"speculative_config": {"method": "ngram", "num_speculative_tokens": 2}},

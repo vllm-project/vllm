@@ -14,22 +14,7 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 ## Hybrid Mamba models
 
-With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
-
-This helps when many requests share a long system prompt and then diverge. It is off by default, and takes effect only when all of the following hold:
-
-- prefix caching enabled
-- `--prefix-match-unit` smaller than the Mamba block size
-
-```bash
-vllm serve <hybrid-model> \
-    --prefix-match-unit 64 \
-    --enable-mamba-shared-prefix-checkpoint
-```
-
-`--prefix-match-unit` is required. It sets the granularity at which prefix-cache keys are computed. When unset it defaults to the greatest common divisor of the prefix-cacheable KV cache group block sizes. For hybrid Mamba models that is the block size itself, so no sub-block boundary exists and the flag has no effect.
-
-Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
+With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit resumes only at a block boundary. `--prefix-match-unit` is deprecated and has no effect. `--enable-mamba-shared-prefix-checkpoint` has no effect either, since it needs hits inside a Mamba block.
 
 ### Decode checkpoint alignment
 
@@ -90,8 +75,6 @@ vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
 Speculative decoding, `--enable-mamba-cache-stochastic-rounding`, and a `--replayssm-buffer-len` above 32 are not supported. ReplaySSM pays off at serving batch sizes. On one GB300, Qwen3.5-122B-A10B-NVFP4 decodes 1.1–1.3x faster at 64–512 concurrent requests, and Qwen3.8-Flash-Next-NVFP4 1.1–1.2x faster at 256–512; with a single request both are 3–7% slower.
 
 The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt state has the precision of `--mamba-ssm-cache-dtype`. With the default 16-token buffer they add 16–19% to each request's SSM state.
-
-With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
 ## Example workloads
 

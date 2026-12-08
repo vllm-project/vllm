@@ -503,6 +503,7 @@ def _leave_rings_mid_way(worker) -> None:
                 ring.normal_()
 
 
+@pytest.mark.skip(reason="prefix_match_unit is deprecated: hits land on whole blocks")
 @pytest.mark.parametrize("model_name", [*MODELS, *GDN_MODELS])
 @pytest.mark.usefixtures("enable_pickle")
 def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(

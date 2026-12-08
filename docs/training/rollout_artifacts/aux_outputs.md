@@ -11,7 +11,7 @@ This page specifies the second path: an engine started with `object_key_prefix` 
 - **Position.** Position `p` processes token `p` and produces the logits for token `p + 1`. A sequence of `L` tokens has rows for positions `[0, L - 1)`.
 - **Scope.** The requests with one `cache_salt`, or all requests without one. Requests share KV only within a scope, so a position can reference only rows another request of its scope stored; a scope is also the unit of release.
 - **Directory.** The key segment of a scope: the salt percent-encoded with `urllib.parse.quote(salt, safe="")`, so it holds no `/` (salt `a/b` gives `a%2Fb`, and `a` is no prefix of it), `@empty` for `""`, or `@none` for requests without a salt, neither of which the encoding ever produces (it escapes `@`). `aux_salt_dir` and `aux_salt_prefix` in `vllm.distributed.aux_output_connector.object_store` compute it; it is also the second segment of every key the scope's requests list.
-- **Span.** The positions one object holds, `B` of them: one hash block when prefix-cache hits can end inside a KV block (partial hash hits, below), else one KV block of the full-attention group (of group 0 if there is none).
+- **Span.** The positions one object holds, `B` of them: one KV block of the full-attention group (of group 0 if there is none), whatever the block sizes of the other groups.
 - **Object.** An immutable entry in the store holding the rows of one span, or of the positions after a request's last full span (a tail).
 - **Listing.** The `aux_objects` of a response: `[key, start, end]` entries, each saying that the rows of positions `[start, end)` are the first `end - start` rows of object `key`.
 
@@ -60,8 +60,6 @@ The final output of a request that stops or is aborted (the last chunk when stre
 | Tail | `<object_key_prefix>/<directory>/tail-<UUID4 hex>` | the rows of the positions after the last full object a request lists |
 
 An object is a safetensors file with one array, `routed_experts`, of the inline rows' layout: `[positions, layer visits, experts per token]`, `uint8` up to 256 experts, else `uint16`. A tail's name is drawn at random when the engine lists it and carried by the listing; a name derived from the request id could repeat across retries or replicas.
-
-**Partial hash hits.** When a Mamba or linear-attention group with prefix caching has a block larger than the hash block, vLLM lets prefix-cache hits end inside a KV block. Objects then span one hash block (`--prefix-match-unit` when set, else the gcd of the prefix-cacheable groups' block sizes), so every hit ends on an object boundary. Otherwise an object spans one block of the anchor group (the full-attention group, else group 0), whatever the block sizes of the other groups.
 
 **Write rule.** A run writes every full span it computes, once the span is hashed, whatever any KV cache group keeps (the full-attention prefix cache, a sliding-window or Mamba group, a KV tier, a host tier that publishes blocks late). Every span another request can hit was therefore computed by a run that wrote it. The object is written from the run's rows once the step that computed the span's last position has delivered them: a running request writes the spans its settled steps completed; a request that finishes or is preempted also writes the spans its steps in flight complete. A tail is written only when the request stops or is aborted. A listing names full objects only up to the last span the request's runs wrote or hit; the positions after it are its tail. Writing a key that exists keeps the first copy.
 
