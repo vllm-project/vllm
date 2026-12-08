@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.utils import StatelessProcessGroup
@@ -898,8 +898,7 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
             device=torch.accelerator.current_device_index(),
             process_group=self.cpu_group,
         )
-        vllm_config = get_current_vllm_config_or_none()
-        timeout_s = vllm_config and vllm_config.parallel_config.all2all_timeout_seconds
+        timeout_s = get_current_vllm_config().parallel_config.all2all_timeout_seconds
         config = NVLinkOneSidedConfig(
             extra_payload_bytes_per_token=extra_payload_bytes_per_token,
             use_low_precision_combine=envs.VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE,
@@ -1245,8 +1244,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         use_fp8_dispatch: bool,
     ) -> dict:
         allow_hybrid_mode = envs.VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE
-        vllm_config = get_current_vllm_config_or_none()
-        timeout_s = vllm_config and vllm_config.parallel_config.all2all_timeout_seconds
+        timeout_s = get_current_vllm_config().parallel_config.all2all_timeout_seconds
         return dict(
             group=self._device_group
             if self._device_group is not None
