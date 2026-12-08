@@ -17,7 +17,10 @@ not cover run vLLM's stock path.
   layout (not AITER's preshuffled kernels), dynamic per-token inputs. Experts:
   FP8 `w13` / `w2` with per-channel scales, row-major (Triton MoE) or in
   AITER's (16, 16) shuffle (`--moe-backend aiter`; the kernels address the
-  16-row x 16-byte tiles, the math is the same).
+  16-row x 16-byte tiles, the math is the same). The KV cache is vLLM's
+  (the kernels do not touch it): bf16 or FP8, and with an FP8 cache
+  `--attention-config '{"use_prefill_query_quantization": true}'` (FP8-query
+  prefill attention) works alongside, since it changes prefills only.
 - Steps (checked every forward; anything else runs stock): decode-only
   batches whose row count is a built width (the CUDA graph capture sizes up to
   `MAX_ROWS` = 64), FULL CUDA graph or eager, no aux hidden states. The
