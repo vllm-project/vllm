@@ -3,10 +3,10 @@
 """The posting thread.
 
 One thread per engine waits for each job's compute fence, posts its requests
-with `make_prepped_xfer`/`transfer`, and starts the next job only after the
-previous one is terminal. Completion itself is polled by the worker's step
-thread, not here. A failure that may leave a request in flight stops the
-engine and fails every queued job.
+with `make_prepped_xfer`/`transfer`, polls them to a terminal state, releases
+their handles and only then posts the next job. Completion is therefore owned
+here, not by the worker's step thread, so a stream can be synchronized without
+polling its predecessors and a queued job is never posted after it was aborted.
 """
 
 from __future__ import annotations
@@ -15,13 +15,19 @@ import logging
 import threading
 import time
 
-from vllm.v1.kv_offload.cpu.engines.nixl.job import TERMINAL_STATES, _Job
+from vllm.v1.kv_offload.cpu.engines.nixl.job import (
+    IN_PROGRESS_STATES,
+    TERMINAL_STATES,
+    _Job,
+)
 from vllm.v1.kv_offload.cpu.engines.nixl.planning import _Request
 from vllm.v1.kv_offload.cpu.engines.nixl.types import NixlAgent
 
 logger = logging.getLogger(__name__)
 
 _FENCE_POLL_S = 1e-4
+_COMPLETION_POLL_S = 1e-4
+_CLOSE_JOIN_TIMEOUT_S = 5.0
 
 
 class Poster:
@@ -58,6 +64,15 @@ class Poster:
         for job in queued:
             job.fail(error)
 
+    def close(self) -> None:
+        """Stop the posting thread and join it."""
+        self.stop(RuntimeError("NIXL engine closed"))
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(_CLOSE_JOIN_TIMEOUT_S)
+            if thread.is_alive():
+                raise RuntimeError("NIXL posting thread did not stop")
+
     def _post_loop(self) -> None:
         while True:
             with self._cond:
@@ -70,36 +85,43 @@ class Poster:
                 job.fail(self._dead)
                 continue
             try:
-                self._post_job(job)
-                # The handler orders transfers per direction: the worker's
-                # `poll` on the step thread marks this job terminal before the
-                # next one is posted.
-                job.finished.wait()
+                if job.aborted():
+                    job.finalize("ERR", RuntimeError("NIXL transfer aborted"))
+                    continue
+                if self._post_job(job):
+                    self._complete_job(job)
             except BaseException as e:  # noqa: BLE001 - the thread must not die
                 logger.exception("NIXL posting thread failed")
-                job.fail(e)
                 self.stop(e)
+                job.fail(e)
 
-    def _post_job(self, job: _Job) -> None:
-        deadline = job.submitted_at + self._timeout_s
+    def _post_job(self, job: _Job) -> bool:
+        """Post the job's requests. False when a fatal error stopped the engine."""
+        deadline = time.monotonic() + self._timeout_s
         while not job.fence.ready():
             if time.monotonic() > deadline:
                 error = TimeoutError("compute fence did not complete")
-                job.fail(error)
                 self.stop(error)
-                return
+                job.fail(error)
+                return False
             time.sleep(_FENCE_POLL_S)
 
+        if job.aborted():
+            job.finalize("ERR", RuntimeError("NIXL transfer aborted"))
+            return False
         job.mark_started()
         try:
             for request in job.requests:
+                if job.aborted():
+                    break
                 outcome = self._post(request, job)
                 if outcome is None:
-                    return
+                    return False
                 if outcome == "ERR":
                     break
         finally:
             job.mark_posted()
+        return True
 
     def _post(self, request: _Request, job: _Job) -> str | None:
         try:
@@ -123,11 +145,81 @@ class Poster:
         except Exception as e:
             # The request may have been posted; its state is unknown.
             error = TimeoutError(f"NIXL post state is unknown: {e}")
-            job.fail(error)
             self.stop(error)
+            job.fail(error)
             return None
         if state == "ERR":
             job.set_post_error(RuntimeError("NIXL request posted with ERR"))
         if state in TERMINAL_STATES:
             job.set_handle_state(index, state)
         return state
+
+    def _complete_job(self, job: _Job) -> None:
+        """Poll the job's requests to a terminal state, then release them."""
+        failed = False
+        while True:
+            with job.lock:
+                handles = list(job.handles)
+                post_error = job.post_error
+            if not handles:
+                error = post_error
+                if failed and error is None:
+                    error = RuntimeError("NIXL transfer failed")
+                self._finish(job, error)
+                return
+            pending = False
+            for index, (handle, posted_at, state) in enumerate(handles):
+                if state in TERMINAL_STATES:
+                    failed = failed or state == "ERR"
+                    continue
+                try:
+                    with self._agent.lock:
+                        current = self._agent.agent.check_xfer_state(handle)
+                except Exception as e:
+                    fatal = TimeoutError(f"NIXL transfer state is unknown: {e}")
+                    self.stop(fatal)
+                    job.fail(fatal)
+                    return
+                if current == "DONE":
+                    job.set_handle_state(index, current)
+                elif current == "ERR":
+                    failed = True
+                    job.set_handle_state(index, current)
+                elif current in IN_PROGRESS_STATES:
+                    if time.monotonic() - posted_at > self._timeout_s:
+                        fatal = TimeoutError("NIXL transfer did not finish in time")
+                        self.stop(fatal)
+                        job.fail(fatal)
+                        return
+                    pending = True
+                else:
+                    # An unrecognized state may still land; stop rather than
+                    # reuse buffers, but do not wait for the full timeout first.
+                    fatal = TimeoutError(f"NIXL transfer state is unknown: {current}")
+                    self.stop(fatal)
+                    job.fail(fatal)
+                    return
+            if pending:
+                time.sleep(_COMPLETION_POLL_S)
+                continue
+            error = None
+            if job.aborted():
+                error = RuntimeError("NIXL transfer aborted")
+            elif failed or post_error is not None:
+                error = post_error or RuntimeError("NIXL transfer failed")
+            self._finish(job, error)
+            return
+
+    def _finish(self, job: _Job, error: RuntimeError | None) -> None:
+        self._release(job)
+        job.finalize("ERR" if error is not None else "DONE", error)
+
+    def _release(self, job: _Job) -> None:
+        with job.lock:
+            handles = [handle for handle, _, _ in job.handles]
+        for handle in handles:
+            try:
+                with self._agent.lock:
+                    self._agent.agent.release_xfer_handle(handle)
+            except Exception:
+                logger.warning("NIXL release_xfer_handle failed", exc_info=True)

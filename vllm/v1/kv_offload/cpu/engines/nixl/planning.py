@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch
 from vllm.v1.kv_offload.cpu.engines.nixl.types import NixlAgent, NixlRegion
 
@@ -22,6 +23,8 @@ _INIT_AGENT = "NIXL_INIT_AGENT"
 # Below this many ops, numpy's fixed per-call overhead outweighs the vector
 # path; the scalar path is cheaper for the small transfers the worker issues.
 _VECTOR_MIN_OPS = 64
+
+logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -112,6 +115,18 @@ class RegionIndex:
                 )
             prepped.append(_PreppedRegion(region, handle, local))
         return prepped
+
+    def close(self) -> None:
+        """Release the prepped descriptor lists this index owns."""
+        prepped = self._local_prepped + self._remote_prepped
+        self._local_prepped = []
+        self._remote_prepped = []
+        for entry in prepped:
+            try:
+                with self._agent.lock:
+                    self._agent.agent.release_dlist_handle(entry.handle)
+            except Exception:
+                logger.warning("NIXL release_dlist_handle failed", exc_info=True)
 
     def plan(
         self, batch: CopyBatch, num_ops: int, device_to_cpu: bool

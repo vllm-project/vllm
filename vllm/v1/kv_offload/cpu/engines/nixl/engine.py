@@ -17,10 +17,7 @@ Ownership:
 
 from __future__ import annotations
 
-import contextlib
-import logging
 import time
-from typing import Any
 
 import numpy as np
 
@@ -30,8 +27,6 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyStream,
 )
 from vllm.v1.kv_offload.cpu.engines.nixl.job import (
-    IN_PROGRESS_STATES,
-    TERMINAL_STATES,
     _Job,
 )
 from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex, _Request
@@ -40,8 +35,6 @@ from vllm.v1.kv_offload.cpu.engines.nixl.types import (
     ComputeFence,
     NixlEngineConfig,
 )
-
-logger = logging.getLogger(__name__)
 
 _SYNC_POLL_S = 1e-4
 
@@ -60,9 +53,13 @@ class NixlCopyStream(CopyStream):
         self._fence = self._engine.config.record_compute_fence()
 
     def wait_for(self, previous: CopyStream) -> None:
-        # Jobs are posted and completed one at a time; the next one starts
-        # only after the previous one is terminal.
-        pass
+        # The poster runs jobs one at a time; ordering across engines would be
+        # silently dropped, so reject it rather than pretend it is honored.
+        if (
+            not isinstance(previous, NixlCopyStream)
+            or previous._engine is not self._engine
+        ):
+            raise RuntimeError("NIXL streams only order within one engine")
 
     def submit(self, batch: CopyBatch, num_ops: int) -> None:
         previous = self._job
@@ -82,15 +79,20 @@ class NixlCopyStream(CopyStream):
             self._fence,
             time.monotonic(),
         )
-        self._engine.enqueue(self._job)
+        try:
+            self._engine.enqueue(self._job)
+        except BaseException:
+            # Nothing was queued; finish the stream so abort()/done() are sane.
+            self._job.finalize("ERR", RuntimeError("NIXL transfer aborted"))
+            raise
 
     def abort(self) -> None:
         job = self._job
         if job is None:
             self._state = "ERR"
             return
-        # The request may have been posted; keep its handles alive.
-        job.abort()
+        # The poster drains posted requests and releases their handles.
+        job.request_abort()
 
     def done(self) -> bool:
         job = self._job
@@ -112,7 +114,7 @@ class NixlCopyStream(CopyStream):
         if job is None:
             return 0.0
         assert job.finished.is_set(), "transfer not completed"
-        return job.finished_at - job.started_at
+        return job.finished_at - (job.started_at or job.submitted_at)
 
 
 class NixlCopyEngine(CopyEngine):
@@ -132,10 +134,6 @@ class NixlCopyEngine(CopyEngine):
     def plan(self, batch: CopyBatch, num_ops: int) -> list[_Request]:
         return self._index.plan(batch, num_ops, self.device_to_cpu)
 
-    def build_requests(self, batch: CopyBatch, num_ops: int) -> list[_Request]:
-        """Alias of `plan`; kept for tests and the benchmark."""
-        return self.plan(batch, num_ops)
-
     def enqueue(self, job: _Job) -> None:
         self._poster.enqueue(job)
 
@@ -149,93 +147,17 @@ class NixlCopyEngine(CopyEngine):
             sizes=np.empty(num_ops, dtype=np.int64),
         )
 
+    def close(self) -> None:
+        self._poster.close()
+        self._index.close()
+
     def poll(self, job: _Job) -> bool:
-        """Poll a job's requests; raise on failure once every request is terminal."""
+        """Return the job's completion; raise its failure once terminal."""
         state = job.snapshot()
         if state.fatal is not None:
             raise state.fatal
-        if state.finished:
-            return self._finish(job)
-        if not state.posted:
+        if not state.finished:
             return False
-        if not state.handles:
-            if state.post_error is not None:
-                raise self._finish_failed(job, state.post_error)
-            return False
-
-        failed = False
-        pending = False
-        updated: list[tuple[Any, float, str]] = []
-        agent = self.config.agent
-        for handle, posted_at, handle_state in state.handles:
-            if handle_state in TERMINAL_STATES:
-                failed = failed or handle_state == "ERR"
-                updated.append((handle, posted_at, handle_state))
-                continue
-            try:
-                with agent.lock:
-                    current = agent.agent.check_xfer_state(handle)
-            except Exception as e:
-                error = TimeoutError(f"NIXL transfer state is unknown: {e}")
-                self._stop(job, error)
-                raise error from e
-            if current == "DONE":
-                updated.append((handle, posted_at, current))
-            elif current == "ERR":
-                failed = True
-                updated.append((handle, posted_at, current))
-            elif current in IN_PROGRESS_STATES:
-                if time.monotonic() - posted_at > self.config.timeout_s:
-                    error = TimeoutError("NIXL transfer did not finish in time")
-                    self._stop(job, error)
-                    raise error
-                pending = True
-                updated.append((handle, posted_at, current))
-            else:
-                # An unrecognized state may still land; stop rather than reuse
-                # buffers, but do not wait for the full timeout first.
-                error = TimeoutError(f"NIXL transfer state is unknown: {current}")
-                self._stop(job, error)
-                raise error
-        job.replace_handles(updated)
-        if pending:
-            return False
-        if failed or state.post_error is not None:
-            raise self._finish_failed(
-                job, state.post_error or RuntimeError("NIXL transfer failed")
-            )
-        return self._finish(job)
-
-    def _stop(self, job: _Job, error: BaseException) -> None:
-        job.fail(error)
-        self._poster.stop(error)
-
-    def _finish(self, job: _Job) -> bool:
-        with job.lock:
-            if job.finished.is_set():
-                if job.fatal is not None:
-                    raise job.fatal
-                if job.result != "DONE":
-                    raise job.post_error or RuntimeError("NIXL transfer failed")
-                return True
-            job.result = "DONE"
-            job.finished_at = time.monotonic()
-            job.finished.set()
-        self._release(job)
-        return True
-
-    def _finish_failed(self, job: _Job, error: RuntimeError) -> RuntimeError:
-        with job.lock:
-            job.result = "ERR"
-            job.post_error = error
-            job.finished_at = time.monotonic()
-            job.finished.set()
-        self._release(job)
-        return error
-
-    def _release(self, job: _Job) -> None:
-        with job.lock:
-            handles = [handle for handle, _, _ in job.handles]
-        for handle in handles:
-            with contextlib.suppress(Exception), self.config.agent.lock:
-                self.config.agent.agent.release_xfer_handle(handle)
+        if state.result == "DONE":
+            return True
+        raise state.post_error or RuntimeError("NIXL transfer failed")

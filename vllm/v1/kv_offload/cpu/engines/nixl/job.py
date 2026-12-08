@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """State of one NIXL transfer job.
 
-The posting thread mutates a job while the worker's step thread polls it, so
-every transition and every read of a multi-field view goes through the job's
-lock.
+The posting thread owns every transition; the worker's step thread only reads a
+snapshot. Every read of a multi-field view and every transition goes through the
+job's lock.
 """
 
 from __future__ import annotations
@@ -29,8 +29,6 @@ class JobSnapshot(NamedTuple):
 
     fatal: BaseException | None
     finished: bool
-    posted: bool
-    handles: list[_Handle]
     post_error: RuntimeError | None
     result: str | None
 
@@ -43,6 +41,7 @@ class _Job:
     lock: threading.Lock = field(default_factory=threading.Lock)
     handles: list[_Handle] = field(default_factory=list)
     posted: bool = False
+    abort_requested: bool = False
     post_error: RuntimeError | None = None
     fatal: BaseException | None = None
     result: str | None = None
@@ -55,8 +54,6 @@ class _Job:
             return JobSnapshot(
                 self.fatal,
                 self.finished.is_set(),
-                self.posted,
-                list(self.handles),
                 self.post_error,
                 self.result,
             )
@@ -79,13 +76,22 @@ class _Job:
             handle, posted_at, _ = self.handles[index]
             self.handles[index] = (handle, posted_at, state)
 
-    def replace_handles(self, handles: list[_Handle]) -> None:
-        with self.lock:
-            self.handles = handles
-
     def set_post_error(self, error: RuntimeError) -> None:
         with self.lock:
             self.post_error = error
+
+    def request_abort(self) -> None:
+        """Record that the caller no longer wants this job's result.
+
+        The poster still drains any posted request and releases its handles
+        before the job becomes terminal.
+        """
+        with self.lock:
+            self.abort_requested = True
+
+    def aborted(self) -> bool:
+        with self.lock:
+            return self.abort_requested
 
     def fail(self, error: BaseException) -> None:
         """Stop the job on an error whose buffers must stay alive."""
@@ -96,12 +102,12 @@ class _Job:
             self.finished_at = time.monotonic()
             self.finished.set()
 
-    def abort(self) -> None:
-        """Finish a job whose submit raised; its requests may still land."""
+    def finalize(self, result: str, error: RuntimeError | None = None) -> None:
         with self.lock:
             if self.finished.is_set():
                 return
-            self.result = "ERR"
-            self.post_error = RuntimeError("NIXL transfer aborted")
+            self.result = result
+            if error is not None:
+                self.post_error = error
             self.finished_at = time.monotonic()
             self.finished.set()

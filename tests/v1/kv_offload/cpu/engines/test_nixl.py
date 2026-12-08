@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch
-from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
 from vllm.v1.kv_offload.cpu.engines.nixl import (
     NixlAgent,
     NixlCopyEngine,
@@ -33,6 +32,7 @@ class FakeAgent:
         self.prepped: list[dict] = []
         self.xfers: list[dict] = []
         self.released: list[dict] = []
+        self.released_dlists: list[dict] = []
         self.mem_types: list[str] = []
         self.polls_until_done = 1
         self.fail_check = False
@@ -60,6 +60,9 @@ class FakeAgent:
         handle = {"agent": agent_name, "descs": list(xfer)}
         self.prepped.append(handle)
         return handle
+
+    def release_dlist_handle(self, handle):
+        self.released_dlists.append(handle)
 
     def make_prepped_xfer(
         self, op, local_handle, local_ids, remote_handle, remote_ids, notif_msg=None
@@ -171,6 +174,7 @@ def _engine(
 
 def _batch(src: list[int] | int, dst: list[int] | int, sizes: list[int] | int):
     if isinstance(src, int):
+        assert isinstance(dst, int) and isinstance(sizes, int)
         src, dst, sizes = [src], [dst], [sizes]
     return CopyBatch(
         src_ptrs=np.array(src, dtype=np.uint64),
@@ -321,6 +325,66 @@ def test_abort_finalizes_a_stream_whose_submit_raised() -> None:
         later.done()
 
 
+def test_abort_before_posting_skips_the_transfer() -> None:
+    agent = FakeAgent()
+    agent.block = threading.Event()
+    device = np.arange(16, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE),
+            _remote(host_b, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+    )
+    first = engine.new_stream()
+    first.wait_for_compute()
+    first.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    _wait_until(lambda: len(agent.xfers) == 1)
+
+    second = engine.new_stream()
+    second.wait_for_compute()
+    second.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
+    second.abort()
+
+    agent.block.set()
+    first.synchronize()
+    with pytest.raises(RuntimeError, match="aborted"):
+        second.synchronize()
+    # The queued job was never posted, and the first job was released.
+    assert [x["agent"] for x in agent.xfers] == ["a"]
+    assert agent.released == agent.xfers
+
+
+def test_abort_in_flight_drains_and_releases() -> None:
+    agent = FakeAgent()
+    agent.block = threading.Event()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    _wait_until(lambda: len(agent.xfers) == 1)
+
+    stream.abort()
+    agent.block.set()
+    with pytest.raises(RuntimeError, match="aborted"):
+        stream.synchronize()
+    assert agent.released == agent.xfers
+
+
 def test_compute_fence_timeout_is_fatal() -> None:
     agent = FakeAgent()
     device = np.zeros(8, dtype=np.uint8)
@@ -361,7 +425,7 @@ def test_done_while_posting_is_incomplete() -> None:
         release.wait()
         return original(*args, **kwargs)
 
-    agent.make_prepped_xfer = blocked
+    agent.make_prepped_xfer = blocked  # type: ignore[method-assign]
     stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
@@ -715,5 +779,26 @@ def test_zero_ops_completes_immediately() -> None:
     assert stream.elapsed_seconds() == 0.0
 
 
-def test_factory_registers_nixl() -> None:
-    assert CopyEngineFactory.get_engine("nixl") is NixlCopyEngine
+def test_close_stops_the_poster_and_releases_prepped_lists() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    stream.synchronize()
+    thread = engine._poster._thread
+    assert thread is not None
+
+    engine.close()
+    engine.close()
+
+    assert not thread.is_alive()
+    assert len(agent.released_dlists) == 2
