@@ -369,7 +369,10 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
 
 
 def _backend_activation_key(backend: WNA16MoEBackend) -> QuantKey | None:
-    """The activation quantization `backend` runs, None for fp16/bf16."""
+    """The activation quantization `backend` runs, None for fp16/bf16.
+
+    TODO: Move the ownership of activation key to FusedMoeExperts subclasses.
+    """
     if backend == WNA16MoEBackend.RDNA3_INT4_INT8:
         return kInt8Dynamic32Sym
     return None

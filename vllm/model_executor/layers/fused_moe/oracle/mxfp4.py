@@ -532,7 +532,10 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
 
 
 def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
-    """Map backend to the activation key used for selection."""
+    """Map backend to the activation key used for selection.
+
+    TODO: Move the ownership of activation key to FusedMoeExperts subclasses.
+    """
     if backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         return kFp8Dynamic128Sym
     if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
@@ -664,7 +667,9 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
         activation-quantized ones, so the variant running the requested activation
         is promoted here; everything else keeps the table order."""
         # TODO: _get_priority_backends_for_gpt_oss and _get_priority_backends
-        # are a bit of a mess, and should not order A-BF16 backends first.
+        # should not order A-BF16 backends first.
+        # This override could then be removed. Here, backends respecting the requested
+        # activation_key are prioritized.
         kept = super().filter_by_activation(backends, activation_key)
         if activation_key is None:
             return kept
