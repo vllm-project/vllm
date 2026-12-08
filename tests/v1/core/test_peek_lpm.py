@@ -386,52 +386,92 @@ def test_tier_mirror_hit_follows_stored_chunks():
     assert not mirror and mirror.hit_blocks(req.block_hashes) == 0
 
 
-def test_tier_mirror_unfull_chunk_and_unknown_parent():
-    prompt = list(range(3000, 3100))
+def test_tier_mirror_whole_chunks_orphans_and_gone_parents():
+    prompt = list(range(3000, 3300))
     (req,) = _prompt_requests([prompt])
     mirror = _mirror()
     e1, (h1,) = _stored([prompt[0:64]], None)
-    # An unfull last chunk: its full blocks count (32 of 36 tokens here).
-    e2, _ = _stored([prompt[64:100]], h1, start=1)
-    mirror.apply([e1, e2])
-    assert mirror.hit_blocks(req.block_hashes) == 6
-    # A chunk whose parent the mirror never saw cannot extend any prefix.
-    orphan, _ = _stored([list(range(64))], 12345, start=9)
-    mirror.apply([orphan])
-    assert len(mirror._end) == 2
+    # An unfull chunk is not mirrored (LMCache announces whole chunks only).
+    mirror.apply([e1, _stored([prompt[64:100]], h1, start=1)[0]])
+    assert mirror.hit_blocks(req.block_hashes) == 4
+    # A chunk stored before its parent waits for it, then chains.
+    e2, (h2,) = _stored([prompt[64:128]], h1, start=2)
+    e3, (h3,) = _stored([prompt[128:192]], h2, start=3)
+    mirror.apply([e3])
+    assert mirror.hit_blocks(req.block_hashes) == 4
+    mirror.apply([e2])
+    assert mirror.hit_blocks(req.block_hashes) == 12
+    # A parent that left the tier still chains its children (their ends are
+    # kept), but the prefix from the first block stops where it left.
+    mirror.apply([BlockRemoved(block_hashes=[h1], medium="CPU")])
+    assert mirror.hit_blocks(req.block_hashes) == 0
+    e4, _ = _stored([prompt[192:256]], h3, start=4)
+    mirror.apply([e4])
+    # With the first chunk on the GPU, the tier serves the rest.
+    assert mirror.hit_blocks(req.block_hashes, start=4) == 16
+    # An orphan removed before its parent arrives never appears.
+    e6, (h6,) = _stored([list(range(64))], 999, start=6)
+    mirror.apply([e6, BlockRemoved(block_hashes=[h6], medium="CPU")])
+    assert h6 not in mirror._orphans
 
 
 def test_tier_walk_matches_per_request_hits():
     # The pending tree's walk against the mirror gives each request the hit
     # hit_blocks gives it, for random prompts sharing prefixes.
+    # Checked against a direct prefix count, on LMCache's shape (256-token
+    # chunks, 16 blocks each) and on the tests' 64-token chunks.
+    for seed in range(20):
+        for chunk in (64, 256):
+            _walk_case(seed, chunk)
+
+
+def _walk_case(seed, chunk):
     scheduler = _peek_scheduler()
-    rng = random.Random(1)
-    bases = [[rng.randrange(1000) for _ in range(320)] for _ in range(4)]
-    mirror = scheduler.tier_mirror = _mirror()
-    for b in bases[:3]:
-        chunks = [b[i : i + CHUNK] for i in range(0, rng.choice([64, 192, 320]), CHUNK)]
-        event, hashes = _stored(chunks, None, start=id(b))
-        mirror.apply([event])
-    # An unfull chunk after the first chunk of base 3.
-    e, (h,) = _stored([bases[3][:64]], None, start=7)
-    mirror.apply([e, _stored([bases[3][64:100]], h, start=8)[0]])
-    prompts = [
-        rng.choice(bases)[: rng.randrange(1, 320)] + [rng.randrange(1000)] * 3
-        for _ in range(60)
-    ]
+    rng = random.Random(seed)
+    n = 5 * chunk
+    bases = [[rng.randrange(1000) for _ in range(n)] for _ in range(4)]
+    mirror = scheduler.tier_mirror = pending_tree.TierMirror(16, sha256)
+    held_tokens = {}  # base index -> chunks held from token 0
+    for i, b in enumerate(bases[:3]):
+        k = rng.randrange(1, 6)
+        hashes = [hash((seed, i, j)) for j in range(k)]
+        mirror.apply(
+            [
+                BlockStored(
+                    block_hashes=hashes,
+                    parent_block_hash=None,
+                    token_ids=b[: k * chunk],
+                    block_size=chunk,
+                    lora_id=None,
+                    medium="CPU",
+                    lora_name=None,
+                )
+            ]
+        )
+        if k > 1 and rng.random() < 0.5:  # evict a middle chunk
+            j = rng.randrange(1, k)
+            mirror.apply([BlockRemoved(block_hashes=[hashes[j]], medium="CPU")])
+            k = j
+        held_tokens[i] = k * chunk
+    prompts, truth = [], []
+    for _ in range(60):
+        i = rng.randrange(4)
+        cut = rng.randrange(1, n)
+        prompts.append(bases[i][:cut] + [1000 + rng.randrange(1000)] * 3)
+        reach = min(held_tokens.get(i, 0), cut)
+        truth.append((reach - reach % chunk) // 16)
     waiting = _prompt_requests(prompts)
     for r in waiting:
         scheduler.add_request(r)
     tree = scheduler.pending_tree
     tree.sync(waiting)
     walked = tree.tier_blocks(mirror)
-    expected = [mirror.hit_blocks(r.block_hashes) for r in waiting]
-    assert [walked[tree.tree_id(r)] for r in waiting] == expected
-    assert any(expected) and not all(expected)
+    assert [walked[tree.tree_id(r)] for r in waiting] == truth
+    assert [mirror.hit_blocks(r.block_hashes) for r in waiting] == truth
     # Ranking counts the tier like the GPU cache (the last token recomputed).
     hits = scheduler._peek_cached_tokens(waiting)
     assert hits == [
-        min(b, (r.num_tokens - 1) // 16) * 16 for b, r in zip(expected, waiting)
+        min(b, (r.num_tokens - 1) // 16) * 16 for b, r in zip(truth, waiting)
     ]
 
 
@@ -454,6 +494,38 @@ def test_tier_mirror_needs_kv_events_and_a_connector():
     # Without a KV connector (or with its events off) there is no tier to
     # mirror, and ranking uses the GPU prefix cache only.
     assert _peek_scheduler().tier_mirror is None
+
+
+def test_tier_extends_the_gpu_hit_and_respects_external_kv_limits():
+    # The connector loads from where the GPU hit ends: a tier that lost the
+    # first chunk still serves the rest of a request whose start is on GPU.
+    scheduler = _peek_scheduler()
+    prompt = list(range(7000, 7200))
+    _cache(scheduler, _prompt_requests([prompt[:64]]))
+    mirror = scheduler.tier_mirror = _mirror()
+    e1, (h1, h2, h3) = _stored([prompt[0:64], prompt[64:128], prompt[128:192]], None)
+    mirror.apply([e1, BlockRemoved(block_hashes=[h1], medium="CPU")])
+    reqs = _prompt_requests([prompt, prompt])
+    reqs[1].prefix_cache_hit_limit = 100  # reads only the local prefix cache
+    for r in reqs:
+        scheduler.add_request(r)
+    scheduler.pending_tree.sync(reqs)
+    assert scheduler._peek_cached_tokens(reqs) == [192, 64]
+
+
+def test_tier_mirror_scope():
+    from tests.v1.kv_connector.unit.utils import MockKVConfig
+
+    scheduler = _peek_scheduler(use_kv_connector=MockKVConfig(matched_tokens=0))
+    scheduler.enable_kv_cache_events = True
+    assert scheduler._make_tier_mirror() is not None
+    # Off where chunks may carry a LoRA the events do not name, or outside
+    # the walk's single full-attention group.
+    scheduler.lora_config = object()
+    assert scheduler._make_tier_mirror() is None
+    scheduler.lora_config = None
+    scheduler.pending_tree_hits = False
+    assert scheduler._make_tier_mirror() is None
 
 
 def test_connector_events_reach_the_tier_mirror():

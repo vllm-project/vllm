@@ -3262,19 +3262,24 @@ class Scheduler(SchedulerInterface):
             waiting.prepend_request(request)
 
     def _make_tier_mirror(self) -> TierMirror | None:
-        """A mirror of the KV connector's lower tiers, when its KV events
-        report them; None otherwise."""
-        if self.connector is None or not self.peek_lpm:
+        """A mirror of the KV connector's CPU tier, when its KV events report
+        it; None otherwise."""
+        if self.connector is None or not self.pending_tree_hits:
+            # Without a connector there is no tier; outside a single
+            # full-attention group, the tier's chunks need not be prefixes.
             return None
         if not self.enable_kv_cache_events:
             logger.info(
-                "peek-lpm ranks by the GPU prefix cache only: enable KV cache "
-                "events (--kv-events-config) for the KV connector's tiers, such "
-                "as LMCache's CPU tier, to count too."
+                "%s ranks by the GPU prefix cache only: enable KV cache events "
+                "(--kv-events-config) for the KV connector's CPU tier, such as "
+                "LMCache's, to count too.",
+                self.policy.value,
             )
             return None
-        if self.num_hash_lookahead_tokens:
-            return None  # hashes then cover tokens past the block
+        if self.num_hash_lookahead_tokens or self.lora_config:
+            # Hashes then cover tokens past the block, or the connector's
+            # chunks may be stored under a LoRA its events do not name.
+            return None
         from vllm.utils.hashing import get_hash_fn_by_name
 
         hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
@@ -3282,28 +3287,32 @@ class Scheduler(SchedulerInterface):
 
     def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
         """Each request's cached prefix: the GPU prefix cache's, as
-        `get_num_cached_tokens` gives it, or the KV connector's tiers' when
-        longer. With `pending_tree_hits`, the pending tree must hold exactly
-        `reqs`."""
+        `get_num_cached_tokens` gives it, extended through whole chunks on the
+        KV connector's CPU tier. The pending tree must hold exactly `reqs`."""
         hits = self._peek_gpu_cached_tokens(reqs)
         mirror = self.tier_mirror
         if not mirror:
             return hits
         bs = self.hash_block_size
+        cb = mirror.chunk_blocks
         tree = self.pending_tree
+        assert tree is not None  # a mirror is built only with the tree
+        tier = tree.tier_blocks(mirror) if tree.tree.has_sharing() else None
         lookup_enabled = self.kv_cache_manager.prefix_cache_lookup_enabled
-        if self.pending_tree_hits and tree is not None and tree.tree.has_sharing():
-            tier = tree.tier_blocks(mirror)
-            blocks = [tier[tree.tree_id(r)] for r in reqs]
-        else:
-            blocks = [mirror.hit_blocks(r.block_hashes) for r in reqs]
-        # The last token is always recomputed, as for the GPU cache.
-        return [
-            max(hit, min(b, (r.num_tokens - 1) // bs) * bs)
-            if b and lookup_enabled(r)
-            else hit
-            for hit, b, r in zip(hits, blocks, reqs)
-        ]
+        out = []
+        for hit, r in zip(hits, reqs):
+            if r.skip_reading_external_kv or not lookup_enabled(r):
+                out.append(hit)
+                continue
+            # The connector loads from where the GPU hit ends, chunk-aligned.
+            start = hit // bs
+            start -= start % cb
+            blocks = -1 if tier is None else tier[tree.tree_id(r)]
+            if blocks < start:
+                blocks = mirror.hit_blocks(r.block_hashes, start)
+            # The last token is always recomputed, as for the GPU cache.
+            out.append(max(hit, min(blocks, (r.num_tokens - 1) // bs) * bs))
+        return out
 
     def _peek_gpu_cached_tokens(self, reqs: list[Request]) -> list[int]:
         tree = self.pending_tree

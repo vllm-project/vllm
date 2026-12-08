@@ -11,6 +11,7 @@ tree's shared prefixes are exactly the cache's.
 Reference: PEEK (Xie et al., 2026), https://arxiv.org/abs/2607.02525
 """
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -63,8 +64,6 @@ class PendingTree:
         self._free: list[int] = []
         # request_id -> (tree id, path of block ids, request).
         self._held: dict[str, tuple[int, list[int], Request]] = {}
-        # tree id -> path of block ids.
-        self._path_of: dict[int, list[int]] = {}
         self._next_id = 0
 
     def sync(self, requests: Sequence[Request]) -> None:
@@ -76,7 +75,6 @@ class PendingTree:
         gone = [rid for rid, (_, _, r) in held.items() if current.get(rid) is not r]
         for request_id in gone:
             tree_id, path, _ = held.pop(request_id)
-            del self._path_of[tree_id]
             self.tree.discard(tree_id)
             self._release(path)
         for request in requests:
@@ -86,7 +84,6 @@ class PendingTree:
                 self._next_id += 1
                 self.tree.insert(tree_id, path)
                 held[request.request_id] = (tree_id, path, request)
-                self._path_of[tree_id] = path
 
     def cached_blocks(self, block_pool: BlockPool) -> dict[int, int]:
         """Each held request's leading cached blocks, by tree id, from one walk
@@ -113,23 +110,10 @@ class PendingTree:
 
     def tier_blocks(self, mirror: "TierMirror") -> dict[int, int]:
         """Each held request's leading blocks on a connector tier, by tree id,
-        from one walk of the tree against `mirror`."""
-        hits = self.tree.compute_main_hits_stepwise(mirror.step(self._block_hash), 0)
+        from one walk of the tree against `mirror`: whole chunks only."""
         cb = mirror.chunk_blocks
-        block_hash = self._block_hash
-        for tree_id, hit in hits.items():
-            if hit % cb:
-                # The walk passed every full chunk end below `hit`; past the
-                # last of them, the prefix reaches only as far as an unfull
-                # chunk ends.
-                path = self._path_of[tree_id]
-                floor = hit - hit % cb
-                while hit > floor and not mirror.held(
-                    block_hash[path[hit - 1]]  # type: ignore[arg-type]
-                ):
-                    hit -= 1
-                hits[tree_id] = hit
-        return hits
+        hits = self.tree.compute_main_hits_stepwise(mirror.step(self._block_hash), 0)
+        return {tree_id: hit - hit % cb for tree_id, hit in hits.items()}
 
     def tree_id(self, request: Request) -> int:
         return self._held[request.request_id][0]
@@ -189,8 +173,8 @@ class PendingTree:
 
 
 class TierMirror:
-    """Which prefixes a KV connector holds on its lower tiers (for example
-    LMCache's CPU tier), mirrored from the connector's KV events.
+    """Which prefixes a KV connector holds on its CPU tier (for example
+    LMCache's), mirrored from the connector's KV events.
 
     A connector that publishes `BlockStored` / `BlockRemoved` events for its
     own medium (LMCache's `LMCacheMPConnector` does, for its CPU tier, with
@@ -198,130 +182,197 @@ class TierMirror:
     Chaining vLLM's own block hashes over those tokens gives the vLLM block
     hash at each chunk's end, so whether a waiting request's prefix is on the
     tier is a lookup of its own block hashes, with no call to the connector.
-    A request's tier hit is its prefix up to the last chunk end held on the
-    tier, stopping at the first full chunk that is not: the prefix the
-    connector's lookup would load. Data the connector must first fetch from a
-    further tier (disk, remote) counts once it has reached the mirrored tier,
-    as it does when the connector serves it. Only the CPU medium counts: a
-    hit on a slower tier is not as cheap as a GPU hit.
+
+    A request's tier hit runs from the end of its GPU hit (the connector loads
+    only what the GPU cache lacks) through whole chunks held on the tier, up to
+    the first that is not. Data the connector must first fetch from a further
+    tier (disk, remote) counts once it has reached the CPU tier, as it does
+    when the connector serves it. Only the CPU medium counts: a hit on a
+    slower tier is not as cheap as a GPU hit.
+
+    The events carry no LoRA or cache-salt identity for LMCache, so a chunk
+    stored for a salted request can count for an unsalted one with the same
+    tokens; this affects ranking only, never what is loaded.
     """
+
+    # Ends of chunks no longer held, kept so their children still chain.
+    MAX_GONE = 1 << 16
+    # Chunks stored before their parent was seen, awaiting it.
+    MAX_ORPHANS = 1 << 12
 
     def __init__(self, block_size: int, hash_fn: Callable[[Any], bytes]) -> None:
         self.block_size = block_size
         self.hash_fn = hash_fn
-        # A chunk's vLLM block hash at its end and how many stores hold it
-        # (several connector servers can each announce the same chunk), by
-        # the connector's chunk hash.
-        self._end: dict[ExternalBlockHash, tuple[BlockHash, int]] = {}
-        # Chunk ends held on the tier, with how many chunks end there.
+        # Held chunks: vLLM block hash at the chunk's end, and how many stores
+        # hold it (several connector servers can announce the same chunk).
+        self._end: dict[ExternalBlockHash, BlockHash] = {}
+        self._stores: dict[ExternalBlockHash, int] = {}
+        # Chunk ends held, with how many held chunks end there.
         self._held: dict[BlockHash, int] = {}
-        # vLLM blocks per full chunk; a request's prefix stops at the first of
-        # these boundaries that is not held.
+        self._gone: OrderedDict[ExternalBlockHash, BlockHash] = OrderedDict()
+        # Orphan chunk -> (parent chunk, tokens); parent -> orphan children.
+        self._orphans: dict[ExternalBlockHash, tuple[ExternalBlockHash, list[int]]]
+        self._orphans = {}
+        self._children: dict[ExternalBlockHash, list[ExternalBlockHash]] = {}
+        # vLLM blocks per chunk; one size, so chunk ends stay on one grid.
         self.chunk_blocks = 0
 
     def __bool__(self) -> bool:
         return bool(self._held)
 
     def apply(self, events: Iterable[KVCacheEvent]) -> None:
-        """Apply a connector's KV events in order; events for the GPU prefix
-        cache (no medium, or "GPU") are not the tier's and are skipped."""
+        """Apply a connector's KV events in order; events for other media
+        than the CPU tier are skipped."""
         for event in events:
             if isinstance(event, AllBlocksCleared):
+                for chunk_hash, end in self._end.items():
+                    self._forget(chunk_hash, end)
                 self._end.clear()
+                self._stores.clear()
                 self._held.clear()
+                self._orphans.clear()
+                self._children.clear()
             elif getattr(event, "medium", None) != MEDIUM_CPU:
                 continue
             elif isinstance(event, BlockStored):
                 self._store(event)
             elif isinstance(event, BlockRemoved):
                 for chunk_hash in event.block_hashes:
-                    entry = self._end.get(chunk_hash)
-                    if entry is None:
-                        continue
-                    end, stores = entry
-                    if stores > 1:
-                        self._end[chunk_hash] = (end, stores - 1)
-                    else:
-                        del self._end[chunk_hash]
-                        self._unhold(end)
+                    self._remove(chunk_hash)
 
     def _store(self, event: BlockStored) -> None:
         size = event.block_size
         bs = self.block_size
-        # Chunks keyed by extra inputs (LoRA, multimodal, cache salt) are not
-        # hashed here, so their prefixes never match a request's hashes.
-        if size % bs or event.lora_name is not None or event.lora_id is not None:
+        # Chunks keyed by extra inputs (LoRA, multimodal) are not hashed
+        # here, so their prefixes never match a request's hashes.
+        if not size or size % bs:
+            return
+        if event.lora_name is not None or event.lora_id is not None:
             return
         if any(getattr(event, "extra_keys", None) or ()):
             return
-        # Chunk ends must fall on one grid for a prefix to stop at the first
-        # missing one; chunks of another size are not mirrored.
         if self.chunk_blocks and size != self.chunk_blocks * bs:
             return
         self.chunk_blocks = size // bs
         parent = event.parent_block_hash
-        parent_entry = None if parent is None else self._end.get(parent)
-        end = None if parent_entry is None else parent_entry[0]
-        if parent is not None and end is None:
-            # The parent chunk is not on the tier (evicted, or stored before
-            # the mirror attached), so no prefix reaches this chunk.
-            return
         tokens = event.token_ids
         for i, chunk_hash in enumerate(event.block_hashes):
             chunk = tokens[i * size : (i + 1) * size]
-            full = len(chunk) - len(chunk) % bs
-            for j in range(0, full, bs):
-                end = hash_block_tokens(self.hash_fn, end, chunk[j : j + bs])
-            if not full:
-                return
-            old = self._end.get(chunk_hash)
-            if old is not None and old[0] == end:
-                self._end[chunk_hash] = (end, old[1] + 1)
-            else:
-                if old is not None:
-                    self._unhold(old[0])
-                self._end[chunk_hash] = (end, 1)
-                self._held[end] = self._held.get(end, 0) + 1
             if len(chunk) < size:
-                return  # an unfull chunk ends its prefix
+                return  # only whole chunks are mirrored
+            self._place(chunk_hash, parent, chunk)
+            parent = chunk_hash
 
-    def _unhold(self, end: BlockHash) -> None:
+    def _place(
+        self,
+        chunk_hash: ExternalBlockHash,
+        parent: ExternalBlockHash | None,
+        chunk: list[int],
+    ) -> None:
+        """Hold a chunk, or keep it as an orphan until its parent is seen;
+        then place the orphans waiting on it."""
+        todo = [(chunk_hash, parent, chunk)]
+        while todo:
+            chunk_hash, parent, chunk = todo.pop()
+            if parent is None:
+                end = None
+            else:
+                end = self._end.get(parent)
+                if end is None:
+                    end = self._gone.get(parent)
+                if end is None:
+                    self._orphan(chunk_hash, parent, chunk)
+                    continue
+            bs = self.block_size
+            for j in range(0, len(chunk), bs):
+                end = hash_block_tokens(self.hash_fn, end, chunk[j : j + bs])
+            assert end is not None
+            self._hold(chunk_hash, end)
+            for child in self._children.pop(chunk_hash, ()):
+                entry = self._orphans.get(child)
+                if entry is not None and entry[0] == chunk_hash:
+                    del self._orphans[child]
+                    todo.append((child, chunk_hash, entry[1]))
+
+    def _orphan(
+        self,
+        chunk_hash: ExternalBlockHash,
+        parent: ExternalBlockHash,
+        chunk: list[int],
+    ) -> None:
+        orphans = self._orphans
+        if chunk_hash not in orphans and len(orphans) >= self.MAX_ORPHANS:
+            del orphans[next(iter(orphans))]  # oldest; its index entry goes stale
+        orphans[chunk_hash] = (parent, chunk)
+        self._children.setdefault(parent, []).append(chunk_hash)
+        if len(self._children) > 2 * self.MAX_ORPHANS:
+            self._children = {
+                p: kids
+                for p, kids in self._children.items()
+                if any(orphans.get(k, (None,))[0] == p for k in kids)
+            }
+
+    def _hold(self, chunk_hash: ExternalBlockHash, end: BlockHash) -> None:
+        if chunk_hash in self._end:
+            # Announced again (another server): one more store of the chunk,
+            # at the end first seen.
+            self._stores[chunk_hash] += 1
+            return
+        self._gone.pop(chunk_hash, None)
+        self._end[chunk_hash] = end
+        self._stores[chunk_hash] = 1
+        self._held[end] = self._held.get(end, 0) + 1
+
+    def _remove(self, chunk_hash: ExternalBlockHash) -> None:
+        if self._orphans.pop(chunk_hash, None) is not None:
+            return
+        stores = self._stores.get(chunk_hash)
+        if stores is None:
+            return
+        if stores > 1:
+            self._stores[chunk_hash] = stores - 1
+            return
+        del self._stores[chunk_hash]
+        end = self._end.pop(chunk_hash)
         count = self._held[end] - 1
         if count:
             self._held[end] = count
         else:
             del self._held[end]
+        self._forget(chunk_hash, end)
 
-    def held(self, block_hash: BlockHash) -> bool:
-        return block_hash in self._held
+    def _forget(self, chunk_hash: ExternalBlockHash, end: BlockHash) -> None:
+        gone = self._gone
+        gone[chunk_hash] = end
+        gone.move_to_end(chunk_hash)
+        if len(gone) > self.MAX_GONE:
+            gone.popitem(last=False)
 
-    def hit_blocks(self, block_hashes: Sequence[BlockHash]) -> int:
-        """A request's leading blocks held on the tier."""
-        if not self._held:
-            return 0
+    def hit_blocks(self, block_hashes: Sequence[BlockHash], start: int = 0) -> int:
+        """A request's leading blocks through whole chunks held on the tier,
+        from `start` (a chunk boundary, covered by the GPU cache)."""
         held = self._held
         cb = self.chunk_blocks
-        hit = 0
-        for i, block_hash in enumerate(block_hashes):
-            if block_hash in held:
-                hit = i + 1
-            elif (i + 1) % cb == 0:
+        if not held or not cb:
+            return start
+        hit = start
+        for k in range(start + cb - 1, len(block_hashes), cb):
+            if block_hashes[k] not in held:
                 break
+            hit = k + 1
         return hit
 
     def step(
         self, block_hash: list[BlockHash | None]
     ) -> Callable[[int, list[int]], tuple[int, int]]:
-        """A step for `PendingTree.tier_blocks`' walk: the cursor is the
-        depth, and an edge matches up to the first full chunk end not held.
-        The walk's depth then over-counts a prefix that ends between chunk
-        ends; `tier_blocks` rounds it back to the last end held."""
+        """A step for `PendingTree.tier_blocks`' walk from the first block:
+        the cursor is the depth, and an edge matches up to the first chunk end
+        not held; `tier_blocks` rounds the depth down to whole chunks."""
         held = self._held
         cb = self.chunk_blocks
 
         def step(depth: int, edge: list[int]) -> tuple[int, int]:
-            first = cb - depth % cb  # edge offset of the next chunk end, 1-based
-            for k in range(first - 1, len(edge), cb):
+            for k in range(cb - 1 - depth % cb, len(edge), cb):
                 if block_hash[edge[k]] not in held:
                     return k, depth + k
             return len(edge), depth + len(edge)
