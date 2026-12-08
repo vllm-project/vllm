@@ -2,29 +2,35 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Eager context parallel layers for dense, text-only Qwen3.5."""
 
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import nn
 
-from vllm.distributed import get_pcp_group
+from vllm.config import CUDAGraphMode
+from vllm.distributed import get_pcp_group, pcp_as_tp
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
-from vllm.v1.attention.backend import AttentionLayer
+from vllm.model_executor.layers.mamba.mamba_mixer2 import (
+    mamba_v2_sharded_weight_loader,
+)
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
-from vllm.v1.worker.gpu.pcp_manager import (
-    PCP_RECURRENT_METADATA_KEY,
-    PCPRecurrentBatch,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+from vllm.v1.worker.gpu.pcp_manager import PCPRecurrentBatch
+from vllm.v1.worker.utils import AttentionGroup
+
+_RECURRENT_BATCH_KEY = "pcp_recurrent_batch"
 
 
 class Qwen35PCPFlashAttentionImpl(FlashAttentionImpl):
@@ -46,7 +52,7 @@ class Qwen35PCPFlashAttentionImpl(FlashAttentionImpl):
 
     def forward(
         self,
-        layer: AttentionLayer,
+        layer: nn.Module,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -60,7 +66,7 @@ class Qwen35PCPFlashAttentionImpl(FlashAttentionImpl):
         if attn_metadata is not None and attn_metadata.num_actual_tokens == 0:
             return output.zero_()
         return super().forward(
-            cast(Attention, layer),
+            layer,
             query,
             key,
             value,
@@ -89,6 +95,16 @@ class Qwen35PCPGDNBackend(GDNAttentionBackend):
 
 
 class Qwen35PCPGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+    def __init__(self, *args, reduce_results: bool = True, **kwargs) -> None:
+        with pcp_as_tp():
+            super().__init__(*args, reduce_results=False, **kwargs)
+        # These two loaders otherwise read the TP group at weight-load time.
+        load_head_weight = mamba_v2_sharded_weight_loader(
+            [(self.num_v_heads, 0, False)], self.tp_size, self.tp_rank
+        )
+        self.A_log.weight_loader = load_head_weight
+        self.dt_bias.weight_loader = load_head_weight
+
     def get_attn_backend(self) -> type[GDNAttentionBackend]:
         return Qwen35PCPGDNBackend
 
@@ -99,18 +115,64 @@ class Qwen35PCPGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     ) -> torch.Tensor:
         group = get_pcp_group()
         metadata = get_forward_context().attn_metadata
-        recurrent = (
-            metadata.get(PCP_RECURRENT_METADATA_KEY)
-            if isinstance(metadata, dict)
-            else None
-        )
-        if not isinstance(recurrent, PCPRecurrentBatch):
+        if not isinstance(metadata, dict) or _RECURRENT_BATCH_KEY not in metadata:
             return group.all_reduce(super().forward_cuda(hidden_states, qkvz_input))
 
-        # GDN convolution and recurrence require contiguous per-request rows,
-        # including for prefill continuations and decode-state updates.
-        assert qkvz_input is None
+        recurrent = cast(PCPRecurrentBatch, metadata[_RECURRENT_BATCH_KEY])
         globally_ordered = group.all_gather(hidden_states.contiguous(), dim=0)
         output = super().forward_cuda(globally_ordered[recurrent.restore_indices])
         output = group.all_reduce(output)
         return output[recurrent.local_indices]
+
+
+class Qwen35PCPModelState(MambaHybridModelState):
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
+        recurrent = input_batch.pcp.recurrent_batch if input_batch.pcp else None
+        # FlashAttention reads local queries. GDN needs contiguous request rows.
+        local_groups = attn_groups
+        if recurrent is not None:
+            local_groups = [
+                [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
+                for groups in attn_groups
+            ]
+        metadata = super().prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            local_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+            model_specific_attn_metadata,
+        )
+        if recurrent is None:
+            return metadata
+
+        recurrent_groups = [
+            [g for g in groups if isinstance(g.kv_cache_spec, MambaSpec)]
+            for groups in attn_groups
+        ]
+        metadata.update(
+            super().prepare_attn(
+                recurrent.batch,
+                cudagraph_mode,
+                recurrent.block_tables,
+                recurrent.slot_mappings,
+                recurrent_groups,
+                kv_cache_config,
+            )
+        )
+        metadata[_RECURRENT_BATCH_KEY] = recurrent
+        return metadata
