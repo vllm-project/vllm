@@ -1033,6 +1033,9 @@ class Scheduler(SchedulerInterface):
                     # it was removed from `self.running`, so `req_index`
                     # already points at the next one.
                     continue
+                if request.status == RequestStatus.RUNNING:
+                    for input_id in new_cache_hits or ():
+                        self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # Cannot schedule this request.
                 break
 
