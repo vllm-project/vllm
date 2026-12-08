@@ -27,7 +27,7 @@ meta:
     rtx_pro_6000: verified
     dgx_spark_gb10: verified
     mi300x: verified
-    mi325x: supported
+    mi325x: verified
     mi350x: verified
     mi355x: verified
     m890: verified
@@ -322,9 +322,8 @@ guide: |
     AITER kernels (`VLLM_ROCM_USE_AITER=1`) and the FP8 MTP draft `lm_head`.
     Two parts of the MI350X / MI355X command do not apply and are left out:
     `--monokernel` (gfx950 only; on MI300X the engine stops at startup with an
-    error naming gfx942) and MXFP4 re-quantization of the experts. MI300X is
-    verified; MI325X has the same 304 CUs and the same command and is listed as
-    supported until it is verified. Use the
+    error naming gfx942) and MXFP4 re-quantization of the experts. MI300X and MI325X are
+    verified with this command. Use the
     `vllm/vllm-openai-rocm:qwen4` image only on MI350X / MI355X: its native
     extensions carry gfx950 code only.
   - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
