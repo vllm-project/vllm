@@ -406,8 +406,10 @@ class AdaptiveVerificationManager:
 
     def get_num_tokens(
         self,
-        num_tokens_per_req: dict[str, int],
-        draft_tokens: dict[str, list[int]],
+        req_ids: list[str],
+        scheduled_tokens: np.ndarray,
+        scheduled_drafts: np.ndarray,
+        slots: np.ndarray,
     ) -> int:
         """Token count once the draft budget is trimmed to fit.
 
@@ -415,22 +417,8 @@ class AdaptiveVerificationManager:
         reallocation that follow in the same step.
         """
         assert self.cost_tables is not None
-        req_ids = list(num_tokens_per_req)
         num_reqs = len(req_ids)
-        scheduled_tokens = np.fromiter(
-            num_tokens_per_req.values(), dtype=np.int32, count=num_reqs
-        )
-        scheduled_drafts = np.fromiter(
-            (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
-        slots = np.fromiter(
-            map(self.req_states.req_id_to_index.__getitem__, req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
@@ -451,7 +439,7 @@ class AdaptiveVerificationManager:
             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
         )
         costs = (
-            draft_cost_ms[len(req_ids)]
+            draft_cost_ms[num_reqs]
             + verify_cost_ms[
                 num_non_draft_tokens_total : num_non_draft_tokens_total
                 + max_draft_budget
@@ -474,7 +462,7 @@ class AdaptiveVerificationManager:
             num_non_draft_tokens_per_req,
             draft_budget,
         )
-        return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+        return num_non_draft_tokens_total + draft_budget
 
     def compact_batch(
         self,
