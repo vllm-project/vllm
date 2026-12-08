@@ -94,6 +94,12 @@ at::Tensor fp8_scaled_mm_cpu(at::Tensor& mat1, at::Tensor& mat2,
                              const std::optional<at::Tensor>& bias,
                              at::ScalarType out_dtype, bool is_vnni);
 
+// Adapted from sglang: MXFP4 W4A16 kernel
+at::Tensor mxfp4_scaled_mm_cpu(at::Tensor& mat1, at::Tensor& mat2,
+                               at::Tensor& scales2,
+                               const std::optional<at::Tensor>& bias,
+                               bool is_vnni);
+
 // Adapted from sglang: FP8 W8A8 kernels
 std::tuple<at::Tensor, at::Tensor> float8_linear_prepack_impl(
     const at::Tensor& weight, const at::Tensor& scales);
@@ -766,6 +772,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "scales2, SymInt[] block_size, Tensor? bias, ScalarType out_dtype, "
       "bool is_vnni) -> Tensor");
   ops.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_cpu);
+
+  // Adapted from sglang: MXFP4 W4A16 kernel
+  ops.def(
+      "mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, "
+      "Tensor? bias, bool is_vnni) -> Tensor");
+  ops.impl("mxfp4_scaled_mm_cpu", torch::kCPU, &mxfp4_scaled_mm_cpu);
 
   // Adapted from sglang: FP8 W8A8 kernels
   ops.def(
