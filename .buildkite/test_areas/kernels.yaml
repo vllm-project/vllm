@@ -652,6 +652,7 @@ steps:
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/kernels/linear/
   - tests/kernels/quantization
+  - vllm/v1/worker/gpu/model_runner.py
   - tests/models/quantization/test_mxfp8.py
   working_dir: "/vllm-workspace/"
   commands:
