@@ -227,6 +227,10 @@ def _run_after_module_import(module_name: str, callback: Callable[[], None]) -> 
             class _Loader(importlib.abc.Loader):
                 exec_module = staticmethod(_exec_then_patch)  # type: ignore[assignment]
 
+                def create_module(self, spec):
+                    create = getattr(loader, "create_module", None)
+                    return None if create is None else create(spec)
+
                 def __getattr__(self, name):
                     return getattr(loader, name)
 
@@ -312,15 +316,15 @@ def _apply_inductor_autotune_cache_path_patch() -> None:
 
     @wraps(original)
     def recheck_autotune_cache(self, reload_kernel_from_src):
-        cache = self.save_cache_hook and self.save_cache_hook.__self__
-        if self.filename and cache and cache.local_cache:
+        cache = self.save_cache_hook and getattr(self.save_cache_hook, "__self__", None)
+        if self.filename and cache and getattr(cache, "local_cache", None):
             old = Path(self.filename)
             new = Path(cache_dir(), old.parent.name, old.name)
-            # Keep the original location if the copy omitted the kernel source.
-            if new != old and new.is_file():
-                backend, key = cache.local_cache
+            backend, key = cache.local_cache
+            new_key = new.parent / Path(key).name
+            if new != old and (new.is_file() or new_key.is_file() or not old.is_file()):
                 self.filename = str(new)
-                cache.local_cache = (backend, str(new.parent / Path(key).name))
+                cache.local_cache = (backend, str(new_key))
         return original(self, reload_kernel_from_src)
 
     CachingAutotuner.recheck_autotune_cache = recheck_autotune_cache

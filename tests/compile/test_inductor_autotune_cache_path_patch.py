@@ -120,6 +120,31 @@ def test_bundled_autotuner_reads_and_saves_in_moved_cache(
     assert not old.exists()
 
 
+def test_restored_autotuner_reads_best_config_without_source(
+    tmp_path, monkeypatch, patched_recheck
+):
+    from torch.compiler._cache import CacheArtifactManager
+
+    old, restored = tmp_path / "old", tmp_path / "restored"
+    with CacheArtifactManager.with_fresh_cache():
+        bundled, configs, filename = _bundle_autotuner(old, monkeypatch)
+        artifacts = torch.compiler.save_cache_artifacts()
+    assert artifacts is not None
+    (winner,) = (old / "ab").glob("*.best_config")
+    winner.unlink()
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(restored))
+    torch.compiler.load_cache_artifacts(artifacts[0])
+    restored_winner = restored / winner.relative_to(old)
+    assert json.loads(restored_winner.read_bytes())["XBLOCK"] == 32
+    assert not (restored / "ab" / filename.name).exists()
+
+    loaded = copy.deepcopy(bundled)
+    loaded.recheck_autotune_cache(reload_kernel_from_src=None)
+    assert [result.config for result in loaded.compile_results] == [configs[1]]
+    assert Path(loaded.filename) == restored / "ab" / filename.name
+
+
 def test_bundled_autotuner_keeps_its_path_in_another_cache(
     tmp_path, monkeypatch, patched_recheck
 ):
@@ -169,6 +194,41 @@ def test_torch_compile_reuses_moved_best_config(tmp_path):
     assert best_configs(moved) == before
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not torch.version.cuda, reason="requires CUDA"
+)
+def test_unpacked_artifact_reads_best_config_without_source(tmp_path):
+    old, artifact = tmp_path / "old", tmp_path / "artifact"
+
+    def run(cache_dir, phase):
+        # Share the binaries for all configs so both processes can use them.
+        env = dict(
+            os.environ,
+            TORCHINDUCTOR_CACHE_DIR=str(cache_dir),
+            TRITON_CACHE_DIR=str(tmp_path / "triton"),
+            VLLM_TEST_ARTIFACT_DIR=str(artifact),
+        )
+        subprocess.run([sys.executable, __file__, phase], env=env, check=True)
+
+    run(old, "compile_unpacked")
+    best_configs = list(old.rglob("*.best_config"))
+    assert best_configs, "The compiled artifact did not emit any .best_config files"
+    unpacked_configs = {}
+    for winner in best_configs:
+        unpacked = artifact / winner.relative_to(old)
+        unpacked_configs[unpacked] = winner.read_bytes()
+        unpacked.parent.mkdir(parents=True, exist_ok=True)
+        winner.rename(unpacked)
+        sources = list(winner.parent.glob("*.py"))
+        assert sources, f"No original kernel source next to {winner}"
+        for source in sources:
+            (artifact / source.relative_to(old)).unlink(missing_ok=True)
+
+    run(artifact, "load_unpacked")
+    assert not list(old.rglob("*.best_config")), "Loading retuned into the old cache"
+    assert {path: path.read_bytes() for path in unpacked_configs} == unpacked_configs
+
+
 if __name__ == "__main__":
     # The module-level vLLM import installs the hook in each subprocess.
     from torch._dynamo.utils import counters
@@ -176,13 +236,34 @@ if __name__ == "__main__":
     def rms_norm(x):
         return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
 
-    # Exercise the multi-config reduction that saves a .best_config on its first call.
-    compiled = torch.compile(
-        rms_norm,
-        fullgraph=True,
-        options={"triton.persistent_reductions": False, "max_autotune_pointwise": True},
-    )
     x = torch.randn(256, 5120, device="cuda")
-    torch.testing.assert_close(compiled(x), rms_norm(x))
-    if sys.argv[1] == "load":
-        assert counters["inductor"]["triton_bundler_load_static_autotuner"] > 0
+    options = {"triton.persistent_reductions": False, "max_autotune_pointwise": True}
+    if sys.argv[1].endswith("unpacked"):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        artifact_path = os.environ["VLLM_TEST_ARTIFACT_DIR"]
+        if sys.argv[1] == "compile_unpacked":
+            graph = make_fx(lambda x: (rms_norm(x),))(x)
+            options["triton.autotune_at_compile_time"] = False
+            artifact = torch._inductor.standalone_compile(
+                graph,
+                [x],
+                dynamic_shapes="from_example_inputs",
+                options={"config_patches": options},
+            )
+            # Serialize before tuning so the restored autotuner still has a choice.
+            artifact.save(path=artifact_path, format="unpacked")
+            torch.testing.assert_close(artifact(x)[0], rms_norm(x))
+        else:
+            artifact = torch._inductor.CompiledArtifact.load(
+                path=artifact_path, format="unpacked"
+            )
+            torch.testing.assert_close(artifact(x)[0], rms_norm(x))
+            assert counters["inductor"]["triton_bundler_load_static_autotuner"] > 0
+    else:
+        # Exercise the multi-config reduction that saves a .best_config on its
+        # first call.
+        compiled = torch.compile(rms_norm, fullgraph=True, options=options)
+        torch.testing.assert_close(compiled(x), rms_norm(x))
+        if sys.argv[1] == "load":
+            assert counters["inductor"]["triton_bundler_load_static_autotuner"] > 0
