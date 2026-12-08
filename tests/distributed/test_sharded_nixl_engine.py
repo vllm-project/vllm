@@ -223,13 +223,26 @@ def test_a_sync_wakes_the_reader_from_its_idle_sleep(standin, monkeypatch):
     assert got_b.get(timeout=WAIT_S) == ("a", "issue", [1], b"")
 
 
-def test_a_failed_reader_thread_fails_the_next_call(standin):
-    def refuse(*message):
-        raise ValueError("cannot take this")
+def test_a_bad_message_is_skipped_but_a_broken_agent_fails_the_next_call(
+    standin, monkeypatch
+):
+    got_b: queue.SimpleQueue = queue.SimpleQueue()
 
-    a, b = _pair(standin, on_b=refuse)
+    def take(sender, kind, fields, body):
+        if kind == "bad":
+            raise ValueError("cannot take this")
+        got_b.put(kind)
+
+    a, b = _pair(standin, on_b=take)
     b.set_in_sync(True)
+    a.send("b", "bad", 1)
     a.send("b", "issue", 1)
+    assert got_b.get(timeout=WAIT_S) == "issue" and b._reader.is_alive()
+
+    def broken(self):
+        raise RuntimeError("agent is gone")
+
+    monkeypatch.setattr(_Wrapper, "get_new_notifs", broken)
     deadline = time.monotonic() + WAIT_S
     while b._reader.is_alive():
         assert time.monotonic() < deadline

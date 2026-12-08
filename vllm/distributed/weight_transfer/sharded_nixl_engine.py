@@ -130,7 +130,12 @@ class _NIXLAgent:
             try:
                 for sender, messages in (self._agent.get_new_notifs() or {}).items():
                     for raw in messages:
-                        self._on_message(str(sender), *decode(raw))
+                        try:
+                            self._on_message(str(sender), *decode(raw))
+                        except Exception:
+                            logger.exception(
+                                "Sharded NIXL: dropped a message from %s", sender
+                            )
             except BaseException as e:
                 logger.exception("Sharded NIXL: the reader thread failed")
                 self._error = e

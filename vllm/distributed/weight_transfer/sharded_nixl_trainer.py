@@ -300,6 +300,8 @@ class _NIXLTrainerServer(_TrainerServer):
         comes back as a message."""
 
     def begin_sync(self, live_consumer_ids: list[int], sync_idx: int) -> None:
+        if self._agent is not None:
+            self._agent.check()  # a dead reader thread would stall the sync
         super().begin_sync(live_consumer_ids, sync_idx)
         if self._agent is not None:
             self._agent.set_in_sync(True)
