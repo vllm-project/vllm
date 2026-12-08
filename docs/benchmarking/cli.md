@@ -237,6 +237,12 @@ In this example, the benchmark observes two 40 ms ITL samples. The three tokens
 in the second streamed output do not create additional ITL samples, so mean ITL
 is 40 ms. TPOT is `(180 ms - 100 ms) / (5 - 1) = 20 ms/token`.
 
+The Python OpenAI completions, chat, Responses, and audio backends timestamp
+streamed outputs when the client reads the response body. Outputs received in
+the same read share a timestamp and produce zero ITL between them. An output
+split across reads is timed when the read that completes it arrives. Network
+and proxy buffering can therefore affect client-measured ITL.
+
 **Peak output token throughput** is the maximum over fixed, non-overlapping
 one-second buckets, with each streamed output weighted by its request's mean
 tokens per output. When chunk sizes vary, such as under speculative decoding,
