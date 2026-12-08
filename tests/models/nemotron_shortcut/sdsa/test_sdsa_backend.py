@@ -544,7 +544,7 @@ def test_nvfp4_prefill_launches() -> None:
     assert groups[:, 2].sum() == 3000 and not groups[:, 4].any()
 
 
-def test_nvfp4_mtp_head_takes_the_token_prefill_core() -> None:
+def test_nvfp4_mtp_head_takes_the_token_prefill_core(workspace_init) -> None:
     """Regression: an NVFP4 MTP head next to an fp8 target shares the step's
     prefill plan, which must take the token core, the one NVFP4 converts by key
     position on (the head's first prefill failed when the plan followed the
@@ -556,25 +556,8 @@ def test_nvfp4_mtp_head_takes_the_token_prefill_core() -> None:
         hf_config=SimpleNamespace(model_type="nemotron_shortcut_mtp"),
         hf_text_config=SimpleNamespace(mtp_use_repeated_layer=True),
     )
-    with torch.device("cuda"), set_current_vllm_config(config):
-        layer = sdsa.SdsaAttention(
-            num_heads=32,
-            sdsa_config=NVFP4_KEYS,
-            buffers=sdsa.allocate_sdsa_buffers(config, NVFP4_KEYS.top_k),
-            cache_config=config.cache_config,
-            prefix="test.sdsa",
-        )
-    cache = layer.indexer_cache
-    kv_cache_config = cache.get_kv_cache_config(config)
-    assert kv_cache_config is not None
-    builder = cache.get_attn_backend().get_builder_cls()(
-        kv_cache_config.spec,
-        [cache.prefix],
-        config,
-        torch.device("cuda"),
-        block_table_width=8,
-    )
-    assert builder.prefill_dtype == "nvfp4"
+    indexer_builder = SdsaFixture(config).builders[0]
+    assert indexer_builder.prefill_dtype == "nvfp4"
 
 
 def _block_outer_nvfp4_pages(num_pages: int) -> tuple[torch.Tensor, torch.Tensor]:
