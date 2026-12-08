@@ -3,7 +3,8 @@
 """Router GEMM with FP32 output on ROCm.
 
 gfx950: low-token native kernel (FP32 or BF16 weights).
-gfx1250: aiter tuned GEMM for BF16 weights at any token count.
+gfx1250: aiter tuned GEMM for BF16 weights at any token count, native kernel
+for FP32 weights.
 """
 
 import torch
@@ -17,6 +18,13 @@ _MAX_TOKENS = 32
 _MAX_MACS = 1 << 27
 # Above this num_tokens * num_experts, hipBLASLt wins for BF16 weights.
 _MAX_BF16_TOKEN_EXPERTS = 8192
+# gfx1250 FP32 weights: the native kernel beats F.linear up to these limits.
+_GFX1250_FP32_MAX_TOKENS = 512
+_GFX1250_FP32_MAX_MACS = 1 << 30
+
+
+def _is_gfx1250_fp32(router_weight: torch.Tensor) -> bool:
+    return get_cdna_version() >= 5 and router_weight.dtype == torch.float32
 
 
 @triton.jit
@@ -115,7 +123,8 @@ def _validate_inputs(
 ) -> None:
     if not current_platform.is_rocm() or not (get_cdna_version() >= 4):
         raise RuntimeError("rocm_fp32_router_gemm requires ROCm gfx950 or gfx1250")
-    if get_cdna_version() >= 5:
+    gfx1250_fp32 = _is_gfx1250_fp32(router_weight)
+    if get_cdna_version() >= 5 and not gfx1250_fp32:
         # gfx1250 runs aiter tgemm, so it needs aiter; without it the caller
         # falls back to torch.mm.
         from vllm._aiter_ops import is_aiter_found_and_supported
@@ -136,6 +145,18 @@ def _validate_inputs(
         raise ValueError("hidden_states and router_weight must be contiguous")
     if router_weight.shape[1] != hidden_states.shape[1]:
         raise ValueError("router_weight and hidden_states hidden sizes differ")
+    if gfx1250_fp32:
+        if not 0 <= hidden_states.shape[0] <= _GFX1250_FP32_MAX_TOKENS:
+            raise ValueError(
+                f"num_tokens must be in [0, {_GFX1250_FP32_MAX_TOKENS}] for FP32 "
+                "router weights on gfx1250"
+            )
+        if hidden_states.shape[0] * router_weight.numel() >= _GFX1250_FP32_MAX_MACS:
+            raise ValueError(
+                f"num_tokens * num_experts * hidden_size must be < "
+                f"{_GFX1250_FP32_MAX_MACS} for FP32 router weights on gfx1250"
+            )
+        return
     if get_cdna_version() >= 5:
         # aiter tgemm has no token limit; its Gluon a16w16 path needs BF16.
         if (
@@ -166,7 +187,7 @@ def rocm_fp32_router_gemm(
 ) -> torch.Tensor:
     """Compute `hidden_states @ router_weight.T` with FP32 accumulation."""
     _validate_inputs(hidden_states, router_weight)
-    if get_cdna_version() >= 5:
+    if get_cdna_version() >= 5 and not _is_gfx1250_fp32(router_weight):
         if hidden_states.shape[0] == 0:
             return hidden_states.new_empty(
                 (0, router_weight.shape[0]), dtype=torch.float32

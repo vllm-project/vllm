@@ -129,8 +129,8 @@ class GateLinear(ReplicatedLinear):
                     and (is_hopper or is_blackwell)
                     and (input_size, output_size) in self.FP32_SUPPORTED_SHAPES
                 )
-                # FP32 weights: gfx950 only. The gfx1250 path needs BF16 weights.
-                or cdna_version == 4
+                # FP32 weights: gfx950 and gfx1250 (native Triton kernel).
+                or cdna_version in (4, 5)
             )
         )
         self.allow_bf16x3_router_gemm = (
@@ -561,7 +561,7 @@ def fp32_router_gemm_dispatch_impl(
         )
         from vllm.platforms.rocm import get_cdna_version
 
-        # gfx1250's path (aiter tgemm) has no token limit.
+        # gfx1250 has its own limits (none for BF16 weights' aiter tgemm).
         if x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS or get_cdna_version() >= 5:
             x = x.contiguous()
             if can_use_rocm_fp32_router_gemm(x, weight):
