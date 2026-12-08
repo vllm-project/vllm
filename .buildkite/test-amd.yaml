@@ -6333,6 +6333,7 @@ steps:
   - vllm/distributed/eplb/plans/
   - vllm/models/deepseek_v4/common/
   - vllm/models/deepseek_v41/amd/
+  - vllm/model_executor/amd_kernels_routes.py
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/activation.py
   - vllm/model_executor/layers/linear.py
