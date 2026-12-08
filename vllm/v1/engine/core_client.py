@@ -396,7 +396,7 @@ class EngineCoreClient(ABC):
     ) -> FaultToleranceResult:
         raise NotImplementedError
 
-    async def get_status(self):
+    async def get_status(self, include_traceback: bool = False):
         raise NotImplementedError
 
 
@@ -1561,11 +1561,18 @@ class AsyncMPClient(MPClient):
         """Cached FT status entry of the managed engine."""
         return self._engine_status.get(self.engine_ranks_managed[0], {})
 
-    async def get_status(self):
+    async def get_status(self, include_traceback: bool = False):
+        if include_traceback:
+            engines = [dict(status) for status in self._engine_status.values()]
+        else:
+            engines = [
+                {k: v for k, v in status.items() if k != "fault_traceback"}
+                for status in self._engine_status.values()
+            ]
         return {
             "schema_version": 1,
             "total_engines": len(self.engine_ranks_managed),
-            "engines": list(self._engine_status.values()),
+            "engines": engines,
         }
 
 
