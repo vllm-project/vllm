@@ -13,10 +13,10 @@ on every rank:
 - no allocator block appeared or disappeared, and the peak stays bounded;
 - reloaded A decodes exactly as cold A, reloaded B close to fresh B.
 
-Unless a case names B, B is A perturbed by `_perturb`. A `planned` case
-reloads as a load-plan engine does, in-process: `plan_loads` at the first
-update, then `load_planned` for every chunk, so the same checks hold for the
-plan path; its fallbacks must match the case's allowlist.
+Unless a case names B, B is A perturbed by `_perturb`. Every case runs
+through `load_weights`, and, unless the plan refuses its configuration, again
+as a load-plan engine reloads in-process: `plan_loads` at the first update,
+then `load_planned` for every chunk; its fallbacks must match the allowlist.
 """
 
 import asyncio
@@ -494,9 +494,9 @@ class RefitCase:
     sleep: bool = False
     # A cut to (decoder layers, routed experts) at test time, see `_reduced`
     reduce: tuple[int, int] | None = None
-    # reload through a load plan; fallback names must match `fallbacks`
-    planned: bool = False
-    fallbacks: dict[str, str] = field(default_factory=dict)  # name regex: reason
+    # the planned run's fallbacks, name regex: reason
+    fallbacks: dict[str, str] = field(default_factory=dict)
+    unplannable: str = ""  # why `check_plannable` refuses it: no planned run
 
     @property
     def tp(self) -> int:
@@ -527,7 +527,6 @@ class RefitCase:
         layout += ["ep"] if p.get("enable_expert_parallel") else []
         layout += ["eplb"] if p.get("enable_eplb") else []
         layout += ["sleep"] if self.sleep else []
-        layout += ["planned"] if self.planned else []
         return "-".join([self.family, self.quant, *layout])
 
 
@@ -547,8 +546,8 @@ TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trt
 
 QWEN3_MOE = "Qwen/Qwen3-30B-A3B"
 CUT_TIMEOUT = pytest.mark.timeout(1800)  # the cut downloads before engines start
-PLAN_QWEN3_MOE = dict(planned=True, reduce=(2, 16), marks=(CUT_TIMEOUT,))  # top-8
-PLAN_GPT_OSS = dict(planned=True, reduce=(2, 8))  # sliding and full attention
+CUT_QWEN3_MOE = dict(reduce=(2, 16), marks=(CUT_TIMEOUT,))  # top-8
+CUT_GPT_OSS = dict(reduce=(2, 8), engine=TRTLLM_MOE)  # sliding and full attention
 NO_MM = {"limit_mm_per_prompt": {"image": 0, "video": 0}}
 
 REFIT_CASES = [
@@ -561,36 +560,18 @@ REFIT_CASES = [
     RefitCase("deepseek-v3", "bf16", DEEPSEEK_V3, marks=NIGHTLY),
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8),
     RefitCase("deepseek-v3", "nvfp4a16", f"{DEEPSEEK_V3}-NVFP4A16", marks=NIGHTLY),
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE),  # padded MoE
-    # level 2 must keep the state post-load processing reruns from (e.g. the
-    # TRT-LLM MXFP4 permute indices)
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True),
     RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
-    # two GPUs
-    *(
-        RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, parallel)
-        for parallel in (TP2, TP2_EP, TP2_EP_EPLB, DP2_EP)
-    ),
-    RefitCase("qwen3-moe", "fp8-block", "Qwen/Qwen3-30B-A3B-FP8", TP2_EP),
-    # load plan (one case per RL family), on checkpoints cut at test time
+    RefitCase("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", **CUT_QWEN3_MOE),
     RefitCase(
         "qwen3-moe",
         "bf16",
         QWEN3_MOE,
-        **dict(PLAN_QWEN3_MOE, marks=(*NIGHTLY, CUT_TIMEOUT)),
+        **dict(CUT_QWEN3_MOE, marks=(*NIGHTLY, CUT_TIMEOUT)),
     ),
-    *(
-        RefitCase(family, quant, model, parallel, engine=engine, **plan)
-        for family, quant, model, engine, plan in (
-            ("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", {}, PLAN_QWEN3_MOE),
-            ("gpt-oss", "mxfp4", GPT_OSS, TRTLLM_MOE, PLAN_GPT_OSS),
-        )
-        for parallel in ({}, TP2_EP)
-    ),
-    # the plan's destination views must survive a level-2 sleep
-    RefitCase(
-        "gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True, **PLAN_GPT_OSS
-    ),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, **CUT_GPT_OSS),  # padded MoE
+    # level 2 must keep the state post-load processing reruns from (e.g. the
+    # TRT-LLM MXFP4 permute indices) and the plan's destination views
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, sleep=True, **CUT_GPT_OSS),
     # Gated DeltaNet and full attention, FP8
     RefitCase(
         "qwen3.5-moe",
@@ -599,11 +580,18 @@ REFIT_CASES = [
         engine=NO_MM,
         # the cut downloads 24 GB before the engines start
         marks=(*NIGHTLY, CUT_TIMEOUT),
-        planned=True,
         reduce=(4, 32),
         # the GDN conv1d loader's `view` is not traced as one
         fallbacks={r".*\.linear_attn\.conv1d\.weight": "applies view.default to it"},
     ),
+    # two GPUs
+    *(
+        RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, parallel)
+        for parallel in (TP2, TP2_EP, DP2_EP)
+    ),
+    RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2_EP_EPLB, unplannable="EPLB"),
+    RefitCase("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", TP2_EP, **CUT_QWEN3_MOE),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, TP2_EP, **CUT_GPT_OSS),
 ]
 
 
@@ -646,22 +634,22 @@ def _gpu_marks(num_gpus: int) -> list:
     not current_platform.is_cuda(), reason="CUDA graphs and device tensors"
 )
 @pytest.mark.parametrize(
-    "case",
+    "case,planned",
     [
         pytest.param(
             c,
-            id=c.id,
-            marks=[
-                *c.marks,
-                *_gpu_marks(c.num_gpus),
-            ],
+            planned,
+            id=f"{c.id}-planned" if planned else c.id,
+            marks=[*c.marks, *_gpu_marks(c.num_gpus)],
         )
         for c in REFIT_CASES
+        for planned in (False, True)
+        if not (planned and c.unplannable)
     ],
 )
 @pytest.mark.asyncio
 async def test_refit_equals_fresh(
-    case: RefitCase, checkpoints, references, monkeypatch
+    case: RefitCase, planned: bool, checkpoints, references, monkeypatch
 ):
     if current_platform.device_count() < case.num_gpus:
         message = f"needs {case.num_gpus} GPUs"
@@ -698,7 +686,7 @@ async def test_refit_equals_fresh(
                 result[f"reload_{name}_slept"] = await engine.is_sleeping()
                 await asyncio.wait_for(engine.wake_up(tags=["weights"]), TIMEOUT_S)
             result[f"reload_{name}"] = await _rpc(
-                engine, _stream_reload, folder, case.planned
+                engine, _stream_reload, folder, planned
             )
             if case.sleep:
                 result[f"reload_{name}_woke"] = await asyncio.wait_for(
@@ -709,7 +697,7 @@ async def test_refit_equals_fresh(
             differs[name] = list(map(_diff, expected, digests))
             result[f"reload_{name}_moved"] = list(map(_diff, ptrs, moved))
 
-        if case.planned:
+        if planned:
             per_rank = await _rpc(engine, _fallbacks)
             result["fallbacks"] = _allowlisted(per_rank, case.fallbacks)
     for name, per_rank in differs.items():
@@ -727,7 +715,7 @@ async def test_refit_equals_fresh(
             for key, value in (("", reload), ("_differs", {}), ("_moved", {}))
         },
         **{f"reload_{name}{key}": v for name in ("b", "a") for key, v in sleep.items()},
-        **({"fallbacks": set(case.fallbacks.items())} if case.planned else {}),
+        **({"fallbacks": set(case.fallbacks.items())} if planned else {}),
     }
     # same engine, same graphs: reloading A must reproduce its cold outputs
     assert tokens["a"] == cold_a_tokens
