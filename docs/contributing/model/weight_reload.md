@@ -32,33 +32,47 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
 
 ## Model Authors: `load_weights`
 
-- **Write checkpoint tensors in place, through the weight loader.** Call the
-  parameter's `weight_loader` if it has one, else `default_weight_loader`.
-  Begin hands the loaders tensors at fixed addresses, so never rebind
-  `param.data` or create or register parameters here. A hand-written
-  `param.copy_()` skips the sharding, padding and quantize-on-load logic of
-  the parameter's loader; where you must copy yourself, use `copy_weight_`.
-- **Keep no state across calls.** Don't hold a tensor until its partner
-  arrives (a weight and its scale), and don't count what arrived so far. An
-  update may split them across calls. (The online NVFP4 loader is the one
-  exception; see [Direct Weight Reload](../../training/weight_updates/direct_reload.md#online-quantization).)
-- **Don't modify the incoming tensor.** It may be the trainer's buffer:
-  use `torch.zeros_like(w)`, not `w.zero_()`.
+- **Write checkpoint tensors through the weight loader.** Begin hands the
+  loaders tensors at fixed addresses, so rebinding `param.data` or creating
+  parameters here breaks captured graphs and the next reload. Instead, call
+  the parameter's `weight_loader` (else `default_weight_loader`), register
+  every parameter in `__init__` or the quant method's `create_weights`.
+  Where you must copy by hand, which skips the loader's sharding, padding
+  and quantize-on-load logic, use `copy_weight_` rather than
+  `param.copy_()`.
+- **Write each tensor as it arrives; combine them after loading.** An update
+  may send a weight and its partner (its scale, `w1` and `w3`) in separate
+  calls, in either order, so a loader that holds one until the other arrives
+  can wait forever. Instead, load each into its own parameter, or its slice
+  of a fused one, and compute what needs both in
+  `process_weights_after_loading`, which runs once after the whole update.
+  Don't count what arrived either: return the names you loaded and let
+  finish check completeness. (The online NVFP4 MoE loader holds `w1` until
+  `w3` because both are quantized with one global scale; it raises at finish
+  if a partner never came. See
+  [Direct Weight Reload](../../training/weight_updates/direct_reload.md#online-quantization).)
+- **Leave the incoming tensor untouched.** It may be the trainer's buffer,
+  which the trainer reuses. Instead, write it into the parameter and modify
+  the parameter, or work on a copy: `torch.zeros_like(w)`, not `w.zero_()`.
 - **Prefer plain copies.** A loader that only copies, slices, reshapes or
   transposes can be replayed by a load plan. One that computes on each tensor
   (a fixed scale, a reorder by index) still works, but its tensors are sent in
-  full. Derive values that
-  depend on other tensors (a scale from an `amax`) in post-load processing.
+  full. Values that depend on other tensors (a scale from an `amax`) belong
+  in `process_weights_after_loading`.
 - **Return the loaded parameter names.** Return a `set[str]` of the
   parameters you wrote. Finish raises if an update skipped one that cold
   start loaded. Returning `None` turns the check off.
-- **Accept partial calls.** An update may call `load_weights` once per chunk.
-  Skip "every weight arrived" checks while `weight_update_active()` is true.
-- **Do no post-load work in `load_weights`.** Fusing, stacking or caching
-  weights goes in a module's `process_weights_after_loading()` hook. Every
-  load path, a dummy-weight start included, runs those hooks after the
-  weights land, children first. Submodules of a layer with a quant method are
-  skipped: its quant method processes them.
+- **Accept partial calls.** An update may call `load_weights` once per chunk,
+  so an "every weight arrived" check inside it fails on the first chunk.
+  Instead, skip such checks while `weight_update_active()` is true and rely
+  on the names you return: finish checks them once the whole update is in.
+- **Do post-load work in `process_weights_after_loading`, not
+  `load_weights`.** Fusing, stacking or caching inside `load_weights` runs
+  per chunk on partial weights, and not at all after a dummy-weight start.
+  Instead, put it in the module's `process_weights_after_loading()` hook:
+  every load path runs those hooks after the weights land, children first.
+  Submodules of a layer with a quant method are skipped: its quant method
+  processes them.
 
 ```python
 # Don't: bypasses the loader and moves the parameter
