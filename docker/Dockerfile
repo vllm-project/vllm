@@ -1328,8 +1328,9 @@ RUN if [ "$INSTALL_KV_CONNECTORS" = "true" ]; then \
 # here so the image does not override mooncake's own default.
 
 # Install Rubin prerelease dependencies when explicitly requested. Keep this the
-# last Python install: it restores the torch nightly and the Triton it requires
-# after the vLLM and KV connector installs above.
+# last install that resolves dependencies: it restores the torch nightly and the
+# Triton it requires after the vLLM and KV connector installs above. Only the
+# nixl-cu12 cleanup below may follow it.
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=requirements/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
     if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
@@ -1337,6 +1338,22 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && uv pip install --system \
             --prerelease=allow --index-strategy unsafe-first-match \
             -r /tmp/vllm-requirements/rubin-prerelease.txt; \
+    fi
+
+# The nixl meta-package depends on both nixl-cu12 and nixl-cu13 and imports the
+# one matching torch's CUDA major, so on CUDA 13 nixl-cu12 is unused. Drop it,
+# as the CI image does (kv_connectors_cuda.txt omits nixl-cu12). This runs after
+# every install that resolves nixl's dependencies: both the KV connector and the
+# Rubin prerelease requirements pin nixl, and either would reinstall nixl-cu12.
+# Both wheels install the same example scripts and asio.pc, which the uninstall
+# removes, so reinstall nixl-cu13 to restore them.
+RUN --mount=type=cache,target=/opt/uv/cache \
+    set -eu; \
+    NIXL_CU12_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('nixl-cu12'))" 2>/dev/null || true); \
+    NIXL_CU13_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('nixl-cu13'))" 2>/dev/null || true); \
+    if [ "${CUDA_VERSION%%.*}" = "13" ] && [ -n "${NIXL_CU12_VERSION}" ] && [ -n "${NIXL_CU13_VERSION}" ]; then \
+        uv pip uninstall --system nixl-cu12; \
+        uv pip install --system --no-deps --reinstall "nixl-cu13==${NIXL_CU13_VERSION}"; \
     fi
 
 ENV VLLM_USAGE_SOURCE production-docker-image

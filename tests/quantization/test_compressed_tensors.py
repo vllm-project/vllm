@@ -59,6 +59,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     kFp8Dynamic128Sym,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -1332,6 +1333,24 @@ def test_mxfp4_linear_with_fp8_inputs_requests_fp8_activations():
 
     assert isinstance(scheme, CompressedTensorsW4A8Mxfp4)
     assert scheme.kernel.config.activation_quant_key == kFp8Dynamic128Sym
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm MXFP4 kernels")
+def test_mxfp4_a16_linear_activations_on_rocm():
+    """Weight-only MXFP4 layers keep 16-bit activations unless the GPU computes
+    MXFP4 natively, where they keep the W4A4 kernel."""
+    weights = QuantizationArgs(
+        num_bits=4, type="float", strategy="group", group_size=32, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "mxfp4-pack-quantized", "config_groups": {}}
+    )
+    with set_current_vllm_config(VllmConfig()):
+        scheme = config._get_scheme_from_parts(weights, None)
+
+    assert isinstance(scheme, CompressedTensorsW4A4Mxfp4)
+    expected = kMxfp4Dynamic if current_platform.supports_mx() else None
+    assert scheme.kernel.config.activation_quant_key == expected
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernels")
