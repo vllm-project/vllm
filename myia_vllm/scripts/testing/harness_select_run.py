@@ -13,7 +13,9 @@ Three steps, three artefacts:
           model identity are blurred), and write PLAN.json. No network call.
   run     one verifier call per planned item, after a capacity gate before each call.
           Append-only RUN.jsonl, resumable: an item already in the file is not re-sent.
-  report  per-stratum outcome and the montage score against each producer alone.
+  report  per-stratum outcome and the montage score against each producer alone; on the
+          covered items (those the plan sends to the verifier), two more readings: full
+          verification, and the agreement gate (identical answers accepted without a call).
 
 usage:
   python -I harness_select_run.py plan --bench BENCH.py --a LABEL=PASS.jsonl --b LABEL=PASS.jsonl --out PLAN.json
@@ -321,6 +323,24 @@ def cmd_report(a):
     print("verifier tokens: prompt %d, completion %d; wall %.1f min" % (
         sum(r.get("prompt_tokens") or 0 for r in runs), sum(r.get("completion_tokens") or 0 for r in runs),
         sum(r["seconds"] for r in runs) / 60))
+    # Two readings on the covered items, the only set the verifier was asked about.
+    verified = {run["id"]: run for run in runs}
+
+    def verifier_ok(row):
+        return verified.get(row["id"], {}).get("ok") is True
+
+    covered = [r for r in items.values() if not r.get("excluded")]
+    same = {r["id"] for r in covered if all(r["candidates"]["a"][k] == r["candidates"]["b"][k]
+                                            for k in ("content", "calls"))}
+    uncalled = sorted(r["id"] for r in covered if r["id"] not in verified)
+    full = sum(verifier_ok(r) for r in covered)
+    gate = sum(r["candidates"]["a"]["ok"] is True for r in covered if r["id"] in same) + sum(
+        verifier_ok(r) for r in covered if r["id"] not in same)
+    print("covered: %d items, %d without a verifier call %s" % (len(covered), len(uncalled), uncalled))
+    print("full verification: %d/%d" % (full, len(covered)))
+    print("agreement gate: %d/%d with %d calls (%d identical answers accepted, %d of them wrong)" % (
+        gate, len(covered), len(covered) - len(same), len(same),
+        sum(r["candidates"]["a"]["ok"] is not True for r in covered if r["id"] in same)))
 
 
 def main(argv=None):
