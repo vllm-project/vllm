@@ -3,7 +3,7 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -66,7 +66,7 @@ _media_request_budgets: ContextVar[MediaRequestBudgets | None] = ContextVar(
 
 
 @contextmanager
-def use_media_request_budgets(budgets: MediaRequestBudgets) -> Iterator[None]:
+def use_media_request_budgets(budgets: MediaRequestBudgets) -> Generator[None]:
     """Share byte budgets among trackers created in one request."""
     token = _media_request_budgets.set(budgets)
     try:
