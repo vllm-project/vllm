@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""/v1/systemone and /v1/decisions on Qwen3_5ForSlotDecision, served from the
-random four-layer checkpoint that test_block_bidirectional.py builds."""
+"""/v1/systemone and /v1/decisions with Qwen and Gemma slot checkpoints."""
 
 import json
+from functools import partial
 
 import pytest
 import requests
 
 from tests.models.language.generation.test_block_bidirectional import (
     build_tiny_checkpoint,
+    build_tiny_gemma4_checkpoint,
 )
 from tests.utils import RemoteOpenAIServer
 from vllm.platforms import current_platform
@@ -39,10 +40,14 @@ QUESTIONS = {
 }
 
 
-@pytest.fixture(scope="module")
-def server(tmp_path_factory):
+@pytest.fixture(
+    scope="module",
+    params=[build_tiny_checkpoint, partial(build_tiny_gemma4_checkpoint, moe=True)],
+    ids=["qwen3_5", "gemma4-moe"],
+)
+def server(request, tmp_path_factory):
     checkpoint = str(tmp_path_factory.mktemp("slot-decision"))
-    build_tiny_checkpoint(checkpoint)
+    request.param(checkpoint)
     args = [
         "--dtype",
         "bfloat16",
@@ -129,11 +134,20 @@ def test_decisions(server):
                     "instructions": "Which department should handle this?",
                     "choices": [{"value": "returns"}, {"value": "billing"}],
                 },
+                {
+                    "type": "score",
+                    "instructions": "Rate the damage.",
+                    "levels": [
+                        {"label": "damage", "description": "cosmetic"},
+                        {"label": "damage", "description": "unusable"},
+                    ],
+                },
             ],
         },
     )
     assert response.status_code == 200, response.text
-    predicate, choice = response.json()["answers"]
+    predicate, choice, score = response.json()["answers"]
     assert 0.0 <= predicate["probability"] <= 1.0
     probabilities = {p["value"]: p["probability"] for p in choice["probabilities"]}
     check_probabilities(probabilities, {"returns", "billing"})
+    assert [p["value"] for p in score["probabilities"]] == [0, 1]
