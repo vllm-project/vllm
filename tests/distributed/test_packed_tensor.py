@@ -441,13 +441,14 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
         return tensor
 
     monkeypatch.setattr(reductions, "reduce_tensor", reduce)
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
+    )
     expected = {
         "first": torch.arange(4, dtype=torch.float32),
         "wide": torch.arange(19, dtype=torch.float32),
     }
-    consumer = PackedIpcConsumer(
-        0, "cpu-plugin", device=torch.device("cpu"), rebuild_tensor=rebuild
-    )
+    consumer = PackedIpcConsumer(0, "cpu-plugin", rebuild_tensor=rebuild)
     received = {}
     chunks_seen = []
     for chunk in packed_ipc_producer(
@@ -456,7 +457,6 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
         0,
         lambda item: item[1],
         32,
-        device=torch.device("cpu"),
     ):
         chunks_seen.append(chunk)
         received.update(
@@ -513,60 +513,6 @@ def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
     )
     assert name == "empty"
     assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
-    consumer.close()
-
-
-@pytest.mark.parametrize(
-    "device,accelerator,expected",
-    [
-        ("cuda:2", "privateuseone", "cuda:2"),
-        ("privateuseone:2", "cuda", "privateuseone:2"),
-        ("cpu", "cuda", "cpu"),
-        (None, "cuda", "cuda:1"),
-        (None, "privateuseone", "privateuseone:1"),
-        (None, None, "cuda:1"),
-    ],
-)
-def test_packed_ipc_resolves_buffer_device(monkeypatch, device, accelerator, expected):
-    """Explicit devices win; both endpoints otherwise use the current accelerator."""
-    monkeypatch.setattr(
-        torch.accelerator,
-        "current_accelerator",
-        lambda: torch.device(accelerator) if accelerator else None,
-    )
-    selected = []
-    native_empty = torch.empty
-
-    def empty(*args, device, **kwargs):
-        selected.append(device)
-        return native_empty(*args, device="cpu", **kwargs)
-
-    def current_stream(device):
-        selected.append(device)
-        return torch.Stream(device="cpu")
-
-    monkeypatch.setattr(torch, "empty", empty)
-    monkeypatch.setattr(torch.accelerator, "current_stream", current_stream)
-    selected_device = torch.device(device) if device is not None else None
-    (chunk,) = packed_ipc_producer(
-        iter([("empty", native_empty(0, 3))]),
-        "device-key",
-        1,
-        lambda item: item[1],
-        32,
-        device=selected_device,
-    )
-    consumer = PackedIpcConsumer(1, "device-key", device=selected_device)
-    [(name, tensor)] = consumer.receive(
-        chunk.ipc_handle,
-        chunk.names,
-        chunk.shapes,
-        chunk.dtype_names,
-        chunk.chunk_capacity,
-        chunk.last,
-    )
-    assert name == "empty" and tensor.shape == (0, 3)
-    assert selected[:2] == [torch.device(expected), torch.device(expected)]
     consumer.close()
 
 
