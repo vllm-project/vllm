@@ -107,10 +107,13 @@ class ReqContext:
     req_id: str
     kv_transfer_params: dict[str, Any] | None = None
     kv_hints: KvHintsEnvelope | None = None
+    # Stable session identity the caller set on the request, if any. Keyword
+    # only: a positional field here would shift `load_tier_filter`.
+    session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
-    # Per-request scratch space keyed by value type, so a tier can parse
-    # kv_transfer_params and kv_hints once (in on_new_request) and read the
-    # result back on later calls for the same request.
+    # Per-request scratch space keyed by value type, used by the offloading
+    # connector. Managers and tiers keep their per-request state keyed by
+    # req_id instead.
     _state: dict[type, Any] = field(default_factory=dict, repr=False, init=False)
     # End-token position for each key in this request. The scheduler records
     # these positions so managers can recover prefix order even when store
@@ -150,6 +153,16 @@ class ReqContext:
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)
+
+    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
+        """Return the request's chunk keys ending at or before end_token, in order."""
+        positions = self._offload_key_positions
+        keys = (
+            key
+            for key, position in positions.items()
+            if end_token is None or position <= end_token
+        )
+        return sorted(keys, key=positions.__getitem__)
 
 
 class LookupResult(Enum):
@@ -192,6 +205,10 @@ class ScheduleEndContext(NamedTuple):
     new_req_ids: Collection[str]
     # Request IDs preempted this step.
     preempted_req_ids: Collection[str]
+    # Requests whose committed plan stays live this step: those scheduled,
+    # and those whose async load was accepted but deferred. A plan whose
+    # request is absent releases its commit pins.
+    live_plan_req_ids: Collection[str]
 
 
 class LoadStoreSpec:
@@ -404,10 +421,12 @@ class OffloadingManager(ABC):
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. It records provenance and checks presence but reserves
-        nothing, so a key can still be evicted before `prepare_load`. An
-        empty `keys` releases the plan, so it must be handled as a release,
-        not a no-op.
+        allocated. A manager that pins (the tiering manager does; the CPU
+        manager does not yet) reserves the offloaded side only: an
+        unscheduled request's pins are released at the end of the step, and
+        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
+        be handled as a release, not a no-op. A repeat call re-pins recorded
+        keys that are readable now.
 
         Args:
             keys: Every key the load will read.
@@ -538,12 +557,20 @@ class OffloadingManager(ABC):
         Managers may override this to flush deferred work accumulated
         during the step (e.g., batched promotions).
 
+        `ScheduleEndContext.live_plan_req_ids` names the requests whose
+        committed plan is still live, so a manager that pins committed keys can
+        release the rest.
+
         Returns:
             Whether the engine must keep stepping with no requests scheduled,
             as StepResult.pending.
 
         """
         return False
+
+    def on_workers_ready(self) -> None:
+        """Called with `lock` held once all workers can take transfers."""
+        return
 
     def reset_cache(self) -> None:
         """Evict all tracked blocks and reset internal state."""
@@ -805,6 +832,8 @@ class OffloadingWorker(ABC):
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
+    supports_canonical_layout: ClassVar[bool] = False
+
     @classmethod
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
@@ -825,6 +854,12 @@ class OffloadingSpec(ABC):
         return ()
 
     def __init__(self, config: OffloadingConfig):
+        if config.canonical_layout and not self.supports_canonical_layout:
+            raise ValueError(
+                f"canonical_layout is not supported by {type(self).__name__}. "
+                "Remove canonical_layout from kv_connector_extra_config or use "
+                "a spec that supports it."
+            )
         self.config = config
         self.extra_config = config.extra_config
         self.replicated_layout: bool = False
