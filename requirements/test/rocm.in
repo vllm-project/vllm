@@ -87,14 +87,15 @@ plotly # required for perf comparison html report
 urllib3>=2.8.0
 cryptography>=50.0.0
 pyjwt>=2.14.0
-pyasn1>=0.6.4
+pyasn1>=0.6.5
+tornado>=6.6.1
 python-multipart>=0.0.31
 anyio>=4.14.2
 httpx2>=2.12.0
 werkzeug>=3.1.9
 mako>=1.3.12
 black>=26.10.1
-msgpack>=1.2.1
+msgpack>=1.2.3
 lxml>=6.1.0
 pyarrow>=23.0.1
 hpack>=4.2.0
