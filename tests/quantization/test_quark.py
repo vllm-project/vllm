@@ -78,9 +78,11 @@ from vllm.model_executor.layers.quantization.quark.schemes import (
 from vllm.model_executor.layers.quantization.quark.utils import (
     QuarkQTensorHint,
     canonicalize_quark_packed_int4,
+    quark_quantize_weight_to_mxfp4,
     should_ignore_layer,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+    downcast_to_mxfp,
     quant_dequant_mxfp4,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -129,7 +131,7 @@ else:
         return False
 
 
-from .reference_mxfp4 import dq_mxfp4_torch, qdq_mxfp4_torch
+from .reference_mxfp4 import dq_mxfp4_torch, qdq_mxfp4_torch, vary_block_scales
 
 # Minimum amd-quark version for MXFP4/OCP_MX tests (single source of truth).
 QUARK_MXFP4_MIN_VERSION = "0.12"
@@ -137,6 +139,13 @@ QUARK_MXFP4_MIN_VERSION = "0.12"
 QUARK_MXFP4_AVAILABLE = find_spec("quark") is not None and version.parse(
     importlib.metadata.version("amd-quark")
 ) >= version.parse(QUARK_MXFP4_MIN_VERSION)
+
+try:
+    import quark.torch.kernel.mx  # noqa: F401
+except ImportError:
+    QUARK_MX_KERNEL_AVAILABLE = False
+else:
+    QUARK_MX_KERNEL_AVAILABLE = True
 
 AITER_AVAILABLE = is_aiter_found_and_supported()
 
@@ -1232,6 +1241,27 @@ def test_quark_w8a8_mxfp8_moe_weight_shapes(monkeypatch):
         )
 
 
+def test_quark_ocp_mx_dense_rejects_unaligned_input_partition():
+    scheme = object.__new__(QuarkOCP_MX)
+    layer = torch.nn.Module()
+    layer.prefix = "model.layers.0.mlp.shared_expert.down_proj"
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "input size per partition of 80, which must be divisible by "
+            "the OCP MX group size 32"
+        ),
+    ):
+        scheme.create_weights(
+            layer=layer,
+            output_partition_sizes=[2560],
+            input_size_per_partition=80,
+            params_dtype=torch.bfloat16,
+            weight_loader=lambda *_: None,
+        )
+
+
 def test_quark_mxfp4_non_gpt_oss_uses_standard_weight_layout():
     method = QuarkOCP_MX_MoEMethod.__new__(QuarkOCP_MX_MoEMethod)
     method.model_type = "pixtral"
@@ -2321,6 +2351,58 @@ def test_quark_online_rotation_wikitext():
     # MXFP4 perplexity moves by a few tenths with batch size, attention backend
     # and eager mode. A skipped rotation is far outside this bound.
     assert measured_value == pytest.approx(config.excepted_value, abs=0.5)
+
+
+def _skip_reason_if_unavailable(backend: str, dtype: torch.dtype) -> str | None:
+    """Return a skip reason if `backend` cannot run on the current host."""
+    if backend == "triton":
+        if not (current_platform.is_cuda() or current_platform.is_rocm()):
+            return "Triton MXFP4 kernel requires a CUDA or ROCm GPU."
+        return None
+    if backend == "aiter":
+        if not AITER_AVAILABLE:
+            return "aiter is not available/supported on this platform."
+        if dtype != torch.bfloat16:
+            return "aiter's dynamic_mxfp4_quant only supports bfloat16 input."
+        return None
+    if backend == "quark":
+        return None if QUARK_MX_KERNEL_AVAILABLE else "amd-quark MX is unavailable."
+    raise ValueError(f"Unknown backend {backend}")
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("backend", ["triton", "aiter", "quark"])
+def test_mxfp4_quantization_correctness(backend: str, dtype: torch.dtype):
+    """Tests that the different implementations of mxfp4_quantize
+    in mxfp4_utils.py all match.
+    """
+    skip_reason = _skip_reason_if_unavailable(backend, dtype)
+    if skip_reason is not None:
+        pytest.skip(skip_reason)
+
+    torch.manual_seed(3)
+
+    num_rows = 64
+    hidden_size = 32 * 32  # multiple 32-element MXFP4 blocks
+    device = current_platform.device_type
+
+    x = (torch.rand(num_rows, hidden_size, dtype=dtype, device=device) - 0.5) * 2
+    vary_block_scales(x)
+
+    if backend == "triton":
+        x_fp4, x_scale, _ = downcast_to_mxfp(x, axis=-1)
+    elif backend == "aiter":
+        x_fp4, x_scale = quark_quantize_weight_to_mxfp4(x)
+    elif backend == "quark":
+        result = quant_dequant_mxfp4(x, scale_calculation_mode="even")
+    else:
+        raise ValueError(f"Unknown backend {backend}")
+
+    if backend != "quark":
+        result = dq_mxfp4_torch(x_fp4, x_scale, x.dtype)
+    reference = qdq_mxfp4_torch(x, scale_calculation_mode="even")
+
+    assert torch.equal(result, reference)
 
 
 @pytest.mark.skipif(

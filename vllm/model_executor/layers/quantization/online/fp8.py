@@ -140,6 +140,13 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
         self.out_dtype = torch.get_default_dtype()
         self.input_dtype = get_current_vllm_config().model_config.dtype
 
+    @staticmethod
+    def _logical_weight_shape(
+        output_partition_sizes: list[int], input_size_per_partition: int
+    ) -> tuple[int, int]:
+        # The checkpoint may store a packed weight with a smaller K.
+        return sum(output_partition_sizes), input_size_per_partition
+
     def tie_weights(self, layer: torch.nn.Module, embed_tokens: torch.nn.Module):
         raise ValueError(
             "Online quantization of a tied lm_head is not supported; remove "
@@ -248,7 +255,9 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=self.activation_quant_key,
             weight_quant_key=self.weight_quant_key,
-            weight_shape=layer.weight.shape,
+            weight_shape=self._logical_weight_shape(
+                output_partition_sizes, input_size_per_partition
+            ),
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
             module_name=self.__class__.__name__,
@@ -364,7 +373,9 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=self.activation_quant_key,
             weight_quant_key=self.weight_quant_key,
-            weight_shape=layer.weight.shape,
+            weight_shape=self._logical_weight_shape(
+                output_partition_sizes, input_size_per_partition
+            ),
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
             module_name=self.__class__.__name__,
@@ -479,11 +490,14 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
+        weight_shape = self._logical_weight_shape(
+            output_partition_sizes, input_size_per_partition
+        )
         if self.activation_quant_key is not None:
             self.fp8_linear = init_fp8_linear_kernel(
                 activation_quant_key=self.activation_quant_key,
                 weight_quant_key=self.weight_quant_key,
-                weight_shape=layer.weight.shape,
+                weight_shape=weight_shape,
                 input_dtype=self.input_dtype,
                 out_dtype=self.out_dtype,
                 module_name=self.__class__.__name__,
@@ -507,7 +521,7 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
             self.fp8_linear = init_wfp8_a16_linear_kernel(
                 weight_quant_key=self.weight_quant_key,
                 activation_quant_key=kFp8DynamicTensorSym,
-                weight_shape=layer.weight.shape,
+                weight_shape=weight_shape,
                 input_dtype=self.input_dtype,
                 out_dtype=self.out_dtype,
                 module_name=self.__class__.__name__,
