@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-01
+  date_updated: 2026-12-03
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -17,6 +17,8 @@ meta:
     gb200: verified
     b300: verified
     h200: verified
+    mi350x: verified
+    mi355x: supported
 
 model:
   model_id: "Amazon-FMR/Ergo"
@@ -45,6 +47,10 @@ features:
   tool_calling:
     description: "Ergo tool-call parser with automatic tool choice. Constrains the tool-call envelope and declared tool names in the structural tag (--tool-strict-level function, matching the reference serving configuration); per-tool argument schemas are pinned when a tool sets strict: true."
     args: ["--enable-auto-tool-choice", "--tool-call-parser", "ergo", "--tool-strict-level", "function"]
+    hardware_overrides:
+      mi350x: &rocm_tool_calling
+        args: ["--enable-auto-tool-choice", "--tool-call-parser", "ergo"]
+      mi355x: *rocm_tool_calling
   reasoning:
     description: "Ergo reasoning parser (thinking on by default, as in the reference chat format). Strict thinking is always on for Ergo: inside the block no special id but the close, and no empty block."
     args: ["--reasoning-parser", "ergo"]
@@ -55,8 +61,17 @@ features:
       - "--speculative-config"
       - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       - "--draft-kv-pool"
+    hardware_overrides:
+      mi350x: &rocm_dspark
+        args:
+          - "--speculative-config"
+          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      mi355x: *rocm_dspark
 
 opt_in_features: []
+hardware_opt_in_features:
+  mi350x: [spec_decoding]
+  mi355x: [spec_decoding]
 
 variants:
   default:
@@ -97,11 +112,56 @@ variants:
       - "online"
       - "--quantization-config"
       - '{"moe":"mxfp8"}'
+  mxfp4_rocm:
+    label: "MXFP4 (ROCm)"
+    precision: mxfp4
+    supported_hardware: [mi350x, mi355x]
+    supported_frontends: [python]
+    vram_minimum_gb: 980
+    description: "The Ergo MXFP4 checkpoint on eight MI350X or MI355X GPUs, with BF16 activations for the AITER experts."
+    tp: 8
+    base_args:
+      - "--max-model-len"
+      - "65536"
+      - "--max-num-seqs"
+      - "256"
+      - "--max-num-batched-tokens"
+      - "8192"
+      - "--enable-prefix-caching"
+      - "--async-scheduling"
+      - "--moe-backend"
+      - "aiter"
+      - "--attention-backend"
+      - "ROCM_AITER_FA"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--kv-cache-dtype-skip-layers"
+      - "sliding_window"
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+    install:
+      docker:
+        command: "docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo"
+        note: "Use the dedicated vLLM ROCm image for Ergo."
+      pip: false
+    hardware_overrides:
+      mi350x: &rocm_image
+        docker_image: "vllm/vllm-openai-rocm:amazon-fmr-ergo"
+      mi355x: *rocm_image
 
 compatible_strategies:
   - single_node_tep
   - single_node_dep
   - multi_node_dep
+
+strategy_hardware:
+  single_node_dep:
+    mi350x: supported
+    mi355x: supported
+  multi_node_dep:
+    mi350x: unsupported
+    mi355x: unsupported
 
 hardware_overrides: {}
 
@@ -361,6 +421,19 @@ presets:
       One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Marlin with the MXFP4 expert weights. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
+
+notes:
+  - title: "Ergo on AMD Instinct MI350X and MI355X"
+    when:
+      hardware: [mi350x, mi355x]
+    body: |
+      Both profiles use one eight-GPU node, EP8 experts, the Python frontend, and a configured context of 65,536 tokens. Tensor + Expert Parallel uses TP8 attention. Data + Expert Parallel uses eight data-parallel ranks, with the sequence limit applied per rank. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the checkpoint and another 6 GB for the optional DSpark draft. The [ROCm build and test results](https://github.com/andyluo7/ergo) cover MI350X.
+  - title: "DSpark on MI350X and MI355X"
+    when:
+      hardware: [mi350x, mi355x]
+      features: [spec_decoding]
+    body: |
+      The ROCm configuration uses six draft tokens and Triton attention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
 
 guide: |
   ## Runtime
