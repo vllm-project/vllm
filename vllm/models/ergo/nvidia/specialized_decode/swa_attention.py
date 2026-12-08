@@ -12,32 +12,21 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Int32, Uint32
+from cutlass.cute.nvgpu import CacheEvictionPriority, CopyG2ROp
+from cutlass.cute.nvgpu.warp import LdMatrix8x8x16bOp, StMatrix8x8x16bOp
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
-from vllm.cute_utils.ptx_mem import ld_global_v4
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import (
     assert_not_capturing,
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (
-    cluster_arrive_relaxed_aligned,
-    cluster_wait_aligned,
-    load_global_nc_s32_or,
-    load_shared_f32_address,
-    load_shared_f32x2_address,
-    load_shared_f32x4_address,
-    map_shared_address_to_peer,
     mma_m16n8k16_bf16,
-    movmatrix_trans_b16,
-    pack_bf16x2_rn,
-    store_async_cluster_f32x2,
-    store_async_cluster_f32x4,
-    store_global_u32_address,
-    store_shared_f32x4_address,
 )
 
 SUBPAGE = 16  # MMA N-tile sub-page size
 WARPS = 5
+CHUNK = 16  # BF16 elements per thread per load: 32 B
 LOG2E = 1.4426950408889634
 NEG_BIG = -1e30
 NEG_INF = float("-inf")
@@ -74,45 +63,11 @@ def unsupported(
         and page_slots >= SUBPAGE
         and (page_slots & (page_slots - 1)) == 0
         and stride[1:] == (page_slots * row, row, 1)
-        and stride[0] * 2 % 16 == 0
-        and kv_cache.data_ptr() % 16 == 0
+        and stride[0] % CHUNK == 0
+        and kv_cache.data_ptr() % 32 == 0
     ):
         return f"kv_cache layout {tuple(kv_cache.shape)} {stride}"
     return None
-
-
-def _load_page_bf16(
-    regs: cute.Tensor,
-    kv_base,
-    page_stride,
-    ref,
-    g,
-    t,
-    shift: int,
-    head_dim: int,
-    page_tok0=None,
-    seq_len=None,
-) -> None:
-    slot_elems = 2 * head_dim
-    entry = ref if shift == 0 else (ref >> shift)
-    sub = None if shift == 0 else (ref & ((1 << shift) - 1))
-    sub_bytes = Int64(0) if sub is None else Int64(sub) * (SUBPAGE * slot_elems * 2)
-    base = kv_base + Int64(entry) * page_stride * 2 + sub_bytes
-    for j in range(2):
-        in_bounds = (
-            Int32(1) if page_tok0 is None else Int32((page_tok0 + 8 * j + g) < seq_len)
-        )
-        for value in range(2):
-            for h in range(head_dim // 64):
-                element = (8 * j + g) * slot_elems + value * head_dim + 64 * h + 16 * t
-                slot = base + Int64(element) * 2
-                for half in range(2):
-                    words = ld_global_v4(slot + 16 * half, nc=(page_tok0 is None))
-                    for w in range(4):
-                        val = words[w]
-                        if value == 1 and page_tok0 is not None:
-                            val = cutlass.select_(in_bounds != Int32(0), val, Uint32(0))
-                        regs[32 * j + 16 * value + 8 * h + 4 * half + w] = val
 
 
 class ErgoSwaKernel:
@@ -127,16 +82,16 @@ class ErgoSwaKernel:
         assert page_slots >= SUBPAGE and (page_slots & (page_slots - 1)) == 0
         self.window = window
         self.page_slots = page_slots
-        self.shift = (page_slots // SUBPAGE).bit_length() - 1
         self.query_rows = query_rows
         self.padded = padded_tokens(query_rows)
         self.head_dim = head_dim
+        self.halves = head_dim // 64  # 64-dim halves of a head row
         self.heads = heads
         self.rows = 2 * heads
         self.cluster = heads
         self.rows_per_rank = self.rows // self.cluster
-        self.slot_bytes = 4 * (head_dim + 4)
-        self.push_bytes = 4 * (head_dim + 2)
+        self.slot = head_dim + 4  # FP32 partial row, padded against bank conflicts
+        self.push_bytes = 4 * (head_dim + 2)  # a pushed row: O, m and l
         self.groups = query_groups(query_rows)
 
     @cute.jit
@@ -150,19 +105,8 @@ class ErgoSwaKernel:
         scale_log2: Float32,
         stream: cuda.CUstream,
     ) -> None:
-        num_reqs = Int32(q.shape[0] // self.padded)
-        self.kernel(
-            q.iterator.toint(),
-            Int64(q.stride[0]),
-            kv.iterator.toint(),
-            Int64(kv.stride[0]),
-            bt.iterator.toint(),
-            Int64(bt.stride[0]),
-            seq_lens.iterator.toint(),
-            out.iterator.toint(),
-            Int64(out.stride[0]),
-            scale_log2,
-        ).launch(
+        num_reqs = q.shape[0] // self.padded
+        self.kernel(q, kv, bt, seq_lens, out, scale_log2).launch(
             grid=(num_reqs * (self.cluster * self.groups), 1, 1),
             block=(32 * WARPS, 1, 1),
             cluster=(self.cluster, 1, 1),
@@ -174,366 +118,354 @@ class ErgoSwaKernel:
     @cute.kernel
     def kernel(
         self,
-        q: Int64,
-        q_stride: Int64,
-        kv: Int64,
-        kv_page_stride: Int64,
-        bt: Int64,
-        bt_stride: Int64,
-        seq_lens: Int64,
-        out: Int64,
-        out_stride: Int64,
+        q: cute.Tensor,
+        kv: cute.Tensor,
+        bt: cute.Tensor,
+        seq_lens: cute.Tensor,
+        out: cute.Tensor,
         scale_log2: Float32,
     ) -> None:
         tid, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
-        lane = tid & 31
-        warp = tid >> 5
+        lane = cute.arch.lane_idx()
+        warp = cute.arch.warp_idx()  # warp-uniform
         rank = cute.arch.block_idx_in_cluster()
         c_idx = bx // self.cluster
         b = c_idx // self.groups
         rg = c_idx % self.groups
         g = lane >> 2
         t = lane & 3
+        d, halves = self.head_dim, self.halves
 
         alloc = cutlass.memory.SmemAllocator()
-        s_o_ptr = alloc.allocate(
-            WARPS * self.rows * self.slot_bytes, byte_alignment=128
+        s_o = alloc.allocate_tensor(
+            Float32,
+            cute.make_ordered_layout((WARPS, self.rows, self.slot), order=(2, 1, 0)),
+            byte_alignment=128,
         )
         s_m = alloc.allocate_tensor(
-            Float32,
-            cute.make_layout((WARPS, self.rows), stride=(self.rows, 1)),
-            byte_alignment=16,
+            Float32, cute.make_ordered_layout((WARPS, self.rows), order=(1, 0)), 16
         )
         s_l = alloc.allocate_tensor(
+            Float32, cute.make_ordered_layout((WARPS, self.rows), order=(1, 0)), 16
+        )
+        s_recv = alloc.allocate_tensor(
             Float32,
-            cute.make_layout((WARPS, self.rows), stride=(self.rows, 1)),
+            cute.make_ordered_layout(
+                (self.rows_per_rank, self.cluster, self.slot), order=(2, 1, 0)
+            ),
             byte_alignment=16,
         )
-        s_recv_ptr = alloc.allocate(self.rows * self.slot_bytes, byte_alignment=16)
-        mbar_ptr = alloc.allocate_array(Int64, 1, byte_alignment=8)
-        s_o = Int32(s_o_ptr.toint())
-        s_recv = Int32(s_recv_ptr.toint())
-        mbar = Int32(mbar_ptr.toint())
-        if tid == Int32(0):
+        # Per warp: its V fragments (one 8x8 BF16 matrix per word, 16 * d
+        # elements) for the stmatrix/ldmatrix.trans transpose.
+        s_v = alloc.allocate_tensor(
+            BFloat16,
+            cute.make_ordered_layout((WARPS, 16 * d), order=(1, 0)),
+            byte_alignment=128,
+        )
+        mbar_ptr = alloc.allocate_array(cutlass.Int64, 1, byte_alignment=8)
+        if tid == 0:
             cute.arch.mbarrier_init(mbar_ptr, 1)
             cute.arch.mbarrier_init_fence()
         # Pairs with the cluster wait before the pushes: a peer pushes into
         # this CTA only once its mbarrier is initialized.
-        cluster_arrive_relaxed_aligned()
+        cute.arch.cluster_arrive_relaxed(aligned=True)
 
-        # Static step metadata — safe before griddepcontrol.wait()
-        seq_len = load_global_nc_s32_or(seq_lens + Int64(b) * 4, Int32(1), Int32(0))
-        bt_row = bt + Int64(b) * bt_stride * 4
-        last = (seq_len + SUBPAGE - 1) >> 4
+        # Step metadata: no kernel in flight writes it, so it is safe to read
+        # before griddepcontrol.wait().
+        seq_len = seq_lens[b]
+        last = (seq_len + SUBPAGE - 1) // SUBPAGE
         first_page = (
-            cutlass.max(Int32(0), seq_len - self.query_rows - self.window + 1) >> 4
+            cutlass.max(Int32(0), seq_len - self.query_rows - self.window + 1)
+            // SUBPAGE
         )
-        tail_page = cutlass.max(Int32(0), seq_len - self.query_rows) >> 4
+        tail_page = cutlass.max(Int32(0), seq_len - self.query_rows) // SUBPAGE
         num_pages = cutlass.max(Int32(0), last - first_page)
         gw = rank * WARPS + warp
-        pg = first_page + gw
+        pg = first_page + gw  # this warp's sub-page
         has_page = gw < num_pages
 
         # Ranks with at least one page (WARPS sub-pages per rank).
-        n_active = cutlass.min(
-            Int32(self.cluster),
-            Int32(Uint32(num_pages + WARPS - 1) // Uint32(WARPS)),
-        )
+        n_active = cutlass.min(Int32(self.cluster), (num_pages + WARPS - 1) // WARPS)
         # Each active rank pushes rows_per_rank rows here. A peer's bytes may
         # land before this expect_tx; the phase still cannot complete before
         # this (its only) arrive.
-        if tid == Int32(0):
+        if tid == 0:
             cute.arch.mbarrier_arrive_and_expect_tx(
                 mbar_ptr, n_active * (self.rows_per_rank * self.push_bytes)
             )
 
-        if cutlass.const_expr(self.shift == 0):
-            entry = load_global_nc_s32_or(
-                bt_row + Int64(pg) * 4, Int32(has_page), Int32(0)
-            )
-        else:
-            bt_entry = load_global_nc_s32_or(
-                bt_row + Int64(pg >> self.shift) * 4, Int32(has_page), Int32(0)
-            )
-            ref = (bt_entry << self.shift) | (pg & ((1 << self.shift) - 1))
-            entry = ref * Int32(has_page)
+        # This warp's sub-page: [SUBPAGE tokens][K | V].
+        subs = self.page_slots // SUBPAGE
+        entry = Int32(0)
+        if has_page:
+            entry = bt[b, pg // subs]
+        kv_sub = cute.local_tile(
+            kv[entry, 0, None, None], (SUBPAGE, 2 * d), (pg % subs, 0)
+        )
 
-        cur = cute.make_rmem_tensor(cute.make_layout((64,)), Uint32)
+        # Thread (g, t) loads tokens g and g + 8 of the sub-page, dims
+        # [16 t, 16 t + 16) of each 64-dim half, of K and V, as 32 B chunks:
+        # kv_frag[element, half, K/V, token row].
+        kv_frag = cute.make_rmem_tensor(
+            cute.make_layout((CHUNK, halves, 2, 2)), BFloat16
+        )
+        # [element, t, half, K/V, g, token row] -> [element, half, K/V, row]
+        kv_src = cute.make_tensor(
+            kv_sub.iterator,
+            cute.make_layout(
+                (CHUNK, 4, halves, 2, 8, 2),
+                stride=(1, CHUNK, 64, d, 2 * d, 16 * d),
+            ),
+        )[None, t, None, None, g, None]
+        # Every KV and Q byte is read once: skip L1.
+        g2r = cute.make_copy_atom(
+            CopyG2ROp(),
+            BFloat16,
+            num_bits_per_copy=256,
+            l1c_evict_priority=CacheEvictionPriority.NO_ALLOCATE,
+        )
 
-        # Preload all past-token KV pages directly into registers before gdc_wait
-        if has_page and (pg < tail_page):
-            _load_page_bf16(
-                cur, kv, kv_page_stride, entry, g, t, self.shift, self.head_dim
-            )
+        if has_page and pg < tail_page:
+            cute.copy(g2r, kv_src, kv_frag)
 
         cute.arch.griddepcontrol_wait()
         # wo may launch now; it waits (PDL) before reading our output.
         cute.arch.griddepcontrol_launch_dependents()
 
-        # Load tail page(s) written by qkv_front (zero V beyond seq_len)
-        if has_page and (pg >= tail_page):
-            _load_page_bf16(
-                cur,
-                kv,
-                kv_page_stride,
-                entry,
-                g,
-                t,
-                self.shift,
-                self.head_dim,
-                pg * SUBPAGE,
-                seq_len,
-            )
+        # The tail sub-pages, which the producer has just written.
+        if has_page and pg >= tail_page:
+            cute.copy(g2r, kv_src, kv_frag)
+            # V beyond seq_len is unwritten (may hold NaN): zero it.
+            for j in cutlass.range_constexpr(2):
+                if pg * SUBPAGE + 8 * j + g >= seq_len:
+                    kv_frag[None, None, 1, j].fill(0.0)
 
-        # Load Q rows (hot in L2 from qkv_front)
-        r0 = rg * self.rows + g
-        r1 = r0 + 8
-        token0 = b * self.padded + (r0 >> 3)
-        token1 = b * self.padded + (r1 >> 3)
-        q0_ptr = q + (Int64(token0) * q_stride + Int64((r0 & 7) * self.head_dim)) * 2
-        q1_ptr = q + (Int64(token1) * q_stride + Int64((r1 & 7) * self.head_dim)) * 2
-        qf_frag = cute.make_rmem_tensor(cute.make_layout((self.head_dim // 4,)), Uint32)
-        for h in cutlass.range_constexpr(self.head_dim // 64):
-            lane_dims = Int64(16 * t + 64 * h) * 2
-            w0 = (
-                *ld_global_v4(q0_ptr + lane_dims),
-                *ld_global_v4(q0_ptr + lane_dims + 16),
-            )
-            w1 = (
-                *ld_global_v4(q1_ptr + lane_dims),
-                *ld_global_v4(q1_ptr + lane_dims + 16),
-            )
-            for s in cutlass.range_constexpr(4):
-                base = 4 * (4 * h + s)
-                qf_frag[base] = w0[2 * s]
-                qf_frag[base + 1] = w1[2 * s]
-                qf_frag[base + 2] = w0[2 * s + 1]
-                qf_frag[base + 3] = w1[2 * s + 1]
+        # Q rows g and g + 8 of this CTA's 16 (token, head) rows: the same
+        # head, consecutive tokens, the same dims as K.
+        # q_frag[element, half, row].
+        rows = [rg * self.rows + g, rg * self.rows + g + 8]
+        q_frag = cute.make_rmem_tensor(cute.make_layout((CHUNK, halves, 2)), BFloat16)
+        # [element, t, half, head, token] -> [element, half, token]; this
+        # CTA's two tokens are b * padded + 2 rg and the next.
+        q_src = cute.make_tensor(
+            q.iterator,
+            cute.make_layout(
+                (CHUNK, 4, halves, self.heads, q.shape[0]),
+                stride=(1, CHUNK, 64, d, q.stride[0]),
+            ),
+        )[None, t, None, g, None]
+        cute.copy(
+            g2r,
+            cute.local_tile(q_src, (CHUNK, halves, 2), (0, 0, b * self.groups + rg)),
+            q_frag,
+        )
 
-        lim0 = cutlass.min(seq_len - 1, seq_len - self.query_rows + (r0 >> 3))
-        lim1 = cutlass.min(seq_len - 1, seq_len - self.query_rows + (r1 >> 3))
-        low0 = lim0 - self.window + 1
-        low1 = lim1 - self.window + 1
+        lims = [
+            cutlass.min(seq_len - 1, seq_len - self.query_rows + rows[i] // 8)
+            for i in range(2)
+        ]
+        lows = [lims[i] - self.window + 1 for i in range(2)]
 
-        o = cute.make_rmem_tensor(cute.make_layout((self.head_dim // 2,)), Float32)
-        for i in cutlass.range_constexpr(self.head_dim // 2):
-            o[i] = Float32(0.0)
-        m0 = Float32(NEG_BIG)
-        m1 = Float32(NEG_BIG)
-        l0 = Float32(0.0)
-        l1 = Float32(0.0)
+        # O accumulator in m16n8 C-fragment order: o[col, row, n-tile] with
+        # n-tile = 8 dims; flat index 4 * n-tile + 2 * row + col.
+        o = cute.make_rmem_tensor(cute.make_layout((2, 2, d // 8)), Float32)
+        o.fill(0.0)
+        row_max = [Float32(NEG_BIG), Float32(NEG_BIG)]
+        row_sum = [Float32(0.0), Float32(0.0)]
 
         if has_page:
-            qf = [
-                tuple(qf_frag[4 * s + i] for i in range(4))
-                for s in range(self.head_dim // 16)
-            ]
-            pos = pg * SUBPAGE + 2 * t
-            s0, s1 = [], []
+            qw = cute.recast_tensor(q_frag, Uint32)  # [word, half, row]
+            kvw = cute.recast_tensor(kv_frag, Uint32)  # [word, half, K/V, token row]
+
+            # S = Q K^T: thread holds keys 2 t, 2 t + 1 (+ 8 j) of rows g, g + 8.
+            s = [[], []]
             for j in cutlass.range_constexpr(2):
-                kw = [
-                    cur[32 * j + 8 * h + w]
-                    for h in range(self.head_dim // 64)
-                    for w in range(8)
-                ]
-                sa = (Float32(0.0),) * 4
-                sb = (Float32(0.0),) * 4
-                for h in cutlass.range_constexpr(self.head_dim // 64):
-                    sa = mma_m16n8k16_bf16(
-                        qf[4 * h], kw[8 * h], kw[8 * h + 1], sa, ordered=True
-                    )
-                    sa = mma_m16n8k16_bf16(
-                        qf[4 * h + 1], kw[8 * h + 2], kw[8 * h + 3], sa, ordered=True
-                    )
-                    sb = mma_m16n8k16_bf16(
-                        qf[4 * h + 2], kw[8 * h + 4], kw[8 * h + 5], sb, ordered=True
-                    )
-                    sb = mma_m16n8k16_bf16(
-                        qf[4 * h + 3], kw[8 * h + 6], kw[8 * h + 7], sb, ordered=True
-                    )
-                sc = [sa[e] + sb[e] for e in range(4)]
+                qk = [(Float32(0.0),) * 4, (Float32(0.0),) * 4]
+                for h in cutlass.range_constexpr(halves):
+                    for k in cutlass.range_constexpr(4):
+                        a = (
+                            qw[2 * k, h, 0],
+                            qw[2 * k, h, 1],
+                            qw[2 * k + 1, h, 0],
+                            qw[2 * k + 1, h, 1],
+                        )
+                        qk[k // 2] = mma_m16n8k16_bf16(
+                            a,
+                            kvw[2 * k, h, 0, j],
+                            kvw[2 * k + 1, h, 0, j],
+                            qk[k // 2],
+                            ordered=True,
+                        )
                 for e in cutlass.range_constexpr(2):
-                    key = pos + 8 * j + e
-                    ok0 = (key <= lim0) & (key >= low0)
-                    ok1 = (key <= lim1) & (key >= low1)
-                    s0.append(cutlass.select_(ok0, sc[e] * scale_log2, NEG_INF))
-                    s1.append(cutlass.select_(ok1, sc[2 + e] * scale_log2, NEG_INF))
+                    key = pg * SUBPAGE + 2 * t + 8 * j + e
+                    for i in cutlass.range_constexpr(2):
+                        ok = (key <= lims[i]) & (key >= lows[i])
+                        sc = qk[0][2 * i + e] + qk[1][2 * i + e]
+                        s[i].append(cutlass.select_(ok, sc * scale_log2, NEG_INF))
 
-            # Online softmax
-            mx0 = Float32(NEG_INF)
-            mx1 = Float32(NEG_INF)
-            for idx in cutlass.range_constexpr(4):
-                mx0 = cute.arch.fmax(mx0, s0[idx])
-                mx1 = cute.arch.fmax(mx1, s1[idx])
-            for offset in cutlass.range_constexpr(2):
-                mx0 = cute.arch.fmax(
-                    mx0, cute.arch.shuffle_sync_bfly(mx0, offset=1 << offset)
-                )
-                mx1 = cute.arch.fmax(
-                    mx1, cute.arch.shuffle_sync_bfly(mx1, offset=1 << offset)
-                )
-            mn0 = cute.arch.fmax(m0, mx0)
-            mn1 = cute.arch.fmax(m1, mx1)
-            a0 = cute.math.exp2(m0 - mn0, fastmath=True)
-            a1 = cute.math.exp2(m1 - mn1, fastmath=True)
-            ps0 = Float32(0.0)
-            ps1 = Float32(0.0)
-            p0, p1 = [], []
-            for idx in cutlass.range_constexpr(4):
-                p0.append(cute.math.exp2(s0[idx] - mn0, fastmath=True))
-                p1.append(cute.math.exp2(s1[idx] - mn1, fastmath=True))
-                ps0 = ps0 + p0[-1]
-                ps1 = ps1 + p1[-1]
-            l0 = l0 * a0 + ps0
-            l1 = l1 * a1 + ps1
-            m0 = mn0
-            m1 = mn1
-            for j in cutlass.range_constexpr(self.head_dim // 8):
-                o[4 * j] = a0 * o[4 * j]
-                o[4 * j + 1] = a0 * o[4 * j + 1]
-                o[4 * j + 2] = a1 * o[4 * j + 2]
-                o[4 * j + 3] = a1 * o[4 * j + 3]
+            # Softmax over this sub-page. A warp sees one sub-page, so there is
+            # no running max to rescale by: O starts at zero and the warps'
+            # partials are merged below. NEG_BIG keeps a fully masked row's
+            # exponents finite. p[col, row, k-half] is the A fragment of P V.
+            p = cute.make_rmem_tensor(cute.make_layout((2, 2, 2)), Float32)
+            for i in cutlass.range_constexpr(2):
+                mx = s[i][0]
+                for idx in cutlass.range_constexpr(1, 4):
+                    mx = cute.arch.fmax(mx, s[i][idx])
+                for offset in cutlass.range_constexpr(2):
+                    mx = cute.arch.fmax(
+                        mx, cute.arch.shuffle_sync_bfly(mx, offset=1 << offset)
+                    )
+                row_max[i] = cute.arch.fmax(row_max[i], mx)
+                for idx in cutlass.range_constexpr(4):
+                    p[idx % 2, i, idx // 2] = cute.math.exp2(
+                        s[i][idx] - row_max[i], fastmath=True
+                    )
+                    row_sum[i] = row_sum[i] + p[idx % 2, i, idx // 2]
+            p_bf16 = cute.make_rmem_tensor(cute.make_layout(8), BFloat16)
+            p_bf16.store(p.load().to(BFloat16))
+            pw = cute.recast_tensor(p_bf16, Uint32)
 
-            # PV MMA
-            pa = (
-                pack_bf16x2_rn(p0[0], p0[1]),
-                pack_bf16x2_rn(p1[0], p1[1]),
-                pack_bf16x2_rn(p0[2], p0[3]),
-                pack_bf16x2_rn(p1[2], p1[3]),
+            # V is token-major in registers; the B fragment of P V wants it
+            # dim-major. Transpose its 8x8 matrices through smem: stmatrix x4
+            # then ldmatrix.trans x4 at the same per-lane row addresses.
+            stsm = cute.make_copy_atom(StMatrix8x8x16bOp(num_matrices=4), BFloat16)
+            ldsm = cute.make_copy_atom(
+                LdMatrix8x8x16bOp(transpose=True, num_matrices=4), BFloat16
             )
-            vlo = [
-                cur[16 + 8 * h + w]
-                for h in range(self.head_dim // 64)
-                for w in range(8)
+            v_frag = kv_frag[None, None, 1, None]  # [element, half, token row]
+            vt_frag = cute.make_rmem_tensor(
+                cute.make_layout((CHUNK, halves, 2)), BFloat16
+            )
+            v_flat = cute.flat_divide(v_frag, (8,))  # [8 elements, 2, half, row]
+            vt_flat = cute.flat_divide(vt_frag, (8,))
+            # Lane L addresses row L % 8 of matrix L // 8 of each group of 4.
+            # lane_rows[element, group]
+            lane_rows = cute.make_tensor(
+                s_v[warp, None].iterator,
+                cute.make_layout((8, 32, 4 * halves), stride=(1, 8, 256)),
+            )[None, lane, None]
+            groups = [
+                (k, h, r) for r in range(2) for h in range(halves) for k in range(2)
             ]
-            vhi = [
-                cur[48 + 8 * h + w]
-                for h in range(self.head_dim // 64)
-                for w in range(8)
-            ]
-            for j in cutlass.range_constexpr(self.head_dim // 8):
-                acc = mma_m16n8k16_bf16(
-                    pa,
-                    movmatrix_trans_b16(vlo[j]),
-                    movmatrix_trans_b16(vhi[j]),
-                    tuple(o[4 * j + i] for i in range(4)),
+            for grp, (k, h, r) in enumerate(groups):
+                cute.copy(stsm, v_flat[None, k, h, r], lane_rows[None, grp])
+            cute.arch.sync_warp()
+            for grp, (k, h, r) in enumerate(groups):
+                cute.copy(ldsm, lane_rows[None, grp], vt_flat[None, k, h, r])
+            vtw = cute.recast_tensor(vt_frag, Uint32)  # [word, half, token row]
+
+            # O += P V, one n8 tile (8 dims) at a time.
+            a = (pw[0], pw[1], pw[2], pw[3])
+            for n in cutlass.range_constexpr(d // 8):
+                w, h = n % 8, n // 8
+                pv = mma_m16n8k16_bf16(
+                    a,
+                    vtw[w, h, 0],
+                    vtw[w, h, 1],
+                    tuple(o[i] for i in range(4 * n, 4 * n + 4)),
                     ordered=True,
                 )
                 for i in cutlass.range_constexpr(4):
-                    o[4 * j + i] = acc[i]
+                    o[4 * n + i] = pv[i]
 
         if rank < n_active:
-            # Stash warp partial to smem
+            # Stash this warp's partial (O, m, l) for rows g and g + 8.
             for offset in cutlass.range_constexpr(2):
-                l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=1 << offset)
-                l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=1 << offset)
-            so_w = s_o + warp * self.rows * self.slot_bytes
-            for h in cutlass.range_constexpr(self.head_dim // 64):
-                r0_s = so_w + g * self.slot_bytes + 64 * (t + 4 * h)
-                r1_s = r0_s + 8 * self.slot_bytes
-                for q_i in cutlass.range_constexpr(4):
-                    base = 32 * h + 8 * q_i
-                    store_shared_f32x4_address(
-                        r0_s + 16 * q_i,
-                        (o[base], o[base + 1], o[base + 4], o[base + 5]),
+                for i in cutlass.range_constexpr(2):
+                    row_sum[i] = row_sum[i] + cute.arch.shuffle_sync_bfly(
+                        row_sum[i], offset=1 << offset
                     )
-                    store_shared_f32x4_address(
-                        r1_s + 16 * q_i,
-                        (o[base + 2], o[base + 3], o[base + 6], o[base + 7]),
-                    )
-            if t == Int32(0):
-                s_m[warp, g] = m0
-                s_l[warp, g] = l0
-                s_m[warp, g + 8] = m1
-                s_l[warp, g + 8] = l1
+            # o[col, row, (n-tile pair, quad, half)] -> row slot dims
+            # 64 h + 16 t + 4 quad + 2 pair + col.
+            o5 = cute.make_tensor(o.iterator, cute.make_layout((2, 2, 2, 4, halves)))
+            for i in cutlass.range_constexpr(2):
+                # [col, pair, quad, t, half] -> [col, pair, quad, half]
+                stash = cute.make_tensor(
+                    s_o[warp, g + 8 * i, None].iterator,
+                    cute.make_layout((2, 2, 4, 4, halves), stride=(1, 2, 4, 16, 64)),
+                )[None, None, None, t, None]
+                stash.store(o5[None, i, None, None, None].load())
+            if t == 0:
+                for i in cutlass.range_constexpr(2):
+                    s_m[warp, g + 8 * i] = row_max[i]
+                    s_l[warp, g + 8 * i] = row_sum[i]
 
             cute.arch.barrier()
-            cluster_wait_aligned()
+            cute.arch.cluster_wait()
 
-            # Merge warps and push to peer rank owning each row
-            if tid < Int32(self.rows * 8):
-                row = tid >> 3
-                i8 = tid & 7
+            # Merge the warps' partials: 8 threads per row, 4 dims per thread
+            # per 32-dim chunk, then push the row to the rank that owns it.
+            if tid < self.rows * 8:
+                row = tid // 8
+                i8 = tid % 8
                 ms = [s_m[w, row] for w in range(WARPS)]
-                m = Float32(NEG_BIG)
-                for w in cutlass.range_constexpr(WARPS):
-                    m = cute.arch.fmax(m, ms[w])
+                mx = ms[0]
+                for w in cutlass.range_constexpr(1, WARPS):
+                    mx = cute.arch.fmax(mx, ms[w])
+                chunks = d // 32
+                merged = cute.make_rmem_tensor(cute.make_layout((4, chunks)), Float32)
+                merged.fill(0.0)
                 ls = Float32(0.0)
-                chunks = self.head_dim // 32
-                values = [[Float32(0.0)] * 4 for _ in range(chunks)]
                 for w in cutlass.range_constexpr(WARPS):
-                    sc = cute.math.exp2(ms[w] - m, fastmath=True)
+                    sc = cute.math.exp2(ms[w] - mx, fastmath=True)
                     ls = sc * s_l[w, row] + ls
-                    src = s_o + (w * self.rows + row) * self.slot_bytes + 16 * i8
-                    for chunk in cutlass.range_constexpr(chunks):
-                        a = load_shared_f32x4_address(src + 128 * chunk)
-                        for i in cutlass.range_constexpr(4):
-                            values[chunk][i] = sc * a[i] + values[chunk][i]
-                peer = row & (self.cluster - 1)
-                sub_r = row >> 3
-                dst = map_shared_address_to_peer(
-                    s_recv + (sub_r * self.cluster + rank) * self.slot_bytes + 16 * i8,
-                    peer,
-                )
-                remote_bar = map_shared_address_to_peer(mbar, peer)
-                for chunk in cutlass.range_constexpr(chunks):
-                    store_async_cluster_f32x4(
-                        dst + 128 * chunk, values[chunk], remote_bar
+                    part = cute.make_tensor(
+                        s_o[w, row, None].iterator,
+                        cute.make_layout((4, 8, chunks), stride=(1, 4, 32)),
+                    )[None, i8, None]
+                    merged.store(sc * part.load() + merged.load())
+                mergedw = cute.recast_tensor(merged, Int32)
+                peer = row % self.cluster
+                slot = s_recv[row // self.cluster, rank, None]
+                for c in cutlass.range_constexpr(chunks):
+                    cute.arch.store_async_dsmem(
+                        cute.local_tile(slot, (4,), (i8 + 8 * c,)).iterator,
+                        tuple(mergedw[k, c] for k in range(4)),
+                        mbar_ptr,
+                        peer,
                     )
-                store_async_cluster_f32x2(
-                    dst + 4 * self.head_dim,
-                    m,
-                    ls,
-                    remote_bar,
-                    Int32(i8 == 0),
-                    clobber_memory=True,
-                )
+                if i8 == 0:
+                    ml = cute.make_rmem_tensor(cute.make_layout(2), Float32)
+                    ml[0] = mx
+                    ml[1] = ls
+                    mlw = cute.recast_tensor(ml, Int32)
+                    cute.arch.store_async_dsmem(
+                        cute.local_tile(slot, (2,), (d // 2,)).iterator,
+                        (mlw[0], mlw[1]),
+                        mbar_ptr,
+                        peer,
+                    )
         else:  # no pages for this rank: it only receives and merges
-            cluster_wait_aligned()
+            cute.arch.cluster_wait()
 
-        # Parallel row merge: warps 0..1 each merge one row owned by this rank
-        if warp < Int32(self.rows_per_rank):
+        # Warps 0 .. rows_per_rank - 1 each merge one row this rank owns over
+        # the active ranks: lane covers dims 2 lane, 2 lane + 1 of each half.
+        if warp < self.rows_per_rank:
             cute.arch.mbarrier_wait(mbar_ptr, 0)
-            recv = s_recv + warp * self.cluster * self.slot_bytes
-            m = Float32(NEG_BIG)
+            recv = s_recv[warp, None, None]
+            m_row = Float32(NEG_BIG)
             for k in range(n_active):
-                m = cute.arch.fmax(
-                    m,
-                    load_shared_f32_address(
-                        recv + k * self.slot_bytes + 4 * self.head_dim
-                    ),
-                )
+                m_row = cute.arch.fmax(m_row, recv[k, d])
             ls = Float32(0.0)
-            ox = Float32(0.0)
-            oy = Float32(0.0)
-            hx = Float32(0.0)
-            hy = Float32(0.0)
+            row_acc = cute.make_rmem_tensor(cute.make_layout((2, 2)), Float32)
+            row_acc.fill(0.0)
             for k in range(n_active):
-                row_ptr = recv + k * self.slot_bytes
-                mk = load_shared_f32_address(row_ptr + 4 * self.head_dim)
-                sc = cute.math.exp2(mk - m, fastmath=True)
-                ls = sc * load_shared_f32_address(row_ptr + 4 * self.head_dim + 4) + ls
-                lo = load_shared_f32x2_address(row_ptr + 8 * lane)
-                hi = load_shared_f32x2_address(row_ptr + 256 + 8 * lane)
-                ox = sc * lo[0] + ox
-                oy = sc * lo[1] + oy
-                hx = sc * hi[0] + hx
-                hy = sc * hi[1] + hy
+                sc = cute.math.exp2(recv[k, d] - m_row, fastmath=True)
+                ls = sc * recv[k, d + 1] + ls
+                part_k = cute.make_tensor(
+                    recv[k, None].iterator,
+                    cute.make_layout((2, 32, 2), stride=(1, 2, 64)),
+                )[None, lane, None]
+                row_acc.store(sc * part_k.load() + row_acc.load())
             owned = rg * self.rows + warp * self.cluster + rank
-            out_token = Int64(b * self.padded + (owned >> 3))
-            out_row = (
-                out + (out_token * out_stride + Int64(self.head_dim * (owned & 7))) * 2
-            )
-            inv = cute.arch.rcp_approx(ls)
-            ox = ox * inv
-            oy = inv * oy
-            hx = hx * inv
-            hy = inv * hy
-            store_global_u32_address(out_row + 4 * Int64(lane), pack_bf16x2_rn(ox, oy))
-            store_global_u32_address(
-                out_row + 128 + 4 * Int64(lane), pack_bf16x2_rn(hx, hy)
-            )
+            token = b * self.padded + owned // 8
+            out_row = cute.make_tensor(
+                out[token, None].iterator,
+                cute.make_layout((2, 32, 2, self.heads), stride=(1, 2, 64, d)),
+            )[None, lane, None, owned % 8]
+            out_row.store((row_acc.load() * cute.arch.rcp_approx(ls)).to(BFloat16))
 
 
 @cache
@@ -547,16 +479,16 @@ def compile_swa(
     kv = make_fake_tensor(
         BFloat16,
         (cute.sym_int32(), 1, page_slots, slot_elems),
-        (cute.sym_int64(divisibility=8), cute.sym_int64(), slot_elems, 1),
-        assumed_align=16,
+        (cute.sym_int64(divisibility=CHUNK), cute.sym_int64(), slot_elems, 1),
+        assumed_align=32,
     )
     return cute.compile(
         ErgoSwaKernel(window, page_slots, query_rows, head_dim, heads),
         make_fake_tensor(
             BFloat16,
             (rows, q_width),
-            (cute.sym_int64(divisibility=8), 1),
-            assumed_align=16,
+            (cute.sym_int64(divisibility=CHUNK), 1),
+            assumed_align=32,
         ),
         kv,
         make_fake_tensor(
