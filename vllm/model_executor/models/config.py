@@ -1688,6 +1688,18 @@ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
 class OmniEVIEConfig(Qwen3_5ForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        mm_config = model_config.get_multimodal_config()
+        if mm_config.mm_encoder_attn_backend not in (
+            None,
+            AttentionBackendEnum.TORCH_SDPA,
+        ):
+            raise ValueError("OmniEVIE requires mm_encoder_attn_backend=TORCH_SDPA.")
+        if mm_config.mm_encoder_attn_dtype is not None:
+            raise ValueError("OmniEVIE does not support mm_encoder_attn_dtype.")
+        mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
+
         hf_config = model_config.hf_config
         # Only the full-attention layers are bidirectional.
         hf_config.is_causal = False

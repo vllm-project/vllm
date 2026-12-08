@@ -314,10 +314,11 @@ def test_omnievie_vision_matches_reference_in_mixed_batches(dist_init, dtype) ->
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
 
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.models.omnievie import OmniEVIEVisionEncoder
-    from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
     from vllm.platforms import current_platform
     from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     torch.manual_seed(0)
     config = Qwen3_5VisionConfig(
@@ -333,10 +334,19 @@ def test_omnievie_vision_matches_reference_in_mixed_batches(dist_init, dtype) ->
         attn_implementation="sdpa",
     )
     device = current_platform.device_type
-    with set_default_torch_dtype(dtype):
+    model_config = ModelConfig(
+        model="tencent/OmniEVIE-4B", runner="pooling", dtype=dtype, max_model_len=4096
+    )
+    assert (
+        model_config.get_multimodal_config().mm_encoder_attn_backend
+        == AttentionBackendEnum.TORCH_SDPA
+    )
+    with (
+        set_current_vllm_config(VllmConfig(model_config=model_config)),
+        set_default_torch_dtype(dtype),
+    ):
         reference = Qwen3_5VisionModel(config).eval().to(device)
-        visual = Qwen3_VisionTransformer(config).to(device)
-    encoder = OmniEVIEVisionEncoder(visual).eval()
+        encoder = OmniEVIEVisionEncoder(config).eval().to(device)
     encoder.load_weights(reference.state_dict().items())
     grids = torch.tensor([[1, 4, 6], [2, 6, 4], [1, 2, 2]])
     sizes = grids.prod(-1).tolist()
@@ -355,3 +365,43 @@ def test_omnievie_vision_matches_reference_in_mixed_batches(dist_init, dtype) ->
         [encoder(chunk, grid[None]) for chunk, grid in zip(chunks, grids)]
     )
     torch.testing.assert_close(actual, singles, atol=0, rtol=0)
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    ("model_options", "error"),
+    [
+        ({"mm_encoder_attn_backend": "TRITON_ATTN"}, "mm_encoder_attn_backend"),
+        ({"mm_encoder_attn_dtype": "fp8"}, "mm_encoder_attn_dtype"),
+    ],
+)
+def test_omnievie_rejects_unsupported_vision_attention_options(
+    model_options, error
+) -> None:
+    from vllm.config import ModelConfig
+
+    with pytest.raises(ValueError, match=error):
+        ModelConfig(model="tencent/OmniEVIE-4B", runner="pooling", **model_options)
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("option", ["compile_mm_encoder", "cudagraph_mm_encoder"])
+def test_omnievie_rejects_vision_compilation(option) -> None:
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.models.omnievie import OmniEVIEVisionEncoder
+
+    model_config = ModelConfig(model="tencent/OmniEVIE-4B", runner="pooling")
+    config = VllmConfig(
+        model_config=model_config,
+        compilation_config=CompilationConfig(**{option: True}),
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match=option),
+    ):
+        OmniEVIEVisionEncoder(model_config.hf_config.vision_config)

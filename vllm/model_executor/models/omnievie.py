@@ -1,44 +1,62 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright 2025 The Qwen Team and HuggingFace Inc.
-from collections.abc import Iterable
-from contextlib import contextmanager
+from collections.abc import Sequence
+from itertools import accumulate
 
 import torch
-import torch.nn.functional as F
 from torch import nn
+from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_embed
+from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 from .interfaces import SupportsLateInteraction
 from .interfaces_base import default_pooling_type
-from .qwen3_5 import Qwen3_5ForConditionalGeneration, Qwen3_5ProcessingInfo
+from .qwen3_5 import (
+    Qwen3_5ForCausalLM,
+    Qwen3_5ForConditionalGeneration,
+    Qwen3_5ProcessingInfo,
+)
 from .qwen3_vl import (
     Qwen3_VisionTransformer,
     Qwen3VLDummyInputsBuilder,
     Qwen3VLMultiModalProcessor,
 )
-from .utils import AutoWeightsLoader, WeightsMapper
+from .utils import WeightsMapper, maybe_prefix
 
 
-class OmniEVIEVisionEncoder(nn.Module):
+class OmniEVIEApplyRotaryEmb(nn.Module):
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+        return ApplyRotaryEmb.forward_static(x, cos, sin, enable_fp32_compute=True)
+
+
+class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
     """Qwen3.5 vision tower with reference-precision interpolation and attention."""
 
-    def __init__(self, visual: Qwen3_VisionTransformer):
-        super().__init__()
-        self.patch_embed = visual.patch_embed
+    def __init__(
+        self,
+        vision_config: Qwen3VLVisionConfig,
+        norm_eps: float = 1e-6,
+        quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
+        prefix: str = "",
+    ) -> None:
+        vllm_config = get_current_vllm_config()
+        for option in ("compile_mm_encoder", "cudagraph_mm_encoder"):
+            if getattr(vllm_config.compilation_config, option):
+                raise ValueError(f"OmniEVIE does not support {option}.")
+        super().__init__(vision_config, norm_eps, quant_config, input_norm, prefix)
         self.patch_embed.proj.enable_linear = False
-        self.input_norm = visual.input_norm
-        self.pos_embed = visual.pos_embed
-        self.blocks = visual.blocks
-        self.merger = visual.merger
-        self.spatial_merge_size = visual.spatial_merge_size
-        self.num_grid_per_side = visual.num_grid_per_side
-        self.out_hidden_size = visual.out_hidden_size
+        for block in self.blocks:
+            block.attn.apply_rotary_emb = OmniEVIEApplyRotaryEmb()
 
-        rotary = visual.rotary_pos_emb
+        rotary = self.rotary_pos_emb
         spatial_dim = rotary.head_size // 2
         inv_freq = 1.0 / (
             rotary.base
@@ -49,17 +67,7 @@ class OmniEVIEVisionEncoder(nn.Module):
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-    @property
-    def dtype(self) -> torch.dtype:
-        return self.patch_embed.proj.weight.dtype
-
-    @property
-    def device(self) -> torch.device:
-        return self.patch_embed.proj.weight.device
-
-    def _positions(
-        self, t: int, h: int, w: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _position_ids(self, t: int, h: int, w: int) -> torch.Tensor:
         merge = self.spatial_merge_size
         rows, cols = torch.meshgrid(
             torch.arange(h, device=self.device),
@@ -67,13 +75,15 @@ class OmniEVIEVisionEncoder(nn.Module):
             indexing="ij",
         )
         positions = torch.stack([rows, cols], dim=-1)
-        positions = (
+        return (
             positions.reshape(h // merge, merge, w // merge, merge, 2)
             .transpose(1, 2)
             .reshape(-1, 2)
             .repeat(t, 1)
         )
 
+    def _interpolate(self, t: int, h: int, w: int) -> torch.Tensor:
+        positions = self._position_ids(t, h, w)
         # Keep interpolation weights and the weighted sum in FP32.
         coordinates = positions.float() * (self.num_grid_per_side - 1)
         divisors = positions.new_empty(2)
@@ -90,73 +100,69 @@ class OmniEVIEVisionEncoder(nn.Module):
         ).flatten(1)
         weights = (weights[:, 0, :, None] * weights[:, 1, None, :]).flatten(1)
         pos_embeds = (self.pos_embed(indices) * weights[..., None]).sum(1)
+        return pos_embeds.to(self.dtype)
 
+    def fast_pos_embed_interpolate(
+        self, grid_thw: Sequence[Sequence[int]]
+    ) -> torch.Tensor:
+        return torch.cat([self._interpolate(t, h, w) for t, h, w in grid_thw])
+
+    def rot_pos_emb(self, grid_thw: Sequence[Sequence[int]]):
+        positions = torch.cat([self._position_ids(t, h, w) for t, h, w in grid_thw])
         frequencies = (positions.float()[..., None] * self.inv_freq).flatten(1)
-        cos = frequencies.cos().repeat(1, 2)
-        sin = frequencies.sin().repeat(1, 2)
-        return pos_embeds.to(self.dtype), cos, sin
+        return frequencies.cos(), frequencies.sin()
 
-    @staticmethod
-    def _rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        dtype = x.dtype
-        x = x.float()
-        first, second = x.chunk(2, dim=-1)
-        rotated = torch.cat([-second, first], dim=-1)
-        return (x * cos[:, None] + rotated * sin[:, None]).to(dtype)
-
-    def _encode(self, pixels: torch.Tensor, t: int, h: int, w: int) -> torch.Tensor:
-        hidden = self.patch_embed(self.input_norm(pixels, self.dtype))
-        pos_embeds, cos, sin = self._positions(t, h, w)
-        hidden = hidden + pos_embeds
-        lengths = [h * w] * t
-        for block in self.blocks:
-            attn = block.attn
-            qkv, _ = attn.qkv(block.norm1(hidden))
-            q, k, v = (
-                qkv.reshape(len(hidden), 3, attn.num_attention_heads_per_partition, -1)
-                .permute(1, 0, 2, 3)
-                .unbind(0)
+    def prepare_encoder_metadata(
+        self,
+        grid_thw_list: Sequence[Sequence[int]],
+        *,
+        max_batch_size: int | None = None,
+        max_frames_per_batch: int | None = None,
+        max_seqlen_override: int | None = None,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        if any(
+            value is not None
+            for value in (
+                max_batch_size,
+                max_frames_per_batch,
+                max_seqlen_override,
+                device,
             )
-            q, k = self._rotary(q, cos, sin), self._rotary(k, cos, sin)
-            chunks = [
-                value.transpose(0, 1).unsqueeze(0).split(lengths, dim=2)
-                for value in (q, k, v)
-            ]
-            outputs = [
-                F.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    dropout_p=0.0,
-                    is_causal=False,
-                    scale=attn.hidden_size_per_attention_head**-0.5,
-                )
-                .transpose(1, 2)
-                .contiguous()
-                for query, key, value in zip(*chunks)
-            ]
-            output, _ = attn.proj(torch.cat(outputs, dim=1).reshape(len(hidden), -1))
-            hidden = hidden + output
-            hidden = hidden + block.mlp(block.norm2(hidden))
-        return self.merger(hidden)
+        ):
+            raise ValueError("OmniEVIE does not support encoder CUDA graph metadata.")
+        lengths = [h * w for t, h, w in grid_thw_list for _ in range(t)]
+        cos, sin = self.rot_pos_emb(grid_thw_list)
+        return {
+            "pos_embeds": self.fast_pos_embed_interpolate(grid_thw_list),
+            "rotary_pos_emb_cos": cos,
+            "rotary_pos_emb_sin": sin,
+            # SDPA reads segment lengths on CPU, without synchronizing the GPU.
+            "cu_seqlens": torch.tensor(
+                [0, *accumulate(lengths)], dtype=torch.int32, device="cpu"
+            ),
+            "max_seqlen": None,
+            "sequence_lengths": None,
+        }
 
     def forward(
-        self, pixels: torch.Tensor, grid_thw: torch.Tensor | list[list[int]]
+        self,
+        x: torch.Tensor,
+        grid_thw: torch.Tensor | list[list[int]],
+        *,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        if encoder_metadata is not None:
+            raise ValueError("OmniEVIE expects per-item grid metadata.")
         if isinstance(grid_thw, torch.Tensor):
             assert grid_thw.device.type == "cpu"
             grid_thw = grid_thw.tolist()
         sizes = [t * h * w for t, h, w in grid_thw]
         return torch.cat(
             [
-                self._encode(chunk, t, h, w)
-                for chunk, (t, h, w) in zip(pixels.split(sizes), grid_thw)
+                super(OmniEVIEVisionEncoder, self).forward(chunk, [grid])
+                for chunk, grid in zip(x.split(sizes), grid_thw)
             ]
-        )
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return AutoWeightsLoader(self).load_weights(
-            weights, mapper=Qwen3_VisionTransformer.hf_to_vllm_mapper
         )
 
 
@@ -182,9 +188,39 @@ class OmniEVIEBackbone(Qwen3_5ForConditionalGeneration, SupportsLateInteraction)
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-
+        nn.Module.__init__(self)
         model_config = vllm_config.model_config
+        config = model_config.hf_config
+        multimodal_config = model_config.get_multimodal_config()
+        self.config = config
+        self.model_config = model_config
+        self.multimodal_config = multimodal_config
+        self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
+        self._init_video_pruning(multimodal_config)
+        self._tokenizer = cached_tokenizer_from_config(model_config)
+        self.use_deepstack = hasattr(config.vision_config, "deepstack_visual_indexes")
+        self.deepstack_num_level = (
+            len(config.vision_config.deepstack_visual_indexes)
+            if self.use_deepstack
+            else 0
+        )
+        self.visual_dim = config.vision_config.out_hidden_size
+        self.multiscale_dim = self.visual_dim * self.deepstack_num_level
+        with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.visual = OmniEVIEVisionEncoder(
+                config.vision_config,
+                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+                quant_config=vllm_config.quant_config,
+                input_norm=build_mm_input_norm(model_config),
+                prefix=maybe_prefix(prefix, "visual"),
+            )
+        with self._mark_language_model(vllm_config):
+            self.language_model = Qwen3_5ForCausalLM(
+                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
+            )
+        self.make_empty_intermediate_tensors = (
+            self.language_model.make_empty_intermediate_tensors
+        )
         pooler_config = model_config.pooler_config
         assert pooler_config is not None
         self.pooler = pooler_for_token_embed(
@@ -195,13 +231,6 @@ class OmniEVIEBackbone(Qwen3_5ForConditionalGeneration, SupportsLateInteraction)
                 dtype=model_config.head_dtype,
             ),
         )
-
-    @contextmanager
-    def _mark_tower_model(self, vllm_config, modalities, **kwargs):
-        with super()._mark_tower_model(vllm_config, modalities, **kwargs):
-            yield
-            if isinstance(self.visual, Qwen3_VisionTransformer):
-                self.visual = OmniEVIEVisionEncoder(self.visual)
 
     def get_encoder_cudagraph_config(self):
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
