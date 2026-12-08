@@ -233,7 +233,7 @@ def test_multiple_structured_outputs_rejected():
         )
 
 
-def _retain_envelope(directives, scope="alice", action_type="kv.retain"):
+def _priority_envelope(action_type="vllm.set_priority", **payload):
     return {
         "protocol_version": "0.1",
         "message_id": "m1",
@@ -242,7 +242,15 @@ def _retain_envelope(directives, scope="alice", action_type="kv.retain"):
                 "action_id": "a1",
                 "action_type": action_type,
                 "action_version": "1.0",
-                "payload": {"scope": scope, "directives": directives},
+                "payload": {
+                    "apply_at": "completion",
+                    "blocks": {"type": "token_range", "start": 0, "end": 16},
+                    "location": "GPU",
+                    "priority": 80,
+                    "ttl_unit": "sec",
+                    "ttl_value": 600,
+                    **payload,
+                },
             }
         ],
     }
@@ -262,18 +270,16 @@ def test_kv_hints_absent_is_none():
 
 
 def test_kv_hints_round_trips_to_envelope():
-    req = _build_request_with_kv_hints(
-        _retain_envelope([{"start": 0, "end": 16, "priority": 80}])
-    )
+    req = _build_request_with_kv_hints(_priority_envelope())
     env = req.kv_hints_envelope
     assert env is not None
     assert env.message_id == "m1"
-    assert env.actions[0].action_type == "kv.retain"
-    assert env.actions[0].payload["scope"] == "alice"
+    assert env.actions[0].action_type == "vllm.set_priority"
+    assert env.actions[0].payload["priority"] == 80
 
 
 def test_kv_hints_other_action_types_pass_through():
-    req = _build_request_with_kv_hints(_retain_envelope([], action_type="kv.fetch"))
+    req = _build_request_with_kv_hints(_priority_envelope(action_type="kv.fetch"))
     assert req.kv_hints_envelope is not None
 
 
@@ -282,40 +288,13 @@ def test_kv_hints_malformed_envelope_rejected():
         _build_request_with_kv_hints({"actions": []})
 
 
-def test_kv_hints_monotonic_priorities_valid():
-    _build_request_with_kv_hints(
-        _retain_envelope(
-            [
-                {"start": 0, "end": 100, "priority": 90},
-                {"start": 100, "end": 200, "priority": 60},
-                {"start": 200, "end": 300, "priority": 60},
-            ]
-        )
-    )
-
-
-def test_kv_hints_increasing_priority_rejected():
-    with pytest.raises(VLLMValidationError, match="non-increasing"):
-        _build_request_with_kv_hints(
-            _retain_envelope(
-                [
-                    {"start": 0, "end": 100, "priority": 30},
-                    {"start": 100, "end": 200, "priority": 80},
-                ]
-            )
-        )
-
-
-def test_kv_hints_unsorted_input_still_validated():
-    with pytest.raises(VLLMValidationError, match="non-increasing"):
-        _build_request_with_kv_hints(
-            _retain_envelope(
-                [
-                    {"start": 100, "end": 200, "priority": 80},
-                    {"start": 0, "end": 100, "priority": 30},
-                ]
-            )
-        )
+def test_kv_hints_invalid_action_payload_is_left_to_the_engine():
+    """The engine reports an invalid action as rejected; the frontend must not
+    turn it into a 400 for the whole request."""
+    req = _build_request_with_kv_hints(_priority_envelope(priority=0))
+    env = req.kv_hints_envelope
+    assert env is not None
+    assert env.actions[0].payload["priority"] == 0
 
 
 SAMPLE_TOOL_CALL = {

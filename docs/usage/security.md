@@ -405,17 +405,15 @@ Connections that fail (ZMQ socket errors, handshake failures) are handled gracef
 ### KV hints
 
 The chat completions endpoint accepts a `kv_hints` envelope from any client.
-`kv.retain` actions in it can protect KV-cache blocks from eviction. The
-protection is soft: the LRU free list is drained first and then the
-lowest-priority protected blocks are evicted, so hinted requests can change
-the eviction order but never make the cache unevictable. Per-request caps
-still bound the number of actions (16), directives (128), and the protection
-duration. The `scope`
-that owns a claim is chosen by the client and is not authenticated, so scope
-ownership is not a security boundary: any client can lower or release a claim
-by naming its scope. Actions of other types are forwarded to their consumers
-without validation. If API clients are untrusted, deploy vLLM behind a trusted
-gateway that sets or strips `kv_hints`.
+`vllm.set_priority` actions in it can protect KV-cache blocks from eviction,
+and `vllm.clear_priority` actions drop that protection. The protection is soft:
+the LRU free list is drained first and then the lowest-priority protected
+blocks are evicted, so hinted requests can change the eviction order but never
+make the cache unevictable. The owner of a protection is the request's session
+ID. It is not authenticated, so a client can affect another session's
+priorities by sending its session ID. Actions of other types are forwarded to
+their consumers without validation. If API clients are untrusted, deploy vLLM
+behind a trusted gateway that sets or strips `kv_hints`.
 
 ## Tool Server and MCP Security
 

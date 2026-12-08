@@ -71,7 +71,6 @@ from vllm.sampling_params import (
 )
 from vllm.utils import random_uuid
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.kv_hints.retain import parse_retain_actions
 
 if TYPE_CHECKING:
     from vllm.parser.abstract_parser import Parser
@@ -577,18 +576,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
         description=(
             "Orchestrator KV hints envelope: {protocol_version, message_id, "
             "actions: [{action_id, action_type, action_version, payload}]}. "
-            "A `kv.retain` action carries retention directives for "
-            "priority-based KV-cache eviction; its payload is {scope: str|null, "
-            "directives: [{start, end|null, priority 0-100, duration|null} | "
-            "{covers_output: true, priority, duration}]}. Priority 1-100 "
-            "protects the range and 0 releases it; ranges no directive covers "
-            "are left as they are, so protection is dropped only by an "
-            "explicit release or by expiry. Within one priority, eviction "
-            "is LRU: if the ranges protected at one priority do not fit in "
-            "the KV cache together and are reused in turn, each request "
-            "evicts the next one's and that priority gets no hits, as with "
-            "plain prefix caching. `scope` is not authenticated; "
-            "deploy behind a trusted gateway if clients are untrusted."
+            "`vllm.set_priority` keeps the request's cached KV blocks (a "
+            "token range or the generated tokens) at priority 1-100 for a TTL, "
+            "and `vllm.clear_priority` drops that hold; the owner is the "
+            "request's session ID, which is not authenticated, so "
+            "deploy behind a trusted gateway if clients are untrusted. "
+            "Only the envelope shape is checked here: an invalid action is "
+            "reported inside the engine, not with a 400."
         ),
     )
 
@@ -1187,7 +1181,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
             return self
         try:
             envelope = msgspec.convert(self.kv_hints, KvHintsEnvelope)
-            parse_retain_actions(envelope, strict=True)
         except (msgspec.ValidationError, ValueError) as exc:
             raise VLLMValidationError(
                 f"Invalid `kv_hints`: {exc}", parameter="kv_hints"
