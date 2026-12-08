@@ -66,12 +66,16 @@ fn estimate_chat_tokens(
             }
             ChatMessage::Assistant {
                 content,
+                refusal,
                 tool_calls,
                 reasoning,
                 name: _,
             } => {
                 if let Some(content) = content {
                     total += estimate_content_tokens(tokenizer, content);
+                }
+                if let Some(refusal) = refusal {
+                    total += tokenizer.estimate_min_token(refusal);
                 }
                 if let Some(reasoning) = reasoning {
                     total += tokenizer.estimate_min_token(reasoning);
@@ -331,6 +335,7 @@ mod tests {
             },
             ChatMessage::Assistant {
                 content: Some(MessageContent::Text("0123456789".to_string())), // 10 chars -> 1 token
+                refusal: None,
                 name: None,
                 reasoning: Some("0123456789".to_string()), // 10 chars -> 1 token
                 tool_calls: Some(vec![ToolCall {
