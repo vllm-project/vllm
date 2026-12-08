@@ -10,6 +10,15 @@ should use `vllm-proto` from crates.io; consumers in other languages can generat
 bindings from the `.proto` files in this directory. Buf still builds and lints
 the schemas on pull requests, including on forks.
 
+## Schema conventions
+
+Carry a free-form JSON object in a `string` field named `*_json`, not in a
+`google.protobuf.Struct`: `Struct` numbers are doubles, so integers beyond
+2^53, such as 64-bit block hashes, lose precision. The existing `Struct` fields
+are to be deprecated: on requests each one shares a oneof with its `*_json`
+form, and responses set both. Options with a fixed set of keys get a typed
+message instead.
+
 ## Rust crate
 
 `vllm-proto` exposes the Prost message types and Tonic client and server modules for all APIs:
@@ -20,9 +29,8 @@ vllm-proto = "0.7"
 ```
 
 For example, import `vllm_proto::inference_client::InferenceClient`,
-`vllm_proto::control_client::ControlClient`,
-`vllm_proto::kv_events_client::KvEventsClient`, or
-`vllm_proto::render_client::RenderClient`. The vLLM frontend uses this same crate.
+`vllm_proto::control_client::ControlClient`, or
+`vllm_proto::kv_events_client::KvEventsClient`. The vLLM frontend uses this same crate.
 The package includes the canonical `.proto` files and generates bindings during
 compilation using `protox` and `tonic-prost-build`. Consumers do not need Buf
 credentials, the vLLM checkout, or a separately installed `protoc`.

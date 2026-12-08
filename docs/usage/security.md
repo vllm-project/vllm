@@ -247,19 +247,12 @@ The following endpoints **do not require authentication** even when `--api-key` 
 
 **Operational control endpoints (only when `"generate"` task is supported):**
 
-- `/pause` - Pause generation (causes denial of service)
-- `/resume` - Resume generation
-- `/is_paused` - Check if generation is paused
-- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work)
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 - `/checkpoint/prepare` - Prepare for a process checkpoint (stops serving, needs `--enable-sleep-mode`)
 - `/checkpoint/restore` - Restore after a process checkpoint (needs `--enable-sleep-mode`)
 - `/checkpoint/status` - Check if the server is prepared for a checkpoint (needs `--enable-sleep-mode`)
-- `/init_weight_transfer_engine` - Initialize weight transfer engine for RLHF
-- `/update_weights` - Update model weights (can alter model behavior)
-- `/get_world_size` - Get distributed world size
-- `/abort_requests` - Abort in-flight requests (available with `--tokens-only`. Use the authenticated `/inference/v1/abort_requests` otherwise)
+- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work; available with `--tokens-only`. Use the authenticated `/inference/v1/abort_requests` otherwise)
 - `/fault_tolerance/apply` - Trigger fault-recovery operations across ranks (available when fault tolerance is enabled)
 - `/fault_tolerance/status` - Query fault-recovery status (available when fault tolerance is enabled)
 
@@ -283,7 +276,7 @@ This endpoint is **only available when the `--enable-tokenizer-info-endpoint` fl
 
 **Development endpoints (only when `VLLM_SERVER_DEV_MODE=1`):**
 
-These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in production:
+These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in general production serving. The RL endpoints in this list (from `/pause` to `/get_world_size`) are registered only in this mode, so [RL training](../training/README.md) deployments must set it. See [Minimize Exposed Endpoints](#1-minimize-exposed-endpoints) for how to run those deployments:
 
 - `/server_info` - Get detailed server configuration
 - `/reset_prefix_cache` - Reset prefix cache (can disrupt service)
@@ -293,6 +286,20 @@ These endpoints are **only available when the environment variable `VLLM_SERVER_
 - `/wake_up` - Wake engine from sleep
 - `/is_sleeping` - Check if engine is sleeping
 - `/collective_rpc` - Execute arbitrary RPC methods on the engine (extremely dangerous)
+- `/pause` - Pause generation (causes denial of service)
+- `/resume` - Resume generation
+- `/is_paused` - Check if generation is paused
+- `/abort_requests` - Abort in-flight requests; an empty `request_ids` aborts all of them (takes the place of the `--tokens-only` variant)
+- `/init_weight_transfer_engine` - Initialize the weight transfer engine
+- `/shutdown_weight_transfer_engine` - Shut down the weight transfer engine
+- `/start_weight_update` - Start a weight update
+- `/start_draft_weight_update` - Start a draft model weight update
+- `/update_weights` - Update model weights (can alter model behavior)
+- `/finish_weight_update` - Finish a weight update
+- `/update_weight_version` - Set the reported weight version
+- `/weight_info` - Get the current weight version
+- `/weight_checker` - Checksum or compare model weights, or reset them to zero (can alter model behavior)
+- `/get_world_size` - Get distributed world size
 
 **Profiler endpoints (only when profiling is enabled via `--profiler-config`):**
 
@@ -308,20 +315,22 @@ These endpoints are only available when profiling is enabled and should only be 
 An attacker who can reach the vLLM HTTP server can:
 
 1. **Bypass authentication** by using endpoints outside the protected path prefixes, such as `/invocations`, `/generative_scoring`, `/pooling`, `/classify`, `/score`, or `/rerank`, to run arbitrary inference without credentials
-2. **Cause denial of service** by calling `/pause`, `/scale_elastic_ep`, or `/abort_requests` without a token
-3. **Access operational controls** to manipulate server state (e.g., pausing generation, updating model weights via `/update_weights`)
+2. **Cause denial of service** by calling `/scale_elastic_ep`, or `/abort_requests` with `--tokens-only`, without a token
+3. **Access operational controls** to manipulate server state (e.g., triggering scaling via `/scale_elastic_ep`)
 4. **If `--enable-tokenizer-info-endpoint` is set:** Access sensitive tokenizer configuration including chat templates, which may reveal prompt engineering strategies or other implementation details
-5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, and access detailed server configuration
+5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, pause generation, abort all in-flight requests, change model weights via the RL endpoints, and access detailed server configuration
 
 ### Recommended Security Practices
 
 #### 1. Minimize Exposed Endpoints
 
-**CRITICAL:** Never set `VLLM_SERVER_DEV_MODE=1` in production environments. Development endpoints expose extremely dangerous functionality including:
+**CRITICAL:** Never set `VLLM_SERVER_DEV_MODE=1` in production environments that serve general traffic. Development endpoints expose extremely dangerous functionality including:
 
 - Arbitrary RPC execution via `/collective_rpc`
 - Cache manipulation that can disrupt service
 - Detailed server configuration disclosure
+
+[RL training](../training/README.md) with a vLLM HTTP server is the exception: it requires `VLLM_SERVER_DEV_MODE=1`. In that case, do not expose the server port beyond the trainer and its trusted private network. Do not reuse the same server to serve untrusted clients.
 
 Similarly, never enable profiler endpoints in production.
 
@@ -452,10 +461,11 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 2. **Audit routes before deploying.** A plugin's `attach_router` can add routes under any path, including ones that duplicate existing `/v1/*` paths. There is currently no route conflict enforcement (tracked as a follow-up to RFC [#46565](https://github.com/vllm-project/vllm/issues/46565)), so a malicious or buggy plugin can **shadow a core route** and silently replace its behavior. Prefer plugins that namespace their routes under a distinct prefix (e.g. `/plugins/<plugin-name>/...`) instead of reusing `/v1/...` and review `app.routes` after startup if you need certainty about what is actually being served.
 3. **Treat plugin routes like any other unauthenticated by default surface.** `--api-key` only protects the `/v1`, `/v2`, `/inference`, and `/cohere` path prefixes (see [API Key Authentication Limitations](#api-key-authentication-limitations)). A plugin route outside those prefixes is unauthenticated unless the plugin implements its own authentication. Deploy behind a reverse proxy that allowlists only the plugin routes you intend to expose externally.
 4. **Remember the `vllm.general_plugins` pairing.** A plugin that also needs new engine side behavior ships that half separately via `vllm.general_plugins` which loads in every worker process under the default (load all unless restricted) posture. Allowlisting the endpoint plugin does not by itself restrict its paired engine side plugin. Need to review both.
+5. **Authenticate plugin routes that request shutdown.** `--api-key` does not cover plugin routes such as `/plugins/<plugin-name>/...`. `state.request_shutdown()` requests process-local shutdown, so a plugin that calls it from a route handler must authenticate that route; otherwise any client that reaches the port can stop the server.
 
 ## gRPC Interface
 
-vLLM provides optional gRPC `Inference`, `Control`, `KvEvents`, and `Render` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
+vLLM provides optional gRPC `Inference`, `Control`, and `KvEvents` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
 
 **Warning:** The gRPC interface is **insecure by default** — it does not implement authentication, authorization, or encryption. It should be considered a private, internal interface intended for use only between co-located services within a trusted network. Do not expose the gRPC port to the public internet or untrusted clients. If you enable the gRPC interface, protect it via network-level access controls such as firewall rules, network segmentation, or deployment on an isolated private network.
 
