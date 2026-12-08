@@ -79,15 +79,16 @@ block: TRT-LLM), W4A16 (Marlin, MoE and linear), INT8 W8A8 with zero points
 Not in CI. Checked by hand in November and December 2026 with the refit
 test's checks: a same-weight and a different-weight full update into a
 sleeping engine over packed NCCL, every tensor bit-equal to a fresh start, no
-address moved. Parallelism is listed where it was recorded.
+address moved.
 
 | Model | Checkpoint | Parallelism |
 | - | - | - |
 | GLM-5.3 | NVFP4 | TP4+EP |
-| GLM-5.3-Flash | FP8 | not recorded |
+| GLM-5.3-Flash | FP8 | TP4 |
 | Inkling | NVFP4 | TP8+EP |
 | Kimi-K3 | MXFP4 | TP16+EP |
-| DeepSeek-V3.2 | FP8, NVFP4 | not recorded |
+| DeepSeek-V3.2 | FP8 | TP8+EP |
+| DeepSeek-V3.2 | NVFP4 | TP4+EP |
 | Qwen3.8 | NVFP4 | TP16+EP |
 
 For Kimi-K3 and Qwen3.8, reload peak memory was slightly above the test's
