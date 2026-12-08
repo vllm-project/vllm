@@ -750,6 +750,38 @@ def moe_w4a8_decode_rdna3(
     )
 
 
+def moe_q4_wmma_gemm_rdna3(
+    a: torch.Tensor,
+    c: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    a_div: int,
+    output_topk: int,
+    block_size_m: int,
+    use_v2_format: bool,
+) -> None:
+    torch.ops._rocm_C.moe_q4_wmma_gemm_rdna3(
+        a,
+        c,
+        w,
+        scales,
+        qzeros,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        a_div,
+        output_topk,
+        block_size_m,
+        use_v2_format,
+    )
+
+
 # cutlass
 def cutlass_scaled_mm_supports_fp4(cuda_device_capability: int) -> bool:
     return torch.ops._C.cutlass_scaled_mm_supports_fp4(cuda_device_capability)
@@ -2806,9 +2838,12 @@ def fused_muse_spark_qknorm_rope_kv_insert(
     v_scale: torch.Tensor | None = None,
     q_fp8_out: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
+    q_weight: torch.Tensor | None = None,
+    k_weight: torch.Tensor | None = None,
 ) -> None:
-    """In-place weightless QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
+    """In-place QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
 
+    The norm is weightless unless fp32 `q_weight` and `k_weight` are given.
     When `kv_cache` is given, the caller must skip the attention layer's own KV write.
     With `q_fp8_out`, write scaled E4M3 Q there instead of rewriting Q in `qkv`.
     """
@@ -2829,6 +2864,8 @@ def fused_muse_spark_qknorm_rope_kv_insert(
         v_scale,
         q_fp8_out,
         q_scale,
+        q_weight,
+        k_weight,
     )
 
 
