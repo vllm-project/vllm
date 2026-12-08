@@ -548,7 +548,8 @@ class Worker(WorkerBase):
             # Create the handles now, before the snapshot, so they count as baseline
             # like the NCCL buffers. mm uses cuBLAS; linear with a bias uses cuBLASLt.
             # Their workspaces stay out of expandable segments, which on Blackwell
-            # leave the process uncheckpointable by cuda-checkpoint.
+            # leave the process uncheckpointable by cuda-checkpoint
+            # (https://github.com/NVIDIA/cuda-checkpoint/issues/66).
             with non_expandable_allocations():
                 x = torch.ones(
                     16, 16, dtype=self.model_config.dtype, device=self.device
