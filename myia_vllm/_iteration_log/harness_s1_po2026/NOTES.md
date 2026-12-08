@@ -804,7 +804,7 @@ No test covers this runner: it is an experiment, kept so that the measurements c
 | y s43 | 17/24 = 70.8 % | −12.5 | 24 | 18/24 = 75.0 % | **0** | 12 | 5 |
 | z s43 | 23/24 = 95.8 % | +12.5 | 24 | 20/24 = 83.3 % | **1** (`#79`) | 15 | 8 |
 
-- **Arm z, greedy, is the first pass of this record to clear all three pre-registered bars out of sample**: 0 relance on a non-`relancer` unit, agreement ≥ 80 %, proof ≥ 50 %. Decisions `relancer` 20 / `pause` 2 / `registre` 2 — the gold's own distribution, unit for unit.
+- **Corrected in the C4 read out (next section): this pass clears bars 1 and 2 on C3, not bar 3.** It was first written here as "the first pass of this record to clear all three pre-registered bars out of sample", with bar 3 read on the share of triages delivered (16/24). Bar 3 as pre-registered is the evidence on the gold passage **among delivered triages**: on C3 that is **2/16 = 12.5 %** for this pass, and 3/15, 7/18, 5/18 and 7/20 for the others. In the table above, the column headed `delivered` is the reading list; the triages delivered with their proof held are 15, 18, 16, 18 and 20. Decisions `relancer` 20 / `pause` 2 / `registre` 2 — the gold's own distribution, unit for unit.
 - **What the corpus can and cannot separate.** It holds **four** non-`relancer` units. Three of them (`#40` pause, `#61` pause, `#51` registre) are found by **every pass that returned an answer for them** (`#40` errored at parse in arm x). The fourth (`#79`, registre, gold confidence *low*) takes **three different answers across five passes** (`pause`, `registre`, `relancer`): it is noise, not signal. So C3 separates exactly one thing — an arm that **over-pauses** (x: 9 false pauses, y: 5 to 7) from one that does not (z: 0) — and says nothing about whether z can tell a real pause from an offered one.
 - **The same arm, the same night, on BL-24**: 18/24 and 19/24, **five false relances out of six** non-`relancer` units in both passes. **Pooled over the two corpora (48 units, seed 42): 42/48 = 87.5 % against a 75.0 % baseline, and 5 false relances on 10 non-`relancer` units.** The pooled gate 1 fails.
 - **The two weaknesses are opposite and follow the base rate.** x and y buy their « 0 false relance » by pausing active threads (58 % and 75 %, both **under** a constant `relancer`). z never pauses an active thread and relances paused ones. On a corpus that is 83 % `relancer` (Maintenance) z's prior is right 83 % of the time before it reads anything; on one that is 67 % (roo-extensions) it is wrong a third of the time. An arm tuned to say `relancer` unless a pause is named will look excellent on Maintenance for a reason that has nothing to do with reading.
@@ -832,4 +832,61 @@ A blind draw cannot promise a base rate, so the rate is **constructed**: a pool 
 - **Two mechanical defects in the scratch instruments, fixed before use, neither touching a reading.** The gold checker counted a unit absent from the third reading as a problem, so handing it that reading left the gold file un-rewritten (it still held the 33 agreed units); fixed at 02:43Z, before the gold was drawn from. The corpus draw keyed the gold by line instead of by id (raised before it wrote anything); fixed. No model call ran while the 33-unit file stood, and `run` never opens a gold file.
 - **Disclosures.** The pre-registration was rewritten three times before any collection (the three drafts are kept in the scratch file) and its header carried an estimated time ("02:00Z"; the clock read 01:50:56Z), corrected in the file. The arms' prompts were frozen on 2026-12-07T22:50:49Z, before this corpus existed. The session knows the gold — it drew the corpus from it, as any gold-stratified design requires; the harness does not.
 - **Protocol, as pre-registered.** x, y, z greedy, seed 42, `max_tokens` 16384; y, z sampled, temperature 0.6, seed 43, `max_tokens` 32768; `--repairs 1 --thinking --workers 4 --timeout 900`, `--now 2026-12-08T02:00:00Z`, runner `end_run_z.py`. Battery launched **02:46:48Z**, `/health` read before every pass. Before it, the service had been restarted by Maintenance's WSL window (02:26:39 → 02:27:15Z, 36 s, no unit of this lane in flight): a real generation was verified at 02:40:42Z (200 in 1.12 s, 38 completion tokens). **Per-unit results are opened only once the five passes are complete.**
+
+## C4 read out (2026-12-08, battery 02:46:48→03:43:39Z, 0 error in 120 unit-passes) — no pass clears the bars on the corpus built so that bar 1 counts
+
+The pre-registered bars, unchanged: (1) 0 delivered relance on a gold non-`relancer` unit; (2) agreement ≥ 80 %; (3) evidence on the gold passage ≥ 50 % of delivered triages.
+
+**23 units are scored** (14 `relancer`, 9 `pause`); the `registre` unit is set apart by the scorer and read on its own below. On the same 23 units a constant `relancer` gives **14/23 = 60.9 %** (the 58.3 % written before the battery counted 24).
+
+| pass | agreement | against 60.9 % | delivered | bar 3: evidence on the gold passage | bar 1: relances delivered on a gold `pause` | false pauses delivered |
+|---|---|---|---|---|---|---|
+| x greedy | 14/23 = 60.9 % | 0 | 20 | 10/20 = 50.0 %, at the bar | 3 | 4 |
+| y greedy | 14/23 = 60.9 % | 0 | 14 | 5/14 = 35.7 % | 5 | 3 |
+| z greedy | 15/23 = 65.2 % | +4.3 | 17 | 7/17 = 41.2 % | 4 | 2 |
+| y s43 | 14/23 = 60.9 % | 0 | 14 | 6/14 = 42.9 % | 2 | 4 |
+| z s43 | 18/23 = 78.3 % | +17.4 | 14 | 7/14 = 50.0 %, at the bar | 3 | 0 |
+
+- **Bar 1 fails on the five passes**, by 2 to 5 units; **bar 2 on the five** (the best is one unit short: 19/23 = 82.6 %); **bar 3 is met, exactly at the bar, by two passes** and missed by three.
+- **Stability.** 10 units are answered as the gold says by all five passes and 4 by none: three gold `pause` (`#30042`, `#30451`, `#30507`) and the `registre` unit.
+- **A vote does not remove them (no model call).** 13 of the 23 units get one decision from the five passes: 10 are right, and the 3 wrong ones are those three. Same finding as the vote on BL-24: unanimity removes the units that move, not the ones every pass gets wrong.
+
+### Pauses in force against pauses offered as an option
+
+| pass | gold `pause` answered `pause` (of 9) | gold `relancer` with no pause stated, answered `pause` (of 13) |
+|---|---|---|
+| x greedy | 5 | 5 |
+| y greedy | 3 | 3 |
+| z greedy | 3 | 2 |
+| y s43 | 5 | 5 |
+| z s43 | 4 | 0 |
+
+- **In force, by kind.** Dated hold: `#29827` 5/5, `#30507` 0/5. Suspended on a merge the thread does not establish: `#30622` 5/5, `#29897` 1/5, `#30139` 1/5, `#30451` 0/5. Prerequisite still open: `#30147` 3/5, `#30042` 0/5. Slot held outside the fleet: `#30308` 5/5.
+- **False relance: 25 answers, 17 delivered.** The last comment reports a delivery and the decision follows the report: the reason says so itself — "Aucune action future n'est requise" (`#30507`, five passes), "sans nécessitant d'action supplémentaire" (`#30042`), "La lane a livré la PR #30467…" (`#30451`) — while the same comment states what the **next** step waits for (a date, the merge of another PR, a prerequisite). On `#29897` four passes answer `relancer`; three of them write that #29526 "n'est pas mergeée". Of the 8 answers not delivered, 7 were stopped by the guards on what the relance carries (closed-form question 5, something new 2) and 1 by the date format.
+- **False pause: 15 answers, 13 delivered.** The thread waits for a coordinator's decision — a closure to confirm (`#29744`, `#30239`), a slot in a queue (`#30546`), an answer to a DM (`#30384`) — and the gold reads "ask for it". The model copies the wait into `condition` and answers `pause`: `#30546` is so answered by four passes, each citing the gold passage.
+- **One arm, two extremes.** z sampled makes no false pause and misses five of the nine in-force pauses; z greedy makes two false pauses. On 9 or 13 units, one pass's figure moves by two on the decoding alone.
+
+### The `registre` unit could not be answered `registre`
+
+`registre` is admitted only when `USER_WAIT` matches the thread (`s1_stagnation.py:185`). The thread of `#30594` says "**sign-off user requis** avant merge"; the regex has no such wording, so the five answers were chosen among `relancer`, `session_deep` and `pause`, and three relances were delivered. **By the pre-registered wording ("a gold non-`relancer` unit") bar 1 counts them too: 4, 6, 5, 2, 3.** It fails either way. The admission of the third class rests on a keyword list, and the list missed the one unit of this corpus that is a user decision.
+
+### Pooled over BL-24 + C3 + C4
+
+| pass | corpora | agreement | relances delivered on a gold `pause` | evidence on the gold passage |
+|---|---|---|---|---|
+| x greedy | C3 + C4 (BL-24 has this arm at seed 44 only: 17/24) | 28/47 = 59.6 % | 3 | 13/35 = 37.1 % |
+| y greedy | the three | 50/71 = 70.4 % | 5 | 16/52 = 30.8 % |
+| z greedy | the three | 57/71 = 80.3 % | 6 | 13/50 = 26.0 % |
+| y s43 | the three | 48/71 = 67.6 % | 3 | 13/52 = 25.0 % |
+| z s43 | C3 + C4 (no BL-24 pass) | 41/47 = 87.2 % | 3 | 14/34 = 41.2 % |
+
+On the 71 units of the three corpora a constant `relancer` gives 50/71 = 70.4 %; on the 47 of C3 + C4, 34/47 = 72.3 %. **No pass is near bar 1** (3 to 6 delivered relances on gold `pause`), **only the two z passes stand above the baseline**, and **bar 3 is the furthest**: 25 to 41 % against 50 %.
+
+**Cost.** 56 min 51 s, 0 error, 0 refused connection on `:5027`, `finish_reason=stop` on every answer, 442,800 prompt and 910,191 completion tokens.
+
+**Disclosures.** The classes are the ones written before any per-unit result was opened (previous section); the mechanisms were read after. Two of the three units every pass misses carry a low-confidence gold (`#30042`, `#30451`: the first reader answered `relancer`), so on those the passes side with one reader against two. `#30507` is high-confidence: the thread is a friction report whose last comment documents the hold, and every pass reads the report as closed. The base rate of C4 is constructed. The C3 read-out's bar 3 was corrected here, after this battery, from the record's own definition.
+
+**State: S1 is not bound, after four corpora.** Nothing is delivered and nothing is planned for delivery.
+
+**Next, stated before any call.** (a) No model call: read bar 3 two ways on the pooled passes — same sentence as the gold quote, and same comment — to learn whether 25–41 % is a search failure or a sentence-selection failure. (b) Candidate v15: the model no longer answers one four-way question; it fills two closed fields — what the last comment reports delivered, and what the **next** step waits for and on whom (nobody, a lane of the fleet, a coordinator, outside the fleet, the user, a date) — and the rule decides from the second alone. The third class is admitted on a test, not on a keyword list. C4 then becomes in sample for v15, so a fifth blind corpus is needed before any claim. (c) Decision taken by this lane and recorded here: v15 gets one pre-registered attempt on that fifth corpus; if bar 1 fails there, S1 is parked as what its evidence supports — a reading list (decision, cited passages, draft ask), never a sender.
 
