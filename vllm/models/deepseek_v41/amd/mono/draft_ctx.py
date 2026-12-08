@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused kernels for the DSpark draft's context step and tail (`dspark.py`).
 
-Provides `norm_quant` (main_norm + MXFP8 quantization), `stacked_kv` (the three
-layers' kv projections as one GEMM), `finish_plain` (kv_norm + RoPE + fp8_e4m3
-insert for three layers) and `tail` (mHC post + collapse + RMSNorm). Outputs
-match vLLM's path except for a rare last bf16 bit from fp32 sum order.
+Provides `stacked_kv` (the three layers' kv projections as one GEMM),
+`finish_plain` (kv_norm + RoPE + fp8_e4m3 insert for three layers) and `tail`
+(mHC post + collapse + RMSNorm). Outputs match vLLM's path except for a rare
+last bf16 bit from fp32 sum order.
 """
 
 import torch
@@ -27,18 +27,15 @@ logger = init_logger(__name__)
 def shared_mxfp8_input(
     linears: list[nn.Module],
     x: torch.Tensor,
-    quantized: QuantizedActivation | None = None,
 ) -> torch.Tensor | QuantizedActivation:
     """`x` quantized to MXFP8 once for all `linears` when each takes a quantized
-    input, else `x`. `quantized`: an existing quantization of `x`."""
+    input, else `x`."""
     if (
         not x.is_contiguous()
         or x.dim() != 2
         or not all(map(takes_rocm_mxfp8_input, linears))
     ):
         return x
-    if quantized is not None and quantized.orig_shape == x.shape:
-        return quantized
     values, scales = mxfp8_e4m3_quantize(x)
     return QuantizedActivation(values, scales, x.dtype, x.shape, kMxfp8Dynamic)
 
@@ -184,71 +181,6 @@ def finish_plain(
             num_warps=4,
         )
     return True
-
-
-# ------------------------------------------------ main_norm + quantization
-@triton.jit
-def _norm_quant_kernel(
-    x_ptr, w_ptr, h_ptr, xq_ptr, s_ptr, eps, TINY, FP8_MAX,
-    K: tl.constexpr, GP: tl.constexpr,
-):  # fmt: skip
-    """One row: RMSNorm (bf16) into `h`, then `_mxfp8_quant_triton_kernel`'s
-    quantization of that row."""
-    row = tl.program_id(0)
-    g = tl.arange(0, GP)[:, None]
-    offs = g * 32 + tl.arange(0, 32)[None, :]
-    live = g < K // 32
-    x = tl.load(x_ptr + row * K + offs, mask=live, other=0.0).to(tl.float32)
-    rstd = tl.math.rsqrt(tl.sum(tl.sum(x * x, axis=1), axis=0) / K + eps)
-    w = tl.load(w_ptr + offs, mask=live, other=0.0).to(tl.float32)
-    y = ((x * rstd) * w).to(tl.bfloat16)
-    tl.store(h_ptr + row * K + offs, y, mask=live)
-    y = y.to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(y), axis=1), TINY)
-    sb = tl.minimum(tl.maximum(tl.ceil(tl.log2(amax / FP8_MAX)) + 127.0, 0.0), 254.0)
-    xq = (y * tl.exp2(127.0 - sb)[:, None]).to(xq_ptr.dtype.element_ty)
-    tl.store(xq_ptr + row * K + offs, xq, mask=live)
-    gs = tl.arange(0, GP)
-    tl.store(s_ptr + row * (K // 32) + gs, sb.to(tl.uint8), mask=gs < K // 32)
-
-
-def norm_quant(
-    norm: nn.Module, x: torch.Tensor, out: torch.Tensor
-) -> QuantizedActivation | None:
-    """`out = norm(x)` and `mxfp8_e4m3_quantize(out)` in one kernel, or None if
-    not applicable. `out` may differ from `norm(x)` in a rare last bf16 bit."""
-    k = x.shape[-1]
-    if (
-        x.dim() != 2
-        or x.dtype != torch.bfloat16
-        or out.dtype != torch.bfloat16
-        or x.stride() != (k, 1)
-        or out.stride() != (k, 1)
-        or out.shape != x.shape
-        or k % 32
-        or norm.weight.dtype != torch.bfloat16
-        or not norm.weight.is_contiguous()
-        or getattr(norm, "has_weight", True) is False
-    ):
-        return None
-    logger.info_once("DSpark draft context: main_norm + MXFP8 quantization, one launch")
-    n = x.shape[0]
-    xq = torch.empty(n, k, dtype=torch.float8_e4m3fn, device=x.device)
-    xs = torch.empty(n, k // 32, dtype=torch.uint8, device=x.device)
-    _norm_quant_kernel[(n,)](
-        x,
-        norm.weight,
-        out,
-        xq,
-        xs,
-        norm.variance_epsilon,
-        float(torch.finfo(torch.float32).tiny),
-        float(torch.finfo(torch.float8_e4m3fn).max),
-        K=k,
-        GP=triton.next_power_of_2(k // 32),
-        num_warps=8,
-    )
-    return QuantizedActivation(xq, xs, x.dtype, x.shape, kMxfp8Dynamic)
 
 
 # ------------------------------------------------ the layers' wkv as one GEMM

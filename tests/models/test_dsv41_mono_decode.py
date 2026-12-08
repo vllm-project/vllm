@@ -1405,6 +1405,7 @@ def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
         decode_swa_ragged_counts_buffer=ints(64),
         build_tile_scheduler=lambda rows: defaultdict(lambda: None),
         _build_deepseek_v4_metadata=lambda *args: {},
+        decode_meta_prelaunched=False,
     )
     query_start_loc = torch.tensor([0, M], dtype=torch.int32)
     cam = SimpleNamespace(
@@ -1420,13 +1421,18 @@ def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
         block_table_tensor=ints(1, 8),
         token_to_req_indices=lambda buffer: buffer[:M],
     )
-    out = swa_decode_meta.build(
+    build = lambda: swa_decode_meta.build(  # noqa: E731
         builder, 0, cam, False, None, rocm.DeepseekV41ROCMAiterSparseSWAMetadata
     )
+    out = build()
+    # Already written by the step glue: the metadata, without the launch.
+    builder.decode_meta_prelaunched = True
+    prelaunched = build()
     # No later test may see this test's cached gate.
     ops.record_monokernel(_config(monokernel=False))
     assert launches == ([False] if taken else [])
     assert (out is not None) is taken
+    assert (prelaunched is not None) is taken
 
 
 def test_dspark_speculator_asks_the_draft_model_first():

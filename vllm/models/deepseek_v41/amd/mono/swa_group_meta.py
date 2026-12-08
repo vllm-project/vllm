@@ -4,13 +4,12 @@
 one launch (gfx950).
 
 `prelaunch_swa` writes all target groups ahead of the metadata builders, with the
-same outputs as their `swa_decode_meta.launch`; `skip_builders_launch` then makes
-the builders' launch of an already written group return.
+same outputs as their `swa_decode_meta.launch`, and returns those builders; while
+their `decode_meta_prelaunched` is set, `swa_decode_meta.build` skips that launch.
 """
 
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import torch
 
@@ -227,9 +226,9 @@ def prelaunch_swa(
     attn_groups: list[list[Any]],
     ubatch_idx: int,
     model_specific_attn_metadata: Any | None,
-) -> set[int]:
-    """Write every group's decode SWA metadata in one launch; return the index
-    buffer `data_ptr`s written (empty when the batch is not taken)."""
+) -> list[Any]:
+    """Write every group's decode SWA metadata in one launch; return the
+    groups' metadata builders (empty when the batch is not taken)."""
     from vllm.config.compilation import CUDAGraphMode
     from vllm.models.deepseek_v41.amd.rocm import (
         DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
@@ -242,11 +241,11 @@ def prelaunch_swa(
         or num_tokens != input_batch.num_tokens_after_padding
         or not 0 < num_tokens <= GROUPS_MAX_ROWS
     ):
-        return set()
+        return []
     full = cudagraph_mode == CUDAGraphMode.FULL
     num_reqs = input_batch.num_reqs_after_padding if full else input_batch.num_reqs
     max_query_len = int(input_batch.num_scheduled_tokens.max())
-    groups = []
+    groups, builders = [], []
     for i, kv_groups in enumerate(attn_groups):
         for group in groups_with_metadata_builders(kv_groups):
             builder = group.get_metadata_builder(ubatch_idx)
@@ -261,6 +260,7 @@ def prelaunch_swa(
                 if model_specific_attn_metadata is not None
                 else {}
             )
+            builders.append(builder)
             groups.append(
                 SwaGroup(
                     slot_mapping=slot_mappings[i],
@@ -286,24 +286,5 @@ def prelaunch_swa(
             input_batch.seq_lens,
             num_tokens,
         )
-        return {g.indices.data_ptr() for g in groups}
-    return set()
-
-
-@contextmanager
-def skip_builders_launch(written: set[int]):
-    """Make `swa_decode_meta.launch` return for index buffers in `written`."""
-    from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
-
-    original = swa_decode_meta.launch
-
-    def launch(slot_mapping, is_valid, indices, *args, **kwargs):
-        if indices.data_ptr() in written:
-            return None
-        return original(slot_mapping, is_valid, indices, *args, **kwargs)
-
-    swa_decode_meta.launch = cast(Any, launch)
-    try:
-        yield
-    finally:
-        swa_decode_meta.launch = original
+        return builders
+    return []

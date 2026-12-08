@@ -83,11 +83,11 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: Any | None = None,
     ) -> dict[str, Any]:
-        written: set[int] = set()
+        prelaunched: list[Any] = []
         if not for_capture:
             self._step_batch = input_batch
             if step_glue_on():
-                written = swa_group_meta.prelaunch_swa(
+                prelaunched = swa_group_meta.prelaunch_swa(
                     input_batch,
                     cudagraph_mode,
                     block_tables,
@@ -96,12 +96,9 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
                     ubatch_idx,
                     model_specific_attn_metadata,
                 )
-        kwargs = dict(
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=model_specific_attn_metadata,
-        )
-        if not written:
+        for builder in prelaunched:
+            builder.decode_meta_prelaunched = True
+        try:
             return super()._build_attn_metadata(
                 input_batch,
                 cudagraph_mode,
@@ -109,18 +106,13 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
                 slot_mappings,
                 attn_groups,
                 kv_cache_config,
-                **kwargs,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
             )
-        with swa_group_meta.skip_builders_launch(written):
-            return super()._build_attn_metadata(
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                attn_groups,
-                kv_cache_config,
-                **kwargs,
-            )
+        finally:
+            for builder in prelaunched:
+                builder.decode_meta_prelaunched = False
 
     def _upload_replay_start(self, values: Any, num_reqs: int) -> Any:
         # No replaying request: skip the host-to-device copy (unread then).
