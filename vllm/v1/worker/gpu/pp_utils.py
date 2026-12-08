@@ -69,7 +69,12 @@ class PPHandler:
     """
 
     def __init__(
-        self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        device: torch.device,
+        *,
+        broadcast_group: torch.distributed.ProcessGroup | None = None,
     ):
         self.is_last_rank = get_pp_group().is_last_rank
         self.last_rank = get_pp_group().last_rank
@@ -107,9 +112,12 @@ class PPHandler:
             self.broadcast_specs["drafts"] = {
                 "drafts": (torch.int64, n * num_speculative_steps)
             }
-        group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
+        if broadcast_group is None:
+            broadcast_group = get_pp_group().make_sibling_device_group(
+                group_desc="pp_broadcast"
+            )
         self.broadcasts: dict[str, PPBroadcast] = {
-            name: NcclBroadcast(group, self.last_rank, specs, device)
+            name: NcclBroadcast(broadcast_group, self.last_rank, specs, device)
             for name, specs in self.broadcast_specs.items()
         }
         # Whether sampled tokens were broadcast this step.

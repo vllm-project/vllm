@@ -258,6 +258,44 @@ class PPTransportWorker:
                 os.environ["VLLM_PP_TRANSPORT"] = transport_env
             self._teardown()
 
+    def run_broadcast_group(
+        self, pp_size: int, port: int, tp_size: int, supplied: bool, spec_steps: int
+    ) -> None:
+        from vllm.v1.worker.gpu.pp_utils import PPHandler
+
+        if self.rank >= pp_size * tp_size:
+            return
+        pp_group = self._init(pp_size, port, tp_size)
+        group = None
+        try:
+            if supplied:
+                group = pp_group.make_sibling_device_group("custom_pp_broadcast")
+            device = torch.device("cuda")
+            handler = PPHandler(4, spec_steps, device, broadcast_group=group)
+            assert set(handler.broadcasts) == (
+                {"sampled", "drafts"} if spec_steps else {"sampled"}
+            )
+            for name, broadcast in handler.broadcasts.items():
+                if supplied:
+                    assert broadcast.group is group
+                specs = handler.broadcast_specs[name]
+                expected = {
+                    key: torch.arange(size, dtype=dtype, device=device)
+                    for key, (dtype, size) in specs.items()
+                }
+                if pp_group.is_last_rank:
+                    broadcast.send(expected)
+                else:
+                    received = broadcast.recv({k: t.shape for k, t in expected.items()})
+                    for key, tensor in expected.items():
+                        torch.testing.assert_close(
+                            received[key], tensor, rtol=0, atol=0
+                        )
+        finally:
+            if group is not None:
+                torch.distributed.destroy_process_group(group)
+            self._teardown()
+
     def run_copy_received(self, pp_size: int, port: int, tp_size: int) -> None:
         """Each TP rank ends up with its rows of this stage's padded batch in
         the persistent sequence-parallel tensor, whatever size the previous
@@ -467,6 +505,19 @@ def test_copy_engine_fabric_pp4():
     if not imex_channel_available():
         pytest.skip("FABRIC handles need an IMEX channel")
     _run_scenario("run_chain", 4, fabric=True)
+
+
+@_multi_gpu(num_gpus=2)
+@pytest.mark.parametrize("supplied", [False, True])
+@pytest.mark.parametrize("spec_steps", [0, 2])
+def test_pp_handler_broadcast_group(supplied, spec_steps):
+    _run_scenario(
+        "run_broadcast_group",
+        2,
+        copy_engines=False,
+        supplied=supplied,
+        spec_steps=spec_steps,
+    )
 
 
 @_multi_gpu(num_gpus=2)

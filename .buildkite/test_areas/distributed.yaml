@@ -476,6 +476,8 @@ steps:
   - vllm/distributed/
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed/test_pp_transport.py
+  - vllm/v1/worker/gpu/pp_utils.py
+  - vllm/v1/worker/gpu/model_runner.py
   - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_eplb_execute.py
   commands:
