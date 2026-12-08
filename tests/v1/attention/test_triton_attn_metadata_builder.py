@@ -9,12 +9,15 @@ import torch
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import CUDAGraphMode
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
+from vllm.v1.attention.backends.triton_attn import (
+    TritonAttentionMetadataBuilder,
+    get_split_kv_config,
+)
 from vllm.v1.attention.backends.triton_attn_diffkv import (
     TritonAttentionDiffKVMetadataBuilder,
 )
 from vllm.v1.attention.ops import triton_unified_attention
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
 
 
 # 64 segments only while num_seqs * num_kv_heads * 16 < 188 SMs on SM12.0 and
@@ -173,6 +176,34 @@ class _SplitKVRecorder:
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm split-KV policy")
 @pytest.mark.parametrize("arch", ["gfx1201", "gfx1100"])
+@pytest.mark.parametrize(
+    "num_heads,num_kv_heads,tuned",
+    [
+        (32, 8, True),
+        (16, 8, True),
+        (32, 1, True),
+        (20, 20, False),
+        (8, 8, False),
+        (32, 16, False),
+    ],
+)
+def test_rdna_split_kv_tuning_only_for_measured_head_counts(
+    monkeypatch, arch, num_heads, num_kv_heads, tuned
+):
+    """The RDNA split-KV tuning was measured with GQA and up to 8 KV heads per GPU;
+    MHA (e.g. Whisper) and more KV heads keep vLLM's default."""
+    import vllm.platforms.rocm as rocm
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: arch == "gfx1201")
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: arch == "gfx1100")
+    config = get_split_kv_config(
+        64, num_heads, num_kv_heads, torch.bfloat16, KVQuantMode.NONE, 0
+    )
+    assert (config is not None) == tuned
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm split-KV policy")
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1100"])
 @pytest.mark.parametrize("sliding_window", [0, 1024])
 @pytest.mark.parametrize("num_kv_heads", [1, 2, 3, 4, 5, 6, 8, 17])
 def test_rdna_decode_split_kv_choice_survives_cuda_graph_padding(
@@ -253,6 +284,7 @@ def test_rdna_decode_split_kv_choice_survives_cuda_graph_padding(
             softmax_segm_output=m.softmax_segm_output,
             softmax_segm_max=m.softmax_segm_max,
             softmax_segm_expsum=m.softmax_segm_expsum,
+            split_kv_launch=m.split_kv_launch,
         )
         return recorder.is_3d
 

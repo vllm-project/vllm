@@ -77,18 +77,6 @@ _GFX1100_2D_DECODE_CONFIGS = {
     256: (16, 4, 1),
     512: (32, 8, 1),
 }
-# Split-KV (3D) decode launch for the segment count the metadata builder chose
-# (see TritonAttentionMetadataBuilder).
-# gfx1201: padded head sizes with a tuned split-KV launch.
-_GFX1201_3D_HEADS = (64, 128, 256, 512)
-# gfx1100: padded head size -> (TILE_SIZE, num_warps, num_stages) for more than 16
-# segments.
-_GFX1100_3D_LAUNCH = {
-    64: (16, 2, 1),
-    128: (16, 4, 1),
-    256: (16, 4, 1),
-    512: (32, 8, 1),
-}
 
 
 def _prefill_band_config(configs, head_size_padded, max_seqlen_q):
@@ -108,21 +96,6 @@ def _decode_2d_config(configs, head_size_padded, min_tile):
         return None
     tile, warps, stages = config
     return max(tile, min_tile), warps, stages
-
-
-def _gfx1201_split_kv_launch(head_size_padded, sliding_window, fp8_query, segments):
-    """gfx1201 split-KV launch: (TILE_SIZE, num_warps, num_stages) or None. An fp8
-    query needs TILE_SIZE >= 32 (fp8 P @ V dot)."""
-    if head_size_padded == 512:
-        # Placeholder until tuned: vLLM's default launch.
-        return None
-    if fp8_query:
-        if head_size_padded == 64:
-            return 32, 1, 1
-        return (32, 4, 2) if segments > 16 else None
-    if sliding_window == 0 or sliding_window >= 2048:
-        return 16, 2, 1
-    return {64: (32, 1, 1), 128: (16, 1, 1)}.get(head_size_padded)
 
 
 @triton.jit
@@ -958,6 +931,9 @@ def unified_attention(
     # The non-TD branch is dead-code-eliminated at Triton compile time so
     # disabling this flag costs nothing.
     use_td: bool = False,
+    # Split-KV launch (TILE_SIZE, num_warps, num_stages) chosen by the caller for
+    # the segment count it passes; None keeps the default.
+    split_kv_launch: tuple[int, int, int] | None = None,
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
@@ -1079,6 +1055,7 @@ def unified_attention(
         and num_queries_per_kv <= 16
         and q.element_size() <= 2
         and not is_batch_invariant
+        and not use_td
     ):
         config = _prefill_band_config(
             _GFX1201_2D_CONFIGS, head_size_padded, max_seqlen_q
@@ -1203,78 +1180,52 @@ def unified_attention(
         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
         use_3d = False
 
-    # RDNA launch tuning, after vLLM's 2D/3D choice (it keeps vLLM's split-KV
-    # threshold). Only launch parameters change; sliding window, sinks, softcap and
-    # ALiBi are applied per element inside each tile. Batch-invariant mode keeps the
-    # default launch (vLLM then always runs 2D).
-    if (is_gfx1201 or is_gfx1100) and not is_batch_invariant:
-        if use_3d:
-            # Pure decode: the split-KV launch for the segment count chosen by the
-            # metadata builder. Multi-token (speculative-decoding verify) batches
-            # keep the default launch.
-            if (
-                max_seqlen_q == 1
-                and is_gfx1201
-                and head_size_padded in _GFX1201_3D_HEADS
-            ):
-                launch = _gfx1201_split_kv_launch(
-                    head_size_padded,
-                    sliding_window_val,
-                    q.element_size() == 1,
-                    num_par_softmax_segments,
+    if use_3d and split_kv_launch is not None:
+        TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = split_kv_launch
+
+    # RDNA 2D launch tuning, after vLLM's 2D/3D choice. Only launch parameters
+    # change; sliding window, sinks, softcap and ALiBi are applied per element inside
+    # each tile. Batch-invariant mode keeps the default launch (vLLM then always runs
+    # 2D), and so does the tensor-descriptor path.
+    if (
+        (is_gfx1201 or is_gfx1100)
+        and not use_3d
+        and not is_batch_invariant
+        and not use_td
+    ):
+        if is_gfx1100 and num_queries_per_kv <= 16 and q.element_size() == 2:
+            if max_seqlen_q > 1:
+                config = _prefill_band_config(
+                    _GFX1100_2D_CONFIGS, head_size_padded, max_seqlen_q
                 )
-                if launch is not None:
-                    TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = launch
-            elif (
-                max_seqlen_q == 1
-                and is_gfx1100
-                and head_size_padded in _GFX1100_3D_LAUNCH
-                and q.element_size() == 2
-                and not use_td
-                and num_par_softmax_segments > 16
-            ):
-                TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = (
-                    _GFX1100_3D_LAUNCH[head_size_padded]
-                )
-        else:
-            if (
-                is_gfx1100
-                and num_queries_per_kv <= 16
-                and q.element_size() == 2
-                and not use_td
-            ):
-                if max_seqlen_q > 1:
-                    config = _prefill_band_config(
-                        _GFX1100_2D_CONFIGS, head_size_padded, max_seqlen_q
-                    )
-                    if config is not None:
-                        (
-                            BLOCK_M,
-                            TILE_SIZE_PREFILL,
-                            launch_num_warps,
-                            launch_num_stages,
-                        ) = config
-                        BLOCK_Q = BLOCK_M // num_queries_per_kv
-                        total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
-                else:
-                    # an fp8 KV tile needs TILE_SIZE >= 32
-                    fp8_kv = kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
-                    config = _decode_2d_config(
-                        _GFX1100_2D_DECODE_CONFIGS,
-                        head_size_padded,
-                        32 if fp8_kv else 0,
-                    )
-                    if config is not None:
-                        TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
-            elif is_gfx1201 and max_seqlen_q == 1 and q.element_size() <= 2:
-                # an fp8 query needs TILE_SIZE >= 32 (fp8 P @ V dot)
+                if config is not None:
+                    (
+                        BLOCK_M,
+                        TILE_SIZE_PREFILL,
+                        launch_num_warps,
+                        launch_num_stages,
+                    ) = config
+                    BLOCK_Q = BLOCK_M // num_queries_per_kv
+                    total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+            else:
+                # an fp8 KV tile needs TILE_SIZE >= 32
+                fp8_kv = kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
                 config = _decode_2d_config(
-                    _GFX1201_2D_DECODE_CONFIGS,
+                    _GFX1100_2D_DECODE_CONFIGS,
                     head_size_padded,
-                    32 if q.element_size() == 1 else 0,
+                    32 if fp8_kv else 0,
                 )
                 if config is not None:
                     TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
+        elif is_gfx1201 and max_seqlen_q == 1 and q.element_size() <= 2:
+            # an fp8 query needs TILE_SIZE >= 32 (fp8 P @ V dot)
+            config = _decode_2d_config(
+                _GFX1201_2D_DECODE_CONFIGS,
+                head_size_padded,
+                32 if q.element_size() == 1 else 0,
+            )
+            if config is not None:
+                TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
 
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
