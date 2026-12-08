@@ -24,7 +24,9 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import (
     assert_not_capturing,
@@ -146,6 +148,25 @@ def _read_qf(frag: cute.Tensor) -> list:
     return [tuple(frag[4 * s + i] for i in range(4)) for s in range(HEAD_DIM // 16)]
 
 
+@dsl_user_op
+def _load_global_u32x4_address(address: Int64, *, loc=None, ip=None) -> tuple:
+    """Coherent 128-bit global load for producer-written Q and tail KV."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(address).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    )
+
+
 def _load_rows(q_base, q_stride, token0, head0, token1, head1, t):
     q0 = q_base + (Int64(token0) * q_stride + Int64(head0 * HEAD_DIM)) * 2
     q1 = q_base + (Int64(token1) * q_stride + Int64(head1 * HEAD_DIM)) * 2
@@ -154,10 +175,10 @@ def _load_rows(q_base, q_stride, token0, head0, token1, head1, t):
         lane_dims = Int64(16 * t + 64 * h) * 2
         loaded.extend(
             (
-                load_global_nc_u32x4_address(q0 + lane_dims),
-                load_global_nc_u32x4_address(q0 + lane_dims + 16),
-                load_global_nc_u32x4_address(q1 + lane_dims),
-                load_global_nc_u32x4_address(q1 + lane_dims + 16),
+                _load_global_u32x4_address(q0 + lane_dims),
+                _load_global_u32x4_address(q0 + lane_dims + 16),
+                _load_global_u32x4_address(q1 + lane_dims),
+                _load_global_u32x4_address(q1 + lane_dims + 16),
             )
         )
     return loaded
@@ -187,7 +208,11 @@ def _load_page_bf16(
                 element = (8 * j + g) * SLOT_ELEMS + value * HEAD_DIM + 64 * h + 16 * t
                 slot = base + Int64(element) * 2
                 for half in range(2):
-                    words = load_global_nc_u32x4_address(slot + 16 * half)
+                    words = (
+                        _load_global_u32x4_address(slot + 16 * half)
+                        if page_tok0 is not None
+                        else load_global_nc_u32x4_address(slot + 16 * half)
+                    )
                     for w in range(4):
                         val = words[w]
                         if value == 1 and page_tok0 is not None:

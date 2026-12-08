@@ -349,10 +349,17 @@ class SpecializedDecode:
             logger.info(message)
         return fallback is None
 
+    def _log_attn_path(self, kind: str, b: int, fallback: str | None) -> None:
+        outcome = f"stock ({fallback})" if fallback else "specialized"
+        message = f"Ergo decode graph {kind} attention for {b} tokens: {outcome}"
+        if message not in self.logged:
+            self.logged.add(message)
+            logger.info(message)
+
     def attention(self, layer: DecodeLayer, positions, x: torch.Tensor) -> None:
         attention = layer.attention
         attn, rope, b = attention.attn, attention.rotary_emb, x.shape[0]
-        _, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
+        md, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
         q = qf.qkv_front(
             x,
             attention.wqkv.weight,
@@ -368,24 +375,24 @@ class SpecializedDecode:
         )
         # The front inserted K/V: run specialized SWA/Global decode attention
         # when eligible, falling back to stock attention otherwise.
-        context = get_forward_context()
-        md_map = context.attn_metadata
-        if isinstance(md_map, list):
-            md_map = md_map[0] if md_map else None
-        md = md_map.get(attn.layer_name) if isinstance(md_map, dict) else None
         tables = _decode_tables(md)
+        window = attn.sliding_window
+        kind = "SWA" if window is not None else "global"
         attn_out = None
+        fallback: str | None = None
         if (
-            tables is not None
-            and tables[0].dtype == torch.int32
-            and tables[1].dtype == torch.int32
-            and tables[0].is_contiguous()
-            and tables[1].is_contiguous()
+            tables is None
+            or tables[0].dtype != torch.int32
+            or tables[1].dtype != torch.int32
+            or not tables[0].is_contiguous()
+            or not tables[1].is_contiguous()
         ):
+            fallback = "unsupported decode metadata"
+        else:
             bt, seq_lens = tables
-            window = attn.sliding_window
             if window is not None:
-                if swa.unsupported(kv_cache, window, b) is None:
+                fallback = swa.unsupported(kv_cache, window, b)
+                if fallback is None:
                     b_pad = swa.padded_tokens(b)
                     attn_out = swa.ergo_swa(
                         self.query[:b_pad],
@@ -398,11 +405,12 @@ class SpecializedDecode:
                         b,
                     )
             else:
-                global_len_ok = (
-                    self.max_model_len is None
-                    or self.max_model_len <= ga.max_supported_seq_len(self.global_ncl)
-                )
-                if global_len_ok and ga.unsupported(kv_cache, b) is None:
+                max_len = ga.max_supported_seq_len(self.global_ncl)
+                if self.max_model_len is not None and self.max_model_len > max_len:
+                    fallback = f"max_model_len {self.max_model_len} > {max_len}"
+                else:
+                    fallback = ga.unsupported(kv_cache, b)
+                if fallback is None:
                     attn_out = ga.ergo_global_attn(
                         q,
                         kv_cache,
@@ -415,6 +423,7 @@ class SpecializedDecode:
                         attn._v_scale_float,
                         ncl=self.global_ncl,
                     )
+        self._log_attn_path(kind, b, fallback)
         if attn_out is None:
             attn_out = attn(q, None, None)
         layer.wo.run(attn_out, self.partial[:b])

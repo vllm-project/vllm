@@ -219,12 +219,13 @@ def test_swa_attention(m, page, seq_len):
     rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
     assert rel.item() < 5e-3, f"SWA rel_err={rel.item():.5f}"
 
+    out_ref = out.clone()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         swa.ergo_swa(q_pad, kv, bt, sl, out_pad, scale, window=512, query_rows=m)
     out_pad.fill_(float("nan"))
     g.replay()
-    assert torch.equal(out_pad[:m], out)
+    assert torch.equal(out_pad[:m], out_ref)
 
 
 @pytest.mark.parametrize("page", [128])
@@ -332,11 +333,14 @@ def test_global_attention_multitile_and_late_peak(page):
         )
         * 0.3
     ).clamp(-4.0, 4.0)
-    # Inject a deliberately larger score in a late tile to exercise online O-rescaling
-    late_p = (seq_len - 16) // page
-    kv_bf16[late_p, 0, :, :128] *= 3.0
-    kv_fp8 = kv_bf16.clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
     perm = torch.randperm(pages, dtype=torch.int32, device=dev, generator=gen)
+    # Place a Q-aligned key on the physical page mapped to the last logical tile
+    # to deterministically exceed the online O-rescale threshold (>8 log2 units).
+    late_phys = int(perm[(seq_len - 1) // page].item())
+    q_dir = q[0, :128].float()
+    q_dir = (q_dir / (q_dir.norm() + 1e-6) * 32.0).clamp(-4.0, 4.0).to(torch.bfloat16)
+    kv_bf16[late_phys, 0, -16:, :128] = q_dir
+    kv_fp8 = kv_bf16.clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
     sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
     ws = torch.zeros(ga.workspace_bytes(ncl), dtype=torch.uint8, device=dev)
     out = torch.full((9, 1024), float("nan"), dtype=torch.bfloat16, device=dev)
@@ -348,3 +352,37 @@ def test_global_attention_multitile_and_late_peak(page):
     ref = _fp32_decode_attn_ref(q, flat_k, flat_v, seq_len, 128.0**-0.5, window=None)
     rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
     assert rel.item() < 5e-3, f"Multi-tile global rel_err={rel.item():.5f}"
+
+
+def test_global_attention_tail_v_nan():
+    """Global FP8 attention ignores NaNs in unused tail V slots beyond seq_len."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(4242)
+    ncl, page, seq_len = 2, 128, 129
+    q = torch.randn(9, 1024, dtype=torch.bfloat16, device=dev, generator=gen) * 0.25
+    kv_u8 = torch.full((2, 1, page, 256), 0x7F, dtype=torch.uint8, device=dev)
+    kv_fp8 = kv_u8.view(torch.float8_e4m3fn)
+    valid = (
+        (
+            torch.randn(seq_len, 256, dtype=torch.bfloat16, device=dev, generator=gen)
+            * 0.3
+        )
+        .clamp(-4.0, 4.0)
+        .to(torch.float8_e4m3fn)
+    )
+    kv_fp8[0, 0, :128] = valid[:128]
+    kv_fp8[1, 0, :1] = valid[128:129]
+    bt = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
+    ws = torch.zeros(ga.workspace_bytes(ncl), dtype=torch.uint8, device=dev)
+    out = torch.full((9, 1024), float("nan"), dtype=torch.bfloat16, device=dev)
+    ga.prepare(ncl, page)
+    ga.ergo_global_attn(q, kv_fp8, bt, sl, out, ws, 128.0**-0.5, 1.0, 1.0, ncl=ncl)
+    assert not torch.isnan(out).any(), "NaN leaked from unused tail FP8 V slots!"
+    ref = _fp32_decode_attn_ref(
+        q, valid[:, :128].float(), valid[:, 128:].float(), seq_len, 128.0**-0.5
+    )
+    rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
+    assert rel.item() < 5e-3, f"Tail-V NaN rel_err={rel.item():.5f}"

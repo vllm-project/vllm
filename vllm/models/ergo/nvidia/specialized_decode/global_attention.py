@@ -54,7 +54,6 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
     ex2_approx_ftz,
     fence_mbarrier_init_cluster,
     fma_ftz_f32,
-    global_timer_ns,
     load_global_nc_s32_or,
     load_shared_f32_address,
     load_shared_f32x2_address,
@@ -303,7 +302,6 @@ S_VOTE = S_C + 4 * ROWS  # [2 parity][GROUPS][4 warps] u32
 S_RMAX = S_VOTE + 2 * GROUPS * 16  # [GROUPS][RH][4 warps] f32
 S_LSUM = S_RMAX + GROUPS * 4 * RH * 4  # [ROWS] f32
 S_BT = S_LSUM + 4 * ROWS  # this CTA's tile rows (<= MAX_TILES)
-DEBUG_CTA_BYTES = 4096  # debug: tile events, loop and staging cycles a CTA
 MAX_TILES = 256  # tiles a CTA: seq_len <= 256 * 128 * 8 NCL
 S_BARS = S_BT + 4 * MAX_TILES
 B_FULL = S_BARS
@@ -318,8 +316,7 @@ B_TMEM = B_ODONE + 8
 B_RECV = B_TMEM + 8
 S_TADDR = B_RECV + 8
 S_FLAG = S_TADDR + 8
-S_EV = S_FLAG + 8
-SMEM_BYTES = S_EV + 16
+SMEM_BYTES = S_FLAG + 16
 assert S_Q % 1024 == 0 and S_P % 1024 == 0
 assert CLUSTER * QT * SLOT_BYTES <= STAGES * STAGE_BYTES
 assert SMEM_BYTES <= 232448
@@ -632,11 +629,6 @@ def store_global_f32x4(address: Int64, values, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def clock64(*, loc=None, ip=None) -> Int64:
-    return Int64(_ordered("mov.u64 $0, %clock64;", "=l", (), loc, ip, T.i64()))
-
-
-@dsl_user_op
 def fma2(a0, a1, b0, b1, c0, c1, *, loc=None, ip=None) -> tuple:
     """(a0 b0 + c0, a1 b1 + c1) as one fma.f32x2."""
     pair = _asm(
@@ -761,11 +753,10 @@ class ErgoAttnTcKernel:
         ncl: int,
         page: int,
         early_trigger: bool,
-        debug: bool = False,
         trigger_end: bool = False,
     ) -> None:
         assert page % TILE == 0
-        self.ncl, self.page, self.early, self.debug = ncl, page, early_trigger, debug
+        self.ncl, self.page, self.early = ncl, page, early_trigger
         self.end = trigger_end  # trigger dependents only after the output is written
 
     @cute.jit
@@ -826,13 +817,6 @@ class ErgoAttnTcKernel:
         empty = smem + B_EMPTY
         recv_bar = smem + B_RECV
         tm_ptr = tm.get_ptr().toint()
-        stamps = (
-            workspace
-            + 64
-            + Int64(HEADS * self.ncl * QT * SLOT_BYTES)
-            + Int64(bidx) * 128
-        )
-        self.stamp(stamps, 0, tid == Int32(0))
 
         if tid == Int32(PRODUCER * 32):
             for s in cutlass.range_constexpr(STAGES):
@@ -848,16 +832,6 @@ class ErgoAttnTcKernel:
             mbarrier_init_address(smem + B_ODONE, 1)
             mbarrier_init_address(smem + B_TMEM, 1)
             mbarrier_init_address(recv_bar, 1)
-            if const_expr(self.debug):
-                evb = (
-                    workspace
-                    + 64
-                    + Int64(HEADS * self.ncl * QT * SLOT_BYTES)
-                    + Int64(CLUSTER * self.ncl * 128)
-                    + Int64(bidx) * DEBUG_CTA_BYTES
-                )
-                store_shared_u32(smem + S_EV, Uint32(evb & 0xFFFFFFFF))
-                store_shared_u32(smem + S_EV + 4, Uint32(evb >> 32))
             fence_mbarrier_init_cluster()
             mbarrier_arrive_expect_tx_address(
                 recv_bar, Int32(CLUSTER * QT * SLOT_BYTES), clobber_memory=True
@@ -905,7 +879,6 @@ class ErgoAttnTcKernel:
                     mbarrier_arrive_expect_tx_address(bar, Int32(STAGE_BYTES))
                     tma_load_2d(dst, tm_ptr, Int32(0), row, bar)
                     tma_load_2d(dst + TILE * 128, tm_ptr, Int32(D), row, bar)
-                    self.ev(smem, i, 7, Int32(1))
         elif warp == Int32(MMA_WARP):
             # Tensor memory only after the wait: an earlier kernel on this SM
             # may still need columns.
@@ -927,9 +900,7 @@ class ErgoAttnTcKernel:
             cute.arch.sync_warp()
         else:
             cute.arch.griddepcontrol_wait()
-            self.stamp(stamps, 10, tid == Int32(0))
             self.prep_q(smem, q, tid, warp, lane, scale_log2)
-            self.stamp(stamps, 11, tid == Int32(0))
             fence_proxy_async_shared()
             cute.arch.sync_warp()
             if lane == Int32(0):
@@ -938,18 +909,16 @@ class ErgoAttnTcKernel:
             mbarrier_wait_address(smem + B_TMEM, 0)
             tc_fence_after()
             tbase = Int32(load_shared_u32_address(smem + S_TADDR))
-            self.softmax(smem, tbase, warp, lane, count, t_begin, new_from, stamps)
+            self.softmax(smem, tbase, warp, lane, count, t_begin, new_from)
 
         if const_expr(not self.early and not self.end):
             cute.arch.griddepcontrol_launch_dependents()
-        self.stamp(stamps, 13, tid == Int32(0))
         fence_proxy_async_shared()
         tc_fence_before()
         cute.arch.barrier()
         if warp == Int32(MMA_WARP):
             tc_fence_after()
             tmem_dealloc(Int32(load_shared_u32_address(smem + S_TADDR)))
-        self.stamp(stamps, 9, tid == Int32(0))
 
         # --- merge tail (as ergo_attn.py) ---
         stage_a = ring
@@ -964,10 +933,8 @@ class ErgoAttnTcKernel:
                     Int32(QT * SLOT_BYTES),
                     map_shared_address_to_peer(recv_bar, Int32(h)),
                 )
-        self.stamp(stamps, 4, tid == Int32(0))
         _wait_phase0(recv_bar)
         cute.arch.cluster_arrive_relaxed()  # this CTA's incoming copies are done
-        self.stamp(stamps, 5, tid == Int32(0))
         part = workspace + 64 + (Int64(rank) * self.ncl + Int64(cl)) * (QT * SLOT_BYTES)
         for item in cutlass.range(tid, QT * 16, THREADS, unroll=1):
             qt = item // 16
@@ -991,7 +958,6 @@ class ErgoAttnTcKernel:
                 flag, Float32(0.0), Int32(arrived != Uint32(self.ncl - 1))
             )
         cute.arch.barrier()
-        self.stamp(stamps, 6, tid == Int32(0))
         if load_shared_f32_address(flag) != Float32(0.0):
             head_parts = workspace + 64 + Int64(rank) * self.ncl * (QT * SLOT_BYTES)
             for item in cutlass.range(tid, QT * 16, THREADS, unroll=1):
@@ -1026,7 +992,6 @@ class ErgoAttnTcKernel:
                 store_global_u32x4_words(dst, packed)
             if tid == Int32(0):
                 atomic_exch_zero_u32_address(counter)
-            self.stamp(stamps, 7, tid == Int32(0))
         if const_expr(self.end):
             cute.arch.griddepcontrol_launch_dependents()
         cute.arch.cluster_wait()  # no CTA exits while a peer's copy reads it
@@ -1051,7 +1016,6 @@ class ErgoAttnTcKernel:
             b = j % PBUF
             sj = j % STAGES
             mbarrier_wait_address(smem + B_PFULL + 8 * b, (j // PBUF) & 1)
-            self.ev(smem, j, 5, Int32(1))
             tc_fence_after()
             v_desc = Int64(DESC_V) | Int64(
                 ((smem + S_RING + sj * STAGE_BYTES + TILE * 128) >> 4) & 0x3FFF
@@ -1071,7 +1035,6 @@ class ErgoAttnTcKernel:
         s = i % STAGES
         b = i % 2
         mbarrier_wait_address(smem + B_FULL + 8 * s, (i // STAGES) & 1)
-        self.ev(smem, i, 6, Int32(1))
         tc_fence_after()
         k_desc = Int64(DESC_KMAJ) | Int64(
             ((smem + S_RING + s * STAGE_BYTES) >> 4) & 0x3FFF
@@ -1085,7 +1048,6 @@ class ErgoAttnTcKernel:
                 Int32(k > 0),
             )
         umma_commit(smem + B_SFULL + 8 * b)
-        self.ev(smem, i, 4, Int32(1))
 
     @cute.jit
     def prep_q(self, smem, q, tid, warp, lane, scale_log2) -> None:
@@ -1162,9 +1124,7 @@ class ErgoAttnTcKernel:
         return v
 
     @cute.jit
-    def softmax(
-        self, smem, tbase, warp, lane, count, t_begin, new_from, stamps
-    ) -> None:
+    def softmax(self, smem, tbase, warp, lane, count, t_begin, new_from) -> None:
         """S holds x = score - m (log2) between steps; negm = -m."""
         qw = warp % 4
         rg = warp // 4
@@ -1184,22 +1144,12 @@ class ErgoAttnTcKernel:
         for jp in cutlass.range_constexpr(RH // 2):
             n0 = 2 * RH * rg + 4 * jp
             p_off.append(t * 16 + (n0 // 16) * 2048 + (n0 % 16))
-        cyc = cute.make_rmem_tensor(cute.make_layout((8,)), Int64)
-        for e in cutlass.range_constexpr(8):
-            cyc[e] = Int64(0)
-        ck = self.tick()
         for i in range(count):
             b = i % 2
             mbarrier_wait_address(smem + B_SFULL + 8 * b, (i // 2) & 1)
             tc_fence_after()
-            ck = self.lap(cyc, 0, ck)
-            if i == 0:
-                self.stamp(stamps, 1, warp * 32 + lane == Int32(0))
-            self.ev(smem, i, 0, Int32(warp * 32 + lane == 0))
             v = self.ld_rows(lane_t + T_S + b * NCOL + 2 * RH * rg)
             tmem_wait_ld()
-            self.ev(smem, i, 1, Int32(warp * 32 + lane == 0))
-            ck = self.lap(cyc, 1, ck)
             tc_fence_before()
             cute.arch.sync_warp()
             if lane == Int32(0):
@@ -1217,7 +1167,6 @@ class ErgoAttnTcKernel:
             worst = Float32(NEG_INF)
             for jp in cutlass.range_constexpr(RH // 2):
                 worst = max3(worst, s[2 * jp], s[2 * jp + 1])
-            ck = self.lap(cyc, 2, ck)
             need = Int32(worst > Float32(RESCALE))
             if i == 0:
                 need = Int32(1)
@@ -1228,18 +1177,14 @@ class ErgoAttnTcKernel:
                 )
             bar_sync(1 + rg, 128)
             votes = load_shared_u32x4_unpacked(vote_at + (i % 2) * (GROUPS * 16))
-            self.ev(smem, i, 2, Int32(warp * 32 + lane == 0))
-            ck = self.lap(cyc, 3, ck)
             if (votes[0] | votes[1] | votes[2] | votes[3]) != Uint32(0):
                 self.rescale(smem, lane_t, rg, qw, lane, i, negm, lsum, s)
-            ck = self.lap(cyc, 4, ck)
             # P^T for this tile, once PV(i - 2) freed the buffer.
             pb = i % PBUF
             if i >= PBUF:
                 mbarrier_wait_address(
                     smem + B_PEMPTY + 8 * pb, ((i - PBUF) // PBUF) & 1
                 )
-            ck = self.lap(cyc, 5, ck)
             pbase = smem + S_P + pb * P_BYTES
             for jp in cutlass.range_constexpr(RH // 2):
                 j = 2 * jp
@@ -1254,48 +1199,33 @@ class ErgoAttnTcKernel:
                 lsum[j] = l0
                 lsum[j + 1] = l1
                 store_shared_u32(pbase + p_off[jp], word)
-            self.ev(smem, i, 3, Int32(warp * 32 + lane == 0))
-            ck = self.lap(cyc, 6, ck)
+            # Zero unused FP8 V rows beyond seq_len on the final tile so PV MMA
+            # cannot propagate 0 * NaN from uninitialized tail slots.
+            if (t_begin + i + 1) * TILE > new_from + QT:  # noqa: SIM102
+                if key >= new_from + QT:
+                    v_row = (
+                        smem
+                        + S_RING
+                        + (i % STAGES) * STAGE_BYTES
+                        + TILE * 128
+                        + t * 128
+                        + rg * 32
+                    )
+                    for k in cutlass.range_constexpr(8):
+                        store_shared_u32(v_row + 4 * k, Uint32(0))
             fence_proxy_async_shared()
             tc_fence_before()
             cute.arch.sync_warp()
             if lane == Int32(0):
                 mbarrier_arrive_address(smem + B_PFULL + 8 * pb)
-            ck = self.lap(cyc, 7, ck)
-        if const_expr(self.debug):
-            base = Int64(load_shared_u32_address(smem + S_EV)) | (
-                Int64(load_shared_u32_address(smem + S_EV + 4)) << 32
-            )
-            for e in cutlass.range_constexpr(8):
-                _ordered(
-                    "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t"
-                    "@p st.global.u64 [$0], $1;\n\t}",
-                    "l,l,r",
-                    (
-                        base + Int64(16 * 8 * 8 + (warp * 8 + e) * 8),
-                        cyc[e],
-                        Int32(lane == 0),
-                    ),
-                    None,
-                    None,
-                )
-
         # l per row over the 128 tokens (transposed through the free ring),
         # then O / l (F16) and lse into stage_a.
         mbarrier_wait_address(smem + B_ODONE, 0)
         tc_fence_after()
-        self.stamp(stamps, 12, warp * 32 + lane == Int32(0))
-        cy2 = cute.make_rmem_tensor(cute.make_layout((8,)), Int64)
-        for e in cutlass.range_constexpr(8):
-            cy2[e] = Int64(0)
-        ck = self.tick()
         lt = smem + S_RING + 32768 + rg * (RH * 128 * 4)
         for j in cutlass.range_constexpr(RH):
             store_shared_f32_address(lt + (j * 128 + t) * 4, lsum[j], Int32(1))
-        self.stamp(stamps, 8, warp * 32 + lane == Int32(0))
         bar_sync(1 + rg, 128)
-        self.stamp(stamps, 2, warp * 32 + lane == Int32(0))
-        ck = self.lap(cy2, 0, ck)
         # Row sums: 4 threads a row (32 tokens each, 8 LDS.128), two shuffle
         # levels; 1 / l and log2 l once per row (S_LSUM, S_RMAX). Shuffles
         # and LDS share the MIO pipe, so fewer shuffles is the point.
@@ -1320,20 +1250,14 @@ class ErgoAttnTcKernel:
         store_shared_f32_address(
             smem + S_RMAX + 4 * (4 * RH * rg + jr), lg2_approx_ftz(x), ok
         )
-        self.stamp(stamps, 3, warp * 32 + lane == Int32(0))
-        ck = self.lap(cy2, 1, ck)
         bar_sync(1 + rg, 128)
         invs = []
         for k in cutlass.range_constexpr(RH // 2):
             invs.extend(
                 load_shared_f32x2_address(smem + S_LSUM + 4 * (RH * rg + 2 * k))
             )
-        self.stamp(stamps, 14, warp * 32 + lane == Int32(0))
-        ck = self.lap(cy2, 2, ck)
         o = self.ld_rows(lane_t + T_O + 2 * RH * rg)
         tmem_wait_ld()
-        self.stamp(stamps, 15, warp * 32 + lane == Int32(0))
-        ck = self.lap(cy2, 3, ck)
         stage_a = smem + S_RING
         have = Float32(count)
         for j in cutlass.range_constexpr(RH):
@@ -1345,7 +1269,6 @@ class ErgoAttnTcKernel:
             val = positive_or_zero(have, val)
             slot = stage_a + ((r % 8) * QT + r // 8) * SLOT_BYTES
             store_shared_f16(slot + 2 * t, val)
-        ck = self.lap(cy2, 4, ck)
         if t == Int32(0):
             for j in cutlass.range_constexpr(RH):
                 r = RH * rg + j
@@ -1353,24 +1276,6 @@ class ErgoAttnTcKernel:
                 lg2l = load_shared_f32_address(smem + S_RMAX + 4 * (4 * RH * rg + j))
                 store_shared_f32_address(
                     slot + LSE, sub_ftz_f32(lg2l, negm[j]), Int32(1)
-                )
-        ck = self.lap(cy2, 5, ck)
-        if const_expr(self.debug):
-            base = Int64(load_shared_u32_address(smem + S_EV)) | (
-                Int64(load_shared_u32_address(smem + S_EV + 4)) << 32
-            )
-            for e in cutlass.range_constexpr(8):
-                _ordered(
-                    "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t"
-                    "@p st.global.u64 [$0], $1;\n\t}",
-                    "l,l,r",
-                    (
-                        base + Int64(16 * 8 * 8 + 16 * 8 * 8 + (warp * 8 + e) * 8),
-                        cy2[e],
-                        Int32(lane == 0),
-                    ),
-                    None,
-                    None,
                 )
 
     @cute.jit
@@ -1457,61 +1362,17 @@ class ErgoAttnTcKernel:
             dst_lse, add_ftz_f32(mx, lg2_approx_ftz(sw)), Int32(write_lse)
         )
 
-    def ev(self, smem, i, k: int, pred) -> None:
-        """Per-tile event k of tile i (debug): global address kept in smem S_EV."""
-        if const_expr(self.debug):
-            base = Int64(load_shared_u32_address(smem + S_EV)) | (
-                Int64(load_shared_u32_address(smem + S_EV + 4)) << 32
-            )
-            t = global_timer_ns()
-            _ordered(
-                "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t"
-                "@p st.global.u64 [$0], $1;\n\t}",
-                "l,l,r",
-                (
-                    base + Int64(((i % 16) * 8 + k) * 8),
-                    Int64(t),
-                    Int32(pred & (i < 16)),
-                ),
-                None,
-                None,
-            )
-
-    def tick(self):
-        return clock64() if const_expr(self.debug) else Int64(0)
-
-    def lap(self, cyc, k: int, ck):
-        """Debug: add the cycles since `ck` to phase k."""
-        if const_expr(self.debug):
-            now = clock64()
-            cyc[k] = cyc[k] + (now - ck)
-            return now
-        return ck
-
-    def stamp(self, stamps, k: int, pred) -> None:
-        if const_expr(self.debug):
-            t = global_timer_ns()
-            _ordered(
-                "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t"
-                "@p st.global.u64 [$0], $1;\n\t}",
-                "l,l,r",
-                (stamps + 8 * k, Int64(t), Int32(pred)),
-                None,
-                None,
-            )
-
 
 @cache
 def compile_ergo_attn(
     ncl: int,
     page: int,
     early_trigger: bool = False,
-    debug: bool = False,
     trigger_end: bool = False,
 ):
     address = Int64(0)
     return cute.compile(
-        ErgoAttnTcKernel(ncl, page, early_trigger, debug, trigger_end),
+        ErgoAttnTcKernel(ncl, page, early_trigger, trigger_end),
         address,
         address,
         Int32(1),
@@ -1528,7 +1389,7 @@ def compile_ergo_attn(
 
 
 def workspace_bytes(ncl: int) -> int:
-    return 64 + HEADS * ncl * QT * SLOT_BYTES + CLUSTER * ncl * 128  # + debug stamps
+    return 64 + HEADS * ncl * QT * SLOT_BYTES
 
 
 def ergo_attn(
@@ -1543,13 +1404,12 @@ def ergo_attn(
     v_scale: float,
     ncl: int,
     early_trigger: bool = False,
-    debug: bool = False,
     trigger_end: bool = False,
 ) -> torch.Tensor:
     assert kv_cache.shape[1] == 1 and kv_cache.shape[3] == 2 * D
     page = kv_cache.shape[2]
     assert kv_cache.stride(0) == page * 2 * D, "pages must be dense (HKV = 1)"
-    kernel = compile_ergo_attn(ncl, page, early_trigger, debug, trigger_end)
+    kernel = compile_ergo_attn(ncl, page, early_trigger, trigger_end)
     kernel(
         q.data_ptr(),
         kv_cache.data_ptr(),
@@ -1593,7 +1453,7 @@ def unsupported(kv_cache: torch.Tensor, query_rows: int) -> str | None:
 
 
 def prepare(ncl: int, page: int) -> None:
-    compile_ergo_attn(ncl, page, False, False, False)
+    compile_ergo_attn(ncl, page, False, False)
 
 
 def ergo_global_attn(
@@ -1620,6 +1480,5 @@ def ergo_global_attn(
         v_scale,
         ncl,
         early_trigger=False,
-        debug=False,
         trigger_end=False,
     )
