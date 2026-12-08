@@ -194,6 +194,28 @@ def test_internal_checkpoint_split(
     )
 
 
+@pytest.mark.parametrize(
+    ("num_prefill_checkpoint_blocks", "expected"),
+    [(0, 3072), (1, 4096)],
+)
+def test_checkpoint_capability_controls_final_chunk_split(
+    monkeypatch: pytest.MonkeyPatch,
+    num_prefill_checkpoint_blocks: int,
+    expected: int,
+) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "MAMBA_BLOCK_SIZE", 1024)
+    (request,) = create_requests(1, num_tokens=16384, block_size=ATTN_BLOCK_SIZE)
+    request.num_computed_tokens = 12288
+    assert (
+        _split(
+            request,
+            4096,
+            num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
+        )
+        == expected
+    )
+
+
 def test_partial_checkpoint_resume_stops_at_mamba_block_boundary() -> None:
     prompt_len = 3602
     resume_at = 1984
