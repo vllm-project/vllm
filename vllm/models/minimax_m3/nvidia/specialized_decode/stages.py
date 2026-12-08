@@ -10,18 +10,21 @@ time by implementing its interface (see `AGENTS.md`).
 Shapes are per TP rank. `rows` is the step's token count,
 `c * (K + 1)` for `c` requests and `K` DSpark draft tokens (padded rows
 included), at most `MAX_ROWS`. For MiniMax-M3.1-Flash at TP4 (TP8 in
-brackets; `kernels.geometry.RankGeometry` reads these from the modules):
+brackets, TP2 in braces; `kernels.geometry.RankGeometry` reads these from the
+modules):
 
 ======================  =====================================================
 `hidden`              6144
-`q_heads`             16 [8] (64 / TP), `head_dim` 128, `q_size` 2048 [1024]
-`kv_heads`            1 (4 / TP) [1: each KV head on two ranks], `kv_size` 128
-`index_heads`         1 (= `kv_heads`), `index_dim` 128
+`q_heads`             16 [8] {32} (64 / TP), `head_dim` 128, `q_size` 2048
+                      [1024] {4096}
+`kv_heads`            1 (4 / TP) [1: each KV head on two ranks] {2},
+                      `kv_size` 128 {256}
+`index_heads`         1 [1] {2} (= `kv_heads`), `index_dim` 128
 `topk_blocks`         16 blocks of 128 tokens (= KV block size)
 `max_k_tiles`         8192 (the indexer's unified score buffer)
 `experts`             128 routed, top 4; expert intermediate 768 [384]
-                      (3072 / TP)
-`dense_intermediate`  3072 [1536] (12288 / TP), layers 0-2
+                      {1536} (3072 / TP)
+`dense_intermediate`  3072 [1536] {6144} (12288 / TP), layers 0-2
 ======================  =====================================================
 
 Every stage runs inside a FULL CUDA graph capture: it may not synchronize with

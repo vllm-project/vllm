@@ -25,9 +25,9 @@ misses, and every TP rank raises with that list:
   dependency), compiled just in time for the live device during warm-up,
   before memory profiling and CUDA graph capture. No nvcc is needed.
 - Runner: Model Runner V2, async scheduling.
-- Parallelism: TP 4 or 8 (`SUPPORTED_TP_SIZES`) over the whole world; no
+- Parallelism: TP 2, 4 or 8 (`SUPPORTED_TP_SIZES`) over the whole world; no
   pipeline, data (DP attention), expert or context parallelism, no
-  micro-batching. TP8 spans two 4-GPU trays of one NVLink domain; see "TP8".
+  micro-batching. TP8 spans two 4-GPU trays; see "TP8 and TP2".
 - Speculative decoding: none, or DSpark with at most 7 draft tokens and
   without adaptive verification.
 - Precision: fp8 (E4M3) KV cache (`--kv-cache-dtype fp8`) and fp8 (E4M3)
@@ -251,18 +251,19 @@ vllm serve MiniMaxAI/MiniMax-M3.1-Flash -tp 4 --block-size 128 \
 The log shows `MiniMax-M3.1 specialized decode on, for FULL-graph decode
 steps of up to 64 rows`.
 
-## TP8
+## TP8 and TP2
 
-Per rank at TP8 (`kernels.geometry.RankGeometry`, read from the modules): 8
-query heads per KV head (each KV and index head on two ranks), o_proj input
-width 1024, 768 residual columns in the folded router, MoE intermediate 384.
-The attention per rank does not shrink (one KV head, one index head); the
-weights halve.
+Per rank against TP4 (`kernels.geometry.RankGeometry`): TP8 has 8 query heads
+per KV head (each KV and index head on two ranks), o_proj input 1024, 768
+folded-router residual columns, MoE intermediate 384; TP2 has two KV and two
+index heads of 16 query heads, o_proj input 4096, 3072 residual columns, MoE
+intermediate 1536. TP2's two ranks share a tray (CUDA IPC, unicast pushes).
 
-A kernel stage runs at TP8 once its registry entry (`kernels/__init__.py`,
-`tps`) lists 8; until then it runs stock, which is correct at any TP size. The
-wide variants stay TP4-only. The kernel front holds 8 rows at TP8 (one boundary
-row per head cluster: 12 clusters, so bucket 8 only).
+A kernel stage runs at a TP size once its registry entry (`kernels/__init__.py`,
+`tps`) lists it; until then it runs stock, which is correct at any TP size. The
+wide variants stay TP4-only. Where the front runs stock, the MoE returns its
+partial to the stock boundary. The MoE engine reads vLLM's full-width experts:
+with locality domains set `VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS=0`.
 
 The peer transport spans the trays over torch symmetric memory (fabric
 handles: the container needs the IMEX channel). The exchanges push unicast
@@ -273,14 +274,15 @@ front polls the 8 ranks' partials four at a time (the TP4 build keeps its
 serial poll). The peer logits (`peer_logits.py`) agree over the TP group at
 warm-up and keep the NCCL gather on every rank if their setup fails anywhere.
 
-| stage | TP8 |
-| --- | --- |
-| front | kernel, 1..8 rows (bucket 8; 9..64 rows stock), unicast push |
-| index_score, page_topk, sparse_decode | kernel, 1..64 rows (per rank the same KV and index head as at TP4; the sparse decode's 8-head build) |
-| o_proj + allreduce_norm (pair) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 1024: router CTAs with 32 KB of folded W'' and 32 KB of W' each; post at world 8) |
-| moe | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 384: FC2 K is one full and one half 256-K tile; 24 shared CTAs) |
-| wide front / o_proj | stock (TP4 only) |
+| stage | TP8 | TP2 |
+| --- | --- | --- |
+| front | kernel, 1..8 rows (12 head clusters: bucket 8 only; 9..64 rows stock), unicast push | stock |
+| index_score, page_topk, sparse_decode | kernel, 1..64 rows (per rank the same KV and index head as at TP4; the sparse decode's 8-head build) | stock |
+| o_proj + allreduce_norm (pair) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 1024: router CTAs with 32 KB of folded W'' and 32 KB of W' each; post at world 8) | stock |
+| moe | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 384: FC2 K is one full and one half 256-K tile; 24 shared CTAs) | stock |
+| wide front / o_proj | stock (TP4 only) | stock |
 
+Serving at TP2: the TP4 command with `-tp 2` and `FULL_DECODE_ONLY` graphs.
 Serving at TP8 on two trays (one `vllm serve` per tray):
 
 ```bash
@@ -297,4 +299,4 @@ Serving at TP8 on two trays (one `vllm serve` per tray):
   sparse decode's plan cache must be audited for host reads first.
 - A low-batch target LM head / fused rejection sampler.
 - The fused post + MoE engine above 8 rows (the c = 2..8 steps at K = 7).
-- TP 16 (`unsupported()` accepts TP 4 and 8).
+- TP 16 (`unsupported()` accepts TP 2, 4 and 8).

@@ -37,8 +37,8 @@ from dataclasses import dataclass
 # --------------------------------------------------------------------------------------
 # per-rank layer geometry (by TP size)
 # --------------------------------------------------------------------------------------
-# Query heads per KV head the attention kernels are built for: TP4 16, TP8 8 (64 query
-# and 4 KV heads; at TP8 each KV and index head is replicated on two ranks).
+# Query heads per KV head the attention kernels are built for: TP2 and TP4 16, TP8 8
+# (64 query and 4 KV heads; at TP8 each KV and index head is replicated on two ranks).
 HEADS_PER_KV = (16, 8)
 # Exchange buckets of the kernel front (rows of its bucket-8 and bucket-16 builds).
 FRONT_BUCKETS = (8, 16)
@@ -49,21 +49,24 @@ class RankGeometry:
     """The per-rank shapes of a covered sparse MoE layer, read from its
     modules (`from_modules`): every TP-dependent size the kernel stages use.
 
-    ==================  ====  ====  ==========================================
-    field               TP4   TP8
-    ==================  ====  ====  ==========================================
-    num_heads           16    8     query heads (64 / TP)
-    num_kv_heads        1     1     KV heads (TP8: each on two ranks)
-    num_idx_heads       1     1     index query heads (= KV heads)
-    moe_inter           768   384   routed and shared expert intermediate
-    heads_per_kv        16    8     query heads per KV head
-    qkv_heads           20    12    fused QKV rows / 128 = the front's head
-                                    clusters (q + k + v + index q + index k)
-    ko                  2048  1024  o_proj input width
-    hk                  1536  768   residual columns of the folded router
-    front_max_rows      16    8     the kernel front's largest bucket (one
-                                    boundary row per head cluster)
-    ==================  ====  ====  ==========================================
+    ==================  ====  ====  ====  ====================================
+    field               TP2   TP4   TP8
+    ==================  ====  ====  ====  ====================================
+    num_heads           32    16    8     query heads (64 / TP)
+    num_kv_heads        2     1     1     KV heads (TP8: each on two ranks)
+    num_idx_heads       2     1     1     index query heads (= KV heads)
+    moe_inter           1536  768   384   routed and shared expert
+                                          intermediate
+    heads_per_kv        16    16    8     query heads per KV head
+    qkv_heads           39    20    12    fused QKV rows / 128 = the front's
+                                          head clusters (q + k + v + index q
+                                          + index k)
+    ko                  4096  2048  1024  o_proj input width
+    hk                  3072  1536  768   residual columns of the folded
+                                          router
+    front_max_rows      16    16    8     the kernel front's largest bucket
+                                          (one boundary row per head cluster)
+    ==================  ====  ====  ====  ====================================
     """
 
     tp: int

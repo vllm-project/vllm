@@ -113,7 +113,7 @@ def tp8():
 
 
 def test_supported_tp_sizes():
-    assert SUPPORTED_TP_SIZES == (4, 8)
+    assert SUPPORTED_TP_SIZES == (2, 4, 8)
 
 
 @pytest.mark.parametrize(
