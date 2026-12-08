@@ -1833,8 +1833,13 @@ def test_ergo_residual_coefficients_keep_addresses_after_reload():
     instead of rebinding them to freshly allocated tensors.
     """
     from vllm.models.ergo.nvidia.norm import ErgoResidual
+    from vllm.utils.torch_utils import set_default_torch_dtype
 
-    residual = ErgoResidual(4)
+    # Models are built under their dtype; the coefficients must stay FP32.
+    with set_default_torch_dtype(torch.bfloat16):
+        residual = ErgoResidual(4)
+    assert residual.branch_coefficient.dtype == torch.float32
+    assert residual.residual_coefficient.dtype == torch.float32
     residual.scale.data.fill_(0.0)
     residual.process_weights_after_loading()
     branch_ptr = residual.branch_coefficient.data_ptr()

@@ -23,10 +23,14 @@ class ErgoResidual(nn.Module):
         super().__init__()
         self.scale = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
         self.register_buffer(
-            "branch_coefficient", torch.empty(hidden_size), persistent=False
+            "branch_coefficient",
+            torch.empty(hidden_size, dtype=torch.float32),
+            persistent=False,
         )
         self.register_buffer(
-            "residual_coefficient", torch.empty(hidden_size), persistent=False
+            "residual_coefficient",
+            torch.empty(hidden_size, dtype=torch.float32),
+            persistent=False,
         )
 
     def process_weights_after_loading(self) -> None:
