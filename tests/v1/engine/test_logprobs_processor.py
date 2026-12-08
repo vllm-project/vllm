@@ -177,9 +177,11 @@ def test_arrays_output(num_logprobs, width, alias):
     assert first.sampled.shape == (0,) and first.token_ids.shape == (0, num_logprobs)
     merged = output(first)
     steps = _engine_steps(5, width, 6)
+    exposed = []
     for step in steps:
         update_sample_logprobs(processor, *step[:3])
         merged.add(output(processor.output_logprobs(len(step.logprobs))), True)
+        exposed.append(merged.outputs[0].logprobs.logprobs)
 
     slots = num_logprobs + 1
     token_ids = np.concatenate([s.logprob_token_ids[:, :slots] for s in steps])
@@ -202,6 +204,9 @@ def test_arrays_output(num_logprobs, width, alias):
         np.testing.assert_array_equal(arrays.logprobs, logprobs[:, 1:])
         assert arrays.token_ids.dtype == np.int32
         assert arrays.logprobs.dtype == np.float32
+    # Merging writes past the exposed rows, so earlier views stay intact.
+    for view in exposed:
+        np.testing.assert_array_equal(view, logprobs[: len(view), 1:])
 
 
 @pytest.mark.parametrize("logprobs_format", ["objects", "arrays"])
