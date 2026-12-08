@@ -5,6 +5,7 @@ import importlib
 import inspect
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.util import find_spec
 
 import torch
@@ -17,6 +18,7 @@ from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
@@ -38,6 +40,7 @@ if current_platform.is_rocm():
         _ON_GFX942,
         _ON_GFX950,
         _ON_GFX1151,
+        _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
     )
@@ -45,6 +48,7 @@ else:
     _ON_GFX942 = False
     _ON_GFX950 = False
     _ON_GFX1151 = False
+    _ON_GFX1250 = False
     _ON_RDNA = False
 
     def get_cdna_version() -> int:
@@ -899,18 +903,24 @@ def rocm_fp8_paged_mqa_logits(
         aiter_paged_mqa_logits_module = paged_mqa_logits_module()
 
     if aiter_paged_mqa_logits_module is not None:
-        if _USE_FUSED_PAGED_MQA_LOGITS:
+        # gfx1250 needs a preshuffled indexer K cache when block_size > 1;
+        # C4A (DeepSeek-V4) is row-major, so it never takes this path.
+        if _USE_FUSED_PAGED_MQA_LOGITS or (
+            _ON_GFX1250 and not _indexer_k_is_c4a_block_flat(compress_ratio)
+        ):
             batch_size, next_n, heads, _ = q_fp8.shape
             out_logits = _decode_logits_workspace(batch_size * next_n, max_model_len)
             preshuffle = indexer_k_cache_is_shuffled(block_size) and not _ON_RDNA
-            if next_n > 1 and dcp_world_size > 1:
+            # gfx1250 stays on Gluon: aiter.paged_mqa_logits is not validated
+            # there.
+            if _ON_GFX1250 or (next_n > 1 and dcp_world_size > 1):
                 # Both kernels bound MTP row j by the last per-row length, and
                 # top-k reads each row's own length. DCP localizes those per
                 # rank, so two rows can share one length and top-k reads one
                 # column past the bound. Gluon writes -inf there; FlyDSL
                 # leaves it stale, so keep Gluon until AITER fills it.
                 logger.info_once(
-                    "Using AITER Gluon paged-MQA logits from %s for MTP with DCP.",
+                    "Using AITER Gluon paged-MQA logits from %s.",
                     aiter_paged_mqa_logits_module.__name__,
                 )
                 aiter_paged_mqa_logits_module.deepgemm_fp8_paged_mqa_logits(
@@ -1386,6 +1396,76 @@ def _max_decode_logits_rows(num_batched_tokens: int) -> int:
     speculative_config = getattr(vllm_config, "speculative_config", None)
     num_spec = getattr(speculative_config, "num_speculative_tokens", 0) or 0
     return min(num_batched_tokens, max_num_seqs * (1 + num_spec))
+
+
+class Gfx942FlyDslDecodeTopKKernel(
+    VllmJitKernel["Gfx942FlyDslDecodeTopKKernel.CompileKey"]
+):
+    """Warm the FlyDSL decode top-k that MI300X/MI325X run for DSA decode.
+
+    Full decode graphs build it during capture. Any other decode step picks it
+    from the batch's context length, so without warmup the first one at 16K+
+    context builds it mid-step. AITER builds one module for few rows and one
+    for many, so one row and the most decode rows cover every batch.
+    """
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        topk_tokens: int
+        width: int
+        num_rows: int
+
+    def get_warmup_keys(  # type: ignore[override]
+        self,
+        *,
+        topk_tokens: int,
+        compress_ratio: int,
+        width: int,
+        max_rows: int,
+    ) -> list[CompileKey]:
+        from vllm._aiter_ops import (
+            _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS,
+            rocm_aiter_ops,
+        )
+
+        if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
+            return []
+        max_rows = min(max_rows, _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS)
+        return [
+            self.CompileKey(topk_tokens, width, num_rows)
+            for num_rows in sorted({1, max_rows})
+            if rocm_aiter_ops.is_indexer_top_k_supported(
+                is_prefill=False,
+                compress_ratio=compress_ratio,
+                num_rows=num_rows,
+                max_valid_seq_len=width,
+                topk_tokens=topk_tokens,
+            )
+        ]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        num_rows, width = compile_key.num_rows, compile_key.width
+        # Profiling reserved the decode logits buffer at this bound already.
+        logits = _decode_logits_workspace(num_rows, width).normal_()
+        seq_lens = torch.full(
+            (num_rows,), width, dtype=torch.int32, device=logits.device
+        )
+        indices = torch.empty(
+            (num_rows, compile_key.topk_tokens),
+            dtype=torch.int32,
+            device=logits.device,
+        )
+        # FlyDSL compiles on first launch; AITER has no compile-only entry for it.
+        rocm_aiter_ops.indexer_top_k_decode(
+            logits, 1, seq_lens, indices, compile_key.topk_tokens
+        )
+        torch.accelerator.synchronize()
+        self._compiled_cache[compile_key] = True
+
+
+_GFX942_FLYDSL_DECODE_TOP_K_KERNEL = Gfx942FlyDslDecodeTopKKernel()
 
 
 def _gathers_shardq_topk(k_cache_prefix: str) -> bool:

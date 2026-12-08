@@ -283,7 +283,7 @@ def build_hybrid(
 
         frag_C.fill(0)
         if const_expr(stages == 1):
-            for block, carried in range(  # type: ignore[call-overload]
+            for block, carried in range(  # ty: ignore[no-matching-overload, not-iterable]
                 0, nblocks, 1, init=[frag_C.load()]
             ):
                 frag_C.store(carried[0])
@@ -297,7 +297,7 @@ def build_hybrid(
             write_tile(load_tile(fx.Int32(0)), 0)
             synchronize()
             if const_expr((nblocks - 1) // 2 > 0):
-                for pair, carried in range(  # type: ignore[call-overload]
+                for pair, carried in range(  # ty: ignore[no-matching-overload, not-iterable]
                     0, (nblocks - 1) // 2, 1, init=[frag_C.load()]
                 ):
                     frag_C.store(carried[0])

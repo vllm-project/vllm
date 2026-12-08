@@ -132,7 +132,7 @@ def build_register(
                 nc, _ = cB[0, j, 0].unpack()
                 refs.append(tensor_load(gRef, (pn * bn + fx.Int32(nc),), fx.Int32))
         frag_C.fill(0)
-        for gbase, carried in range(  # type: ignore[call-overload]
+        for gbase, carried in range(  # ty: ignore[no-matching-overload, not-iterable]
             0, groups, k_unroll, init=[frag_C.load()]
         ):
             frag_C.store(carried[0])
