@@ -202,31 +202,35 @@ else:
 
 
 if current_platform.is_rocm():
+    # Stochastic rounding calls an LLVM intrinsic instead of inline asm, so LLVM
+    # inserts the waits it needs after a tl.dot. Kernels that call
+    # convert_rs_fp16x2 must be launched with **CONVERT_RS_LAUNCH_KWARGS.
+    CONVERT_RS_LAUNCH_KWARGS: dict[str, Any] = {
+        "extern_libs": {
+            "vllm_cvt_sr": os.path.join(os.path.dirname(__file__), "cvt_sr_f16_f32.ll")
+        }
+    }
 
-    @triton.jit
-    def convert_rs_fp16x2(
-        x: tl.tensor, rand: tl.tensor, AFTER_DOT: tl.constexpr = False
-    ) -> tl.tensor:
-        # gfx950 only. Rounds with rand[31:19]; cvt.rs.f16x2 uses [12:0] and [28:16].
-        # LLVM inserts no MFMA hazard wait states before inline asm. Pass
-        # AFTER_DOT=True when x comes from tl.dot: it first waits 20 states, the
-        # gfx950 maximum for a VALU read of an MFMA result.
-        y = tl.inline_asm_elementwise(
-            asm=("s_nop 15\ns_nop 3\n" if AFTER_DOT else "")
-            + "v_cvt_sr_f16_f32 $0, $1, $2",
-            constraints="=v,v,v",
-            args=(x, rand),
-            dtype=tl.float16,
+    @tl.core.extern
+    def _cvt_sr_f16_f32(x, rand, _semantic=None):
+        return tl.core.extern_elementwise(
+            "vllm_cvt_sr",
+            "",
+            [x, rand],
+            {(tl.float32, tl.uint32): ("vllm_cvt_sr_f16_f32", tl.float16)},
             is_pure=True,
-            pack=1,
+            _semantic=_semantic,
         )
-        return y
-else:
 
     @triton.jit
-    def convert_rs_fp16x2(
-        x: tl.tensor, rand: tl.tensor, AFTER_DOT: tl.constexpr = False
-    ) -> tl.tensor:
+    def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
+        # gfx950 only. Rounds with rand[31:19]; cvt.rs.f16x2 uses [12:0] and [28:16].
+        return _cvt_sr_f16_f32(x, rand)
+else:
+    CONVERT_RS_LAUNCH_KWARGS = {}
+
+    @triton.jit
+    def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
         y = tl.inline_asm_elementwise(
             asm="{\ncvt.rs.f16x2.f32 $0, $2, $1, $3;\n}",
             constraints="=r,r,r,r,r",
@@ -715,6 +719,7 @@ def selective_state_update(
             num_warps=num_warps,
             USE_RS_ROUNDING=enable_stochastic_rounding,
             PHILOX_ROUNDS=cache_philox_rounds,
+            **CONVERT_RS_LAUNCH_KWARGS,
         )
 
 

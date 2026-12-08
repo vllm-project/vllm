@@ -4,7 +4,11 @@
 
 import torch
 
-from vllm.model_executor.layers.mamba.ops.mamba_ssm import convert_rs_fp16x2, softplus
+from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
+    CONVERT_RS_LAUNCH_KWARGS,
+    convert_rs_fp16x2,
+    softplus,
+)
 from vllm.model_executor.layers.mamba.ops.replayssm_config import get_replayssm_config
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -452,7 +456,7 @@ def _replayssm_output_only_kernel(
                     state_ptrs.dtype.element_ty == tl.float16,
                     "stochastic rounding requires an fp16 SSM state cache",
                 )
-                state_store = convert_rs_fp16x2(state_new, rand, AFTER_DOT=True)
+                state_store = convert_rs_fp16x2(state_new, rand)
             else:
                 state_store = state_new.to(st_f.dtype)
             tl.store(state_ptrs, state_store, mask=state_mask)
@@ -713,6 +717,7 @@ def selective_state_update_replayssm_output_only(
             cache_philox_rounds,
             num_warps=num_warps,
             num_stages=num_stages,
+            **CONVERT_RS_LAUNCH_KWARGS,
         )
 
     if not has_heads:
