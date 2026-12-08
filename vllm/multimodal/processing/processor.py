@@ -50,6 +50,7 @@ from .video_kwargs import KNOWN_PER_VIDEO_KWARGS, VideoKwargScope
 
 if TYPE_CHECKING:
     from ..cache import BaseMultiModalProcessorCache
+    from ..cache.base import MultiModalProcessorCacheInItem
 else:
     BaseMultiModalProcessorCache = object
 
@@ -1684,47 +1685,43 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for item_hash in hashes
         }
 
+        mm_items: list[tuple[bool, str, str, int, MultiModalProcessorCacheInItem]] = []
+        for modality, hashes in mm_hashes.items():
+            missing_items = zip(
+                mm_missing_kwargs.get(modality, []),
+                mm_missing_prompt_updates.get(modality, []),
+            )
+            for item_idx, item_hash in enumerate(hashes):
+                if is_cached := mm_is_cached[modality][item_idx]:
+                    item = cached_items[item_hash]
+                else:
+                    item = next(missing_items)
+                mm_items.append((not is_cached, item_hash, modality, item_idx, item))
+
+        # Hits go first so that no insert evicts an unread hit. Both sides then
+        # order by key (see `BaseMultiModalReceiverCache.get_and_update_features`).
+        mm_items.sort(key=lambda mm_item: mm_item[:2])
+
         # Need to touch all mm hashes before update to avoid hash in updated
         # list evict during update
-        for hashes in mm_hashes.values():
-            for item_hash in hashes:
-                cache.touch_sender_cache_item(item_hash)
+        for _, item_hash, *_ in mm_items:
+            cache.touch_sender_cache_item(item_hash)
 
-        mm_missing_next_idx = defaultdict[str, int](lambda: 0)
+        merged_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {
+            m: [None] * len(h) for m, h in mm_hashes.items() if h
+        }
+        merged_prompt_updates: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {
+            m: [()] * len(h) for m, h in mm_hashes.items() if h
+        }
+        for _, item_hash, modality, item_idx, item in mm_items:
+            kwargs, updates = cache.get_and_update_item(item, item_hash)
+            merged_kwargs[modality][item_idx] = kwargs
+            merged_prompt_updates[modality][item_idx] = [
+                self._recompute_cached_prompt_update(update, item_idx)
+                for update in updates
+            ]
 
-        merged_kwargs = defaultdict[str, list[MultiModalKwargsItem | None]](list)
-        merged_prompt_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](
-            list
-        )
-        for modality, hashes in mm_hashes.items():
-            missing_kwargs = mm_missing_kwargs.get(modality, [])
-            missing_prompt_updates = mm_missing_prompt_updates.get(modality, [])
-
-            for item_idx, item_hash in enumerate(hashes):
-                item = cached_items.get(item_hash)
-                if not mm_is_cached[modality][item_idx]:
-                    missing_next_idx = mm_missing_next_idx[modality]
-                    missing_kwargs_item = missing_kwargs[missing_next_idx]
-                    missing_updates_item = missing_prompt_updates[missing_next_idx]
-
-                    mm_missing_next_idx[modality] += 1
-
-                    item = missing_kwargs_item, missing_updates_item
-
-                kwargs, updates = cache.get_and_update_item(item, item_hash)
-
-                merged_kwargs[modality].append(kwargs)
-                merged_prompt_updates[modality].append(
-                    [
-                        self._recompute_cached_prompt_update(update, item_idx)
-                        for update in updates
-                    ]
-                )
-
-        mm_kwargs = MultiModalKwargsItems(merged_kwargs)
-        mm_prompt_updates = dict(merged_prompt_updates)
-
-        return mm_kwargs, mm_prompt_updates
+        return MultiModalKwargsItems(merged_kwargs), merged_prompt_updates
 
     def _apply_hf_processor(
         self,

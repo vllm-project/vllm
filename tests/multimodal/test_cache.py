@@ -13,9 +13,10 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm import PoolingParams
+from vllm import PoolingParams, SamplingParams
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.multimodal.cache import (
     BaseMultiModalReceiverCache,
     LruKeyReplicatedReceiverCache,
@@ -56,6 +57,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
@@ -518,6 +520,100 @@ def test_mm_cache_miss_batches_all_drifted_hashes():
     assert exc_info.value.mm_hashes == ["B", "D", "E"]
     # The non-drifted items were still ingested into P1 before the raise.
     assert "A" in p1._cache and "C" in p1._cache
+
+
+def test_sender_and_receiver_caches_stay_mirrored():
+    """P1 must hold every item P0 omits, in any prompt order and when a request
+    is larger than the cache.
+
+    P0 sees items grouped by modality and P1 in prompt order. The UUIDs a to d
+    set a key order that matches neither.
+    """
+    image = "<|vision_start|><|image_pad|><|vision_end|>"
+    video = "<|vision_start|><|video_pad|><|vision_end|>"
+    rng = np.random.RandomState(0)
+    img_a, img_b, img_d = (
+        Image.fromarray(rng.randint(0, 255, (56, 56, 3), dtype=np.uint8))
+        for _ in range(3)
+    )
+    clip_c = rng.randint(0, 255, (2, 56, 56, 3), dtype=np.uint8)
+    config = EngineArgs(
+        model="hf-internal-testing/tiny-random-Qwen2VLForConditionalGeneration",
+        max_model_len=2048,
+        # Each item below is 18840 bytes, so the cache holds three.
+        mm_processor_cache_gb=3.5 * 18840 / GiB_bytes,
+    ).create_engine_config()
+    input_processor = InputProcessor(config)
+    renderer = input_processor.renderer
+    sender = renderer.mm_processor_cache
+    receiver = engine_receiver_cache_from_config(config)
+    assert sender is not None and receiver is not None
+
+    def send(placeholders: str, mm_data, mm_uuids) -> list[str]:
+        (prompt,) = renderer.render_cmpl(
+            [
+                {
+                    "prompt": placeholders,
+                    "multi_modal_data": mm_data,
+                    "multi_modal_uuids": mm_uuids,
+                }
+            ]
+        )
+        request = input_processor.process_inputs(
+            "0", prompt, SamplingParams(), ("generate",)
+        )
+        assert request.mm_features is not None
+        receiver.get_and_update_features(request.mm_features)
+        assert all(feature.data is not None for feature in request.mm_features)
+        return [feature.identifier for feature in request.mm_features]
+
+    try:
+        # Prompt order b, c, a. P0 item order c, b, a.
+        b, c, a = send(
+            image + video + image,
+            {"video": [clip_c], "image": [img_b, img_a]},
+            {"video": ["c"], "image": ["b", "a"]},
+        )
+        # Evicts the item of the first request that was updated first.
+        (d,) = send(image, {"image": [img_d]}, {"image": ["d"]})
+        media = {
+            a: (image, {"image": [img_a]}, {"image": ["a"]}),
+            b: (image, {"image": [img_b]}, {"image": ["b"]}),
+            c: (video, {"video": [clip_c]}, {"video": ["c"]}),
+            d: (image, {"image": [img_d]}, {"image": ["d"]}),
+        }
+        cached = [key for key, hit in zip(media, sender.is_cached(list(media))) if hit]
+        assert len(cached) == 3
+        for key in cached:
+            send(*media[key])
+        # Hits b, c and d and miss a do not fit together. Inserting a first
+        # would evict a hit before it is read.
+        send(
+            image * 3 + video,
+            {"image": [img_a, img_b, img_d], "video": [clip_c]},
+            {"image": ["a", "b", "d"], "video": ["c"]},
+        )
+    finally:
+        renderer.shutdown()
+
+
+def test_receiver_cache_takes_duplicate_payload_from_any_copy():
+    """A duplicate's payload can come on a later copy in the prompt, as with
+    `<|image_2|>` before `<|image_1|>`."""
+    p1 = LruKeyReplicatedReceiverCache(_StubModelConfig(mm_processor_cache_gb=1))
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+    features = [
+        MultiModalFeatureSpec(
+            data=data,
+            modality="image",
+            identifier="A",
+            mm_position=PlaceholderRange(offset=offset, length=1),
+            mm_hash="A",
+        )
+        for offset, data in ((0, None), (1, item))
+    ]
+    p1.get_and_update_features(features)
+    assert [feature.data for feature in features] == [item, item]
 
 
 def test_shm_receiver_handles_prefix_covered_items():
