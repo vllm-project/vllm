@@ -14,7 +14,7 @@ backend that drops the clamp.
 import math
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
@@ -49,6 +50,10 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
 )
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
+from vllm.model_executor.layers.quantization.online.fp8 import _Fp8OnlineMoEBase
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
 )
@@ -67,7 +72,10 @@ from vllm.models.nemotron_shortcut.nvidia.moe.flashinfer import (
     NemotronShortcutCuteDslNvFp4Experts,
     NemotronShortcutFlashInferExperts,
 )
-from vllm.models.nemotron_shortcut.nvidia.moe.kernels import routed_experts
+from vllm.models.nemotron_shortcut.nvidia.moe.kernels import (
+    clamped_relu2_weight,
+    routed_experts,
+)
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -529,6 +537,121 @@ class NemotronShortcutModelOptMxfp8MoEMethod(FusedMoEMethodBase):
     apply = NemotronShortcutMoEMethod.apply
 
 
+class NemotronShortcutFp8TritonExperts(TritonExperts):
+    """Online FP8 experts (W8A8) on vLLM's Triton FP8 fused MoE.
+
+    The clamp, the ReLU² and the routing weight run between the two GEMMs,
+    rounded to the activation dtype.
+    """
+
+    # The step's routing weights, read by `activation` between the GEMMs.
+    _routing: torch.Tensor | None = None
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return activation == MoEActivation.RELU2_NO_MUL
+
+    def activation(
+        self,
+        activation: MoEActivation,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        **kwargs,
+    ) -> None:
+        assert self._routing is not None
+        # Rows are assignments (token * top_k + route), as the routing weights.
+        clamped_relu2_weight(
+            input,
+            self._routing.float().reshape(-1),
+            output,
+            activation_clamp(self.moe_config),  # type: ignore[attr-defined]
+        )
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ):
+        assert not apply_router_weight_on_input
+        # The routing weight goes on the ReLU² output (see `activation`), so
+        # the second GEMM gets unit weights.
+        self._routing = topk_weights
+        try:
+            return super().apply(  # type: ignore[misc]
+                output,
+                hidden_states,
+                w1,
+                w2,
+                torch.ones_like(topk_weights),
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                apply_router_weight_on_input,
+            )
+        finally:
+            self._routing = None
+
+
+def online_fp8_moe_method(
+    prefix: str, quant_config: OnlineQuantizationConfig, moe: FusedMoEConfig
+) -> FusedMoEMethodBase:
+    """The online FP8 method of a layer (`--quantization fp8_per_tensor`,
+    fp8_per_block or fp8_per_channel), running the clamp-aware experts."""
+    resolved = quant_config.resolve_quant_method_cls(RoutedExperts, prefix)
+    if resolved is None:  # the layer is not a target
+        return NemotronShortcutMoEMethod(moe)
+    source, quant_key, pattern, spec, method_cls = resolved
+    if not issubclass(method_cls, _Fp8OnlineMoEBase):
+        raise NotImplementedError(
+            "Nemotron Shortcut online-quantized experts require FP8 "
+            f"(fp8_per_tensor, fp8_per_block or fp8_per_channel); got {quant_key}"
+        )
+    if moe.moe_backend not in ("auto", "triton"):
+        raise NotImplementedError(
+            "Nemotron Shortcut online FP8 experts require moe_backend=triton"
+        )
+    if moe.in_dtype != torch.bfloat16:
+        raise NotImplementedError(
+            "Nemotron Shortcut online FP8 experts require BF16 activations"
+        )
+    parallel = moe.moe_parallel_config
+    if parallel.use_ep or parallel.dp_size > 1:
+        # The all-gather dispatch breaks dynamic per-tensor FP8 scales.
+        raise NotImplementedError(
+            "Nemotron Shortcut online FP8 experts do not support data or "
+            "expert parallelism"
+        )
+    kwargs: dict[str, Any] = {}
+    if method_cls.accepts_activation_override:
+        kwargs["activation_quant_key"] = spec.activation
+    method = method_cls(moe=replace(moe, moe_backend="triton"), **kwargs)
+    method.experts_cls = NemotronShortcutFp8TritonExperts
+    quant_config.quantized_layers[prefix] = (source.value, quant_key, pattern)
+    logger.info_once(
+        "Nemotron Shortcut online FP8 experts (%s): Triton W8A8 experts", quant_key
+    )
+    return method
+
+
 class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
     """ModelOpt NVFP4 experts on FlashInfer's CuTe-DSL fused MoE.
 
@@ -669,17 +792,33 @@ class NemotronShortcutRoutedExperts(RoutedExperts):
         quant_config: QuantizationConfig | None,
         moe_config: FusedMoEConfig,
     ) -> FusedMoEMethodBase:
+        # Experts that the checkpoint leaves unquantized take the online
+        # quantization composed with it (--quantization-config), if any.
+        composed = (
+            None if quant_config is None else quant_config.online_quantization_config
+        )
         if isinstance(quant_config, ModelOptMixedPrecisionConfig):
-            quant_config = _resolve_mixed_precision(quant_config, prefix)
+            quant_config = _resolve_mixed_precision(quant_config, prefix) or composed
         elif isinstance(
             quant_config, (ModelOptMxFp8Config, ModelOptNvFp4Config)
         ) and quant_config.is_layer_excluded(prefix):
-            quant_config = None
+            quant_config = composed
         nvfp4 = isinstance(quant_config, ModelOptNvFp4Config)
         mxfp8 = isinstance(quant_config, ModelOptMxFp8Config)
-        if quant_config is not None and not (nvfp4 or mxfp8):
+        online = isinstance(quant_config, OnlineQuantizationConfig)
+        if (
+            (nvfp4 or mxfp8)
+            and composed is not None
+            and composed.args.targets is not None
+            and composed.resolve_quant_method_cls(RoutedExperts, prefix) is not None
+        ):
             raise NotImplementedError(
-                "Nemotron Shortcut quantized experts require ModelOpt MXFP8 or NVFP4"
+                "Nemotron Shortcut does not re-quantize serialized experts online"
+            )
+        if quant_config is not None and not (nvfp4 or mxfp8 or online):
+            raise NotImplementedError(
+                "Nemotron Shortcut quantized experts require ModelOpt MXFP8 or NVFP4, "
+                "or online FP8 quantization"
             )
         if (nvfp4 or mxfp8) and not (
             current_platform.is_cuda() and current_platform.has_device_capability(100)
@@ -700,6 +839,8 @@ class NemotronShortcutRoutedExperts(RoutedExperts):
                 "allgather_reducescatter backend, and no PCP, SP or EPLB: "
                 "every EP rank sees every token"
             )
+        if online:
+            return online_fp8_moe_method(prefix, quant_config, moe_config)
         if nvfp4:
             return NemotronShortcutModelOptNvFp4MoEMethod(
                 cast(ModelOptNvFp4Config, quant_config), moe_config

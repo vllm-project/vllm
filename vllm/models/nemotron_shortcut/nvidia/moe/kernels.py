@@ -124,6 +124,51 @@ def _expert_mm(
 
 
 @triton.jit
+def _clamped_relu2_weight(
+    inp,
+    routing,
+    out,
+    WIDTH: tl.constexpr,
+    CLAMP: tl.constexpr,
+    B: tl.constexpr,
+):
+    row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    cols = tile * B + tl.arange(0, B)
+    mask = cols < WIDTH
+    value = tl.load(inp + row * WIDTH + cols, mask, other=0).to(tl.float32)
+    if CLAMP is not None:
+        value = (
+            (CLAMP * tldevice.tanh(value / CLAMP))
+            .to(inp.dtype.element_ty)
+            .to(tl.float32)
+        )
+    value = tl.maximum(value, 0)
+    value = (value * value).to(inp.dtype.element_ty).to(tl.float32)
+    value *= tl.load(routing + row)
+    tl.store(out + row * WIDTH + cols, value.to(out.dtype.element_ty), mask)
+
+
+def clamped_relu2_weight(
+    inp: torch.Tensor,
+    routing: torch.Tensor,
+    out: torch.Tensor,
+    clamp: float | None,
+) -> None:
+    """`out[r] = routing[r] * relu(clamp * tanh(inp[r] / clamp))**2`, rounded to
+    the activation dtype after the clamp, the square and the weight, as
+    `_expert_mm` does after the up projection. No clamp skips the tanh.
+    `routing` is FP32, one per row."""
+    rows, width = inp.shape
+    if rows == 0:
+        return
+    assert routing.dtype == torch.float32 and routing.numel() == rows
+    assert inp.is_contiguous() and out.is_contiguous() and routing.is_contiguous()
+    _clamped_relu2_weight[(rows, triton.cdiv(width, 1024))](
+        inp, routing, out, width, clamp, 1024, enable_fp_fusion=False
+    )
+
+
+@triton.jit
 def _expert_sum(
     parts,
     ids,

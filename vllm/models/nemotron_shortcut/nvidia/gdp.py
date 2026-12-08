@@ -33,6 +33,9 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_update,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.model_loader.reload.layerwise import (
+    initialize_online_processing,
+)
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
@@ -278,7 +281,16 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             quant_config=quant_config,
             prefix=f"{prefix}.in_proj",
         )
+        if getattr(self.in_proj, "quantizes_on_load", False):
+            # The head-wise loaders would replace the ones that quantize on load.
+            raise NotImplementedError(
+                "Nemotron Shortcut does not support online quantization with "
+                "VLLM_RELOAD_MODE=direct"
+            )
         install_gdp_in_proj_loaders(self.in_proj, in_proj_blocks, tp_size, tp_rank)
+        if self.in_proj.quant_method.uses_meta_device:
+            # Online quantization loads through the loaders it wraps.
+            initialize_online_processing(self.in_proj)
         self.conv1d = nn.Conv1d(
             self.conv_dim,
             self.conv_dim,

@@ -9,18 +9,28 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.config import get_current_vllm_config
+from vllm.config import (
+    ModelConfig,
+    VllmConfig,
+    get_current_vllm_config,
+    set_current_vllm_config,
+)
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.quantization.online.base import (
+    OnlineQuantizationConfig,
+)
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_prefill,
     missing_gdp_kernels,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
-from .utils import build, make_config
+from .utils import build, make_config, save_checkpoint_config
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
@@ -45,6 +55,40 @@ def _mixer(heads: int) -> NemotronShortcutGDPMixer:
         gdp_key_head_dim=KEY,
     )
     return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
+
+
+def test_online_fp8_in_proj_loads_through_the_head_wise_loader(tmp_path):
+    """Online quantization keeps `in_proj` on the meta device until its wrapped
+    loader has the checkpoint weight: the head-wise loader must stay wrapped."""
+    config = make_config(
+        gdp_num_heads=4, gdp_num_groups=4, gdp_head_dim=VALUE, gdp_key_head_dim=KEY
+    )
+    save_checkpoint_config(tmp_path, config, image_token_id=127)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path), trust_remote_code=True, dtype="bfloat16"
+        )
+    )
+    quant = OnlineQuantizationConfig(QuantizationConfigArgs(linear="fp8_per_tensor"))
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(current_platform.device_type),
+    ):
+        mixer = NemotronShortcutGDPMixer(config, quant_config=quant, prefix="gdp")
+    in_proj = mixer.in_proj
+    assert in_proj.weight.is_meta
+    # Signed powers of two survive FP8 exactly.
+    torch.manual_seed(0)
+    shape = in_proj.weight.shape
+    loaded = torch.randint(0, 2, shape) * 2.0 - 1
+    loaded *= 2.0 ** -torch.randint(0, 4, shape)
+    in_proj.weight.weight_loader(in_proj.weight, loaded)
+    assert in_proj.weight.dtype == torch.float8_e4m3fn
+    # One-hot inputs read the quantized weight back, column by column.
+    device = in_proj.weight.device
+    x = torch.eye(shape[1], dtype=torch.bfloat16, device=device)
+    torch.testing.assert_close(in_proj(x)[0].float(), loaded.t().to(device))
 
 
 def _normalize(x: torch.Tensor) -> torch.Tensor:
