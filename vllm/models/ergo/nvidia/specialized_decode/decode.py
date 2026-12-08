@@ -58,7 +58,9 @@ from vllm.utils.torch_utils import aux_stream
 
 from ..moe import ErgoMLP, ErgoMoE
 from . import MAX_TOKENS, DecodeConfig
+from . import global_attention as ga
 from . import qkv_front as qf
+from . import swa_attention as swa
 from .boundary import BoundBoundary, FusedBoundary, H
 from .routing import EXPERTS, TOP_K, ErgoRouting, compiled_router
 
@@ -86,6 +88,22 @@ def layer_metadata(layer: nn.Module, context):
     if not isinstance(md, dict):
         return None
     return md.get(layer.attention.attn.layer_name)
+
+
+def _decode_tables(md) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if md is None:
+        return None
+    decode = getattr(md, "decode", None)
+    if decode is not None:
+        bt = getattr(decode, "block_tables", None)
+        sl = getattr(decode, "seq_lens", None)
+        if bt is not None and sl is not None:
+            return bt, sl
+    bt = getattr(md, "block_table", None)
+    sl = getattr(md, "seq_lens", None)
+    if bt is not None and sl is not None:
+        return bt, sl
+    return None
 
 
 def one_request(md, q: int, b: int) -> bool:
@@ -202,6 +220,12 @@ class SpecializedDecode:
         self.attention_input = buffer("attention_input", H, torch.bfloat16)
         self.ffn_input = buffer("ffn_input", H, torch.bfloat16)
         self.query = buffer("query", layers[0].attention.q_size, torch.bfloat16)
+        self.attn_out = buffer("attn_out", layers[0].attention.q_size, torch.bfloat16)
+        self.global_ncl = ga.default_ncl(current_platform.num_compute_units())
+        self.max_model_len: int | None = None
+        self.global_ws = torch.zeros(
+            ga.workspace_bytes(self.global_ncl), dtype=torch.uint8, device=self.device
+        )
         qf.prepare(rows=(self.q,))
         shared = layers[-1].feed_forward.shared_up_proj.weight.shape[0]
         self.shared_up = buffer("shared_up", shared, torch.bfloat16)
@@ -258,8 +282,26 @@ class SpecializedDecode:
             self.q,
         )
 
-    def prepare_kv(self) -> None:
-        pass
+    def prepare_kv(self, max_model_len: int | None = None) -> None:
+        self.max_model_len = max_model_len
+        global_len_ok = (
+            max_model_len is None
+            or max_model_len <= ga.max_supported_seq_len(self.global_ncl)
+        )
+        for layer in self.layers:
+            attn = layer.attention.attn
+            kv_cache = attn.kv_cache
+            if isinstance(kv_cache, list):
+                kv_cache = kv_cache[0] if kv_cache else None
+            if not isinstance(kv_cache, torch.Tensor) or kv_cache.numel() == 0:
+                continue
+            window = attn.sliding_window
+            if window is not None:
+                if swa.unsupported(kv_cache, window, self.q) is None:
+                    swa.prepare(window, kv_cache.shape[2], self.q)
+            else:
+                if global_len_ok and ga.unsupported(kv_cache, self.q) is None:
+                    ga.prepare(self.global_ncl, kv_cache.shape[2])
 
     def plan(self, positions: torch.Tensor) -> bool:
         """Whether this step runs the specialized decode: inside a CUDA graph
@@ -324,8 +366,58 @@ class SpecializedDecode:
             attention.eps,
             inverse_scales(attn) if qf.kv_kind(kv_cache) == "fp8" else (1.0, 1.0),
         )
-        # The front inserted K/V: the stock attention reads the cache only.
-        layer.wo.run(attn(q, None, None), self.partial[:b])
+        # The front inserted K/V: run specialized SWA/Global decode attention
+        # when eligible, falling back to stock attention otherwise.
+        context = get_forward_context()
+        md_map = context.attn_metadata
+        if isinstance(md_map, list):
+            md_map = md_map[0] if md_map else None
+        md = md_map.get(attn.layer_name) if isinstance(md_map, dict) else None
+        tables = _decode_tables(md)
+        attn_out = None
+        if (
+            tables is not None
+            and tables[0].dtype == torch.int32
+            and tables[1].dtype == torch.int32
+            and tables[0].is_contiguous()
+            and tables[1].is_contiguous()
+        ):
+            bt, seq_lens = tables
+            window = attn.sliding_window
+            if window is not None:
+                if swa.unsupported(kv_cache, window, b) is None:
+                    b_pad = swa.padded_tokens(b)
+                    attn_out = swa.ergo_swa(
+                        self.query[:b_pad],
+                        kv_cache,
+                        bt,
+                        seq_lens,
+                        self.attn_out[:b_pad],
+                        float(attn.impl.scale),
+                        window,
+                        b,
+                    )
+            else:
+                global_len_ok = (
+                    self.max_model_len is None
+                    or self.max_model_len <= ga.max_supported_seq_len(self.global_ncl)
+                )
+                if global_len_ok and ga.unsupported(kv_cache, b) is None:
+                    attn_out = ga.ergo_global_attn(
+                        q,
+                        kv_cache,
+                        bt[0],
+                        seq_lens,
+                        self.attn_out[:b],
+                        self.global_ws,
+                        float(attn.impl.scale),
+                        attn._k_scale_float,
+                        attn._v_scale_float,
+                        ncl=self.global_ncl,
+                    )
+        if attn_out is None:
+            attn_out = attn(q, None, None)
+        layer.wo.run(attn_out, self.partial[:b])
 
     def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> tuple:
         """This rank's FFN: (the dense partial to publish, None) or, for MoE,
