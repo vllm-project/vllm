@@ -45,7 +45,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from utils import GuideLLM, KVCacheCalibration, VLLMServer
+from utils import METRICS, GuideLLM, KVCacheCalibration, VLLMServer, compare
 
 FS_SCRATCH = "bench-scratch"
 
@@ -85,18 +85,6 @@ BENCH_PROMPT_TOKENS = 4096
 
 # Phase tag -> guidellm output_tokens per turn.
 PHASES = {"prefill": 1, "mixed": 256}
-
-METRICS = [
-    "request_throughput",
-    "request_latency_mean",
-    "request_latency_p99",
-    "output_token_throughput",
-    "total_token_throughput",
-    "ttft_mean",
-    "ttft_p50",
-    "ttft_p95",
-    "ttft_p99",
-]
 
 
 def gib(n: float) -> int:
@@ -539,65 +527,6 @@ class BenchmarkSession:
         self._write_table()
 
 
-def compare(session_a: Path, session_b: Path) -> None:
-    def load(d: Path) -> dict:
-        data = json.loads((d / "results.json").read_text())
-        results = data["results"] if isinstance(data, dict) else data
-        return {r.get("name") or Scenario(**r["spec"]).name: r for r in results}
-
-    def counters(run: dict) -> dict:
-        return {
-            (counter["name"], tuple(sorted(counter["labels"].items()))): counter[
-                "delta"
-            ]
-            for counter in run.get("vllm_metrics", {}).get("counters", [])
-        }
-
-    def format_counter(value: float | None) -> str:
-        if value is None:
-            return "n/a"
-        for scale, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
-            if abs(value) >= scale:
-                return f"{value / scale:.2f}{suffix}"
-        return f"{value:.2f}"
-
-    a, b = load(session_a), load(session_b)
-    names = sorted(a.keys() & b.keys())
-    run_width = max(map(len, names), default=3)
-    run_width = max(run_width, len("run"))
-    print(f"A = {session_a.name}")
-    print(f"B = {session_b.name}")
-    print(
-        f"{'run':<{run_width}}  {'source':<8}  "
-        f"{'A':>14}  {'B':>14}  {'change':>9}  metric"
-    )
-    for name in names:
-        for metric in METRICS:
-            va, vb = a[name].get(metric), b[name].get(metric)
-            if va is not None and vb is not None:
-                baseline = float(va)
-                change = "n/a"
-                if baseline != 0:
-                    delta = (float(vb) - baseline) / baseline * 100
-                    change = f"{delta:+.2f}%"
-                print(
-                    f"{name:<{run_width}}  {'GuideLLM':<8}  "
-                    f"{baseline:>14.2f}  {float(vb):>14.2f}  {change:>9}  {metric}"
-                )
-        counters_a, counters_b = counters(a[name]), counters(b[name])
-        for key in sorted(counters_a.keys() | counters_b.keys()):
-            metric, labels = key
-            if labels:
-                label_text = ",".join(f"{k}={json.dumps(v)}" for k, v in labels)
-                metric = f"{metric}{{{label_text}}}"
-            va = format_counter(counters_a.get(key))
-            vb = format_counter(counters_b.get(key))
-            print(
-                f"{name:<{run_width}}  {'vLLM':<8}  "
-                f"{va:>14}  {vb:>14}  {'':>9}  {metric}"
-            )
-
-
 def preflight(port: int) -> None:
     if shutil.which("guidellm") is None:
         raise RuntimeError("guidellm not found on PATH (pip install guidellm)")
@@ -731,6 +660,11 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser = subparsers.add_parser("compare", help="compare two session dirs")
     compare_parser.add_argument("session_a", type=Path, metavar="MAIN_DIR")
     compare_parser.add_argument("session_b", type=Path, metavar="PR_DIR")
+    compare_parser.add_argument(
+        "--with-vllm-metrics",
+        action="store_true",
+        help="Include all vLLM counter deltas in the comparison",
+    )
     return parser
 
 
@@ -745,7 +679,11 @@ def _main() -> None:
         return
 
     if args.command == "compare":
-        compare(args.session_a, args.session_b)
+        compare(
+            args.session_a,
+            args.session_b,
+            with_vllm_metrics=args.with_vllm_metrics,
+        )
         return
 
     if args.command == "calibrate":

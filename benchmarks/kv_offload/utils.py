@@ -29,6 +29,19 @@ VLLM_PORT_RELEASE_TIMEOUT_S = 15.0
 GUIDELLM_TIMEOUT_BUFFER_S = 240
 
 
+METRICS = [
+    "request_throughput",
+    "request_latency_mean",
+    "request_latency_p99",
+    "output_token_throughput",
+    "total_token_throughput",
+    "ttft_mean",
+    "ttft_p50",
+    "ttft_p95",
+    "ttft_p99",
+]
+
+
 class _SignalHandlers:
     def __init__(self, handler) -> None:
         self.handler = handler
@@ -610,3 +623,71 @@ class GuideLLM(BenchDriver):
         benchmark.pop("requests", None)
         json_path.write_text(json.dumps(report, indent=2))
         return {k: v for k, v in result.items() if v is not None}
+
+
+def compare(
+    session_a: Path,
+    session_b: Path,
+    *,
+    with_vllm_metrics: bool = False,
+) -> None:
+    def load(d: Path) -> dict:
+        data = json.loads((d / "results.json").read_text())
+        results = data["results"]
+        return {r["name"]: r for r in results}
+
+    def counters(run: dict) -> dict:
+        return {
+            (counter["name"], tuple(sorted(counter["labels"].items()))): counter[
+                "delta"
+            ]
+            for counter in run.get("vllm_metrics", {}).get("counters", [])
+        }
+
+    def format_counter(value: float | None) -> str:
+        if value is None:
+            return "None"
+        for scale, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+            if abs(value) >= scale:
+                return f"{value / scale:.2f}{suffix}"
+        return f"{value:.2f}"
+
+    a, b = load(session_a), load(session_b)
+    names = sorted(a.keys() & b.keys())
+    run_width = max(map(len, names), default=3)
+    run_width = max(run_width, len("run"))
+    print(f"A = {session_a.name}")
+    print(f"B = {session_b.name}")
+    print(
+        f"{'run':<{run_width}}  {'source':<8}  "
+        f"{'A':>14}  {'B':>14}  {'change':>9}  metric"
+    )
+    for name in names:
+        for metric in METRICS:
+            va, vb = a[name].get(metric), b[name].get(metric)
+            baseline = float(va) if va is not None else None
+            candidate = float(vb) if vb is not None else None
+            change = "n/a"
+            if baseline and candidate is not None:
+                delta = (candidate - baseline) / baseline * 100
+                change = f"{delta:+.2f}%"
+            display_a = "None" if baseline is None else f"{baseline:.2f}"
+            display_b = "None" if candidate is None else f"{candidate:.2f}"
+            print(
+                f"{name:<{run_width}}  {'GuideLLM':<8}  "
+                f"{display_a:>14}  {display_b:>14}  {change:>9}  {metric}"
+            )
+        if not with_vllm_metrics:
+            continue
+        counters_a, counters_b = counters(a[name]), counters(b[name])
+        for key in sorted(counters_a.keys() | counters_b.keys()):
+            metric, labels = key
+            if labels:
+                label_text = ",".join(f"{k}={json.dumps(v)}" for k, v in labels)
+                metric = f"{metric}{{{label_text}}}"
+            va = format_counter(counters_a.get(key))
+            vb = format_counter(counters_b.get(key))
+            print(
+                f"{name:<{run_width}}  {'vLLM':<8}  "
+                f"{va:>14}  {vb:>14}  {'':>9}  {metric}"
+            )
