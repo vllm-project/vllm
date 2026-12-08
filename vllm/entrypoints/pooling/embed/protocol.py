@@ -22,8 +22,9 @@ from pydantic import (
     model_validator,
 )
 
-from vllm import PoolingParams
+from vllm import PoolingParams, envs
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.exceptions import VLLMValidationError
 from vllm.outputs import PoolingRequestOutput
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.utils import random_uuid
@@ -75,6 +76,27 @@ def _is_batched_chat_messages(value: Any) -> bool:
     )
 
 
+def _validate_list_length(data: Any, *field_names: str, item_type: type = object):
+    if not isinstance(data, dict):
+        return data
+    max_prompts = envs.VLLM_MAX_COMPLETION_PROMPTS
+    for field_name in field_names:
+        value = data.get(field_name)
+        if (
+            isinstance(value, list)
+            and len(value) > max_prompts
+            and isinstance(value[0], item_type)
+        ):
+            raise VLLMValidationError(
+                f"{field_name} list length {len(value)} exceeds the "
+                f"maximum allowed count of {max_prompts}. To increase "
+                "this limit, set the VLLM_MAX_COMPLETION_PROMPTS "
+                "environment variable.",
+                parameter=field_name,
+            )
+    return data
+
+
 class EmbeddingChatRequest(
     PoolingBasicRequestMixin,
     ChatRequestMixin,
@@ -106,6 +128,12 @@ class EmbeddingBatchChatRequest(
     messages: Sequence[
         Annotated[list[ChatCompletionMessageParam], Field(min_length=1)]
     ] = Field(..., min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_messages_length(cls, data):
+        # Single conversations also reach this model via `EmbeddingRequest`.
+        return _validate_list_length(data, "messages", item_type=list)
 
     def to_pooling_params(self):
         return PoolingParams(
@@ -163,6 +191,11 @@ class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
         normalized = dict(data)
         normalized["messages"] = input_data
         return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_input_length(cls, data):
+        return _validate_list_length(data, "input", item_type=list)
 
 
 _CHAT_ONLY_FIELDS = frozenset(EmbeddingChatRequest.model_fields).difference(
@@ -289,6 +322,11 @@ class CohereEmbedRequest(MultimodalRequestMixin):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_inputs_length(cls, data):
+        return _validate_list_length(data, "texts", "images", "inputs")
 
     @model_validator(mode="after")
     def validate_input_fields(self):
