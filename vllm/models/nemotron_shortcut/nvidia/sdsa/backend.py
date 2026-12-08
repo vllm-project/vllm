@@ -291,6 +291,15 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # if any core is NVFP4, the token core, the one NVFP4 takes.
         core_dtypes = sdsa_core_cache_dtypes(config)
         self.prefill_dtype = "nvfp4" if "nvfp4" in core_dtypes else core_dtypes[0]
+        # The union core's mask rows, in one buffer that each step's plan holds:
+        # every layer on the plan, an MTP head's too, writes its rows there.
+        group = union_group(self.heads)
+        max_model_len = config.model_config.max_model_len
+        columns = union_columns(group, self.sdsa_config.top_k, max_model_len)
+        max_tokens = config.scheduler_config.max_num_batched_tokens
+        self.mask = torch.zeros(
+            max_tokens, columns // 32, dtype=torch.int32, device=device
+        )
         # Decode context parallelism (sdsa/dcp.py): see SdsaPagesMetadataBuilder.
         if self.dcp_world > 1:
             if self.sdsa_config.fused("decode") is not False:
@@ -323,9 +332,6 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             kv_cache_dtype=self.prefill_dtype,
         )
         if small_step_core == "union":
-            group = union_group(self.heads)
-            max_model_len = config.model_config.max_model_len
-            columns = union_columns(group, self.sdsa_config.top_k, max_model_len)
             GROUP_UNION_MASKS_KERNEL.register_warmup(
                 group=group,
                 top_k=self.sdsa_config.top_k,
@@ -396,6 +402,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 block_table=common.block_table_tensor[requests],
                 table_rows=requests,
                 sample_offsets=self.sample_offsets,
+                mask=self.mask,
                 heads=self.heads,
                 config=self.sdsa_config,
                 kv_cache_dtype=self.prefill_dtype,
@@ -515,6 +522,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                     self.device,
                 )
                 assert gather is not None
+                first_token = int(query_start[requests.start]) - num_decode_tokens
                 plan = SdsaPrefillPlan(
                     first_row=0,
                     query_lens=tuple(query_lens[requests].tolist()),
@@ -522,11 +530,11 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                     seq_lens=common.seq_lens[requests],
                     block_table=gather.table,
                     sample_offsets=self.sample_offsets,
+                    mask=self.mask[first_token:],
                     heads=self.heads,
                     config=self.sdsa_config,
                     kv_cache_dtype=self.prefill_dtype,
                 )
-                first_token = int(query_start[requests.start]) - num_decode_tokens
                 dcp_rounds.append(
                     DcpRound(plan, gather, first_token, first_row, requests)
                 )
