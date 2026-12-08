@@ -793,6 +793,7 @@ def _warmup_kernels(
             )
 
         worker_sample_tokens(grammar_output)
+        torch.accelerator.synchronize()
 
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
@@ -836,6 +837,7 @@ def _warmup_kernels(
 
             worker_execute_model(decode_output)
             worker_sample_tokens(None)
+            torch.accelerator.synchronize()
 
             for i, use_spec in zip(indices, spec_flags):
                 req_computed[i] += decode_query_len if use_spec else 1
