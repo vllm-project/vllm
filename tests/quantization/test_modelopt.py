@@ -1137,6 +1137,88 @@ def test_modelopt_int8_pb_wo_checkpoint(tmp_path, vllm_runner, quant_algo, dtype
     torch.testing.assert_close(logprobs[0], logprobs[1], rtol=0, atol=0.02)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_quant_method_supported("modelopt"),
+    reason="The W8A16 FP8 kernels (Humming, FP8 Marlin) need an NVIDIA GPU",
+)
+@pytest.mark.parametrize("backend", [None, "marlin"], ids=["default", "marlin"])
+def test_modelopt_w8a16_fp8_checkpoint(tmp_path, vllm_runner, backend):
+    """W8A16_FP8 layers, run by the default kernel and by FP8 Marlin, match the
+    checkpoint holding their dequantized weights."""
+    from safetensors.torch import save_file
+
+    from vllm import SamplingParams
+    from vllm.utils.import_utils import has_humming
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        config, weights = _tiny_checkpoint(moe=False)
+        prompt = torch.randint(config.vocab_size, (48,)).tolist()
+    # Unequal magnitudes inside the fused qkv_proj and gate_up_proj, so a scale
+    # applied to the wrong shard moves the logprobs.
+    spread = {"k_proj": 4.0, "v_proj": 0.25, "gate_proj": 4.0, "up_proj": 0.25}
+    reference = dict(weights)
+    for key in [key for key in weights if key.endswith("_proj.weight")]:
+        name = key.removesuffix(".weight")
+        value = weights[key].float() * spread.get(name.rsplit(".", 1)[-1], 1.0)
+        scale = value.abs().max() / torch.finfo(torch.float8_e4m3fn).max
+        weights[key] = (value / scale).to(torch.float8_e4m3fn)
+        weights[f"{name}.weight_scale"] = scale
+        reference[key] = (weights[key].float() * scale).to(torch.bfloat16)
+
+    def kernel_names(model):
+        return {
+            type(module.quant_method.kernel).__name__
+            for module in model.modules()
+            if isinstance(getattr(module, "quant_method", None), ModelOptLinearMethod)
+        }
+
+    kernel_config: dict[str, Any] = {"enable_jit_warmup": False}
+    if backend is not None:
+        kernel_config["linear_backend_per_quant"] = {"w8a16_fp8": backend}
+    params = SamplingParams(max_tokens=1, prompt_logprobs=0)
+    logprobs = []
+    for name, state_dict in (("w8a16_fp8", weights), ("reference", reference)):
+        model_path = tmp_path / name
+        config.__dict__.pop("quantization_config", None)
+        if state_dict is weights:
+            config.quantization_config = {
+                "quant_method": "modelopt",
+                "quant_algo": "W8A16_FP8",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": ["lm_head"],
+            }
+        config.save_pretrained(model_path)
+        save_file(state_dict, model_path / "model.safetensors", {"format": "pt"})
+        with vllm_runner(
+            str(model_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            enable_flashinfer_autotune=False,
+            max_model_len=64,
+            max_num_seqs=1,
+            kv_cache_memory_bytes=16 << 20,
+            kernel_config=kernel_config,
+        ) as llm:
+            if state_dict is weights:
+                (kernels,) = llm.llm.apply_model(kernel_names)
+                humming = backend is None and has_humming()
+                expected = "Humming" if humming else "Marlin"
+                assert kernels == {f"{expected}FP8ScaledMMLinearKernel"}
+            output = llm.llm.generate([{"prompt_token_ids": prompt}], params)[0]
+        assert output.prompt_logprobs is not None
+        logprobs.append(
+            torch.tensor(
+                [
+                    position[token].logprob
+                    for position, token in zip(output.prompt_logprobs[1:], prompt[1:])
+                ]
+            )
+        )
+    torch.testing.assert_close(logprobs[0], logprobs[1], rtol=0, atol=0.02)
+
+
 def test_modelopt_nested_mixed_checkpoint(tmp_path, monkeypatch, vllm_runner):
     """Native and flattened ModelOpt metadata load the same FP8/BF16 weights."""
     from transformers import LlamaConfig, LlamaForCausalLM
