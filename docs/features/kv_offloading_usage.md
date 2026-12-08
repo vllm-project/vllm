@@ -663,6 +663,18 @@ selects disk slots and is checked against `disk_capacity_bytes`. Omitting
 `num_cpu_blocks` preserves automatic per-worker sizing. This option applies
 to `SimpleCPUOffloadConnector`, separately from `OffloadingConnector` above.
 
+## Canonical KV with `SimpleCPUOffloadConnector`
+
+Set `"canonical_kv": true` in `kv_connector_extra_config` to declare that
+`SimpleCPUOffloadConnector` only restores canonical KV blocks
+(`only_restores_canonical_kv`). Attention backends may then keep fast paths
+that assume no foreign bytes reach the KV cache. The CPU pool is a per-process
+mirror of the engine's own KV cache, and blocks are copied whole in both
+directions. The claim covers only the default `cpu` backend; with
+`kv_offload_backend="disk"` the key has no effect. Inside a `MultiConnector`,
+every child must make the claim for the engine to qualify. The default is
+`false`.
+
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 
 For chunked-local attention, CPU cache reuse requires the GPU-local prefix to

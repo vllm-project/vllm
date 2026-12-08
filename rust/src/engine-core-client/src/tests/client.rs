@@ -23,7 +23,7 @@ use zeromq::util::PeerIdentity;
 use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, ZmqMessage};
 
 use crate::metrics::SchedulerStatsRecorder;
-use crate::mock_engine::{MockEngineConfig, default_ready_response};
+use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
 use crate::protocol::handshake::{
     EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
     ReadyMessage,
@@ -2277,8 +2277,13 @@ async fn connect_times_out_without_ready_message() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let engine_handshake = handshake_address.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    // The engine sends HELLO as soon as the handshake socket accepts
+    // connections, so the client reaches the READY stage well within its
+    // timeout. It never sends READY and keeps its socket open until the client
+    // has given up, without depending on receiving INIT before then.
     let engine_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_endpoint(&engine_handshake, Duration::from_secs(5)).await.unwrap();
 
         let mut options = SocketOptions::default();
         options.peer_identity(PeerIdentity::try_from(b"engine-timeout".to_vec()).unwrap());
@@ -2291,7 +2296,7 @@ async fn connect_times_out_without_ready_message() {
             .await
             .unwrap();
 
-        let _ = handshake.recv().await.unwrap();
+        let _ = shutdown_rx.await;
     });
 
     let result = EngineCoreClient::connect(
@@ -2313,8 +2318,9 @@ async fn connect_times_out_without_ready_message() {
     };
 
     let message = error.to_report_string();
-    assert!(message.contains("timed out"));
-    assert!(message.contains("READY"));
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("READY"), "{message}");
+    let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
 }
 
