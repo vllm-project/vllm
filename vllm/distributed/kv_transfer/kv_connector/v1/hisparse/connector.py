@@ -204,10 +204,15 @@ class HiSparseConnectorScheduler:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.coordinator is not None
         for request_id in connector_output.finished_recving or ():
+            # A request that is no longer active was aborted while its import
+            # was in flight. The ACK is stale: finish the import as failed so
+            # it does not publish host pages or plan restores for a request
+            # the scheduler has already released.
+            active = request_id in self.requests
             self.coordinator.finish_host_import(
                 request_id,
-                failed=request_id in connector_output.failed_recving,
-                restore=request_id in self.requests,
+                failed=request_id in connector_output.failed_recving or not active,
+                restore=active,
             )
         metadata = connector_output.kv_connector_worker_meta
         if metadata is None:

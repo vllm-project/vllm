@@ -567,3 +567,53 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+def test_late_import_ack_after_abort_is_not_completed(monkeypatch):
+    """An ACK arriving after the request was aborted must not publish pages.
+
+    The scheduler drops the request from its table when it finishes. A late
+    ``finished_recving`` for an in-flight import then belongs to a request
+    that no longer exists, so completing the import only wastes work and
+    briefly holds host/GPU pages (issue #70055).
+    """
+    from tests.v1.core.test_prefix_caching import (
+        HISPARSE_BLOCK_SIZE,
+        make_hisparse_kv_cache_manager,
+        make_request,
+        sha256,
+    )
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.outputs import KVConnectorOutput
+
+    init_none_hash(sha256)
+    manager = make_hisparse_kv_cache_manager(32, host_num_blocks=8)
+    scheduler = HiSparseConnectorScheduler(async_speculative=False)
+    scheduler.bind_coordinator(get_hisparse_coordinator(manager))
+    coordinator = scheduler.coordinator
+    assert coordinator is not None
+
+    request = make_request(
+        "late-import",
+        list(range(4 * HISPARSE_BLOCK_SIZE)),
+        HISPARSE_BLOCK_SIZE,
+        sha256,
+    )
+    assert manager.allocate_slots(request, num_new_tokens=64) is not None
+    scheduler.requests[request.request_id] = request
+    coordinator.record_pending_host_import(request.request_id, 64)
+
+    # The request finishes (aborts) before the external load is acknowledged.
+    scheduler.requests.pop(request.request_id)
+
+    completed = MagicMock()
+    monkeypatch.setattr(coordinator, "complete_host_import", completed)
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            finished_recving={request.request_id},
+            failed_recving=set(),
+        )
+    )
+
+    completed.assert_not_called()
+    assert request.request_id not in coordinator._pending_imports
