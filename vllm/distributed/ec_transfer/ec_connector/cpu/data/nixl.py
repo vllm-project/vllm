@@ -15,7 +15,11 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
     deserialize_region_layout,
     serialize_region_layout,
 )
-from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
+from vllm.distributed.nixl_utils import (
+    NixlWrapper,
+    nixl_agent_config,
+    nixlRemoteDisconnectError,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -25,6 +29,26 @@ _NIXL_DRAM_DEVICE_ID = 0
 # alive until process exit so the underlying NIXL agent and registered memory
 # outlive any in-flight RDMA writes.
 _UNSETTLED: list["NixlDataTransport"] = []
+
+
+def _is_remote_disconnect_error(exc: Exception) -> bool:
+    """Return True if *exc* represents NIXL's NIXL_ERR_REMOTE_DISCONNECT.
+
+    In NIXL 1.5.2/UCX (with UCP_ERR_HANDLING_MODE_PEER),
+    nixlUcxBackendReqH::status() reports NIXL_ERR_REMOTE_DISCONNECT only once
+    the endpoint's flush request has finished with error on a failed endpoint,
+    and nixlAgent::getXferStatus() caches that negative status on the handle so
+    subsequent check_xfer_state() calls keep throwing it.
+    """
+    if nixlRemoteDisconnectError is not None and isinstance(
+        exc, nixlRemoteDisconnectError
+    ):
+        return True
+    if any(cls.__name__ == "nixlRemoteDisconnectError" for cls in type(exc).__mro__):
+        return True
+    return (
+        type(exc) is RuntimeError and str(exc).strip() == "NIXL_ERR_REMOTE_DISCONNECT"
+    )
 
 
 class NixlDataTransport(DataTransport):
@@ -73,6 +97,12 @@ class NixlDataTransport(DataTransport):
         # registered memory until each transfer reaches a confirmed terminal
         # state.
         self._parked: list[Any] = []
+        # Handles whose transfer() submission itself raised. In NIXL 1.5.2/UCX,
+        # sendXferRange() can fail mid-batch or on flushEp() after posting
+        # earlier READs without completing a flush fence, and caches that error
+        # (including REMOTE_DISCONNECT) on the handle. Do not treat cached
+        # REMOTE_DISCONNECT as DMA quiescence for these handles.
+        self._unconfirmed_post_handles: set[Any] = set()
         # None until the local region is registered, so deregister() is safe on
         # a transport whose registration failed part-way.
         self._reg_descs: Any = None
@@ -226,11 +256,13 @@ class NixlDataTransport(DataTransport):
         try:
             self._nixl.transfer(handle)
         except Exception as exc:
-            # NIXL/UCX transfer() can raise after posting part of the request,
-            # and NIXL 1.5.2 caches that error on subsequent check_xfer_state()
-            # calls. release_xfer_handle() fails closed by parking the handle so
-            # target blocks and registered memory cannot be reused while partial
-            # RDMA writes may still be in flight.
+            # NIXL/UCX transfer() can raise after posting part of the request
+            # without issuing/completing an endpoint flush fence, and NIXL 1.5.2
+            # caches that error (including REMOTE_DISCONNECT) on subsequent
+            # check_xfer_state() calls. Mark the handle unconfirmed so
+            # release_xfer_handle() / _poll_parked_handle() fail closed instead
+            # of treating a cached disconnect as completion evidence.
+            self._unconfirmed_post_handles.add(handle)
             self.release_xfer_handle(handle)
             if self.xfer_in_flight(handle):
                 raise PartialTransferError(
@@ -254,11 +286,47 @@ class NixlDataTransport(DataTransport):
     def _unpark_handle(self, handle: Any) -> None:
         if handle in self._parked:
             self._parked.remove(handle)
+        self._unconfirmed_post_handles.discard(handle)
+
+    def _can_release_on_disconnect(self, handle: Any, exc: Exception) -> bool:
+        return (
+            handle not in self._unconfirmed_post_handles
+            and _is_remote_disconnect_error(exc)
+        )
+
+    def _try_release_disconnected_handle(self, handle: Any) -> bool:
+        """Release a handle whose state check raised NIXL_ERR_REMOTE_DISCONNECT.
+
+        Only unparks the handle and clears peer tracking if NIXL accepts
+        release_xfer_handle(). If the backend refuses release (e.g.
+        nixlRepostActiveError on NIXL releases with active-handle retention
+        while sub-requests are still draining), the handle stays parked.
+        """
+        try:
+            self._nixl.release_xfer_handle(handle)
+        except Exception:
+            logger.warning(
+                "EC: release_xfer_handle failed after REMOTE_DISCONNECT; "
+                "keeping transfer quarantined",
+                exc_info=True,
+            )
+            self._park_handle(handle)
+            return False
+        self._unpark_handle(handle)
+        self._clear_handle_peer(handle)
+        return True
 
     def release_xfer_handle(self, handle: Any) -> None:
         try:
             state = self._nixl.check_xfer_state(handle)
-        except Exception:
+        except Exception as exc:
+            if self._can_release_on_disconnect(handle, exc):
+                logger.warning(
+                    "EC: check_xfer_state reported REMOTE_DISCONNECT before "
+                    "release_xfer_handle; releasing handle"
+                )
+                self._try_release_disconnected_handle(handle)
+                return
             logger.warning(
                 "EC: check_xfer_state failed before release_xfer_handle; "
                 "keeping transfer quarantined",
@@ -303,13 +371,22 @@ class NixlDataTransport(DataTransport):
     def _poll_parked_handle(self, handle: Any) -> bool:
         """Return True while *handle* may still write into local memory.
 
-        Fails closed on check_xfer_state() errors: only once NIXL reports a
-        confirmed terminal state (anything other than 'PROC') does this retry
-        release_xfer_handle() and remove *handle* from _parked.
+        Fails closed on check_xfer_state() errors except
+        NIXL_ERR_REMOTE_DISCONNECT: once NIXL reports a confirmed terminal
+        state (anything other than 'PROC') or REMOTE_DISCONNECT, this retries
+        release_xfer_handle() and removes *handle* from _parked. On
+        REMOTE_DISCONNECT, release_xfer_handle() must succeed before the handle
+        is unparked.
         """
         try:
             state = self._nixl.check_xfer_state(handle)
-        except Exception:
+        except Exception as exc:
+            if self._can_release_on_disconnect(handle, exc):
+                logger.debug(
+                    "EC: quarantined handle reported REMOTE_DISCONNECT; "
+                    "attempting release"
+                )
+                return not self._try_release_disconnected_handle(handle)
             logger.warning(
                 "EC: check_xfer_state failed for quarantined handle; "
                 "keeping transfer quarantined",

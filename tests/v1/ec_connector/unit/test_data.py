@@ -648,6 +648,130 @@ def test_nixl_failed_release_on_terminal_handle_does_not_leak_parked():
     assert not t.region_in_use()
 
 
+@pytest.mark.parametrize("use_named_exc", [True, False], ids=["typed", "status-msg"])
+def test_nixl_remote_disconnect_releases_and_respects_release_refusal(use_named_exc):
+    """When NIXL 1.5.2 caches NIXL_ERR_REMOTE_DISCONNECT on a READ handle,
+    release_xfer_handle() and parked-handle polling must attempt NIXL release,
+    stay fail-closed if NIXL refuses release, and clear the handle + deferred
+    remote-agent removal once NIXL accepts release."""
+
+    class nixlRemoteDisconnectError(RuntimeError):
+        pass
+
+    disconnect_exc = (
+        nixlRemoteDisconnectError("peer closed")
+        if use_named_exc
+        else RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
+    )
+
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88])
+    nixl.make_prepped_xfer.return_value = 301
+    state: list[str | Exception] = ["PROC"]
+
+    def check_state(_handle):
+        cur = state[0]
+        if isinstance(cur, Exception):
+            raise cur
+        return cur
+
+    nixl.check_xfer_state.side_effect = check_state
+    t = _make_transport(nixl)
+    agent = t.add_remote_peer(b"meta", serialize_region_layout((0, 4, 64, 0)))
+    handle = t.post_read([0], agent, [0], notif_msg=b"s:1:a")
+    t.remove_remote_peer(agent)
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Park while PROC (e.g. quarantine timeout expired before disconnect).
+    t.release_xfer_handle(handle)
+    assert t.xfer_in_flight(handle)
+    nixl.release_xfer_handle.assert_not_called()
+
+    # NIXL caches REMOTE_DISCONNECT, but backend refuses release (e.g. post-#2540
+    # active-handle retention while draining) -> must fail closed and keep parked.
+    state[0] = disconnect_exc
+    nixl.release_xfer_handle.side_effect = RuntimeError("NIXL_ERR_REPOST_ACTIVE")
+    assert t.xfer_in_flight(handle)
+    assert t.region_in_use()
+    nixl.remove_remote_agent.assert_not_called()
+
+    # Once NIXL accepts release, handle unparks and deferred removal runs.
+    nixl.release_xfer_handle.side_effect = None
+    assert not t.xfer_in_flight(handle)
+    assert not t.region_in_use()
+    nixl.remove_remote_agent.assert_called_once_with(agent)
+
+
+def test_nixl_partial_post_remote_disconnect_stays_quarantined():
+    """If multi-block transfer() itself raises REMOTE_DISCONNECT, NIXL 1.5.2
+    sendXferRange() may have submitted an earlier READ without issuing an
+    endpoint flush and cached REMOTE_DISCONNECT on the handle. Polling and
+    shutdown must fail closed without independent completion evidence."""
+    import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as nixl_mod
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+        PartialTransferError,
+    )
+
+    class nixlRemoteDisconnectError(RuntimeError):
+        pass
+
+    disconnect_exc = nixlRemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT")
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88])
+    nixl.make_prepped_xfer.return_value = 401
+    nixl.transfer.side_effect = disconnect_exc
+    nixl.check_xfer_state.side_effect = disconnect_exc
+
+    t = _make_transport(nixl)
+    agent = t.add_remote_peer(b"meta", serialize_region_layout((0, 4, 64, 0)))
+
+    try:
+        with pytest.raises(PartialTransferError) as exc_info:
+            t.post_read([0, 1], agent, [0, 1], notif_msg=b"s:1:a")
+        assert exc_info.value.handle == 401
+
+        t.remove_remote_peer(agent)
+        # Repeated status checks keep throwing cached REMOTE_DISCONNECT, yet
+        # without a post-time flush fence the handle must stay quarantined.
+        assert t.xfer_in_flight(401)
+        assert t.xfer_in_flight(401)
+        assert t.region_in_use()
+        nixl.release_xfer_handle.assert_not_called()
+        nixl.remove_remote_agent.assert_not_called()
+
+        # Shutdown must retain registration and keep the transport in _UNSETTLED.
+        t.deregister()
+        assert t.region_in_use()
+        assert t in nixl_mod._UNSETTLED
+        nixl.deregister_memory.assert_not_called()
+        nixl.release_xfer_handle.assert_not_called()
+        nixl.remove_remote_agent.assert_not_called()
+    finally:
+        if t in nixl_mod._UNSETTLED:
+            nixl_mod._UNSETTLED.remove(t)
+
+
+def test_nixl_unrelated_exception_quoting_remote_disconnect_fails_closed():
+    """Only nixlRemoteDisconnectError or an exact NIXL_ERR_REMOTE_DISCONNECT
+    RuntimeError may enter the disconnect release path; other exceptions that
+    merely quote that token as context must stay fail-closed."""
+
+    class nixlBackendError(RuntimeError):
+        pass
+
+    for exc in (
+        nixlBackendError("NIXL_ERR_REMOTE_DISCONNECT"),
+        RuntimeError("backend failure while handling NIXL_ERR_REMOTE_DISCONNECT"),
+        ValueError("NIXL_ERR_REMOTE_DISCONNECT"),
+    ):
+        nixl = _make_nixl_mock()
+        nixl.check_xfer_state.side_effect = exc
+        t = _make_transport(nixl)
+
+        t.release_xfer_handle(501)
+        assert t.xfer_in_flight(501)
+        assert t.region_in_use()
+        nixl.release_xfer_handle.assert_not_called()
+
+
 def test_nixl_deregister_keeps_region_and_mmap_alive_when_in_flight():
     import vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl as nixl_mod
     import vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region as esr_mod

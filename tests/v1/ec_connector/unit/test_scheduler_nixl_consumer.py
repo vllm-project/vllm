@@ -667,3 +667,173 @@ def test_peer_down_reclaims_blocks_with_nixl_deferred_agent_removal(monkeypatch)
     # All blocks are back in the free pool.
     assert s._cache.alloc("reclaimed", _N) is not None
     s.shutdown()
+
+
+@pytest.mark.parametrize(
+    "after_quarantine_timeout",
+    [False, True],
+    ids=["before-timeout", "after-timeout"],
+)
+def test_peer_down_reclaims_blocks_and_unblocks_restart_on_remote_disconnect(
+    monkeypatch, after_quarantine_timeout
+):
+    """When a producer dies and NIXL 1.5.2 caches NIXL_ERR_REMOTE_DISCONNECT on
+    the orphaned READ handle, subsequent check_xfer_state() calls keep throwing.
+    Releasing the disconnected handle must reclaim target blocks, run deferred
+    remove_remote_agent(), and allow a restarted producer with the same agent
+    name to re-register."""
+    from unittest.mock import MagicMock, patch
+
+    import msgspec
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+        PeerRemovalPendingError,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+        NixlDataTransport,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+        XferAck,
+        XferStatus,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+        _CONSUMER_QUARANTINE_TIMEOUT_S,
+        ConsumerSession,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+        serialize_region_layout,
+    )
+
+    class nixlRemoteDisconnectError(RuntimeError):
+        pass
+
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    nixl_path = "vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl"
+    nixl = MagicMock()
+    nixl.get_agent_metadata.return_value = b"consumer-meta"
+    nixl.get_reg_descs.return_value = MagicMock()
+    nixl.get_xfer_descs.return_value = MagicMock()
+    nixl.prep_xfer_dlist.side_effect = [11, 22, 33]
+    nixl.make_prepped_xfer.side_effect = [77, 78]
+
+    registered_meta: dict[str, bytes] = {}
+    cached_status: dict[int, str | Exception] = {77: "PROC", 78: "DONE"}
+    released_handles: list[int] = []
+
+    def add_remote_agent(metadata: bytes) -> str:
+        name = "producer-agent"
+        if name in registered_meta and registered_meta[name] != metadata:
+            raise RuntimeError("NIXL_ERR_INVALID_PARAM")
+        registered_meta[name] = metadata
+        return name
+
+    def remove_remote_agent(name: str) -> None:
+        registered_meta.pop(name, None)
+
+    def check_state(handle: int) -> str:
+        assert handle not in released_handles, "use-after-free on released handle"
+        if "producer-agent" not in registered_meta:
+            raise RuntimeError("NIXL_ERR_NOT_FOUND")
+        val = cached_status[handle]
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    def release_handle(handle: int) -> None:
+        released_handles.append(handle)
+
+    nixl.add_remote_agent.side_effect = add_remote_agent
+    nixl.remove_remote_agent.side_effect = remove_remote_agent
+    nixl.check_xfer_state.side_effect = check_state
+    nixl.release_xfer_handle.side_effect = release_handle
+
+    with (
+        patch(f"{nixl_path}.NixlWrapper", return_value=nixl),
+        patch(f"{nixl_path}.nixl_agent_config", return_value=MagicMock()),
+    ):
+        data = NixlDataTransport("consumer", 0, _N, _BS, _N * _BS)
+    data._nixl = nixl
+
+    s = _consumer_sched(monkeypatch)
+    s._data = data
+    s._transport.remove = MagicMock()
+    entry = s._cache.alloc("h1", 2, (1, _HID))
+    assert entry is not None
+
+    mem_desc = serialize_region_layout((0, _N, _BS, 0))
+    session = ConsumerSession(
+        addr=("h", 1),
+        zmq_conn=MagicMock(),
+        transport=s._transport,
+        data=data,
+        compat_hash="c",
+    )
+    session.start_xfer("h1", list(entry.block_ids), deadline=clock[0] + 60)
+    raw_ack = msgspec.msgpack.encode(
+        XferAck(
+            mm_hash="h1",
+            status=XferStatus.OK,
+            session_id=session._session_id,
+            request_id=1,
+            src_block_indices=[0, 1],
+            agent_metadata=b"producer-meta-v1",
+            mem_descriptor=mem_desc,
+        )
+    )
+    session.poll([raw_ack], clock[0])
+    nixl.transfer.assert_called_once_with(77)
+
+    s._sessions[("h", 1)] = session
+    s._in_flight.add("h1")
+
+    # Producer dies: READ is quarantined and remove_remote_agent is deferred.
+    s._on_peer_down(("h", 1))
+    assert ("h", 1) not in s._sessions
+    assert len(s._orphaned_xfers) == 1
+    assert "producer-agent" in registered_meta
+    nixl.remove_remote_agent.assert_not_called()
+
+    if after_quarantine_timeout:
+        # Advance past quarantine timeout while still PROC so handle 77 parks.
+        clock[0] += _CONSUMER_QUARANTINE_TIMEOUT_S + 1.0
+        s._poll_step()
+        assert len(s._orphaned_xfers) == 1
+        assert s._cache.get("h1") is not None
+        assert data.xfer_in_flight(77)
+        assert released_handles == []
+        nixl.remove_remote_agent.assert_not_called()
+
+    # While 77 is still PROC, a restarted producer with the same agent name
+    # is deferred via PeerRemovalPendingError rather than permanently broken.
+    with pytest.raises(PeerRemovalPendingError):
+        data.add_remote_peer(b"producer-meta-v2", mem_desc)
+
+    # NIXL 1.5.2 transitions handle 77 to cached REMOTE_DISCONNECT: every
+    # subsequent check_xfer_state(77) keeps throwing it.
+    cached_status[77] = nixlRemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT")
+
+    # Polling reclaims the target blocks and runs deferred remove_remote_agent.
+    clock[0] += 1.0
+    s._poll_step()
+    assert s._orphaned_xfers == []
+    assert s._cache.get("h1") is None
+    assert released_handles == [77]
+    assert "producer-agent" not in registered_meta
+    nixl.remove_remote_agent.assert_called_once_with("producer-agent")
+    assert not data.region_in_use()
+    # All blocks are back in the free pool.
+    reclaimed = s._cache.alloc("reclaimed", _N)
+    assert reclaimed is not None
+    s._cache.discard("reclaimed")
+
+    # Restarted producer with the same agent name and fresh metadata succeeds.
+    assert data.add_remote_peer(b"producer-meta-v2", mem_desc) == "producer-agent"
+    assert registered_meta["producer-agent"] == b"producer-meta-v2"
+    h2 = data.post_read([0], "producer-agent", [0], notif_msg=b"s:2:h2")
+    assert h2 == 78
+    assert data.check_xfer_state(h2) == "DONE"
+    data.release_xfer_handle(h2)
+    assert released_handles == [77, 78]
+    s.shutdown()
