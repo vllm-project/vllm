@@ -76,6 +76,7 @@ use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
 use vllm_metrics::{METRICS, RenderRequestType};
+use vllm_mm_cache::UnsentHandles;
 use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
@@ -353,6 +354,7 @@ impl ChatRequestProcessor {
             })
             .collect::<Result<Vec<_>>>()?;
         let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
+        let unsent = UnsentHandles::from_features(mm_cache, text_request.mm_features.as_deref());
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of
@@ -378,6 +380,7 @@ impl ChatRequestProcessor {
                 }
             }
         }
+        unsent.disarm();
 
         Ok(PreparedChatRequest {
             text_request,
@@ -576,9 +579,13 @@ impl ChatLlm {
             render_start.elapsed(),
         );
         let request_id = text_request.request_id.clone();
+        let unsent = UnsentHandles::from_features(
+            self.processor.mm_processor_cache.as_deref(),
+            text_request.mm_features.as_deref(),
+        );
         let prepared = self.text.request_processor().prepare(text_request)?;
         let sampling = prepared.effective_sampling();
-        let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
+        let decoded_streams = unsent.submit(self.text.generate_prepared_n(prepared, n)).await?;
 
         output_processors
             .into_iter()

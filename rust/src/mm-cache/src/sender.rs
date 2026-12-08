@@ -9,6 +9,7 @@
 //! processes.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -20,7 +21,7 @@ use tracing::{debug, warn};
 use super::serde::{serialize_mm_item_into, serialized_mm_item_len};
 use crate::Result;
 use vllm_engine_core_client::protocol::multimodal::{
-    MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
+    MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
 };
 use vllm_shm_object_storage::{
     PutFailure, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
@@ -202,6 +203,21 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         Entry::from((item, local))
     }
 
+    fn release_unsent(&self, handles: &[ShmHandle]) {
+        if handles.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        for handle in handles {
+            inner.release_unsent(
+                &handle.key,
+                handle.address,
+                handle.monotonic_id,
+                &handle.signature,
+            );
+        }
+    }
+
     /// Clear the cache (used by /reset_mm_cache).
     pub fn clear(&self) {
         self.inner.lock().clear();
@@ -214,6 +230,117 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
 
     fn n_readers(&self) -> u32 {
         self.n_readers.load(Ordering::Acquire)
+    }
+}
+
+struct ShmHandle {
+    key: String,
+    address: usize,
+    monotonic_id: u32,
+    signature: [u8; 32],
+}
+
+fn parse_handle(key: &str, item: &MmKwargsItem) -> Option<ShmHandle> {
+    if item.len() != 3 {
+        return None;
+    }
+    let int = |name| match item.get(name)?.data.as_ref()? {
+        MmKwargValue::Int(v) => Some(*v),
+        _ => None,
+    };
+    let address = usize::try_from(int("address")?).ok()?;
+    let monotonic_id = u32::try_from(int("monotonic_id")?).ok()?;
+    let MmKwargValue::List(sig) = item.get("signature")?.data.as_ref()? else {
+        return None;
+    };
+    if sig.len() != 32 {
+        return None;
+    }
+    let mut signature = [0u8; 32];
+    for (dst, val) in signature.iter_mut().zip(sig) {
+        let MmKwargValue::Int(byte) = val else {
+            return None;
+        };
+        *dst = u8::try_from(*byte).ok()?;
+    }
+    Some(ShmHandle {
+        key: key.to_string(),
+        address,
+        monotonic_id,
+        signature,
+    })
+}
+
+/// RAII guard releasing SHM writer handouts if a request fails before reaching
+/// the engine workers.
+pub struct UnsentHandles<'a, Entry: MmCacheEntry> {
+    cache: Option<&'a MmProcessorShmCache<Entry>>,
+    handles: Vec<ShmHandle>,
+}
+
+impl<'a, Entry: MmCacheEntry> UnsentHandles<'a, Entry> {
+    /// Start an empty guard backed by `cache` (a no-op when `None`).
+    pub fn new(cache: Option<&'a MmProcessorShmCache<Entry>>) -> Self {
+        Self {
+            cache,
+            handles: Vec::new(),
+        }
+    }
+
+    /// Guard all SHM handles present in `features` (no-op when `cache` is `None`).
+    pub fn from_features(
+        cache: Option<&'a MmProcessorShmCache<Entry>>,
+        features: Option<&[MmFeatureSpec]>,
+    ) -> Self {
+        let mut guard = Self::new(cache);
+        if cache.is_some() {
+            for feature in features.into_iter().flatten() {
+                if let (Some(key), Some(data)) = (feature.mm_hash.as_deref(), feature.data.as_ref())
+                {
+                    guard.push(key, data);
+                }
+            }
+        }
+        guard
+    }
+
+    /// Record an SHM handle from `item` if it is a cached address item.
+    pub fn push(&mut self, key: &str, item: &MmKwargsItem) {
+        if self.cache.is_some()
+            && let Some(handle) = parse_handle(key, item)
+        {
+            self.handles.push(handle);
+        }
+    }
+
+    /// Disarm the guard so its handles stay active for the caller or workers.
+    pub fn disarm(mut self) {
+        self.handles.clear();
+    }
+
+    /// Hand off handles to an async engine submission: releases on `Err`, keeps
+    /// them on `Ok` and if cancelled mid-await (so detached sends never race
+    /// with eviction).
+    pub async fn submit<T, E>(
+        mut self,
+        fut: impl Future<Output = std::result::Result<T, E>>,
+    ) -> std::result::Result<T, E> {
+        let handles = std::mem::take(&mut self.handles);
+        let result = fut.await;
+        if result.is_err()
+            && let Some(cache) = self.cache
+        {
+            cache.release_unsent(&handles);
+        }
+        result
+    }
+}
+
+impl<Entry: MmCacheEntry> Drop for UnsentHandles<'_, Entry> {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache {
+            cache.release_unsent(&self.handles);
+        }
     }
 }
 
@@ -405,5 +532,91 @@ mod tests {
         let returned = put(&cache, "hash-b", original.clone());
         assert_eq!(returned, original);
         assert!(!cache.is_cached("hash-b"));
+    }
+
+    #[test]
+    fn unsent_handles_guard_releases_on_drop_and_err_retains_on_ok_cancel_and_forged() {
+        use std::future::{pending, ready};
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let cache = create_cache::<(MmKwargsItem, ())>(160, 1 << 16);
+        cache.set_n_readers(2);
+
+        // Inline items are ignored; put (2 occurrences) + hit = 3 handouts.
+        let (put_item, ()) = cache.put_or_inline(
+            "hash-a",
+            (item_with_tensor(8), ()),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let (hit_item, ()) = cache.get_cached("hash-a").expect("hit");
+        let mut forged = put_item.clone();
+        if let Some(MmKwargValue::List(sig)) = forged.get_mut("signature").unwrap().data.as_mut() {
+            sig[0] = MmKwargValue::Int(match sig[0] {
+                MmKwargValue::Int(b) => b ^ 0xff,
+                _ => unreachable!(),
+            });
+        }
+        {
+            let mut g = UnsentHandles::new(Some(&cache));
+            g.push("hash-a", &item_with_tensor(8));
+            g.push("hash-a", &forged);
+        }
+        // Forged sig + inline item released nothing; disarm also retains.
+        {
+            let mut g = UnsentHandles::new(Some(&cache));
+            g.push("hash-a", &put_item);
+            g.disarm();
+        }
+        assert!(!put(&cache, "hash-b", item_with_tensor(8)).contains_key("address"));
+
+        // Dropping all 3 valid handles keeps hash-a cached and unblocks FIFO eviction.
+        {
+            let mut g = UnsentHandles::new(Some(&cache));
+            g.push("hash-a", &put_item);
+            g.push("hash-a", &put_item);
+            g.push("hash-a", &hit_item);
+        }
+        assert!(cache.is_cached("hash-a"));
+        assert!(put(&cache, "hash-b", item_with_tensor(8)).contains_key("address"));
+        assert!(!cache.is_cached("hash-a"));
+
+        // submit(): Err releases, Ok commits, cancel mid-await retains.
+        let mut cx = Context::from_waker(Waker::noop());
+        let seed = || {
+            let c = create_cache::<(MmKwargsItem, ())>(160, 1 << 16);
+            c.set_n_readers(1);
+            let item = put(&c, "a", item_with_tensor(8));
+            (c, item)
+        };
+        let (c, item) = seed();
+        let mut g = UnsentHandles::new(Some(&c));
+        g.push("a", &item);
+        assert_eq!(
+            pin!(g.submit(ready(Err::<(), ()>(())))).poll(&mut cx),
+            Poll::Ready(Err(()))
+        );
+        assert!(put(&c, "b", item_with_tensor(8)).contains_key("address"));
+
+        let (c, item) = seed();
+        let mut g = UnsentHandles::new(Some(&c));
+        g.push("a", &item);
+        assert_eq!(
+            pin!(g.submit(ready(Ok::<(), ()>(())))).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        );
+        assert!(!put(&c, "b", item_with_tensor(8)).contains_key("address"));
+
+        let (c, item) = seed();
+        {
+            let mut g = UnsentHandles::new(Some(&c));
+            g.push("a", &item);
+            assert!(
+                pin!(g.submit(pending::<std::result::Result<(), ()>>()))
+                    .poll(&mut cx)
+                    .is_pending()
+            );
+        }
+        assert!(!put(&c, "b", item_with_tensor(8)).contains_key("address"));
     }
 }

@@ -59,6 +59,7 @@ pub(crate) use self::models::register_builtin;
 pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
+use vllm_mm_cache::UnsentHandles;
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<(MmKwargsItem, Arc<PromptReplacement>)>;
@@ -1214,7 +1215,9 @@ impl MultimodalModelInfo {
             },
         })?;
 
+        let unsent = UnsentHandles::from_features(mm_cache, Some(&appended));
         preprocessed::validate_batching(features.iter().chain(&appended))?;
+        unsent.disarm();
 
         features.extend(appended.into_iter().map(|mut feature| {
             feature.mm_position.offset += start;
@@ -1280,9 +1283,16 @@ impl MultimodalModelInfo {
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_media(media_parts).await?;
 
+        let mut unsent = UnsentHandles::new(mm_cache);
         let mut prepared = Vec::new();
+        let mut push = |media: PreparedMedia| {
+            for item in &media.items {
+                unsent.push(&item.mm_hash, &item.data);
+            }
+            prepared.push(media);
+        };
         if !fetched.images.is_empty() {
-            prepared.push(
+            push(
                 self.prepare_images(
                     fetched.images,
                     fetched.image_uuids,
@@ -1294,14 +1304,13 @@ impl MultimodalModelInfo {
             );
         }
         if !fetched.videos.is_empty() {
-            prepared.push(
+            push(
                 self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype, mm_cache)
                     .await?,
             );
         }
         if !fetched.audios.is_empty() {
-            prepared
-                .push(self.prepare_audios(fetched.audios, fetched.audio_uuids, mm_cache).await?);
+            push(self.prepare_audios(fetched.audios, fetched.audio_uuids, mm_cache).await?);
         }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
@@ -1343,6 +1352,7 @@ impl MultimodalModelInfo {
                 media_parts_len
             );
         }
+        unsent.disarm();
         Ok(features)
     }
 

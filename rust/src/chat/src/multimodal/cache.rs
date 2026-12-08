@@ -11,6 +11,7 @@ use itertools::izip;
 use llm_multimodal::{Modality, PromptReplacement};
 #[cfg(test)]
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
+use vllm_mm_cache::UnsentHandles;
 
 use super::{
     MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
@@ -62,8 +63,10 @@ impl MultimodalModelInfo {
         let mut pending = Vec::new();
         let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
+        let mut unsent = UnsentHandles::new(Some(cache));
         for (index, (media, key)) in sources.into_iter().enumerate() {
             if let Some((data, replacement)) = cache.get_cached(&key) {
+                unsent.push(&key, &data);
                 slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
                 continue;
             }
@@ -102,6 +105,7 @@ impl MultimodalModelInfo {
                 slots[first] = Some((replacement, item));
             }
         }
+        unsent.disarm();
         let (replacements, items) =
             slots.into_iter().map(|slot| slot.expect("one result per media item")).unzip();
         Ok(PreparedMedia {
@@ -347,5 +351,161 @@ pub(super) mod tests {
 
         assert_eq!(prepare(None).await, by_content);
         assert_eq!(prepare(Some(uuid)).await, by_uuid);
+    }
+
+    fn tight_shm_cache(data_buffer_size: usize) -> MmProcessorCache {
+        let cache = MmProcessorCache::create(vllm_mm_cache::MmCacheConfig {
+            shm_name: vllm_mm_cache::MmCacheConfig::unique_shm_name(),
+            data_buffer_size,
+            max_object_size: data_buffer_size,
+        })
+        .expect("tight shm cache");
+        cache.set_n_readers(1);
+        cache
+    }
+
+    #[tokio::test]
+    async fn prepare_media_failure_releases_earlier_hit_handles() {
+        let shm = tight_shm_cache(96);
+        let (stored, _) = shm.put_or_inline(
+            "content:hot",
+            (test_item(1), Arc::new(test_replacement())),
+            NonZeroUsize::MIN,
+        );
+        // Release the seed handout so only the failing request's hit could pin it.
+        UnsentHandles::new(Some(&shm)).push("content:hot", &stored);
+
+        let info = super::super::tests::qwen3_vl_info();
+        let placeholder = &info.image.as_ref().unwrap().placeholder;
+        let err = info
+            .prepare_media(
+                Modality::Image,
+                placeholder,
+                vec![(0, "content:hot".into()), (1, "content:miss".into())],
+                Some(&shm),
+                async |_| Err(crate::error::Error::Multimodal("boom".into())),
+            )
+            .await
+            .err()
+            .expect("compute failure should propagate");
+        assert!(thiserror_ext::AsReport::to_report_string(&err).contains("boom"));
+
+        let (stored, _) = shm.put_or_inline(
+            "content:new",
+            (test_item(2), Arc::new(test_replacement())),
+            NonZeroUsize::MIN,
+        );
+        assert!(is_address_item(&stored));
+        assert!(!shm.is_cached("content:hot") && shm.is_cached("content:new"));
+    }
+
+    #[tokio::test]
+    async fn failed_prepare_and_append_release_cached_image_handles() {
+        use llm_multimodal::MediaContentPart;
+        use vllm_engine_core_client::protocol::dtype::ModelDtype;
+        use vllm_engine_core_client::protocol::multimodal::{
+            MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmModality, PlaceholderRange,
+        };
+
+        use super::super::tests::{QWEN3_IMAGE_PAD_ID, qwen3_vl_info};
+
+        // 2 MiB fits one ~1.5 MiB Float32 Qwen3-VL image at a time, so each stage
+        // proves the previous failure released its handle by evicting it.
+        let shm = tight_shm_cache(2 << 20);
+        let info = qwen3_vl_info();
+        let img = |uuid: &str| MediaContentPart::ImageUrl {
+            max_long_side_pixel: None,
+            url: format!("data:image/png;base64,{TEST_PNG_BASE64}").into(),
+            detail: None,
+            uuid: Some(uuid.into()),
+        };
+
+        // 1. Prompt expansion failure (missing image pad token).
+        let mut tokens = vec![1, 2];
+        assert!(
+            info.prepare_multimodal(
+                vec![img("expand")],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                Some(&shm)
+            )
+            .await
+            .is_err()
+        );
+        assert!(shm.is_cached("uuid:expand"));
+
+        // 2. Cross-modality failure (images cached, unsupported audio fails).
+        let audio = MediaContentPart::AudioUrl {
+            url: Arc::new(
+                "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA=="
+                    .to_string(),
+            ),
+            uuid: None,
+        };
+        let mut tokens = vec![1, QWEN3_IMAGE_PAD_ID, 2];
+        assert!(
+            info.prepare_multimodal(
+                vec![img("cross"), audio],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                Some(&shm)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!shm.is_cached("uuid:expand") && shm.is_cached("uuid:cross"));
+
+        // 3. `append_multimodal` failing in `validate_batching` (`keep_on_cpu` mismatch).
+        let mut features = vec![MmFeatureSpec {
+            identifier: "pre-0".into(),
+            modality: MmModality::Image,
+            mm_position: PlaceholderRange {
+                offset: 0,
+                length: 1,
+                is_embed: None,
+            },
+            data: Some(MmKwargsItem::from([(
+                "address".into(),
+                MmFieldElem {
+                    data: Some(MmKwargValue::Int(0)),
+                    field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+                },
+            )])),
+            mm_hash: None,
+            is_metadata_only: false,
+        }];
+        let mut tokens = vec![QWEN3_IMAGE_PAD_ID, 1, QWEN3_IMAGE_PAD_ID];
+        let err = info
+            .append_multimodal(
+                &mut features,
+                vec![img("append")],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                Some(&shm),
+            )
+            .await
+            .unwrap_err();
+        assert!(thiserror_ext::AsReport::to_report_string(&err).contains("incompatible batching"));
+        assert!(!shm.is_cached("uuid:cross") && shm.is_cached("uuid:append"));
+
+        // 4. Subsequent valid request evicts `append` and caches in SHM.
+        let mut tokens = vec![1, QWEN3_IMAGE_PAD_ID, 2];
+        let [feat] = info
+            .prepare_multimodal(
+                vec![img("ok")],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                Some(&shm),
+            )
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(is_address_item(feat.data.as_ref().unwrap()));
+        assert!(!shm.is_cached("uuid:append") && shm.is_cached("uuid:ok"));
     }
 }

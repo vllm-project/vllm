@@ -147,16 +147,19 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         Some(self.make_signature(key, entry.address, entry.monotonic_id))
     }
 
+    fn signature_mac(&self, key: &str, address: usize, monotonic_id: u32) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(&self.ring_buffer.auth_secret())
+            .expect("HMAC accepts keys of any size");
+        mac.update(&Sha256::digest(key.as_bytes()));
+        mac.update(&(address as u64).to_le_bytes());
+        mac.update(&monotonic_id.to_le_bytes());
+        mac
+    }
+
     /// HMAC-SHA256 over `sha256(key) + address_le8 + monotonic_id_le4`,
     /// keyed by the secret stored at the start of the shared memory.
     pub fn make_signature(&self, key: &str, address: usize, monotonic_id: u32) -> [u8; 32] {
-        let mut payload = Sha256::digest(key.as_bytes()).to_vec();
-        payload.extend_from_slice(&(address as u64).to_le_bytes());
-        payload.extend_from_slice(&monotonic_id.to_le_bytes());
-        let mut mac = HmacSha256::new_from_slice(&self.ring_buffer.auth_secret())
-            .expect("HMAC accepts keys of any size");
-        mac.update(&payload);
-        mac.finalize().into_bytes().into()
+        self.signature_mac(key, address, monotonic_id).finalize().into_bytes().into()
     }
 
     /// Protect a cached item from eviction until a matching `untouch`.
@@ -259,6 +262,30 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         );
         self.id_index.insert(monotonic_id, key.to_string());
         Ok(Ok((address, monotonic_id)))
+    }
+
+    /// Release one previously issued writer handout for a request that failed
+    /// before reaching the engine workers.
+    ///
+    /// Verifies the current mapping and HMAC signature (constant-time) so
+    /// forged, stale, evicted, or cleared handles are safe no-ops. Keeps the
+    /// entry cached for future hits while unblocking FIFO eviction.
+    pub fn release_unsent(
+        &mut self,
+        key: &str,
+        address: usize,
+        monotonic_id: u32,
+        signature: &[u8; 32],
+    ) {
+        if self
+            .key_index
+            .get(key)
+            .is_some_and(|e| e.address == address && e.monotonic_id == monotonic_id)
+            && self.signature_mac(key, address, monotonic_id).verify_slice(signature).is_ok()
+            && let Some(flag) = self.writer_flag.get_mut(&monotonic_id)
+        {
+            *flag = flag.saturating_sub(1);
+        }
     }
 
     /// Set the in-use flag for the writer.
@@ -490,6 +517,51 @@ mod tests {
         storage.set_reader_count(address_a, 8);
         storage.put("hash-c", &body(108), ()).unwrap();
         assert!(!storage.is_cached("hash-a"));
+    }
+
+    #[test]
+    fn release_unsent_unblocks_eviction_and_verifies_signature() {
+        let mut storage = create_storage(320, 256);
+        let (addr_a, id_a) = storage.put("hash-a", &body(108), ()).unwrap();
+        let sig_a = storage.make_signature("hash-a", addr_a, id_a);
+        storage.put("hash-b", &body(108), ()).unwrap();
+        assert_eq!(storage.get_cached("hash-a"), Some((addr_a, id_a, ())));
+
+        // Bad signature, wrong address/id, and unknown key are no-ops.
+        let mut bad_sig = sig_a;
+        bad_sig[0] ^= 0xff;
+        for (k, a, id, s) in [
+            ("hash-a", addr_a, id_a, &bad_sig),
+            ("hash-a", addr_a + 1, id_a, &sig_a),
+            ("hash-a", addr_a, id_a + 1, &sig_a),
+            ("unknown", addr_a, id_a, &sig_a),
+        ] {
+            storage.release_unsent(k, a, id, s);
+        }
+        assert_eq!(storage.writer_flag[&id_a], 2);
+
+        // Releasing 1 of 2 handouts still blocks eviction.
+        storage.release_unsent("hash-a", addr_a, id_a, &sig_a);
+        assert_eq!(
+            storage.put("hash-c", &body(108), ()),
+            Err(PutFailure::BufferFull)
+        );
+
+        // Releasing the 2nd keeps hash-a cached for hits and unblocks FIFO eviction.
+        storage.release_unsent("hash-a", addr_a, id_a, &sig_a);
+        assert_eq!(storage.get_cached("hash-a"), Some((addr_a, id_a, ())));
+        storage.release_unsent("hash-a", addr_a, id_a, &sig_a);
+        let (addr_c, id_c) = storage.put("hash-c", &body(108), ()).unwrap();
+        let sig_c = storage.make_signature("hash-c", addr_c, id_c);
+        assert!(!storage.is_cached("hash-a") && storage.is_cached("hash-c"));
+
+        // Evicted, over-released, and post-clear releases are safe no-ops.
+        storage.release_unsent("hash-a", addr_a, id_a, &sig_a);
+        storage.release_unsent("hash-c", addr_c, id_c, &sig_c);
+        storage.release_unsent("hash-c", addr_c, id_c, &sig_c);
+        assert_eq!(storage.writer_flag[&id_c], 0);
+        storage.clear();
+        storage.release_unsent("hash-c", addr_c, id_c, &sig_c);
     }
 
     #[test]

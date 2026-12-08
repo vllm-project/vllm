@@ -7076,6 +7076,117 @@ async fn render_chat_bypasses_shm_processor_cache() {
     engine_task.await.expect("mock engine task");
 }
 
+/// Chat requests that fail downstream after caching media (`PromptTooLong` or
+/// submission-time `GreedyParallelSampling`) must release their SHM writer
+/// handouts so subsequent distinct requests can evict unread entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn failed_chat_requests_release_shm_mm_cache_handles() {
+    // Fits one preprocessed TINY_PNG_DATA_URI (~75 KiB in f32) and not two.
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 96 << 10,
+            max_object_size: 96 << 10,
+        })
+        .expect("create tight shm cache"),
+    );
+    cache.set_n_readers(1);
+    let mut ready = default_ready_response();
+    ready.max_model_len = 32;
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        ready,
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                std::collections::HashMap::from([
+                    ("min_pixels".to_string(), json!(3136)),
+                    ("max_pixels".to_string(), json!(3136)),
+                ]),
+            ),
+        )),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                let data = request.mm_features.as_ref().expect("mm features")[0]
+                    .data
+                    .as_ref()
+                    .expect("mm data");
+                assert!(
+                    data.contains_key("address"),
+                    "subsequent request must cache in SHM after failed requests released handles"
+                );
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(
+                        &request.request_id,
+                        vec![(vec![10], Some(EngineCoreFinishReason::Stop))],
+                    ),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let mut app = build_router(state);
+
+    let chat_req = |text: &str, uuid: &str, extra: serde_json::Value| {
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": uuid}
+            ]}],
+            "max_completion_tokens": 4
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    };
+
+    // 1. PromptTooLong releases its SHM handle.
+    let (status, _) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req(&"word ".repeat(40), "chat-too-long", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(cache.is_cached("uuid:chat-too-long"));
+
+    // 2. Submission-time GreedyParallelSampling evicts the previous failed entry
+    // and releases its own handle on Err.
+    let (status, _) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("hi", "chat-greedy-n2", json!({"n": 2, "temperature": 0.0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!cache.is_cached("uuid:chat-too-long"));
+    assert!(cache.is_cached("uuid:chat-greedy-n2"));
+
+    // 3. Valid request evicts `chat-greedy-n2` and caches `chat-ok` in SHM.
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("hi", "chat-ok", json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!cache.is_cached("uuid:chat-greedy-n2"));
+    assert!(cache.is_cached("uuid:chat-ok"));
+
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn non_stream_chat_rejects_when_image_count_exceeds_limit_mm_per_prompt() {
