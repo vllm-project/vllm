@@ -38,7 +38,7 @@ class XPUW8A8Fp8LinearKernel(Fp8LinearKernel):
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
         if not current_platform.is_xpu():
-            return False, "XPUW8A8FP8Linear only support on XPU"
+            return False, "XPUW8A8Fp8Linear only support on XPU"
         return True, None
 
     @classmethod
@@ -46,23 +46,23 @@ class XPUW8A8Fp8LinearKernel(Fp8LinearKernel):
         if c.weight_quant_key not in cls._SUPPORTED_WEIGHT_QUANT_KEYS:
             return (
                 False,
-                "XPUW8A8FP8Linear only support per-channel and per-tensor quantization",
+                "XPUW8A8Fp8Linear only support per-channel and per-tensor quantization",
             )
         if c.activation_quant_key not in cls._SUPPORTED_ACT_QUANT_KEYS:
             return (
                 False,
                 (
-                    "XPUW8A8FP8Linear only support per-tensor and per-token activation "
+                    "XPUW8A8Fp8Linear only support per-tensor and per-token activation "
                     "quantization"
                 ),
             )
         if c.weight_quant_key.dtype not in {torch.float8_e5m2, torch.float8_e4m3fn}:
-            return False, "XPUW8A8FP8Linear only support FP8 weight dtype"
+            return False, "XPUW8A8Fp8Linear only support FP8 weight dtype"
         if c.activation_quant_key.dtype not in {
             torch.float8_e5m2,
             torch.float8_e4m3fn,
         }:
-            return False, "XPUW8A8FP8Linear only support FP8 activation dtype"
+            return False, "XPUW8A8Fp8Linear only support FP8 activation dtype"
         return True, None
 
     def __init__(
@@ -89,7 +89,7 @@ class XPUW8A8Fp8LinearKernel(Fp8LinearKernel):
 
         if w.shape not in {(K, N), (N, K)}:
             raise ValueError(
-                f"XPUFp8LinearKernel expects weight shape ({K},{N}) or ({N},{K}), "
+                f"XPUW8A8Fp8LinearKernel expects weight shape ({K},{N}) or ({N},{K}), "
                 f"but got {tuple(w.shape)}"
             )
 
@@ -143,7 +143,7 @@ class XPUW8A16Fp8LinearKernel(Fp8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        return _is_xpu_woq_supported("XPUW8A16FP8Linear")
+        return _is_xpu_woq_supported("XPUW8A16Fp8Linear")
 
     @classmethod
     def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
@@ -151,12 +151,12 @@ class XPUW8A16Fp8LinearKernel(Fp8LinearKernel):
             return (
                 False,
                 (
-                    "XPUW8A16FP8Linear only support per-channel and per-tensor "
+                    "XPUW8A16Fp8Linear only support per-channel and per-tensor "
                     "quantization"
                 ),
             )
         if c.weight_quant_key.dtype not in {torch.float8_e5m2, torch.float8_e4m3fn}:
-            return False, "XPUW8A16FP8Linear only support FP8 weight dtype"
+            return False, "XPUW8A16Fp8Linear only support FP8 weight dtype"
         return True, None
 
     def __init__(
