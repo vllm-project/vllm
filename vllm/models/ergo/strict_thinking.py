@@ -149,7 +149,7 @@ def apply_strict_thinking(
 
 
 # Loaded by its import path from ErgoForCausalLMConfig.
-class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):  # unref: ignore[unused-class]
+class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):
     """Reasoning is open when the prompt ends with `<ctrl1>` and closes at the
     first `<ctrl2>`."""
 
