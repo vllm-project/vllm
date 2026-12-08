@@ -2,23 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MoE gate GEMM and sigmoid top-k with a score-correction bias, fused.
 
-For a router that holds an fp32 gate weight and selects experts by
-`sigmoid(logits) + e_score_correction_bias` (MiniMax-M3), the decode path
-otherwise runs a cast, a split-K router GEMM with its reduction, and the top-k
-kernel. Here it is two Triton launches:
+For a router with an fp32 gate weight that selects experts by
+`sigmoid(logits) + e_score_correction_bias` (MiniMax-M3), two Triton launches
+replace the gate GEMM, its split-K reduction and the top-k kernel:
 
-1. `_gate_partial_kernel`: split-K `x @ W^T` reading the BF16 activations
-   directly. `W` (fp32) is split into three BF16 pieces whose products with
-   BF16 `x` are exact in the fp32 accumulator, as an fp32 GEMM's are; only
-   the summation order differs.
-2. `_sigmoid_topk_bias_kernel`: sums the split-K partials in a fixed order,
-   then sigmoid, + bias for the selection, top-k (ties go to the lower expert
-   id), weights = the selected experts' sigmoid scores, renormalized and
-   scaled.
-
-The result equals the unfused path up to the GEMM's summation order (the
-logits agree to ~1e-6 relative), so an expert id can only differ where the
-k-th and (k+1)-th biased scores tie to that precision.
+1. `_gate_partial_kernel`: split-K `x @ W^T` on the BF16 activations. `W` is
+   split into three BF16 pieces whose products with `x` are exact in fp32, so
+   only the summation order differs from an fp32 GEMM.
+2. `_sigmoid_topk_bias_kernel`: sums the partials, then sigmoid, + bias for the
+   selection, top-k (ties go to the lower expert id), renormalize and scale.
 """
 
 import torch
@@ -186,8 +178,6 @@ def fused_gate_sigmoid_topk_bias(
     device = hidden_states.device
     weights = torch.empty((num_tokens, topk), dtype=torch.float32, device=device)
     ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
-    if num_tokens == 0:
-        return weights, ids
 
     block_m, k_per_split, block_k, warps = _launch_shape(num_tokens, hidden)
     num_splits = triton.cdiv(hidden, k_per_split)
@@ -231,30 +221,4 @@ def fused_gate_sigmoid_topk_bias(
         HAS_PADDING=padding is not None,
         num_warps=1,
     )
-    return weights, ids
-
-
-def fused_gate_sigmoid_topk_bias_ref(
-    hidden_states: torch.Tensor,
-    gate_weight: torch.Tensor,
-    e_score_correction_bias: torch.Tensor,
-    topk: int,
-    renormalize: bool,
-    routed_scaling_factor: float = 1.0,
-    is_padding: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The unfused computation in PyTorch, for tests."""
-    logits = torch.nn.functional.linear(hidden_states.float(), gate_weight)
-    scores = logits.sigmoid()
-    scores = torch.where(scores == scores, scores, torch.zeros_like(scores))
-    ids = torch.topk(scores + e_score_correction_bias, k=topk, dim=-1)[1]
-    weights = scores.gather(1, ids)
-    if renormalize:
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
-    weights = (weights * routed_scaling_factor).to(torch.float32)
-    ids = ids.to(torch.int32)
-    if is_padding is not None:
-        pad = is_padding[: hidden_states.shape[0]].unsqueeze(1)
-        weights = weights.masked_fill(pad, 0)
-        ids = ids.masked_fill(pad, -1)
     return weights, ids

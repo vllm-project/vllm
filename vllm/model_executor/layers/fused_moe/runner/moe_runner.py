@@ -1095,13 +1095,11 @@ class MoERunner(MoERunnerInterface):
         precomputed_routing = None
         if self.gate is not None:
             precomputed_routing = self._maybe_fused_gate_topk(hidden_states)
-            if precomputed_routing is not None:
-                pass  # the router logits are never formed
-            elif self._fse_fuse_gate:
+            if self._fse_fuse_gate:
                 router_logits = dispatch_unquantized_gemm()(
                     self, hidden_states, self._combined_gate_weight, None
                 )
-            else:
+            elif precomputed_routing is None:
                 router_logits, _ = self.gate(hidden_states)
 
         with self._sequence_parallel_context():
