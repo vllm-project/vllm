@@ -3,7 +3,9 @@
 
 import contextlib
 import os
-from typing import TYPE_CHECKING
+from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -14,11 +16,18 @@ import vllm_xpu_kernels._xpu_C  # noqa
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.utils import pyzes_utils
+from vllm.v1.attention.backends.registry import (
+    AttentionBackendEnum,
+    register_backend,
+)
 
+from . import interface as platform_interface
 from .interface import DeviceCapability, Platform, PlatformEnum
 
 if TYPE_CHECKING:
+    from torch.distributed import PrefixStore, ProcessGroup
+
     from vllm.config import VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.v1.attention.selector import AttentionSelectorConfig
@@ -27,12 +36,18 @@ else:
 
 logger = init_logger(__name__)
 
+# On XPU, FLASH_ATTN_MLA resolves to the XPU-specific subclass everywhere
+# (get_path()/get_class()), not only in the platform's backend selection.
+register_backend(
+    AttentionBackendEnum.FLASH_ATTN_MLA,
+    "vllm.v1.attention.backends.mla.flashattn_mla.XPUFlashAttnMLABackend",
+)
+
 
 def get_mem_info_wrapper(
     device: int | str | torch.device | None = None,
 ) -> tuple[int, int]:
-    """
-    Get memory info for a device, compatible with torch.accelerator.get_memory_info API.
+    """Get memory info for a device, matching `torch.accelerator.get_memory_info`.
 
     Args:
         device: Device specification. Can be:
@@ -43,6 +58,7 @@ def get_mem_info_wrapper(
 
     Returns:
         Tuple[int, int]: (free_memory, total_memory) in bytes
+
     """
     # Handle None - use current device
     if device is None:
@@ -100,19 +116,20 @@ def get_mem_info_wrapper(
 torch.accelerator.get_memory_info = get_mem_info_wrapper
 
 
-class XPUPlatform(Platform):
+class XPUPlatformBase(Platform):
     _enum = PlatformEnum.XPU
     device_name: str = "xpu"
     device_type: str = "xpu"
     dispatch_key: str = "XPU"
     # Intel XPU's device key is "GPU" for Ray.
-    # see https://github.com/ray-project/ray/blob/6a5eb5865eeb9ccf058a79b44f107e327e360673/python/ray/_private/accelerators/intel_gpu.py#L20 # noqa: E501
+    # see https://github.com/ray-project/ray/blob/6a5eb5865eeb9ccf058a79b44f107e327e360673/python/ray/_private/accelerators/intel_gpu.py#L20
     ray_device_key: str = "GPU"
     dist_backend: str = "xccl"  # xccl only
     device_control_env_var: str = "ZE_AFFINITY_MASK"
     supported_quantization: list[str] = [
         "awq",
         "gptq",
+        "moe_wna16",
         "auto_awq",
         "auto_gptq",
         "inc",
@@ -122,9 +139,11 @@ class XPUPlatform(Platform):
         "mxfp8",
         "fp8_per_tensor",
         "fp8_per_block",
+        "fp8_per_channel",
         "online",
         "gpt_oss_mxfp4",
         "modelopt",
+        "modelopt_mxfp8",
         "compressed-tensors",
     ]
 
@@ -139,6 +158,27 @@ class XPUPlatform(Platform):
         pass
 
     @classmethod
+    def _get_flash_attn_path(cls, block_size: int | None) -> str:
+        # block_size is set only when the user passed --block-size. Reject
+        # sizes Flash Attention cannot run here rather than at KV cache setup.
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+        if not FlashAttentionBackend.supports_block_size(block_size):
+            raise ValueError(
+                f"Flash Attention on {cls.device_name} does not support "
+                f"block_size={block_size}. Supported: "
+                f"{FlashAttentionBackend.get_supported_kernel_block_sizes()}."
+            )
+        if block_size is not None and block_size % 64 != 0:
+            logger.warning_once(
+                "block_size=%d is supported by Flash Attention on XPU but is not "
+                "a multiple of 64, performance may be lower.",
+                block_size,
+            )
+        logger.debug_once("Using Flash Attention backend.")
+        return AttentionBackendEnum.FLASH_ATTN.get_path()
+
+    @classmethod
     def get_attn_backend_cls(
         cls,
         selected_backend: "AttentionBackendEnum",
@@ -148,24 +188,74 @@ class XPUPlatform(Platform):
         # TurboQuant KV cache: route directly to TQ backend
         kv_cache_dtype = attn_selector_config.kv_cache_dtype
         if kv_cache_dtype is not None and kv_cache_dtype.startswith("turboquant_"):
-            logger.info_once("Using TurboQuant attention backend.")
+            logger.debug_once("Using TurboQuant attention backend.")
             return AttentionBackendEnum.TURBOQUANT.get_path()
 
         dtype = attn_selector_config.dtype
         if attn_selector_config.use_sparse:
-            logger.info_once("Using XPU MLA Sparse backend.")
+            logger.debug_once("Using XPU MLA Sparse backend.")
             return AttentionBackendEnum.XPU_MLA_SPARSE.get_path()
         if attn_selector_config.use_mla:
-            logger.info_once("Using Triton MLA backend on V1 engine.")
-            return AttentionBackendEnum.TRITON_MLA.get_path()
+            if selected_backend == AttentionBackendEnum.TRITON_MLA:
+                logger.debug_once("Using Triton MLA backend on V1 engine.")
+                return AttentionBackendEnum.TRITON_MLA.get_path()
+            if selected_backend not in (None, AttentionBackendEnum.FLASH_ATTN_MLA):
+                raise ValueError(
+                    f"Invalid attention backend for {cls.device_name}, "
+                    f"with use_mla: {attn_selector_config.use_mla}"
+                )
+            from vllm.v1.attention.backends.mla.flashattn_mla import (
+                XPUFlashAttnMLABackend,
+            )
+
+            invalid_reasons = XPUFlashAttnMLABackend.validate_configuration(
+                device_capability=cls.get_device_capability(),  # type: ignore[arg-type]
+                **attn_selector_config._asdict(),
+            )
+            if invalid_reasons:
+                if selected_backend == AttentionBackendEnum.FLASH_ATTN_MLA:
+                    raise ValueError(
+                        f"FlashAttnMLA on XPU is not valid for this "
+                        f"configuration: {invalid_reasons}"
+                    )
+                logger.info_once(
+                    "FlashAttnMLA on XPU is not valid for this configuration "
+                    "(%s); falling back to Triton MLA backend.",
+                    tuple(invalid_reasons),
+                )
+                return AttentionBackendEnum.TRITON_MLA.get_path()
+            logger.debug_once("Using Flash Attention MLA backend on XPU.")
+            return AttentionBackendEnum.FLASH_ATTN_MLA.get_path()
         if selected_backend == AttentionBackendEnum.TRITON_ATTN:
-            logger.info_once("Using Triton backend.")
+            logger.debug_once("Using Triton backend.")
+            return AttentionBackendEnum.TRITON_ATTN.get_path()
+        elif selected_backend == AttentionBackendEnum.XPU_ATTN:
+            logger.debug_once("Using XPU_ATTN backend.")
+            return AttentionBackendEnum.XPU_ATTN.get_path()
+        elif attn_selector_config.use_batch_invariant:
+            # Flash Attention on XPU has not been validated for batch
+            # invariance. Honor an explicit Flash Attention request;
+            # otherwise fall back to Triton Attention, which implements
+            # batch-invariant kernels.
+            if selected_backend == AttentionBackendEnum.FLASH_ATTN:
+                logger.warning_once(
+                    "Using Flash Attention on XPU with batch invariance "
+                    "enabled because it was explicitly requested. This "
+                    "backend has not been validated for batch invariance "
+                    "on XPU and may produce non-deterministic results "
+                    "across batch sizes."
+                )
+                return cls._get_flash_attn_path(attn_selector_config.block_size)
+            logger.info_once(
+                "VLLM_BATCH_INVARIANT is enabled. Using Triton Attention "
+                "backend on XPU, which implements batch-invariant kernels."
+            )
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif attn_selector_config.use_mm_prefix:
             # Flash Attention on XPU has no FA4 kernel, so it cannot apply the
             # multimodal prefix-LM bidirectional mask. Honor an explicit Flash
-            # Attention request (for text-only workloads); otherwise fall back
-            # to Triton Attention, which supports mm_prefix.
+            # Attention request (for text-only workloads); otherwise use the
+            # Triton/FlashAttention composite, falling back to Triton Attention.
             if selected_backend == AttentionBackendEnum.FLASH_ATTN:
                 logger.warning_once(
                     "Using Flash Attention on XPU for a multimodal prefix-LM "
@@ -174,7 +264,30 @@ class XPUPlatform(Platform):
                     "inputs will produce incorrect results; only use this for "
                     "text-only workloads."
                 )
-                return AttentionBackendEnum.FLASH_ATTN.get_path()
+                return cls._get_flash_attn_path(attn_selector_config.block_size)
+            if (
+                selected_backend in (None, AttentionBackendEnum.TRITON_FLASH_ATTN)
+                and dtype != torch.float32
+            ):
+                from vllm.v1.attention.backends.triton_flash_attn import (
+                    TritonFlashAttentionBackend,
+                )
+
+                if TritonFlashAttentionBackend.supports_head_size(
+                    attn_selector_config.head_size
+                ):
+                    logger.info_once(
+                        "Using the Triton/FlashAttention composite backend on "
+                        "XPU: batches with multimodal prefix masks run Triton "
+                        "Attention, causal batches run Flash Attention."
+                    )
+                    return AttentionBackendEnum.TRITON_FLASH_ATTN.get_path()
+                if selected_backend == AttentionBackendEnum.TRITON_FLASH_ATTN:
+                    raise ValueError(
+                        "TRITON_FLASH_ATTN on XPU supports head sizes "
+                        f"{TritonFlashAttentionBackend.get_supported_head_sizes()}"
+                        f", got {attn_selector_config.head_size}."
+                    )
             logger.warning_once(
                 "Flash Attention on XPU does not support multimodal prefix-LM "
                 "attention. Falling back to Triton Attention backend."
@@ -187,16 +300,14 @@ class XPUPlatform(Platform):
             )
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif selected_backend == AttentionBackendEnum.FLASH_ATTN:
-            logger.info_once("Using Flash Attention backend.")
-            return AttentionBackendEnum.FLASH_ATTN.get_path()
-        elif selected_backend:
+            return cls._get_flash_attn_path(attn_selector_config.block_size)
+        elif selected_backend is not None:
             raise ValueError(
                 f"Invalid attention backend for {cls.device_name}, "
                 f"with use_mla: {attn_selector_config.use_mla}"
             )
 
-        logger.info_once("Using Flash Attention backend.")
-        return AttentionBackendEnum.FLASH_ATTN.get_path()
+        return cls._get_flash_attn_path(attn_selector_config.block_size)
 
     @classmethod
     def get_supported_vit_attn_backends(cls) -> list["AttentionBackendEnum"]:
@@ -226,19 +337,17 @@ class XPUPlatform(Platform):
                 f"Supported backends are: "
                 f"{cls.get_supported_vit_attn_backends()}."
             )
-            logger.info_once(f"Using backend {backend} for vit attention")
+            logger.debug_once(f"Using backend {backend} for vit attention")
             return backend
 
-        logger.info_once(
+        logger.debug_once(
             f"Using backend {AttentionBackendEnum.FLASH_ATTN} for vit attention"
         )
         return AttentionBackendEnum.FLASH_ATTN
 
     @classmethod
     def set_device(cls, device: torch.device) -> None:
-        """
-        Set the device for the current platform.
-        """
+        """Set the device for the current platform."""
         torch.xpu.set_device(device)
 
     @classmethod
@@ -260,7 +369,9 @@ class XPUPlatform(Platform):
 
     @classmethod
     def get_punica_wrapper(cls) -> str:
-        xpu_use_triton_kernel = os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        xpu_use_triton_kernel = (
+            envs.VLLM_BATCH_INVARIANT or os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        )
         if not xpu_use_triton_kernel:
             return "vllm.lora.punica_wrapper.punica_xpu.PunicaWrapperXPU"
         else:
@@ -280,33 +391,60 @@ class XPUPlatform(Platform):
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
 
     @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.xpu.is_current_stream_capturing()
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # lazy import to avoid circular import
         from vllm.config import CUDAGraphMode
+
+        if envs.VLLM_BATCH_INVARIANT:
+            model_config = vllm_config.model_config
+            if model_config is not None and (
+                model_config.quantization is not None
+                or vllm_config.quant_config is not None
+            ):
+                from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+                quant_config = vllm_config.quant_config
+                # Without online overrides, block FP8 uses the W8A8 BI path.
+                # Overrides can change the activation scheme or execution kernel.
+                supported_fp8 = (
+                    isinstance(quant_config, Fp8Config)
+                    and quant_config.weight_block_size is not None
+                    and quant_config.online_quantization_config is None
+                )
+                if not supported_fp8:
+                    raise ValueError(
+                        "XPU batch invariance currently supports only unquantized "
+                        "models or block-wise FP8 models without online overrides; "
+                        f"got quantization={model_config.quantization!r}. "
+                        "Use a supported configuration or disable "
+                        "VLLM_BATCH_INVARIANT."
+                    )
+
+            cache_dtype = vllm_config.cache_config.cache_dtype
+            if cache_dtype not in ("auto", "float16", "bfloat16"):
+                raise ValueError(
+                    "XPU batch invariance currently does not support quantized "
+                    f"KV caches; got kv_cache_dtype={cache_dtype!r}. "
+                    "Use an unquantized KV cache dtype or disable "
+                    "VLLM_BATCH_INVARIANT."
+                )
 
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
 
-        # lazy import to avoid circular import
-        from vllm.utils.torch_utils import supports_xpu_graph
-
-        if not supports_xpu_graph():
+        if (
+            vllm_config.model_config is not None
+            and vllm_config.model_config.enable_sleep_mode
+            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
             compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             logger.warning_once(
-                "XPU Graph is not supported in the current PyTorch version, "
-                "disabling cudagraph_mode."
-            )
-        elif not envs.VLLM_XPU_ENABLE_XPU_GRAPH:
-            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            logger.warning_once(
-                "XPU Graph is disabled by environment variable, "
-                "please set VLLM_XPU_ENABLE_XPU_GRAPH=1 to enable it."
-            )
-        else:
-            logger.warning_once(
-                "XPU Graph support is experimental and currently only supports "
-                "single-GPU execution."
+                "XPU Graph is not compatible with sleep mode, disabling cudagraph_mode."
             )
 
         # Disable fusion passes not yet supported on XPU.
@@ -314,7 +452,6 @@ class XPUPlatform(Platform):
 
         pass_config = compilation_config.pass_config
         fusion_passes_to_disable = {
-            "fuse_gemm_comms": "Async TP",
             "fuse_allreduce_rms": "AllReduce + RMSNorm fusion",
             "fuse_attn_quant": "Attention + quant fusion",
             "fuse_act_padding": "Activation + padding fusion",
@@ -322,6 +459,12 @@ class XPUPlatform(Platform):
             "fuse_rope_kvcache_cat_mla": "RoPE + KV cache + MLA fusion",
         }
         if compilation_config.mode != CompilationMode.NONE:
+            if envs.VLLM_BATCH_INVARIANT and pass_config.fuse_norm_quant:
+                logger.warning_once(
+                    "Disabling RMSNorm + quant fusion on XPU because its "
+                    "token-count-dependent reductions are not batch invariant."
+                )
+                pass_config.fuse_norm_quant = False
             for flag, feature_name in fusion_passes_to_disable.items():
                 if getattr(pass_config, flag):
                     logger.warning_once(
@@ -360,6 +503,25 @@ class XPUPlatform(Platform):
         # This allows custom workers (like vllm-omni workers) to be used on XPU
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm.v1.worker.xpu_worker.XPUWorker"
+
+        # Batched experts can only be fed by a batched dispatch.
+        if (
+            parallel_config.enable_expert_parallel
+            and vllm_config.kernel_config.moe_backend == "batched_triton"
+            and parallel_config.all2all_backend == "allgather_reducescatter"
+        ):
+            parallel_config.all2all_backend = "alltoall_batched"
+            # The token budget was already sized for a non-batched dispatch.
+            sched = vllm_config.scheduler_config
+            sched.max_num_batched_tokens = min(
+                sched.max_num_batched_tokens,
+                sched.DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP,
+            )
+            logger.info_once(
+                "XPU MoE: using alltoall_batched dispatch, max_num_batched_tokens=%d",
+                sched.max_num_batched_tokens,
+            )
+
         if vllm_config.kv_transfer_config is not None:
             vllm_config.kv_transfer_config.enable_permute_local_kv = True
 
@@ -414,7 +576,8 @@ class XPUPlatform(Platform):
         if new_block_size == cache_config.block_size:
             return
 
-        if cache_config.mamba_cache_mode == "align":
+        pre_block_size = cache_config.block_size
+        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = new_block_size
         original_mamba_page_size_padded = cache_config.mamba_page_size_padded
         if cache_config.mamba_page_size_padded is not None:
@@ -426,12 +589,19 @@ class XPUPlatform(Platform):
             )
         cache_config.block_size = new_block_size
         logger.info(
-            "[XPU]Setting attention block size to %d tokens to ensure multiple of %d, "
-            "set mamba_page_size_padded to %d bytes accordingly, before was %d bytes.",
+            "[XPU]Setting attention block size to %d tokens to ensure multiple of %d.",
             new_block_size,
             kernel_block_size,
-            cache_config.mamba_page_size_padded,
-            original_mamba_page_size_padded,
+        )
+        if original_mamba_page_size_padded is not None:
+            logger.info(
+                "[XPU]Scaled mamba_page_size_padded from %d to %d bytes accordingly.",
+                original_mamba_page_size_padded,
+                cache_config.mamba_page_size_padded,
+            )
+        # This rounding runs after super()'s check, so check its result too.
+        cls._check_aligned_block_size(
+            vllm_config, cls._find_non_ssm_backends(vllm_config), pre_block_size
         )
 
     @classmethod
@@ -459,9 +629,21 @@ class XPUPlatform(Platform):
         return torch.float8_e4m3fn
 
     @classmethod
-    def is_data_center_gpu(cls) -> bool:
+    def is_data_center_gpu(cls) -> bool:  # unref: ignore[unused-method]
         device_name = cls.get_device_name().lower()
         return device_name.count("data center gpu") > 0
+
+    @classmethod
+    def support_fp8_query(cls) -> bool:
+        """Whether XPU attention takes an FP8 query.
+
+        VLLM_XPU_SUPPORT_FP8_QUERY overrides; if unset, on for Xe3p only.
+        """
+        if envs.VLLM_XPU_SUPPORT_FP8_QUERY is not None:
+            return envs.VLLM_XPU_SUPPORT_FP8_QUERY
+        from vllm._xpu_ops import xpu_ops
+
+        return xpu_ops.supports_fp8_compute()
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
@@ -490,7 +672,7 @@ class XPUPlatform(Platform):
         using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
         default = ["native"] if using_inductor else ["vllm_c", "native"]
 
-        return IrOpPriorityConfig.with_default(default)
+        return IrOpPriorityConfig.with_default(default, gelu_and_mul_sparse=["native"])
 
     @classmethod
     def device_count(cls) -> int:
@@ -537,9 +719,191 @@ class XPUPlatform(Platform):
         dst_cache[dst_block_indices] = _src_cache.cpu()
 
     @classmethod
+    def stateless_init_device_torch_dist_pg(
+        cls,
+        backend: str,
+        prefix_store: "PrefixStore",
+        group_rank: int,
+        group_size: int,
+        timeout: timedelta,
+    ) -> "ProcessGroup":
+        assert torch.distributed.is_xccl_available()
+        from torch.distributed import ProcessGroup
+        from torch.distributed.distributed_c10d import ProcessGroupXCCL
+
+        pg: ProcessGroup = ProcessGroup(prefix_store, group_rank, group_size)
+
+        backend_options = ProcessGroupXCCL.Options()
+        backend_options._timeout = timeout
+
+        backend_class = ProcessGroupXCCL(
+            prefix_store, group_rank, group_size, backend_options
+        )
+        backend_type = ProcessGroup.BackendType.XCCL
+        pg._set_default_backend(backend_type)
+        backend_class._set_sequence_number_for_group()
+
+        pg._register_backend(torch.device("xpu"), backend_type, backend_class)
+        return pg
+
+    @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
         return torch.xpu.get_device_properties(device_id).max_compute_units
 
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
+
+
+# Level Zero Sysman (pyzes) backed XPU platform.
+# Sysman queries device properties, memory, and topology without
+# initializing a SYCL/XPU runtime context.
+class ZesXPUPlatform(XPUPlatformBase):
+    @classmethod
+    def _get_visible_zes_devices(cls) -> list[tuple[Any, int | None]]:
+        """Return visible (handle, subdevice_id) entries honoring ZE_AFFINITY_MASK."""
+        root_gpus = pyzes_utils.get_gpu_devices()
+        physical_entries = pyzes_utils.get_physical_devices(root_gpus)
+        mask = os.environ.get(cls.device_control_env_var, "").strip()
+        if not mask:
+            visible_entries = physical_entries
+        else:
+            visible_entries = []
+            for token in (t.strip() for t in mask.split(",") if t.strip()):
+                if "." in token:
+                    root_str, sub_str = token.split(".", 1)
+                    gpu = root_gpus[int(root_str)]
+                    visible_entries.append(
+                        pyzes_utils.ZesDeviceEntry(
+                            gpu.handle, int(sub_str), gpu.is_integrated
+                        )
+                    )
+                elif "-" in token:
+                    start_str, end_str = token.split("-", 1)
+                    for idx in range(int(start_str), int(end_str) + 1):
+                        visible_entries.append(physical_entries[idx])
+                else:
+                    idx = cls.device_control_id_to_physical_device_id(token)
+                    visible_entries.append(physical_entries[idx])
+
+        # Match PyTorch/SYCL: discrete GPUs take priority when any are visible.
+        dgpu_devices = [
+            (e.handle, e.subdevice_id) for e in visible_entries if not e.is_integrated
+        ]
+        if dgpu_devices:
+            return dgpu_devices
+        return [(e.handle, e.subdevice_id) for e in visible_entries]
+
+    @classmethod
+    def _resolve_zes_device(cls, device_id: int | None) -> tuple[Any, int | None]:
+        if device_id is None:
+            device_id = torch.xpu.current_device() if torch.xpu.is_initialized() else 0
+        if platform_interface._assigned_physical_gpu_ids is not None:
+            physical_id = cls.device_id_to_physical_device_id(device_id)
+            entry = pyzes_utils.get_physical_devices()[physical_id]
+            return entry.handle, entry.subdevice_id
+        return cls._get_visible_zes_devices()[device_id]
+
+    @classmethod
+    def device_control_id_to_physical_device_id(cls, device_id: str) -> int:
+        try:
+            return int(device_id)
+        except ValueError:
+            pass
+        if "." in device_id:
+            return int(device_id.split(".", 1)[0])
+        return pyzes_utils.find_device_index_by_uuid(device_id)
+
+    @classmethod
+    def device_count(cls) -> int:
+        return len(cls._get_visible_zes_devices())
+
+    @classmethod
+    def get_device_name(cls, device_id: int = 0) -> str:
+        handle, _ = cls._resolve_zes_device(device_id)
+        return pyzes_utils.get_device_name(handle)
+
+    @classmethod
+    def get_device_uuid(cls, device_id: int = 0) -> str:
+        handle, subdevice_id = cls._resolve_zes_device(device_id)
+        return pyzes_utils.get_device_uuid(handle, subdevice_id)
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        handle, subdevice_id = cls._resolve_zes_device(device_id)
+        total_bytes = pyzes_utils.get_device_total_memory(handle, subdevice_id)
+        if total_bytes is not None:
+            return total_bytes
+        return super().get_device_total_memory(device_id)
+
+    @classmethod
+    def num_compute_units(cls, device_id: int = 0) -> int:
+        handle, _ = cls._resolve_zes_device(device_id)
+        eus = pyzes_utils.get_device_compute_units(handle)
+        if eus is not None:
+            return eus
+        return super().num_compute_units(device_id)
+
+    @classmethod
+    def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
+        """Query pyzes for physical GPU index -> PCI bus ID mapping."""
+        out: dict[int, str] = {}
+        for idx, gpu in enumerate(pyzes_utils.get_gpu_devices()):
+            if gpu.pci_bdf is not None:
+                out[idx] = gpu.pci_bdf
+        if not out:
+            raise RuntimeError("pyzes returned no GPU PCI bus ID rows")
+        return out
+
+    @classmethod
+    def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        """Get the NUMA node ID for a visible XPU device."""
+        try:
+            handle, _ = cls._resolve_zes_device(device_id)
+            bdf = pyzes_utils.get_pci_bdf(handle)
+            if bdf is None:
+                return None
+            numa_node_path = Path(f"/sys/bus/pci/devices/{bdf}/numa_node")
+            numa_node = int(numa_node_path.read_text().strip())
+            return numa_node if numa_node >= 0 else None
+        except Exception as e:
+            logger.warning("Failed to get NUMA node for XPU %d: %s", device_id, e)
+            return None
+
+    @classmethod
+    def get_all_device_numa_nodes(cls) -> list[int] | None:
+        """Get NUMA nodes for all visible XPU devices."""
+        try:
+            device_count = cls.device_count()
+            if device_count <= 0:
+                return None
+            numa_nodes: list[int] = []
+            for device_id in range(device_count):
+                numa_node = cls.get_device_numa_node(device_id)
+                if numa_node is None:
+                    logger.warning(
+                        "Could not detect NUMA node for XPU %d, "
+                        "disabling automatic NUMA binding",
+                        device_id,
+                    )
+                    return None
+                numa_nodes.append(numa_node)
+            return numa_nodes
+        except Exception as e:
+            logger.warning("Failed to get NUMA nodes for XPUs: %s", e)
+            return None
+
+
+class NonZesXPUPlatform(XPUPlatformBase):
+    @classmethod
+    def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        return None
+
+    @classmethod
+    def get_all_device_numa_nodes(cls) -> list[int] | None:
+        return None
+
+
+# Autodetect either pyzes-enabled or non-pyzes XPU platform
+# based on whether Level Zero Sysman (pyzes) is available.
+XPUPlatform = ZesXPUPlatform if pyzes_utils.is_zes_available() else NonZesXPUPlatform

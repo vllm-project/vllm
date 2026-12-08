@@ -1,12 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from typing import cast
 
 import pytest
 import torch
+from nvfp4_utils import (
+    FLOAT4_E2M1_MAX,
+    FLOAT8_E4M3_MAX,
+    break_fp4_bytes,
+    kE2M1ToFloat,
+)
 from safetensors import safe_open
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config.kernel import KernelConfig
+from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+from vllm.model_executor.kernels.linear.nvfp4.emulation import (
+    EmulationNvFp4LinearKernel,
+)
+from vllm.model_executor.layers.fused_moe import override_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -19,21 +33,33 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+from vllm.model_executor.layers.fused_moe.fused_moe import (
+    get_config_file_name,
+    get_moe_configs,
+)
+from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptNvFp4Config,
+    ModelOptNvFp4FusedMoE,
+)
 from vllm.model_executor.layers.quantization.utils import (
     nvfp4_emulation_utils,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     dequantize_to_dtype,
+    nvfp4_per_token_quant_dequant,
     ref_nvfp4_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.triton_utils import triton
+from vllm.utils.torch_utils import set_random_seed
 
 if current_platform.is_rocm():
     from vllm.platforms.rocm import on_gfx950
@@ -64,8 +90,7 @@ def loaded_model_files():
 
 
 class Nvfp4QuantizationEmulationTritonExpertsReference(TritonExperts):
-    """
-    Extension of TritonExperts to support emulated NVFP4 MoE experts.
+    """Extension of TritonExperts to support emulated NVFP4 MoE experts.
 
     It may be used for NVFP4 models when the device does not have
     native support for this dtype.
@@ -192,7 +217,7 @@ def test_nvfp4_emulation_support_check_rejects_bias_and_lora(
         moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
         activation=MoEActivation.SILU,
         in_dtype=torch.bfloat16,
-        device="cuda",
+        device=current_platform.device_type,
         routing_method=RoutingMethodType.TopK,
         **config_kwargs,
     )
@@ -627,44 +652,76 @@ def _load_nvfp4_moe_weights(
     not current_platform.is_cuda_alike(),
     reason="Triton NVFP4 kernel requires CUDA.",
 )
-@pytest.mark.parametrize("num_tokens", [1, 2, 4, 1024])
-@pytest.mark.parametrize("top_k", [4])
-@pytest.mark.parametrize("model_id", list(MOE_MODEL_CONFIGS.keys()))
 @pytest.mark.parametrize(
-    "tensor_parallel_size",
-    [pytest.param(val, id=f"tensor_parallel_size:{val}") for val in [1, 2, 4, 8]],
+    ("model_id", "num_tokens", "tensor_parallel_size", "variant"),
+    [
+        pytest.param(model, m, tp, None, id=f"{model}-M{m}-TP{tp}")
+        for model in MOE_MODEL_CONFIGS
+        for m in (1, 2, 4, 1024)
+        for tp in (1, 2, 4, 8)
+    ]
+    + [
+        pytest.param(
+            None,
+            3,
+            1,
+            (per_token, compact, hw),
+            marks=pytest.mark.skipif(hw and not on_gfx950(), reason="gfx950"),
+            id=f"masked_k-per_token={per_token}-compact={compact}-hw={hw}",
+        )
+        for per_token in (False, True)
+        for compact in (False, True)
+        for hw in (False, True)
+    ],
 )
 def test_nvfp4_moe_correctness(
-    loaded_model_files,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    model_id: str | None,
     num_tokens: int,
-    top_k: int,
-    model_id: str,
     tensor_parallel_size: int,
+    variant: tuple[bool, bool, bool] | None,
 ) -> None:
-    """Compare Nvfp4QuantizationEmulationTritonExperts (fused weight dequant + compute)
-    against the unfused reference Nvfp4QuantizationEmulationTritonExpertsReference.
+    """Check checkpoint weights against unfused MoE and variants bitwise."""
+    if model_id is not None:
+        top_k = 4
+        (
+            w1,
+            w1_scale,
+            w1_gscale,
+            w2,
+            w2_scale,
+            w2_gscale,
+            a1_gscale,
+            a2_gscale,
+            num_experts,
+            hidden_dim,
+            intermediate_size,
+        ) = _load_nvfp4_moe_weights(
+            request.getfixturevalue("loaded_model_files"),
+            model_id,
+            tensor_parallel_size,
+            max_experts=8,
+        )
+    else:
+        # Neither K=80 nor K=48 is divisible by the chosen K tile of 64.
+        # Keep this case independent of checkpoint downloads and tiling heuristics.
+        set_random_seed(42)
+        num_experts, hidden_dim, intermediate_size, top_k = 4, 80, 48, 2
 
-    Both must produce bit-identical results.
-    """
-    num_test_experts = max(8, top_k)
-    (
-        w1,
-        w1_scale,
-        w1_gscale,
-        w2,
-        w2_scale,
-        w2_gscale,
-        a1_gscale,
-        a2_gscale,
-        num_experts,
-        hidden_dim,
-        intermediate_size,
-    ) = _load_nvfp4_moe_weights(
-        loaded_model_files,
-        model_id,
-        tensor_parallel_size,
-        max_experts=num_test_experts,
-    )
+        def make_weight(n: int, k: int):
+            weight = torch.randint(
+                256, (num_experts, n, k // 2), dtype=torch.uint8, device="cuda"
+            )
+            scale = (torch.rand(num_experts, n, k // 16, device="cuda") + 0.125).to(
+                torch.float8_e4m3fn
+            )
+            return weight, scale, torch.rand(num_experts, device="cuda") * 0.25
+
+        w1, w1_scale, w1_gscale = make_weight(2 * intermediate_size, hidden_dim)
+        w2, w2_scale, w2_gscale = make_weight(hidden_dim, intermediate_size)
+        a1_gscale = a2_gscale = torch.ones((), device="cuda")
 
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
@@ -691,14 +748,14 @@ def test_nvfp4_moe_correctness(
             w2_scale=w2_scale.clone(),
         )
 
-    ref_experts = Nvfp4QuantizationEmulationTritonExpertsReference(
-        moe_config=moe_config,
-        quant_config=_make_quant_config(),
-    )
-    fused_experts = Nvfp4QuantizationEmulationTritonExperts(
-        moe_config=moe_config,
-        quant_config=_make_quant_config(),
-    )
+    per_token_activation = variant[0] if variant is not None else False
+
+    def make_fused_experts():
+        return Nvfp4QuantizationEmulationTritonExperts(
+            moe_config=moe_config,
+            quant_config=_make_quant_config(),
+            per_token_activation=per_token_activation,
+        )
 
     torch.manual_seed(42)
     hidden_states = torch.randn(
@@ -718,14 +775,6 @@ def test_nvfp4_moe_correctness(
     ws13_size = num_tokens * top_k * max(intermediate_size, K)
     ws2_size = num_tokens * top_k * max(N, K)
 
-    workspace13_ref = torch.zeros(ws13_size, dtype=torch.bfloat16, device="cuda")
-    workspace2_ref = torch.zeros(ws2_size, dtype=torch.bfloat16, device="cuda")
-    output_ref = torch.zeros(num_tokens, K, dtype=torch.bfloat16, device="cuda")
-
-    workspace13_fused = torch.zeros_like(workspace13_ref)
-    workspace2_fused = torch.zeros_like(workspace2_ref)
-    output_fused = torch.zeros_like(output_ref)
-
     apply_kwargs = dict(
         hidden_states=hidden_states,
         w1=w1,
@@ -741,32 +790,264 @@ def test_nvfp4_moe_correctness(
         apply_router_weight_on_input=False,
     )
 
-    # Unfused reference.
-    ref_experts.apply(
-        output=output_ref,
-        workspace13=workspace13_ref,
-        workspace2=workspace2_ref,
-        **apply_kwargs,
-    )
+    def run(experts):
+        output = torch.zeros_like(hidden_states)
+        experts.apply(
+            output=output,
+            workspace13=hidden_states.new_zeros(ws13_size),
+            workspace2=hidden_states.new_zeros(ws2_size),
+            **apply_kwargs,
+        )
+        assert torch.isfinite(output).all(), "NVFP4 MoE produced non-finite outputs"
+        return output
 
-    # Fused implementation.
-    fused_experts.apply(
-        output=output_fused,
-        workspace13=workspace13_fused,
-        workspace2=workspace2_fused,
-        **apply_kwargs,
-    )
+    fused_experts = make_fused_experts()
+    if variant is None:
+        ref_experts = Nvfp4QuantizationEmulationTritonExpertsReference(
+            moe_config=moe_config,
+            quant_config=_make_quant_config(),
+        )
+        # Fused and unfused GEMMs can lower to different MMA tilings on
+        # H100, MI325, and MI300; require exact equality on gfx950.
+        torch.testing.assert_close(
+            run(fused_experts),
+            run(ref_experts),
+            atol=0.0 if on_gfx950() else 0.02,
+            rtol=0,
+        )
+        return
 
-    # Not strict equality on H100, MI325, MI300 (< 0.1% elements).
-    # The fused on-the-fly dequant path can lower to a slightly
-    # different Triton/MMA tiling than the pre-dequantized
-    # reference; experiments with reference-like tiling/masking
-    # reduced some diffs were not kept because they regress
-    # the fused kernel speed.
-    # Strict equality validated on MI355.
+    _, compact_scale_load, hw_decode = variant
+    base_config = dict(
+        BLOCK_SIZE_M=16, BLOCK_SIZE_N=32, BLOCK_SIZE_K=64, GROUP_SIZE_M=1
+    )
+    ref_experts = make_fused_experts()
+    ref_experts.use_gfx950_fp4_cvt = False
+    with override_config(base_config):
+        expected = run(ref_experts)
+
+    # Use different flags for FC1 and FC2 to check that each stage sees its
+    # own config. Both mask a K tail, including the compact scale load.
+    fc1 = {**base_config, "COMPACT_SCALE_LOAD": compact_scale_load}
+    fc2 = {**base_config, "COMPACT_SCALE_LOAD": not compact_scale_load}
+    if hw_decode:
+        assert (
+            fused_experts.use_gfx950_fp4_cvt
+        )  # Also true for static activation scales.
+        config_path = tmp_path / get_config_file_name(
+            num_experts, intermediate_size, "nvfp4_emulation"
+        )
+        config_path.write_text(json.dumps({num_tokens: {"fc1": fc1, "fc2": fc2}}))
+        # The config cache is keyed by shape, not by the override directory.
+        with monkeypatch.context() as mp:
+            mp.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+            get_moe_configs.cache_clear()
+            try:
+                cfg1, cfg2 = fused_experts._get_gemm_configs(
+                    w1, w2, hidden_states.dtype, num_tokens, top_k
+                )
+                assert cfg1 == {**fc1, "USE_GFX950_FP4_CVT": True}
+                assert cfg2 == {**fc2, "USE_GFX950_FP4_CVT": True}
+                actual = run(fused_experts)
+            finally:
+                get_moe_configs.cache_clear()
+    else:
+        monkeypatch.setattr(fused_experts, "_get_gemm_configs", lambda *_: (fc1, fc2))
+        actual = run(fused_experts)
+
+    # Same packed weights, activation mode, and tiles; changing only decode
+    # and scale loading must preserve every output bit, including signed zero.
     torch.testing.assert_close(
-        output_fused,
-        output_ref,
-        atol=0.0 if on_gfx950() else 0.02,
-        rtol=0,
+        actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires Triton")
+@pytest.mark.parametrize("m", [0, 1, 3])
+def test_nvfp4_per_token_quant_dequant(m: int) -> None:
+    x = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
+    if m == 3:
+        x[1] *= 16
+        x[2].zero_()
+    reference = []
+    for row in x.split(1):
+        if row.numel() and (amax := row.abs().max().float()).item() > 0:
+            scale = (448 * FLOAT4_E2M1_MAX) / amax
+            reference.append(ref_nvfp4_quant_dequant(row, scale, block_size=16))
+        else:
+            reference.append(row)
+    torch.testing.assert_close(
+        nvfp4_per_token_quant_dequant(x),
+        torch.cat(reference) if reference else x,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 emulation")
+@pytest.mark.parametrize("moe_backend", ["auto", "emulation", "cutlass"])
+def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
+    """The oracle accepts emulation and rejects an incompatible explicit backend."""
+    moe = FusedMoEConfig(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        num_local_experts=4,
+        num_logical_experts=4,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        routing_method=RoutingMethodType.TopK,
+        moe_backend=moe_backend,
+    )
+    config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
+    config.moe_activation_override = kNvfp4DynamicToken
+    with set_current_vllm_config(VllmConfig()):
+        if moe_backend == "cutlass":
+            with pytest.raises(ValueError, match="does not support per-token NVFP4"):
+                ModelOptNvFp4FusedMoE(config, moe)
+        else:
+            method = ModelOptNvFp4FusedMoE(config, moe)
+            assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+            assert method.per_token_activation
+
+
+def _dense_nvfp4_reference(
+    layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    """Decode E2M1 nibbles and both scale levels without production helpers."""
+    levels = kE2M1ToFloat.cpu()
+    weight = break_fp4_bytes(layer.weight.cpu(), torch.float32)
+    weight *= (
+        layer.weight_scale.cpu().float() * layer.weight_global_scale.cpu()
+    ).repeat_interleave(16, dim=-1)
+    blocks = x.cpu().float().reshape(x.shape[0], -1, 16)
+    global_scale = layer.input_global_scale_inv.cpu()
+    scales = (
+        (blocks.abs().amax(-1, keepdim=True) * (1.0 / FLOAT4_E2M1_MAX) * global_scale)
+        .clamp(max=FLOAT8_E4M3_MAX)
+        .to(torch.float8_e4m3fn)
+        .float()
+    )
+    inverse = torch.where(scales == 0, 0, global_scale / scales)
+    scaled = (blocks * inverse).abs().clamp(max=FLOAT4_E2M1_MAX)
+    distances = (scaled.unsqueeze(-1) - levels).abs()
+    # E2M1 ties round to the even significand (even encoding).
+    nearest_mask = distances == distances.amin(-1, keepdim=True)
+    even_mask = nearest_mask & (torch.arange(8, device="cpu") % 2 == 0)
+    candidates = torch.where(even_mask.any(-1, keepdim=True), even_mask, nearest_mask)
+    nearest = candidates.to(torch.int8).argmax(-1)
+    activation = levels[nearest] * blocks.sign() * (scales / global_scale)
+    expected = activation.reshape_as(x).to(x.dtype) @ weight.to(x.dtype).T
+    if bias is not None:
+        expected += bias.cpu()
+    return expected
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 fallback")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("m,n,k", [(1, 32, 64), (17, 128, 256)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_nvfp4_dense_emulation(
+    dtype: torch.dtype, m: int, n: int, k: int, with_bias: bool
+) -> None:
+    """W4A4 fallback preserves packed scales, bias and outputs across replay."""
+    set_random_seed(47)
+    layer = torch.nn.Module()
+    # Every signed E2M1 code appears, including both zero encodings.
+    codes = (torch.randperm(n * k, device="cuda") % 16).reshape(n, k)
+    layer.weight = (codes[:, ::2] | (codes[:, 1::2] << 4)).to(torch.uint8)
+    layer.weight_scale = (
+        torch.arange(n * k // 16, device="cuda").reshape(n, k // 16) % 7 / 8
+    ).to(torch.float8_e4m3fn)
+    layer.weight_global_scale = torch.tensor(0.25, device="cuda")
+    layer.input_global_scale_inv = torch.tensor(3.0, device="cuda")
+    x = torch.randn(m, k, device="cuda", dtype=dtype)
+    x[:, :16] = 0
+    bias = torch.randn(n, device="cuda", dtype=dtype) if with_bias else None
+    with set_current_vllm_config(
+        VllmConfig(kernel_config=KernelConfig(linear_backend="emulation"))
+    ):
+        kernel = init_nvfp4_linear_kernel()
+    assert isinstance(kernel, EmulationNvFp4LinearKernel)
+    kernel.process_weights_after_loading(layer)
+    original_weight = layer.weight.clone()
+    original_scale = layer.weight_scale.view(torch.uint8).clone()
+    actual = kernel.apply_weights(layer, x, bias)
+    torch.testing.assert_close(
+        actual.cpu(), _dense_nvfp4_reference(layer, x, bias), atol=0.03, rtol=0.01
+    )
+    assert actual.abs().max() > 0.1
+    saved = actual.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = kernel.apply_weights(layer, x, bias)
+    for sign in (-1, 1):
+        x.mul_(sign * 0.75)
+        graph.replay()
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(
+            captured.cpu(), _dense_nvfp4_reference(layer, x, bias), atol=0.03, rtol=0.01
+        )
+        torch.testing.assert_close(actual, saved, atol=0, rtol=0)
+    assert torch.equal(layer.weight, original_weight)
+    assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("invert_global_scales", [True, False])
+@pytest.mark.parametrize("experts_per_chunk", [1, 2, 3, 8])
+def test_dequantize_nvfp4_moe_weights_chunked_matches_full(
+    experts_per_chunk: int, invert_global_scales: bool, monkeypatch
+) -> None:
+    """Chunked dequantization must equal the single-chunk dequantization exactly.
+
+    5 experts cover one expert per chunk, a smaller last chunk (2, 3) and a
+    chunk larger than the number of experts (8).
+    """
+    set_random_seed(0)
+    device = torch.device(current_platform.device_type)
+    num_experts, hidden, inter, group = 5, 64, 32, 16
+
+    def packed(rows: int, cols: int) -> torch.Tensor:
+        return torch.randint(
+            0, 256, (num_experts, rows, cols // 2), dtype=torch.uint8, device=device
+        )
+
+    def block_scale(rows: int, cols: int) -> torch.Tensor:
+        scale = torch.rand(num_experts, rows, cols // group, device=device) * 4 + 0.5
+        return scale.to(torch.float8_e4m3fn)
+
+    w13_packed, w13_scale = packed(2 * inter, hidden), block_scale(2 * inter, hidden)
+    w2_packed, w2_scale = packed(hidden, inter), block_scale(hidden, inter)
+    w13_global = torch.rand(num_experts, 2, device=device) + 0.5
+    w2_global = torch.rand(num_experts, device=device) + 0.5
+
+    args = (w13_packed, w13_scale, w13_global, w2_packed, w2_scale, w2_global)
+    dtype = torch.float32
+    # The default chunk budget holds all experts at once.
+    ((_, expected_w13, expected_w2),) = (
+        nvfp4_emulation_utils.dequantize_nvfp4_moe_weights(
+            *args, dtype, invert_global_scales=invert_global_scales
+        )
+    )
+
+    expert_bytes = dtype.itemsize * 2 * (w13_packed[0].numel() + w2_packed[0].numel())
+    monkeypatch.setattr(
+        nvfp4_emulation_utils,
+        "_DEQUANT_CHUNK_BYTES",
+        experts_per_chunk * expert_bytes,
+    )
+    chunks = list(
+        nvfp4_emulation_utils.dequantize_nvfp4_moe_weights(
+            *args, dtype, invert_global_scales=invert_global_scales
+        )
+    )
+
+    expected_starts = list(range(0, num_experts, experts_per_chunk))
+    assert [c[0].start for c in chunks] == expected_starts
+    assert chunks[-1][0].stop == num_experts
+    assert torch.equal(torch.cat([c[1] for c in chunks]), expected_w13)
+    assert torch.equal(torch.cat([c[2] for c in chunks]), expected_w2)

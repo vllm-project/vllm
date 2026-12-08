@@ -76,11 +76,11 @@ def create_concrete_args(graph: fx.GraphModule, size: int) -> list[Any]:
     return args
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class RangeEntry:
     compile_range: Range
     compiled: bool = False
-    runnable: Callable[..., Any] = None  # type: ignore
+    runnable: Callable[..., Any] = None
 
 
 class PiecewiseBackend:
@@ -96,8 +96,7 @@ class PiecewiseBackend:
         compiled_runnables: dict[str, Callable[..., Any]] | None = None,
         submod_name: str = "",
     ):
-        """
-        The backend for piecewise compilation.
+        """The backend for piecewise compilation.
         It mainly handles the compilation of static shapes and
         dispatching based on runtime shape.
 

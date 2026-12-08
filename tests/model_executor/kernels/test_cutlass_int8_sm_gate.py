@@ -10,9 +10,9 @@ gate directly by mocking the platform predicate, no GPU needed.
 
 import pytest
 
-import vllm.model_executor.kernels.linear.scaled_mm.cutlass as cutlass_mod
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassInt8ScaledMMLinearKernel,
+import vllm.model_executor.kernels.linear.int8.cutlass as cutlass_mod
+from vllm.model_executor.kernels.linear.int8.cutlass import (
+    CutlassInt8LinearKernel,
 )
 
 
@@ -26,19 +26,19 @@ def _force_cuda(monkeypatch):
 @pytest.mark.parametrize("cc", [121, 120, 100])
 def test_cutlass_int8_declines_on_sm100_plus(cc):
     # sm_100 (B200), sm_120 (RTX 5090), sm_121 (GB10 / DGX Spark).
-    supported, reason = CutlassInt8ScaledMMLinearKernel.is_supported(cc)
+    supported, reason = CutlassInt8LinearKernel.is_supported(cc)
     assert supported is False
     assert reason is not None
 
 
 @pytest.mark.parametrize("cc", [90, 89, 80, 75])
 def test_cutlass_int8_supported_below_sm100(cc):
-    supported, reason = CutlassInt8ScaledMMLinearKernel.is_supported(cc)
+    supported, reason = CutlassInt8LinearKernel.is_supported(cc)
     assert supported is True
     assert reason is None
 
 
 def test_cutlass_int8_supported_when_capability_unknown():
     # compute_capability=None must not spuriously decline (back-compat).
-    supported, _ = CutlassInt8ScaledMMLinearKernel.is_supported(None)
+    supported, _ = CutlassInt8LinearKernel.is_supported(None)
     assert supported is True

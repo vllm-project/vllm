@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 use serde_default::DefaultFromSerde;
 
-use crate::protocol::structured_outputs::StructuredOutputsParams;
+use crate::protocol::structured_outputs::EngineCoreStructuredOutputsParams;
+use crate::protocol::tensor::WireNdArray;
 
 fn default_top_p() -> f32 {
     1.0
@@ -20,6 +22,10 @@ fn default_temperature() -> f32 {
     1.0
 }
 
+fn default_watermarking() -> bool {
+    true
+}
+
 fn default_max_tokens() -> u32 {
     16
 }
@@ -29,12 +35,12 @@ fn default_max_tokens() -> u32 {
 ///
 /// Mirrors Python's `RepetitionDetectionParams`:
 /// <https://github.com/vllm-project/vllm/blob/f22d6e026798a74e6542a52ef776c054f2de572a/vllm/sampling_params.py#L109-L144>
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepetitionDetectionParams {
     /// Maximum N-gram size to check. 0 disables detection.
     pub max_pattern_size: u32,
     /// Minimum N-gram size to check. Defaults to 1 when zero.
-    #[serde(default)]
     pub min_pattern_size: u32,
     /// Minimum number of repetitions to trigger detection (must be >= 2).
     pub min_count: u32,
@@ -68,6 +74,9 @@ pub struct EngineCoreSamplingParams {
     /// greedy sampling.
     #[serde(default = "default_temperature")]
     pub temperature: f32,
+    /// Whether to apply the engine's configured watermark to this request.
+    #[serde(default = "default_watermarking")]
+    pub watermarking: bool,
     /// Cumulative probability threshold for nucleus sampling.
     #[serde(default = "default_top_p")]
     pub top_p: f32,
@@ -94,6 +103,11 @@ pub struct EngineCoreSamplingParams {
     ///
     /// `None` disables prompt logprobs. `-1` requests the full vocabulary.
     pub prompt_logprobs: Option<i32>,
+    /// `[num_rows, num_ids]` candidate token IDs per scored causal prompt row,
+    /// `-1` padding shorter rows.
+    pub prompt_logprob_token_ids: Option<WireNdArray>,
+    /// First causal prompt row to score; `None` scores from the first row.
+    pub prompt_logprob_start: Option<u32>,
     /// Minimum probability threshold for token sampling.
     pub min_p: f32,
     /// Frequency penalty applied by the sampler.
@@ -131,7 +145,7 @@ pub struct EngineCoreSamplingParams {
     #[serde(rename = "_bad_words_token_ids")]
     pub bad_words_token_ids: Option<Vec<Vec<u32>>>,
     /// Parameters for configuring structured outputs (guided decoding).
-    pub structured_outputs: Option<StructuredOutputsParams>,
+    pub structured_outputs: Option<EngineCoreStructuredOutputsParams>,
     /// Specific token IDs for which log probabilities should be returned at
     /// each position.
     ///
@@ -148,6 +162,11 @@ pub struct EngineCoreSamplingParams {
     /// Number of prompt tokens to skip from returned routed-expert data.
     /// A value of zero returns routing data for the entire prompt.
     pub routed_experts_prompt_start: u32,
+    /// Number of newly generated tokens to batch into each streamed output.
+    /// The first and final outputs are always emitted immediately. Engine-core
+    /// ignores it; [`EngineCoreClient::call`](crate::EngineCoreClient::call)
+    /// batches output deliveries by it.
+    pub stream_interval: Option<NonZeroU32>,
 }
 
 impl EngineCoreSamplingParams {
@@ -155,6 +174,7 @@ impl EngineCoreSamplingParams {
     pub fn for_test() -> Self {
         Self {
             temperature: 1.0,
+            watermarking: true,
             top_p: 1.0,
             top_k: 0,
             seed: None,
@@ -163,6 +183,8 @@ impl EngineCoreSamplingParams {
             thinking_token_budget: None,
             logprobs: None,
             prompt_logprobs: None,
+            prompt_logprob_token_ids: None,
+            prompt_logprob_start: None,
             min_p: 0.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
@@ -179,6 +201,7 @@ impl EngineCoreSamplingParams {
             skip_reading_prefix_cache: None,
             extra_args: None,
             routed_experts_prompt_start: 0,
+            stream_interval: None,
         }
     }
 }
@@ -187,8 +210,26 @@ impl EngineCoreSamplingParams {
 mod tests {
     use rmpv::Value;
 
+    use super::RepetitionDetectionParams;
     use crate::protocol::decode_msgpack;
     use crate::protocol::request::EngineCoreRequest;
+
+    /// Like Python, omitted fields default to 0, and `null` is still rejected.
+    #[test]
+    fn repetition_detection_params_default_omitted_fields() {
+        let parse = |json| serde_json::from_str::<RepetitionDetectionParams>(json);
+        let params = |max_pattern_size, min_count| RepetitionDetectionParams {
+            max_pattern_size,
+            min_pattern_size: 0,
+            min_count,
+        };
+
+        assert_eq!(parse("{}").unwrap(), params(0, 0));
+        assert_eq!(parse(r#"{"max_pattern_size": 4}"#).unwrap(), params(4, 0));
+        assert_eq!(parse(r#"{"min_count": 3}"#).unwrap(), params(0, 3));
+        assert!(parse(r#"{"max_pattern_size": null}"#).is_err());
+        assert!(parse(r#"{"min_count": "3"}"#).is_err());
+    }
 
     /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields
     /// must fall back to defaults. `python_compat` can't catch this since Rust
@@ -204,10 +245,11 @@ mod tests {
         ]);
         let request = Value::Array(vec![
             Value::from("req-omit-defaults"),
+            // Prompt token ids as a uint32 ndarray tuple with raw-view data.
             Value::Array(vec![
-                Value::from(1u32),
-                Value::from(2u32),
-                Value::from(3u32),
+                Value::from("=u4"),
+                Value::Array(vec![Value::from(3)]),
+                Value::Ext(3, bytemuck::cast_slice::<u32, u8>(&[1, 2, 3]).to_vec()),
             ]),
             Value::Nil,
             sampling_params,
@@ -229,6 +271,7 @@ mod tests {
 
         // Omitted fields -> Python defaults.
         assert_eq!(sampling.temperature, 1.0);
+        assert!(sampling.watermarking);
         assert_eq!(sampling.top_p, 1.0);
         assert_eq!(sampling.top_k, 0);
         assert_eq!(sampling.seed, None);

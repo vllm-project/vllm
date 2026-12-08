@@ -5,47 +5,60 @@ pub(crate) mod convert;
 mod types;
 mod validate;
 
-use std::convert::Infallible;
 use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
-use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use futures::{Stream, StreamExt as _, pin_mut};
+use futures::{StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info};
 use tracing_futures::Instrument as _;
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream, ChatEventStreamTrait,
     ChatRequest, CollectedAssistantMessage, FinishReason,
 };
 use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_llm::WeightVersionSpan;
+use vllm_text::DecodedLogprobs;
 
 use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, bail_server_error, chat_submit_error, server_error};
+use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
-    ChatCompletionStreamChoice, ChatCompletionStreamResponse, ChatMessageDelta,
+    ChatCompletionStreamChoice, ChatCompletionStreamPrompt, ChatCompletionStreamResponse,
+    ChatMessageDelta,
+};
+use crate::routes::openai::utils::choices::{
+    ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
 use crate::routes::openai::utils::logprobs::{
     decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
 };
+use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, FunctionCallDelta, FunctionCallResponse, StreamResponseEnvelope, ToolCall,
     ToolCallDelta, Usage,
 };
 use crate::routes::openai::utils::usage::ContinuousUsage;
-use crate::routes::openai::utils::validated_json::ValidatedJson;
+use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
+use crate::routes::output_log::{
+    LoggedOutput, StreamDeltaLog, assistant_output_text, chat_output_text,
+};
 use crate::state::AppState;
-use crate::utils::{ResolvedRequestContext, resolve_request_context, unix_timestamp};
+use crate::utils::npy_base64;
+use crate::utils::{
+    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
+    unix_timestamp,
+};
 
 pub(crate) fn lower_chat_request(
     request: ChatCompletionRequest,
@@ -60,17 +73,24 @@ pub(crate) fn lower_chat_request(
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
-) -> Response {
+    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = body?;
     let stream = body.stream;
-    let request_context = resolve_request_context(&headers, body.request_id.as_deref());
+    let request_context =
+        resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
-    let lora_resolution = state.resolve_model_with_loras(requested_model).await;
+    let lora_resolution = state
+        .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
+        .await;
 
-    let prepared = match prepare_chat_request(body, &lora_resolution, request_context) {
-        Ok(prepared) => prepared,
-        Err(error) => return error.into_response(),
-    };
+    let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
+    validate_max_output_tokens(
+        "max_completion_tokens",
+        prepared.chat_request.sampling_params.max_tokens,
+        state.llm().info().max_model_len,
+    )?;
     let request_span = tracing::info_span!(
         "chat_completions",
         request_id = %prepared.request_id,
@@ -79,44 +99,102 @@ pub async fn chat_completions(
 
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
-
-    let chat_stream =
-        match state.chat.chat(prepared.chat_request).instrument(request_span.clone()).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                return chat_submit_error("failed to submit chat request", error).into_response();
-            }
-        };
+    // Like Python, report reasoning-token details only when a reasoning parser
+    // is configured to count them.
+    let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
+    let chat_streams = match prepared.beam_search {
+        // The search finishes before the response starts, so a stream sends
+        // each beam whole, as Python's does.
+        Some(params) => (state.chat.beam_search(prepared.chat_request, params))
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to run beam search", error))?,
+        None => state
+            .chat
+            .chat_n(prepared.chat_request, prepared.n)
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to submit chat request", error))?,
+    };
 
     if stream {
-        let chunk_stream = chat_completion_chunk_stream(
-            chat_stream,
-            prepared.request_id,
-            prepared.response_model,
-            created,
-            api_server_options,
-            prepared.options,
-        );
-        let sse_stream = chat_completion_sse_stream(chunk_stream).instrument(request_span);
+        let chunk_streams = chat_streams
+            .into_iter()
+            .map(|mut chat_stream| {
+                let prompt_text = chat_stream.take_prompt_text();
+                chat_completion_chunk_stream(
+                    chat_stream,
+                    prompt_text,
+                    prepared.request_id.clone(),
+                    prepared.response_model.clone(),
+                    created,
+                    state.system_fingerprint.clone(),
+                    api_server_options,
+                    count_reasoning_tokens,
+                    prepared.options.clone(),
+                )
+            })
+            .collect();
+        let sse_stream =
+            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
 
-        Sse::new(sse_stream).into_response()
+        Ok(sse_response(
+            sse_stream,
+            api_server_options.sse_keep_alive_interval,
+        ))
     } else {
-        let response = match collect_chat_completion(
-            chat_stream,
-            prepared.request_id,
-            prepared.response_model,
-            created,
-            api_server_options,
-            prepared.options,
-        )
+        let responses = future::try_join_all(chat_streams.into_iter().map(|chat_stream| {
+            collect_chat_completion(
+                chat_stream,
+                prepared.request_id.clone(),
+                prepared.response_model.clone(),
+                created,
+                state.system_fingerprint.clone(),
+                api_server_options,
+                count_reasoning_tokens,
+                prepared.options.clone(),
+            )
+        }))
         .instrument(request_span.clone())
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => return error.into_response(),
-        };
+        .await?;
+        Ok(Json(merge_choice_responses(responses)).into_response())
+    }
+}
 
-        Json(response).into_response()
+impl ChoiceResponse for ChatCompletionResponse {
+    fn set_choice_index(&mut self, index: u32) {
+        for choice in &mut self.choices {
+            choice.index = index;
+        }
+    }
+
+    fn usage_mut(&mut self) -> Option<&mut Usage> {
+        self.usage.as_mut()
+    }
+
+    fn clear_metrics(&mut self) {
+        self.metrics = None;
+    }
+
+    fn append_choices(&mut self, other: Self) {
+        self.choices.extend(other.choices);
+    }
+}
+
+impl ChoiceChunk for ChatCompletionStreamResponse {
+    fn set_choice_index(&mut self, index: u32) {
+        for choice in &mut self.choices {
+            choice.index = index;
+        }
+    }
+
+    fn final_usage_mut(&mut self) -> Option<&mut Usage> {
+        // OpenAI's final usage chunk is the one chunk without choices.
+        self.choices.is_empty().then_some(self.usage.as_mut()).flatten()
+    }
+
+    fn clear_metrics(&mut self) {
+        self.metrics = None;
     }
 }
 
@@ -125,11 +203,16 @@ async fn collect_chat_completion(
     request_id: String,
     response_model: String,
     created: u64,
+    system_fingerprint: Option<String>,
     ApiServerOptions {
         enable_log_requests,
+        log_outputs,
         enable_prompt_tokens_details,
+        default_return_tokens_as_token_ids,
+        enable_per_request_metrics,
         ..
     }: ApiServerOptions,
+    count_reasoning_tokens: bool,
     ResponseOptions {
         // Ignored: non-streaming responses always include usage.
         include_usage: _,
@@ -142,26 +225,33 @@ async fn collect_chat_completion(
         echo,
         return_token_ids,
         return_tokens_as_token_ids,
+        return_weight_versions,
         is_named_tool_choice,
     }: ResponseOptions,
 ) -> Result<ChatCompletionResponse, ApiError> {
-    let collected = stream.collect_message().await.map_err(|error| {
-        server_error!(
-            "failed to collect chat completion response: {}",
-            error.to_report_string()
-        )
-    })?;
+    let return_tokens_as_token_ids =
+        return_tokens_as_token_ids.unwrap_or(default_return_tokens_as_token_ids);
+    let collected = stream
+        .collect_message()
+        .await
+        .map_err(|error| chat_request_error("failed to collect chat completion response", error))?;
     let CollectedAssistantMessage {
         message,
         prompt_token_ids,
+        prompt_text,
         prompt_logprobs,
         logprobs,
         token_ids,
         usage,
+        timestamps,
+        spec_decode_metrics,
         finish_reason,
         kv_transfer_params,
         ec_transfer_params,
+        weight_versions,
+        routed_experts,
     } = collected;
+    let routed_experts = routed_experts.as_ref().map(npy_base64).transpose()?;
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
     let saw_tool_calls = message.tool_calls().next().is_some();
     let reasoning = message.reasoning();
@@ -184,10 +274,19 @@ async fn collect_chat_completion(
         })
         .collect::<Vec<_>>();
     let logprobs = if requested_logprobs && include_output_metadata {
+        let logprobs = match logprobs {
+            Some(logprobs) => logprobs,
+            // A request that generated nothing, such as one aborted during
+            // prefill, has no positions to report.
+            None if token_ids.is_empty() => DecodedLogprobs {
+                positions: Vec::new(),
+            },
+            None => {
+                bail_server_error!("chat response requested logprobs but generation returned none")
+            }
+        };
         Some(decoded_logprobs_to_openai_chat(
-            logprobs.as_ref().ok_or_else(|| {
-                server_error!("chat response requested logprobs but generation returned none")
-            })?,
+            &logprobs,
             output_top_logprobs,
             return_tokens_as_token_ids,
         )?)
@@ -195,14 +294,22 @@ async fn collect_chat_completion(
         None
     };
     let prompt_logprobs = if include_prompt_logprobs {
-        Some(prompt_logprobs_to_maps(
-            prompt_logprobs.as_ref(),
-            &prompt_token_ids,
-        )?)
+        Some(prompt_logprobs_to_maps(prompt_logprobs.as_ref()))
     } else {
         None
     };
-    let usage = Usage::from_token_usage(usage, enable_prompt_tokens_details);
+    let metrics = PerRequestMetrics::from_request(
+        enable_per_request_metrics,
+        timestamps,
+        usage.output_token_count,
+        spec_decode_metrics,
+        None,
+    );
+    let usage = Usage::from_token_usage(
+        usage.engine,
+        enable_prompt_tokens_details,
+        count_reasoning_tokens.then_some(usage.reasoning_tokens),
+    );
 
     if enable_log_requests {
         info!(
@@ -214,6 +321,30 @@ async fn collect_chat_completion(
         );
     }
 
+    let content = match &echo {
+        Some(prefix) => Some(format!("{prefix}{}", message.text())),
+        None => Some(message.text()).filter(|t| !t.is_empty()),
+    };
+    if log_outputs.logs_complete() {
+        let output = chat_output_text(
+            content.as_deref().unwrap_or_default(),
+            tool_calls.iter().map(|call| {
+                (
+                    call.function.name.as_str(),
+                    call.function.arguments.as_deref().unwrap_or_default(),
+                )
+            }),
+        );
+        if !output.is_empty() {
+            log_outputs.log(
+                LoggedOutput::Response,
+                &output,
+                Some(&token_ids),
+                Some(&finish_reason),
+            );
+        }
+    }
+
     Ok(ChatCompletionResponse {
         id: request_id,
         object: "chat.completion".to_string(),
@@ -223,10 +354,11 @@ async fn collect_chat_completion(
             index: 0,
             message: ChatCompletionMessage {
                 role: AssistantRole,
-                content: match &echo {
-                    Some(prefix) => Some(format!("{prefix}{}", message.text())),
-                    None => Some(message.text()).filter(|t| !t.is_empty()),
-                },
+                content,
+                refusal: None,
+                annotations: None,
+                audio: None,
+                function_call: None,
                 tool_calls,
                 reasoning: if include_reasoning { reasoning } else { None },
             },
@@ -234,11 +366,16 @@ async fn collect_chat_completion(
             finish_reason: Some(finish_reason),
             stop_reason,
             token_ids: (return_token_ids && include_output_metadata).then_some(token_ids),
+            routed_experts,
+            weight_versions: weight_versions.filter(|_| return_weight_versions),
         }],
+        service_tier: None,
         usage: Some(usage),
-        system_fingerprint: None,
+        metrics,
+        system_fingerprint,
         prompt_logprobs,
         prompt_token_ids: return_token_ids.then(|| prompt_token_ids.to_vec()),
+        prompt_text,
         kv_transfer_params,
         ec_transfer_params,
     })
@@ -248,14 +385,21 @@ async fn collect_chat_completion(
 #[try_stream]
 async fn chat_completion_chunk_stream(
     mut stream: impl ChatEventStreamTrait + Unpin,
+    mut prompt_text: Option<String>,
     request_id: String,
     response_model: String,
     created: u64,
+    system_fingerprint: Option<String>,
     ApiServerOptions {
         enable_log_requests,
+        log_outputs,
         enable_prompt_tokens_details,
+        default_return_tokens_as_token_ids,
+        enable_per_request_metrics,
+        force_include_usage,
         ..
     }: ApiServerOptions,
+    count_reasoning_tokens: bool,
     ResponseOptions {
         include_usage,
         include_continuous_usage,
@@ -267,10 +411,15 @@ async fn chat_completion_chunk_stream(
         echo,
         return_token_ids,
         return_tokens_as_token_ids,
+        return_weight_versions,
         is_named_tool_choice,
     }: ResponseOptions,
     mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
 ) -> Result<(), ApiError> {
+    let return_tokens_as_token_ids =
+        return_tokens_as_token_ids.unwrap_or(default_return_tokens_as_token_ids);
+    let include_usage = include_usage || force_include_usage;
+    let include_continuous_usage = include_continuous_usage || force_include_usage;
     let envelope = Arc::new(StreamResponseEnvelope::new(
         request_id,
         "chat.completion.chunk",
@@ -283,7 +432,8 @@ async fn chat_completion_chunk_stream(
     // starts or ends, omit its token metadata as well as its visible delta.
     let mut inside_hidden_reasoning = false;
     let mut suppress_current_update_metadata = false;
-    let mut continuous_usage = ContinuousUsage::default();
+    let mut continuous_usage = ContinuousUsage::new(count_reasoning_tokens);
+    let mut delta_log = log_outputs.logs_deltas().then(|| StreamDeltaLog::new(log_outputs));
 
     /// Yield a chunk with optional continuous usage attached.
     macro_rules! yield_chunk {
@@ -311,9 +461,10 @@ async fn chat_completion_chunk_stream(
             }) => {
                 continuous_usage.set_prompt_tokens(prompt_token_ids.len());
                 let mut chunk = start_chunk(&envelope);
-                if return_token_ids {
-                    chunk.prompt_token_ids = Some(prompt_token_ids.to_vec());
-                }
+                chunk.prompt = Some(ChatCompletionStreamPrompt {
+                    prompt_token_ids: return_token_ids.then(|| prompt_token_ids.to_vec()),
+                    prompt_text: prompt_text.take(),
+                });
                 yield_chunk!(chunk);
                 // When echo=true, emit the last assistant message content as a delta chunk.
                 if let Some(echo_text) = &echo {
@@ -324,10 +475,26 @@ async fn chat_completion_chunk_stream(
                     ));
                 }
             }
-            Ok(ChatEvent::BlockDelta { kind, delta, .. }) => {
+            Ok(ChatEvent::BlockDelta {
+                kind,
+                delta,
+                token_count,
+                ..
+            }) => {
+                // The count is per-delta and follows the decoder clock; it is
+                // fed even when the reasoning delta itself is hidden from the
+                // client (`include_reasoning=false`).
+                if matches!(kind, AssistantBlockKind::Reasoning)
+                    && let Some(token_count) = token_count
+                {
+                    continuous_usage.add_reasoning_tokens(token_count);
+                }
                 let include_delta =
                     include_reasoning || !matches!(kind, AssistantBlockKind::Reasoning);
                 if include_delta {
+                    if let Some(delta_log) = delta_log.as_mut() {
+                        delta_log.current.push_block_delta(kind, &delta);
+                    }
                     if let Some(pending_chunk) = pending_chunk.as_mut() {
                         pending_chunk.push_block_delta(kind, delta);
                     } else {
@@ -343,6 +510,9 @@ async fn chat_completion_chunk_stream(
             }) => {
                 let delta_token_count = token_ids.len();
                 continuous_usage.add_output_tokens(delta_token_count);
+                if let Some(delta_log) = delta_log.as_mut() {
+                    delta_log.end_update(&token_ids);
+                }
                 let include_metadata =
                     !suppress_current_update_metadata && !inside_hidden_reasoning;
                 suppress_current_update_metadata = false;
@@ -403,6 +573,9 @@ async fn chat_completion_chunk_stream(
                 }
             }
             Ok(ChatEvent::ToolCallArgumentsDelta { index, delta }) => {
+                if let Some(delta_log) = delta_log.as_mut() {
+                    delta_log.current.tool_arguments.push_str(&delta);
+                }
                 let tool_index = index as u32;
                 if let Some(pending_chunk) = pending_chunk.as_mut() {
                     pending_chunk.push_tool_call_arguments(tool_index, delta);
@@ -414,8 +587,14 @@ async fn chat_completion_chunk_stream(
                 debug!("ending current tool call");
             }
             Ok(ChatEvent::Done {
+                message,
                 usage: final_usage,
+                timestamps,
+                first_content_token_ts,
+                spec_decode_metrics,
                 finish_reason,
+                kv_transfer_params,
+                weight_versions,
                 ..
             }) => {
                 if enable_log_requests {
@@ -433,6 +612,9 @@ async fn chat_completion_chunk_stream(
                     final_usage.prompt_token_count,
                     final_usage.output_token_count,
                 );
+                // Converge the running reasoning count onto the authoritative
+                // terminal value.
+                continuous_usage.set_reasoning_tokens(final_usage.reasoning_tokens);
 
                 if let Some(pending_chunk) = pending_chunk.as_mut()
                     && let Some(chunk) = pending_chunk.take_chunk(&envelope)
@@ -444,8 +626,29 @@ async fn chat_completion_chunk_stream(
                     &envelope,
                     finish_reason,
                     saw_tool_calls && !is_named_tool_choice,
+                    kv_transfer_params.map(|value| *value),
+                    weight_versions.filter(|_| return_weight_versions),
                 ) {
-                    Ok(chunk) => yield_chunk!(chunk),
+                    Ok(mut chunk) => {
+                        // Like Python, the last chunk carries the fingerprint:
+                        // this one, or the usage chunk that follows.
+                        if !include_usage {
+                            chunk.system_fingerprint = system_fingerprint.clone();
+                        }
+                        let finish_reason = chunk.choices[0].finish_reason.as_deref();
+                        if let Some(delta_log) = delta_log.as_mut() {
+                            delta_log.finish(finish_reason);
+                        }
+                        if log_outputs.logs_complete() {
+                            log_outputs.log(
+                                LoggedOutput::StreamComplete,
+                                &assistant_output_text(&message),
+                                None,
+                                finish_reason,
+                            );
+                        }
+                        yield_chunk!(chunk)
+                    }
                     Err(error) => {
                         error!(
                             error = %error.to_error_response().error.message,
@@ -456,9 +659,22 @@ async fn chat_completion_chunk_stream(
                 }
 
                 if include_usage {
+                    let metrics = PerRequestMetrics::from_request(
+                        enable_per_request_metrics,
+                        timestamps,
+                        final_usage.output_token_count,
+                        spec_decode_metrics.map(|value| *value),
+                        first_content_token_ts,
+                    );
                     y.yield_ok(usage_chunk(
                         &envelope,
-                        Usage::from_token_usage(final_usage, enable_prompt_tokens_details),
+                        Usage::from_token_usage(
+                            final_usage.engine,
+                            enable_prompt_tokens_details,
+                            count_reasoning_tokens.then_some(final_usage.reasoning_tokens),
+                        ),
+                        metrics,
+                        system_fingerprint,
                     ))
                     .await;
                 }
@@ -470,7 +686,7 @@ async fn chat_completion_chunk_stream(
                     error = %error.as_report(),
                     "chat stream failed"
                 );
-                bail_server_error!("{}", error.to_report_string());
+                return Err(chat_request_error("chat stream failed", error));
             }
         }
     }
@@ -480,9 +696,13 @@ async fn chat_completion_chunk_stream(
 fn usage_chunk(
     envelope: &Arc<StreamResponseEnvelope>,
     usage: Usage,
+    metrics: Option<PerRequestMetrics>,
+    system_fingerprint: Option<String>,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
     chunk.usage = Some(usage);
+    chunk.metrics = metrics.map(Into::into);
+    chunk.system_fingerprint = system_fingerprint;
     chunk
 }
 
@@ -601,55 +821,6 @@ fn append_delta_text(slot: &mut Option<String>, delta: String) {
     }
 }
 
-/// Convert one chunk stream into OpenAI-style SSE events.
-///
-/// OpenAI-style streaming errors are encoded as ordinary `data: {"error": ...}`
-/// events followed by `data: [DONE]`, so the transport stream itself stays
-/// infallible even when generation fails after the HTTP response has started.
-#[try_stream]
-async fn chat_completion_sse_stream(
-    stream: impl Stream<Item = Result<ChatCompletionStreamResponse, ApiError>>,
-    mut y: TryYielder<Event, Infallible>,
-) -> Result<(), Infallible> {
-    pin_mut!(stream);
-
-    while let Some(next) = stream.next().await {
-        match next {
-            Ok(chunk) => y.yield_ok(to_sse_event(&chunk)).await,
-            Err(error) => {
-                y.yield_ok(to_error_sse_event(&error)).await;
-                break;
-            }
-        }
-    }
-
-    y.yield_ok(done_sse_event()).await;
-    Ok(())
-}
-
-/// Serialize one OpenAI chunk payload into one SSE `data:` event.
-fn to_sse_event(chunk: &ChatCompletionStreamResponse) -> Event {
-    trace!(?chunk, "chat completion emitting chunk");
-    Event::default()
-        .json_data(chunk)
-        .expect("ChatCompletionStreamResponse must serialize to JSON")
-}
-
-/// Serialize one OpenAI error payload into one SSE `data:` event.
-fn to_error_sse_event(error: &ApiError) -> Event {
-    let response = error.to_error_response();
-    trace!(?response, "chat completion emitting error");
-    Event::default()
-        .json_data(response)
-        .expect("ErrorResponse must serialize to JSON")
-}
-
-/// Build the terminal OpenAI SSE sentinel event.
-fn done_sse_event() -> Event {
-    trace!("chat completion emitting done");
-    Event::default().data("[DONE]")
-}
-
 /// Build the initial assistant-role SSE chunk required by the OpenAI streaming
 /// protocol.
 fn start_chunk(envelope: &Arc<StreamResponseEnvelope>) -> ChatCompletionStreamResponse {
@@ -753,11 +924,14 @@ fn logprobs_only_chunk(
     chunk
 }
 
-/// Build the terminal SSE chunk carrying the OpenAI finish reason.
+/// Build the terminal SSE chunk carrying the OpenAI finish reason and, like
+/// Python, the request's KV transfer params.
 fn final_chunk(
     envelope: &Arc<StreamResponseEnvelope>,
     finish_reason: FinishReason,
     use_tool_calls_finish_reason: bool,
+    kv_transfer_params: Option<Value>,
+    weight_versions: Option<Vec<WeightVersionSpan>>,
 ) -> Result<ChatCompletionStreamResponse, ApiError> {
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
     let finish_reason = chat_finish_reason_to_openai(&finish_reason, use_tool_calls_finish_reason)?;
@@ -772,8 +946,10 @@ fn final_chunk(
     chunk.choices.push(ChatCompletionStreamChoice {
         finish_reason: Some(finish_reason.to_string()),
         stop_reason,
+        weight_versions,
         ..Default::default()
     });
+    chunk.kv_transfer_params = kv_transfer_params;
     Ok(chunk)
 }
 
@@ -787,9 +963,7 @@ fn chat_finish_reason_to_openai(
         FinishReason::Length => Ok("length"),
         FinishReason::Abort => Ok("abort"),
         FinishReason::Repetition(_) => Ok("repetition"),
-        FinishReason::Error => {
-            bail_server_error!("Internal server error");
-        }
+        FinishReason::Error(error) => Err(engine_error(error.as_deref())),
     }
 }
 
@@ -806,15 +980,33 @@ mod tests {
     use futures::{StreamExt as _, stream};
     use serde_json::json;
     use vllm_chat::{
-        AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
+        AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, ChatTokenUsage,
+        FinishReason,
     };
-    use vllm_engine_core_client::protocol::output::StopReason;
+    use vllm_engine_core_client::protocol::output::{RequestSpecDecodeMetrics, StopReason};
     use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedTokenLogprob};
 
     use super::{
-        ApiServerOptions, ResponseOptions, StreamResponseEnvelope, block_delta_chunk,
-        chat_completion_chunk_stream, final_chunk,
+        ApiServerOptions, ChatCompletionStreamResponse, ResponseOptions, StreamResponseEnvelope,
+        block_delta_chunk, chat_completion_chunk_stream, final_chunk,
     };
+
+    /// Terminal usage with the given engine-level counts and zero reasoning tokens.
+    fn done_usage(
+        prompt_tokens: usize,
+        output_tokens: usize,
+        cached_tokens: usize,
+    ) -> ChatTokenUsage {
+        vllm_llm::TokenUsage {
+            prompt_token_count: prompt_tokens,
+            output_token_count: output_tokens,
+            prompt_cache_usage: vllm_llm::PromptCacheUsage {
+                cached_token_count: cached_tokens,
+                cache_creation_token_count: 0,
+            },
+        }
+        .into()
+    }
 
     fn stream_envelope() -> Arc<StreamResponseEnvelope> {
         Arc::new(StreamResponseEnvelope::new(
@@ -857,6 +1049,8 @@ mod tests {
             &envelope,
             FinishReason::Stop(Some(StopReason::Text("stop".to_string()))),
             false,
+            None,
+            None,
         )
         .expect("finish reason is valid");
 
@@ -866,7 +1060,7 @@ mod tests {
 
     #[test]
     fn final_chunk_maps_length_finish_reason() {
-        let chunk = final_chunk(&stream_envelope(), FinishReason::Length, false)
+        let chunk = final_chunk(&stream_envelope(), FinishReason::Length, false, None, None)
             .expect("finish reason is valid");
 
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
@@ -875,7 +1069,7 @@ mod tests {
 
     #[test]
     fn final_chunk_maps_abort_finish_reason() {
-        let chunk = final_chunk(&stream_envelope(), FinishReason::Abort, false)
+        let chunk = final_chunk(&stream_envelope(), FinishReason::Abort, false, None, None)
             .expect("abort is a valid finish reason");
 
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("abort"));
@@ -884,13 +1078,28 @@ mod tests {
 
     #[test]
     fn final_chunk_rejects_error_finish_reason() {
-        assert!(final_chunk(&stream_envelope(), FinishReason::Error, false).is_err());
+        assert!(
+            final_chunk(
+                &stream_envelope(),
+                FinishReason::Error(None),
+                false,
+                None,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn final_chunk_maps_stop_to_tool_calls_when_tool_calls_were_streamed() {
-        let chunk = final_chunk(&stream_envelope(), FinishReason::stop_eos(), true)
-            .expect("finish reason is valid");
+        let chunk = final_chunk(
+            &stream_envelope(),
+            FinishReason::stop_eos(),
+            true,
+            None,
+            None,
+        )
+        .expect("finish reason is valid");
 
         assert_eq!(
             chunk.choices[0].finish_reason.as_deref(),
@@ -903,6 +1112,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -913,6 +1123,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Text,
                 delta: "hi".to_string(),
+                token_count: None,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -929,26 +1140,41 @@ mod tests {
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
-                usage: vllm_llm::TokenUsage {
-                    prompt_token_count: 1,
-                    output_token_count: 1,
-                    cached_token_count: 1,
+                usage: done_usage(1, 1, 1),
+                timestamps: vllm_llm::RequestTimestamps {
+                    queued_ts: 10.0,
+                    scheduled_ts: 10.2,
+                    first_token_ts: 10.5,
+                    last_token_ts: 11.0,
                 },
+                first_content_token_ts: Some(10.75),
+                spec_decode_metrics: Some(Box::new(RequestSpecDecodeMetrics {
+                    num_spec_tokens: 3,
+                    histogram: vec![0, 1, 1, 0],
+                    num_draft_tokens: 6,
+                    ..Default::default()
+                })),
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
         let chunks = chat_completion_chunk_stream(
             stream,
+            None,
             "chatcmpl-1".to_string(),
             "model".to_string(),
             1,
+            None,
             ApiServerOptions {
                 enable_prompt_tokens_details: true,
+                enable_per_request_metrics: true,
                 ..Default::default()
             },
+            false,
             ResponseOptions {
                 include_usage: true,
                 requested_logprobs: true,
@@ -978,6 +1204,19 @@ mod tests {
                 .map(|details| details.cached_tokens),
             Some(1)
         );
+        assert!(chunks[..3].iter().all(|chunk| chunk.metrics.is_none()));
+        let metrics = chunks[3].metrics.as_ref().expect("per-request metrics");
+        assert!((metrics.time_to_first_content_token_ms.unwrap() - 550.0).abs() < 1e-9);
+        assert!((metrics.time_to_first_token_ms.unwrap() - 300.0).abs() < 1e-9);
+        assert!((metrics.tokens_per_second.unwrap() - 1.25).abs() < 1e-9);
+        assert_eq!(
+            metrics
+                .speculative_decoding
+                .as_ref()
+                .expect("speculative decoding metrics")
+                .num_draft_tokens,
+            6
+        );
     }
 
     #[tokio::test]
@@ -985,6 +1224,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -995,6 +1235,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
+                token_count: None,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1011,23 +1252,27 @@ mod tests {
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
-                usage: vllm_llm::TokenUsage {
-                    prompt_token_count: 1,
-                    output_token_count: 1,
-                    cached_token_count: 0,
-                },
+                usage: done_usage(1, 1, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
         let chunks = chat_completion_chunk_stream(
             stream,
+            None,
             "chatcmpl-1".to_string(),
             "model".to_string(),
             1,
+            None,
             ApiServerOptions::default(),
+            false,
             ResponseOptions {
                 requested_logprobs: true,
                 include_reasoning: true,
@@ -1049,41 +1294,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chunk_stream_omits_reasoning_delta_when_disabled() {
+    async fn chunk_stream_puts_kv_transfer_params_on_finish_chunk_only() {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 0,
-                kind: AssistantBlockKind::Reasoning,
-                delta: "think".to_string(),
-            }),
-            Ok(ChatEvent::BlockDelta {
-                index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
+                token_count: None,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
-                usage: vllm_llm::TokenUsage {
-                    prompt_token_count: 1,
-                    output_token_count: 2,
-                    cached_token_count: 0,
-                },
+                usage: done_usage(1, 1, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                weight_versions: None,
+                routed_experts: None,
                 finish_reason: FinishReason::stop_eos(),
-                kv_transfer_params: None,
+                kv_transfer_params: Some(Box::new(json!({"remote_block_ids": [1, 2]}))),
                 ec_transfer_params: None,
             }),
         ]);
 
         let chunks = chat_completion_chunk_stream(
             stream,
+            None,
             "chatcmpl-1".to_string(),
             "model".to_string(),
             1,
+            None,
             ApiServerOptions::default(),
+            false,
+            ResponseOptions {
+                include_usage: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream chunks");
+        let payloads: Vec<_> = chunks
+            .iter()
+            .map(|chunk| serde_json::to_value(chunk).expect("chunk serializes"))
+            .collect();
+
+        // Start, content, finish, usage.
+        assert_eq!(payloads.len(), 4);
+        assert_eq!(payloads[2]["choices"][0]["finish_reason"], json!("stop"));
+        assert_eq!(
+            payloads[2]["kv_transfer_params"],
+            json!({"remote_block_ids": [1, 2]})
+        );
+        for index in [0, 1, 3] {
+            assert!(payloads[index].get("kv_transfer_params").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_stream_omits_reasoning_delta_when_disabled() {
+        let stream = stream::iter(vec![
+            Ok(ChatEvent::Start {
+                prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
+                prompt_logprobs: None,
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Reasoning,
+                delta: "think".to_string(),
+                token_count: None,
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 1,
+                kind: AssistantBlockKind::Text,
+                delta: "answer".to_string(),
+                token_count: None,
+            }),
+            Ok(ChatEvent::Done {
+                message: Default::default(),
+                usage: done_usage(1, 2, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]);
+
+        let chunks = chat_completion_chunk_stream(
+            stream,
+            None,
+            "chatcmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            false,
             ResponseOptions::default(),
         )
         .collect::<Vec<_>>()
@@ -1109,12 +1425,14 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
+                token_count: None,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1133,6 +1451,7 @@ mod tests {
                 index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
+                token_count: None,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1149,23 +1468,27 @@ mod tests {
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
-                usage: vllm_llm::TokenUsage {
-                    prompt_token_count: 1,
-                    output_token_count: 2,
-                    cached_token_count: 0,
-                },
+                usage: done_usage(1, 2, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
         let chunks = chat_completion_chunk_stream(
             stream,
+            None,
             "chatcmpl-1".to_string(),
             "model".to_string(),
             1,
+            None,
             ApiServerOptions::default(),
+            false,
             ResponseOptions {
                 requested_logprobs: true,
                 return_token_ids: true,
@@ -1203,6 +1526,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::BlockStart {
@@ -1226,6 +1550,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
+                token_count: None,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1267,6 +1592,7 @@ mod tests {
                 index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
+                token_count: None,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1283,23 +1609,27 @@ mod tests {
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
-                usage: vllm_llm::TokenUsage {
-                    prompt_token_count: 1,
-                    output_token_count: 4,
-                    cached_token_count: 0,
-                },
+                usage: done_usage(1, 4, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
         let chunks = chat_completion_chunk_stream(
             stream,
+            None,
             "chatcmpl-1".to_string(),
             "model".to_string(),
             1,
+            None,
             ApiServerOptions::default(),
+            false,
             ResponseOptions {
                 requested_logprobs: true,
                 return_token_ids: true,
@@ -1344,6 +1674,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(ChatEvent::ToolCallStart {
@@ -1365,23 +1696,27 @@ mod tests {
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
-                usage: vllm_llm::TokenUsage {
-                    prompt_token_count: 1,
-                    output_token_count: 1,
-                    cached_token_count: 0,
-                },
+                usage: done_usage(1, 1, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
             }),
         ]);
 
         let chunks = chat_completion_chunk_stream(
             stream,
+            None,
             "chatcmpl-1".to_string(),
             "model".to_string(),
             1,
+            None,
             ApiServerOptions::default(),
+            false,
             ResponseOptions {
                 include_reasoning: true,
                 ..Default::default()
@@ -1409,5 +1744,303 @@ mod tests {
             chunks[2].choices[0].delta.tool_calls.as_ref().unwrap()[0].id,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn chunk_stream_returns_prompt_token_ids_on_first_chunk_only() {
+        let stream = stream::iter(vec![
+            Ok(ChatEvent::Start {
+                prompt_token_ids: vec![7, 8, 9].into(),
+                prompt_cache_usage: Default::default(),
+                prompt_logprobs: None,
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Text,
+                delta: "hi".to_string(),
+                token_count: None,
+            }),
+            Ok(ChatEvent::LogprobsDelta {
+                logprobs: None,
+                token_ids: vec![20],
+            }),
+            Ok(ChatEvent::Done {
+                message: Default::default(),
+                usage: done_usage(3, 1, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]);
+
+        let chunks = chat_completion_chunk_stream(
+            stream,
+            None,
+            "chatcmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            false,
+            ResponseOptions {
+                return_token_ids: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream chunks");
+
+        let chunks = chunks
+            .iter()
+            .map(|chunk| serde_json::to_value(chunk).expect("serialize chunk"))
+            .collect::<Vec<_>>();
+        assert_eq!(chunks[0]["prompt_token_ids"], json!([7, 8, 9]));
+        assert_eq!(chunks[0].get("prompt_text"), Some(&serde_json::Value::Null));
+        assert!(
+            chunks[1..].iter().all(|chunk| chunk.get("prompt_token_ids").is_none()
+                && chunk.get("prompt_text").is_none()),
+            "{chunks:?}"
+        );
+    }
+
+    /// Measured reasoning-token count of one chunk's continuous usage.
+    fn chunk_reasoning_tokens(chunk: &ChatCompletionStreamResponse) -> Option<usize> {
+        chunk
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.completion_tokens_details.as_ref())
+            .map(|details| details.reasoning_tokens)
+    }
+
+    #[tokio::test]
+    async fn chunk_stream_reports_reasoning_tokens_with_continuous_usage() {
+        let stream = stream::iter(vec![
+            Ok(ChatEvent::Start {
+                prompt_token_ids: vec![7, 8, 9].into(),
+                prompt_cache_usage: Default::default(),
+                prompt_logprobs: None,
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Reasoning,
+                delta: "think".to_string(),
+                token_count: Some(2),
+            }),
+            Ok(ChatEvent::LogprobsDelta {
+                logprobs: None,
+                token_ids: vec![20, 21],
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 1,
+                kind: AssistantBlockKind::Text,
+                delta: "answer".to_string(),
+                // A stray text-side count must not pollute reasoning usage.
+                token_count: None,
+            }),
+            Ok(ChatEvent::Done {
+                message: Default::default(),
+                usage: ChatTokenUsage {
+                    engine: vllm_llm::TokenUsage {
+                        prompt_token_count: 3,
+                        output_token_count: 3,
+                        prompt_cache_usage: Default::default(),
+                    },
+                    reasoning_tokens: 2,
+                },
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]);
+
+        let chunks = chat_completion_chunk_stream(
+            stream,
+            None,
+            "chatcmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            true,
+            ResponseOptions {
+                include_usage: true,
+                include_continuous_usage: true,
+                include_reasoning: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream chunks");
+
+        // Role, reasoning delta, text delta, finish-reason chunk, usage chunk.
+        assert_eq!(chunks.len(), 5);
+        // The role chunk reports reasoning tokens from 0 onwards.
+        let role_usage = chunks[0].usage.as_ref().expect("role chunk usage");
+        assert_eq!(role_usage.prompt_tokens, 3);
+        assert_eq!(role_usage.completion_tokens, Some(0));
+        assert_eq!(chunk_reasoning_tokens(&chunks[0]), Some(0));
+        // The reasoning delta contributes its per-delta measured count, fed by
+        // the `BlockDelta` itself rather than the sampled-clock `LogprobsDelta`.
+        assert_eq!(chunk_reasoning_tokens(&chunks[1]), Some(2));
+        assert_eq!(
+            chunks[1].usage.as_ref().and_then(|usage| usage.completion_tokens),
+            Some(2)
+        );
+        // The text delta's own count does not pollute reasoning usage, and the
+        // terminal usage chunk converges onto the authoritative final counts.
+        assert_eq!(chunk_reasoning_tokens(&chunks[2]), Some(2));
+        let final_usage = chunks[4].usage.as_ref().expect("final usage chunk");
+        assert_eq!(final_usage.prompt_tokens, 3);
+        assert_eq!(final_usage.completion_tokens, Some(3));
+        assert_eq!(chunk_reasoning_tokens(&chunks[4]), Some(2));
+    }
+
+    #[tokio::test]
+    async fn chunk_stream_reports_reasoning_tokens_when_reasoning_hidden() {
+        let stream = stream::iter(vec![
+            Ok(ChatEvent::Start {
+                prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
+                prompt_logprobs: None,
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Reasoning,
+                delta: "think".to_string(),
+                token_count: Some(2),
+            }),
+            Ok(ChatEvent::Done {
+                message: Default::default(),
+                usage: ChatTokenUsage {
+                    engine: vllm_llm::TokenUsage {
+                        prompt_token_count: 1,
+                        output_token_count: 2,
+                        prompt_cache_usage: Default::default(),
+                    },
+                    reasoning_tokens: 2,
+                },
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]);
+
+        let chunks = chat_completion_chunk_stream(
+            stream,
+            None,
+            "chatcmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            true,
+            ResponseOptions {
+                include_usage: true,
+                include_continuous_usage: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream chunks");
+
+        // The reasoning text stays hidden...
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.choices.iter().all(|choice| choice.delta.reasoning.is_none()))
+        );
+        // ...but the count is still reported, from 0 on the role chunk up to
+        // the converged final usage.
+        assert_eq!(chunk_reasoning_tokens(&chunks[0]), Some(0));
+        let final_usage = chunks.last().unwrap().usage.as_ref().expect("final usage chunk");
+        assert_eq!(final_usage.completion_tokens, Some(2));
+        assert_eq!(chunk_reasoning_tokens(chunks.last().unwrap()), Some(2));
+    }
+
+    /// Like Python, a configured reasoning parser reports zero reasoning tokens
+    /// for output without reasoning, while a server without one reports the
+    /// details as `null`.
+    #[tokio::test]
+    async fn chunk_stream_reports_reasoning_token_details_only_with_reasoning_parser() {
+        for (count_reasoning_tokens, expected) in
+            [(true, json!({"reasoning_tokens": 0})), (false, json!(null))]
+        {
+            let stream = stream::iter(vec![
+                Ok(ChatEvent::Start {
+                    prompt_token_ids: vec![].into(),
+                    prompt_cache_usage: Default::default(),
+                    prompt_logprobs: None,
+                }),
+                Ok(ChatEvent::BlockDelta {
+                    index: 0,
+                    kind: AssistantBlockKind::Text,
+                    delta: "answer".to_string(),
+                    token_count: None,
+                }),
+                Ok(ChatEvent::Done {
+                    message: Default::default(),
+                    usage: done_usage(1, 1, 0),
+                    timestamps: Default::default(),
+                    first_content_token_ts: None,
+                    spec_decode_metrics: None,
+                    finish_reason: FinishReason::stop_eos(),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                }),
+            ]);
+
+            let chunks = chat_completion_chunk_stream(
+                stream,
+                None,
+                "chatcmpl-1".to_string(),
+                "model".to_string(),
+                1,
+                None,
+                ApiServerOptions::default(),
+                count_reasoning_tokens,
+                ResponseOptions {
+                    include_usage: true,
+                    include_continuous_usage: true,
+                    ..Default::default()
+                },
+            )
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("stream chunks");
+
+            for chunk in &chunks {
+                let usage = chunk.usage.as_ref().expect("usage");
+                let json = serde_json::to_value(usage).expect("usage serializes");
+                assert_eq!(json["completion_tokens_details"], expected);
+            }
+        }
     }
 }

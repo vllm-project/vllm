@@ -5,16 +5,18 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures::{Stream, StreamExt as _};
+use asynk_strim_attr::{TryYielder, try_stream};
+use futures::{Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport as _;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{Span, info, info_span, warn};
 use tracing_futures::Instrument as _;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_llm::current_unix_timestamp_secs;
-use vllm_text::{DecodedTextEvent, Prompt, TextOutputStreamExt as _, TextRequest};
+use vllm_text::{
+    DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
+};
 
 use super::convert::{self, ResponseOpts};
 use super::{InferenceServer, pb};
@@ -31,6 +33,9 @@ pub struct InferenceServiceImpl {
 
 struct PreparedGrpcRequest {
     text_request: TextRequest,
+    /// `PromptInfo.media`, taken before the features move into the engine
+    /// request.
+    prompt_media: Vec<pb::MediaItem>,
     request_span: Span,
     started_at: Instant,
 }
@@ -43,6 +48,7 @@ impl InferenceServiceImpl {
     async fn prepare_request(
         &self,
         mut proto_request: pb::GenerateRequest,
+        response_opts: &ResponseOpts,
         data_parallel_rank: Option<u32>,
         stream: bool,
         rpc: &'static str,
@@ -73,13 +79,14 @@ impl InferenceServiceImpl {
 
         let result = async {
             let media = std::mem::take(&mut proto_request.media);
+            let media_io_kwargs = proto_request.media_io_kwargs.take();
             let mut text_request =
-                convert::to_text_request(proto_request, stream, self.state.served_model_names())?;
+                convert::to_text_request(proto_request, stream, &self.state.base_model_names())?;
             text_request.arrival_time = Some(arrival_time);
             text_request.data_parallel_rank = data_parallel_rank;
 
             if !lora_name.is_empty() {
-                if !self.state.engine_core_client().ready_response().supports_lora {
+                if !self.state.llm().info().supports_lora {
                     return Err(Status::failed_precondition(
                         "engine was not started with LoRA enabled",
                     ));
@@ -90,7 +97,7 @@ impl InferenceServiceImpl {
                 })?);
             }
 
-            let media = convert::media_parts_from_request(media)?;
+            let media = super::media::from_proto(media, media_io_kwargs.as_ref())?;
             if !media.is_empty() {
                 let Prompt::TokenIds(mut token_ids) = text_request.prompt else {
                     return Err(Status::invalid_argument(
@@ -102,18 +109,24 @@ impl InferenceServiceImpl {
                     .chat
                     .prepare_media(media, &mut token_ids)
                     .await
-                    .map_err(|error| Status::internal(error.to_report_string()))?;
+                    .map_err(chat_error_to_status)?;
                 text_request.prompt = Prompt::TokenIds(token_ids);
                 text_request.mm_features = mm_features;
             }
-
-            Ok(text_request)
+            let prompt_media = match &text_request.mm_features {
+                Some(features) if response_opts.prompt_media => features
+                    .iter()
+                    .map(|feature| super::media::feature_to_proto(feature.cpu_subset()))
+                    .collect::<Result<_, _>>()?,
+                _ => Vec::new(),
+            };
+            Ok((text_request, prompt_media))
         }
         .instrument(request_span.clone())
         .await;
 
-        let text_request = match result {
-            Ok(text_request) => text_request,
+        let (text_request, prompt_media) = match result {
+            Ok(prepared) => prepared,
             Err(status) => {
                 warn!(
                     parent: &request_span,
@@ -128,6 +141,7 @@ impl InferenceServiceImpl {
 
         Ok(PreparedGrpcRequest {
             text_request,
+            prompt_media,
             request_span,
             started_at,
         })
@@ -163,9 +177,18 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
             text_request,
+            prompt_media,
             request_span,
             started_at,
-        } = self.prepare_request(proto_req, data_parallel_rank, false, "Generate").await?;
+        } = self
+            .prepare_request(
+                proto_req,
+                &response_opts,
+                data_parallel_rank,
+                false,
+                "Generate",
+            )
+            .await?;
 
         let stream = self
             .state
@@ -181,24 +204,24 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "collection", error))?;
-        info!(
-            parent: &request_span,
-            elapsed_ms = started_at.elapsed().as_millis() as u64,
-            "gRPC inference request completed"
-        );
-
         // Build the single aggregated response.
         let prompt_info = convert::to_prompt_info(
             &collected.prompt_token_ids,
             collected.prompt_logprobs.as_ref(),
+            collected.usage.prompt_cache_usage,
+            prompt_media,
             &response_opts,
         );
 
         let finish_info = vllm_text::Finished {
             usage: collected.usage,
             finish_reason: collected.finish_reason,
-            kv_transfer_params: collected.kv_transfer_params,
-            ec_transfer_params: collected.ec_transfer_params,
+            kv_transfer_params: collected.kv_transfer_params.map(Box::new),
+            ec_transfer_params: collected.ec_transfer_params.map(Box::new),
+            spec_decode_metrics: collected.spec_decode_metrics,
+            weight_versions: collected.weight_versions,
+            routed_experts: collected.routed_experts.map(Box::new),
+            timestamps: collected.timestamps,
         };
 
         let outputs = convert::to_sequence_output(
@@ -206,7 +229,13 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             &collected.token_ids,
             collected.logprobs.as_ref(),
             Some(&finish_info),
+            collected.sampling_mask.as_ref(),
             &response_opts,
+        )?;
+        info!(
+            parent: &request_span,
+            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            "gRPC inference request completed"
         );
 
         Ok(Response::new(pb::GenerateResponse {
@@ -225,10 +254,17 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
             text_request,
+            prompt_media,
             request_span,
             started_at,
         } = self
-            .prepare_request(proto_req, data_parallel_rank, true, "GenerateStream")
+            .prepare_request(
+                proto_req,
+                &response_opts,
+                data_parallel_rank,
+                true,
+                "GenerateStream",
+            )
             .await?;
 
         let stream = self
@@ -240,70 +276,111 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
 
-        let (tx, rx) = mpsc::channel(32);
-
-        let task_span = request_span.clone();
-        tokio::spawn(
-            async move {
-                futures::pin_mut!(stream);
-                while let Some(event) = stream.next().await {
-                    let response = match event {
-                        Err(error) => Err(log_text_error(&task_span, started_at, "stream", error)),
-                        Ok(DecodedTextEvent::Start {
-                            prompt_token_ids,
-                            prompt_logprobs,
-                        }) => {
-                            let prompt_info = convert::to_prompt_info(
-                                &prompt_token_ids,
-                                prompt_logprobs.as_ref(),
-                                &response_opts,
-                            );
-                            Ok(pb::GenerateResponse {
-                                prompt_info: Some(prompt_info),
-                                outputs: None,
-                            })
-                        }
-                        Ok(DecodedTextEvent::TextDelta {
-                            delta,
-                            token_ids,
-                            logprobs,
-                            finished,
-                        }) => Ok(pb::GenerateResponse {
-                            prompt_info: None,
-                            outputs: Some(convert::to_sequence_output(
-                                &delta,
-                                &token_ids,
-                                logprobs.as_ref(),
-                                finished.as_ref(),
-                                &response_opts,
-                            )),
-                        }),
-                    };
-
-                    if tx.send(response).await.is_err() {
-                        break;
-                    }
-                }
-                info!(
-                    parent: &task_span,
-                    elapsed_ms = started_at.elapsed().as_millis() as u64,
-                    "gRPC inference stream closed"
-                );
-            }
-            .instrument(request_span),
-        );
-
-        let response_stream = ReceiverStream::new(rx);
+        let response_stream = generate_stream_responses(
+            stream,
+            response_opts,
+            prompt_media,
+            request_span.clone(),
+            started_at,
+        )
+        .instrument(request_span);
         Ok(Response::new(Box::pin(response_stream)))
     }
 }
 
-fn text_error_to_status(error: vllm_text::Error) -> Status {
-    let message = error.to_report_string();
-    if error.is_request_validation_error() {
-        Status::invalid_argument(message)
-    } else {
-        Status::internal(message)
+/// Convert one decoded text stream into gRPC streaming responses.
+///
+/// The response body owns the generation stream, so a client disconnect drops
+/// it and aborts the request in the engine, even before any output arrives.
+#[try_stream]
+async fn generate_stream_responses(
+    stream: impl TextOutputStream,
+    response_opts: ResponseOpts,
+    mut prompt_media: Vec<pb::MediaItem>,
+    request_span: Span,
+    started_at: Instant,
+    mut y: TryYielder<pb::GenerateResponse, Status>,
+) -> Result<(), Status> {
+    pin_mut!(stream);
+    // The terminal output carries the whole request's rows.
+    let mut sampling_mask: Option<SamplingMask> = None;
+
+    while let Some(event) = stream.next().await {
+        let response = match event {
+            Err(error) => Err(log_text_error(&request_span, started_at, "stream", error)),
+            Ok(DecodedTextEvent::Start {
+                prompt_token_ids,
+                prompt_cache_usage,
+                prompt_logprobs,
+                ..
+            }) => {
+                let prompt_info = convert::to_prompt_info(
+                    &prompt_token_ids,
+                    prompt_logprobs.as_ref(),
+                    prompt_cache_usage,
+                    std::mem::take(&mut prompt_media),
+                    &response_opts,
+                );
+                Ok(pb::GenerateResponse {
+                    prompt_info: Some(prompt_info),
+                    outputs: None,
+                })
+            }
+            Ok(DecodedTextEvent::TextDelta {
+                decoded,
+                sampled:
+                    SampledDelta {
+                        token_ids,
+                        logprobs,
+                        sampling_mask: delta_sampling_mask,
+                        ..
+                    },
+                finished,
+            }) => {
+                if let Some(mut mask) = delta_sampling_mask {
+                    sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
+                }
+                convert::to_sequence_output(
+                    &decoded.text,
+                    &token_ids,
+                    logprobs.as_ref(),
+                    finished.as_deref(),
+                    sampling_mask.as_ref().filter(|_| finished.is_some()),
+                    &response_opts,
+                )
+                .map(|outputs| pb::GenerateResponse {
+                    prompt_info: None,
+                    outputs: Some(outputs),
+                })
+            }
+        };
+        y.yield_ok(response?).await;
+    }
+    info!(
+        parent: &request_span,
+        elapsed_ms = started_at.elapsed().as_millis() as u64,
+        "gRPC inference stream closed"
+    );
+    Ok(())
+}
+
+pub(super) fn text_error_to_status(error: vllm_text::Error) -> Status {
+    kind_to_status(error.kind(), error.to_report_string())
+}
+
+/// Like [`text_error_to_status`], for the chat pipeline, which wraps the text
+/// errors.
+pub(super) fn chat_error_to_status(error: vllm_chat::Error) -> Status {
+    kind_to_status(error.kind(), error.to_report_string())
+}
+
+fn kind_to_status(kind: vllm_text::ErrorKind, message: String) -> Status {
+    match kind {
+        vllm_text::ErrorKind::InvalidRequest { .. } | vllm_text::ErrorKind::Unprocessable => {
+            Status::invalid_argument(message)
+        }
+        vllm_text::ErrorKind::Unavailable => Status::unavailable(message),
+        vllm_text::ErrorKind::Internal => Status::internal(message),
     }
 }
 
@@ -323,4 +400,77 @@ fn log_text_error(
         "gRPC inference request failed"
     );
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::{TryStreamExt as _, stream};
+    use vllm_text::{DecodedText, FinishReason, Finished};
+
+    use super::*;
+
+    #[test]
+    fn llm_errors_map_to_status_codes() {
+        let code = |error| text_error_to_status(vllm_text::Error::Llm(error)).code();
+        let message = "no engine can take the request".to_string();
+        assert_eq!(
+            code(vllm_llm::Error::Unavailable {
+                message: message.clone()
+            }),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            code(vllm_llm::Error::RemoteInvalidRequest { message }),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    /// The terminal output carries the sampling-mask rows of every update, and
+    /// earlier outputs none.
+    #[tokio::test]
+    async fn stream_sends_whole_sampling_mask_on_terminal_output() {
+        let delta = |token_id: u32, finished: Option<Finished>| DecodedTextEvent::TextDelta {
+            decoded: DecodedText::default(),
+            sampled: SampledDelta {
+                timestamp: 0.0,
+                token_ids: vec![token_id],
+                logprobs: None,
+                sampling_mask: Some(SamplingMask {
+                    rows: vec![vec![token_id]],
+                }),
+            },
+            finished: finished.map(Box::new),
+        };
+        let finished = Finished {
+            usage: Default::default(),
+            finish_reason: FinishReason::Length,
+            kv_transfer_params: None,
+            ec_transfer_params: None,
+            spec_decode_metrics: None,
+            weight_versions: None,
+            routed_experts: None,
+            timestamps: Default::default(),
+        };
+        let events = stream::iter([Ok(delta(1, None)), Ok(delta(2, Some(finished)))]);
+
+        let masks: Vec<_> = generate_stream_responses(
+            events,
+            ResponseOpts::default(),
+            Vec::new(),
+            Span::none(),
+            Instant::now(),
+        )
+        .map_ok(|response| response.outputs.expect("outputs").sampling_mask)
+        .try_collect()
+        .await
+        .expect("stream");
+
+        assert_eq!(
+            masks,
+            [
+                vec![],
+                vec![pb::TokenIds { ids: vec![1] }, pb::TokenIds { ids: vec![2] }]
+            ]
+        );
+    }
 }

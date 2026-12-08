@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Unit tests for ECExampleConnector.
-"""
+"""Unit tests for ECExampleConnector."""
 
 import os
 from unittest.mock import Mock, patch
@@ -18,6 +16,7 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
     MMMeta,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -43,6 +42,48 @@ class MockRequest:
         return self._token_counts[input_id]
 
 
+def test_metadata_preserves_repeated_item_positions():
+    request = MockRequest("request", ["A", "B", "A"], [4, 4, 4])
+    resolver = Mock()
+    resolver.fields_for.return_value = {"image_grid_thw"}
+    for feature in request.mm_features:
+        feature.data = Mock()
+        feature.data.get_data.return_value = {"image_grid_thw": torch.tensor([1, 2, 2])}
+    items = collect_ec_item_metadata(request.mm_features, resolver)
+    assert items == {
+        "A": {
+            "modality": "image",
+            "metadata": {"image_grid_thw": [1, 2, 2]},
+            "item_indices": [0, 2],
+        },
+        "B": {
+            "modality": "image",
+            "metadata": {"image_grid_thw": [1, 2, 2]},
+            "item_indices": [1],
+        },
+    }
+
+
+def test_audio_metadata_survives_processor_cache_hit():
+    resolver = Mock()
+    resolver.fields_for.return_value = {"audio_num_tokens"}
+    feature = MultiModalFeatureSpec(
+        data=None,
+        modality="audio",
+        identifier="audio",
+        mm_position=PlaceholderRange(
+            offset=0, length=4, is_embed=torch.tensor([False, True, True, False])
+        ),
+    )
+    assert collect_ec_item_metadata([feature], resolver) == {
+        "audio": {
+            "modality": "audio",
+            "metadata": {"audio_num_tokens": [2]},
+            "item_indices": [0],
+        }
+    }
+
+
 @pytest.fixture
 def temp_storage(tmp_path):
     """Fixture providing temporary storage path."""
@@ -56,6 +97,7 @@ def mock_vllm_config_producer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = True
+    config.ec_transfer_config.is_ec_consumer = False
     return config
 
 
@@ -66,6 +108,7 @@ def mock_vllm_config_consumer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = False
+    config.ec_transfer_config.is_ec_consumer = True
     return config
 
 
@@ -131,7 +174,7 @@ class TestCacheExistence:
         mock_vllm_config_consumer,
         mock_request_with_3_mm,
     ):
-        """Test has_cache_item returns True when all 3 caches exist."""
+        """Only consumers can use the saved files as external cache hits."""
         # Test for producer first
         producer = ECExampleConnector(
             vllm_config=mock_vllm_config_producer,
@@ -154,7 +197,7 @@ class TestCacheExistence:
 
         # Assert
         assert len(producer_result) == 3
-        assert all(producer_result), f"Expected all True, got {producer_result}"
+        assert not any(producer_result)
 
         # Also test consumer can check if cache exists
         consumer = ECExampleConnector(
@@ -173,11 +216,11 @@ class TestCacheExistence:
         assert all(consumer_result), f"Expected all True, got {consumer_result}"
 
     def test_has_cache_item_none_exist(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test has_caches returns False when no caches exist."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -194,7 +237,8 @@ class TestCacheExistence:
     def test_has_cache_item_partial_exist(
         self, mock_vllm_config_producer, mock_request_with_3_mm
     ):
-        """Test has_caches with some caches existing (1 of 3)."""
+        """An ec_both connector can load the one item it saved."""
+        mock_vllm_config_producer.ec_transfer_config.is_ec_consumer = True
         connector = ECExampleConnector(
             vllm_config=mock_vllm_config_producer,
             role=ECConnectorRole.SCHEDULER,
@@ -217,16 +261,28 @@ class TestCacheExistence:
         assert result[1]  # Second exists
         assert not result[2]  # Third doesn't exist
 
+    def test_has_cache_item_miss_creates_no_folder(
+        self, mock_vllm_config_consumer, temp_storage
+    ):
+        """Test a cache miss leaves no empty folder in the shared storage."""
+        connector = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer,
+            role=ECConnectorRole.SCHEDULER,
+        )
+
+        assert not connector.has_cache_item("missing_hash")
+        assert os.listdir(temp_storage) == []
+
 
 class TestStateManagement:
     """Test connector state management."""
 
     def test_update_state_after_alloc_3_items(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test state update after allocation for 3 MM items."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -248,11 +304,11 @@ class TestStateManagement:
         assert connector._mm_datas_need_loads["img_hash_3"] == 200
 
     def test_build_connector_meta_3_items(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test metadata building for 3 MM items."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -278,10 +334,10 @@ class TestStateManagement:
         # State should be cleared after building
         assert len(connector._mm_datas_need_loads) == 0
 
-    def test_build_connector_meta_empty(self, mock_vllm_config_producer):
+    def test_build_connector_meta_empty(self, mock_vllm_config_consumer):
         """Test metadata building with empty state."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -292,11 +348,11 @@ class TestStateManagement:
         assert len(metadata.mm_datas) == 0
 
     def test_state_cleared_after_metadata_build(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test that state is properly cleared after building metadata."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -315,6 +371,7 @@ class TestStateManagement:
 
         # Build again should return empty metadata
         metadata2 = connector.build_connector_meta(scheduler_output)
+        assert isinstance(metadata2, ECExampleConnectorMetadata)
         assert len(metadata2.mm_datas) == 0
 
 
@@ -337,13 +394,6 @@ class TestCacheSaving:
         for mm_hash in mm_hashes:
             encoder_cache[mm_hash] = torch.randn(10, 768)
             connector.save_caches(encoder_cache, mm_hash)
-
-        # Verify all files exist using has_cache_item
-        result = [
-            connector.has_cache_item(mm_feature.identifier)
-            for mm_feature in mock_request_with_3_mm.mm_features
-        ]
-        assert all(result), f"Not all caches were saved: {result}"
 
         # Verify each file's content
         for mm_hash in mm_hashes:
@@ -476,6 +526,89 @@ class TestCacheLoading:
 
         # Cache should remain empty
         assert len(encoder_cache) == 0
+
+    def test_start_load_caches_pins_device_to_current_rank(
+        self, mock_vllm_config_producer, mock_vllm_config_consumer
+    ):
+        """Load must pin to the selected device under tensor parallelism."""
+        # Produce a real cache file so the load path has something to open.
+        producer = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer,
+            role=ECConnectorRole.WORKER,
+        )
+        mm_hash = "rank_pinning_hash"
+        producer.save_caches({mm_hash: torch.zeros(4, 8)}, mm_hash)
+
+        consumer = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer,
+            role=ECConnectorRole.WORKER,
+        )
+        metadata = ECExampleConnectorMetadata()
+        metadata.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+        consumer.bind_connector_metadata(metadata)
+
+        mock_platform = Mock()
+        mock_platform.device_type = "cuda"
+        mock_platform.is_cuda_alike.return_value = True
+        mock_platform.current_device.return_value = 2
+
+        # Simulate running on TP rank 2 without requiring a multi-GPU host.
+        captured: dict = {}
+
+        def fake_load_file(filename, device):
+            captured["device"] = device
+            return {"ec_cache": torch.zeros(4, 8)}
+
+        with (
+            patch("vllm.platforms.current_platform", mock_platform),
+            patch("safetensors.torch.load_file", side_effect=fake_load_file),
+        ):
+            encoder_cache: dict[str, torch.Tensor] = {}
+            consumer.start_load_caches(encoder_cache=encoder_cache)
+
+        assert captured["device"] == "cuda:2", (
+            f"Expected device='cuda:2' (pinned to current rank), "
+            f"got {captured['device']!r}. A bare 'cuda' string makes "
+            "safetensors load onto cuda:0, which breaks non-rank-0 TP workers."
+        )
+
+    def test_start_load_caches_non_cuda_platform_uses_device_type(
+        self, mock_vllm_config_producer, mock_vllm_config_consumer
+    ):
+        """Non-CUDA platforms pass `device_type` through unchanged (no rank suffix)."""
+        producer = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer,
+            role=ECConnectorRole.WORKER,
+        )
+        mm_hash = "cpu_device_hash"
+        producer.save_caches({mm_hash: torch.zeros(2, 4)}, mm_hash)
+
+        consumer = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer,
+            role=ECConnectorRole.WORKER,
+        )
+        metadata = ECExampleConnectorMetadata()
+        metadata.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+        consumer.bind_connector_metadata(metadata)
+
+        mock_platform = Mock()
+        mock_platform.device_type = "cpu"
+        mock_platform.is_cuda_alike.return_value = False
+
+        captured: dict = {}
+
+        def fake_load_file(filename, device):
+            captured["device"] = device
+            return {"ec_cache": torch.zeros(2, 4)}
+
+        with (
+            patch("vllm.platforms.current_platform", mock_platform),
+            patch("safetensors.torch.load_file", side_effect=fake_load_file),
+        ):
+            encoder_cache: dict[str, torch.Tensor] = {}
+            consumer.start_load_caches(encoder_cache=encoder_cache)
+
+        assert captured["device"] == "cpu"
 
 
 class TestFilenameGeneration:

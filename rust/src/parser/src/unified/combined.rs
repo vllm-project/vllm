@@ -3,11 +3,12 @@
 
 //! Adapter that combines reasoning and tool parsers.
 
-use vllm_tokenizer::DynTokenizer;
+use vllm_tokenizer::DecodedText;
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput};
+use super::{Result, UnifiedParser, UnifiedParserOutput};
+use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::reasoning::ReasoningParser;
-use crate::tool::{StructuralTagBuilder, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{ToolParser, ToolParserOutput};
 
 /// Unified parser that composes existing reasoning and tool parsers.
 pub struct CombinedParser {
@@ -32,9 +33,9 @@ impl CombinedParser {
         }
     }
 
-    fn parse_tool(&mut self, content: &str, output: &mut UnifiedParserOutput) -> Result<()> {
+    fn parse_tool(&mut self, content: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         let Some(tool) = self.tool.as_mut() else {
-            output.push_text(content);
+            output.push_text(content.text);
             return Ok(());
         };
 
@@ -60,13 +61,6 @@ impl CombinedParser {
 }
 
 impl UnifiedParser for CombinedParser {
-    fn create(_tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Err(UnifiedParserError::CombinedParserConstructor)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         if let Some(reasoning) = self.reasoning.as_mut() {
             reasoning.initialize(prompt_token_ids)?;
@@ -79,15 +73,51 @@ impl UnifiedParser for CombinedParser {
             || self.tool.as_ref().is_some_and(|parser| parser.preserve_special_tokens())
     }
 
-    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        self.tool.as_ref().and_then(|parser| parser.structural_tag_builder())
+    fn default_tool_strict_level(&self) -> ToolStrictLevel {
+        self.tool.as_ref().map_or(ToolStrictLevel::Auto, |parser| {
+            parser.default_tool_strict_level()
+        })
+    }
+
+    fn build_output_grammar(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
+        // Without an active reasoning or tool parser, the request's own
+        // constraint applies unchanged.
+        if self.reasoning.is_none() && self.tool.is_none() {
+            return Ok(None);
+        }
+
+        // The tool parser composes the answer constraint into its calls where
+        // it can; without a tool grammar, the answer is the visible language.
+        let calls = match self.tool.as_ref() {
+            Some(tool) => tool.build_visible_format(ctx)?,
+            None => None,
+        };
+        let Some(visible) = calls.or_else(|| ctx.answer.cloned()) else {
+            return Ok(None);
+        };
+        // The reasoning parser may wrap that language with the reasoning phase
+        // implied by its initialized (prompt-derived) state. If it does, the
+        // grammar describes the stream from the first generated token and the
+        // engine can skip its own reasoning gate; if it declines, the grammar
+        // covers only the final output and the engine gate stays in charge.
+        let wrapped = match self.reasoning.as_ref() {
+            Some(reasoning) => reasoning.wrap_visible_format(ctx, &visible)?,
+            None => None,
+        };
+        Ok(Some(match wrapped {
+            Some(full) => BuiltOutputGrammar::from_token_zero(full),
+            None => BuiltOutputGrammar::final_output_only(visible),
+        }))
     }
 
     fn tool_call_id(&self, tool_index: usize) -> Option<&str> {
         self.tool.as_ref().and_then(|parser| parser.tool_call_id(tool_index))
     }
 
-    fn parse_into(&mut self, delta: &str, output: &mut UnifiedParserOutput) -> Result<()> {
+    fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         let Some(reasoning) = self.reasoning.as_mut() else {
             return self.parse_tool(delta, output);
         };
@@ -96,8 +126,10 @@ impl UnifiedParser for CombinedParser {
         if let Some(reasoning) = reasoning_delta.reasoning {
             output.push_reasoning(reasoning);
         }
-        if let Some(content) = reasoning_delta.content {
-            self.parse_tool(&content, output)?;
+        if let Some(content) = reasoning_delta.content
+            && !content.text.is_empty()
+        {
+            self.parse_tool(content, output)?;
         }
         Ok(())
     }
@@ -109,8 +141,10 @@ impl UnifiedParser for CombinedParser {
             if let Some(reasoning) = reasoning_delta.reasoning {
                 output.push_reasoning(reasoning);
             }
-            if let Some(content) = reasoning_delta.content {
-                self.parse_tool(&content, &mut output)?;
+            if let Some(content) = reasoning_delta.content
+                && !content.text.is_empty()
+            {
+                self.parse_tool(content, &mut output)?;
             }
         }
         output.append(self.flush_tool()?);
@@ -126,17 +160,35 @@ impl UnifiedParser for CombinedParser {
 mod tests {
     use std::sync::Arc;
 
-    use vllm_tokenizer::test_utils::TestTokenizer;
+    use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
+    use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution, Tokenizer};
+    use xgrammar_structural_tag::ToolChoice;
+    use xgrammar_structural_tag::builders::ReasoningMode;
+    use xgrammar_structural_tag::format::{Format, TagBoundary};
 
     use super::CombinedParser;
-    use crate::reasoning::{Qwen3ReasoningParser, ReasoningDelta, ReasoningParser};
-    use crate::tool::{Qwen3XmlToolParser, Tool, ToolParser};
+    use crate::output_grammar::{
+        BuiltOutputGrammar, GrammarCoverage, OutputGrammarContext,
+        full_format_from_builder_for_test,
+    };
+    use crate::reasoning::{
+        DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, Glm45ReasoningParser,
+        Glm47ReasoningParser, KimiK2ReasoningParser, MiniMaxM2ReasoningParser,
+        NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningParser,
+        ReasoningParserContext, Step3ReasoningParser,
+    };
+    use crate::tool::{
+        DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
+        Glm47MoeToolParser, KimiK2ToolParser, MinimaxM2ToolParser, Qwen3CoderToolParser,
+        Qwen3JsonToolParser, Tool, ToolParser, ToolParserContext,
+    };
     use crate::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
 
     fn tokenizer() -> TestTokenizer {
         TestTokenizer::new()
             .with_regular_token("<think>", 256)
             .with_regular_token("</think>", 257)
+            .with_regular_token("｜DSML｜", 258)
     }
 
     fn test_tools() -> Vec<Tool> {
@@ -150,38 +202,159 @@ mod tests {
                 },
             }),
             strict: None,
+            defer_loading: None,
         }]
     }
 
     fn collect(parser: &mut dyn UnifiedParser, chunks: &[&str]) -> UnifiedParserOutput {
         let mut output = UnifiedParserOutput::default();
-        for chunk in chunks {
+        for chunk in decode_chunks(&tokenizer(), chunks) {
             parser.parse_into(chunk, &mut output).unwrap();
         }
         output.append(parser.finish().unwrap());
         output
     }
 
+    fn assert_builder_parity(
+        name: &str,
+        create_reasoning: fn(
+            ReasoningParserContext,
+        ) -> crate::reasoning::Result<Box<dyn ReasoningParser>>,
+        create_tool: fn(ToolParserContext<'_>) -> crate::tool::Result<Box<dyn ToolParser>>,
+    ) {
+        // All builders' reasoning=true forms begin inside a reasoning block.
+        // Auto starts outside reasoning and allows a generated reasoning block.
+        for (mode, prompt) in [
+            (ReasoningMode::Enabled, &[256][..]),
+            (ReasoningMode::Auto, &[][..]),
+        ] {
+            for tool_choice in [
+                ToolChoice::required(),
+                ToolChoice::function("get_weather"),
+                ToolChoice::auto(),
+            ] {
+                let mut tools = test_tools();
+                if tool_choice == ToolChoice::auto() {
+                    tools[0].strict = Some(true);
+                }
+                let ctx = OutputGrammarContext {
+                    tools: &tools,
+                    tool_choice: &tool_choice,
+                    tool_strict_level: Default::default(),
+                    parallel_tool_calls: true,
+                    answer: None,
+                };
+                let tool = create_tool(ToolParserContext {
+                    tools: &tools,
+                    tokenizer: Arc::new(tokenizer()),
+                })
+                .unwrap();
+                let expected = full_format_from_builder_for_test(
+                    tool.structural_tag_builder().unwrap(),
+                    &ctx,
+                    mode,
+                )
+                .unwrap()
+                .unwrap();
+                let reasoning = create_reasoning(ReasoningParserContext {
+                    tokenizer: Arc::new(tokenizer()) as DynTokenizer,
+                })
+                .unwrap();
+                let mut parser = CombinedParser::new(Some(reasoning), Some(tool));
+                parser.initialize(prompt).unwrap();
+                let actual = parser.build_output_grammar(&ctx).unwrap().unwrap();
+
+                assert_eq!(
+                    actual.coverage,
+                    GrammarCoverage::FromTokenZero,
+                    "{name} {mode:?} {tool_choice:?}"
+                );
+                assert_eq!(
+                    normalize_builder_parity(actual.format),
+                    normalize_builder_parity(match_reasoning_by_tokens(expected)),
+                    "{name} {mode:?} {tool_choice:?}"
+                );
+            }
+        }
+    }
+
+    /// The reasoning body, which leaves reasoning only through the end token.
+    fn reasoning_body() -> Format {
+        Format::any_tokens_excluding(&["</think>"])
+    }
+
+    /// Rewrite a builder's `<think>` ... `</think>` reasoning tag into the
+    /// token-matched block the delimited reasoning parsers build.
+    fn match_reasoning_by_tokens(format: Format) -> Format {
+        match format {
+            Format::Tag(tag) if tag.end == "</think>".into() => {
+                let TagBoundary::Text(begin) = &tag.begin else {
+                    panic!("builder reasoning begins with text");
+                };
+                let mut elements = Vec::new();
+                if let Some(before) = begin.strip_suffix("<think>") {
+                    if !before.is_empty() {
+                        elements.push(Format::const_string(before));
+                    }
+                    elements.push(Format::token("<think>"));
+                } else {
+                    assert_eq!(begin, "", "unexpected builder reasoning begin");
+                }
+                elements.extend([reasoning_body(), Format::token("</think>")]);
+                Format::sequence(elements)
+            }
+            Format::Optional(mut optional) => {
+                optional.content = Box::new(match_reasoning_by_tokens(*optional.content));
+                Format::Optional(optional)
+            }
+            Format::Sequence(mut sequence) => {
+                sequence.elements =
+                    sequence.elements.into_iter().map(match_reasoning_by_tokens).collect();
+                Format::Sequence(sequence)
+            }
+            format => format,
+        }
+    }
+
+    fn normalize_builder_parity(format: Format) -> Format {
+        match format {
+            Format::AnyText(mut text) => {
+                text.excludes.clear();
+                Format::AnyText(text)
+            }
+            Format::Tag(mut tag) => {
+                tag.content = Box::new(normalize_builder_parity(*tag.content));
+                Format::Tag(tag)
+            }
+            Format::Optional(mut optional) => {
+                optional.content = Box::new(normalize_builder_parity(*optional.content));
+                Format::Optional(optional)
+            }
+            Format::Sequence(sequence) => {
+                let mut elements = Vec::new();
+                for element in sequence.elements {
+                    match normalize_builder_parity(element) {
+                        Format::Sequence(nested) => elements.extend(nested.elements),
+                        element => elements.push(element),
+                    }
+                }
+                Format::sequence(elements)
+            }
+            format => format,
+        }
+    }
+
     struct PreserveReasoningParser;
 
     impl ReasoningParser for PreserveReasoningParser {
-        fn create(
-            _tokenizer: vllm_tokenizer::DynTokenizer,
-        ) -> crate::reasoning::Result<Box<dyn ReasoningParser>>
-        where
-            Self: Sized + 'static,
-        {
-            Ok(Box::new(Self))
-        }
-
         fn preserve_special_tokens(&self) -> bool {
             true
         }
 
-        fn push(&mut self, delta: &str) -> crate::reasoning::Result<ReasoningDelta> {
+        fn push(&mut self, delta: DecodedText) -> crate::reasoning::Result<ReasoningDelta> {
             Ok(ReasoningDelta {
                 reasoning: None,
-                content: Some(delta.to_string()),
+                content: Some(delta),
             })
         }
     }
@@ -189,23 +362,16 @@ mod tests {
     struct PreserveToolParser;
 
     impl ToolParser for PreserveToolParser {
-        fn create(_tools: &[Tool]) -> crate::tool::Result<Box<dyn ToolParser>>
-        where
-            Self: Sized + 'static,
-        {
-            Ok(Box::new(Self))
-        }
-
         fn preserve_special_tokens(&self) -> bool {
             true
         }
 
         fn parse_into(
             &mut self,
-            chunk: &str,
+            chunk: DecodedText,
             output: &mut crate::tool::ToolParserOutput,
         ) -> crate::tool::Result<()> {
-            output.push_text(chunk);
+            output.push_text(chunk.text);
             Ok(())
         }
 
@@ -221,16 +387,9 @@ mod tests {
     struct PartialThenErrorToolParser;
 
     impl ToolParser for PartialThenErrorToolParser {
-        fn create(_tools: &[Tool]) -> crate::tool::Result<Box<dyn ToolParser>>
-        where
-            Self: Sized + 'static,
-        {
-            Ok(Box::new(Self))
-        }
-
         fn parse_into(
             &mut self,
-            _chunk: &str,
+            _chunk: DecodedText,
             output: &mut crate::tool::ToolParserOutput,
         ) -> crate::tool::Result<()> {
             output.push_text("committed");
@@ -251,7 +410,10 @@ mod tests {
     #[test]
     fn combined_parser_emits_reasoning_and_text() {
         let tokenizer = Arc::new(tokenizer());
-        let reasoning = Qwen3ReasoningParser::create(tokenizer).unwrap();
+        let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
+            tokenizer: tokenizer.clone(),
+        })
+        .unwrap();
         let mut parser = CombinedParser::new(Some(reasoning), None);
 
         let output = collect(&mut parser, &["<think>work</think>answer"]);
@@ -259,7 +421,65 @@ mod tests {
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Reasoning("work".to_string()),
+                UnifiedParserEvent::Reasoning(
+                    decode_chunks(tokenizer.as_ref(), &["work"]).remove(0)
+                ),
+                UnifiedParserEvent::Text("answer".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn combined_parser_reasoning_events_carry_token_attributions() {
+        let tokenizer = Arc::new(tokenizer());
+        let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext { tokenizer }).unwrap();
+        let mut parser = CombinedParser::new(Some(reasoning), None);
+
+        let chunk = |token_id: u32, text: &str| DecodedText {
+            text: text.to_string(),
+            attributions: [TokenAttribution {
+                token_id,
+                anchor: TokenAnchor::Visible { byte_offset: 0 },
+            }]
+            .into_iter()
+            .collect(),
+        };
+
+        let mut output = UnifiedParserOutput::default();
+        for (token_id, text) in [
+            (256, "<think>"),
+            (2, "reason"),
+            (257, "</think>"),
+            (4, "answer"),
+        ] {
+            parser.parse_into(chunk(token_id, text), &mut output).unwrap();
+        }
+        output.append(parser.finish().unwrap());
+
+        // The reasoning tokens keep their attributions through the combined
+        // parser; marker tokens (256 and 257) are dropped with their spans.
+        let reasoning_ids: Vec<u32> = output
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                UnifiedParserEvent::Reasoning(piece) => Some(piece),
+                _ => None,
+            })
+            .flat_map(|piece| piece.attributions.iter().map(|attr| attr.token_id))
+            .collect();
+        assert_eq!(reasoning_ids, [2]);
+        assert_eq!(
+            output.events,
+            vec![
+                UnifiedParserEvent::Reasoning(DecodedText {
+                    text: "reason".to_string(),
+                    attributions: [TokenAttribution {
+                        token_id: 2,
+                        anchor: TokenAnchor::Visible { byte_offset: 0 },
+                    }]
+                    .into_iter()
+                    .collect(),
+                }),
                 UnifiedParserEvent::Text("answer".to_string()),
             ]
         );
@@ -267,9 +487,12 @@ mod tests {
 
     #[test]
     fn combined_parser_emits_tool_calls_from_visible_content() {
-        let tool = Qwen3XmlToolParser::create(&test_tools()).unwrap();
+        let tool = Qwen3JsonToolParser::create(ToolParserContext {
+            tools: &test_tools(),
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
         let mut parser = CombinedParser::new(None, Some(tool));
-        assert!(parser.structural_tag_builder().is_some());
 
         let output = collect(
             &mut parser,
@@ -300,7 +523,7 @@ mod tests {
         let mut parser = CombinedParser::new(None, Some(Box::new(PartialThenErrorToolParser)));
         let mut output = UnifiedParserOutput::default();
 
-        let error = parser.parse_into("bad", &mut output).unwrap_err();
+        let error = parser.parse_into(DecodedText::unattributed("bad"), &mut output).unwrap_err();
 
         assert!(matches!(error, crate::unified::UnifiedParserError::Tool(_)));
         assert_eq!(
@@ -316,5 +539,367 @@ mod tests {
 
         parser = CombinedParser::new(None, Some(Box::new(PreserveToolParser)));
         assert!(parser.preserve_special_tokens());
+    }
+
+    #[test]
+    fn split_parser_wrappers_match_builder_full_formats() {
+        assert_builder_parity(
+            "qwen3",
+            Qwen3ReasoningParser::create,
+            Qwen3JsonToolParser::create,
+        );
+        assert_builder_parity(
+            "qwen3.5",
+            Qwen3ReasoningParser::create,
+            Qwen3CoderToolParser::create,
+        );
+        assert_builder_parity(
+            "deepseek-r1",
+            DeepSeekR1ReasoningParser::create,
+            DeepSeekV3ToolParser::create,
+        );
+        assert_builder_parity(
+            "deepseek-v3.1",
+            DeepSeekV3ReasoningParser::create,
+            DeepSeekV31ToolParser::create,
+        );
+        assert_builder_parity(
+            "deepseek-v3.2",
+            DeepSeekV3ReasoningParser::create,
+            DeepSeekV32ToolParser::create,
+        );
+        assert_builder_parity(
+            "deepseek-v4",
+            DeepSeekV3ReasoningParser::create,
+            DeepSeekV4ToolParser::create,
+        );
+        assert_builder_parity(
+            "glm-4.7",
+            Glm47ReasoningParser::create,
+            Glm47MoeToolParser::create,
+        );
+        assert_builder_parity(
+            "kimi-k2",
+            KimiK2ReasoningParser::create,
+            KimiK2ToolParser::create,
+        );
+        assert_builder_parity(
+            "minimax-m2",
+            MiniMaxM2ReasoningParser::create,
+            MinimaxM2ToolParser::create,
+        );
+    }
+
+    #[test]
+    fn outside_reasoning_allows_optional_generated_reasoning() {
+        let tools = test_tools();
+        let tool_choice = ToolChoice::required();
+        let ctx = OutputGrammarContext {
+            tools: &tools,
+            tool_choice: &tool_choice,
+            tool_strict_level: Default::default(),
+            parallel_tool_calls: true,
+            answer: None,
+        };
+        let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let tool = Qwen3JsonToolParser::create(ToolParserContext {
+            tools: &tools,
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let visible = tool.build_visible_format(&ctx).unwrap().unwrap();
+        let mut parser = CombinedParser::new(Some(reasoning), Some(tool));
+        parser.initialize(&[]).unwrap();
+
+        let actual = parser.build_output_grammar(&ctx).unwrap().unwrap();
+        let expected = Format::sequence(vec![
+            Format::optional(Format::sequence(vec![
+                Format::token("<think>"),
+                reasoning_body(),
+                Format::token("</think>"),
+                Format::const_string("\n\n"),
+            ])),
+            visible,
+        ]);
+
+        assert_eq!(actual.coverage, GrammarCoverage::FromTokenZero);
+        assert_eq!(actual.format, expected);
+    }
+
+    #[test]
+    fn glm45_wrapper_keeps_only_generated_start_framing() {
+        let tools = test_tools();
+        let tool_choice = ToolChoice::required();
+        let ctx = OutputGrammarContext {
+            tools: &tools,
+            tool_choice: &tool_choice,
+            tool_strict_level: Default::default(),
+            parallel_tool_calls: true,
+            answer: None,
+        };
+        let visible = Format::const_string("answer");
+
+        // GLM-4.5/4.6 thinking prompts leave the whole reasoning opener to generation.
+        for (prompt, begin) in [
+            (
+                vec![],
+                vec![Format::const_string("\n"), Format::token("<think>")],
+            ),
+            (vec![256], vec![]),
+        ] {
+            let mut parser = Glm45ReasoningParser::new(Arc::new(tokenizer())).unwrap();
+            parser.initialize(&prompt).unwrap();
+            let mut reasoning = begin;
+            reasoning.extend([
+                reasoning_body(),
+                Format::token("</think>"),
+                Format::const_string("\n"),
+            ]);
+            let reasoning = Format::sequence(reasoning);
+            let reasoning = if prompt.is_empty() {
+                Format::optional(reasoning)
+            } else {
+                reasoning
+            };
+            assert_eq!(
+                parser.wrap_visible_format(&ctx, &visible).unwrap(),
+                Some(Format::sequence(vec![reasoning, visible.clone()])),
+                "prompt {prompt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delimited_wrappers_use_model_specific_suffixes() {
+        let tools = test_tools();
+        let tool_choice = ToolChoice::required();
+        let ctx = OutputGrammarContext {
+            tools: &tools,
+            tool_choice: &tool_choice,
+            tool_strict_level: Default::default(),
+            parallel_tool_calls: true,
+            answer: None,
+        };
+        let visible = Format::const_string("visible");
+
+        let mut nemotron = NemotronV3ReasoningParser::new(Arc::new(tokenizer())).unwrap();
+        nemotron.initialize(&[256]).unwrap();
+        assert_eq!(
+            nemotron.wrap_visible_format(&ctx, &visible).unwrap(),
+            Some(Format::sequence(vec![
+                Format::sequence(vec![
+                    reasoning_body(),
+                    Format::token("</think>"),
+                    Format::const_string("\n"),
+                ]),
+                visible.clone(),
+            ]))
+        );
+
+        let mut step3 = Step3ReasoningParser::new(Arc::new(tokenizer())).unwrap();
+        step3.initialize(&[256]).unwrap();
+        assert_eq!(
+            step3.wrap_visible_format(&ctx, &visible).unwrap(),
+            Some(Format::sequence(vec![
+                Format::sequence(vec![reasoning_body(), Format::token("</think>")]),
+                visible,
+            ]))
+        );
+    }
+
+    #[test]
+    fn prompt_closed_reasoning_keeps_only_unconsumed_separator() {
+        let tools = test_tools();
+        let tool_choice = ToolChoice::required();
+        let ctx = OutputGrammarContext {
+            tools: &tools,
+            tool_choice: &tool_choice,
+            tool_strict_level: Default::default(),
+            parallel_tool_calls: true,
+            answer: None,
+        };
+        let tokenizer = Arc::new(tokenizer());
+        let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
+            tokenizer: tokenizer.clone(),
+        })
+        .unwrap();
+        let tool = Qwen3JsonToolParser::create(ToolParserContext {
+            tools: &tools,
+            tokenizer: tokenizer.clone(),
+        })
+        .unwrap();
+        let visible = tool.build_visible_format(&ctx).unwrap().unwrap();
+        let mut parser = CombinedParser::new(Some(reasoning), Some(tool));
+
+        for (prompt, remaining) in [
+            ("</think>", "\n\n"),
+            ("</think>\n", "\n"),
+            ("</think>\n\n", ""),
+        ] {
+            parser.initialize(&tokenizer.encode(prompt, false).unwrap()).unwrap();
+            let actual = parser.build_output_grammar(&ctx).unwrap().unwrap();
+            let expected = if remaining.is_empty() {
+                visible.clone()
+            } else {
+                Format::sequence(vec![Format::const_string(remaining), visible.clone()])
+            };
+            assert_eq!(actual.coverage, GrammarCoverage::FromTokenZero);
+            assert_eq!(
+                normalize_builder_parity(actual.format),
+                normalize_builder_parity(expected),
+                "{prompt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_closed_reasoning_constrains_answer_from_token_zero() {
+        // Templates with thinking disabled close reasoning in the prompt; the
+        // answer must start right away instead of after a new reasoning block.
+        let tools = test_tools();
+        let auto = ToolChoice::auto();
+        let answer = Format::json_schema(serde_json::json!({ "type": "object" }));
+        let ctx = grammar_ctx(&tools, &auto, Some(&answer));
+        let tokenizer = Arc::new(tokenizer());
+        type Create =
+            fn(ReasoningParserContext) -> crate::reasoning::Result<Box<dyn ReasoningParser>>;
+        let cases: [(&str, Create); 4] = [
+            ("</think>\n\n", Qwen3ReasoningParser::create),
+            ("</think>", DeepSeekV3ReasoningParser::create),
+            ("</think>\n", Glm45ReasoningParser::create),
+            ("</think>\n", NemotronV3ReasoningParser::create),
+        ];
+        for (prompt, create) in cases {
+            let reasoning = create(ReasoningParserContext {
+                tokenizer: tokenizer.clone(),
+            })
+            .unwrap();
+            let mut parser = CombinedParser::new(Some(reasoning), None);
+            parser.initialize(&tokenizer.encode(prompt, false).unwrap()).unwrap();
+            assert_eq!(
+                parser.build_output_grammar(&ctx).unwrap(),
+                Some(BuiltOutputGrammar::from_token_zero(answer.clone())),
+                "{prompt:?}"
+            );
+        }
+    }
+
+    fn grammar_ctx<'a>(
+        tools: &'a [Tool],
+        tool_choice: &'a ToolChoice,
+        answer: Option<&'a Format>,
+    ) -> OutputGrammarContext<'a> {
+        OutputGrammarContext {
+            tools,
+            tool_choice,
+            tool_strict_level: Default::default(),
+            parallel_tool_calls: true,
+            answer,
+        }
+    }
+
+    fn qwen3_parser(tools: &[Tool], with_tool: bool) -> CombinedParser {
+        let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let tool = with_tool.then(|| {
+            Qwen3JsonToolParser::create(ToolParserContext {
+                tools,
+                tokenizer: Arc::new(tokenizer()),
+            })
+            .unwrap()
+        });
+        let mut parser = CombinedParser::new(Some(reasoning), tool);
+        parser.initialize(&[]).unwrap();
+        parser
+    }
+
+    #[test]
+    fn answer_constraint_composes_with_the_tool_choice() {
+        let tools = test_tools();
+        let answer = Format::json_schema(serde_json::json!({ "type": "object" }));
+        let reasoning = |visible| {
+            Format::sequence(vec![
+                Format::optional(Format::sequence(vec![
+                    Format::token("<think>"),
+                    reasoning_body(),
+                    Format::token("</think>"),
+                    Format::const_string("\n\n"),
+                ])),
+                visible,
+            ])
+        };
+        let required = ToolChoice::required();
+        let required_calls = Qwen3JsonToolParser::create(ToolParserContext {
+            tools: &tools,
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap()
+        .build_visible_format(&grammar_ctx(&tools, &required, None))
+        .unwrap()
+        .unwrap();
+
+        // No callable tool: the answer alone, after the reasoning phase.
+        for (tool_choice, with_tool) in [(ToolChoice::none(), true), (ToolChoice::auto(), false)] {
+            let parser = qwen3_parser(&tools, with_tool);
+            let ctx = grammar_ctx(&tools, &tool_choice, Some(&answer));
+            let actual = parser.build_output_grammar(&ctx).unwrap().unwrap();
+            assert_eq!(actual.coverage, GrammarCoverage::FromTokenZero);
+            assert_eq!(actual.format, reasoning(answer.clone()), "{tool_choice:?}");
+        }
+
+        // `auto`, strict or not, keeps tool calls next to the answer.
+        let parser = qwen3_parser(&tools, true);
+        let auto = ToolChoice::auto();
+        let actual = parser.build_output_grammar(&grammar_ctx(&tools, &auto, Some(&answer)));
+        let expected = Format::or(vec![required_calls, answer.clone()]);
+        assert_eq!(actual.unwrap().unwrap().format, reasoning(expected));
+
+        // A required call ignores the answer constraint.
+        for tool_choice in [ToolChoice::required(), ToolChoice::function("get_weather")] {
+            let with_answer = grammar_ctx(&tools, &tool_choice, Some(&answer));
+            let without = grammar_ctx(&tools, &tool_choice, None);
+            assert_eq!(
+                parser.build_output_grammar(&with_answer).unwrap(),
+                parser.build_output_grammar(&without).unwrap(),
+                "{tool_choice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn answer_without_a_reasoning_phase_covers_the_final_output() {
+        let tools = test_tools();
+        let answer = Format::regex("[a-z]+");
+        let none = ToolChoice::none();
+        let auto = ToolChoice::auto();
+
+        // Without an active parser, the request keeps its own constraint.
+        let parser = CombinedParser::new(None, None);
+        let ctx = grammar_ctx(&tools, &auto, Some(&answer));
+        assert!(parser.build_output_grammar(&ctx).unwrap().is_none());
+
+        let parser = CombinedParser::new(
+            None,
+            Some(
+                Qwen3JsonToolParser::create(ToolParserContext {
+                    tools: &tools,
+                    tokenizer: Arc::new(tokenizer()),
+                })
+                .unwrap(),
+            ),
+        );
+        let ctx = grammar_ctx(&tools, &none, Some(&answer));
+        let alone = parser.build_output_grammar(&ctx).unwrap().unwrap();
+        assert_eq!(alone, BuiltOutputGrammar::final_output_only(answer.clone()));
+
+        let ctx = grammar_ctx(&tools, &auto, Some(&answer));
+        let composed = parser.build_output_grammar(&ctx).unwrap().unwrap();
+        assert_eq!(composed.coverage, GrammarCoverage::FinalOutputOnly);
+        assert!(matches!(composed.format, Format::Or(_)));
     }
 }

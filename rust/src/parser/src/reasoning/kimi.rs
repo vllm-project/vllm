@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::DynTokenizer;
+use vllm_tokenizer::{DecodedText, DynTokenizer};
 
-use super::{DelimitedReasoningParser, ReasoningDelta, ReasoningParser, Result};
+use super::{
+    DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
+    ReasoningParserContext, Result,
+};
 
 /// Reasoning parser for legacy Kimi models that use Unicode thinking tags.
 pub struct KimiReasoningParser {
@@ -14,25 +17,22 @@ impl KimiReasoningParser {
     /// Create a Kimi parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
         Ok(Self {
-            inner: DelimitedReasoningParser::new(tokenizer, "◁think▷", "◁/think▷", false)?,
+            inner: DelimitedReasoningParserBuilder::new(tokenizer, "◁think▷", "◁/think▷")
+                .build()?,
         })
+    }
+
+    pub fn create(ctx: ReasoningParserContext) -> Result<Box<dyn ReasoningParser>> {
+        Ok(Box::new(Self::new(ctx.tokenizer)?))
     }
 }
 
 impl ReasoningParser for KimiReasoningParser {
-    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tokenizer)?))
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
-        self.inner.initialize(prompt_token_ids);
-        Ok(())
+        self.inner.initialize(prompt_token_ids)
     }
 
-    fn push(&mut self, delta: &str) -> Result<ReasoningDelta> {
+    fn push(&mut self, delta: DecodedText) -> Result<ReasoningDelta> {
         Ok(self.inner.push(delta))
     }
 

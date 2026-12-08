@@ -26,6 +26,20 @@ TEXTS_2 = [
 ]
 
 
+def test_late_interaction_rejects_mm_processor_kwargs_by_default(server):
+    response = requests.post(
+        server.url_for("score"),
+        json={
+            "model": MODEL_NAME,
+            "queries": TEXTS_1[0],
+            "documents": TEXTS_2[0],
+            "mm_processor_kwargs": {"do_rescale": False},
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "mm_processor_kwargs"
+
+
 @pytest.fixture(scope="module", params=[True, False])
 def server(request):
     args = [

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for cutlass kernels
+"""Tests for cutlass kernels.
 
 Run `pytest tests/kernels/quantization/test_cutlass_scaled_mm.py`.
 """
@@ -41,7 +41,7 @@ MNK_FACTORS = [
 ]
 
 # Shapes with N or K not divisible by 16.  These exercise the padding path
-# inside CutlassFP8ScaledMMLinearKernel.apply_scaled_mm (e.g. Qwen2.5-VL
+# inside CutlassFp8LinearKernel.apply_scaled_mm (e.g. Qwen2.5-VL
 # vision MLP dims).
 UNALIGNED_MNK_FACTORS = [
     (32, 3420, 1280),
@@ -62,7 +62,8 @@ PER_TOKEN_GROUP_SHAPE = (1, -1)
 PER_OUT_CH_GROUP_SHAPE = (-1, 1)
 
 capability = current_platform.get_device_capability()
-capability = capability[0] * 10 + capability[1]
+# Fall back to 0 so import doesn't fail on unknown capability
+capability_int = (capability[0] * 10 + capability[1]) if capability is not None else 0
 
 
 def rand_int8(shape: tuple, device: str = "cuda"):
@@ -181,12 +182,12 @@ def test_cutlass_fp8_gemm_padded(
 ):
     """Test CUTLASS FP8 GEMM with padding for non-16-aligned N/K dims.
 
-    Exercises CutlassFP8ScaledMMLinearKernel.apply_scaled_mm which pads
+    Exercises CutlassFp8LinearKernel.apply_scaled_mm which pads
     inputs to satisfy CUTLASS alignment requirements — the path taken by
     models like Qwen2.5-VL whose vision MLP has non-16-aligned dims.
     """
-    from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-        CutlassFP8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.fp8.cutlass import (
+        CutlassFp8LinearKernel,
     )
 
     a = to_fp8(torch.randn((m, k), device="cuda"))
@@ -214,7 +215,7 @@ def test_cutlass_fp8_gemm_padded(
         if pad_n > 0 and scale_b.numel() > 1:
             scale_b = torch.nn.functional.pad(scale_b, (0, pad_n), value=1.0)
 
-    kernel = object.__new__(CutlassFP8ScaledMMLinearKernel)
+    kernel = object.__new__(CutlassFp8LinearKernel)
     kernel.logical_output_size = n
     out = kernel.apply_scaled_mm(
         A=a,
@@ -229,7 +230,18 @@ def test_cutlass_fp8_gemm_padded(
     torch.testing.assert_close(out, baseline, rtol=5e-1, atol=1.5e-1)
 
 
-@pytest.mark.parametrize("m,n,k", MNK_FACTORS)
+# Two prefill-sized cases for the SM 12.x blockwise path, where the op switches
+# the tile scheduler to a swizzled CTA order once the weight exceeds the L2
+# (16384x2560 = 40 MiB and 5120x5120 = 25 MiB on a 24 MiB L2 part); the odd M
+# also covers the non-swap-AB dispatch. Elsewhere they run the default order
+# like the rest of the list.
+BLOCKWISE_PREFILL_FACTORS = [
+    (8193, 16384, 2560),
+    (5120, 5120, 5120),
+]
+
+
+@pytest.mark.parametrize("m,n,k", MNK_FACTORS + BLOCKWISE_PREFILL_FACTORS)
 @pytest.mark.parametrize(
     "a_scale_group_shape,b_scale_group_shape", [((1, 128), (128, 128))]
 )
@@ -574,6 +586,13 @@ def test_cutlass_subset():
     scale_a = torch.randn((1, 1), device="cuda", dtype=torch.float32) / 10
     scale_b = torch.randn((1, 1), device="cuda", dtype=torch.float32) / 10
 
+    if capability_int >= 90:
+        with pytest.raises(
+            RuntimeError, match="requires packed operands; A is not packed"
+        ):
+            ops.cutlass_scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
+        return
+
     out = ops.cutlass_scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
     baseline = baseline_scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
 
@@ -628,7 +647,7 @@ def test_cutlass_cuda_graph(per_act_token: bool, per_out_ch: bool):
 
 
 def test_cutlass_support_opcheck():
-    opcheck(torch.ops._C.cutlass_scaled_mm_supports_fp8, (capability,))
+    opcheck(torch.ops._C.cutlass_scaled_mm_supports_fp8, (capability_int,))
 
 
 @pytest.mark.parametrize("num_experts", [8, 64])

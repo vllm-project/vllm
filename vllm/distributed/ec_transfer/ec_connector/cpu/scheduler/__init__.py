@@ -7,7 +7,12 @@ Owns the mmap region and the embedding cache, and handles the producer
 for the ECCPUConnector.
 """
 
-from typing import TYPE_CHECKING
+import time
+from collections import Counter
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+import torch
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
@@ -17,21 +22,40 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
+from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    get_encoder_output_width,
+)
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    PlaceholderMetadataResolver,
+    collect_ec_item_metadata,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import DataTransport
+    from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
+# Total remote wait budget per request item, including all retries.
+_ADMIT_DEFER_TIMEOUT_S = 60.0
+
+
+class _RemoteUnavailable(Exception):
+    """An item cannot be fetched within its request's remote wait budget."""
+
 
 class ECCPUScheduler:
     """Scheduler delegate for the ECCPUConnector."""
 
     def __init__(self, vllm_config: "VllmConfig") -> None:
+        self._vllm_config = vllm_config
+        self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         self._is_producer: bool = ec_config.is_ec_producer
@@ -39,12 +63,19 @@ class ECCPUScheduler:
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
-        self._cache = EmbeddingCache(self._region.num_blocks)
+        ec_events_config = vllm_config.ec_events_config
+        self._cache = EmbeddingCache(
+            self._region.num_blocks,
+            enable_events=ec_events_config is not None
+            and ec_events_config.enable_ec_cache_events,
+        )
+        self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)
 
         # mm_hash → block IDs allocated this step for GPU→mmap saves.
         self._pending_saves: dict[str, list[int]] = {}
-        # mm_hash → (transfer_id, block IDs) to load from mmap→GPU this step.
-        self._pending_loads: dict[str, tuple[int, list[int]]] = {}
+        self._republish_candidates: dict[Request, list[int]] = {}
+        # mm_hash → (transfer_id, block IDs, shape) to load from mmap→GPU.
+        self._pending_loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
 
         # Dispatched loads awaiting completion reports, keyed by transfer id:
         # transfer_id → (mm_hash, reports still outstanding). The pin taken at
@@ -63,45 +94,672 @@ class ECCPUScheduler:
             else 1
         )
 
+        self._ec_config = ec_config
+        # P2P is an option of this connector, not engine-wide behavior, so it
+        # lives in extra config. `ec_enable_p2p` switches it on for every
+        # ec_transport; `ec_enable_nixl`, its original name, is still accepted
+        # and used when `ec_enable_p2p` is absent. Extra config is not type
+        # coerced, so a value that arrived as a JSON/CLI string is parsed, not
+        # truth-tested.
+        raw_p2p = ec_config.get_from_extra_config(
+            "ec_enable_p2p", ec_config.get_from_extra_config("ec_enable_nixl", False)
+        )
+        self._nixl_enabled = (
+            raw_p2p
+            if isinstance(raw_p2p, bool)
+            else str(raw_p2p).strip().lower() in ("true", "1", "yes")
+        )
+        self._publication_reuse_enabled = (
+            self._nixl_enabled
+            and self._is_producer
+            and not self._is_consumer
+            and vllm_config.is_mm_encoder_only
+            and ec_config.ec_connector == "ECCPUConnector"
+        )
+        self._publication_pins: dict[str, set[str]] = {}
+        # Row counts remain authoritative if save pressure revokes a pin.
+        self._publication_rows: dict[str, tuple[int, set[str]]] = {}
+        # NIXL fields default to None/empty so the gate-off path is untouched.
+        self._data: Any = None
+        # Set at teardown if the data transport may still write into the
+        # region; shutdown() then leaves the region mapped.
+        self._region_in_use = False
+        self._compat_hash: str | None = None
+        self._first_in_batch = True
+        self._transport: Any = None
+        self._producer_session: Any = None
+        self._sessions: dict = {}
+        # Quarantined READs whose producer went down: polled until they settle,
+        # then their blocks are freed.
+        self._orphaned_xfers: list[Any] = []
+        self._in_flight: set[str] = set()
+        self._tombstones: set[str] = set()
+        self._step_completed: set[str] = set()
+        # Per-request clocks survive retries and are cleared on completion.
+        self._deferred_since: dict[tuple[str, str], float] = {}
+        # Requests needing a remote encoding that will not arrive. Drained by
+        # take_unavailable_requests(); the scheduler aborts them.
+        self._unrecoverable: set[str] = set()
+        self._peer_host: str | None = None
+        self._peer_port: int | None = None
+        dtype = vllm_config.model_config.dtype
+        assert isinstance(dtype, torch.dtype)
+        self._dtype = dtype
+        self._ack_timeout_s: float = 0.0
+        if self._nixl_enabled:
+            try:
+                self._setup_nixl(vllm_config)
+            except Exception:
+                self.shutdown()
+                raise
+
+    def _create_data_transport(self, engine_id: str) -> "DataTransport":
+        """Build the P2P data plane named by `ec_transport` (default nixl)."""
+        name = str(self._ec_config.get_from_extra_config("ec_transport", "nixl"))
+        if name == "nixl":
+            from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
+                NixlDataTransport,
+            )
+            from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
+
+            if NixlWrapper is None or nixl_agent_config is None:
+                raise RuntimeError(
+                    "ec_transport='nixl' (the default) requires NIXL; install the "
+                    "`nixl` package or set ec_transport to another transport."
+                )
+            return NixlDataTransport(
+                agent_name=engine_id,
+                base_ptr=self._region.blocks.data_ptr(),
+                num_blocks=self._region.num_blocks,
+                block_size_bytes=self._region.block_size_bytes,
+                total_size_bytes=self._region.num_blocks
+                * self._region.block_size_bytes,
+            )
+        if name == "moriio":
+            from vllm import envs
+            from vllm.distributed.ec_transfer.ec_connector.cpu.data.moriio import (
+                MoRIIODataTransport,
+            )
+            from vllm.utils.network_utils import get_ip
+
+            return MoRIIODataTransport(
+                agent_name=engine_id,
+                region=self._region.blocks,
+                block_size_bytes=self._region.block_size_bytes,
+                host=envs.VLLM_EC_SIDE_CHANNEL_HOST or get_ip(),
+            )
+        raise ValueError(f"Unknown ec_transport {name!r}; expected nixl or moriio")
+
+    def _setup_nixl(self, vllm_config: "VllmConfig") -> None:
+        # Lazy imports keep nixl/zmq off the gate-off path.
+        from vllm import envs
+        from vllm.distributed.ec_transfer.ec_connector.cpu.control.zmq import (
+            ZmqClientTransport,
+            ZmqServerTransport,
+        )
+        from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+            compute_ec_compatibility_hash,
+        )
+        from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+            PRODUCER_PIN_LEASE_S,
+            ProducerSession,
+        )
+        from vllm.utils.network_utils import get_ip
+        from vllm.version import __version__ as VLLM_VERSION
+
+        engine_id = self._ec_config.engine_id
+        assert engine_id is not None
+        dp_index = vllm_config.parallel_config.data_parallel_index
+        # How long a consumer waits for an XferAck. The producer answers from
+        # its scheduler step, so its reply latency scales with the encoder's
+        # batch size: a deployment whose steps run longer must raise this.
+        self._ack_timeout_s = float(
+            self._ec_config.get_from_extra_config(
+                "consumer_ack_timeout_s", PRODUCER_PIN_LEASE_S
+            )
+        )
+        self._compat_hash = compute_ec_compatibility_hash(
+            vllm_version=VLLM_VERSION,
+            model=str(vllm_config.model_config.model),
+            dtype=str(self._dtype),
+            block_size_bytes=self._region.block_size_bytes,
+        )
+        self._data = self._create_data_transport(f"{engine_id}_dp{dp_index}")
+        if self._is_producer:
+            self._peer_host = envs.VLLM_EC_SIDE_CHANNEL_HOST or get_ip()
+            if self._peer_host in ("0.0.0.0", "::", "*"):
+                raise ValueError(
+                    "Set VLLM_EC_SIDE_CHANNEL_HOST or VLLM_HOST_IP to a "
+                    "reachable address, not a wildcard."
+                )
+            base_port = envs.VLLM_EC_SIDE_CHANNEL_PORT
+            port = base_port + dp_index if base_port else 0
+            if base_port < 0 or not 0 <= port <= 65535:
+                raise ValueError(
+                    "VLLM_EC_SIDE_CHANNEL_PORT + data_parallel_index "
+                    "must be between 1 and 65535, or use port 0 for auto allocation."
+                )
+            transport = ZmqServerTransport(host=self._peer_host, port=port)
+            self._peer_port = transport.port
+            self._producer_session = ProducerSession(
+                transport=transport,
+                data=self._data,
+                cache=self._cache,
+                compat_hash=self._compat_hash,
+            )
+        if self._is_consumer:
+            self._transport = ZmqClientTransport()
+
     def has_cache_item(self, identifier: str) -> bool:
         if not self._is_consumer:
             return False
         entry = self._cache.get(identifier)
         return entry is not None and entry.ready
 
-    def ensure_cache_available(
-        self, request: "Request", num_computed_tokens: int
+    def get_cache_publication_rows(
+        self, request: "Request", input_id: int
+    ) -> int | None:
+        if not self._publication_reuse_enabled:
+            return None
+        feature = request.mm_features[input_id]
+        mm_hash = feature.identifier
+        requested_rows = feature.mm_position.get_num_embeds()
+        claim = self._publication_rows.get(mm_hash)
+        if claim is not None and claim[0] != requested_rows:
+            return claim[0]
+        entry = self._cache.get(mm_hash)
+        if entry is None or entry.stale or entry.shape is None:
+            return None
+        num_embeds = entry.shape[0]
+        if entry.ready or num_embeds != requested_rows:
+            return num_embeds
+        return None
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        for input_id in input_ids:
+            feature = request.mm_features[input_id]
+            pos = feature.mm_position
+            first = max(0, start - pos.offset)
+            last = min(pos.length, end - pos.offset)
+            if first >= last:
+                continue
+            first_row, last_row = pos.get_embeds_indices_in_range(first, last)
+            if first_row == last_row:
+                continue
+            mm_hash = feature.identifier
+            claim = self._publication_rows.get(mm_hash)
+            if claim is None:
+                claim = (pos.get_num_embeds(), set())
+                self._publication_rows[mm_hash] = claim
+            claim[1].add(request.request_id)
+            pins = self._publication_pins.setdefault(request.request_id, set())
+            if mm_hash not in pins:
+                self._cache.pin(mm_hash)
+                pins.add(mm_hash)
+
+    def bind_encoder_cache_query(
+        self, query: Callable[["Request", int], int | None]
+    ) -> None:
+        self._encoder_cache_query = query
+
+    @staticmethod
+    def _remote_announcement(
+        request: "Request", identifier: str
+    ) -> dict[str, Any] | None:
+        announced = (request.ec_transfer_params or {}).get(identifier)
+        if isinstance(announced, dict) and "peer_host" in announced:
+            return announced
+        return None
+
+    def requires_encoder_cache_readmission(
+        self, request: "Request", input_id: int
     ) -> bool:
+        identifier = request.mm_features[input_id].identifier
+        return (
+            self._nixl_enabled
+            and self._is_consumer
+            and self._remote_announcement(request, identifier) is not None
+            and not self.has_cache_item(identifier)
+        )
+
+    def ensure_cache_available(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> bool:
+        if self._is_producer and self._encoder_cache_query is not None:
+            candidates = [
+                i
+                for i, feature in enumerate(request.mm_features)
+                if feature.mm_position.offset + feature.mm_position.length
+                > num_computed_tokens
+                and self._encoder_cache_query(request, i)
+                == feature.mm_position.get_num_embeds()
+            ]
+            if candidates:
+                self._republish_candidates[request] = candidates
+
+        if not self._nixl_enabled:
+            return True  # CPU offload never blocks.
+        first = self._first_in_batch
+        self._first_in_batch = False
+        if not self._is_consumer:
+            return True
+        if first:
+            self._poll_step()
+        return self._nixl_consumer_admit(request, num_computed_tokens)
+
+    def _nixl_consumer_admit(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> bool:
+        """Admit a request once its required remote encodings are ready.
+
+        Each item has a per-request wait budget that survives transfer retries.
+        Unavailable items fall back to local input; without it, the request is
+        reported by take_unavailable_requests() for the scheduler to abort.
+
+        Returns:
+            True if no item needs to wait for a remote encoding. False if any
+            item is pending or the request must be aborted.
+
+        """
+        if not request.ec_transfer_params:
+            return True
+        now = time.monotonic()
+        pending = False
+        for input_id, feature in enumerate(request.mm_features):
+            try:
+                if not self._admit_item(request, input_id, num_computed_tokens, now):
+                    pending = True
+            except _RemoteUnavailable as error:
+                if not self._fail_or_fallback(request, feature, str(error)):
+                    return False
+        return not pending
+
+    def _admit_item(
+        self,
+        request: "Request",
+        input_id: int,
+        num_computed_tokens: int,
+        now: float,
+    ) -> bool:
+        """Check one encoding, starting a remote read if needed.
+
+        Returns:
+            True if already computed, cached, or not remotely sourced. False
+            while waiting for a read or cache space, including across retries.
+
+        Raises:
+            _RemoteUnavailable: The remote source is invalid, the read failed,
+                or the item's total wait budget expired.
+
+        """
+        feature = request.mm_features[input_id]
+        pos = feature.mm_position
+        mm_hash = feature.identifier
+        if pos.offset + pos.length <= num_computed_tokens:
+            self._deferred_since.pop((request.request_id, mm_hash), None)
+            return True
+        entry = self._cache.get(mm_hash)
+        if entry is not None and entry.ready:
+            # Local hit: upstream's update_state_after_alloc pins and
+            # loads it through the same path as a natively cached entry.
+            self._deferred_since.pop((request.request_id, mm_hash), None)
+            return True
+        remote = self._remote_announcement(request, mm_hash)
+        if remote is None:
+            return True
+        if (
+            self._encoder_cache_query is not None
+            and self._encoder_cache_query(request, input_id) == pos.get_num_embeds()
+        ):
+            self._deferred_since.pop((request.request_id, mm_hash), None)
+            return True
+        since = self._deferred_since.setdefault((request.request_id, mm_hash), now)
+        if now - since > _ADMIT_DEFER_TIMEOUT_S:
+            raise _RemoteUnavailable(f"the remote wait exceeded {now - since:.0f}s")
+        if mm_hash in self._in_flight or mm_hash in self._step_completed:
+            return False
+
+        if mm_hash in self._tombstones:
+            self._tombstones.discard(mm_hash)
+            raise _RemoteUnavailable("the remote read failed")
+
+        if entry is not None:
+            # Present but not ready and not being fetched: its blocks are
+            # held by a quarantined/settling DMA and cannot be reused.
+            return False
+
+        try:
+            size = int(remote["size_bytes"])
+            shape = tuple(int(dim) for dim in remote["shape"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise _RemoteUnavailable("the announced size was unusable") from error
+        # The width is the producer's to report; the row count is not.
+        num_embeds = pos.get_num_embeds()
+        if (
+            len(shape) != 2
+            or shape[0] != num_embeds
+            or size != self._num_blocks(shape) * self._region.block_size_bytes
+        ):
+            logger.warning(
+                "EC consumer: size mismatch mm_hash=%s announced=%d shape=%s "
+                "expected %d rows",
+                mm_hash,
+                size,
+                shape,
+                num_embeds,
+            )
+            raise _RemoteUnavailable("the announced size was wrong")
+
+        try:
+            started = self._start_xfer(mm_hash, remote, size, (shape[0], shape[1]))
+        except Exception as error:
+            logger.exception(
+                "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
+            )
+            raise _RemoteUnavailable("the read could not be started") from error
+        if started:
+            self._in_flight.add(mm_hash)
+        return False
+
+    def _fail_or_fallback(
+        self, request: "Request", feature: "MultiModalFeatureSpec", why: str
+    ) -> bool:
+        """Resolve an unavailable remote encoding and clear its wait budget.
+
+        Returns:
+            True if local media or embeddings are available, removing this
+            item's remote announcement so subsequent steps do not retry it.
+            False if only placeholder metadata (or no input) is available,
+            recording the request for take_unavailable_requests() to drain.
+
+        """
+        mm_hash = feature.identifier
+        self._deferred_since.pop((request.request_id, mm_hash), None)
+        if self._metadata_resolver.has_encoder_input(feature):
+            # Passthrough embeddings bypass the processor cache. SHM address
+            # items therefore refer to media that the worker can encode.
+            request.ec_transfer_params = dict(request.ec_transfer_params or {})
+            request.ec_transfer_params.pop(mm_hash, None)
+            logger.warning(
+                "EC consumer: request %s mm_hash=%s: %s; using local input",
+                request.request_id,
+                mm_hash,
+                why,
+            )
+            return True
+        self._unrecoverable.add(request.request_id)
+        logger.error(
+            "EC consumer: request %s needs remote encoding mm_hash=%s but %s. "
+            "No local model input is available; failing the request.",
+            request.request_id,
+            mm_hash,
+            why,
+        )
+        return False
+
+    def take_unavailable_requests(self) -> set[str]:
+        """Return and clear IDs of requests that cannot obtain their encodings.
+
+        The scheduler must abort these requests rather than leave them waiting.
+        Requests that can fall back to local input are not included, and each
+        recorded failure is returned only once.
+        """
+        if not self._unrecoverable:
+            return set()
+        failed = self._unrecoverable
+        self._unrecoverable = set()
+        return failed
+
+    def _start_xfer(
+        self,
+        mm_hash: str,
+        info: "dict[str, Any]",
+        size_bytes: int,
+        shape: tuple[int, int],
+    ) -> bool:
+        """Allocate a not-ready cache entry and start a NIXL READ into it.
+
+        Returns True if the transfer was started. Returns False when the
+        cache cannot accommodate the encoding; admission will retry it.
+        """
+        from math import ceil
+
+        from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+            ConsumerSession,
+        )
+
+        n_blocks = max(1, ceil(size_bytes / self._region.block_size_bytes))
+        entry = self._cache.alloc(mm_hash, n_blocks, shape)
+        if entry is None:
+            logger.debug(
+                "EC consumer: cache full for mm_hash=%s (%d blocks); deferring",
+                mm_hash,
+                n_blocks,
+            )
+            return False
+        indices = list(entry.block_ids)
+        addr = (info["peer_host"], int(info["peer_port"]))
+        if addr not in self._sessions:
+            zmq_conn = self._transport.connect(addr)
+            assert self._compat_hash is not None
+            self._sessions[addr] = ConsumerSession(
+                addr=addr,
+                zmq_conn=zmq_conn,
+                transport=self._transport,
+                data=self._data,
+                compat_hash=self._compat_hash,
+            )
+        deadline = time.monotonic() + self._ack_timeout_s
+        try:
+            self._sessions[addr].start_xfer(mm_hash, indices, deadline)
+        except Exception:
+            self._cache.discard(mm_hash)
+            raise
+        logger.debug(
+            "EC consumer: starting NIXL xfer mm_hash=%s from %s:%d blocks=%d",
+            mm_hash,
+            addr[0],
+            addr[1],
+            n_blocks,
+        )
         return True
 
-    def update_state_after_alloc(self, request: "Request", index: int) -> None:
-        feature = request.mm_features[index]
-        mm_hash = feature.identifier
+    def _poll_step(self) -> None:
+        now = time.monotonic()
+        all_messages = self._transport.poll()
+        for addr, session in list(self._sessions.items()):
+            session.poll(all_messages.get(addr, []), now)
+        for addr in self._transport.poll_dead():
+            self._on_peer_down(addr)
+        for session in self._sessions.values():
+            self._process_session_results(session)
+        self._poll_orphaned_xfers(now)
 
+    def _process_session_results(self, session: Any) -> None:
+        r = session.take_results()
+        for mm_hash in r.completed:
+            self._in_flight.discard(mm_hash)
+            self._cache.mark_ready(mm_hash)
+            self._step_completed.add(mm_hash)
+            logger.debug("EC consumer: NIXL xfer complete mm_hash=%s", mm_hash)
+        for mm_hash in r.tombstoned:
+            self._in_flight.discard(mm_hash)
+            self._cache.discard(mm_hash)
+            self._tombstones.add(mm_hash)
+            logger.debug("EC consumer: NIXL xfer failed mm_hash=%s", mm_hash)
+        for mm_hash in r.quarantined:
+            # DMA still running: keep the blocks reserved (entry stays
+            # not-ready, hence non-evictable) until the xfer settles.
+            self._in_flight.discard(mm_hash)
+            self._tombstones.add(mm_hash)
+            logger.debug(
+                "EC consumer: NIXL xfer mm_hash=%s quarantined; DMA still running",
+                mm_hash,
+            )
+        for mm_hash in r.retryable:
+            # Release this attempt's blocks, retaining the request wait budget.
+            self._in_flight.discard(mm_hash)
+            self._cache.discard(mm_hash)
+            logger.debug(
+                "EC consumer: NIXL xfer mm_hash=%s retryable; will re-request",
+                mm_hash,
+            )
+        for mm_hash, _block_indices in r.settled:
+            self._cache.discard(mm_hash)
+            logger.debug(
+                "EC consumer: quarantined NIXL xfer mm_hash=%s settled", mm_hash
+            )
+
+    def _on_peer_down(self, addr: Any) -> None:
+        session = self._sessions.pop(addr, None)
+        if session is None:
+            return
+        session.on_peer_down()
+        self._process_session_results(session)
+        # A READ still in flight may write into its blocks after the session
+        # is gone, so keep polling it instead of letting close() drop it.
+        self._orphaned_xfers.extend(session.take_quarantined())
+        session.close()
+        logger.info("EC consumer: producer peer down addr=%s", addr)
+
+    def _poll_orphaned_xfers(self, now: float) -> None:
+        from vllm.distributed.ec_transfer.ec_connector.cpu.session import XferState
+
+        pending = []
+        for xfer in self._orphaned_xfers:
+            if xfer.poll(now) == XferState.SETTLED:
+                self._cache.discard(xfer.mm_hash)
+                logger.debug(
+                    "EC consumer: orphaned NIXL xfer mm_hash=%s settled", xfer.mm_hash
+                )
+            else:
+                pending.append(xfer)
+        self._orphaned_xfers = pending
+
+    def _promote_completed_reads(self) -> None:
+        """Drain the just-completed set built during `_poll_step`.
+
+        Reads are marked ready in `_process_session_results`, so a deferred
+        request is re-admitted by `ensure_cache_available` and loaded through
+        the same local path as a natively cached entry
+        (`update_state_after_alloc` -> `_pending_loads`). No explicit
+        pin/load bookkeeping is needed here beyond clearing the set.
+        """
+        self._step_completed.clear()
+
+    def _num_blocks(self, shape: tuple[int, ...]) -> int:
+        size_bytes = shape[0] * shape[1] * self._dtype.itemsize
+        block_size = self._region.block_size_bytes
+        return (size_bytes + block_size - 1) // block_size
+
+    def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+        mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
-            entry = self._cache.alloc(mm_hash, feature.mm_position.length)
+            shape = (
+                feature.mm_position.get_num_embeds(),
+                get_encoder_output_width(self._vllm_config, feature.modality),
+            )
+            n_blocks = self._num_blocks(shape)
+            entry = self._cache.alloc(mm_hash, n_blocks, shape)
+            if entry is None and self._publication_pins:
+                counts = Counter(
+                    key for pins in self._publication_pins.values() for key in pins
+                )
+                keys = self._cache.pins_to_release_for_allocation(n_blocks, counts)
+                if keys:
+                    # Saves take priority over unpublished descriptors.
+                    for req_id, pins in list(self._publication_pins.items()):
+                        for key in pins & keys:
+                            self._cache.unpin(key)
+                        pins.difference_update(keys)
+                        if not pins:
+                            del self._publication_pins[req_id]
+                    entry = self._cache.alloc(mm_hash, n_blocks, shape)
             if entry is not None:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
+    def update_state_after_alloc(self, request: "Request", index: int) -> None:
+        self.prepare_local_save(request, index)
+        self.reserve_load(request, index)
+
+    def prepare_local_save(self, request: "Request", index: int) -> None:
+        self._prepare_save(request.mm_features[index])
+
+    def reserve_load(self, request: "Request", index: int) -> None:
+        mm_hash = request.mm_features[index].identifier
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
+                assert entry.shape is not None
                 self._cache.pin(mm_hash)
                 transfer_id = self._next_transfer_id
                 self._next_transfer_id += 1
-                self._pending_loads[mm_hash] = (transfer_id, list(entry.block_ids))
+                self._pending_loads[mm_hash] = (
+                    transfer_id,
+                    list(entry.block_ids),
+                    entry.shape,
+                )
                 self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        load = self._pending_loads.pop(identifier, None)
+        if load is None:
+            return False
+        transfer_id, _, _ = load
+        del self._load_acks[transfer_id]
+        self._cache.unpin(identifier)
+        return True
+
+    def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
+        freed_hashes = set(scheduler_output.free_encoder_mm_hashes)
+        for request, candidates in self._republish_candidates.items():
+            num_tokens = scheduler_output.num_scheduled_tokens.get(request.request_id)
+            if not num_tokens:
+                continue
+            # The scheduler advances the request's token cursor after building
+            # connector metadata.
+            start = request.num_computed_tokens
+            end = start + num_tokens
+            for i in candidates:
+                feature = request.mm_features[i]
+                if feature.identifier in freed_hashes:
+                    continue
+                pos = feature.mm_position
+                first = max(0, start - pos.offset)
+                last = min(pos.length, end - pos.offset)
+                if first >= last:
+                    continue
+                embed_start, embed_end = pos.get_embeds_indices_in_range(first, last)
+                if embed_start < embed_end:
+                    self._prepare_save(feature)
 
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:
         meta = ECCPUConnectorMetadata()
         if self._is_producer:
+            # CPU loads are already pinned, so republishing can only evict
+            # entries that aren't needed by those loads.
+            if self._republish_candidates:
+                self._prepare_republishes(scheduler_output)
+            self._republish_candidates.clear()
+            if self._nixl_enabled and self._producer_session is not None:
+                self._producer_session.poll_step()
             meta.saves = self._pending_saves
             self._pending_saves = {}
         if self._is_consumer:
+            if self._nixl_enabled:
+                self._promote_completed_reads()
             meta.loads = self._pending_loads
             self._pending_loads = {}
+        if self._nixl_enabled:
+            self._first_in_batch = True
         return meta
 
     def update_connector_output(self, connector_output: "ECConnectorOutput") -> None:
@@ -117,8 +775,15 @@ class ECCPUScheduler:
             return
         for mm_hash in meta.completed_saves:
             entry = self._cache.get(mm_hash)
-            if entry is not None and not entry.ready:
+            if entry is None:
+                logger.debug(
+                    "EC producer: worker reported completed save for unknown "
+                    "mm_hash=%s (already discarded/evicted?)",
+                    mm_hash,
+                )
+            elif not entry.ready:
                 self._cache.mark_ready(mm_hash)
+                logger.debug("EC producer: mm_hash=%s marked ready", mm_hash)
         for transfer_id in meta.completed_loads:
             pending = self._load_acks.get(transfer_id)
             if pending is None:
@@ -131,24 +796,163 @@ class ECCPUScheduler:
             # as stale rather than releasing the pin a second time.
             del self._load_acks[transfer_id]
             self._cache.unpin(mm_hash)
+            logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
+
+    def take_events(self) -> list["ECCacheEvent"]:
+        return self._cache.take_events()
 
     def has_pending_push_work(self) -> bool:
-        """True while any dispatched save or load has not been confirmed done.
+        """Keep the engine stepping so this connector's polls keep running.
 
-        Keeps the engine stepping so the worker's completion reports are polled
-        even when no requests are otherwise runnable.
+        With NIXL enabled the engine tick is the only driver of
+        `ProducerSession.poll_step()`, and a producer's work arrives from a
+        remote consumer, so nothing local would otherwise wake it. Without NIXL
+        this only has to outlive dispatched saves and loads, so the engine can
+        quiesce once the worker has confirmed them.
         """
-        return self._cache.has_held_entries()
+        return self._nixl_enabled or self._cache.has_held_entries()
+
+    def request_finished(
+        self, request: "Request"
+    ) -> tuple[bool, "dict[str, Any] | None"]:
+        for feature in request.mm_features:
+            self._deferred_since.pop((request.request_id, feature.identifier), None)
+            claim = self._publication_rows.get(feature.identifier)
+            if claim is not None:
+                claim[1].discard(request.request_id)
+                if not claim[1]:
+                    del self._publication_rows[feature.identifier]
+        if not (self._nixl_enabled and self._is_producer):
+            return False, None
+        if not request.mm_features:
+            return False, None
+
+        try:
+            return False, self._build_transfer_params(request)
+        finally:
+            for mm_hash in self._publication_pins.pop(request.request_id, ()):
+                self._cache.unpin(mm_hash)
+
+    def _build_transfer_params(self, request: "Request") -> dict[str, Any]:
+        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+        for mm_hash, item in items.items():
+            entry = self._cache.get(mm_hash)
+            if (
+                entry is None
+                or entry.stale
+                or entry.shape is None
+                or any(
+                    entry.shape[0]
+                    != request.mm_features[i].mm_position.get_num_embeds()
+                    for i in item["item_indices"]
+                )
+            ):
+                # Keep the original media when the cached encoding is unusable.
+                item["metadata"] = {}
+                logger.debug(
+                    "EC producer: mm_hash=%s unavailable at request_finished; "
+                    "announcing no metadata so the media is not rewritten away",
+                    mm_hash,
+                )
+                continue
+            # Announce even if the save's GPU->mmap copy hasn't been
+            # confirmed complete yet: a not-ready entry can't be evicted, so
+            # it will still be here by the time a consumer's XferReq arrives.
+            # A read arriving before the save lands is NACKed NACK_NOT_READY,
+            # which the consumer retries on a later step rather than treating
+            # as a miss.
+            size_bytes = len(entry.block_ids) * self._region.block_size_bytes
+            item.update(
+                peer_host=self._peer_host,
+                peer_port=self._peer_port,
+                size_bytes=size_bytes,
+                shape=list(entry.shape),
+            )
+        logger.debug(
+            "EC producer: announcing NIXL-readable encodings req_id=%s items=%s",
+            request.request_id,
+            items,
+        )
+        return items
+
+    def reset(self) -> None:
+        """Stop serving encodings computed before a model weight update.
+
+        Entries a load, save or remote read still holds stay allocated until
+        released, but are never served again (see `EmbeddingCache.reset`).
+        """
+        self._cache.reset()
+        # Publication pins have no in-flight copy to protect after invalidation.
+        for pins in self._publication_pins.values():
+            for mm_hash in pins:
+                self._cache.unpin(mm_hash)
+        self._publication_pins.clear()
+        self._publication_rows.clear()
 
     def shutdown(self) -> None:
         self._pending_saves.clear()
+        self._publication_pins.clear()
+        self._publication_rows.clear()
+        self._republish_candidates.clear()
         self._pending_loads.clear()
         self._load_acks.clear()
+        self._deferred_since.clear()
 
         self._is_producer = False
         self._is_consumer = False
 
+        if self._nixl_enabled:
+            self._teardown_nixl()
+
         try:
-            self._region.cleanup()
+            self._region.cleanup(keep_mapping=self._region_in_use)
         except Exception:
             logger.debug("ec: region cleanup failed", exc_info=True)
+
+    def _teardown_nixl(self) -> None:
+        """Close the control sockets and release the NIXL agent.
+
+        Guards each step and clears what it releases, so it is safe on a
+        scheduler whose NIXL setup failed part-way and safe to call twice.
+        The shared region is not touched — shutdown() owns that.
+        """
+        if self._producer_session is not None:
+            try:
+                self._producer_session.close()
+            except Exception:
+                logger.debug("ec: producer session close failed", exc_info=True)
+            self._producer_session = None
+
+        for session in list(self._sessions.values()):
+            try:
+                session.close()
+            except Exception:
+                logger.debug("ec: consumer session close failed", exc_info=True)
+        self._sessions.clear()
+
+        for xfer in self._orphaned_xfers:
+            try:
+                xfer.release()
+            except Exception:
+                logger.debug("ec: orphaned xfer release failed", exc_info=True)
+        self._orphaned_xfers.clear()
+
+        if self._transport is not None:
+            try:
+                self._transport.close()
+            except Exception:
+                logger.debug("ec: client transport close failed", exc_info=True)
+            self._transport = None
+
+        if self._data is not None:
+            try:
+                self._data.deregister()
+            except Exception:
+                logger.debug("ec: deregister failed", exc_info=True)
+            # A transfer it could not cancel may still write into the region;
+            # the transport keeps itself alive, shutdown() keeps the mapping.
+            try:
+                self._region_in_use = self._data.region_in_use()
+            except Exception:
+                logger.debug("ec: region_in_use check failed", exc_info=True)
+            self._data = None
