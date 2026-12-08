@@ -479,12 +479,12 @@ class MyWeightTransferEngine(WeightTransferEngine[MyInitInfo, MyUpdateInfo]):
         ...
 
     def start_weight_update(self) -> None:
-        # Checkpoint-format engines: run initialize_layerwise_reload(self.model).
+        # Checkpoint-format engines: run start_reload(self.model).
         # In-place engines: no-op
         ...
 
     def finish_weight_update(self) -> None:
-        # Checkpoint-format engines: run finalize_layerwise_reload(...).
+        # Checkpoint-format engines: run finish_reload(self.model, ...).
         # In-place engines: no-op
         ...
 
