@@ -293,13 +293,26 @@ class MoERunner(MoERunnerInterface):
 
         self._shared_experts: SharedExperts | None = None
         if shared_experts is not None:
-            can_overlap = lambda: self._quant_method.mk_can_overlap_shared_experts
-            self._shared_experts = SharedExperts(
-                shared_experts,
-                moe_config=moe_config,
-                enable_dbo=enable_dbo,
-                mk_can_overlap_shared_experts=can_overlap,
+            from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
+                maybe_bind_fused_shared_experts,
             )
+
+            if not maybe_bind_fused_shared_experts(
+                moe_config,
+                routed_experts,
+                shared_experts,
+                shared_expert_gate=shared_expert_gate,
+                routed_input_transform=routed_input_transform,
+                routed_output_transform=routed_output_transform,
+                routed_scaling_factor=routed_scaling_factor,
+            ):
+                can_overlap = lambda: self._quant_method.mk_can_overlap_shared_experts
+                self._shared_experts = SharedExperts(
+                    shared_experts,
+                    moe_config=moe_config,
+                    enable_dbo=enable_dbo,
+                    mk_can_overlap_shared_experts=can_overlap,
+                )
 
         # Needed for string -> MoERunner layer lookup in custom ops.
         self.layer_name = layer_name
