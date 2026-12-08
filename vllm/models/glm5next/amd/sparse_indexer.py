@@ -864,12 +864,13 @@ class SparseAttnIndexerKpool(CustomOp):
         ):
             return False
         self.k_cache.gather_shardq_topk = True
+        # Lets the layer project q compactly: only this op reads a compact q.
+        # A layer that only reads a split still scores its rows alone.
+        self.k_cache.shardq_split_scores = True
         if not scores_split:
             return True
         self.k_cache.use_shardq = True
         self.k_cache.shardq_min_seq_len = _SHARDQ_MIN_SEQ_LEN
-        # Lets the layer project q compactly: only this op reads a compact q.
-        self.k_cache.shardq_split_scores = True
         logger.info_once(
             "Sharding kpool indexer prefill across TP ranks by token for "
             "contexts of >= %d tokens (sparse_mla_shard_q).",
