@@ -8,25 +8,33 @@
 //! per-engine series at startup.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use prometheus_client::registry::Registry;
 use rmpv::Value as OpaqueValue;
 use serde::{Deserialize, Serialize};
 
 use crate::EngineLabels;
+use crate::buckets::BucketConfig;
 
+mod hisparse;
 mod mooncake;
 mod mooncake_store;
 mod nixl;
+mod offloading;
 mod simple_cpu_offload;
 mod umbp;
 
+use hisparse::HiSparseMetrics;
+pub use hisparse::HiSparseStats;
 use mooncake::MooncakeTransferMetrics;
 pub use mooncake::MooncakeTransferStats;
 use mooncake_store::MooncakeStoreMetrics;
 pub use mooncake_store::{MooncakeRecord, MooncakeStats};
 use nixl::NixlMetrics;
 pub use nixl::NixlStats;
+use offloading::OffloadingMetrics;
+pub use offloading::{OffloadingSample, OffloadingStats};
 use simple_cpu_offload::SimpleCpuOffloadMetrics;
 pub use simple_cpu_offload::{SimpleCpuOffloadData, SimpleCpuOffloadStats};
 use umbp::UmbpMetrics;
@@ -50,6 +58,10 @@ pub struct MultiConnectorStats {
     pub umbp: Option<UmbpStats>,
     #[serde(rename = "SimpleCPUOffloadConnector")]
     pub simple_cpu_offload: Option<SimpleCpuOffloadStats>,
+    #[serde(rename = "OffloadingConnector")]
+    pub offloading: Option<OffloadingStats>,
+    #[serde(rename = "HiSparseConnector")]
+    pub hisparse: Option<HiSparseStats>,
     /// Child connector payloads without a Rust telemetry implementation.
     #[serde(flatten)]
     pub other: BTreeMap<String, OpaqueValue>,
@@ -72,6 +84,9 @@ pub enum KvConnectorStats {
     Mooncake(MooncakeStats),
     Umbp(UmbpStats),
     SimpleCpuOffload(SimpleCpuOffloadStats),
+    /// After `SimpleCpuOffload`, whose payloads share its envelope.
+    Offloading(OffloadingStats),
+    HiSparse(HiSparseStats),
     Multi(Box<MultiConnectorStats>),
     Other(BTreeMap<String, OpaqueValue>),
 }
@@ -85,6 +100,8 @@ pub(super) struct KvConnectorMetrics {
     nixl: NixlMetrics,
     umbp: UmbpMetrics,
     simple_cpu_offload: SimpleCpuOffloadMetrics,
+    offloading: OffloadingMetrics,
+    hisparse: HiSparseMetrics,
 }
 
 /// One engine's KV connector recording. The families stay unresolved, so a
@@ -101,13 +118,15 @@ impl KvConnectorHandles {
 }
 
 impl KvConnectorMetrics {
-    pub(super) fn register(registry: &mut Registry) -> Self {
+    pub(super) fn register(registry: &mut Registry, buckets: &Arc<BucketConfig>) -> Self {
         Self {
             mooncake_store: MooncakeStoreMetrics::register(registry),
             mooncake_transfer: MooncakeTransferMetrics::register(registry),
             nixl: NixlMetrics::register(registry),
             umbp: UmbpMetrics::register(registry),
             simple_cpu_offload: SimpleCpuOffloadMetrics::register(registry),
+            offloading: OffloadingMetrics::register(registry),
+            hisparse: HiSparseMetrics::register(registry, buckets),
         }
     }
 
@@ -125,6 +144,8 @@ impl KvConnectorMetrics {
             KvConnectorStats::SimpleCpuOffload(stats) => {
                 self.simple_cpu_offload.record(labels, stats)
             }
+            KvConnectorStats::Offloading(stats) => self.offloading.record(labels, stats),
+            KvConnectorStats::HiSparse(stats) => self.hisparse.record(labels, stats),
             KvConnectorStats::Multi(stats) => self.record_multi(labels, stats),
             KvConnectorStats::Other(_) => {}
         }
@@ -145,6 +166,12 @@ impl KvConnectorMetrics {
         }
         if let Some(simple_cpu_offload) = &stats.simple_cpu_offload {
             self.simple_cpu_offload.record(labels, simple_cpu_offload);
+        }
+        if let Some(offloading) = &stats.offloading {
+            self.offloading.record(labels, offloading);
+        }
+        if let Some(hisparse) = &stats.hisparse {
+            self.hisparse.record(labels, hisparse);
         }
     }
 }
@@ -258,6 +285,7 @@ mod tests {
             num_failed_handshakes: vec![1],
             num_kv_expired_reqs: vec![1],
             num_notifications_after_expiry: vec![2],
+            num_declined_expired_reads: vec![1, 1],
         }
     }
 
@@ -303,6 +331,7 @@ mod tests {
         expect![[r#"
             vllm:nixl_bytes_transferred_count{model_name="model",engine="0"} 2
             vllm:nixl_bytes_transferred_sum{model_name="model",engine="0"} 12288.0
+            vllm:nixl_num_declined_expired_reads_total{model_name="model",engine="0"} 2
             vllm:nixl_num_descriptors_count{model_name="model",engine="0"} 2
             vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 6.0
             vllm:nixl_num_failed_notifications_total{model_name="model",engine="0"} 1

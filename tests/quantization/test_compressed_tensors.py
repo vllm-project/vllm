@@ -59,6 +59,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     kFp8Dynamic128Sym,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -500,7 +501,7 @@ def test_compressed_tensors_nvfp4(args, dist_init, workspace_init):
 )
 @pytest.mark.parametrize(
     "args",
-    [("vllm-project/TinyLlama-1.1B-Chat-v1.0-W4A8-e2e", CompressedTensorsW4A8Fp8)],
+    [("vllm/TinyLlama-1.1B-Chat-v1.0-W4A8-e2e", CompressedTensorsW4A8Fp8)],
 )
 def test_compressed_tensors_w4a8_fp8(vllm_runner, args):
     model, scheme = args
@@ -1100,7 +1101,7 @@ def test_scheme_selection(
 )
 def test_compressed_tensors_mxfp8_moe_setup(vllm_runner):
     """Verify MXFP8 scheme, dtypes, and generation for a MoE model."""
-    model_path = "vllm-project/Qwen3-30B-A3B-MXFP8"
+    model_path = "vllm/Qwen3-30B-A3B-MXFP8"
     with vllm_runner(
         model_path,
         enforce_eager=True,
@@ -1332,6 +1333,51 @@ def test_mxfp4_linear_with_fp8_inputs_requests_fp8_activations():
 
     assert isinstance(scheme, CompressedTensorsW4A8Mxfp4)
     assert scheme.kernel.config.activation_quant_key == kFp8Dynamic128Sym
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm MXFP4 kernels")
+def test_mxfp4_a16_linear_activations_on_rocm():
+    """Weight-only MXFP4 layers keep 16-bit activations unless the GPU computes
+    MXFP4 natively, where they keep the W4A4 kernel."""
+    weights = QuantizationArgs(
+        num_bits=4, type="float", strategy="group", group_size=32, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "mxfp4-pack-quantized", "config_groups": {}}
+    )
+    with set_current_vllm_config(VllmConfig()):
+        scheme = config._get_scheme_from_parts(weights, None)
+
+    assert isinstance(scheme, CompressedTensorsW4A4Mxfp4)
+    expected = kMxfp4Dynamic if current_platform.supports_mx() else None
+    assert scheme.kernel.config.activation_quant_key == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernels")
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mxfp4_a16_moe_uses_flashinfer_trtllm_with_swiglu_clamp(monkeypatch):
+    """Weight-only MXFP4 MoE on SM100 keeps BF16 activations on FlashInfer
+    TRTLLM instead of CUTLASS W4A4, and TRTLLM gets the SwiGLU clamp, which it
+    reads only from the quant config."""
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsBase,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+
+    monkeypatch.setattr(
+        TrtLlmMxfp4ExpertsBase, "_supports_current_device", lambda: True
+    )
+    layer = _mxfp4_moe_layer(monkeypatch, input_activations=None)
+    layer.swiglu_limit = 10.0
+
+    method = layer.quant_method
+    assert isinstance(method, PackedMxfp4MoEMethod)
+    assert method.activation_key is None
+    assert method.mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16
+    quant_config = method.get_fused_moe_quant_config(layer)
+    assert quant_config is not None
+    assert quant_config.gemm1_clamp_limit == 10.0
 
 
 def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(monkeypatch):
