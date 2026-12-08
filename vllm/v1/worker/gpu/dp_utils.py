@@ -163,10 +163,8 @@ def sync_cudagraph_and_dp_padding(
                 if ubatch_desc.cg_mode == CUDAGraphMode.NONE or is_last_ubatch_empty(
                     min_num_tokens, ubatch_desc.num_tokens, num_ubatches
                 ):
-                    # If no graph matches, or one rank's last microbatch is pure
-                    # padding (a graph captured with every microbatch holding
-                    # real tokens cannot replay it), run eager with this rank's
-                    # own requests.
+                    # If no graph matches or one rank's last microbatch is pure
+                    # padding, run eager with this rank's own requests.
                     ubatch_desc = None
             if ubatch_desc is None:
                 ubatch_desc = BatchExecutionDescriptor(

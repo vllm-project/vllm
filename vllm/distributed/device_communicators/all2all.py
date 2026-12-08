@@ -1183,8 +1183,7 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
         return window
 
     def _make_handle(self, ubatch_id: int = 0, **kwargs):
-        # ubatch_id is only part of the handle cache key, so each DBO microbatch
-        # gets its own op; MoRI's config does not take it.
+        # ubatch_id only keys the handle cache: one op per DBO microbatch.
         from mori.ops.dispatch_combine_v2 import (
             EpDispatchCombineConfig,
             EpDispatchCombineOp,
@@ -1210,12 +1209,11 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
         window.comm.barrier()
         logger.debug(
             "MORI EPv2 op initialized: dispatch=%s combine=%s recv_cap=%d "
-            "schedule=%s async_ll=%s arena_gb=%d cco_windows=%d",
+            "schedule=%s arena_gb=%d cco_windows=%d",
             config.dispatch_dtype,
             config.combine_dtype,
             config.effective_max_recv,
             config.schedule,
-            getattr(config, "async_ll", False),
             arena >> 30,
             len(self._windows),
         )

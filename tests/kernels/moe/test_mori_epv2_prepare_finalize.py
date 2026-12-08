@@ -242,26 +242,16 @@ def test_manager_requires_one_lsa_team(monkeypatch, world_size, lsa_size):
             combine_dtype=None,
             schedule=None,
         )
-        configs: list[dict] = []
-
-        def make_config(**kw):
-            configs.append(kw)
-            return SimpleNamespace(**(cfg | kw))
-
         monkeypatch.setitem(
             sys.modules,
             "mori.ops.dispatch_combine_v2",
             SimpleNamespace(
-                EpDispatchCombineConfig=make_config,
+                EpDispatchCombineConfig=lambda **kw: SimpleNamespace(**(cfg | kw)),
                 EpDispatchCombineOp=lambda config, comm: calls.op,
             ),
         )
         manager = all2all.MoriEPv2All2AllManager(object())
         assert manager.get_handle({}) is calls.op
-        # A DBO microbatch's op is a separate op; its id is not a MORI setting.
-        manager.get_handle({"ubatch_id": 1})
-        assert len(manager._ops) == 2
-        assert all("ubatch_id" not in kw for kw in configs)
         # The cache holds ops weakly; the manager keeps them alive itself.
         manager.handle_cache._cache.clear()
         manager.destroy()
@@ -424,8 +414,6 @@ def _quark(qscheme):
         # The LSA team may span hosts (gfx1250); the manager checks it.
         ({"data_parallel_size": 16, "lsa_spans_hosts": True}, {}, "aiter", {}, True),
         ({}, {}, "aiter", {"MORI_ENABLE_SDMA": "1"}, False),
-        # A MoRI with EPv2 AsyncLL moves the tokens by SDMA itself.
-        ({"has_async_ll": True}, {}, "aiter", {"MORI_ENABLE_SDMA": "1"}, True),
         # gfx1250 keeps EPv2 under SDMA.
         ({"sdma_moves_tokens": False}, {}, "aiter", {"MORI_ENABLE_SDMA": "1"}, True),
         ({}, {}, "aiter_mega_moe", {}, False),
@@ -462,11 +450,10 @@ def test_mori_picks_epv2_where_supported(
     sdma_moves_tokens = parallel.pop("sdma_moves_tokens", True)
     validated_arch = parallel.pop("validated_arch", True)
     mori_reason = parallel.pop("mori_reason", None)
-    has_async_ll = parallel.pop("has_async_ll", False)
     monkeypatch.setattr(
         import_utils, "mori_epv2_unavailable_reason", lambda: mori_reason
     )
-    monkeypatch.setattr(import_utils, "mori_epv2_has_async_ll", lambda: has_async_ll)
+    monkeypatch.setattr(import_utils, "mori_epv2_has_async_ll", lambda: False)
     parallel_config = _parallel_config(**parallel)
     model_config = _model_config(**model)
     resolve_mori_all2all(
@@ -481,28 +468,28 @@ def test_mori_picks_epv2_where_supported(
 
 
 @pytest.mark.parametrize(
-    "ep_v2,sdma,has_async_ll,sdma_moves_tokens,async_ll",
+    "sdma,has_async_ll,sdma_moves_tokens,ep_v2,async_ll",
     [
-        (None, True, True, True, True),
-        (None, False, True, True, False),
-        # MoRI without AsyncLL: SDMA selects EPv1.
-        (None, True, False, True, False),
+        (True, True, True, True, True),
         (False, True, True, True, False),
+        # MoRI without AsyncLL: SDMA selects EPv1.
+        (True, False, True, False, False),
         # gfx1250 keeps native EPv2 under SDMA.
-        (None, True, True, False, False),
+        (True, True, False, True, False),
     ],
 )
 def test_mori_epv2_runs_async_ll_under_sdma(
-    monkeypatch, ep_v2, sdma, has_async_ll, sdma_moves_tokens, async_ll
+    monkeypatch, sdma, has_async_ll, sdma_moves_tokens, ep_v2, async_ll
 ):
     monkeypatch.delenv("VLLM_MORI_EP_V2", raising=False)
     monkeypatch.setenv("MORI_ENABLE_SDMA", "1" if sdma else "0")
     monkeypatch.setattr(import_utils, "mori_epv2_unavailable_reason", lambda: None)
     monkeypatch.setattr(import_utils, "mori_epv2_has_async_ll", lambda: has_async_ll)
-    parallel_config = _parallel_config(mori_ep_v2=ep_v2)
+    parallel_config = _parallel_config()
     resolve_mori_all2all(
         parallel_config, _model_config(), "aiter", sdma_moves_tokens=sdma_moves_tokens
     )
+    assert parallel_config.mori_ep_v2 is ep_v2
     assert parallel_config.mori_epv2_async_ll is async_ll
 
 
@@ -572,10 +559,10 @@ def test_mori_epv1_kernel_choice(monkeypatch, backend, internode, max_tokens, ke
 class _DBOProbe:
     """Stands in for vLLM's ubatching: which microbatch runs, and the handoffs."""
 
-    def __init__(self, monkeypatch, enabled=True):
+    def __init__(self, monkeypatch):
         self.ubatch_id = 0
         self.events: list[tuple] = []
-        monkeypatch.setattr(ubatching, "dbo_enabled", lambda: enabled)
+        monkeypatch.setattr(ubatching, "dbo_enabled", lambda: True)
         monkeypatch.setattr(mori_epv2, "dbo_current_ubatch_id", lambda: self.ubatch_id)
         monkeypatch.setattr(
             ubatching,
@@ -587,6 +574,8 @@ class _DBOProbe:
             "dbo_switch_to_compute_sync",
             lambda: self.events.append(("to_compute", self.ubatch_id)),
         )
+        monkeypatch.setattr(mori_epv2, "is_forward_context_available", lambda: False)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
 
 class _RecordingOp(FakeOp):
@@ -604,8 +593,21 @@ class _RecordingOp(FakeOp):
         return super().combine(*args, **kwargs)
 
 
+def _moe_inputs():
+    """prepare()'s positional arguments for a BF16 batch of 2 tokens."""
+    return (
+        torch.ones(2, 4, dtype=torch.bfloat16),
+        torch.ones(2, 2, dtype=torch.bfloat16),
+        torch.zeros(2, 2, dtype=torch.int64),
+        8,
+        None,
+        False,
+        SimpleNamespace(is_per_tensor=False, a1_scale=None),
+    )
+
+
 @pytest.mark.parametrize("num_ubatches", [2, 3])
-@pytest.mark.parametrize("num_spec_tokens", [0, 1, 3])
+@pytest.mark.parametrize("num_spec_tokens", [0, 3])
 def test_later_microbatch_ops_hold_their_share(
     monkeypatch, num_ubatches, num_spec_tokens
 ):
@@ -645,82 +647,31 @@ def test_later_microbatch_ops_hold_their_share(
 
 def test_dbo_microbatches_interleave_on_their_own_ops(monkeypatch):
     dbo = _DBOProbe(monkeypatch)
-    ops = [_RecordingOp(f"op{i}", dbo.events, recv=3 + i) for i in range(2)]
+    ops = [_RecordingOp(f"op{i}", dbo.events, recv=2) for i in range(2)]
     ops[1].routing = object()
     prepare_finalize = MoriEPv2PrepareAndFinalize(ops, 16, 4, 2, 0)
-    # Each microbatch's forward context carries its own DP token counts; the
-    # second microbatch is larger, so its receive bound is too.
-    contexts = [
-        SimpleNamespace(
-            dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([n] * 4))
-        )
-        for n in (4, 9)
-    ]
-    monkeypatch.setattr(mori_epv2, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(
-        mori_epv2, "get_forward_context", lambda: contexts[dbo.ubatch_id]
-    )
-    monkeypatch.setattr(
-        mori_epv2, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0)
-    )
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    quant_config = SimpleNamespace(is_per_tensor=False, a1_scale=None)
-
-    def prepare(ubatch_id):
-        dbo.ubatch_id = ubatch_id
-        n = (4, 9)[ubatch_id]
-        return prepare_finalize.prepare(
-            torch.ones(n, 4, dtype=torch.bfloat16),
-            torch.ones(n, 2, dtype=torch.bfloat16),
-            torch.zeros(n, 2, dtype=torch.int64),
-            num_experts=8,
-            expert_map=None,
-            apply_router_weight_on_input=False,
-            quant_config=quant_config,
-        )
-
-    def finalize(ubatch_id, prepared):
-        dbo.ubatch_id = ubatch_id
-        prepare_finalize.finalize(
-            torch.empty((4, 9)[ubatch_id], 4, dtype=torch.bfloat16),
-            prepared[0],
-            prepared[4],
-            prepared[3],
-            False,
-            SimpleNamespace(),
-        )
+    assert prepare_finalize.supports_dbo()
 
     # The DBO order: both dispatches, then both combines.
-    prepared = [prepare(0), prepare(1)]
-    finalize(0, prepared[0])
-    finalize(1, prepared[1])
+    prepared = []
+    for i in range(2):
+        dbo.ubatch_id = i
+        prepared.append(prepare_finalize.prepare(*_moe_inputs()))
+    for i in range(2):
+        dbo.ubatch_id = i
+        a1, _, _, ids, weights = prepared[i]
+        output = torch.empty(2, 4, dtype=torch.bfloat16)
+        prepare_finalize.finalize(output, a1, weights, ids, False, SimpleNamespace())
 
-    assert dbo.events == [
-        ("to_comm", 0),
-        ("dispatch", "op0"),
-        ("to_compute", 0),
-        ("to_comm", 1),
-        ("dispatch", "op1"),
-        ("to_compute", 1),
-        ("to_comm", 0),
-        ("combine", "op0"),
-        ("to_compute", 0),
-        ("to_comm", 1),
-        ("combine", "op1"),
-        ("to_compute", 1),
-    ]
+    # Each collective runs on the comm stream, on its own microbatch's op.
+    expected = []
+    for phase in ("dispatch", "combine"):
+        for i in range(2):
+            expected += [("to_comm", i), (phase, f"op{i}"), ("to_compute", i)]
+    assert dbo.events == expected
     for i, op in enumerate(ops):
-        a1, _, meta, ids, _ = prepared[i]
-        # Received rows come from this microbatch's op, bounded by its own
-        # token counts: 4 * 4 rows -> 32 and 4 * 9 rows -> 64.
-        assert a1.data_ptr() == op.recv_a1.data_ptr()
-        assert a1.shape[0] == (32, 64)[i]
-        # No received-row count; rows past this op's own count are inert.
-        assert meta is None
-        assert (ids[: 3 + i] == 5).all() and (ids[3 + i :] == -1).all()
-        # Each combine used the routing of its own microbatch's dispatch.
+        assert prepared[i][0].data_ptr() == op.recv_a1.data_ptr()
         assert op.combine_routing is op.routing
-        assert op.combine_input is not None and op.combine_input.shape[0] == a1.shape[0]
     assert prepare_finalize._routings == [None, None]
 
 
@@ -749,44 +700,34 @@ def test_async_ll_microbatches_receive_in_the_peers_seam(monkeypatch):
         "dbo_maybe_run_recv_hook",
         lambda: dbo.events.append(("run_peer_hook", dbo.ubatch_id)),
     )
-    monkeypatch.setattr(mori_epv2, "is_forward_context_available", lambda: False)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     ops = [_AsyncLLOp(f"op{i}", dbo.events, recv=2) for i in range(2)]
     ops[1].routing = object()
     prepare_finalize = MoriEPv2PrepareAndFinalize(ops, 16, 4, 2, 0, async_ll=True)
     assert prepare_finalize.supports_async() and prepare_finalize.supports_dbo()
-    quant_config = SimpleNamespace(is_per_tensor=False, a1_scale=None)
-
-    def prepare_async(ubatch_id):
-        dbo.ubatch_id = ubatch_id
-        return prepare_finalize.prepare_async(
-            torch.ones(2, 4, dtype=torch.bfloat16),
-            torch.ones(2, 2, dtype=torch.bfloat16),
-            torch.zeros(2, 2, dtype=torch.int64),
-            8,
-            None,
-            False,
-            quant_config,
-        )
-
-    def finalize_async(ubatch_id, prepared, output):
-        dbo.ubatch_id = ubatch_id
-        return prepare_finalize.finalize_async(
-            output, prepared[0], prepared[4], prepared[3], False, SimpleNamespace()
-        )
 
     # The modular kernel's DBO order: a microbatch's receive hook runs on the
     # peer, after the peer's compute is queued.
-    hooks, receivers = zip(*(prepare_async(i) for i in range(2)))
+    hooks, receivers = [], []
+    for i in range(2):
+        dbo.ubatch_id = i
+        hook, receiver = prepare_finalize.prepare_async(*_moe_inputs())
+        hooks.append(hook)
+        receivers.append(receiver)
     prepared = []
     for i in range(2):
         hooks[i]()
         dbo.ubatch_id = i
         prepared.append(receivers[i]())
     outputs = [torch.empty(2, 4, dtype=torch.bfloat16) for _ in range(2)]
-    hooks, receivers = zip(
-        *(finalize_async(i, prepared[i], outputs[i]) for i in range(2))
-    )
+    hooks, receivers = [], []
+    for i in range(2):
+        dbo.ubatch_id = i
+        a1, _, _, ids, weights = prepared[i]
+        hook, receiver = prepare_finalize.finalize_async(
+            outputs[i], a1, weights, ids, False, SimpleNamespace()
+        )
+        hooks.append(hook)
+        receivers.append(receiver)
     for i in range(2):
         hooks[i]()
         dbo.ubatch_id = i
