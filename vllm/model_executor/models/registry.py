@@ -995,6 +995,7 @@ _PREVIOUSLY_SUPPORTED_MODELS = {
     "MambaForCausalLM": "0.34.0",
     "TeleFLMForCausalLM": "0.34.0",
     "DbrxForCausalLM": "0.34.0",
+    "BailingMoeForCausalLM": "0.35.0",
 }
 
 _OOT_SUPPORTED_MODELS = {
