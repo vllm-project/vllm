@@ -82,7 +82,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    chunked_local_layer,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -2894,6 +2899,8 @@ def _make_hybrid_kv_cache_config(
             - "sliding_window": sliding window with window=2*block_size
             - "sliding_window_large": sliding window with window=4*block_size
             - "mamba": MambaSpec in prefix-caching ("align") mode
+            - "dflash": DFlash drafter sliding window with window=4*block_size
+            - "chunked_local": chunked local attention with chunk=8*block_size
 
     """
     spec_map = {
@@ -2922,6 +2929,20 @@ def _make_hybrid_kv_cache_config(
             shapes=((1, 1),),
             dtypes=(torch.float32,),
             enable_prefix_caching=True,
+        ),
+        "dflash": lambda: _dflash_layer(
+            sliding_window=4 * block_size,
+            num_speculative_tokens=2,
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        ),
+        "chunked_local": lambda: chunked_local_layer(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            attention_chunk_size=8 * block_size,
         ),
     }
 
@@ -4827,8 +4848,10 @@ def test_hash_lookahead_identical_prompt_hit(
         (["full", "sliding_window", "sliding_window"], False),
         (["sliding_window"], False),
         (["full", "mamba"], True),
+        (["dflash"], False),
+        (["chunked_local"], False),
     ],
-    ids=["full+2sw", "sw", "full+mamba-connector"],
+    ids=["full+2sw", "sw", "full+mamba-connector", "dflash", "chunked-local"],
 )
 def test_sparse_retention_keeps_the_lookahead_replay_boundary(
     lookahead: int, spec_types: list[str], for_connector: bool

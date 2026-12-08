@@ -1490,7 +1490,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         num_retained_tokens = cls.sliding_window_reach(manager_config)
         first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
@@ -1768,7 +1768,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         if max_length > 0:
             local_attention_start_idx = (
                 max_length // params.attention_chunk_size * params.attention_chunk_size
