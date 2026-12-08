@@ -1070,4 +1070,41 @@ per-unit verdict tables carry numbers and issue numbers only and stay. The files
 removing them from the tip does not unpublish that history. Corpus C3 (`jsboige/Maintenance`, private too) was
 never committed; its gold and units live only in `.tmp/s1/`.
 
+## The golded corpora as a copy bench (2026-12-08)
+
+po-2028 asked for the four gold sets as a "copy" class of task, on one condition: that the no-model baseline
+"always copy the line" be computable. It is, and it is measured here. `s1_copy_bench.py` turns each golded unit
+into one bench row: the passages the S1 harness shows (`shown`, the same 24 000-character room), the gold
+decision, and the passage whose text carries the blind evidence quote (`gold_passage`). A reader is asked, per
+unit, to copy that passage — the decision is given, so this measures extraction, not triage:
+
+    Tu reçois le fil d'une issue, découpé en passages numérotés, et une décision déjà prise à son sujet.
+    Recopie le passage qui justifie cette décision. Ne le reformule pas, ne le résume pas.
+    Réponds par un seul objet JSON : {"id": "<issue>", "passage_id": "<C3>"} ou {"id": "<issue>", "text": "<texte>"}.
+
+Verdicts, computed without a model: `exact` (the passage is named, or its text is copied word for word after
+folding whitespace and typography), `partial` (one contiguous block covers at least 80 % of the gold passage
+and 80 % of the answer), `wrong` / `empty`, `unavailable` (the gold passage is not among the shown ones).
+
+**Bench**: `copy-bench-20261208.jsonl`, 96 units, 24 per corpus (BL 16/6/2 relancer/pause/registre, C3 20/2/2,
+C4 14/9/1, C5 18/4/2), 22 to 67 passages shown on average, the gold passage shown in all 96. sha256
+`d1109d5a2b8e…`, 1 066 329 bytes. **Not committed**: C3 and C5 come from private repositories, so the file
+(1 MB of thread text) stays outside the repository and is handed to the other seats by private channel.
+
+| reader, no model | exact | share |
+|---|:--:|:--:|
+| always copy the last passage shown | 24 | 25.0 % |
+| always copy the head of the last comment | 9 | 9.4 % |
+| always copy the head of the body | 4 | 4.2 % |
+| always copy the longest passage | 3 | 3.1 % |
+| a random passage | — | 4.1 % on average |
+
+The "always copy the line" floor is therefore **24/96**; on the `relancer` class alone, 20/68 (29.4 %). A
+reader below 24 shows it does not read the thread. No model was run on this bench: it is a shared instrument,
+and these numbers are what any reader is compared with.
+
+`score --answers READER.jsonl` prints one table per decision class and one line per reader (answers naming a
+passage and text copies counted apart), and lists every unit that is not exact. Tests: `test_s1_copy_bench.py`
+(5 cases, no model, no network).
+
 
