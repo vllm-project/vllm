@@ -101,7 +101,7 @@ steps:
     - tests/v1/kv_connector/unit
     - tests/v1/ec_connector/unit
     - tests/v1/metrics
-    - tests/entrypoints/openai/correctness/test_lmeval.py
+    - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -382,7 +382,7 @@ steps:
     - pytest -v -s -m 'not cpu_test' tests/v1/metrics
     # Integration test for streaming correctness (requires special branch).
     - pip install -U git+https://github.com/vllm-project/lm-evaluation-harness.git@streaming-api
-    - pytest -v -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+    - pytest -v -s tests/entrypoints/e2e/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
   mirror:
     amd:
       automatic_shard: true

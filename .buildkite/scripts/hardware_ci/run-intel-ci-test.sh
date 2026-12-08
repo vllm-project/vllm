@@ -76,7 +76,7 @@ case "${test_suite}" in
     ;;
   server)
     pip install av
-    pytest -v -s tests/entrypoints/multimodal/openai/chat_completion/test_audio_in_video.py
+    pytest -v -s tests/entrypoints/e2e/multimodal/openai/chat_completion/test_audio_in_video.py
     pytest -v -s tests/benchmarks/test_serve_cli.py
     ;;
   quantization)

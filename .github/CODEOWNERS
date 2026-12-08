@@ -78,6 +78,19 @@
 /tests/entrypoints/serve/sagemaker @DarkLight1337
 /tests/entrypoints/llm @DarkLight1337
 /tests/entrypoints/llm/test_struct_output_generate.py @mgoin @aarnphm @arpera
+/tests/entrypoints/e2e/anthropic @mgoin @DarkLight1337
+/tests/entrypoints/e2e/cohere @DarkLight1337
+/tests/entrypoints/e2e/openai/chat_completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/models @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/responses @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/e2e/pooling @noooop @DarkLight1337 @taneem-ibrahim
+/tests/entrypoints/e2e/rl @aoshen02 @njhill
+/tests/entrypoints/e2e/scale_out @noooop @DarkLight1337 @hickeyma
+/tests/entrypoints/e2e/speech_to_text @NickLucche
+/tests/entrypoints/e2e/speech_to_text/realtime @njhill @NickLucche
+/tests/entrypoints/e2e/serve @njhill
+/tests/entrypoints/e2e/serve/sagemaker @DarkLight1337
 
 # Rust Frontend
 /rust/ @BugenZhao @njhill
@@ -102,6 +115,7 @@
 /tests/reasoning @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 /tests/tool_parsers @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 /tests/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
+/tests/entrypoints/e2e/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 
 # vLLM V1
 /vllm/v1/attention @LucasWilkinson @MatthewBonanni

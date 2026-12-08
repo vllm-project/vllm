@@ -34,10 +34,11 @@ steps:
   - vllm/utils/flashinfer.py
   - tests/entrypoints/unit_tests
   - tests/entrypoints/launchers
+  - tests/entrypoints/e2e/launchers
   - tests/entrypoints/common
   commands:
   - pytest -v -s tests/entrypoints/unit_tests
-  - pytest -v -s tests/entrypoints/launchers
+  - pytest -v -s tests/entrypoints/launchers tests/entrypoints/e2e/launchers
   - pytest -v -s tests/entrypoints/common
   mirror:
     amd:
@@ -91,15 +92,18 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/serve
+  - tests/entrypoints/e2e/serve
   - tests/entrypoints/scale_out
+  - tests/entrypoints/e2e/scale_out
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
     tests/entrypoints/serve
-    --ignore=tests/entrypoints/serve/dev/rpc
-  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc
-  - pytest -v -s tests/entrypoints/scale_out
+    tests/entrypoints/e2e/serve
+    --ignore=tests/entrypoints/e2e/serve/dev/rpc
+  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/e2e/serve/dev/rpc
+  - pytest -v -s tests/entrypoints/scale_out tests/entrypoints/e2e/scale_out
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (API Server)"
@@ -120,19 +124,25 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/openai
+  - tests/entrypoints/e2e/openai
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
     tests/entrypoints/openai/completion
-    --ignore=tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+    tests/entrypoints/e2e/openai/completion
+    --ignore=tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - >-
     pytest -v -s
     tests/entrypoints/openai
+    tests/entrypoints/e2e/openai
     --ignore=tests/entrypoints/openai/completion
+    --ignore=tests/entrypoints/e2e/openai/completion
     --ignore=tests/entrypoints/openai/chat_completion
+    --ignore=tests/entrypoints/e2e/openai/chat_completion
     --ignore=tests/entrypoints/openai/responses
-    --ignore=tests/entrypoints/openai/correctness
+    --ignore=tests/entrypoints/e2e/openai/responses
+    --ignore=tests/entrypoints/e2e/openai/correctness
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API completion)"
@@ -153,9 +163,10 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/openai
+  - tests/entrypoints/e2e/openai
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/openai/chat_completion
+  - pytest -v -s tests/entrypoints/openai/chat_completion tests/entrypoints/e2e/openai/chat_completion
   mirror:
     amd:
       automatic_shard: true
@@ -176,16 +187,20 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/tool_use
-  - tests/entrypoints/tool_parsers
+  - tests/entrypoints/e2e/tool_use
+  - tests/entrypoints/e2e/tool_parsers
   - tests/entrypoints/generate
+  - tests/entrypoints/e2e/generate
   - tests/entrypoints/anthropic
+  - tests/entrypoints/e2e/anthropic
   - tests/entrypoints/cohere
+  - tests/entrypoints/e2e/cohere
   commands:
-  - pytest -v -s tests/tool_use
-  - pytest -v -s tests/entrypoints/tool_parsers
-  - pytest -v -s tests/entrypoints/generate
-  - pytest -v -s tests/entrypoints/anthropic
-  - pytest -v -s tests/entrypoints/cohere
+  - pytest -v -s tests/tool_use tests/entrypoints/e2e/tool_use
+  - pytest -v -s tests/entrypoints/e2e/tool_parsers
+  - pytest -v -s tests/entrypoints/generate tests/entrypoints/e2e/generate
+  - pytest -v -s tests/entrypoints/anthropic tests/entrypoints/e2e/anthropic
+  - pytest -v -s tests/entrypoints/cohere tests/entrypoints/e2e/cohere
   mirror:
     amd:
       automatic_shard: true
@@ -206,8 +221,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/openai/responses
+  - tests/entrypoints/e2e/openai/responses
   commands:
-  - pytest -v -s tests/entrypoints/openai/responses
+  - pytest -v -s tests/entrypoints/openai/responses tests/entrypoints/e2e/openai/responses
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Responses API)"
@@ -228,9 +244,10 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/speech_to_text
+  - tests/entrypoints/e2e/speech_to_text
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/speech_to_text
+  - pytest -v -s tests/entrypoints/speech_to_text tests/entrypoints/e2e/speech_to_text
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Speech to Text)"
@@ -252,9 +269,10 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/multimodal
+  - tests/entrypoints/e2e/multimodal
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/multimodal
+  - pytest -v -s tests/entrypoints/multimodal tests/entrypoints/e2e/multimodal
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Multimodal)"
@@ -275,9 +293,10 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/pooling
+  - tests/entrypoints/e2e/pooling
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/pooling
+  - pytest -v -s tests/entrypoints/pooling tests/entrypoints/e2e/pooling
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Pooling)"
@@ -299,7 +318,7 @@ steps:
   - vllm/entrypoints/openai/
   working_dir: "/vllm-workspace/"
   commands: # LMEval
-  - pytest -s tests/entrypoints/openai/correctness/
+  - pytest -s tests/entrypoints/e2e/openai/correctness/
   mirror:
     amd:
       automatic_shard: true
@@ -320,4 +339,4 @@ steps:
       - vllm/model_executor/model_loader/
       commands:
       - bash tools/install_torchcodec_rocm.sh || exit 1
-      - pytest -s tests/entrypoints/openai/correctness/
+      - pytest -s tests/entrypoints/e2e/openai/correctness/

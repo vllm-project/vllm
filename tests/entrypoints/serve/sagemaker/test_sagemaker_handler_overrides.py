@@ -24,15 +24,10 @@ into the test environment at runtime.
 import os
 
 import pytest
-import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tests.utils import RemoteOpenAIServer
-
-from .conftest import (
-    MODEL_NAME_SMOLLM,
-)
+from tests.entrypoints.e2e.serve.sagemaker.conftest import MODEL_NAME_SMOLLM
 
 
 def _build_sagemaker_test_client() -> TestClient:
@@ -359,60 +354,6 @@ async def custom_sagemaker_invocation_handler(request: Request):
             assert ping_data["method"] == "environment_variable_loading"
             assert invoke_data["source"] == "env_loaded_script"
             assert invoke_data["method"] == "environment_variable_loading"
-
-    @pytest.mark.asyncio
-    async def test_framework_default_handlers(self):
-        """Test that framework default handlers work when no customer
-        overrides exist.
-
-        This scenario exercises the real inference path (default
-        `/invocations`), so it keeps using a live model server rather than
-        the in-process TestClient.
-        """
-        args = [
-            "--dtype",
-            "bfloat16",
-            "--max-model-len",
-            "2048",
-            "--enforce-eager",
-            "--max-num-seqs",
-            "32",
-        ]
-
-        # Explicitly pass empty env_dict to ensure no SageMaker env vars are set
-        # This prevents pollution from previous tests
-        try:
-            from model_hosting_container_standards.common.fastapi.config import (
-                FastAPIEnvVars,
-            )
-            from model_hosting_container_standards.sagemaker.config import (
-                SageMakerEnvVars,
-            )
-
-            env_dict = {
-                SageMakerEnvVars.SAGEMAKER_MODEL_PATH: "",
-                SageMakerEnvVars.CUSTOM_SCRIPT_FILENAME: "",
-                FastAPIEnvVars.CUSTOM_FASTAPI_PING_HANDLER: "",
-                FastAPIEnvVars.CUSTOM_FASTAPI_INVOCATION_HANDLER: "",
-            }
-        except ImportError:
-            env_dict = {}
-
-        with RemoteOpenAIServer(MODEL_NAME_SMOLLM, args, env_dict=env_dict) as server:
-            # Test that default ping works
-            ping_response = requests.get(server.url_for("ping"))
-            assert ping_response.status_code == 200
-
-            # Test that default invocations work
-            invoke_response = requests.post(
-                server.url_for("invocations"),
-                json={
-                    "model": MODEL_NAME_SMOLLM,
-                    "messages": [{"role": "user", "content": "Hello"}],
-                    "max_tokens": 5,
-                },
-            )
-            assert invoke_response.status_code == 200
 
     def test_handler_env_var_override(self, monkeypatch, tmp_path):
         """Test CUSTOM_FASTAPI_PING_HANDLER and CUSTOM_FASTAPI_INVOCATION_HANDLER

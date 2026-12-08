@@ -12,11 +12,13 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/rl
+  - tests/entrypoints/e2e/rl
   commands:
   - pytest -v -s tests/entrypoints/rl/weight_transfer
   - >-
     VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s
     tests/entrypoints/rl
+    tests/entrypoints/e2e/rl
     --ignore=tests/entrypoints/rl/weight_transfer
   mirror:
     amd:

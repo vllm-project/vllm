@@ -577,6 +577,44 @@
         "lineCount": 1
       }
     ],
+    "tests/entrypoints/e2e/pooling/embed/test_online.py": [
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 12,
+        "endColumn": 52,
+        "lineCount": 1
+      }
+    ],
+    "tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_multimodal_tokens.py": [
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 12,
+        "endColumn": 36,
+        "lineCount": 1
+      }
+    ],
+    "tests/entrypoints/e2e/serve/tokenize/test_tokenization.py": [
+      {
+        "rule": "missing-argument",
+        "startColumn": 25,
+        "endColumn": 17,
+        "lineCount": 6
+      },
+      {
+        "rule": "missing-argument",
+        "startColumn": 25,
+        "endColumn": 17,
+        "lineCount": 7
+      }
+    ],
+    "tests/entrypoints/e2e/speech_to_text/correctness/test_transcription_api_correctness.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 52,
+        "lineCount": 1
+      }
+    ],
     "tests/entrypoints/generate/generative_scoring/test_generative_scoring.py": [
       {
         "rule": "invalid-typed-dict-key",
@@ -673,14 +711,6 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/pooling/embed/test_online.py": [
-      {
-        "rule": "incompatible-method-override",
-        "startColumn": 12,
-        "endColumn": 52,
-        "lineCount": 1
-      }
-    ],
     "tests/entrypoints/pooling/scoring/test_io_processor_unit.py": [
       {
         "rule": "invalid-typed-dict-key",
@@ -710,36 +740,6 @@
         "rule": "invalid-typed-dict-key",
         "startColumn": 29,
         "endColumn": 41,
-        "lineCount": 1
-      }
-    ],
-    "tests/entrypoints/scale_out/token_in_token_out/test_serving_multimodal_tokens.py": [
-      {
-        "rule": "incompatible-method-override",
-        "startColumn": 12,
-        "endColumn": 36,
-        "lineCount": 1
-      }
-    ],
-    "tests/entrypoints/serve/tokenize/test_tokenization.py": [
-      {
-        "rule": "missing-argument",
-        "startColumn": 25,
-        "endColumn": 17,
-        "lineCount": 6
-      },
-      {
-        "rule": "missing-argument",
-        "startColumn": 25,
-        "endColumn": 17,
-        "lineCount": 7
-      }
-    ],
-    "tests/entrypoints/speech_to_text/correctness/test_transcription_api_correctness.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 52,
         "lineCount": 1
       }
     ],

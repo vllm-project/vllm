@@ -17,7 +17,7 @@ steps:
 #   - tests/model_executor/test_jit_warmup.py
 #   - tests/model_executor/test_jit_warmup_cutedsl_launcher.py
 #   - tests/model_executor/test_jit_warmup_triton_launcher.py
-#   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+#   - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
 #   commands:
 #     - apt-get update && apt-get install -y curl libsodium23
 #     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -47,7 +47,7 @@ steps:
 #       - tests/model_executor/test_jit_warmup.py
 #       - tests/model_executor/test_jit_warmup_cutedsl_launcher.py
 #       - tests/model_executor/test_jit_warmup_triton_launcher.py
-#       - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+#       - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
 #       - vllm/_aiter_ops.py
 #       - vllm/platforms/rocm.py
 #       commands:
@@ -74,7 +74,7 @@ steps:
   - tests/model_executor/test_jit_warmup.py
   - tests/model_executor/test_jit_warmup_cutedsl_launcher.py
   - tests/model_executor/test_jit_warmup_triton_launcher.py
-  - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+  - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
   working_dir: "/vllm-workspace/"
@@ -82,7 +82,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
   - pytest -v -s tests/model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
-  - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
+  - pytest -v -s tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
   dind: false
   depends_on:
   - image-build-amd
