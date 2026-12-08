@@ -570,7 +570,8 @@ class DeepseekV2MoE(nn.Module):
             if algo == "NVFP4":
                 return MEGA_MOE_NVFP4
             if algo is None:
-                return MEGA_MOE_BF16
+                online = _online_nvfp4_experts(quant_config, prefix)
+                return MEGA_MOE_NVFP4 if online else MEGA_MOE_BF16
         if name == "compressed-tensors":
             return _compressed_tensors_mega_moe_format(quant_config, prefix)
         return None

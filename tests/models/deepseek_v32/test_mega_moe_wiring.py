@@ -181,6 +181,9 @@ def test_online_nvfp4_selects_weight_format():
     online("nvfp4_per_token")
     assert select(config, mtp) is MEGA_MOE_NVFP4
     assert select(config, "model.layers.77.mlp") is MEGA_MOE_BF16
+    mixed = _FakeQuantConfig("modelopt_mixed", {"model.layers.77.mlp.experts": "NVFP4"})
+    mixed.online_quantization_config = config.online_quantization_config
+    assert select(mixed, mtp) is MEGA_MOE_NVFP4
     online("fp8_per_block")
     with pytest.raises(NotImplementedError, match="nvfp4_per_token only"):
         select(config, mtp)
