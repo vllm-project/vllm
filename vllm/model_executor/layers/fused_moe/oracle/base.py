@@ -42,15 +42,14 @@ def moe_activation_override() -> tuple["QuantKey | None", bool]:
 
 
 def resolve_moe_activation_key(
-    checkpoint_key: "QuantKey | None", *, is_default: bool = False
+    checkpoint_key: "QuantKey | None",
 ) -> "QuantKey | None":
     """Apply `--quantization-config.moe.activation` to `checkpoint_key`.
 
     An explicit override wins, `null` (BF16) included: it may replace the
     activation a checkpoint declares with a format a backend computes directly
-    (e.g. MXFP8 or int8), or request weight-only execution. `is_default` marks
-    a key the model only defaults to, which the override replaces silently,
-    unlike a key the checkpoint's weights depend on.
+    (e.g. MXFP8 or int8), or request weight-only execution. Replacing a key warns
+    once, whether the checkpoint declared it or the model only defaults to it.
 
     A requested key must be dynamic: static activation scales are calibrated
     per checkpoint, so they cannot be requested, only declared by one. A key a
@@ -80,10 +79,10 @@ def resolve_moe_activation_key(
             "open an issue."
         )
 
-    if not is_default and checkpoint_key is not None and checkpoint_key != user_key:
+    if checkpoint_key is not None and checkpoint_key != user_key:
         logger.warning_once(
-            "Overriding the checkpoint MoE activation=%s with "
-            "quantization_config.moe.activation=%s.",
+            "Overriding the MoE activation=%s, declared by the checkpoint or "
+            "defaulted by the model, with quantization_config.moe.activation=%s.",
             checkpoint_key,
             user_key,
         )

@@ -231,9 +231,7 @@ class DeepseekV4FP8Config(Fp8Config):
                 # its experts; MXFP8 is only a default the user may override.
                 return Mxfp4MoEMethod(
                     layer.moe_config,
-                    activation_key=resolve_moe_activation_key(
-                        kMxfp8Dynamic, is_default=True
-                    ),
+                    activation_key=resolve_moe_activation_key(kMxfp8Dynamic),
                 )
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.

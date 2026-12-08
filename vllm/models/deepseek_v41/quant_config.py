@@ -61,9 +61,7 @@ def _mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
         return mxfp4_moe_method(moe)
     # The checkpoint does not serialize an activation scheme for its experts;
     # MXFP8 is only a default the user may override.
-    return Mxfp4MoEMethod(
-        moe, activation_key=resolve_moe_activation_key(kMxfp8Dynamic, is_default=True)
-    )
+    return Mxfp4MoEMethod(moe, activation_key=resolve_moe_activation_key(kMxfp8Dynamic))
 
 
 class DeepseekV4FP8Config(Fp8Config):
