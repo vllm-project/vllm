@@ -26,19 +26,31 @@
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAlias
 
+import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import BatchFeature
 from transformers.models.qwen2_audio import (
     Qwen2AudioConfig,
-    Qwen2AudioEncoder,
+    Qwen2AudioEncoderConfig,
     Qwen2AudioProcessor,
 )
 from transformers.models.whisper import WhisperFeatureExtractor
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     AudioItem,
@@ -60,12 +72,25 @@ from vllm.multimodal.processing import (
     PromptUpdate,
 )
 from vllm.multimodal.processing.processor import HFMultiModalInputs
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
-from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    init_vllm_registered_model,
+    maybe_prefix,
+)
+from .vision import (
+    get_fp8_padded_hidden_size,
+    get_vit_attn_backend,
+    is_vit_use_data_parallel,
+)
+from .whisper import _create_fake_bias_for_k_proj
 
 
 # # === Audio Inputs === #
@@ -105,17 +130,368 @@ class Qwen2AudioEmbeddingInputs(TensorSchema):
 
 Qwen2AudioInputs: TypeAlias = Qwen2AudioFeatureInputs | Qwen2AudioEmbeddingInputs
 
+
+# === Packed varlen helpers === #
+# The transformer runs over exactly the valid tokens of the batch: valid frames
+# are packed into one sequence and attention is bounded per item by
+# `cu_seqlens`. These helpers are local to this model; extract them when
+# another audio encoder needs the same path.
+
+
+def packed_position_ids(
+    lengths: Sequence[int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Position of every valid token, restarted at 0 for each item."""
+    non_empty = [np.arange(n, dtype=np.int64) for n in lengths if n > 0]
+    if not non_empty:
+        return torch.empty(0, dtype=torch.long, device=device)
+    return async_tensor_h2d(np.concatenate(non_empty), dtype=torch.long, device=device)
+
+
+def pool_packed_hidden_states(
+    packed: torch.Tensor,
+    lengths: Sequence[int],
+) -> torch.Tensor:
+    """Stride-2 average pool each packed item, dropping any trailing odd token."""
+    total_even = sum((n // 2) * 2 for n in lengths)
+    if total_even == 0:
+        return packed.new_empty((0, packed.size(-1)))
+    if total_even == packed.size(0):
+        even_packed = packed
+    else:
+        indices: list[np.ndarray] = []
+        offset = 0
+        for n in lengths:
+            even_n = (n // 2) * 2
+            if even_n > 0:
+                indices.append(np.arange(offset, offset + even_n, dtype=np.int64))
+            offset += n
+        idx = async_tensor_h2d(
+            np.concatenate(indices), dtype=torch.long, device=packed.device
+        )
+        even_packed = packed.index_select(0, idx)
+    return even_packed.reshape(-1, 2, packed.size(-1)).mean(dim=1)
+
+
 # === Audio Encoder === #
 
 
-class Qwen2AudioMultiModalProjector(nn.Module):
-    def __init__(self, audio_hidden_size: int, text_hidden_size: int):
-        super().__init__()
-        self.linear = nn.Linear(audio_hidden_size, text_hidden_size, bias=True)
+class Qwen2AudioAttention(nn.Module):
+    """Self-attention over packed tokens with fused QKV and MMEncoderAttention."""
 
-    def forward(self, audio_features):
-        hidden_states = self.linear(audio_features)
+    def __init__(
+        self,
+        config: Qwen2AudioEncoderConfig,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        embed_dim = config.d_model
+        num_heads = config.encoder_attention_heads
+        self.head_dim = embed_dim // num_heads
+        if self.head_dim * num_heads != embed_dim:
+            raise ValueError(
+                f"embed_dim must be divisible by num_heads "
+                f"(got embed_dim={embed_dim}, num_heads={num_heads})"
+            )
+        use_data_parallel = is_vit_use_data_parallel(num_heads)
+        tp_size = 1 if use_data_parallel else get_tensor_model_parallel_world_size()
+        self.num_local_heads = num_heads // tp_size
+
+        self.qkv_proj = QKVParallelLinear(
+            hidden_size=embed_dim,
+            head_size=self.head_dim,
+            total_num_heads=num_heads,
+            total_num_kv_heads=num_heads,
+            bias=True,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "qkv_proj"),
+            return_bias=False,
+            disable_tp=use_data_parallel,
+        )
+        self.out_proj = RowParallelLinear(
+            input_size=embed_dim,
+            output_size=embed_dim,
+            bias=True,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "out_proj"),
+            return_bias=False,
+            disable_tp=use_data_parallel,
+        )
+        self.attn = MMEncoderAttention(
+            num_heads=self.num_local_heads,
+            head_size=self.head_dim,
+            scale=self.head_dim**-0.5,
+            prefix=maybe_prefix(prefix, "attn"),
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        num_tokens = hidden_states.size(0)
+        qkv = self.qkv_proj(hidden_states)
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(1, num_tokens, self.num_local_heads, self.head_dim)
+        k = k.view(1, num_tokens, self.num_local_heads, self.head_dim)
+        v = v.view(1, num_tokens, self.num_local_heads, self.head_dim)
+        attn_output = self.attn(
+            query=q,
+            key=k,
+            value=v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
+        )
+        return self.out_proj(attn_output.reshape(num_tokens, -1))
+
+
+class Qwen2AudioEncoderLayer(nn.Module):
+    def __init__(
+        self,
+        config: Qwen2AudioEncoderConfig,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        embed_dim = config.d_model
+        use_data_parallel = is_vit_use_data_parallel(config.encoder_attention_heads)
+        self.self_attn = Qwen2AudioAttention(
+            config,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "self_attn"),
+        )
+        self.self_attn_layer_norm = nn.LayerNorm(embed_dim)
+        self.activation_fn = get_act_fn(config.activation_function)
+        self.fc1 = ColumnParallelLinear(
+            embed_dim,
+            config.encoder_ffn_dim,
+            bias=True,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "fc1"),
+            return_bias=False,
+            disable_tp=use_data_parallel,
+        )
+        self.fc2 = RowParallelLinear(
+            config.encoder_ffn_dim,
+            embed_dim,
+            bias=True,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "fc2"),
+            return_bias=False,
+            disable_tp=use_data_parallel,
+        )
+        self.final_layer_norm = nn.LayerNorm(embed_dim)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor | None = None,
+        sequence_lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn_layer_norm(hidden_states)
+        hidden_states = residual + self.self_attn(
+            hidden_states,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
+        )
+
+        residual = hidden_states
+        hidden_states = self.final_layer_norm(hidden_states)
+        hidden_states = self.activation_fn(self.fc1(hidden_states))
+        hidden_states = residual + self.fc2(hidden_states)
+
+        if hidden_states.dtype == torch.float16:
+            clamp_value = torch.finfo(hidden_states.dtype).max - 1000
+            hidden_states = torch.clamp(
+                hidden_states, min=-clamp_value, max=clamp_value
+            )
         return hidden_states
+
+
+class Qwen2AudioEncoder(nn.Module):
+    """Qwen2-Audio audio tower that runs the batch as one packed sequence.
+
+    Loads HuggingFace `Qwen2AudioEncoder` checkpoints into fused QKV and
+    parallel linear layers while running valid frames as a single packed
+    varlen sequence bounded per item by `cu_seqlens`.
+    """
+
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_stacked={
+            ".self_attn.q_proj.": (".self_attn.qkv_proj.", "q"),
+            ".self_attn.k_proj.": (".self_attn.qkv_proj.", "k"),
+            ".self_attn.v_proj.": (".self_attn.qkv_proj.", "v"),
+        },
+        weights_transforms=[
+            lambda weights: _create_fake_bias_for_k_proj(weights, ".k_proj.weight"),
+            lambda weights: _create_fake_bias_for_k_proj(
+                weights, ".k_proj.weight_packed"
+            ),
+        ],
+    )
+
+    def __init__(
+        self,
+        config: Qwen2AudioEncoderConfig,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.embed_dim = config.d_model
+        self.max_source_positions = config.max_source_positions
+        self.use_data_parallel = is_vit_use_data_parallel(
+            config.encoder_attention_heads
+        )
+        self.tp_size = (
+            1 if self.use_data_parallel else get_tensor_model_parallel_world_size()
+        )
+        head_dim = self.embed_dim // config.encoder_attention_heads
+        self.fp8_padded_hidden_size = get_fp8_padded_hidden_size(
+            config.encoder_attention_heads, head_dim
+        )
+
+        self.conv1 = nn.Conv1d(
+            config.num_mel_bins, self.embed_dim, kernel_size=3, padding=1
+        )
+        self.conv2 = nn.Conv1d(
+            self.embed_dim, self.embed_dim, kernel_size=3, stride=2, padding=1
+        )
+        self.embed_positions = nn.Embedding(self.max_source_positions, self.embed_dim)
+        self.layers = nn.ModuleList(
+            Qwen2AudioEncoderLayer(
+                config,
+                quant_config=quant_config,
+                prefix=maybe_prefix(prefix, f"layers.{i}"),
+            )
+            for i in range(config.encoder_layers)
+        )
+        self.layer_norm = nn.LayerNorm(self.embed_dim)
+        self.attn_backend = get_vit_attn_backend(
+            head_size=head_dim,
+            dtype=torch.get_default_dtype(),
+        )
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.conv1.weight.dtype
+
+    def _prepare_attn_metadata(
+        self,
+        token_lengths: Sequence[int],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        non_empty_lens = [n for n in token_lengths if n > 0]
+        cu_seqlens_np = np.zeros(len(non_empty_lens) + 1, dtype=np.int32)
+        np.cumsum(non_empty_lens, out=cu_seqlens_np[1:])
+
+        max_seqlen = torch.tensor(
+            MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np),
+            dtype=torch.int32,
+            device="cpu",
+        )
+        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            self.attn_backend,
+            cu_seqlens_np,
+            self.embed_dim,
+            self.tp_size,
+            device,
+            fp8_padded_hidden_size=self.fp8_padded_hidden_size,
+        )
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            self.attn_backend, cu_seqlens_np, device
+        )
+        if (
+            sequence_lengths is None
+            and self.attn_backend == AttentionBackendEnum.TRITON_ATTN
+            and device.type == "cuda"
+            and current_platform.is_cuda()
+        ):
+            sequence_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+        return cu_seqlens, max_seqlen, sequence_lengths
+
+    def forward(
+        self, input_features: torch.Tensor, lengths: Sequence[int] | torch.Tensor
+    ) -> torch.Tensor:
+        input_features = input_features.to(self.dtype)
+        raw_lengths = lengths.tolist() if isinstance(lengths, torch.Tensor) else lengths
+        length_list = [int(length) for length in raw_lengths]
+        if not length_list or max(length_list) <= 0:
+            return input_features.new_empty((0, self.embed_dim))
+
+        # The conv runs on the batch's longest valid crop. Keep two extra frames:
+        # conv2's last valid output uses conv1 one index past the last valid mel
+        # frame, and conv1 there reads one more mel frame. The transformer (and
+        # the pooling below) run over the packed valid tokens instead.
+        max_length = max(length_list)
+        hidden_states = F.gelu(self.conv1(input_features[:, :, : max_length + 2]))
+        hidden_states = F.gelu(self.conv2(hidden_states)).permute(0, 2, 1)
+        time_extent = hidden_states.size(1)
+        if time_extent > self.max_source_positions:
+            raise ValueError(
+                f"Qwen2-Audio expects at most {self.max_source_positions * 2} "
+                f"mel frames, got {max_length}"
+            )
+        device = input_features.device
+        token_lengths = [
+            (length - 1) // 2 + 1 if length > 0 else 0 for length in length_list
+        ]
+        flat_hidden = hidden_states.reshape(-1, self.embed_dim)
+        if all(n == time_extent for n in token_lengths):
+            packed = flat_hidden
+        else:
+            keep_np = np.concatenate(
+                [
+                    np.arange(i * time_extent, i * time_extent + n, dtype=np.int64)
+                    for i, n in enumerate(token_lengths)
+                    if n > 0
+                ]
+            )
+            keep = async_tensor_h2d(keep_np, dtype=torch.long, device=device)
+            packed = flat_hidden.index_select(0, keep)
+
+        cu_seqlens, max_seqlen, sequence_lengths = self._prepare_attn_metadata(
+            token_lengths, device
+        )
+        position_ids = packed_position_ids(token_lengths, device)
+        packed = packed + self.embed_positions(position_ids)
+        for layer in self.layers:
+            packed = layer(packed, cu_seqlens, max_seqlen, sequence_lengths)
+
+        return self.layer_norm(pool_packed_hidden_states(packed, token_lengths))
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+
+class Qwen2AudioMultiModalProjector(nn.Module):
+    def __init__(
+        self,
+        audio_hidden_size: int,
+        text_hidden_size: int,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ):
+        super().__init__()
+        self.linear = ReplicatedLinear(
+            audio_hidden_size,
+            text_hidden_size,
+            bias=True,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=maybe_prefix(prefix, "linear"),
+        )
+
+    def forward(self, audio_features: torch.Tensor) -> torch.Tensor:
+        return self.linear(audio_features)
 
 
 # From Qwen2AudioEncoder._get_feat_extract_output_lengths
@@ -130,7 +506,7 @@ def _qwen2audio_field_config(hf_inputs: Mapping[str, torch.Tensor]):
         audio_embeds=MultiModalFieldConfig.batched("audio"),
         audio_num_tokens=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         input_features=MultiModalFieldConfig.batched("audio"),
-        feature_attention_mask=MultiModalFieldConfig.batched("audio"),
+        feature_attention_mask=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
     )
 
 
@@ -163,7 +539,7 @@ class Qwen2AudioProcessingInfo(BaseProcessingInfo):
 
     def get_feature_extractor(self, **kwargs: object) -> WhisperFeatureExtractor:
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
 
@@ -340,9 +716,14 @@ class Qwen2AudioForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
         self.quant_config = quant_config
 
         with self._mark_tower_model(vllm_config, "audio"):
-            self.audio_tower = Qwen2AudioEncoder(config.audio_config)
+            self.audio_tower = Qwen2AudioEncoder(
+                config.audio_config,
+                prefix=maybe_prefix(prefix, "audio_tower"),
+            )
             self.multi_modal_projector = Qwen2AudioMultiModalProjector(
-                config.audio_config.d_model, config.text_config.hidden_size
+                config.audio_config.d_model,
+                config.text_config.hidden_size,
+                prefix=maybe_prefix(prefix, "multi_modal_projector"),
             )
 
         with self._mark_language_model(vllm_config):
@@ -389,62 +770,22 @@ class Qwen2AudioForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
             return tuple(audio_embeds)
 
         input_features = audio_input["input_features"]
-        feature_attention_mask = audio_input["feature_attention_mask"]
-
-        audio_feat_lengths, audio_output_lengths = (
-            self.audio_tower._get_feat_extract_output_lengths(
-                feature_attention_mask.sum(-1)
+        feature_attention_mask = audio_input.get("feature_attention_mask")
+        if feature_attention_mask is None:
+            lengths = torch.full(
+                (input_features.shape[0],),
+                input_features.shape[-1],
+                dtype=torch.long,
+                device="cpu",
             )
+        else:
+            lengths = feature_attention_mask.sum(-1)
+        # The tower returns one embedding per valid output token, in batch order.
+        audio_features = self.multi_modal_projector(
+            self.audio_tower(input_features, lengths)
         )
-
-        batch_size, _, max_mel_seq_len = input_features.shape
-        max_seq_len = (max_mel_seq_len - 2) // 2 + 1
-        # Create a sequence tensor of shape (batch_size, max_seq_len)
-        seq_range = (
-            torch.arange(
-                0,
-                max_seq_len,
-                dtype=audio_feat_lengths.dtype,
-                device=audio_feat_lengths.device,
-            )
-            .unsqueeze(0)
-            .expand(batch_size, max_seq_len)
-        )
-        lengths_expand = audio_feat_lengths.unsqueeze(-1).expand(
-            batch_size, max_seq_len
-        )
-        # Create mask
-        padding_mask = seq_range >= lengths_expand
-
-        audio_attention_mask_ = padding_mask[:, None, None, :]
-        audio_attention_mask = audio_attention_mask_.to(
-            dtype=self.audio_tower.conv1.weight.dtype,
-            device=self.audio_tower.conv1.weight.device,
-        )
-        audio_attention_mask[audio_attention_mask_] = float("-inf")
-
-        audio_outputs = self.audio_tower(
-            input_features, attention_mask=audio_attention_mask
-        )
-        selected_audio_feature = audio_outputs.last_hidden_state
-        audio_features = self.multi_modal_projector(selected_audio_feature)
-        num_audios, max_audio_tokens, embed_dim = audio_features.shape
-        audio_output_lengths = audio_output_lengths.unsqueeze(1)
-        audio_features_mask = (
-            torch.arange(max_audio_tokens, device=audio_output_lengths.device).expand(
-                num_audios, max_audio_tokens
-            )
-            < audio_output_lengths
-        )
-        with gpu_sync_allowed():
-            masked_audio_features = audio_features[audio_features_mask].view(
-                -1, embed_dim
-            )
-
-            # Split to tuple of embeddings for individual audio input.
-            return torch.split(
-                masked_audio_features, audio_output_lengths.flatten().tolist()
-            )
+        _, output_lengths = _get_feat_extract_output_lengths(lengths)
+        return torch.split(audio_features, output_lengths.tolist())
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         audio_input = self._parse_and_validate_audio_input(**kwargs)

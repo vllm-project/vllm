@@ -10,6 +10,8 @@ import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
 from vllm.config import ModelConfig, VllmConfig
+from vllm.device_allocator.alloc_conf import expandable_segments_enabled
+from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -255,7 +257,7 @@ def test_sizing_step_measures_torch_reserve_growth():
     kv_cache.buffer = SimpleNamespace(device=torch.device("cuda"))
     runner = SimpleNamespace(extensible_kv_cache=kv_cache, device=torch.device("cuda"))
     kept = []
-    with _measure_sizing_step(runner):  # type: ignore[arg-type]
+    with _measure_sizing_step(runner):
         workspace = torch.empty(512 * mib, dtype=torch.uint8, device="cuda")
         del workspace
         kept.append(torch.empty(100 * mib, dtype=torch.uint8, device="cuda"))
@@ -265,6 +267,35 @@ def test_sizing_step_measures_torch_reserve_growth():
     assert kv_cache.reserved_headroom_bytes == 512 * mib
     # Two 512 MiB segments, less the 100 MiB the step leaves allocated.
     assert kv_cache.torch_reserve_growth_bytes == 924 * mib
+
+
+@requires_cuda
+def test_transient_peak_excludes_compilation():
+    """A compile in the warmup window is not a serving transient, and the
+    peak reached before it must survive the allocator reset."""
+    from vllm.compilation.monitor import monitor_torch_compile
+    from vllm.config import CompilationMode
+    from vllm.utils.mem_utils import PeakTracker, active_peak_tracker
+
+    mib = 1 << 20
+    vllm_config = VllmConfig()
+    vllm_config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    kv_cache = ExtensibleKVCache.__new__(ExtensibleKVCache)
+    kv_cache.reserved_headroom_bytes = 0
+    kv_cache.buffer = SimpleNamespace(device=torch.device("cuda"))
+
+    token = active_peak_tracker.set(PeakTracker(torch.device("cuda")))
+    try:
+        warmup_step = torch.empty(512 * mib, dtype=torch.uint8, device="cuda")
+        del warmup_step
+        with monitor_torch_compile(vllm_config):
+            compile_spike = torch.empty(2048 * mib, dtype=torch.uint8, device="cuda")
+            del compile_spike
+        kv_cache.record_transient_peak()
+    finally:
+        active_peak_tracker.reset(token)
+
+    assert kv_cache.reserved_headroom_bytes == 512 * mib
 
 
 def test_measured_sizing_caps_torch_memory(monkeypatch):
@@ -309,8 +340,8 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     )
 
     num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cpu"),
         init_free_memory=10 * gib,
         requested_memory=10 * gib,
@@ -371,8 +402,8 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
     )
 
     extensible_kv_cache.measure_kv_cache_blocks(
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cpu"),
         init_free_memory=init_free_gib * gib,
         requested_memory=int(80 * gib * (utilization or 1.0)),
@@ -432,8 +463,8 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     )
     measure = functools.partial(
         extensible_kv_cache.measure_kv_cache_blocks,
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cuda", 0),
         init_free_memory=110 * gib,
         requested_memory=96 * gib,
@@ -470,6 +501,40 @@ def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     kv_cache.free()
     assert fractions == [0.25, 1.0]
     assert kv_cache.torch_memory_limit is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="Only ROCm allocates from expandable segments under the cap.",
+)
+def test_capped_torch_serves_a_tensor_whose_cached_block_was_split(vmm):
+    """Under the torch memory cap, a small tensor placed in the cached block
+    of a larger one (a model output in the block the logits freed) must not
+    keep the next step's logits and their soft-capped copy from fitting the
+    room measured for them."""
+    mib = 1 << 20
+    device = torch.device("cuda")
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
+
+    def transient(num_mib: int) -> torch.Tensor:
+        return torch.empty(num_mib * mib, dtype=torch.uint8, device=device)
+
+    expandable = expandable_segments_enabled()
+    torch.accelerator.empty_cache()
+    try:
+        limit = torch.accelerator.memory_reserved(device) + 700 * mib
+        kv_cache.set_torch_memory_limit(limit)
+        logits = transient(300)
+        del logits
+        hidden_states = transient(20)
+        logits = transient(300)
+        soft_capped = transient(300)
+        assert torch.accelerator.memory_reserved(device) <= limit
+        del hidden_states, logits, soft_capped
+    finally:
+        kv_cache.free()
+    assert expandable_segments_enabled() == expandable
 
 
 def _make_mixed_config(num_blocks: int = NUM_BLOCKS):
@@ -648,6 +713,39 @@ def test_release_and_recommit_for_sleep(vmm):
         kv_cache.recommit()
         assert kv_cache.physical_bytes >= kv_cache.size
         assert torch.count_nonzero(views[0]) == 0
+    finally:
+        kv_cache.free()
+
+
+@requires_cuda
+def test_release_and_recommit_allows_colocated_allocation_on_gpu(vmm):
+    """Releasing the physical pages lifts torch's allocator cap so colocated
+    code can allocate past it, even across repeated releases; recommitting
+    restores it."""
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    device = torch.device("cuda")
+    kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
+    cap_bytes, over_cap_bytes = 64 << 20, 256 << 20
+    try:
+        allocate_kv_cache(
+            config, device, KVCacheLayout.LBNHC, allocate=kv_cache.allocate
+        )
+        kv_cache.commit(NUM_BLOCKS)
+        kv_cache.set_torch_memory_limit(cap_bytes)
+        torch.accelerator.empty_cache()
+        with pytest.raises(torch.OutOfMemoryError):
+            torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
+
+        kv_cache.release_physical()
+        kv_cache.release_physical()
+        assert kv_cache.torch_memory_limit is None
+        torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
+        torch.accelerator.empty_cache()
+
+        kv_cache.recommit()
+        assert kv_cache.torch_memory_limit == cap_bytes
+        with pytest.raises(torch.OutOfMemoryError):
+            torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
     finally:
         kv_cache.free()
 
