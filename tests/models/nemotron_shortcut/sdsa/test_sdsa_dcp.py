@@ -259,16 +259,21 @@ def paged(rows: torch.Tensor, table: torch.Tensor, rank: int, world: int):
 
 @pytest.mark.parametrize(
     "token_bytes",
-    [(2 * HEAD * 2,), (256,), (64, 8)],
-    ids=["core_kv", "indexer_bf16", "indexer_nvfp4"],
+    [
+        (2 * HEAD * 2,),
+        (256,),
+        (64, 8),
+        backend.dcp_gather_token_bytes("nvfp4"),
+    ],
+    ids=["core_kv", "indexer_bf16", "indexer_nvfp4", "core_nvfp4"],
 )
 @pytest.mark.parametrize("world", [2, 4])
 @torch.inference_mode()
 def test_gather_prefill_pages_byte_exact(world, token_bytes) -> None:
     """Every rank's gathered workspace holds each prefill request's positions
     in TP's pages byte for byte, in every block of a page (an NVFP4 indexer
-    page: its keys, then their scales); a step past the capacity has no
-    plan."""
+    page: its keys, then their scales; an NVFP4 core page: each side's values,
+    then that side's scales); a step past the capacity has no plan."""
     torch.manual_seed(world)
     contexts = [130, 64, 1000, 1, 2051]
     requests, longest = len(contexts), max(contexts)
@@ -312,6 +317,36 @@ def test_gather_prefill_pages_byte_exact(world, token_bytes) -> None:
                 page = table_of_pages[i, position // PAGE].long()
                 rows = block[page, position % PAGE]
                 assert torch.equal(rows, d[i, :n]), f"request {i}, {b}-byte rows"
+
+
+@torch.inference_mode()
+def test_dcp_gather_token_bytes_match_the_nvfp4_page() -> None:
+    """The gather moves an NVFP4 core page as the runs of rows that
+    nvfp4_split_data_scale reads it in: a side's values, then that side's
+    block scales. Rows of a whole side sum to the same page, so the gather's
+    own check cannot tell the two apart and only this ties them together."""
+    from vllm.utils.torch_utils import nvfp4_split_data_scale
+
+    blocks = backend.dcp_gather_token_bytes("nvfp4")
+    assert blocks is not None
+    assert PAGE * sum(blocks) == backend.dcp_gather_page_bytes("nvfp4")
+    starts, offset = [], 0
+    for b in blocks:
+        starts.append(offset)
+        offset += PAGE * b
+    side_bytes = backend.dcp_gather_page_bytes("nvfp4") // (2 * PAGE)
+    page = torch.zeros(1, 2, PAGE, side_bytes, dtype=torch.uint8)
+    for side, values in enumerate((0, 2)):
+        scales = values + 1
+        data, scale = nvfp4_split_data_scale(page[:, side : side + 1])
+        for token in (0, 1, PAGE - 1):
+            assert data[0, 0, token].storage_offset() == (
+                starts[values] + token * blocks[values]
+            ), f"side {side} values, token {token}"
+            assert scale[0, 0, token].storage_offset() == (
+                starts[scales] + token * blocks[scales]
+            ), f"side {side} scales, token {token}"
+    assert backend.dcp_gather_token_bytes("auto") is None
 
 
 @torch.inference_mode()

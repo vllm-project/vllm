@@ -24,12 +24,12 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
-    DCP_GATHER_PAGE_BYTES,
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
     SdsaAttentionImpl,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
+    dcp_gather_page_bytes,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     MAX_EXCHANGE_ROWS,
@@ -327,8 +327,11 @@ class SdsaAttention(nn.Module):
                 num_heads,
                 SDSA_CORE_HEAD_SIZE,
             )
+            self.dcp_page_bytes = dcp_gather_page_bytes(
+                vllm_config.cache_config.cache_dtype
+            )
             self.dcp_gather_capacity = prefill_gather_capacity(
-                self.max_model_len, DCP_GATHER_PAGE_BYTES, self.dcp_world
+                self.max_model_len, self.dcp_page_bytes, self.dcp_world
             )
         self.layer_name = f"{prefix}{SDSA_INDEXER_SUFFIX}"
         context = vllm_config.compilation_config.static_forward_context
@@ -459,7 +462,7 @@ class SdsaAttention(nn.Module):
         gather_buffer = None
         if self.dcp_world > 1:  # the prefill gather's, counted when profiling
             gather_buffer = prefill_gather_buffer(
-                self.dcp_gather_capacity, DCP_GATHER_PAGE_BYTES, self.dcp_world
+                self.dcp_gather_capacity, self.dcp_page_bytes, self.dcp_world
             )
         if attn_metadata is None and self.dcp_world > 1:
             # DCP: every decode row its own Top-K length, in panels of up to the
