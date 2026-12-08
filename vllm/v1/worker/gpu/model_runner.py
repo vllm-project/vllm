@@ -1298,11 +1298,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for mm_hash in scheduler_output.free_encoder_mm_hashes:
                 self.encoder_cache.free_encoder_cache(mm_hash)
 
-    def update_pp_decode_requests(self):
+    def update_pp_decode_requests(self, has_forward: bool = True):
         # For non-last PP ranks, update decode requests with sampler output from
         # the prior step in which they were scheduled (pp_size steps ago).
         if self.pp_handler is not None:
-            outputs = self.pp_handler.get_prev_sampled_outputs()
+            outputs = self.pp_handler.get_prev_sampled_outputs(has_forward)
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
 
@@ -1877,7 +1877,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
-            self.update_pp_decode_requests()
+            has_forward = scheduler_output.total_num_scheduled_tokens > 0
+            self.update_pp_decode_requests(has_forward)
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)

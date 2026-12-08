@@ -42,7 +42,7 @@ class PendingRecv:
 
 @dataclass(slots=True)
 class DeferredRecv:
-    """Sampled-token receive posted when its outputs are consumed."""
+    """Sampled-token receive not yet posted."""
 
     num_reqs: int
     sample_len: int
@@ -80,20 +80,13 @@ class PPHandler:
     `device_group`), so they do not serialize on the wire with the
     inter-stage hidden-state p2p ops.
 
-    With NCCL broadcasts, PP2 non-last ranks post step T's receive only when
-    step T+pp_size consumes it, after the previous step's main-stream work.
-    Other pipeline sizes post immediately; deferral is validated only for two
-    stages. Waiting for the current main stream would include its activation
-    receive, while upstream stages need every non-last rank to join this
-    broadcast before they can send that activation. The last rank orders step
-    N's forward after its step N-pp_size broadcast when receives are deferred.
-    Posted right after step T's forward, the receive kernel would occupy a CU
-    until the last rank has sampled step T, i.e. through the whole forward of
-    the next step, and GEMMs sized to fill the GPU would lose a wave to it.
-    Every recorded receive is posted, in step order, so the collectives keep
-    matching the last rank's. Copy-engine receives are posted
-    at once: their wait holds no SMs, and the last rank's next send waits for
-    them, so deferring them deadlocks a device sync on the last rank.
+    With NCCL broadcasts, non-last ranks post step T's receive at the end of
+    step T+pp_size-1, not after step T's forward, where it would hold a CU
+    until the last rank samples step T. It must precede the next step's
+    activation receive: the broadcast is relayed between non-last ranks, so
+    where streams share a hardware queue (ROCm) the two can deadlock.
+    Copy-engine receives are posted at once: their wait holds no SMs, and the
+    last rank's next send waits for them.
     """
 
     def __init__(
@@ -106,9 +99,7 @@ class PPHandler:
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
-        self._main_stream_event = torch.cuda.Event()
         self._broadcast_ready = False
-        self._defer_recvs = get_pp_group().world_size == 2
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -120,9 +111,6 @@ class PPHandler:
             ring_depth = 1
         self.queue: deque[PendingRecv | DeferredRecv | None] = (
             deque() if self.is_last_rank else deque([None] * ring_depth)
-        )
-        self._broadcast_events: deque[torch.cuda.Event | None] = (
-            deque([None] * ring_depth) if self.is_last_rank else deque()
         )
 
         # Per req-index generation counter, incremented every time a request
@@ -354,28 +342,23 @@ class PPHandler:
             )
         return hidden_states, aux_hidden_states
 
-    def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
+    def get_prev_sampled_outputs(
+        self, has_forward: bool = True
+    ) -> dict[str, torch.Tensor | None] | None:
         """Consume the entry from pp_size steps ago and wait for its recv event,
-        then filter out entries whose request was freed since `receive`. On
-        the last rank, bound queued broadcasts to the same pipeline window.
+        then filter out entries whose request was freed since `receive`. A step
+        without a forward calls no `receive`, so posts the next receive here.
         """
-        if self.is_last_rank:
-            broadcast_event = self._broadcast_events.popleft()
-            self._broadcast_events.append(None)
-            if broadcast_event is not None:
-                self.main_stream.wait_event(broadcast_event)
-            return None
         if not self.queue:
             return None
         slot = self.queue.popleft()
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
+        assert not isinstance(slot, DeferredRecv), "posted by the previous step"
+        if not has_forward:
+            self._post_recvs(1)
         if slot is None:
             return None
-        if isinstance(slot, DeferredRecv):
-            # Posted even if every row is excluded below, to keep the
-            # collectives in step with the last rank's broadcasts.
-            slot = self._post_recv(slot)
 
         # Skip requests which did not need sampled output and/or those already
         # finished. The post_update kernel skips the -1 entries.
@@ -407,23 +390,16 @@ class PPHandler:
                 self.broadcast_stream.wait_stream(self.main_stream)
                 self.broadcasts["drafts"].send({"drafts": draft_tokens})
                 draft_tokens.record_stream(self.broadcast_stream)
-                if self._defer_recvs and isinstance(
-                    self.broadcasts["sampled"], NcclBroadcast
-                ):
-                    self._broadcast_events[-1] = self.broadcast_stream.record_event()
 
     def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
         """Returns True iff sampled tokens need to be gathered from *all*
         requests in the batch. `recv_drafts` must match whether the last rank
         calls `broadcast_drafts` for this step."""
         assert not self.is_last_rank
-        # At the next consume, this orders a deferred receive after this step's
-        # main-stream work but before the next activation receive. Record it even
-        # when this step has no broadcast so the event never skips a step.
-        self._main_stream_event.record(self.main_stream)
         need_sampled_mask = compute_need_sampled_mask(input_batch)
         if need_sampled_mask is None:
             # Leave this step's reserved slot as None.
+            self._post_recvs(1)
             return False
 
         # Snapshot the per-slot generation counter so a later free of any of
@@ -439,25 +415,28 @@ class PPHandler:
             need_sampled_mask,
             gen_at_receive_np,
         )
-        if (
-            not self._broadcast_ready
-            or not self._defer_recvs
-            or not isinstance(self.broadcasts["sampled"], NcclBroadcast)
-        ):
-            # Post immediately until pp_broadcast is initialized, and whenever
-            # this transport or pipeline size uses the immediate cadence.
-            self._broadcast_ready = True
-            self.queue[-1] = self._post_recv(recv)
-        else:
-            self.queue[-1] = recv
+        self.queue[-1] = recv
+        # The first receive initializes pp_broadcast; deferring it can block an
+        # activation send on a peer that has not joined yet.
+        immediate = not self._broadcast_ready or not isinstance(
+            self.broadcasts["sampled"], NcclBroadcast
+        )
+        self._broadcast_ready = True
+        self._post_recvs(len(self.queue) if immediate else 1)
         return bool(need_sampled_mask.all())
 
+    def _post_recvs(self, num_slots: int) -> None:
+        """Post the deferred receives in the first `num_slots` slots, in step
+        order to match the last rank's broadcasts."""
+        for i in range(num_slots):
+            slot = self.queue[i]
+            if isinstance(slot, DeferredRecv):
+                self.queue[i] = self._post_recv(slot)
+
     def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
-        """Post a recorded receive on the broadcast stream, after the latest
-        main-stream event."""
         num_reqs = recv.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_event(self._main_stream_event)
+            self.broadcast_stream.wait_stream(self.main_stream)
             received = self.broadcasts["sampled"].recv(
                 {
                     "tokens": (num_reqs, recv.sample_len),
@@ -519,7 +498,3 @@ class PPHandler:
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
-            if self._defer_recvs and isinstance(
-                self.broadcasts["sampled"], NcclBroadcast
-            ):
-                self._broadcast_events[-1] = self.broadcast_stream.record_event()

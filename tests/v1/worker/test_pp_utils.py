@@ -4,10 +4,10 @@
 ranks post its receive."""
 
 from collections import deque
-from contextlib import nullcontext
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from vllm.distributed.pp_transport import NcclBroadcast, PPBroadcast
 from vllm.v1.worker.gpu import pp_utils
@@ -187,7 +187,6 @@ def _handler(posted, pp_size=2):
     handler = Mock(
         is_last_rank=False,
         _broadcast_ready=True,
-        _defer_recvs=pp_size == 2,
         broadcasts={"sampled": Mock(spec=NcclBroadcast)},
         queue=deque([None] * pp_size),
         req_idx_gen_np=np.zeros(16, dtype=np.int32),
@@ -208,6 +207,9 @@ def _handler(posted, pp_size=2):
         )
 
     handler._post_recv.side_effect = post
+    handler._post_recvs.side_effect = lambda n: pp_utils.PPHandler._post_recvs(
+        handler, n
+    )
     return handler
 
 
@@ -244,81 +246,31 @@ def test_copy_engine_receive_is_posted_immediately():
     assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
 
 
-def test_receive_does_not_wait_for_current_activation_receive():
-    """The broadcast joins after the previous step, not behind the activation
-    receive that upstream stages can only satisfy with this broadcast."""
-    handler = Mock(
-        main_stream=Mock(),
-        broadcast_stream=Mock(),
-        _main_stream_event=Mock(),
-        broadcasts={"sampled": Mock(spec=NcclBroadcast)},
-        num_speculative_steps=1,
-    )
-    sampled_tokens, combined = Mock(), Mock()
-    combined.unbind.return_value = (Mock(), Mock())
-    handler.broadcasts["sampled"].recv.return_value = {
-        "tokens": sampled_tokens,
-        "counts": combined,
-    }
-    recv = pp_utils.DeferredRecv(2, 1, False, Mock(), Mock(), Mock(), Mock())
-
-    with patch.object(pp_utils.torch.cuda, "stream", return_value=nullcontext()):
-        pp_utils.PPHandler._post_recv(handler, recv)
-
-    handler.broadcast_stream.wait_event.assert_called_once_with(
-        handler._main_stream_event
-    )
-    handler.broadcast_stream.wait_stream.assert_not_called()
-
-
-def test_receive_is_posted_when_consumed():
-    """Step T's receive is posted by step T+pp_size, not by step T."""
+@pytest.mark.parametrize("pp_size", [2, 4])
+def test_receive_is_posted_at_end_of_step_before_consume(pp_size):
+    """Step T's receive is posted at the end of step T+pp_size-1, before step
+    T+pp_size receives its activations."""
     posted: list[int] = []
-    handler = _handler(posted)
+    handler = _handler(posted, pp_size=pp_size)
 
     _step(handler, _decode_batch(3))
     assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
-    assert posted == []
+    for num_reqs in range(4, 4 + pp_size - 2):
+        _step(handler, _decode_batch(num_reqs))
+        assert posted == []
 
-    _step(handler, _decode_batch(4))
-    assert posted == []
+    _step(handler, _decode_batch(9))
+    assert posted == [3]
 
-    outputs = _step(handler, _decode_batch(5))
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
     assert posted == [3]
     assert outputs is not None
     handler.main_stream.wait_event.assert_called_once()
 
 
-def test_pp4_nccl_receive_is_posted_immediately():
-    """Only the validated PP2 cadence defers sampled-token receives."""
-    posted: list[int] = []
-    handler = _handler(posted, pp_size=4)
-
-    _step(handler, _decode_batch(3))
-
-    assert posted == [3]
-    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
-
-
-def test_last_rank_waits_for_pipeline_oldest_broadcast():
-    """The sender cannot run beyond the receivers' pipeline window."""
-    events = [Mock(name=f"event_{i}") for i in range(3)]
-    handler = Mock(
-        is_last_rank=True,
-        _broadcast_events=deque([*events, None]),
-        main_stream=Mock(),
-        queue=deque(),
-    )
-
-    assert pp_utils.PPHandler.get_prev_sampled_outputs(handler) is None
-
-    handler.main_stream.wait_event.assert_called_once_with(events[0])
-    assert list(handler._broadcast_events) == [*events[1:], None, None]
-
-
 def test_receives_are_posted_in_step_order():
-    """Every recorded receive is posted, in step order, so the collectives
-    match the last rank's broadcasts; a step without one posts nothing."""
+    """Receives are posted in step order, also by steps that receive no sampled
+    tokens or run no forward, so the collectives match the last rank's."""
     posted: list[int] = []
     handler = _handler(posted)
     all_prefill = _batch(
@@ -329,8 +281,7 @@ def test_receives_are_posted_in_step_order():
 
     for batch in (_decode_batch(5), _decode_batch(3), all_prefill, _decode_batch(4)):
         _step(handler, batch)
-    pp_utils.PPHandler.get_prev_sampled_outputs(handler)
-    pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
 
     assert posted == [5, 3, 4]
 
@@ -342,7 +293,7 @@ def test_receive_of_freed_requests_is_still_posted():
 
     _step(handler, _decode_batch(2))
     handler.req_idx_gen_np[:2] += 1
-    pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
     outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
 
     assert posted == [2]
