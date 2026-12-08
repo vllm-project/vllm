@@ -223,17 +223,6 @@ pub struct TopLevelUnsupportedArgs {
 /// pure engine passthrough.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Args, Deserialize)]
 pub struct EngineUnsupportedArgs {
-    /// Allowing API requests to read local images or videos from directories
-    /// specified by the server file system. This is a security risk. Should
-    /// only be enabled in trusted environments.
-    #[arg(long)]
-    pub allowed_local_media_path: Option<Unsupported>,
-
-    /// If set, only media URLs that belong to this domain can be used for
-    /// multi-modal inputs.
-    #[arg(long)]
-    pub allowed_media_domains: Option<Unsupported>,
-
     /// If `True`, enables passing text embeddings as inputs via the
     /// `prompt_embeds` key.
     ///
@@ -503,4 +492,11 @@ pub struct ServerUnsupportedArgs {
     /// only through `VLLM_LORA_RESOLVER_HF_REPO_LIST`.
     #[arg(long, hide = true, env = "VLLM_LORA_RESOLVER_HF_REPO_LIST")]
     pub lora_resolver_hf_repo_list: Option<Unsupported>,
+
+    /// Total seconds the API server waits for all endpoint plugin `stop` hooks
+    /// during shutdown.
+    ///
+    /// Accepted as a no-op: the Rust frontend does not load endpoint plugins.
+    #[arg(long)]
+    pub endpoint_plugin_stop_timeout: Option<Noop>,
 }
