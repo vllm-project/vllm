@@ -5,7 +5,22 @@ vLLM. By default (`VLLM_RELOAD_MODE=auto`) these updates
 [reload directly](../../training/weight_updates/direct_reload.md), unless the
 configuration is refused (see the
 [Support Matrix](../../training/weight_updates/direct_reload.md#support-matrix)
-for what is tested and what is refused):
+for what is tested and what is refused).
+
+Direct reload replaces the older [layerwise reload](../../training/weight_updates/layerwise.md),
+which is deprecated. Layerwise buffers each layer's incoming weights until an
+element count says the layer is complete, materializes fresh copies of the
+layer's tensors, runs post-load processing on them, then copies the results
+into the live tensors. Direct reload writes the incoming weights straight
+into the live tensors, so it:
+
+- needs no staging memory for buffered layers or their fresh copies;
+- checks completeness once, at finish, by name, instead of per-layer
+  element counts that miscount partial or repeated writes;
+- supports [load plans](#load-plans), which skip the Python loaders and let
+  engines send each rank only its shards.
+
+The steps:
 
 1. **Cold start** loads the checkpoint and records each tensor's checkpoint
    layout. Then it runs post-load processing: each quant method's
