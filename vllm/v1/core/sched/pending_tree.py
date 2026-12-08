@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from vllm.distributed.kv_events import (
+    MEDIUM_CPU,
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
@@ -201,14 +202,17 @@ class TierMirror:
     tier, stopping at the first full chunk that is not: the prefix the
     connector's lookup would load. Data the connector must first fetch from a
     further tier (disk, remote) counts once it has reached the mirrored tier,
-    as it does when the connector serves it.
+    as it does when the connector serves it. Only the CPU medium counts: a
+    hit on a slower tier is not as cheap as a GPU hit.
     """
 
     def __init__(self, block_size: int, hash_fn: Callable[[Any], bytes]) -> None:
         self.block_size = block_size
         self.hash_fn = hash_fn
-        # A chunk's vLLM block hash at its end, by the connector's chunk hash.
-        self._end: dict[ExternalBlockHash, BlockHash] = {}
+        # A chunk's vLLM block hash at its end and how many stores hold it
+        # (several connector servers can each announce the same chunk), by
+        # the connector's chunk hash.
+        self._end: dict[ExternalBlockHash, tuple[BlockHash, int]] = {}
         # Chunk ends held on the tier, with how many chunks end there.
         self._held: dict[BlockHash, int] = {}
         # vLLM blocks per full chunk; a request's prefix stops at the first of
@@ -225,14 +229,20 @@ class TierMirror:
             if isinstance(event, AllBlocksCleared):
                 self._end.clear()
                 self._held.clear()
-            elif getattr(event, "medium", None) in (None, "GPU"):
+            elif getattr(event, "medium", None) != MEDIUM_CPU:
                 continue
             elif isinstance(event, BlockStored):
                 self._store(event)
             elif isinstance(event, BlockRemoved):
                 for chunk_hash in event.block_hashes:
-                    end = self._end.pop(chunk_hash, None)
-                    if end is not None:
+                    entry = self._end.get(chunk_hash)
+                    if entry is None:
+                        continue
+                    end, stores = entry
+                    if stores > 1:
+                        self._end[chunk_hash] = (end, stores - 1)
+                    else:
+                        del self._end[chunk_hash]
                         self._unhold(end)
 
     def _store(self, event: BlockStored) -> None:
@@ -244,9 +254,14 @@ class TierMirror:
             return
         if any(getattr(event, "extra_keys", None) or ()):
             return
+        # Chunk ends must fall on one grid for a prefix to stop at the first
+        # missing one; chunks of another size are not mirrored.
+        if self.chunk_blocks and size != self.chunk_blocks * bs:
+            return
         self.chunk_blocks = size // bs
         parent = event.parent_block_hash
-        end = None if parent is None else self._end.get(parent)
+        parent_entry = None if parent is None else self._end.get(parent)
+        end = None if parent_entry is None else parent_entry[0]
         if parent is not None and end is None:
             # The parent chunk is not on the tier (evicted, or stored before
             # the mirror attached), so no prefix reaches this chunk.
@@ -260,10 +275,13 @@ class TierMirror:
             if not full:
                 return
             old = self._end.get(chunk_hash)
-            if old is not None:
-                self._unhold(old)
-            self._end[chunk_hash] = end
-            self._held[end] = self._held.get(end, 0) + 1
+            if old is not None and old[0] == end:
+                self._end[chunk_hash] = (end, old[1] + 1)
+            else:
+                if old is not None:
+                    self._unhold(old[0])
+                self._end[chunk_hash] = (end, 1)
+                self._held[end] = self._held.get(end, 0) + 1
             if len(chunk) < size:
                 return  # an unfull chunk ends its prefix
 

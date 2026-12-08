@@ -476,3 +476,31 @@ def test_connector_events_reach_the_tier_mirror():
     assert published and published[0].events == [event]
     (req,) = _prompt_requests([prompt])
     assert scheduler.tier_mirror.hit_blocks(req.block_hashes) == 8
+
+
+def test_tier_mirror_robust_to_duplicates_media_and_chunk_sizes():
+    prompt = list(range(4000, 4200))
+    (req,) = _prompt_requests([prompt])
+    mirror = _mirror()
+    e1, (h1,) = _stored([prompt[0:64]], None)
+    # Two connector servers announce the same chunk: one removal keeps it.
+    mirror.apply([e1, e1, BlockRemoved(block_hashes=[h1], medium="CPU")])
+    assert mirror.hit_blocks(req.block_hashes) == 4
+    mirror.apply([BlockRemoved(block_hashes=[h1], medium="CPU")])
+    assert mirror.hit_blocks(req.block_hashes) == 0
+    # Only the CPU tier counts, not a slower one.
+    mirror.apply([_stored([prompt[0:64]], None, medium="STORAGE")[0]])
+    assert not mirror
+    # Chunks of another size than the first are not mirrored.
+    mirror.apply([e1])
+    other_size = BlockStored(
+        block_hashes=[77],
+        parent_block_hash=None,
+        token_ids=prompt[64:96],
+        block_size=32,
+        lora_id=None,
+        medium="CPU",
+        lora_name=None,
+    )
+    mirror.apply([other_size])
+    assert mirror.chunk_blocks == 4 and len(mirror._end) == 1
