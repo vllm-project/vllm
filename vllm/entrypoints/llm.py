@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, overload
@@ -377,6 +378,20 @@ class LLM(
         self.supported_tasks = self.llm_engine.get_supported_tasks()
         self.runner_type = self.model_config.runner_type
         self.input_processor = self.llm_engine.input_processor
+
+        if chat_template is not None:
+            warning = (
+                "LLM(chat_template=...) is deprecated. "
+                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
+            )
+            if (
+                chat_template_config is not None
+                and chat_template_config.chat_template is not None
+            ):
+                warning += (
+                    " chat_template_config.chat_template overrides chat_template."
+                )
+            warnings.warn(warning, DeprecationWarning, stacklevel=2)
 
         chat_template_config = ChatTemplateConfig.resolve_offline_chat_template_config(
             chat_template_config, legacy_chat_template=chat_template

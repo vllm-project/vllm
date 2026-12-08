@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -52,21 +51,12 @@ class ChatTemplateConfig:
     ) -> "ChatTemplateConfig | None":
         """Resolve the startup template config for `LLM`."""
         if legacy_chat_template is not None:
-            warning = (
-                "LLM(chat_template=...) is deprecated. "
-                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
-            )
             if config is None:
                 config = cls(chat_template=legacy_chat_template)
             elif config.chat_template is None:
                 config = replace(
                     config, chat_template=cls(legacy_chat_template).chat_template
                 )
-            else:
-                warning += (
-                    " chat_template_config.chat_template overrides chat_template."
-                )
-            warnings.warn(warning, DeprecationWarning, stacklevel=3)
 
         if config is None:
             return None
