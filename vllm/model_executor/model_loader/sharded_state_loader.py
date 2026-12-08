@@ -249,6 +249,13 @@ class ShardedStateLoader(BaseModelLoader):
             "Loading weights took %.2f seconds",
             counter_after_loading_weights - counter_before_loading_weights,
         )
+        # Optional ModelOpt PRQ scale buffers (prefill_global, input_scale) may be
+        # absent; PRQ rejects values written past its own weight loader. Every
+        # alias counts: the saved state keeps the smallest key of a shared
+        # tensor (e.g. a shared-expert module registered twice).
+        for name, buf in model.named_buffers(remove_duplicate=False):
+            if hasattr(buf, "prq_name"):
+                state_dict.pop(name, None)
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 

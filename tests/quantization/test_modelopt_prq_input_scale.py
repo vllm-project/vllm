@@ -430,6 +430,17 @@ def test_prq_dense_w2s_global_changes_prefill_only():
     )  # A16 rows (decode size)
 
 
+def _scale_buffer(module, path, name, shape, shards, loader=prq._copy_prefill_global):
+    """An optional PRQ scale buffer at `path`, as create_weights registers it."""
+    target = module
+    for part in path.split("."):
+        if not hasattr(target, part):
+            target.add_module(part, torch.nn.Module())
+        target = getattr(target, part)
+    prq._prefill_global_buffer(target, name, shape, loader, shards)
+    return getattr(target, name)
+
+
 @pytest.mark.parametrize("value", [None, 4e-3])
 def test_dense_producer_path_only_without_a_static_scale(b12x_stub, monkeypatch, value):
     """The real runtime (B12X stubbed) on a scale loaded through the layer: a
@@ -515,3 +526,193 @@ def test_static_scale_layer_uses_the_unquantized_rows(b12x_stub, monkeypatch):
     )
     method.apply(torch.nn.Module(), x)
     assert len(seen) == 1 and torch.equal(seen[0], rows)
+
+
+def test_nemotron_h_mtp_loader_loads_prq_scale_buffers(b12x_stub, monkeypatch):
+    """NemotronH MTP looks weights up by name: PRQ scale buffers (dense and routed,
+    with the real loaders and expert mapping) receive the checkpoint values."""
+    import vllm.model_executor.layers.linear as linear_module
+    import vllm.model_executor.parameter as parameter_module
+    from vllm.model_executor.layers.linear import QKVParallelLinear
+    from vllm.models.nemotron_h.common.mtp import NemotronHMTP
+
+    # One rank without a TP group.
+    for module in (linear_module, parameter_module):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    class Fake(torch.nn.Module):
+        load_weights = NemotronHMTP.load_weights
+        is_unused_checkpoint_weight = NemotronHMTP.is_unused_checkpoint_weight
+
+    model = Fake()
+    model.config = SimpleNamespace(n_routed_experts=2, model_type="nemotron_h")
+    model.num_redundant_experts = 0
+    model.masked_embedding = None
+    dense = _scale_buffer(
+        model, "model.layers.0.mixer.shared_experts.up_proj", "input_scale", (), (None,)
+    )
+    routed = _scale_buffer(
+        model,
+        "model.layers.0.mixer.experts.routed_experts",
+        "w13_input_scale",
+        (2,),
+        ("w1",),
+        _moe_method().prefill_global_loader,
+    )
+    # A fused checkpoint qkv_proj (a real QKVParallelLinear, one rank): its weight
+    # loads whole, split into the Q, K and V rows by the layer's own loader.
+    model.get_submodule("model.layers").add_module("1", torch.nn.Module())
+    mixer = torch.nn.Module()
+    model.get_submodule("model.layers.1").add_module("mixer", mixer)
+    mixer.qkv_proj = QKVParallelLinear(
+        16, 4, 2, 1, bias=False, params_dtype=torch.float32, disable_tp=True
+    )
+    qkv = _scale_buffer(
+        model, "model.layers.1.mixer.qkv_proj", "input_scale", (), ("q", "k", "v")
+    )
+    fused = torch.arange(16 * 16, dtype=torch.float32).reshape(16, 16)
+    loaded = model.load_weights(
+        [
+            ("mtp.layers.1.mixer.qkv_proj.weight", fused),
+            ("mtp.layers.1.mixer.qkv_proj.input_scale", torch.tensor(3e-3)),
+            (
+                "mtp.layers.0.mixer.shared_experts.up_proj.input_scale",
+                torch.tensor(4e-3),
+            ),
+            ("mtp.layers.0.mixer.experts.0.up_proj.input_scale", torch.tensor(5e-3)),
+            ("mtp.layers.0.mixer.experts.1.up_proj.input_scale", torch.tensor(6e-3)),
+        ]
+    )
+    assert "model.layers.0.mixer.shared_experts.up_proj.input_scale" in loaded
+    assert torch.equal(prq._loaded_input_scale(dense, "x"), torch.tensor([4e-3]))
+    assert "model.layers.0.mixer.experts.routed_experts.w13_input_scale" in loaded
+    assert torch.equal(routed.data, torch.tensor([5e-3, 6e-3]))
+    assert routed.w2s_loaded == {("w1", 0), ("w1", 1)}
+    # A fused QKV scale loads by its exact name (the "v_proj" stacked mapping
+    # would otherwise claim it).
+    assert "model.layers.1.mixer.qkv_proj.input_scale" in loaded
+    assert torch.equal(prq._loaded_input_scale(qkv, "x"), torch.tensor([3e-3]))
+    assert "model.layers.1.mixer.qkv_proj.weight" in loaded
+    assert torch.equal(mixer.qkv_proj.weight, fused)  # Q, K, V rows in place
+
+
+def test_mimo_v2_mtp_loader_loads_fused_qkv_scale(b12x_stub, monkeypatch):
+    """MiMoV2 MTP: a scalar PRQ scale of the fused qkv_proj loads through its own
+    loader, not through the TP-chunked fused QKV path."""
+    import vllm.model_executor.models.mimo_v2_mtp as mimo_v2_mtp
+
+    monkeypatch.setattr(mimo_v2_mtp, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mimo_v2_mtp, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    class Fake(torch.nn.Module):
+        load_weights = mimo_v2_mtp.MiMoV2MTP.load_weights
+
+    model = Fake()
+    name = "model.mtp.layers.0.self_attn.qkv_proj"
+    for buffer in ("input_scale", "prefill_global"):
+        _scale_buffer(model, name, buffer, (), (None,))
+    loaded = model.load_weights(
+        [
+            (f"{name}.input_scale", torch.tensor(3e-3)),
+            (f"{name}.prefill_global", torch.tensor(2.0)),
+        ]
+    )
+    assert loaded == {f"{name}.input_scale", f"{name}.prefill_global"}
+    attn = model.get_submodule(name)
+    assert torch.equal(
+        prq._loaded_input_scale(attn.input_scale, "x"), torch.tensor([3e-3])
+    )
+    assert torch.equal(attn.prefill_global, torch.tensor(2.0))
+
+
+def test_mimo_v2_loader_loads_prq_scale_buffers(b12x_stub, monkeypatch):
+    """MiMoV2 looks weights up by name: the PRQ scale buffer of a stacked dense
+    GEMM (gate/up) receives the checkpoint value."""
+    import vllm.model_executor.models.mimo_v2 as mimo_v2
+
+    monkeypatch.setattr(mimo_v2, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mimo_v2, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    class Fake(torch.nn.Module):
+        load_weights = mimo_v2.MiMoV2Model.load_weights
+        _try_load_fp8_qkv_proj = mimo_v2.MiMoV2Model._try_load_fp8_qkv_proj
+        get_expert_mapping = mimo_v2.MiMoV2Model.get_expert_mapping
+
+    model = Fake()
+    model.config = SimpleNamespace(n_routed_experts=2)
+    model.num_redundant_experts = 0
+    dense = _scale_buffer(model, "layers.0.mlp.gate_up_proj", "input_scale", (), (0, 1))
+    weights = [
+        ("layers.0.mlp.gate_proj.input_scale", torch.tensor(4e-3)),
+        ("layers.0.mlp.up_proj.input_scale", torch.tensor(4e-3)),
+    ]
+    loaded = model.load_weights(weights)
+    assert "layers.0.mlp.gate_up_proj.input_scale" in loaded
+    assert torch.equal(prq._loaded_input_scale(dense, "x"), torch.tensor([4e-3]))
+
+
+def test_deepseek_v2_loader_loads_a_fused_gate_up_scale(b12x_stub):
+    """DeepseekV2: one input scale of the fused gate_up_proj loads by its exact
+    name ("up_proj" inside "gate_up_proj" is no stacked shard)."""
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
+
+    class Fake(torch.nn.Module):
+        load_weights = DeepseekV2Model.load_weights
+
+    model = Fake()
+    model.config = SimpleNamespace(
+        n_routed_experts=2, n_shared_experts=0, num_hidden_layers=1
+    )
+    model.use_mha, model.num_redundant_experts = False, 0
+    model.fused_shared_expert_layers = set()
+    name = "layers.0.mlp.shared_experts.gate_up_proj"
+    dense = _scale_buffer(model, name, "input_scale", (), (0, 1))
+    loaded = model.load_weights([(f"{name}.input_scale", torch.tensor(4e-3))])
+    assert loaded == {f"{name}.input_scale"}
+    assert torch.equal(prq._loaded_input_scale(dense, "x"), torch.tensor([4e-3]))
+
+
+def test_sharded_state_load_without_optional_prq_scales(tmp_path, monkeypatch):
+    """A pre-sharded state without the optional PRQ scales loads (the buffers stay
+    absent); other missing keys still fail."""
+    from vllm.model_executor.model_loader.sharded_state_loader import (
+        ShardedStateLoader,
+    )
+
+    model = torch.nn.Module()
+    model.layer = torch.nn.Module()
+    model.layer.weight = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+    buf = _scale_buffer(model, "layer", "input_scale", (), (None,))
+    (tmp_path / "part.safetensors").touch()
+    loader = object.__new__(ShardedStateLoader)
+    loader.pattern = None
+    loader.load_config = SimpleNamespace(load_format="sharded_state")
+    monkeypatch.setattr(loader, "_prepare_weights", lambda *a: str(tmp_path))
+    monkeypatch.setattr(
+        ShardedStateLoader,
+        "_render_default_pattern",
+        staticmethod(lambda pattern=None, *, part: "part.safetensors"),
+    )
+    config = SimpleNamespace(model=str(tmp_path), model_weights=None, revision=None)
+    monkeypatch.setattr(
+        loader,
+        "iterate_over_files",
+        lambda paths: iter([("layer.weight", torch.ones(4))]),
+    )
+    loader.load_weights(model, config)
+    assert torch.equal(model.layer.weight, torch.ones(4))
+    assert prq._loaded_input_scale(buf, "x") is None
+    # A second path to the same module (a shared expert registered twice):
+    # the state keeps the smaller key, which named_buffers() alone omits.
+    model.a_alias = model.layer
+    monkeypatch.setattr(
+        loader,
+        "iterate_over_files",
+        lambda paths: iter([("a_alias.weight", torch.ones(4))]),
+    )
+    loader.load_weights(model, config)
+    del model.a_alias
+    monkeypatch.setattr(loader, "iterate_over_files", lambda paths: iter([]))
+    with pytest.raises(ValueError, match="Missing keys"):
+        loader.load_weights(model, config)

@@ -154,7 +154,8 @@ coverage rules as for `prefill_global` apply. Decode rows are unchanged. A
 dense layer with a static input scale quantizes its own BF16 input (it takes no
 producer-quantized NVFP4 input). Routed experts need a B12X build whose PRQ2Weights accepts static input scales;
 on an older build they fail at load. Both optional tensors load through the
-generic weight loaders; model loaders that look weights up in
+generic weight loaders and through the NemotronH MTP, MiMoV2 (and its MTP) and
+DeepseekV2 loaders. Other model loaders that look weights up in
 `named_parameters()` only do not find these buffers.
 
 A PRQ projection may also carry `<module>.weight_scale_2`, one float32 value

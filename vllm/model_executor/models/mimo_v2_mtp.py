@@ -270,6 +270,11 @@ class MiMoV2MTP(nn.Module):
         ]
 
         params_dict = dict(self.named_parameters())
+        # Optional ModelOpt PRQ scale buffers (prefill_global, input_scale) load
+        # through their own weight loaders, as parameters do.
+        params_dict.update(
+            (n, b) for n, b in self.named_buffers() if hasattr(b, "prq_name")
+        )
         loaded_params: set[str] = set()
         # The pairing state must outlive this call: AutoWeightsLoader delegates
         # per contiguous group of names, so a pair can straddle two calls and
@@ -288,6 +293,14 @@ class MiMoV2MTP(nn.Module):
                 and "model.embed_tokens" not in name
                 and not name.startswith("lm_head")
             ):
+                continue
+
+            # PRQ scale buffers are replicated one-value tensors: load them by
+            # their exact name, not through the TP-chunked qkv_proj path below.
+            prq_buffer = params_dict.get(name)
+            if prq_buffer is not None and hasattr(prq_buffer, "prq_name"):
+                prq_buffer.weight_loader(prq_buffer, loaded_weight)
+                loaded_params.add(name)
                 continue
 
             # Fused qkv_proj: the fp8 weight and its block scales arrive as

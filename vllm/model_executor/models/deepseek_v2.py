@@ -1586,6 +1586,11 @@ class DeepseekV2Model(nn.Module):
         )
 
         params_dict = dict(self.named_parameters())
+        # Optional ModelOpt PRQ scale buffers (prefill_global, input_scale) load
+        # through their own weight loaders, as parameters do.
+        params_dict.update(
+            (n, b) for n, b in self.named_buffers() if hasattr(b, "prq_name")
+        )
         loaded_params: set[str] = set()
         # With index_topk_freq>1 only some layers build an indexer, yet the
         # checkpoint ships indexer weights for all of them; track the built ones.
@@ -1604,6 +1609,14 @@ class DeepseekV2Model(nn.Module):
                 name.rsplit(".indexer.", 1)[0] not in indexer_present_prefixes
             ):
                 continue  # this layer has no indexer; drop its checkpoint weights
+
+            # A PRQ scale buffer loads by its exact name: the stacked mapping
+            # below would match "up_proj" inside a fused "gate_up_proj".
+            prq_buffer = params_dict.get(name)
+            if prq_buffer is not None and hasattr(prq_buffer, "prq_name"):
+                prq_buffer.weight_loader(prq_buffer, loaded_weight)
+                loaded_params.add(name)
+                continue
 
             # Only parse the layer index when FSE is enabled.
             is_fusion_moe_shared_experts_layer = (
