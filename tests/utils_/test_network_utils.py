@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import socket
 import threading
 
+import psutil
 import pytest
 import zmq
 
@@ -53,6 +55,21 @@ def test_get_ip_uses_interface_routing_to_peer(monkeypatch: pytest.MonkeyPatch):
     assert network_utils.get_ip("127.0.0.1") == "127.0.0.1"
     monkeypatch.setenv("VLLM_HOST_IP", "10.1.2.3")
     assert network_utils.get_ip("127.0.0.1") == "10.1.2.3"
+
+
+def test_set_gloo_interface_for_binds_route_to_peer(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "")
+    loopback = next(
+        name
+        for name, addrs in psutil.net_if_addrs().items()
+        if any(addr.address == "127.0.0.1" for addr in addrs)
+    )
+    network_utils.set_gloo_interface_for("127.0.0.1")
+    assert os.environ["GLOO_SOCKET_IFNAME"] == loopback
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth9")
+    network_utils.set_gloo_interface_for("127.0.0.1")
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "eth9"
 
 
 def test_get_open_port(monkeypatch: pytest.MonkeyPatch):

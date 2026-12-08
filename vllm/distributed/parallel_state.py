@@ -56,7 +56,10 @@ from vllm.distributed.utils import (
 )
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
-from vllm.utils.network_utils import get_distributed_init_method
+from vllm.utils.network_utils import (
+    get_distributed_init_method,
+    set_gloo_interface_for,
+)
 from vllm.utils.system_utils import suppress_stdout
 from vllm.utils.torch_utils import (
     direct_register_custom_op,
@@ -1924,6 +1927,7 @@ def init_distributed_environment(
             ip = parallel_config.master_addr
             port = parallel_config.master_port
             distributed_init_method = get_distributed_init_method(ip, port)
+            set_gloo_interface_for(ip)
         else:
             ip = parallel_config.data_parallel_master_ip
             if (

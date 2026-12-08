@@ -111,6 +111,21 @@ def test_loopback_bind(address: str, family: int) -> bool:
         return False
 
 
+def set_gloo_interface_for(peer: str) -> None:
+    """Bind Gloo to the interface that routes to `peer` unless
+    `GLOO_SOCKET_IFNAME` is set. By default Gloo binds the address the
+    hostname resolves to, which is loopback on hosts whose /etc/hosts maps
+    the hostname to 127.0.0.1 or 127.0.1.1."""
+    if os.environ.get("GLOO_SOCKET_IFNAME"):
+        return
+    ip = get_ip(peer)
+    for name, addrs in psutil.net_if_addrs().items():
+        if any(addr.address == ip for addr in addrs):
+            os.environ["GLOO_SOCKET_IFNAME"] = name
+            logger.info("Using interface %s (%s) for Gloo.", name, ip)
+            return
+
+
 def get_loopback_ip() -> str:
     loopback_ip = envs.VLLM_LOOPBACK_IP
     if loopback_ip:
