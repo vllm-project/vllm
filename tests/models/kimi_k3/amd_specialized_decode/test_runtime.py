@@ -370,6 +370,58 @@ def test_speculative_decode_builds_every_width(on_mi355x):
     assert decode_config.widths == (8, 16)
 
 
+def _step_width(rows: int, captured: list[int]) -> int:
+    """The width a uniform regular-decode step of `rows` requests runs at. The V2
+    runner (`CudaGraphManager.dispatch`) replays the smallest captured graph that
+    covers it, padded with whole requests; wider than every graph, a step runs
+    eagerly at its own width."""
+    covering = [size for size in captured if size >= rows]
+    return min(covering) if covering else rows
+
+
+@pytest.mark.parametrize(
+    "mode", [CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE]
+)
+@pytest.mark.parametrize(
+    "captured",
+    [
+        [1, 2, 4, 8, 16, 24, 32, 64],
+        [1, 4, 16],
+        [8, 16, 32],
+        [1, 2, 4, 8],
+        [4],
+    ],
+    ids=["stock", "sparse", "starts-at-8", "ends-at-8", "single"],
+)
+def test_every_batch_size_runs_at_a_built_width(on_mi355x, mode, captured):
+    """Batch sizes outside the captured set (3, 5..7, 9..15, ...) pad to a captured
+    width or run eagerly at their own: each runs at a width that has kernels."""
+    cfg = _vllm_config(
+        speculative_config=None,
+        **{
+            "scheduler_config.max_num_seqs": 128,
+            "compilation_config.cudagraph_mode": mode,
+            "compilation_config.decode_cudagraph_capture_request_sizes": captured,
+        },
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    runs_at = {
+        rows: _step_width(rows, captured) for rows in range(1, runtime.MAX_ROWS + 1)
+    }
+    unbuilt = {
+        rows: width
+        for rows, width in runs_at.items()
+        if width <= runtime.MAX_ROWS and width not in decode_config.widths
+    }
+    assert not unbuilt, f"steps run at widths without kernels (rows: width) {unbuilt}"
+    if mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        # nothing is built that no step runs at
+        assert set(decode_config.widths) == {
+            width for width in runs_at.values() if width <= runtime.MAX_ROWS
+        }
+
+
 @pytest.mark.parametrize("dcp", [1, 8])
 @pytest.mark.parametrize("interleave", [1, 16])
 def test_any_interleave_is_accepted(on_mi355x, dcp, interleave):
@@ -794,6 +846,25 @@ def test_plan_runs_regular_decode_above_max_rows_stock(monkeypatch):
         uniform_spec_sequence_length=None,
     )
     assert _decode(monkeypatch, md=md, q=1).plan(torch.zeros(width), None) is None
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24])
+def test_plan_runs_kernels_only_at_served_widths(monkeypatch, rows):
+    """The executor has kernels at 4 and 8 (the served widths): a regular-decode
+    step at any other width runs vLLM's decode."""
+    md = _kda_metadata(
+        spec_sequence_masks=None,
+        num_decodes=rows,
+        num_spec_decodes=0,
+        spec_state_indices_tensor=None,
+        non_spec_state_indices_tensor=torch.arange(rows, dtype=torch.int32),
+        uniform_spec_sequence_length=None,
+    )
+    step = _decode(monkeypatch, md=md, q=1).plan(torch.zeros(rows), None)
+    if rows in (4, 8):
+        assert step is not None and step.width == rows
+    else:
+        assert step is None
 
 
 @pytest.mark.parametrize(
