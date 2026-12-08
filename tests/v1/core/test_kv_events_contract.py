@@ -21,8 +21,24 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
     KVEventBatch,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+    OffloadingEventGroupSpec,
+    OffloadingEventsTracker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    GroupOffloadConfig,
+)
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import ExternalBlockHash
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
+from vllm.v1.kv_offload.base import (
+    Medium,
+    OffloadingEvent,
+    OffloadingKVEventsConfig,
+    make_offload_key,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -225,3 +241,64 @@ def test_each_copy_of_a_hash_is_stored_and_removed():
     )
     assert first_removed + second_removed == stored
     assert len(pool.cached_block_hash_to_block) == 0
+
+
+def test_offloading_connector_stores_leave_extra_keys_unset():
+    block_size = 4
+    (request,) = create_requests(
+        1,
+        num_tokens=block_size,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=block_size)]],
+        block_size=block_size,
+    )
+
+    # The GPU store of a multimodal block carries its extra keys.
+    pool = BlockPool(
+        num_gpu_blocks=2,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    blocks = pool.get_new_blocks(1)
+    pool.cache_full_blocks(
+        request=request,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    (gpu_store,) = pool.take_events()
+    assert isinstance(gpu_store, BlockStored)
+    assert gpu_store.extra_keys == [(("image", 0),)]
+
+    # The offloaded copy of the same block carries its tokens without them.
+    tracker = OffloadingEventsTracker(
+        OffloadingKVEventsConfig(
+            enable_kv_cache_events=True, self_describing_kv_events=True
+        )
+    )
+    group = GroupOffloadConfig(
+        group_idx=0,
+        tokens_per_block=block_size,
+        tokens_per_chunk=block_size,
+        hashes_per_chunk=1,
+        kv_event_group_spec=OffloadingEventGroupSpec(
+            kv_cache_spec_kind=KVCacheSpecKind.FULL_ATTENTION.value,
+            kv_cache_spec_sliding_window=None,
+        ),
+        sliding_window_size_in_chunks=None,
+        block_size=block_size,
+        manager_config=FullAttentionManager.config(),
+    )
+    key = make_offload_key(request.block_hashes[0], group.group_idx)
+    tracker.record_store(request, group, 0, key)
+    (cpu_store,) = tracker.take_events(
+        [OffloadingEvent(keys=[key], medium=Medium.CPU, removed=False)]
+    )
+
+    assert isinstance(cpu_store, BlockStored)
+    assert cpu_store.block_hashes == gpu_store.block_hashes
+    assert cpu_store.token_ids == gpu_store.token_ids
+    assert cpu_store.extra_keys is None

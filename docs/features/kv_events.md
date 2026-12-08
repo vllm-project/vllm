@@ -203,7 +203,7 @@ Sliding-window and Mamba groups do not keep every block. Their `BlockStored` lis
 
 Some connector stores name a hash without its tokens: `token_ids` is empty. Such a store adds a copy in another tier for a hash that an earlier store announced with its tokens.
 
-Consumers that do not know the hash ignore the store. The `OffloadingConnector` emits full payloads instead when `self_describing_kv_events` is enabled; see [KV offloading](kv_offloading_usage.md).
+Consumers that do not know the hash ignore the store. The `OffloadingConnector` emits stores with their tokens instead when `self_describing_kv_events` is enabled; see [KV offloading](kv_offloading_usage.md). Its stores leave `extra_keys` unset in both modes, so a consumer that recomputes hashes cannot place a block whose hash covers a cache salt, multimodal input or prompt embeddings.
 
 ### Ordering
 
@@ -220,7 +220,7 @@ Sources differ in what they emit besides `BlockStored`:
 | GPU prefix cache | `GPU` | yes | yes | Sets `session_id`. |
 | HiSparse host pool | `CPU` | yes | yes | Reset together with the GPU pool, and emits its own event. |
 | `SimpleCPUOffloadConnector` | `CPU`, or `STORAGE` in disk mode | yes | when the reset includes the connector | Sets `locality` to `LOCAL`. |
-| `OffloadingConnector` CPU tier | `CPU` | yes | no | Hash-only stores unless `self_describing_kv_events` is enabled. |
+| `OffloadingConnector` CPU tier | `CPU` | yes | no | Hash-only stores unless `self_describing_kv_events` is enabled. Leaves `extra_keys` unset. |
 | `OffloadingConnector` FS and OBJ tiers | `STORAGE` | no | no | Emit only with the tier's `enable_kv_events`. Set `locality` when the tier configures it. |
 | `OffloadingConnector` KVCR tier | `CPU` or `STORAGE` | yes | no | Sets `ownership` to `kvcr`. |
 | `UMBPStoreConnector` | `CPU` | yes | no | Sets `locality` to `LOCAL`. Leaves `lora_id` and `lora_name` unset. Announces no new store once it tracks `kv_event_max_objects` copies. |
