@@ -631,10 +631,9 @@ def compare(
     *,
     with_vllm_metrics: bool = False,
 ) -> None:
-    def load(d: Path) -> dict:
+    def load(d: Path) -> tuple[str, dict]:
         data = json.loads((d / "results.json").read_text())
-        results = data["results"]
-        return {r["name"]: r for r in results}
+        return data["mode"], {r["name"]: r for r in data["results"]}
 
     def counters(run: dict) -> dict:
         return {
@@ -652,17 +651,18 @@ def compare(
                 return f"{value / scale:.2f}{suffix}"
         return f"{value:.2f}"
 
-    a, b = load(session_a), load(session_b)
+    mode_a, a = load(session_a)
+    mode_b, b = load(session_b)
     names = sorted(a.keys() & b.keys())
-    run_width = max(map(len, names), default=3)
-    run_width = max(run_width, len("run"))
     print(f"A = {session_a.name}")
+    print(f"  Mode: {mode_a}")
+    print(f"  Scenarios: {', '.join(sorted(a)) or 'None'}")
     print(f"B = {session_b.name}")
-    print(
-        f"{'run':<{run_width}}  {'source':<8}  "
-        f"{'A':>14}  {'B':>14}  {'change':>9}  metric"
-    )
+    print(f"  Mode: {mode_b}")
+    print(f"  Scenarios: {', '.join(sorted(b)) or 'None'}")
     for name in names:
+        print(f"\n{name}")
+        print(f"{'source':<8}  {'A':>14}  {'B':>14}  {'change':>9}  metric")
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
             baseline = float(va) if va is not None else None
@@ -674,7 +674,7 @@ def compare(
             display_a = "None" if baseline is None else f"{baseline:.2f}"
             display_b = "None" if candidate is None else f"{candidate:.2f}"
             print(
-                f"{name:<{run_width}}  {'GuideLLM':<8}  "
+                f"{'GuideLLM':<8}  "
                 f"{display_a:>14}  {display_b:>14}  {change:>9}  {metric}"
             )
         if not with_vllm_metrics:
@@ -687,7 +687,4 @@ def compare(
                 metric = f"{metric}{{{label_text}}}"
             va = format_counter(counters_a.get(key))
             vb = format_counter(counters_b.get(key))
-            print(
-                f"{name:<{run_width}}  {'vLLM':<8}  "
-                f"{va:>14}  {vb:>14}  {'':>9}  {metric}"
-            )
+            print(f"{'vLLM':<8}  {va:>14}  {vb:>14}  {'':>9}  {metric}")
