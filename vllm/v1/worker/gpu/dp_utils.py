@@ -60,6 +60,7 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    split_attention: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -153,6 +154,7 @@ def sync_cudagraph_and_dp_padding(
                     synced_uniform_token_count,
                     num_active_loras=num_active_loras,
                     num_ubatches=num_ubatches,
+                    split_attention=split_attention,
                 )
                 if 2 * int(num_tokens_across_dp.min()) < ubatch_desc.num_tokens:
                     # If one rank has an empty second microbatch, run without
@@ -214,6 +216,7 @@ def sync_cudagraph_and_dp_padding(
         synced_uniform_token_count,
         num_active_loras=num_active_loras,
         max_query_len=synced_max_query_len,
+        split_attention=split_attention,
     )
 
     # Update num_tokens_across_dp to reflect padded size.
@@ -244,6 +247,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    split_attention: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -312,6 +316,7 @@ def dispatch_cg_and_sync_dp(
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
+            split_attention=split_attention,
         )
 
     if dp_size == 1:
@@ -366,4 +371,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        split_attention=split_attention,
     )

@@ -116,6 +116,7 @@ class EncoderDecoderModelState(ModelState):
         kv_cache_config: KVCacheConfig,
         for_capture: bool = False,
         ubatch_idx: int = 0,
+        split_attention: bool = False,
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         if cudagraph_mode == CUDAGraphMode.FULL:

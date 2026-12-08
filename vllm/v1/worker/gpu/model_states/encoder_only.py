@@ -177,6 +177,7 @@ class EncoderOnlyModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        split_attention: bool = False,
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         attn_metadata = super().prepare_attn(
@@ -188,6 +189,7 @@ class EncoderOnlyModelState(DefaultModelState):
             kv_cache_config,
             for_capture,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            split_attention=split_attention,
         )
         attn_metadata.update(
             self._build_encoder_attn_metadata(input_batch, cudagraph_mode, for_capture)
