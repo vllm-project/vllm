@@ -20,6 +20,10 @@ G128 = prq.PrqRecipe(prq.PRQ2, 128, 128)
 
 @pytest.fixture
 def b12x_stub(monkeypatch):
+    # B12X, also on an SM100 host (the CuTe DSL path is tested apart).
+    monkeypatch.setattr(
+        prq.prq_cutedsl, "cutedsl_moe_supported", lambda prq=False: False
+    )
     monkeypatch.setattr(
         prq, "get_b12x_fused_moe", lambda: SimpleNamespace(is_supported=lambda: True)
     )

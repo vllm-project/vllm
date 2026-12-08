@@ -173,6 +173,31 @@ gate and up) must carry the same value, else the load fails (not supported
 yet). Dense layers with both `weight_scale_2` and `prefill_global` also fail at
 load. It needs a B12X build whose `pack_weight` and `PRQ2Weights` accept it.
 
+On SM100/SM103 (B200, B300, GB200, GB300), PRQ2 and PRQ1 layers with group
+size 128 run on FlashInfer's CuTe DSL MoE kernels (a FlashInfer build with
+the PRQ quant modes; PRQ1 codebook `dual32`). Routed experts
+must use ReLU2 and the `auto` or `flashinfer_cutedsl` MoE backend. Prefill
+rows run with NVFP4 activations and decode rows with BF16 activations, with
+the same GPU decode count as above, but the calls run inside the piecewise
+CUDA graphs: every call that is not a FULL decode graph runs A4 on all rows
+and A16 on the first rows of the bound, so a small pure-prefill batch runs A4
+(not A16 as on B12X). W2-s prefill globals and static input scales are not
+supported on SM100. PRQ shared experts (`up_proj`,
+`down_proj` of a ReLU2 MLP) run as one 1-expert MoE call; other dense PRQ
+layers are not supported on SM100. Besides tensor parallelism, routed
+experts support expert parallelism (experts divisible by the EP size) and
+data parallelism with expert parallelism (`--all2all-backend
+allgather_reducescatter`; not with breakable CUDA graphs). LoRA on PRQ
+shared experts is not supported.
+
+ModelOpt NVFP4 (W4A4) routed experts on the `flashinfer_cutedsl` MoE backend
+(SM100/SM103, one data-parallel rank) also run decode rows with BF16
+activations, on the same NVFP4 weights. Set `VLLM_STRICT_QUANT_SCHEME=1` to
+keep NVFP4 activations for all rows. Decode rows also stay NVFP4 with
+speculative decoding, prefill context parallelism, `cudagraph_mode=FULL`,
+breakable CUDA graphs, LoRA, EPLB or batch-invariant mode; the server log
+names the reason.
+
 For Qwen3-based DFlash and DSpark drafts, `quantized_layers` and exclusion lists
 use the exported checkpoint's module names. vLLM maps these names to the draft's
 module prefix and decoder layer indices before constructing quantized layers.
