@@ -55,6 +55,7 @@ pub use vllm_llm::FinishReason;
 pub use vllm_text::GenerationConfigMode;
 
 mod backend;
+mod beam_search;
 mod error;
 mod event;
 pub mod multimodal;
