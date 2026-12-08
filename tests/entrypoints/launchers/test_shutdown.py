@@ -20,7 +20,7 @@ import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
 from vllm.utils.network_utils import get_open_port
 
-MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 # GPU initialization might take take longer
 _SERVER_STARTUP_TIMEOUT = 120

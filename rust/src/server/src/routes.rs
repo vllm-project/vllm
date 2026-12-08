@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod abort_requests;
+mod anthropic;
 mod cache;
 mod checkpoint;
 mod collective_rpc;
+pub(crate) mod decisions;
 mod generative_scoring;
 mod health;
 mod inference;
@@ -45,12 +47,8 @@ const SCALE_OUT_DISABLED_MESSAGE: &str =
 
 /// Scale-out routes that Python registers together with
 /// `/inference/v1/generate` but the Rust frontend does not implement yet.
-const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] = &[
-    "/v1/messages/render",
-    "/v1/responses/render",
-    "/v1/chat/completions/derender",
-    "/v1/completions/derender",
-];
+const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] =
+    &["/v1/chat/completions/derender", "/v1/completions/derender"];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
     (
@@ -70,15 +68,20 @@ async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
 /// does not implement yet. Returning 501 instead of 404 tells clients that the
 /// endpoint exists in vLLM and how to reach it.
 async fn not_supported(method: Method, path: MatchedPath) -> (StatusCode, Json<ErrorResponse>) {
+    not_implemented(format!(
+        "{method} {} is not supported by the Rust frontend yet. \
+         Set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend.",
+        path.as_str()
+    ))
+}
+
+/// A 501 with `message`, as Python's `NotImplementedError` responses.
+fn not_implemented(message: String) -> (StatusCode, Json<ErrorResponse>) {
     (
         StatusCode::NOT_IMPLEMENTED,
         Json(ErrorResponse {
             error: ErrorDetail {
-                message: format!(
-                    "{method} {} is not supported by the Rust frontend yet. \
-                     Set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend.",
-                    path.as_str()
-                ),
+                message,
                 error_type: "NotImplementedError".to_string(),
                 param: None,
                 code: 501,
@@ -115,26 +118,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     build_router_with_gates(state, gates)
 }
 
-fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
+fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Router {
+    // Admin, LoRA lifecycle, checkpoint, and KV event routes drive the
+    // engine-core client directly, so they are only served over an
+    // `EngineCoreLlm`.
+    let has_engine_core = state.has_engine_core_client();
+    gates.dev_mode &= has_engine_core;
+    gates.runtime_lora_updating &= has_engine_core;
+
     let mut router = Router::new()
         // Health & monitoring
         .route("/health", get(health::health))
+        .route("/health_generate", get(health::health_generate))
         .route("/metrics", get(metrics::scrape))
         .route("/load", get(load::load))
         .route("/version", get(version::version))
-        .route("/kv_event_sources", get(kv_event_sources::kv_event_sources))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
         .route("/v1/completions", post(openai::completions))
         .route("/v1/chat/completions", post(openai::chat_completions))
-        // TODO: implement the Anthropic Messages API.
-        .route("/v1/messages", post(not_supported))
-        .route("/v1/messages/count_tokens", post(not_supported))
         // TODO: implement batched chat completions.
         .route("/v1/chat/completions/batch", post(not_supported))
-        // TODO: implement the decisions APIs.
-        .route("/v1/decisions", post(not_supported))
-        .route("/v1/systemone", post(not_supported))
         // TODO: implement elastic EP scaling.
         .route("/scale_elastic_ep", post(not_supported))
         .route("/is_scaling_elastic_ep", post(not_supported))
@@ -151,11 +155,38 @@ fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
             "/generative_scoring",
             post(generative_scoring::generative_scoring),
         )
+        // Anthropic-compatible endpoints
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize));
 
-    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 4] = [
+    // Without a read strategy Python answers 501 too, so these routes give
+    // Python's messages instead of pointing at the Python frontend.
+    for (path, handler, unsupported) in [
+        (
+            "/v1/decisions",
+            post(decisions::decisions),
+            "The model does not support the Decisions API",
+        ),
+        (
+            "/v1/systemone",
+            post(decisions::systemone),
+            "The model does not support the structured decision API",
+        ),
+    ] {
+        router = router.route(
+            path,
+            if state.decisions().is_some() {
+                handler
+            } else {
+                post(move || async move { not_implemented(unsupported.to_owned()) })
+            },
+        );
+    }
+
+    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 6] = [
         ("/inference/v1/generate", post(inference::generate)),
         (
             "/inference/v1/abort_requests",
@@ -168,6 +199,14 @@ fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
         (
             "/v1/completions/render",
             post(render::render_completion::<AppState>),
+        ),
+        (
+            "/v1/messages/render",
+            post(render::render_messages::<AppState>),
+        ),
+        (
+            "/v1/responses/render",
+            post(render::render_responses::<AppState>),
         ),
     ];
     if gates.scale_out {
@@ -189,11 +228,9 @@ fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
     }
 
     // Process checkpoint lifecycle, which requires sleep mode.
-    if state
-        .engine_core_client()
-        .ready_responses()
-        .iter()
-        .all(|ready| ready.enable_sleep_mode)
+    if has_engine_core
+        && (state.engine_core_client().ready_responses().iter())
+            .all(|ready| ready.enable_sleep_mode)
     {
         router = router
             .route("/checkpoint/prepare", post(checkpoint::prepare))
@@ -254,6 +291,10 @@ fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
             .route("/is_paused", get(pause::is_paused))
             .route("/server_info", get(server_info::server_info))
             .route("/get_world_size", get(world_size::get_world_size))
+    }
+
+    if has_engine_core {
+        router = router.route("/kv_event_sources", get(kv_event_sources::kv_event_sources));
     }
 
     if let Some(profiler) = &state.profiler {
