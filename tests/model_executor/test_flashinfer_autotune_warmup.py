@@ -893,3 +893,148 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
     elastic_a = config(**elastic, use_async=False)
     elastic_b = config(**elastic, use_async=False, step_interval=9999)
     assert key(elastic_a) == key(elastic_b)
+
+
+@pytest.mark.parametrize("enable_jit_warmup", [True, False])
+def test_flashinfer_autotune_cache_hit_warms_cutedsl_winners(
+    monkeypatch, tmp_path, enable_jit_warmup
+):
+    """A cached legacy autotune file selecting CuTeDSL runners must replay each
+    token bucket under `tune_mode=False` so CuTeDSL executors compile during
+    startup instead of during inference (unless `enable_jit_warmup=False`)."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    runner = _make_runner([], max_tokens=256)
+    runner.vllm_config.kernel_config = SimpleNamespace(
+        enable_jit_warmup=enable_jit_warmup
+    )
+    dummy_run_signature = signature(GPUModelRunner._dummy_run)
+    runner._dummy_run.side_effect = lambda **kwargs: dummy_run_signature.bind(
+        None, **kwargs
+    )
+    cache_path = tmp_path / "autotune_configs_dp0_rank0.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "_metadata": {},
+                "('mxfp8_gemm', 'CuteDSLMxfp8GemmRunner', ((128, 5120),))": [
+                    "CuteDSLMxfp8GemmRunner",
+                    [[128, 128], [1, 1], False, False, 1],
+                ],
+                "('mxfp8_gemm', 'CuteDSLMxfp8WarpSplitKRunner', ((1, 5120),))": [
+                    "CuteDSLMxfp8WarpSplitKRunner",
+                    [16, 8, 256, 5, 1],
+                ],
+            }
+        )
+    )
+    buckets = (1, 16, 128, 256)
+    autotune_modes: list[bool] = []
+    indexer_calls: list[int] = []
+    tuner = Mock(_dirty=False)
+    tuner.load_configs.return_value = True
+    world = SimpleNamespace(rank_in_group=0, world_size=1, cpu_group=None)
+
+    @contextmanager
+    def record_autotune(*, tune_mode=True, **kwargs):
+        assert torch.is_inference_mode_enabled()
+        autotune_modes.append(tune_mode)
+        yield
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.autotuner",
+        SimpleNamespace(
+            AutoTuner=SimpleNamespace(get=lambda: tuner),
+            set_autotune_process_group=Mock(),
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_world_group", lambda: world
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_pp_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
+    monkeypatch.setattr(fi_utils, "has_flashinfer_autotune_v2", lambda: False)
+    monkeypatch.setattr(fi_utils, "autotune", record_autotune)
+    monkeypatch.setattr(
+        fi_utils, "flashinfer_get_hybrid_num_tokens_buckets", lambda _: buckets
+    )
+    monkeypatch.setattr(
+        warmup, "resolve_rank_flashinfer_autotune_file", lambda _: cache_path
+    )
+    monkeypatch.setattr(warmup, "_flashinfer_autotune_skip_ops", lambda _: None)
+    monkeypatch.setattr(warmup, "replayssm_autotune_warmup", lambda _: None)
+    monkeypatch.setattr(warmup, "_autotune_kimi_k3_kda_qkvg", lambda _: None)
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v41.attention.autotune_indexer_wq_b",
+        lambda _model, num_tokens: indexer_calls.append(num_tokens),
+    )
+
+    flashinfer_autotune(runner)
+
+    tuner.load_configs.assert_called_once_with(str(cache_path))
+    tuner.save_configs.assert_not_called()
+    if enable_jit_warmup:
+        assert autotune_modes == [True, False]
+        assert [
+            c.kwargs["num_tokens"] for c in runner._dummy_run.call_args_list
+        ] == list(buckets)
+        assert indexer_calls == list(buckets)
+    else:
+        assert autotune_modes == [True]
+        runner._dummy_run.assert_not_called()
+        assert indexer_calls == []
+
+
+def test_flashinfer_autotune_cache_hit_skips_replay_for_non_cutedsl_cache(
+    monkeypatch, tmp_path
+):
+    """Non-CuTeDSL autotune caches must keep skipping dummy-run replay."""
+    runner = _make_runner([], max_tokens=256)
+    runner.vllm_config.kernel_config = SimpleNamespace(enable_jit_warmup=True)
+    cache_path = tmp_path / "autotune_configs_dp0_rank0.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "_metadata": {},
+                "('trtllm::fused_moe::gemm1', 'MoERunner', ((128, 6144),))": [
+                    "MoERunner",
+                    196,
+                ],
+            }
+        )
+    )
+    tuner = Mock(_dirty=False)
+    tuner.load_configs.return_value = True
+    world = SimpleNamespace(rank_in_group=0, world_size=1, cpu_group=None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.autotuner",
+        SimpleNamespace(
+            AutoTuner=SimpleNamespace(get=lambda: tuner),
+            set_autotune_process_group=Mock(),
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_world_group", lambda: world
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_pp_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
+    monkeypatch.setattr(fi_utils, "has_flashinfer_autotune_v2", lambda: False)
+    monkeypatch.setattr(fi_utils, "autotune", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(
+        warmup, "resolve_rank_flashinfer_autotune_file", lambda _: cache_path
+    )
+    monkeypatch.setattr(warmup, "_flashinfer_autotune_skip_ops", lambda _: None)
+    monkeypatch.setattr(warmup, "replayssm_autotune_warmup", lambda _: None)
+    monkeypatch.setattr(warmup, "_autotune_kimi_k3_kda_qkvg", lambda _: None)
+
+    flashinfer_autotune(runner)
+
+    tuner.load_configs.assert_called_once_with(str(cache_path))
+    runner._dummy_run.assert_not_called()
