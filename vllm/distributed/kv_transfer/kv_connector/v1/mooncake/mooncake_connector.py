@@ -2053,8 +2053,10 @@ class MooncakeConnectorWorker:
             for task in done:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
-                # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
+                # Is this still the send metadata registered for the
+                # transfer? A same-id replacement must not be sent with the
+                # stale metadata's block addresses.
+                if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     # Mark it sending to avoid expiration.
                     send_meta.sending += 1
                     if not send_meta.need_send:
@@ -2063,7 +2065,9 @@ class MooncakeConnectorWorker:
                         )
                     ready_reqs.append((d_req_id, send_meta))
                 else:
-                    # Otherwise (expired, very unlikely), just forget it.
+                    # Otherwise (expired, very unlikely), just forget it. The
+                    # request is omitted from both ok_reqs and err_reqs so the
+                    # decode side settles it through its own expiry channel.
                     logger.warning(
                         "Request %s expired before sending on P side.", d_req_id
                     )
@@ -2116,10 +2120,12 @@ class MooncakeConnectorWorker:
                     continue
 
                 send_meta.sent += 1
-                if (
-                    send_meta.sent == send_meta.need_send
-                    and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
+                if send_meta.sent == send_meta.need_send and (
+                    self.reqs_need_send.get(send_meta.transfer_id) is send_meta
                 ):
+                    # Identity, not just id: a replaced entry belongs to a
+                    # newer transfer and must stay registered.
+                    del self.reqs_need_send[send_meta.transfer_id]
                     self.finished_sending_reqs.add(send_meta.p_req_id)
 
             response = MooncakeXferResponse(

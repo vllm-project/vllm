@@ -167,6 +167,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self.waiting_jobs: set[int] = set()
         # When set, loads submitted from now on complete as failed.
         self.fail_loads = False
+        # When set, submissions report that no I/O was started (returns False),
+        # as a real worker does when its transfer engine is unavailable.
+        self.reject_stores = False
+        self.reject_loads = False
         self._failing_jobs: set[int] = set()
         self.completed_jobs: list[int] = []
         self.flushed_jobs: set[int] = set()
@@ -179,6 +183,8 @@ class MockOffloadingWorker(OffloadingWorker):
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> bool:
+        if self.reject_stores:
+            return False
         gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
         self.transfer_specs[job_id] = (gpu_spec, dst_spec)
         self.waiting_jobs.add(job_id)
@@ -191,6 +197,8 @@ class MockOffloadingWorker(OffloadingWorker):
         device_ptrs: DevicePointers,
         expedited: bool = False,
     ) -> bool:
+        if self.reject_loads:
+            return False
         gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
         self.transfer_specs[job_id] = (src_spec, gpu_spec)
         self.waiting_jobs.add(job_id)

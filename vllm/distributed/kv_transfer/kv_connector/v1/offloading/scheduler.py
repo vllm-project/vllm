@@ -350,6 +350,10 @@ class OffloadingConnectorScheduler:
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if group.host_resident in offload_pool_kinds
         )
+        self._hbm_on_failure = getattr(spec, "hbm_on_failure", False)
+        # Latched when a store/load job completes with failure while
+        # hbm_on_failure: new stores and external lookups stop until restart.
+        self._degraded = False
         self.manager: OffloadingManager = spec.get_manager()
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
@@ -1079,14 +1083,15 @@ class OffloadingConnectorScheduler:
 
         num_hit_tokens: int | None
         if (
-            request.skip_reading_external_kv
+            self._degraded
+            or request.skip_reading_external_kv
             or req_status.load_failed
             or not self._offloading_enabled
             or not self.access_mode.can_read
         ):
-            # A manager that cannot read is never asked for hits, so it serves
-            # no external hits; nor does an engine still waiting for its workers
-            # (async_init).
+            # A manager that cannot read is never queried, so it serves no
+            # external hits; nor does an engine still waiting for its workers
+            # (async_init), nor a connector already degraded to HBM-only.
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
@@ -1670,10 +1675,23 @@ class OffloadingConnectorScheduler:
             # stored indices have not moved. A manager that cannot write is
             # offered no chunks, so it issues no store, and no GPU block is
             # fenced for a transfer that would never happen.
-            for handler in self._store_handlers.values():
-                sink = _StoreJobSink(self, handler.trigger)
-                handler.build_store_jobs(scheduler_output, self._req_status, sink)
-                store_jobs |= sink.jobs
+            if self._degraded:
+                # Degraded: KV stays in HBM. Count the distinct requests that
+                # skipped their store plan so the drain is observable.
+                candidates = set(scheduler_output.num_scheduled_tokens)
+                candidates.update(scheduler_output.finished_req_ids or ())
+                num_skipped = sum(
+                    1 for req_id in candidates if req_id in self._req_status
+                )
+                if num_skipped:
+                    self._connector_stats.increase_counter(
+                        _ConnectorMetricName.SKIPPED_STORES, num_skipped
+                    )
+            else:
+                for handler in self._store_handlers.values():
+                    sink = _StoreJobSink(self, handler.trigger)
+                    handler.build_store_jobs(scheduler_output, self._req_status, sink)
+                    store_jobs |= sink.jobs
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
@@ -1808,6 +1826,21 @@ class OffloadingConnectorScheduler:
                 continue
             job_status = self._job_statuses[job_id]
             if job_id in meta.failed_jobs:
+                if not job_status.failed and self._hbm_on_failure:
+                    self._connector_stats.increase_counter(
+                        _ConnectorMetricName.DEGRADED_TRANSFERS
+                    )
+                    if not self._degraded:
+                        # Latch HBM-only mode: KV blocks stay in (and are
+                        # recomputed into) HBM; no fatal error is raised.
+                        self._degraded = True
+                        logger.warning(
+                            "KV offload connector degraded to HBM-only after "
+                            "failed job=%d direction=%s; new requests will "
+                            "skip the offloaded store",
+                            job_id,
+                            "store" if job_status.is_store else "load",
+                        )
                 job_status.failed = True
             job_status.pending_count -= count
             if job_status.pending_count > 0:

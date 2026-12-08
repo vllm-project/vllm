@@ -230,6 +230,15 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+        # Sync loads run on the critical path of the step, so they cannot be
+        # served after the connector degrades: HBM fallback forces them off.
+        sync_budget = int(spec.extra_config.get("sync_load_budget_bytes", 0))
+        if getattr(spec, "hbm_on_failure", False) and sync_budget:
+            logger.warning(
+                "KV offload HBM fallback disables sync load (requested=%d)",
+                sync_budget,
+            )
+            sync_budget = 0
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -241,9 +250,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             # Per-step KV bytes (per worker) loaded within the step (0 disables).
-            sync_load_budget_bytes=int(
-                spec.extra_config.get("sync_load_budget_bytes", 0)
-            ),
+            sync_load_budget_bytes=sync_budget,
             kv_bytes_per_token=sum(
                 kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
                 // g.tokens_per_block
