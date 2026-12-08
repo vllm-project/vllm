@@ -42,8 +42,7 @@ class AttentionSelectorConfig(NamedTuple):
     use_dcp: bool = False
     use_rswa: bool = False
     use_hisparse: bool = False
-    # Kernel block size this layer must use because other layers of the model
-    # only support it (all layers share one kernel block size). None = any.
+    # Kernel block size the backend must support exactly (None = any).
     required_kernel_block_size: int | None = None
 
     def __repr__(self):
@@ -126,11 +125,7 @@ def get_attn_backend(
     has_sliding_window: bool = False,
     required_kernel_block_size: int | None = None,
 ) -> type[AttentionBackend]:
-    """Selects which attention backend to use and lazily imports it.
-
-    required_kernel_block_size: set when other layers of the model only support
-    one kernel block size, so this layer's backend must support exactly it.
-    """
+    """Selects which attention backend to use and lazily imports it."""
     if kv_cache_dtype is not None:
         assert is_known_kv_cache_dtype(kv_cache_dtype), (
             f"Invalid kv_cache_dtype: {kv_cache_dtype}. "

@@ -133,13 +133,8 @@ class AttentionBackend(ABC):
 
     @classmethod
     def supports_kernel_block_size(cls, kernel_block_size: int) -> bool:
-        """Whether a kernel block of exactly this size is supported.
-
-        Unlike supports_block_size, which also accepts a KV-manager block that
-        splits into supported kernel blocks, this is for a layer whose kernel
-        block size is fixed by other layers of the model (all layers share
-        one kernel block size, see select_common_block_size).
-        """
+        """Whether a kernel block of exactly this size is supported (unlike
+        supports_block_size, a block that splits into smaller ones is not)."""
         supported_kernel_block_sizes = cls.get_supported_kernel_block_sizes()
         if not supported_kernel_block_sizes:
             return True
