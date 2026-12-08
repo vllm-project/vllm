@@ -557,6 +557,66 @@ def test_reshape_and_cache_nvfp4_physical_hnd_shape(
         assert rel_l2 < 0.15, f"{name} relative L2 {rel_l2:.4f} exceeds 0.15"
 
 
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@pytest.mark.parametrize("kv_cache_layout", ["NHD", "HND"])
+@torch.inference_mode()
+def test_reshape_and_cache_nvfp4_rejects_head_count_mismatch(
+    kv_cache_factory_flashinfer,
+    kv_cache_layout: str,
+    device: str,
+) -> None:
+    """The NVFP4 cache-write kernel refuses a cache whose dims 1 and 2 both
+    differ from the key's num_heads. Here the cache has 8 heads and 16 slots
+    per block, and the key has 4 heads."""
+    if not current_platform.has_device_capability(
+        100, device_id=torch.device(device).index
+    ):
+        pytest.skip("NVFP4 requires compute capability >= 10.0 (Blackwell).")
+
+    num_tokens = 16
+    cache_heads = 8
+    key_heads = 4
+    head_size = 64
+    block_size = 16
+    num_blocks = 8
+    dtype = torch.bfloat16
+
+    set_random_seed(0)
+    torch.set_default_device(device)
+    torch.accelerator.set_device_index(device)
+
+    key_caches, value_caches = kv_cache_factory_flashinfer(
+        num_blocks,
+        block_size,
+        1,
+        cache_heads,
+        head_size,
+        "nvfp4",
+        dtype,
+        device=device,
+        cache_layout=kv_cache_layout,
+    )
+    key_cache, value_cache = key_caches[0], value_caches[0]
+
+    slot_mapping = torch.arange(num_tokens, dtype=torch.long, device=device)
+    key = torch.randn(num_tokens, key_heads, head_size, dtype=dtype, device=device)
+    value = torch.randn_like(key)
+    k_scale = (key.abs().amax() / 448.0).to(torch.float32)
+    v_scale = (value.abs().amax() / 448.0).to(torch.float32)
+
+    with pytest.raises(RuntimeError, match="does not match key num_heads"):
+        ops.reshape_and_cache_flash(
+            key,
+            value,
+            key_cache,
+            value_cache,
+            slot_mapping,
+            "nvfp4",
+            k_scale,
+            v_scale,
+        )
+
+
 @torch.inference_mode()
 def test_nvfp4_4over6_selects_lower_error_scale(
     kv_cache_factory_flashinfer,

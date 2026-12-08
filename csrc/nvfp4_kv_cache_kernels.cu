@@ -335,9 +335,10 @@ void reshape_and_cache_nvfp4_dispatch(
   //     No serving path passes this shape. FlashInfer allocates its HND
   //     cache this way but passes the logical view.
   // num_heads from `key` tells which dim holds the heads.
-  // This shape detection prevents the cache corruption reported in #49012.
-  // The first check below rejects a cache whose dims 1 and 2 both differ
-  // from num_heads.
+  // With num_heads != block_size, this shape detection prevents the cache
+  // corruption reported in #49012.
+  // The STD_TORCH_CHECK below rejects a cache whose dims 1 and 2 both
+  // differ from num_heads.
   // Known limitation: with num_heads == block_size, physical HND and NHD
   // caches have equal shapes and strides. The kernel cannot tell them apart
   // and reads both as NHD. Such callers must pass the logical view.
