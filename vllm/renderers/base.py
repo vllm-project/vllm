@@ -425,7 +425,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 logger.debug("Warming up chat template processing...")
                 start_time = time.perf_counter()
 
-                messages: list["ChatCompletionMessageParam"] = [
+                messages: list[ChatCompletionMessageParam] = [
                     {"role": "user", "content": "warmup"}
                 ]
                 # Assistant prefills require a final assistant message.
@@ -628,7 +628,11 @@ class BaseRenderer(ABC, Generic[_T]):
             else {}
         )
         if config is not None:
-            defaults.update(config.default_chat_template_kwargs or {})
+            defaults = merge_kwargs(
+                defaults,
+                config.default_chat_template_kwargs,
+                keep_unset_without_default=True,
+            )
             chat_params = replace(
                 chat_params,
                 chat_template=chat_params.chat_template or config.chat_template,

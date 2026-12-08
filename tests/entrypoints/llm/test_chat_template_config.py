@@ -46,7 +46,15 @@ def _call_chat(llm, messages, params: SamplingParams | None = None, **kwargs):
 
 def test_legacy_template_with_chat_template_config(vllm_runner, tmp_path):
     template_path = tmp_path / "template.jinja"
-    config = replace(_make_template_config(template_path), chat_template=None)
+    config = replace(
+        _make_template_config(template_path),
+        chat_template=None,
+        default_chat_template_kwargs={
+            "suffix": "default",
+            "add_generation_prompt": None,
+            "continue_final_message": "auto",
+        },
+    )
     with (
         pytest.warns(DeprecationWarning, match=r"LLM\(chat_template="),
         vllm_runner(
@@ -58,9 +66,9 @@ def test_legacy_template_with_chat_template_config(vllm_runner, tmp_path):
     ):
         llm = runner.llm
         messages = [{"role": "user", "content": "Hi"}]
-        output = _call_chat(llm, messages, continue_final_message=False)
+        output = _call_chat(llm, messages)
         assert output.prompt_token_ids == llm.get_tokenizer().encode(
-            "Hi default", add_special_tokens=False
+            "Hi default assistant", add_special_tokens=False
         )
 
 

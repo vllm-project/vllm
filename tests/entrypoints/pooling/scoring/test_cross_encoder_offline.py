@@ -3,15 +3,12 @@
 
 import json
 import weakref
-from pathlib import Path
 
 import pytest
 import torch
 
 from tests.models.utils import softmax
 from vllm import LLM, PoolingParams
-from vllm.renderers.chat_utils import ChatTemplateConfig
-from vllm.transformers_utils.repo_utils import hf_api
 
 MODEL_NAME = "vllm/Qwen3-Reranker-0.6B-seq-cls"
 PROMPT = "The chef prepared a delicious meal."
