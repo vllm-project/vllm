@@ -163,7 +163,12 @@ OPT_H20 = 4096
 OPT_H_LATE = 8192
 OPT_SGU_REGS = 16384
 OPT_FIN_ONE = 65536
-# 131072 .. 33554432 (bits 17 .. 25): megakernel/m2a.md's (another branch)
+# 131072 .. 33554432 (bits 17 .. 25): megakernel/m2a.md's (another branch);
+# of them here:
+# 524288 a shared-down task the up stage does not wait on is not drained
+#        before its barrier (its words are sentinel words of FINAL: the
+#        payload is the flag); sentinel builds with OPT_SENT_FINAL only
+OPT_SD_NODRAIN = 524288
 OPT_AR_TOK = 67108864
 AR_TOK_MODE = 4
 K2_OPT = (
@@ -184,6 +189,8 @@ K2_OPT = (
 K2_OPT_NEW = (
     OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
 )
+# bits the switch may add that are not in K2_OPT (off at -1)
+K2_OPT_MORE = OPT_SD_NODRAIN
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
 
 _STREAM = fx.Stream(None)
@@ -232,6 +239,8 @@ class K2Build:
     dsa_fold: bool = False
     # rows a request of the DSA stage's block-table fold (``DsaAttnBuild.qlen``)
     dsa_qlen: int = 0
+    # the DSA stage's index loads (``DsaAttnBuild.ibatch``; ``dsa`` 2)
+    dsa_ib: int = 0
     dsa_tile: int = 128
     uv_bf16: bool = False  # M1b's W_UV bf16 (``MlaPostBuild.uv``)
     part_fp32: bool = False  # the splits' o f32 (``MlaPostBuild.part_fp32``)
@@ -462,6 +471,7 @@ def dsa_build(key: K2Build) -> dsa.DsaAttnBuild:
         part_fp32=key.part_fp32,
         qlen=key.dsa_qlen,
         groups=key.dsa_groups,
+        ibatch=key.dsa_ib,
     )
 
 
@@ -557,6 +567,7 @@ def build(key: K2Build):
     if key.dsa == 2:
         dsa.check(dsa_build(key))
     assert key.dsa or not (key.dsa_p or key.dsa_fold or key.dsa_qlen or key.part_fp32)
+    assert key.dsa == 2 or not key.dsa_ib
     assert key.dsa or key.dsa_groups == 1
     # the front only past the sentinel rows: no sentinel / RLOGP words to re-arm
     assert key.experts or (key.reduce and not (k2_sent(key) or k2_rlogp(key)))
@@ -699,6 +710,7 @@ def build(key: K2Build):
         name += f"_d{key.dsa}" if key.dsa else ""
         name += "f" if key.dsa_fold else ""
         name += f"q{key.dsa_qlen}" if key.dsa_qlen else ""
+        name += f"i{key.dsa_ib}" if key.dsa_ib else ""
         name += f"g{key.dsa_groups}" if key.dsa_groups > 1 else ""
         name += m1b.suffix(m1b_post(key))
     if not key.experts:
@@ -891,6 +903,12 @@ def build(key: K2Build):
         c["sgu_regs"] = bool(key.opt & OPT_SGU_REGS)
         c["fin_one"] = bool(key.opt & OPT_FIN_ONE) and s <= SENT_ROWS
         c["front_only"] = not key.experts
+        # (OPT_SD_NODRAIN) where the shared down's FINAL words are sentinels
+        c["sd_nodrain"] = (
+            bool(key.opt & OPT_SD_NODRAIN)
+            and k2_sent(key)
+            and bool(key.opt & OPT_SENT_FINAL)
+        )
         rlogp = k2_rlogp(key)
         c["rlog_parts"] = rlogp
         if const_expr(rlogp):

@@ -94,6 +94,8 @@ def dsa_key(runner: MonoRunner, width: int):
         standalone=not stage,
         part_fp32=envs.VLLM_KIMI_SD_DSA_PART_FP32,
         qlen=q if fold and width > q else 0,
+        # the K2 stage's index loads; its own launch keeps the served order
+        ibatch=envs.VLLM_KIMI_SD_DSA_IBATCH if stage else 0,
     )
 
 

@@ -1387,13 +1387,20 @@ def stage_sdown(c, j, ops):
     if const_expr(not c.get("front_only", False)):
         lo = c["rank"] * UP_TASKS
         mine = (j >= lo) & (j < lo + UP_TASKS)
-        publish(
-            c["put"],
-            c["shrdy"],
-            fx.max(fx.min(j - lo, UP_TASKS - 1), 0),
-            fx.Int32(1),
-            (c["tid"] == 0) & mine,
-        )
+        if const_expr(c.get("sd_nodrain", False)):
+            # (layer.OPT_SD_NODRAIN) only a task the up stage waits on has a
+            # flag to put behind its stores (SHP); the others' words are
+            # sentinel words (the payload is the flag): no drain
+            if mine:
+                publish(c["put"], c["shrdy"], j - lo, fx.Int32(1), c["tid"] == 0)
+        else:
+            publish(
+                c["put"],
+                c["shrdy"],
+                fx.max(fx.min(j - lo, UP_TASKS - 1), 0),
+                fx.Int32(1),
+                (c["tid"] == 0) & mine,
+            )
     gpu.barrier()
 
 

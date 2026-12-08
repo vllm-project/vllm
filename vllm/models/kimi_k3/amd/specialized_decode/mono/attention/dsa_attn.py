@@ -132,6 +132,11 @@ class DsaAttnBuild:
     # head groups of `heads` a token (DCP8: the 96 gathered heads as 8 x 12): a
     # work item a (token, group, split), the query and partials group-major
     groups: int = 1
+    # index loads (bit-exact; ``VLLM_KIMI_SD_DSA_IBATCH``): 1 a group's top-k
+    # entries loaded before its block-table entries (two memory round trips a
+    # group, not two a position); 2 no look-ahead loads when a slice is at
+    # most one tile (the next tiles' indices and side data are never read)
+    ibatch: int = 0
 
 
 ABI = KernelAbi(
@@ -398,11 +403,42 @@ def _body(c, key: DsaAttnBuild, v):
             ix = ok.select(row, fx.Int32(-1 if has_invalid else 0))
         return (p < r_len).select(ix, fx.Int32(-1))
 
+    # ``key.ibatch``: 1 the index loads of a group issued before its
+    # block-table loads; 2 no look-ahead loads when a slice is at most one
+    # tile (nt <= 1)
+    ib = key.ibatch
+    look = not (ib & 2 and key.chunk <= _TILE)
+
+    def ld_idxs(ps):
+        raw = [fx.Int32(src[r_beg + p]) for p in ps]
+        if const_expr(key.fold):
+            blks = [fx.Int32((fx.Int64(ix) * mag) >> bs_sh) for ix in raw]
+            oks = [(ix >= 0) & (blk < nblk) for ix, blk in zip(raw, blks)]
+            ents = [
+                fx.Int32(bt_t[bt_row + ok.select(blk, fx.Int32(0))])
+                for ok, blk in zip(oks, blks)
+            ]
+            raw = [
+                ok.select(e * bsr + (ix - blk * bs), fx.Int32(-1 if has_invalid else 0))
+                for ok, e, ix, blk in zip(oks, ents, raw, blks)
+            ]
+        return [(p < r_len).select(ix, fx.Int32(-1)) for p, ix in zip(ps, raw)]
+
+    def q_pos(tb):
+        return [w * 32 + t + tb + 16 * s for s in range(2)]
+
+    def d_pos(tb):
+        return [lane + 64 * hh + tb for hh in range(2)]
+
     def ld_q_idx(tb):
-        return [ld_idx(w * 32 + t + tb + 16 * s) for s in range(2)]
+        if const_expr(not (ib & 1)):
+            return [ld_idx(w * 32 + t + tb + 16 * s) for s in range(2)]
+        return ld_idxs(q_pos(tb))
 
     def ld_d_idx(tb):
-        return [ld_idx(lane + 64 * hh + tb) for hh in range(2)]
+        if const_expr(not (ib & 1)):
+            return [ld_idx(lane + 64 * hh + tb) for hh in range(2)]
+        return ld_idxs(d_pos(tb))
 
     def ld_side(ixs):
         """Per-subtile pow2 scale (1 i32) and rope (2 x 4 i32) for the QK rows."""
@@ -437,12 +473,22 @@ def _body(c, key: DsaAttnBuild, v):
 
     # Prologue: tile 0 latent via DMA, tile 0 side data, indices of tile 1.
     t1 = (nt > 1).select(fx.Int32(_TILE), fx.Int32(0))
-    ixq0 = ld_q_idx(fx.Int32(0))
-    ixd0 = ld_d_idx(fx.Int32(0))
+    if const_expr(ib & 1):
+        ix0 = ld_idxs(q_pos(fx.Int32(0)) + d_pos(fx.Int32(0)))
+        ixq0, ixd0 = ix0[:2], ix0[2:]
+    else:
+        ixq0 = ld_q_idx(fx.Int32(0))
+        ixd0 = ld_d_idx(fx.Int32(0))
     dma(ixd0)
     side0 = ld_side(ixq0)
-    ixq1 = ld_q_idx(t1)
-    ixd1 = ld_d_idx(t1)
+    if const_expr(not look):
+        ixq1, ixd1 = ixq0, ixd0
+    elif const_expr(ib & 1):
+        ix1 = ld_idxs(q_pos(t1) + d_pos(t1))
+        ixq1, ixd1 = ix1[:2], ix1[2:]
+    else:
+        ixq1 = ld_q_idx(t1)
+        ixd1 = ld_d_idx(t1)
 
     neg_inf = fx.Float32(-1.0e30)
     init = [_raw(neg_inf.ir_value()), _raw(fx.Float32(0.0).ir_value())]
@@ -466,7 +512,10 @@ def _body(c, key: DsaAttnBuild, v):
         rocdl.s_waitcnt(vmcnt=0)
         _bar(bars, "tile")
         t2 = nxt(tb, 2)
-        ixq_nn = ld_q_idx(t2)
+        if const_expr(look):
+            ixq_nn = ld_q_idx(t2)
+        else:
+            ixq_nn = ixq_n
 
         # ---- QK (A = K rows from LDS, B = Q^T) -> S^T:
         # lane (h = t, g) holds tokens 16s + 4g + r.
@@ -570,8 +619,12 @@ def _body(c, key: DsaAttnBuild, v):
         rocdl.s_waitcnt(lgkmcnt=0)
         _guarded(not_last, lambda _ixd=ixd_n: dma(_ixd))
         _pv_mfma(4, va1, pp, o)
-        side_n = ld_side(ixq_n)
-        ixd_nn = ld_d_idx(t2)
+        if const_expr(look):
+            side_n = ld_side(ixq_n)
+            ixd_nn = ld_d_idx(t2)
+        else:
+            side_n = side
+            ixd_nn = ixd_n
 
         fin = yield [m_new, l_new] + o + ixq_nn + ixd_nn + side_n + ixq_n
     assert bars == {k: n for k, n in BARRIERS.items() if n and k != "end"}, bars
@@ -665,6 +718,7 @@ def build(key: DsaAttnBuild):
     name += f"_q{key.qlen}" if key.qlen else ""
     name += f"_g{key.groups}" if key.groups > 1 else ""
     name += "" if key.standalone else "_stage"
+    name += f"_ib{key.ibatch}" if key.ibatch else ""
 
     @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def dsa_attn(

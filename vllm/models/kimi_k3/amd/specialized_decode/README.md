@@ -142,7 +142,13 @@ Kernel build options, the build without them one value away:
 `layer.K2_OPT`, 0 none, else the bits given), `VLLM_KIMI_SD_DSA_PROLOGUE_OPT`
 (D1a's `DsaPreBuild.opt`: -1 `dsa_pre.DSA_PRE_OPT`, 0 none) and
 `VLLM_KIMI_SD_COMPILED_LAUNCH` (0: the attention launchers as JIT function
-calls).
+calls). Off by default, bit-exact: `VLLM_KIMI_SD_K1_AR=1` (K1's AttnRes with a
+token's row on one XCD's CTAs up to 8 rows, its slice loads issued first, and
+in_proj's last chunks issued inside row group 0's pass),
+`VLLM_KIMI_SD_DSA_IBATCH=3` (the K2 DSA stage's index loads a group at a time,
+none for look-ahead tiles a one-tile slice never reads) and bit 524288 of
+`VLLM_KIMI_SD_K2_OPT_BITS` (`layer.OPT_SD_NODRAIN`: no drain behind a
+shared-down task the up stage does not wait on).
 
 ## Drafters
 

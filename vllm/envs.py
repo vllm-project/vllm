@@ -262,6 +262,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_SD_DSA_PROLOGUE_INDEXER: bool = True
     VLLM_KIMI_SD_DSA_PROLOGUE_OPT: int = -1
     VLLM_KIMI_SD_K2_OPT_BITS: int = -1
+    VLLM_KIMI_SD_K1_AR: bool = False
+    VLLM_KIMI_SD_DSA_IBATCH: int = 0
     VLLM_KIMI_SD_COMPILED_LAUNCH: bool = True
     VLLM_KIMI_SD_DSA_FRONT: bool = False
     VLLM_K3_DSA_FUSED_NORM_GATE: bool = True
@@ -2008,9 +2010,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # K2's K2Build.opt bits past 512 (layer.K2_OPT_NEW: 1024 LDS padding,
     # 2048 down batch of two, 4096 / 8192 / 16384 / 65536 the 9 .. 16-row
     # options); -1: all of layer.K2_OPT, 0: none, else only the bits given.
+    # A given value may also carry 524288 (layer.OPT_SD_NODRAIN, not in -1).
     "VLLM_KIMI_SD_K2_OPT_BITS": lambda: int(
         os.getenv("VLLM_KIMI_SD_K2_OPT_BITS", "-1"), 0
     ),
+    # K1's AttnRes build options (bit-exact): the token roles up to 8 rows, the
+    # slice loads issued first, in_proj's last chunks issued inside row group
+    # 0's pass (runtime.layers.k1_ar). 0: the build without them.
+    "VLLM_KIMI_SD_K1_AR": lambda: bool(int(os.getenv("VLLM_KIMI_SD_K1_AR", "0"))),
+    # The K2 DSA stage's index loads (DsaAttnBuild.ibatch, bit-exact): 1 a
+    # group's top-k entries before its block-table entries, 2 no look-ahead
+    # loads when a slice is one tile; 3 both. 0: the served order.
+    "VLLM_KIMI_SD_DSA_IBATCH": lambda: int(os.getenv("VLLM_KIMI_SD_DSA_IBATCH", "0")),
     # The specialized decode's attention launchers (D1a, dsa_attn, dsa_front,
     # M1a / M1b / M1c, the wide KDA launch) through their compiled form;
     # 0: the JIT function call.

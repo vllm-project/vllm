@@ -47,11 +47,22 @@ def k2_opt() -> int:
     bits = envs.VLLM_KIMI_SD_K2_OPT_BITS
     if bits < 0:
         return k2.K2_OPT
-    if bits & ~k2.K2_OPT_NEW:
-        raise ValueError(
-            f"VLLM_KIMI_SD_K2_OPT_BITS={bits}: bits outside {k2.K2_OPT_NEW}"
-        )
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    if bits & ~sel:
+        raise ValueError(f"VLLM_KIMI_SD_K2_OPT_BITS={bits}: bits outside {sel}")
     return (k2.K2_OPT & ~k2.K2_OPT_NEW) | bits
+
+
+def k1_ar() -> dict:
+    """K1's AttnRes build options (``VLLM_KIMI_SD_K1_AR``; bit-exact): the
+    token roles up to ``kda.K1_TOK_ROWS`` rows (``ar_tok`` 3), the slice loads
+    issued first (``ar_pre``) and in_proj's last chunks issued inside row group
+    0's pass (``g1_early`` 1). Off: the build without them."""
+    import vllm.envs as envs
+
+    if not envs.VLLM_KIMI_SD_K1_AR:
+        return {}
+    return dict(ar_tok=3, ar_pre=True, g1_early=1)
 
 
 def _k2_key(
@@ -100,6 +111,7 @@ def _k2_key(
             dsa_p=dsa.splits,
             dsa_fold=dsa.fold,
             dsa_qlen=dsa.qlen,
+            dsa_ib=0 if dsa.standalone else dsa.ibatch,
             uv_bf16=True,
             part_fp32=dsa.part_fp32,
         )
@@ -182,12 +194,19 @@ def _k2(
         front is None,
         uv_bf16,
     )
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
     logger.info_once(
         "Kimi-K3 specialized decode: K2 opt %d (VLLM_KIMI_SD_K2_OPT_BITS: %d of %d)",
         key.opt,
-        key.opt & k2.K2_OPT_NEW,
-        k2.K2_OPT_NEW,
+        key.opt & sel,
+        sel,
     )
+    if key.dsa_ib:
+        logger.info_once(
+            "Kimi-K3 specialized decode: DSA stage index loads ibatch %d "
+            "(VLLM_KIMI_SD_DSA_IBATCH)",
+            key.dsa_ib,
+        )
     # amd_kernels K2 (VLLM_KIMI_AKR_K2=1) takes the launches without an MLA / DSA M1b
     tl = getattr(runner, "k2_tl", None)
     if getattr(runner, "akr_k2", None) is None or tl is not None:
@@ -303,6 +322,7 @@ class WholeLayer(_Layer):
             write_idx=layer.block_write_idx if layer.is_block_write_layer else -1,
             stream_states=lever_on(KDAK1),
             ring=attn.use_kda_replayssm and qlen > 1,
+            **k1_ar(),
         )
 
     def builds(self) -> list:
@@ -351,6 +371,15 @@ class WholeLayer(_Layer):
                 rstate,
             )
         if core is None:
+            if key.ar_tok or key.ar_pre or key.g1_early:
+                logger.info_once(
+                    "Kimi-K3 specialized decode: K1 AttnRes ar_tok %d (<= %d rows) "
+                    "ar_pre %d g1_early %d (VLLM_KIMI_SD_K1_AR)",
+                    key.ar_tok,
+                    kda.K1_TOK_ROWS,
+                    key.ar_pre,
+                    key.g1_early,
+                )
             core = prefix_sum.new_empty(s, kda.PROJ)
             kda.kda_pre(
                 key,
