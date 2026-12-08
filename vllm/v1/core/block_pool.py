@@ -862,10 +862,10 @@ class BlockPool:
         # first); the while loop never runs when nothing is prioritized.
         num_from_free = min(num_blocks, self.free_block_queue.num_free_blocks)
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_from_free)
-        # A block can reach the LRU list with an entry still on it: a block
-        # unpinned rather than freed, or any other path that leaves an entry on
-        # a block in the LRU list. It is being reused for new content now, so
-        # the entry goes.
+        # A block can reach the LRU list with an entry still on it: one whose
+        # hold was applied while it sat on the list, or any other path that
+        # leaves an entry on a block in the LRU list. It is being reused for new
+        # content now, so the entry goes.
         if pq.active:
             for block in ret:
                 pq.unprotect(block.block_id)
@@ -915,16 +915,23 @@ class BlockPool:
         """Release references to blocks that stay readable until reused.
 
         The blocks become last-resort eviction candidates regardless of prefix
-        caching: they join the tail of the free queue and count as free.
-        `on_reuse` fires when `get_new_blocks` hands a block out (or the
-        cache is reset), so the caller can stop reading it.
+        caching: they join the tail of the free queue and count as free. A
+        block that still has a live priority hold goes to the priority queue
+        instead, as `free_blocks` routes it, so unpinning does not drop the
+        protection. `on_reuse` fires when `get_new_blocks` hands a block out
+        (or the cache is reset), so the caller can stop reading it.
         """
+        pq = self.priority_eviction_queue
+        queued = pq.active
+        now = time.monotonic() if queued else 0.0
         released: list[KVCacheBlock] = []
-        for block in blocks:
+        for pos, block in enumerate(blocks):
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
+                if queued and pq.try_insert(block, last_freed_time=now + pos * 1e-9):
+                    continue
                 released.append(block)
         self.free_block_queue.append_n(released)
 

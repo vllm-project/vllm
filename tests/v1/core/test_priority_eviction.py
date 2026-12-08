@@ -1223,9 +1223,10 @@ class TestReleaseRouting:
     """A release must re-list only blocks it took out of the priority queue.
 
     A free block can carry an entry while it is still linked on the LRU list
-    (an unpinned block, or any other path that leaves an entry on a block in
-    the LRU list). Appending it to the LRU list again corrupts the list: its
-    count drifts from its links, and allocation hands out the tail sentinel.
+    (a hold applied while the block was free and on the list, or any other path
+    that leaves an entry on a block in the LRU list). Appending it to the LRU
+    list again corrupts the list: its count drifts from its links, and
+    allocation hands out the tail sentinel.
     """
 
     @staticmethod
@@ -1540,6 +1541,31 @@ def _small_pool(enable_caching=True):
         hash_block_size=16,
         enable_kv_cache_events=False,
     )
+
+
+def test_unpinned_held_block_stays_protected_until_reused():
+    """An unpinned block is free but still readable until reused. If it still
+    has a live hold it must wait in the priority queue, behind unheld blocks,
+    and its reader must hear when it is finally handed out."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    held, unheld = pool.get_new_blocks(2)
+    (spare,) = pool.free_block_queue.get_all_free_blocks()
+    pool.apply_priority_directives([held], [_d(start=0, end=16, priority=50)], "s", 16)
+    reused: list[int] = []
+
+    pool.unpin_blocks([held, unheld], lambda block: reused.append(block.block_id))
+
+    assert held in pool.priority_eviction_queue
+    assert pool.get_num_free_blocks() == 3
+    assert {b.block_id for b in pool.get_new_blocks(2)} == {
+        spare.block_id,
+        unheld.block_id,
+    }
+    assert reused == [unheld.block_id]
+    assert pool.get_new_blocks(1) == [held]
+    assert reused == [unheld.block_id, held.block_id]
 
 
 def test_reading_a_claimed_block_keeps_the_claim():
