@@ -20,29 +20,20 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import
     assert_not_capturing,
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (
-    add_ftz_f32,
     cluster_arrive_relaxed_aligned,
     cluster_wait_aligned,
-    ex2_approx_ftz,
-    fma_ftz_f32,
     load_global_nc_s32_or,
     load_shared_f32_address,
     load_shared_f32x2_address,
     load_shared_f32x4_address,
     map_shared_address_to_peer,
-    max_ftz_f32,
     mma_m16n8k16_bf16,
     movmatrix_trans_b16,
-    mul_ftz_f32,
     pack_bf16x2_rn,
-    rcp_approx_ftz,
-    round_bf16,
-    scale_or_neg_inf,
     store_async_cluster_f32x2,
     store_async_cluster_f32x4,
     store_global_u32_address,
     store_shared_f32x4_address,
-    sub_ftz_f32,
 )
 
 SUBPAGE = 16  # MMA N-tile sub-page size
@@ -354,46 +345,48 @@ class ErgoSwaKernel:
                     sb = mma_m16n8k16_bf16(
                         qf[4 * h + 3], kw[8 * h + 6], kw[8 * h + 7], sb, ordered=True
                     )
-                sc = [add_ftz_f32(sa[e], sb[e]) for e in range(4)]
+                sc = [sa[e] + sb[e] for e in range(4)]
                 for e in cutlass.range_constexpr(2):
                     key = pos + 8 * j + e
-                    s0.append(scale_or_neg_inf(sc[e], scale_log2, key, lim0, low0))
-                    s1.append(scale_or_neg_inf(sc[2 + e], scale_log2, key, lim1, low1))
+                    ok0 = (key <= lim0) & (key >= low0)
+                    ok1 = (key <= lim1) & (key >= low1)
+                    s0.append(cutlass.select_(ok0, sc[e] * scale_log2, NEG_INF))
+                    s1.append(cutlass.select_(ok1, sc[2 + e] * scale_log2, NEG_INF))
 
             # Online softmax
             mx0 = Float32(NEG_INF)
             mx1 = Float32(NEG_INF)
             for idx in cutlass.range_constexpr(4):
-                mx0 = max_ftz_f32(mx0, s0[idx])
-                mx1 = max_ftz_f32(mx1, s1[idx])
+                mx0 = cute.arch.fmax(mx0, s0[idx])
+                mx1 = cute.arch.fmax(mx1, s1[idx])
             for offset in cutlass.range_constexpr(2):
-                mx0 = max_ftz_f32(
+                mx0 = cute.arch.fmax(
                     mx0, cute.arch.shuffle_sync_bfly(mx0, offset=1 << offset)
                 )
-                mx1 = max_ftz_f32(
+                mx1 = cute.arch.fmax(
                     mx1, cute.arch.shuffle_sync_bfly(mx1, offset=1 << offset)
                 )
-            mn0 = max_ftz_f32(m0, mx0)
-            mn1 = max_ftz_f32(m1, mx1)
-            a0 = ex2_approx_ftz(sub_ftz_f32(m0, mn0))
-            a1 = ex2_approx_ftz(sub_ftz_f32(m1, mn1))
+            mn0 = cute.arch.fmax(m0, mx0)
+            mn1 = cute.arch.fmax(m1, mx1)
+            a0 = cute.math.exp2(m0 - mn0, fastmath=True)
+            a1 = cute.math.exp2(m1 - mn1, fastmath=True)
             ps0 = Float32(0.0)
             ps1 = Float32(0.0)
             p0, p1 = [], []
             for idx in cutlass.range_constexpr(4):
-                p0.append(ex2_approx_ftz(sub_ftz_f32(s0[idx], mn0)))
-                p1.append(ex2_approx_ftz(sub_ftz_f32(s1[idx], mn1)))
-                ps0 = add_ftz_f32(ps0, p0[-1])
-                ps1 = add_ftz_f32(ps1, p1[-1])
-            l0 = fma_ftz_f32(l0, a0, ps0)
-            l1 = fma_ftz_f32(l1, a1, ps1)
+                p0.append(cute.math.exp2(s0[idx] - mn0, fastmath=True))
+                p1.append(cute.math.exp2(s1[idx] - mn1, fastmath=True))
+                ps0 = ps0 + p0[-1]
+                ps1 = ps1 + p1[-1]
+            l0 = l0 * a0 + ps0
+            l1 = l1 * a1 + ps1
             m0 = mn0
             m1 = mn1
             for j in cutlass.range_constexpr(self.head_dim // 8):
-                o[4 * j] = mul_ftz_f32(a0, o[4 * j])
-                o[4 * j + 1] = mul_ftz_f32(a0, o[4 * j + 1])
-                o[4 * j + 2] = mul_ftz_f32(a1, o[4 * j + 2])
-                o[4 * j + 3] = mul_ftz_f32(a1, o[4 * j + 3])
+                o[4 * j] = a0 * o[4 * j]
+                o[4 * j + 1] = a0 * o[4 * j + 1]
+                o[4 * j + 2] = a1 * o[4 * j + 2]
+                o[4 * j + 3] = a1 * o[4 * j + 3]
 
             # PV MMA
             pa = (
@@ -426,12 +419,8 @@ class ErgoSwaKernel:
         if rank < n_active:
             # Stash warp partial to smem
             for offset in cutlass.range_constexpr(2):
-                l0 = add_ftz_f32(
-                    l0, cute.arch.shuffle_sync_bfly(l0, offset=1 << offset)
-                )
-                l1 = add_ftz_f32(
-                    l1, cute.arch.shuffle_sync_bfly(l1, offset=1 << offset)
-                )
+                l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=1 << offset)
+                l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=1 << offset)
             so_w = s_o + warp * self.rows * self.slot_bytes
             for h in cutlass.range_constexpr(self.head_dim // 64):
                 r0_s = so_w + g * self.slot_bytes + 64 * (t + 4 * h)
@@ -462,18 +451,18 @@ class ErgoSwaKernel:
                 ms = [s_m[w, row] for w in range(WARPS)]
                 m = Float32(NEG_BIG)
                 for w in cutlass.range_constexpr(WARPS):
-                    m = max_ftz_f32(m, ms[w])
+                    m = cute.arch.fmax(m, ms[w])
                 ls = Float32(0.0)
                 chunks = self.head_dim // 32
                 values = [[Float32(0.0)] * 4 for _ in range(chunks)]
                 for w in cutlass.range_constexpr(WARPS):
-                    sc = ex2_approx_ftz(sub_ftz_f32(ms[w], m))
-                    ls = fma_ftz_f32(sc, s_l[w, row], ls)
+                    sc = cute.math.exp2(ms[w] - m, fastmath=True)
+                    ls = sc * s_l[w, row] + ls
                     src = s_o + (w * self.rows + row) * self.slot_bytes + 16 * i8
                     for chunk in cutlass.range_constexpr(chunks):
                         a = load_shared_f32x4_address(src + 128 * chunk)
                         for i in cutlass.range_constexpr(4):
-                            values[chunk][i] = fma_ftz_f32(sc, a[i], values[chunk][i])
+                            values[chunk][i] = sc * a[i] + values[chunk][i]
                 peer = row & (self.cluster - 1)
                 sub_r = row >> 3
                 dst = map_shared_address_to_peer(
@@ -502,7 +491,7 @@ class ErgoSwaKernel:
             recv = s_recv + warp * self.cluster * self.slot_bytes
             m = Float32(NEG_BIG)
             for k in range(n_active):
-                m = max_ftz_f32(
+                m = cute.arch.fmax(
                     m,
                     load_shared_f32_address(
                         recv + k * self.slot_bytes + 4 * self.head_dim
@@ -516,26 +505,24 @@ class ErgoSwaKernel:
             for k in range(n_active):
                 row_ptr = recv + k * self.slot_bytes
                 mk = load_shared_f32_address(row_ptr + 4 * self.head_dim)
-                sc = ex2_approx_ftz(sub_ftz_f32(mk, m))
-                ls = fma_ftz_f32(
-                    sc, load_shared_f32_address(row_ptr + 4 * self.head_dim + 4), ls
-                )
+                sc = cute.math.exp2(mk - m, fastmath=True)
+                ls = sc * load_shared_f32_address(row_ptr + 4 * self.head_dim + 4) + ls
                 lo = load_shared_f32x2_address(row_ptr + 8 * lane)
                 hi = load_shared_f32x2_address(row_ptr + 256 + 8 * lane)
-                ox = fma_ftz_f32(sc, lo[0], ox)
-                oy = fma_ftz_f32(sc, lo[1], oy)
-                hx = fma_ftz_f32(sc, hi[0], hx)
-                hy = fma_ftz_f32(sc, hi[1], hy)
+                ox = sc * lo[0] + ox
+                oy = sc * lo[1] + oy
+                hx = sc * hi[0] + hx
+                hy = sc * hi[1] + hy
             owned = rg * self.rows + warp * self.cluster + rank
             out_token = Int64(b * self.padded + (owned >> 3))
             out_row = (
                 out + (out_token * out_stride + Int64(self.head_dim * (owned & 7))) * 2
             )
-            inv = rcp_approx_ftz(ls)
-            ox = round_bf16(mul_ftz_f32(ox, inv))
-            oy = round_bf16(mul_ftz_f32(inv, oy))
-            hx = round_bf16(mul_ftz_f32(hx, inv))
-            hy = round_bf16(mul_ftz_f32(inv, hy))
+            inv = cute.arch.rcp_approx(ls)
+            ox = ox * inv
+            oy = inv * oy
+            hx = hx * inv
+            hy = inv * hy
             store_global_u32_address(out_row + 4 * Int64(lane), pack_bf16x2_rn(ox, oy))
             store_global_u32_address(
                 out_row + 128 + 4 * Int64(lane), pack_bf16x2_rn(hx, hy)
