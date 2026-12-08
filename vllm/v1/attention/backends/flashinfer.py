@@ -780,7 +780,8 @@ class FlashInferBackend(AttentionBackend):
     @classmethod
     def supports_batch_invariance(cls) -> bool:
         # FlashInfer's batch-invariant attention (`batch_invariant=True` on the
-        # paged wrappers) is causal; supports_combination has its per-layer limits.
+        # wrappers) is causal, non-causal, or causal with mm-prefix ranges, but
+        # not mixed per token; supports_combination has its per-layer limits.
         if not has_flashinfer_batch_invariant_attention():
             return False
         vllm_config = get_current_vllm_config_or_none()
@@ -788,7 +789,6 @@ class FlashInferBackend(AttentionBackend):
             return True
         return (
             vllm_config.parallel_config.decode_context_parallel_size == 1
-            and not vllm_config.attention_config.use_non_causal
             and vllm_config.diffusion_config is None
             and not getattr(
                 vllm_config.model_config.hf_text_config, "attn_logit_softcapping", None
@@ -849,12 +849,11 @@ class FlashInferBackend(AttentionBackend):
             or kv_cache_dtype not in (None, "auto", "bfloat16")
             or head_size not in (64, 128, 256)
             or has_sink
-            or use_mm_prefix
         ):
             return (
                 "FlashInfer's batch-invariant attention serves bf16 models with an "
-                "unquantized KV cache, head_size 64, 128 or 256, no attention "
-                "sinks and no mm_prefix"
+                "unquantized KV cache, head_size 64, 128 or 256 and no attention "
+                "sinks"
             )
         if (
             kv_cache_dtype is not None
@@ -1147,8 +1146,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.enable_cuda_graph = (
             self.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         )
-        # Batch-invariant prefill wrappers by request-slot count.
-        self._batch_invariant_prefill_slots: dict[int, _BatchInvariantPrefillSlots] = {}
+        # Batch-invariant prefill wrappers by request-slot count and mask mode:
+        # a wrapper keeps the mode of its first plan.
+        self._batch_invariant_prefill_slots: dict[
+            tuple[int, bool], _BatchInvariantPrefillSlots
+        ] = {}
         if self.enable_cuda_graph:
             # For full cudagraph capture, one `decode_wrapper` for each batch
             # size and query length is needed for FlashInfer.
@@ -1725,6 +1727,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                             self._get_workspace_buffer(),
                             get_flashinfer_layout_string(self.kv_cache_layout),
                             backend="auto",
+                            batch_invariant=self.batch_invariant,
                         )
                     )
             return self._noncausal_prefill_wrapper
@@ -1790,6 +1793,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 head_dim_qk=self.head_dim,
                 head_dim_vo=self.head_dim,
                 **({"v_sf_swizzled": True} if self.nvfp4_trtllm else {}),
+                # A token outside every range gets the causal wrappers' bits.
+                **({"batch_invariant": True} if self.batch_invariant else {}),
             )
         return self._mm_prefill_wrapper
 
@@ -2263,6 +2268,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         paged_kv_indptr_prefill_cpu,
                         paged_kv_last_page_len_prefill_cpu,
                         kv_lens_prefill_cpu,
+                        bool(attn_metadata.causal),
                     )
                 if slots is not None:
                     prefill_wrapper = slots.wrapper
@@ -2496,13 +2502,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         paged_kv_indptr_cpu: torch.Tensor,
         paged_kv_last_page_len_cpu: torch.Tensor,
         kv_lens_cpu: torch.Tensor,
+        causal: bool,
     ) -> _BatchInvariantPrefillSlots | None:
         """The batch-invariant prefill wrapper for a batch, with the page table
         to plan it with. A wrapper has a fixed number of request slots and a
         row capacity, and is replanned every step without an eager plan's host
-        cost and device readback: one per power-of-two slot count, each with
-        room for max_num_batched_tokens rows, the slots past the batch left
-        empty. None for a batch that fits no such wrapper."""
+        cost and device readback: one per power-of-two slot count and mask
+        mode, each with room for max_num_batched_tokens rows, the slots past
+        the batch left empty. None for a batch that fits no such wrapper."""
         num_prefills = len(paged_kv_last_page_len_cpu)
         if (
             int(qo_indptr_cpu[-1]) > self.max_num_batched_tokens
@@ -2510,7 +2517,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         ):
             return None
         num_slots = 1 << (num_prefills - 1).bit_length()
-        slots = self._batch_invariant_prefill_slots.get(num_slots)
+        slots = self._batch_invariant_prefill_slots.get((num_slots, causal))
         if slots is None:
             # Pinned, so plan()'s non-blocking copies to the GPU stay async.
             host = [
@@ -2537,7 +2544,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             slots = _BatchInvariantPrefillSlots(
                 wrapper, *(buffer.numpy() for buffer in host), *host
             )
-            self._batch_invariant_prefill_slots[num_slots] = slots
+            self._batch_invariant_prefill_slots[num_slots, causal] = slots
         # The slots past the batch have no rows and no pages.
         slots.qo_indptr[: num_prefills + 1] = qo_indptr_cpu.numpy()
         slots.qo_indptr[num_prefills + 1 :] = slots.qo_indptr[num_prefills]
@@ -2973,18 +2980,25 @@ class FlashInferImpl(AttentionImpl):
                 mm_out = output[num_decode_tokens:]
                 if output.dtype == FP8_DTYPE:
                     mm_out = torch.empty_like(prefill_query, dtype=layer.dtype)
-                mm_wrapper.run(
-                    prefill_query.to(layer.dtype) if fp8_query else prefill_query,
-                    mm_kv_cache,
-                    attn_metadata.mm_prefill_ranges,
-                    causal_window_left=self.window_left,
-                    range_window_left=clamp_sw,
-                    q_scale=layer._q_scale_float if fp8_query else 1.0,
-                    k_scale=layer._k_scale_float,
-                    v_scale=layer._v_scale_float,
-                    out=mm_out,
-                    kv_cache_sf=mm_kv_cache_sf,
-                )
+                # The batch-invariant ranges class reads the ranges back to
+                # place its work, once per step: the layers share the result.
+                with (
+                    gpu_sync_allowed()
+                    if envs.VLLM_BATCH_INVARIANT
+                    else contextlib.nullcontext()
+                ):
+                    mm_wrapper.run(
+                        prefill_query.to(layer.dtype) if fp8_query else prefill_query,
+                        mm_kv_cache,
+                        attn_metadata.mm_prefill_ranges,
+                        causal_window_left=self.window_left,
+                        range_window_left=clamp_sw,
+                        q_scale=layer._q_scale_float if fp8_query else 1.0,
+                        k_scale=layer._k_scale_float,
+                        v_scale=layer._v_scale_float,
+                        out=mm_out,
+                        kv_cache_sf=mm_kv_cache_sf,
+                    )
                 if output.dtype == FP8_DTYPE:
                     custom_ops.scaled_fp8_quant(
                         mm_out.view(num_prefill_tokens, -1),

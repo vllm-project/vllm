@@ -40,7 +40,7 @@ PAGE_SIZE = 16
         ({"kv_cache_dtype": "fp8"}, False),
         ({"kv_cache_dtype": "nvfp4"}, False),
         ({"has_sink": True}, False),
-        ({"use_mm_prefix": True}, False),
+        ({"use_mm_prefix": True}, True),
     ],
 )
 def test_batch_invariant_attention_class_limits(overrides, supported):
@@ -118,7 +118,9 @@ def _decode(wrapper, q, kv_cache, kv_lens, first_pages, heads):
     return out
 
 
-def _prefill(wrapper, q, kv_cache, q_lens, kv_lens, first_pages, heads):
+def _prefill(
+    wrapper, q, kv_cache, q_lens, kv_lens, first_pages, heads, causal=True, mask=None
+):
     num_qo_heads, num_kv_heads, head_dim = heads
     indptr, indices, last_page_len = _page_table(kv_lens, first_pages)
     qo_indptr = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(0).int()
@@ -131,7 +133,8 @@ def _prefill(wrapper, q, kv_cache, q_lens, kv_lens, first_pages, heads):
         num_kv_heads=num_kv_heads,
         head_dim_qk=head_dim,
         page_size=PAGE_SIZE,
-        causal=True,
+        custom_mask=mask,
+        causal=causal,
         sm_scale=head_dim**-0.5,
         window_left=-1,
         logits_soft_cap=0.0,
@@ -139,9 +142,88 @@ def _prefill(wrapper, q, kv_cache, q_lens, kv_lens, first_pages, heads):
         kv_data_type=torch.bfloat16,
         o_data_type=torch.bfloat16,
     )
-    assert wrapper._causal is True
+    # A mask replaces the position-derived keys; `causal` is not read with one.
+    assert mask is not None or wrapper._causal is causal
     out = torch.empty_like(q)
     wrapper.run(q, kv_cache, out=out)
+    return out
+
+
+def _fixed_slot_prefill_wrapper(workspace, indices_buf, num_slots, max_rows):
+    """A prefill wrapper as FlashInferMetadataBuilder builds one per slot count
+    and mask mode."""
+    from flashinfer import BatchPrefillWithPagedKVCacheWrapper
+
+    def device_buffer(size):
+        return torch.zeros(size, dtype=torch.int32, device=DEVICE_TYPE)
+
+    return BatchPrefillWithPagedKVCacheWrapper(
+        workspace,
+        "HND",
+        use_cuda_graph=True,
+        qo_indptr_buf=device_buffer(num_slots + 1),
+        paged_kv_indptr_buf=device_buffer(num_slots + 1),
+        paged_kv_indices_buf=indices_buf,
+        paged_kv_last_page_len_buf=device_buffer(num_slots),
+        backend="auto",
+        max_total_num_rows=max_rows,
+        batch_invariant=True,
+    )
+
+
+def _fixed_slot_prefill(
+    fixed,
+    indices_buf,
+    num_slots,
+    q,
+    kv_cache,
+    q_lens,
+    kv_lens,
+    first_pages,
+    heads,
+    causal,
+):
+    """A fixed-slot wrapper as the metadata builder replans it, the slots past
+    the batch left empty, and as FlashInferImpl runs it."""
+    num_qo_heads, num_kv_heads, head_dim = heads
+    indptr, indices, last_page_len = _page_table(kv_lens, first_pages)
+    indices_buf[: indptr[-1]] = indices
+    padding = num_slots - len(kv_lens)
+    qo_indptr = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(0).int()
+    fixed.plan(
+        qo_indptr=torch.cat([qo_indptr, qo_indptr[-1:].expand(padding)]),
+        paged_kv_indptr=torch.cat([indptr, indptr[-1:].expand(padding)]),
+        paged_kv_indices=indices_buf[: indptr[-1]],
+        paged_kv_last_page_len=torch.cat(
+            [last_page_len, torch.zeros(padding, dtype=torch.int32)]
+        ),
+        seq_lens=torch.tensor(kv_lens + [0] * padding, dtype=torch.int32),
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        page_size=PAGE_SIZE,
+        causal=causal,
+        sm_scale=head_dim**-0.5,
+        window_left=-1,
+        logits_soft_cap=None,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        o_data_type=torch.bfloat16,
+        fixed_split_size=4096,
+        disable_split_kv=True,
+    )
+    assert fixed._logits_soft_cap == 0.0
+    assert fixed._causal is causal
+    out = torch.empty_like(q)
+    fixed.run(
+        q,
+        kv_cache,
+        q_scale=1.0,
+        k_scale=1.0,
+        v_scale=1.0,
+        out=out,
+        kv_cache_sf=None,
+    )
     return out
 
 
@@ -258,22 +340,7 @@ def test_flashinfer_attention_fixed_slot_prefill_matches_eager(heads):
     indices_buf = torch.zeros(
         num_slots * pages_per_req, dtype=torch.int32, device=DEVICE_TYPE
     )
-
-    def device_buffer(size):
-        return torch.zeros(size, dtype=torch.int32, device=DEVICE_TYPE)
-
-    fixed = BatchPrefillWithPagedKVCacheWrapper(
-        workspace,
-        "HND",
-        use_cuda_graph=True,
-        qo_indptr_buf=device_buffer(num_slots + 1),
-        paged_kv_indptr_buf=device_buffer(num_slots + 1),
-        paged_kv_indices_buf=indices_buf,
-        paged_kv_last_page_len_buf=device_buffer(num_slots),
-        backend="auto",
-        max_total_num_rows=max_rows,
-        batch_invariant=True,
-    )
+    fixed = _fixed_slot_prefill_wrapper(workspace, indices_buf, num_slots, max_rows)
     num_decodes = 2
     for step, num_reqs in enumerate((5, 8, 3)):
         torch.manual_seed(step)
@@ -282,8 +349,6 @@ def test_flashinfer_attention_fixed_slot_prefill_matches_eager(heads):
             min(n, 1 + (7 * i + step) % 60) for i, n in enumerate(kv_lens[num_decodes:])
         ]
         first_pages = [i * pages_per_req for i in range(num_reqs)]
-        indptr, indices, last_page_len = _page_table(kv_lens, first_pages)
-        indices_buf[: indptr[-1]] = indices
         q = torch.randn(
             (sum(q_lens), num_qo_heads, head_dim),
             dtype=torch.bfloat16,
@@ -311,40 +376,174 @@ def test_flashinfer_attention_fixed_slot_prefill_matches_eager(heads):
             ]
         )
 
-        padding = num_slots - num_reqs
-        qo_indptr = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(0).int()
-        fixed.plan(
-            qo_indptr=torch.cat([qo_indptr, qo_indptr[-1:].expand(padding)]),
-            paged_kv_indptr=torch.cat([indptr, indptr[-1:].expand(padding)]),
-            paged_kv_indices=indices_buf[: indptr[-1]],
-            paged_kv_last_page_len=torch.cat(
-                [last_page_len, torch.zeros(padding, dtype=torch.int32)]
-            ),
-            seq_lens=torch.tensor(kv_lens + [0] * padding, dtype=torch.int32),
-            num_qo_heads=num_qo_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim_qk=head_dim,
-            page_size=PAGE_SIZE,
-            causal=True,
-            sm_scale=head_dim**-0.5,
-            window_left=-1,
-            logits_soft_cap=None,
-            q_data_type=torch.bfloat16,
-            kv_data_type=torch.bfloat16,
-            o_data_type=torch.bfloat16,
-            fixed_split_size=4096,
-            disable_split_kv=True,
-        )
-        assert fixed._logits_soft_cap == 0.0
-        assert fixed._causal is True
-        out = torch.empty_like(q)
-        fixed.run(
+        out = _fixed_slot_prefill(
+            fixed,
+            indices_buf,
+            num_slots,
             q,
             kv_cache,
-            q_scale=1.0,
-            k_scale=1.0,
-            v_scale=1.0,
-            out=out,
-            kv_cache_sf=None,
+            q_lens,
+            kv_lens,
+            first_pages,
+            heads,
+            causal=True,
         )
         assert torch.equal(out, expected), f"step {step}"
+
+
+@requires_flashinfer_attention
+@pytest.mark.parametrize("heads", ATTENTION_SHAPES)
+def test_flashinfer_attention_non_causal_fixed_slot_prefill_matches_eager(heads):
+    """A non-causal batch (every token sees its request's whole key range) takes
+    fixed-slot wrappers of its own, planned with causal=False: they compute the
+    eager non-causal wrapper's bits, and a request's bits do not depend on its
+    batch."""
+    from flashinfer import BatchPrefillWithPagedKVCacheWrapper
+
+    num_qo_heads, num_kv_heads, head_dim = heads
+    num_slots, max_rows, pages_per_req = 8, 512, 40
+    kv_cache = _paged_cache(num_slots * pages_per_req, num_kv_heads, head_dim)
+    workspace = torch.zeros(256 << 20, dtype=torch.uint8, device=DEVICE_TYPE)
+    eager = BatchPrefillWithPagedKVCacheWrapper(
+        workspace, "HND", backend="auto", batch_invariant=True
+    )
+    indices_buf = torch.zeros(
+        num_slots * pages_per_req, dtype=torch.int32, device=DEVICE_TYPE
+    )
+    fixed = _fixed_slot_prefill_wrapper(workspace, indices_buf, num_slots, max_rows)
+    for step, num_reqs in enumerate((5, 8, 3)):
+        torch.manual_seed(step)
+        kv_lens = torch.randint(1, pages_per_req * PAGE_SIZE + 1, (num_reqs,)).tolist()
+        q_lens = [min(n, 1 + (7 * i + step) % 60) for i, n in enumerate(kv_lens)]
+        first_pages = [i * pages_per_req for i in range(num_reqs)]
+        q = torch.randn(
+            (sum(q_lens), num_qo_heads, head_dim),
+            dtype=torch.bfloat16,
+            device=DEVICE_TYPE,
+        )
+        out = _fixed_slot_prefill(
+            fixed,
+            indices_buf,
+            num_slots,
+            q,
+            kv_cache,
+            q_lens,
+            kv_lens,
+            first_pages,
+            heads,
+            causal=False,
+        )
+        batch = (kv_cache, q_lens, kv_lens, first_pages, heads)
+        expected = _prefill(eager, q, *batch, causal=False)
+        assert torch.equal(out, expected), f"step {step}"
+        alone = (kv_cache, q_lens[-1:], kv_lens[-1:], first_pages[-1:], heads)
+        expected = _prefill(eager, q[-q_lens[-1] :], *alone, causal=False)
+        assert torch.equal(out[-q_lens[-1] :], expected), f"step {step}"
+
+
+def _mm_prefix(wrapper, q, kv_cache, ranges, q_lens, kv_lens, first_pages, heads):
+    """BatchPrefillWithCausalBidirectionalRangesWrapper as
+    FlashInferMetadataBuilder plans it and FlashInferImpl runs it under
+    VLLM_BATCH_INVARIANT=1."""
+    num_qo_heads, num_kv_heads, head_dim = heads
+    indptr, indices, last_page_len = _page_table(kv_lens, first_pages)
+    wrapper.plan(
+        qo_indptr=torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(0).int(),
+        paged_kv_indptr=indptr,
+        paged_kv_indices=indices,
+        paged_kv_last_page_len=last_page_len,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        page_size=PAGE_SIZE,
+        causal=False,
+        sm_scale=head_dim**-0.5,
+        window_left=-1,
+        fixed_split_size=4096,
+        disable_split_kv=True,
+    )
+    out = torch.empty_like(q)
+    wrapper.run(
+        q,
+        kv_cache,
+        ranges,
+        causal_window_left=-1,
+        range_window_left=0,
+        q_scale=1.0,
+        k_scale=1.0,
+        v_scale=1.0,
+        out=out,
+        kv_cache_sf=None,
+    )
+    return out
+
+
+@requires_flashinfer_attention
+@pytest.mark.parametrize("heads", ATTENTION_SHAPES)
+def test_flashinfer_attention_mm_prefix_ranges(heads):
+    """The mm-prefix wrapper under batch_invariant=True: a token sees its causal
+    keys and the keys of its range, a request without a range gets the causal
+    wrapper's bits, and a request's bits do not depend on its batch."""
+    from flashinfer import (
+        BatchPrefillWithCausalBidirectionalRangesWrapper,
+        BatchPrefillWithPagedKVCacheWrapper,
+    )
+
+    num_qo_heads, num_kv_heads, head_dim = heads
+    pages_per_req = 40
+    kv_lens, q_lens = [300, 97, 530], [300, 40, 200]
+    # Inclusive key positions, as fill_mm_prefix_query_ranges writes them.
+    req_ranges = [(20, 180), None, (350, 500)]
+    first_pages = [i * pages_per_req for i in range(len(kv_lens))]
+    kv_cache = _paged_cache(len(kv_lens) * pages_per_req, num_kv_heads, head_dim)
+    workspace = torch.zeros(256 << 20, dtype=torch.uint8, device=DEVICE_TYPE)
+    torch.manual_seed(0)
+    q = torch.randn(
+        (sum(q_lens), num_qo_heads, head_dim), dtype=torch.bfloat16, device=DEVICE_TYPE
+    )
+
+    rows, masks = [], []
+    for q_len, kv_len, req_range in zip(q_lens, kv_lens, req_ranges):
+        q_pos = torch.arange(kv_len - q_len, kv_len).unsqueeze(1)
+        kv_pos = torch.arange(kv_len).unsqueeze(0)
+        mask = kv_pos <= q_pos
+        row = torch.full((q_len, 2), -1, dtype=torch.int32)
+        if req_range is not None:
+            start, end = req_range
+            in_range = (q_pos >= start) & (q_pos <= end)
+            mask |= in_range & (kv_pos >= start) & (kv_pos <= end)
+            row[in_range.squeeze(1)] = torch.tensor(req_range, dtype=torch.int32)
+        rows.append(row)
+        masks.append(mask.flatten())
+    ranges = torch.cat(rows).to(DEVICE_TYPE)
+
+    mm_wrapper = BatchPrefillWithCausalBidirectionalRangesWrapper(
+        workspace,
+        "HND",
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        o_data_type=torch.bfloat16,
+        head_dim_qk=head_dim,
+        head_dim_vo=head_dim,
+        batch_invariant=True,
+    )
+    eager = BatchPrefillWithPagedKVCacheWrapper(
+        workspace, "HND", backend="auto", batch_invariant=True
+    )
+    batch = (q_lens, kv_lens, first_pages, heads)
+    out = _mm_prefix(mm_wrapper, q, kv_cache, ranges, *batch)
+
+    expected = _prefill(
+        eager, q, kv_cache, *batch, causal=False, mask=torch.cat(masks).to(DEVICE_TYPE)
+    )
+    assert torch.equal(out, expected)
+
+    no_range = slice(q_lens[0], q_lens[0] + q_lens[1])
+    alone = (q_lens[1:2], kv_lens[1:2], first_pages[1:2], heads)
+    assert torch.equal(out[no_range], _prefill(eager, q[no_range], kv_cache, *alone))
+
+    last = slice(q_lens[0] + q_lens[1], None)
+    alone = (q_lens[2:], kv_lens[2:], first_pages[2:], heads)
+    assert torch.equal(
+        out[last], _mm_prefix(mm_wrapper, q[last], kv_cache, ranges[last], *alone)
+    )
