@@ -398,8 +398,6 @@ class DotsPatchEmbed(nn.Module):
 class DotsViTPreprocessor(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.patch_h = config.patch_size
-        self.patch_w = config.patch_size
         self.embed_dim = config.embed_dim
         self.config = config
         self.patchifier = DotsPatchEmbed(config)
