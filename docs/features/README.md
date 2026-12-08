@@ -4,6 +4,11 @@
 
 - [UMBPStoreConnector](umbp_store_connector_usage.md)
 
+## Encoder Cache
+
+- [CPU offloading](ec_cpu_connector.md)
+- [Filesystem tiering capacity](encoder_cache_tiering.md)
+
 ## Compatibility Matrix
 
 The tables below show mutually exclusive features and the support on some hardware.
