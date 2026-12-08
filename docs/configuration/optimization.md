@@ -558,35 +558,3 @@ If you observe that GPU utilization is lower than expected, CPU contention may b
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
-
-## H20 Qwen4Exp FP8 QSA kernels
-
-On NVIDIA H20 (SM90, 78 SMs), native E4M3 QSA KV caches use an eight-warp
-split-K launch when a rank has six query heads, head dimension 256 and
-1600-token cache pages with logical selections, there are at most 24 query rows,
-and the query-row × split grid has at most 78 CTAs, so it fits in one wave.
-Externally resolved physical selections, larger batches or grids, other
-head/page shapes, BF16 caches and other devices retain their existing launch
-tables. Warmup includes the same specialization as runtime.
-
-The FP8 indexer scorer uses query tile 16, eight KV tiles per CTA and aligned
-visible-prefix stores for four 128-dimensional query heads, 400-token cache
-pages, 1–4096 scored rows, query offset zero and one or two requests. Other
-shapes and offset windows retain the original scorer. Invisible logits remain
-undefined. For externally resolved physical selections, the live selection
-count remains authoritative during CUDA Graph replay, including partial final
-tiles.
-
-The eight-warp launch was compared with the table's two warps on one H20 at 35
-(query rows, splits) grid sizes, two seeds each. Eight warps were faster at
-every grid of at most 75 CTAs and slower at every grid of at least 80 CTAs,
-which places the crossover at the 78-SM wave boundary.
-
-Against the operators before this change on one H20,
-`benchmarks/kernels/benchmark_qsa_h20_fp8.py` measured 1.06–1.10× for the
-attention layouts that take the eight-warp launch (33–72 CTAs), 0.99–1.01× at
-81 and 99 CTAs, and 1.09–1.11× at 1 and 4096 rows and 2.72–2.74× at 127 rows
-for the indexer scorer. Each point uses CUPTI timing, CUDA Graph replay and an
-L2 flush before every replay, with two seeds. They are operator results; H100,
-complete-model quality and P/D serving performance have not been validated for
-this change. No new flag or environment variable is required.

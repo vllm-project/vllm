@@ -73,20 +73,6 @@ def _is_sm90() -> bool:
     return current_platform.get_device_capability() == (9, 0)
 
 
-_H20_NUM_SMS = 78
-
-
-@lru_cache(maxsize=1)
-def _is_h20() -> bool:
-    if (
-        current_platform.get_device_capability() != (9, 0)
-        or "H20" not in current_platform.get_device_name()
-    ):
-        return False
-    device = torch.accelerator.current_device_index()
-    return current_platform.num_compute_units(device) == _H20_NUM_SMS
-
-
 @lru_cache(maxsize=1)
 def _is_sm100() -> bool:
     """True on sm_100 (B200/GB200): selects the sm_100 tuning table."""
@@ -190,7 +176,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         if PHYSICAL_BLOCK_STRIDE:
             selected_token = tl.load(
                 indices_ptr + row * stride_indices_row + columns,
-                mask=columns < tl.minimum(valid_count, TOPK),
+                mask=columns < TOPK,
                 other=-1,
             )
         else:
@@ -673,8 +659,6 @@ def _select_config(
     use_prefill_config: bool,
     num_columns: int,
     is_fp8: bool = False,
-    *,
-    qsa_shape: tuple[int, int, int] | None = None,
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
@@ -723,16 +707,6 @@ def _select_config(
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
-    if (
-        is_fp8
-        and num_kv_heads == 1
-        and qsa_shape == (6, 256, 1600)
-        and _is_h20()
-        and base_programs <= 24
-        and num_rows * num_splits <= _H20_NUM_SMS
-    ):
-        # Eight warps win only while the (rows, splits) grid fits one H20 wave.
-        num_warps = 8
     return BLOCK_N, num_warps, num_tiles, num_splits
 
 
@@ -908,14 +882,7 @@ def _qsa_sparse_paged_splitk(
         block_topk = 0
         selection_width = indices.shape[1]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0],
-        k_cache.shape[2],
-        use_prefill_config,
-        selection_width,
-        is_fp8,
-        qsa_shape=(q.shape[1], q.shape[2], k_cache.shape[1])
-        if k_cache.dtype == torch.float8_e4m3fn and not physical_indices
-        else None,
+        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -1050,14 +1017,7 @@ def warmup_qsa_sparse_paged_attention(
     # Every config the dispatch can pick for this group size.
     profiles = {
         _select_config(
-            num_rows,
-            num_kv_heads,
-            use_prefill_config,
-            selection_width,
-            is_fp8,
-            qsa_shape=(num_query_heads, head_dim, key_cache.shape[1])
-            if cache_dtype == torch.float8_e4m3fn and not physical_indices
-            else None,
+            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
         )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
