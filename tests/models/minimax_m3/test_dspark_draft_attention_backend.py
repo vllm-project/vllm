@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The MiniMax-M3.1 DSpark draft attention on the backend selected for it.
+"""The MiniMax-M3.1 DSpark draft attention on the ROCm attention backends.
 
-A draft step attends, non-causally within its query block, over the context
-K/V the backend's own writer stored and over the block's K/V. The layer either
-stores the block's K/V with its fused QK-norm/RoPE kernel or hands them to the
-backend; whichever backend is selected, the block must attend over the K/V it
-produced. Checked against an fp32 reference on random weights, with an FP8
-draft cache as the DSpark recipes set it.
+A draft block attends over the context K/V the backend stored and over its own
+K/V, which the layer's fused kernel or the backend stores. Checked against an
+fp32 reference on random weights, with an FP8 draft cache.
 """
 
 import copy
@@ -143,8 +140,7 @@ def test_draft_block_attends_over_stored_kv(dist_init, backend, context_len):
 
     query_start_loc = torch.tensor([0, QUERY_LEN], dtype=torch.int32)
     seq_lens = torch.tensor([seq_len], dtype=torch.int32)
-    # A metadata builder may size itself from the model config; this layer
-    # has no model around it.
+    # A metadata builder may size itself from the model config.
     builder_config = copy.copy(vllm_config)
     builder_config.model_config = SimpleNamespace(
         get_num_attention_heads=lambda *_: heads,
@@ -210,9 +206,8 @@ def test_draft_block_attends_over_stored_kv(dist_init, backend, context_len):
     error = (out.float() - expected.float()).norm(dim=-1) / expected.float().norm(
         dim=-1
     )
-    # The FP8 rounding of the query and of the stored K/V puts a correct
-    # backend within 0.05 of the reference. The worst row of a block that
-    # attends over K/V other than its own is off by more than 0.15.
+    # FP8 rounding of the query and the stored K/V costs up to 0.05; a block
+    # that attends over K/V other than its own is off by more than 0.15.
     assert error.max() < 0.1, (
         f"{layer.attn_backend.get_name()}: draft block attention is off the "
         f"reference by {[round(e, 3) for e in error.tolist()]} (relative, per row)"

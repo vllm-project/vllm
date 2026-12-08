@@ -84,13 +84,8 @@ def _gemma_rms_norm(hidden_size: int, eps: float) -> nn.Module:
 
 
 def _reads_fused_kv_insert(attn: Attention) -> bool:
-    """Whether the backend reads the draft tokens' k/v where the fused kernel
-    stores them: K then V in the content dim of each KV head's token.
-
-    A backend that publishes its own page reads other bytes, and nothing checks
-    the two against each other: ROCM_ATTN's K and V slots take the fused insert
-    without an error and then attend over K/V that were never stored.
-    """
+    """Whether the backend reads k/v from the default page, which the fused
+    kernel writes: K then V in the content dim of each KV head's token."""
     spec = attn.attn_backend.customize_spec(
         AttentionSpec(
             block_size=1,
@@ -205,10 +200,8 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
         self.k_norm = _gemma_rms_norm(self.head_dim, eps=config.rms_norm_eps)
         self._fused_kv_insert = _reads_fused_kv_insert(self.attn)
         self.attn.kv_cache_update_bypass = self._fused_kv_insert
-        # With an FP8 draft cache the fused kernel below can write the FP8
-        # query. A backend that reads the kernel's k/v takes it; one that is
-        # handed k/v gets it only if it declares that it takes a quantized
-        # query (ROCM_ATTN keeps the query in full precision).
+        # With an FP8 draft cache the fused kernel below writes the FP8 query,
+        # for a backend that takes one.
         self._emit_fp8_query = query_pre_quantized and (
             self._fused_kv_insert or self.attn.impl.supports_quant_query_input
         )

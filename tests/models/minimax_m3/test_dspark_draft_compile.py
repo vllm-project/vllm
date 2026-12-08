@@ -84,9 +84,7 @@ def test_draft_attention_stores_kv_after_compile(
         ) -> torch.Tensor:
             return self.self_attn(positions, hidden_states)
 
-    # The layer stores the draft tokens' k/v itself only for a backend that
-    # reads them where the fused kernel puts them; the ROCm default, ROCM_ATTN,
-    # keeps its own page.
+    # ROCM_ATTN, the ROCm default, stores the draft tokens' k/v itself.
     backend = AttentionBackendEnum.TRITON_ATTN if current_platform.is_rocm() else None
     vllm_config = VllmConfig(
         attention_config=AttentionConfig(backend=backend),
