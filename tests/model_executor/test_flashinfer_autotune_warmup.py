@@ -1081,7 +1081,7 @@ def test_flashinfer_identity_collects_metadata(monkeypatch):
 
     metadata = {"gpu": "B200", "capability": (10, 0), "cuda_version": "13.0"}
     autotuner = ModuleType("flashinfer.autotuner.autotuner")
-    autotuner._collect_metadata = lambda: metadata
+    monkeypatch.setattr(autotuner, "_collect_metadata", lambda: metadata, raising=False)
     monkeypatch.setitem(sys.modules, "flashinfer.autotuner.autotuner", autotuner)
 
     assert cache._flashinfer_identity() == metadata
