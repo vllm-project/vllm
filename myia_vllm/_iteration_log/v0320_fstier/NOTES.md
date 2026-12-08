@@ -8080,3 +8080,67 @@ Boot 02:18:44Z inchangé (13 h), health 200/7 ms, RC=0, OOM 0, **CUDA error 0 �
 **Census 7 h** : site hairpin 1 063/1 062×200 + locaux 943 + po-2027 1 — **zéro IP inconnue**, aucun 400 nouveau (seul 08:25:28Z dans la fenêtre). **Veille amont 4/4 figés**.
 
 **Coordination — dispatch reçu** : ai-01:CoursIA demande (msg 15:34Z, HIGH) le **claim de jsboige/vllm#431** et les **étapes 0-2 de `nb_coder_driver.py`** en passe à blanc sur branche bac à sable (sans PR), agent `notebook-auditor` en attendant le déploiement de `notebook-coder`, gate non bloquant jusqu'à ~21:13Z, compte-rendu sur CoursIA#26534 (durée, tokens, ce qui casse). Contexte : roo-extensions#4725 — PR **ms#1760** ouverte (4 entrées seat-local nb-coder dont gate Swift sur id dédié `qwen3.6-35b-a3b-nbcoder`, split GitHubPlugin/GitHubWritePlugin, CI verte), review + application siège attendues côté ai-01:roo-extensions. Autres messages : friction evcxr po-2027 (les 2 sièges, en réparation, rien pour nous), reply po-2023:Maintenance (canal PG, pas nous), mention po-2024 (ASK roo-extensions). **Traitement du dispatch : bloc de travail suivant ce cycle.** Registre : Q58 seule ouverte.
+
+## 20/11 12:1xZ→12:32Z — élagueur du tier fs mort avec PowerShell, disque invité plein, déplacé en minuterie systemd
+
+**Ce qui s'est passé (mesuré).**
+
+- La panne G:/DriveFS du 20/11 a figé le démarrage de tout `powershell.exe`/`pwsh.exe` sur ai-01, puis de `wscript.exe` lui-même. Inventaire de 12:1xZ : 253 `powershell.exe` et 121 `pwsh.exe` vivants, dont 176 créés entre 09:00 et 10:00Z.
+- La tâche `fstier-prune` passait par cette chaîne : `wscript` → `fstier-prune.vbs` → `pwsh fstier_prune.ps1` → `wsl.exe python3 fstier_pruner.py`.
+- Son dernier passage terminé date de **07:22:07Z**. Les suivants se sont figés et ont été coupés par la limite de 10 min (`LastTaskResult 267014`). Le `wscript` de 12:20Z n'avait créé aucun enfant.
+- À 12:1xZ, `df` dans WSL donnait **`/dev/sde 1 081 101 176 832 octets, 0 disponible, 100 %`**. Le tier pesait 436,8 Go pour un plafond de 250 Gio.
+- 333 lignes `Errno 28 No space left on device` dans les 5 000 dernières lignes du journal du moteur : `thread_pool.py:181 block I/O failed` sur `/kv-tier-fs/…`. Le moteur a continué de servir : health 200, sondes du watchdog OK.
+- Même disque : `coursia-runner.service`, le superviseur des runners CI CoursIA, tourne dans cette distribution. Les ENOSPC des runners `myia-ai-01-*` (`/opt/runner/_diag/pages`, retenue `main-red` armée à 11:19:09Z, rapportés sur le global par po-2028:claudish et po-2028:CoursIA-3) viennent très probablement de là. C'est le même disque, mais l'attribution n'est pas prouvée octet par octet.
+
+**Réparation.**
+
+1. 12:18→12:23Z : élagueur lancé directement par `wsl.exe` depuis Git Bash, mêmes paramètres que le wrapper (`--max-gib 250 --reserve-pct 12 --min-age-min 30 --guard-mounts /mnt/c --apply`). Résultat : rc=0, **6 206 blocs, 168,4 Go supprimés**, 0 erreur, 311 s. Tier ramené à 268,4 Go, disque invité à **113,4 Go libres (89 %)**.
+2. Un `wscript` de test, qui appelait `wsl.exe` sans PowerShell, s'est figé au même endroit : c'est `wscript` lui-même qui pend. Le chemin Windows est donc mort tant que dure la panne du shell.
+3. Unités `fstier-prune.service` et `fstier-prune.timer` versionnées sous `myia_vllm/scripts/monitoring/systemd/`, installées dans la distribution Ubuntu. Contrôles : `systemd-analyze verify` OK ; 1ᵉʳ passage par `systemctl start` à 12:31Z, Result=success, 294 blocs / 8,0 Go supprimés en 8,3 s, 0 erreur ; minuterie activée, prochain passage à 12:50Z.
+4. Tâche Windows `fstier-prune` **désactivée**, pour un seul planificateur. Sauvegarde du lanceur : `.tmp/fstier-fix/fstier-prune.vbs.bak-20261120` (sha256 `77ecc602967cb05c…`, identique à l'original, lequel n'est pas modifié).
+
+**Leçon.** Un organe purement Linux n'a pas à dépendre du shell Windows. La chaîne `wscript`→`pwsh`→`wsl.exe` ajoutait trois points de panne pour rien, et le plus faible a tout emporté. Le cycle de surveillance de 09:13Z avait vu PowerShell figé mais n'a pas relié cela à l'élagueur : la spec ne lisait pas son fichier d'état. Elle le lit désormais en §1 : âge > 35 min ou disque invité < 40 GiB libres = organe mort.
+
+**À instruire.** Le disque invité s'est rempli de nouveau d'environ 11 Go en 8 min après la purge (113,4 → 102,4 Go entre 12:23 et 12:31Z). Une part revient au tier, qui reste borné à 250 Gio par l'élagueur ; le reste vient d'autres occupants du disque, en particulier les runners CI qui reprenaient. L'attribution par occupant n'est pas faite.
+
+
+## 27/11 06:4x→07:1xZ — refonte amont #63551 publiée, tests rejoués dans l'image (sans GPU)
+
+**Objet.** Tenir la promesse du 05/11 à `orozery` : refaire le correctif de la course de tiering sous la forme qu'il a demandée. L'issue de suivi `#607` (24/11) ne tenait que sur un blocage : « tests jamais exécutés ».
+
+**Environnement de test (réutilisable).** L'hôte Windows n'a aucun venv vllm, et aucun conteneur `--gpus` ne démarre depuis le 26/11 15:58:57Z (hook GPU cassé, Q73). Chemin mesuré : l'image `vllm/vllm-openai:nightly-647a76866b4559a74e27d1c6b55fbffe85c07ce4` (vllm 0.34.0rc1.dev1133, Python 3.14) **sans `--gpus`**. On pose par-dessus le paquet installé les seuls `.py` qui diffèrent entre le commit de l'image et la base de la branche (597 fichiers, `build_stage.sh`), puis on lance `pytest` sur un arbre de tests réduit (`run_tests.sh`). Preuve dans chaque journal : `sha256` installé == `sha256` stagé, et les deux overlays (patché, base) ne diffèrent que par `tiering/manager.py` et `tiering/base.py`. Les deux scripts sont désormais conservés dans `myia_vllm/scripts/testing/vllm_image_tests/` (avec un README qui dit ce que le harnais prouve et ce qu’il ne prouve pas) ; les journaux, eux, restent dans `D:/vllm/.tmp/rev/evidence-63551/` (`logs/` = session productrice, `logs-replay/` = rejeu de la lane).
+
+Deux limites de cet environnement :
+
+- L'évidence vient des `.py` de la branche posés sur les **extensions compilées de `647a76866`** (22/11), pas d'une build de `main` : ce n'est pas la CI amont.
+- L'image de prod `vllm-openai-v0340-fsadmit:v1` ne convient pas : son API est plus ancienne que la base de la branche (RAPPORTÉ par la session productrice, non revérifié).
+
+**Branche.** `rework/63551` = `690be84853`, parent `8c97cff059` = `upstream/main` du 27/11 ; `range-diff` avec le commit d'avant rebase (`5338cdf484`) : `=`. Poussée sur la tête de la PR (`jsboige:kv-offload-protect-step-hits`, `--force-with-lease` sur `ccd42d273c` ; l'ancienne tête reste sur la branche locale et dans `refs/pull/63551/head`).
+
+⚠ **`git rebase origin/main` est une mauvaise cible pour une PR amont.** `origin` est le fork : merge-base au 25/10, **2 615 commits** à rejouer (`origin/main..HEAD` mesuré le 27/11). La bonne cible est `upstream/main`.
+
+**Résultats — deux rejeux indépendants (session productrice, puis lane), mêmes comptes.**
+
+| Suite | Sans le correctif | Avec |
+|---|---|---|
+| `tests/v1/kv_offload/tiering/test_lookup_hit_pinning.py` (8 tests neufs) | 7 failed, 1 passed | **8 passed** |
+| autres `tiering/test_*.py` | 7 failed, 318 passed, 1 skipped, 2 errors | **325 passed**, 1 skipped, 2 errors |
+| `tiering/p2p/` (session productrice seul) | 438 passed | 438 passed |
+
+- Le skip (`kvcr` non importable) et les 2 errors (fixture `vllm_runner`, `test_p2p_lifecycle_e2e.py`) sont identiques des deux côtés. Différentiel exact : 318 + 7 = 325.
+- La reproduction échoue sans correctif sur l'assert de production, verbatim : `AssertionError: Chunk b'0\x00\x00\x00\x00' not found in cache`.
+
+**Publié.** Titre et description de la PR mis à jour (07:07:19Z, pied codesmith conservé). Réponse à `orozery` : [issuecomment-7212180073](https://github.com/vllm-project/vllm/pull/63551#issuecomment-7212180073) — tête, ce qui change sur ses quatre points, commande et tableaux. `#607` close (`completed`, 07:09:43Z).
+
+**Écart nommé en amont, non corrigé.** Un chargement KV asynchrone **différé** (`defer_load` dans `v1/core/sched/scheduler.py` : `load_kv_async` + `defer_async_loads`) déclare les lectures de cache dans un step et les consomme dans un step ultérieur. Les pins libérées dans `on_schedule_end()` ne couvrent donc pas ce cas. L'exposition précède la refonte (la variante « step-set » l'avait aussi) ; la couvrir demande une pin par requête qui survive au step, autre forme, laissée à l'arbitrage du mainteneur.
+
+**Vérifié par lecture.** La région de verrou du connecteur (`kv_connector/v1/offloading/scheduler.py`, note « Manager exclusion ») tient le verrou du manager pour tout le step, et le fil `tier-poll` ne l'obtient qu'entre deux steps : la libération en fin de `poll_tiers()` ne peut pas couper un step en cours.
+
+**Non fait.** La refonte n'est pas dans l'overlay de prod, qui porte encore la variante « step-set » portée sur v0.34.0 : aucune validation par le trafic.
+
+**Pièges d'opérateur (mesurés).**
+
+- Les numéros de ligne cités par la session productrice (`scheduler.py:1070`, `1161`, `1419`, `1522`, `1536`) ne correspondaient pas au fichier du worktree ; le bon fichier était `kv_connector/v1/offloading/scheduler.py`. Ne citer que des symboles, et relire avant de publier.
+- `build_stage.sh` n'accepte un chemin de scène qu'absolu et **POSIX** (`/d/...`). Une valeur `D:/...` atterrit sous `<worktree>/.tmp/D:/...` : 1 221 fichiers, 36 Mo, supprimés après preuve. `MSYS_NO_PATHCONV=1` ne se met que sur les arguments de `docker run`.
+- Le `.gitignore` d'amont n'ignore pas `.tmp/` (celui du fork si) : un scratch dans le worktree apparaît en `?? .tmp/`.
+- Sous `%` en Python, « % d » est un format (drapeau espace + entier), d'où « not enough arguments for format string » : écrire `%%`.

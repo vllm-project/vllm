@@ -115,7 +115,12 @@
 #   VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 -- all three are compile-cache hash factors
 #   (additional_config / envs.compile_factors), so removing them forces a cold
 #   compile (~11 min outage measured 19/10).  Drop them at the next image bump,
-#   which recompiles anyway.
+#   which recompiles anyway (the v0.34.0 bump of 19/11 did not -- still due).
+#   Same case, found 28/11: VLLM_MARLIN_USE_ATOMIC_ADD=1 is inert here
+#   (marlin_utils.should_use_atomic_add_reduce returns False for bf16 on SM8x,
+#   and the only n<2048 linears, linear_attn.in_proj_a/b, are unquantized) but
+#   it is an envs.compile_factors key.  Upstream deprecates it (vllm#65558,
+#   removal planned for v0.35.0): drop it at the same bump.
 # ---------------------------------------------------------------------------
 # ⚠ Operator traps (all live incidents): --env-file myia_vllm/.env on EVERY
 # compose command · NO '#' inside the backslash-continued command block ·
@@ -125,11 +130,17 @@
 
 services:
   vllm-medium-swift15-27b:
-    # 24/10: overlay = stock v0.32.0 + our fix for the tiering race
-    # "Chunk ... not found in cache" (configs/docker/overlay_v0320_tierpin).
-    # Build: docker build -t vllm-openai-v0320-tierpin:v1 configs/docker/overlay_v0320_tierpin
-    # Rollback: VLLM_IMAGE_SWIFT15=vllm/vllm-openai:v0.32.0 ... up -d --no-deps vllm-medium-swift15-27b
-    image: ${VLLM_IMAGE_SWIFT15:-vllm-openai-v0320-tierpin:v1}
+    # 19/11: overlay = stock v0.34.0 (digest cf5b2fdd…) + our port of the tiering
+    # fixes (configs/docker/overlay_v0340_tierpin), in service since 18/11 23:51Z.
+    # Build: docker build -t vllm-openai-v0340-tierpin:v1 configs/docker/overlay_v0340_tierpin
+    # Rollback to v0.32 (image, volume AND the v0.34-only flag below): restore this
+    # file from git before the v0.34 commit — see _iteration_log/v0340_bump/NOTES.md.
+    # 24/10 → 18/11: overlay_v0320_tierpin (stock v0.32.0 + the same race fix).
+    # 22/11 (Q65, user GO): overlay_v0340_fsadmit = the same tierpin fix + the fs-tier
+    # write-admission filter (issue #198, PR #532), lost since the 09/11 MTP window.
+    # Image-only rollback: VLLM_IMAGE_SWIFT15=vllm-openai-v0340-tierpin:v1 ; filter-only
+    # rollback on this image: MYIA_FS_ADMIT_MIN_HITS=0 (both need a recreate).
+    image: ${VLLM_IMAGE_SWIFT15:-vllm-openai-v0340-fsadmit:v1}
     container_name: myia_vllm-medium-swift15-27b
     # Maintenance#303 (07/11): container limits. The 08/09 48g cap was a
     # `docker update` — dead since the 04/11 recreate left the engine at
@@ -143,15 +154,19 @@ services:
       - |
         set -e
         # 2026-11-01 (#314): purge /dev/shm orphans BEFORE anything else. With
-        # ipc:host + the 32 GiB RAM tier, the dead instance's vllm_offload_*.mmap
+        # ipc:host + the 32 GiB RAM tier, the dead instance's vllm_offload_* region
         # SURVIVES its process; every later boot then dies with "Insufficient
         # space in /dev/shm ... 32766 MiB required, 3162x MiB free" and the
         # container crash-loops (observed twice on 01/11: 17 min and 91 min
         # outages, both repaired by a manual purge). This engine container is the
         # ONLY ipc:host user on the host, so at entrypoint time every file
         # matching these patterns is an orphan of a previous generation.
+        # The glob must stay suffix-agnostic (2026-12-04): the nightly shards the
+        # same 32 GiB region into `…mmap.1 … .N` slices, and the old
+        # `vllm_offload_*.mmap` form purged only the base file, leaving 31 GiB
+        # behind — the next v0.34.0 boot missed by 50 MiB and crash-looped.
         # No-op on a clean boot.
-        for f in /dev/shm/vllm_offload_*.mmap /dev/shm/psm_* /dev/shm/sem.mp-*; do
+        for f in /dev/shm/vllm_offload_* /dev/shm/psm_* /dev/shm/sem.mp-*; do
           if [ -e "$$f" ]; then echo "[shm-orphan purge] rm $$f ($$(stat -c%s "$$f" 2>/dev/null) bytes)"; rm -f "$$f"; fi
         done
         echo "[shm-orphan purge] done: $$(df -h /dev/shm | tail -1)"
@@ -175,6 +190,7 @@ services:
           --tensor-parallel-size 2 \
           --gdn-prefill-backend triton \
           --no-enable-flashinfer-autotune \
+          --disable-extensible-kv-cache \
           --gpu-memory-utilization ${GPU_UTIL_SWIFT15:-0.71} \
           --max-model-len 262144 \
           --kv-cache-dtype ${KV_DTYPE_SWIFT15:-nvfp4} \
@@ -229,6 +245,7 @@ services:
       - VLLM_FLOAT32_MATMUL_PRECISION=high
       - VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
       - VLLM_USE_FLASHINFER_SAMPLER=0
+      - MYIA_FS_ADMIT_MIN_HITS=${MYIA_FS_ADMIT_MIN_HITS:-2} # fsadmit overlay: cascade a chunk to the fs tier only after N RAM-tier lookup hits; 0 = upstream write-through (rollback).
       - VLLM_WSL2_ENABLE_PIN_MEMORY=0 # VERDICT (fenetre 05/10): cudaHostRegister of the shm offload region is BROKEN under WSL2, chunked or not -- v0.30.0 (monolithic) crashed at is_padding.fill_, v0.31.0+#51081 (chunked, PR tested live) crashed at async_utils copy_event.synchronize. pin=0 = the only working offload config on this host.
     volumes:
       - ${VLLM_MODELS_PATH:-./models}:/models:ro
@@ -242,7 +259,9 @@ services:
         target: /kv-tier-fs
         bind:
           create_host_path: false
-      - vllm-compile-cache-swift15-27b-v0320:/root/.cache/vllm
+      # Compile cache is per image: a new base needs its own volume (first boot
+      # recompiles everything). Roll back with the v0340 pair of values below.
+      - ${COMPILE_CACHE_VOLUME_SWIFT15:-vllm-compile-cache-swift15-27b-v0340}:/root/.cache/vllm
       - ${VLLM_LOG_PATH:-./../../../logs}:/logs
       - ./../../../middleware:/middleware:ro
       - ./../../../kv_tier:/opt/kv_tier:ro
@@ -378,7 +397,7 @@ services:
                   # orphans from inside the container BEFORE restarting.
                   # Best-effort: if the exec fails, the restart still happens and
                   # the engine entrypoint purge is the backstop.
-                  docker exec $$CONTAINER sh -c 'for f in /dev/shm/vllm_offload_*.mmap /dev/shm/psm_* /dev/shm/sem.mp-*; do [ -e "$$f" ] && rm -f "$$f"; done' >/dev/null 2>&1 || true
+                  docker exec $$CONTAINER sh -c 'for f in /dev/shm/vllm_offload_* /dev/shm/psm_* /dev/shm/sem.mp-*; do [ -e "$$f" ] && rm -f "$$f"; done' >/dev/null 2>&1 || true
                   docker restart $$CONTAINER
                   WEDGE_FAIL=0
                   BUSY_COUNT=0
@@ -499,6 +518,11 @@ services:
     restart: unless-stopped
 
 volumes:
-  vllm-compile-cache-swift15-27b-v0320:
+  # Pair the volume with the image: VLLM_IMAGE_SWIFT15=vllm-openai-nightly-3d7020db-fsadmit:v1
+  # goes with COMPILE_CACHE_VOLUME_SWIFT15=vllm-compile-cache-swift15-27b-nightly3d7020db
+  # (candidate, not deployed: PR #677); the defaults are the v0.34.0 pair in prod.
+  vllm-compile-cache-swift15-27b-nightly3d7020db:
+  vllm-compile-cache-swift15-27b-v0340:
+  vllm-compile-cache-swift15-27b-v0320: # kept: rollback volume for v0.32.0
   vllm-compile-cache-swift15-27b-v0310: # kept: rollback volume for v0.31.0
   vllm-compile-cache-swift15-27b-v1: # kept: rollback volume for v0.30.0

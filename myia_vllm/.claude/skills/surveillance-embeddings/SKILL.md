@@ -5,6 +5,22 @@ description: Surveillance 12h du service d'embeddings (vLLM + Qdrant + indexatio
 
 # Skill : Surveillance Embeddings (12h)
 
+> **Périmètre historique.** Ce skill a été écrit pour le siège po-2026. Depuis le
+> 2026-10-20 le service tourne sur **po-2023** : les chemins `C:\Production\Embeddings`
+> ci-dessous s'y traduisent en `D:\Production\Embeddings` (référence à jour :
+> `../../docs/seats/po2023-embeddings.md`). Les procédures, seuils et pièges restent
+> valables ; seuls les chemins changent.
+>
+> **Depuis un siège qui n'héberge pas la prod (cas de po-2026 aujourd'hui).** Les
+> curls `localhost:8004/8005` des étapes 2-3 ne mesurent rien ici : tout passe par le
+> LAN (`http://192.168.0.46:8004`) et la route publique. Instrument déterministe, à
+> exécuter **à la place** de ces étapes :
+> `python myia_vllm/scripts/testing/vigie_po2026_probe.py` — verdict par code de sortie
+> (`0` VERT, `1` JAUNE, `2` ROUGE), entrées uniques à chaque appel (pas de biais de
+> cache de préfixe), cadence comparée au run précédent (état local
+> `myia_vllm/.tmp/vigie_state.json`), et il couvre aussi Qdrant et Mellum. L'étape 6
+> (rapport) se rédige à partir de sa sortie.
+
 Surveillance sémantique et équilibrée du service d'embeddings myia-po-2026, exécutée
 depuis le siège vllm (`myia_vllm/`). **Source unique de vérité** : ce skill, invoqué
 manuellement (`/surveillance-embeddings`) ou par le cron 12h.

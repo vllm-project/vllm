@@ -253,8 +253,8 @@ EXTRAIT_LEN = 160   # longueur citée : mesuré 05/11, au-delà le mini altère 
 
 def gate(c: Candidate, reply: dict | None) -> dict:
     """Portes 1+2 sur la fiche du mini. Retourne le rapport de portes."""
-    src = json.dumps({"pr": c.pr, "comment_id": c.comment_id, "auteur": c.auteur,
-                      "date": c.date, "extrait": c.body[:EXTRAIT_LEN]}, ensure_ascii=False)
+    src = {"pr": c.pr, "comment_id": c.comment_id, "auteur": c.auteur,
+           "date": c.date, "extrait": c.body[:EXTRAIT_LEN]}
     rep = {"schema": False, "verbatim": 0, "verbatim_total": 0, "missing": []}
     raw = (reply or {}).get("raw", "")
     if not raw:
@@ -266,13 +266,13 @@ def gate(c: Candidate, reply: dict | None) -> dict:
         fiche = json.loads(m.group(0))
     except json.JSONDecodeError:
         return rep
-    rep["schema"] = sorted(fiche.keys()) == sorted(FICHE_KEYS)
+    rep["schema"] = isinstance(fiche, dict) and sorted(fiche.keys()) == sorted(FICHE_KEYS)
     if not rep["schema"]:
         return rep
     for k in FICHE_KEYS:
-        v = str(fiche.get(k, ""))
+        v = fiche[k]
         rep["verbatim_total"] += 1
-        if v and v in src:
+        if type(v) is type(src[k]) and v == src[k]:
             rep["verbatim"] += 1
         else:
             rep["missing"].append(k)
@@ -407,25 +407,25 @@ def directeur_gates(reply: str, prs: set[int], facts: str) -> dict:
     G4 aucun mot de décision (le directeur range, il ne tranche pas)."""
     rep = {"json": False, "permutation": False, "verbatim": 0, "verbatim_total": 0,
            "interdits": [], "ordre": []}
-    m = re.search(r"\{.*\}", reply or "", re.S)
-    if not m:
-        return rep
     try:
-        obj = json.loads(m.group(0))
-    except json.JSONDecodeError:
+        obj = json.loads(reply)
+    except (json.JSONDecodeError, TypeError):
         return rep
-    rep["json"] = sorted(obj.keys()) == ["ordre"] and isinstance(obj["ordre"], list)
+    rep["json"] = isinstance(obj, dict) and sorted(obj.keys()) == ["ordre"] and isinstance(obj["ordre"], list)
     if not rep["json"]:
         return rep
     seen: list[int] = []
     for it in obj["ordre"]:
         if not isinstance(it, dict) or sorted(it.keys()) != ["pr", "raison"]:
             return rep
-        pr, raison = it["pr"], str(it["raison"])
+        pr, raison = it["pr"], it["raison"]
+        if type(pr) is not int or not isinstance(raison, str):
+            return rep
         rep["verbatim_total"] += 1
-        # G3 : un segment citation `` … `` (ou une sous-chaîne ≥8 car.) repris de la table.
+        # The evidence must belong to this PR, not another row in the table.
+        row = next((line for line in facts.splitlines() if line.startswith(f"PR {pr} | ")), "")
         cited = re.findall(r"`([^`\n]{8,80})`", raison) or [s for s in (raison,) if len(s) >= 8]
-        if any(seg in facts for seg in cited):
+        if any(seg in row for seg in cited):
             rep["verbatim"] += 1
         low = raison.lower()
         for bad in ("à lever", "à lever.", "doit être levée", "levable", "prêt pour merge",
@@ -471,12 +471,21 @@ def directeur_order(rows: list[Candidate], heads: dict, mode: str) -> tuple[list
     llm   = le directeur range, puis ses portes ; toute échec → fallback mécanique, signalé."""
     import hashlib
     sha = hashlib.sha256(DIRECTEUR_DEF.encode()).hexdigest()[:12]
-    prs = sorted({r.pr for r in rows})
-    by_pr = {p: [r for r in rows if r.pr == p] for p in prs}
-    mech = sorted(prs, key=lambda p: (BALL_PRIORITY[balle_pr(by_pr[p])],
-                                      min((r.date for r in by_pr[p] if r.date), default="")))
     if mode == "off":
         return [], "off"
+    # A PR with any failed or unverified fiche cannot be safely prioritized.
+    # Empty gates include --no-mini and exceptions: neither proves verification.
+    all_prs = {r.pr for r in rows}
+    excluded = {r.pr for r in rows if not (r.gate.get("schema") and
+                r.gate.get("verbatim_total", 0) > 0 and
+                r.gate.get("verbatim") == r.gate.get("verbatim_total"))}
+    prs = sorted(all_prs - excluded)
+    rows = [r for r in rows if r.pr in prs]
+    by_pr = {p: [r for r in rows if r.pr == p] for p in prs}
+    if not prs:
+        return [], "Aucune PR classable : fiches échouées ou non vérifiées."
+    mech = sorted(prs, key=lambda p: (BALL_PRIORITY[balle_pr(by_pr[p])],
+                                      min((r.date for r in by_pr[p] if r.date), default="")))
     if mode == "mock":
         return mech, (f"directeur=mock def_sha256={sha} ordre=mécanique "
                       f"(balle bloquante puis oldest-first)")
@@ -485,13 +494,19 @@ def directeur_order(rows: list[Candidate], heads: dict, mode: str) -> tuple[list
         reply, meta = directeur_llm(facts)
     except Exception as e:
         return mech, f"⚠️ DIRECTEUR INDISPONIBLE ({str(e)[:120]}) — fallback ordre mécanique. def_sha256={sha}"
-    rep = directeur_gates(reply, set(prs), facts)
-    ok = directeur_passes(rep)
+    try:
+        rep = directeur_gates(reply, set(prs), facts)
+        ok = directeur_passes(rep)
+    except (TypeError, ValueError, KeyError) as e:
+        return mech, f"⚠️ DIRECTEUR INVALIDE ({type(e).__name__}) — fallback ordre mécanique. def_sha256={sha}"
+    if not isinstance(meta, dict) or not all(k in meta for k in ("model_used", "hub", "def_sha256", "lat_s")):
+        return mech, f"⚠️ DIRECTEUR MÉTADONNÉES INVALIDES — fallback ordre mécanique. def_sha256={sha}"
     if ok:
+        usage = meta.get("usage")
+        tokens = usage.get("total_tokens", "?") if isinstance(usage, dict) else "?"
         return rep["ordre"], (f"directeur: model={meta['model_used']} hub={meta['hub']} "
                               f"def_sha256={meta['def_sha256']} lat={meta['lat_s']}s "
-                              f"tokens={meta['usage'].get('total_token', meta['usage'])} "
-                              f"portes=PASS")
+                              f"tokens={tokens} portes=PASS")
     return mech, (f"⚠️ DIRECTEUR ÉCHUE portes={rep} — fallback ordre mécanique. "
                   f"model={meta['model_used']} def_sha256={meta['def_sha256']} lat={meta['lat_s']}s")
 
@@ -514,6 +529,11 @@ def render(rows: list[Candidate], meta: dict) -> str:
                f"Rappel mesuré : {meta['recall']}. Aucune décision de levée (hors périmètre BG).\n")
 
     # À lire en premier (directeur) — ordre seul, faits recopiés, aucun statut (spec §3).
+    if meta.get("directeur_report") and meta["directeur_report"] != "off":
+        excluded_prs = sorted({r.pr for r in rows} - set(meta.get("directeur_order", [])))
+        if excluded_prs:
+            out.append("PR exclues du classement (fiches échouées ou non vérifiées) : " +
+                       ", ".join(f"#{p}" for p in excluded_prs) + "\n")
     if meta.get("directeur_order"):
         by_pr = {p: [r for r in rows if r.pr == p] for p in {r.pr for r in rows}}
         out.append("## À lire en premier (directeur — rangement seul, la balle est mécanique)\n")
@@ -523,6 +543,8 @@ def render(rows: list[Candidate], meta: dict) -> str:
             sub = by_pr[pr]
             oldest = min((r.date for r in sub if r.date), default="?")[:10]
             out.append(f"| {i} | #{pr} | {balle_pr(sub)} | {len(sub)} | {oldest} |")
+        out.append(f"\n{meta['directeur_report']}\n")
+    elif meta.get("directeur_report") and meta["directeur_report"] != "off":
         out.append(f"\n{meta['directeur_report']}\n")
 
     for pr in sorted({r.pr for r in rows}):
@@ -564,7 +586,12 @@ def self_test() -> int:
                                          "date": "2026-11-05T00:00:00Z",
                                          "extrait": "Le carnet cite 42."})})
     broke = gate(good, {"raw": "aucun JSON ici"})
-    cases = [("fiche exacte", ok, True), ("valeur inventée", bad, False), ("pas de JSON", broke, False)]
+    swapped = gate(good, {"raw": json.dumps({"pr": 1, "comment_id": "issue:1", "auteur": "issue:1",
+                                             "date": "2026-11-05T00:00:00Z", "extrait": good.body})})
+    truncated = gate(good, {"raw": json.dumps({"pr": 1, "comment_id": "issue:1", "auteur": "alice",
+                                               "date": "2026-11-05T00:00:00Z", "extrait": "Le carnet"})})
+    cases = [("fiche exacte", ok, True), ("valeur inventée", bad, False), ("pas de JSON", broke, False),
+             ("valeur d'un autre champ", swapped, False), ("extrait tronqué", truncated, False)]
     rc = 0
     for name, rep, want in cases:
         passed = rep["schema"] and rep["verbatim"] == rep["verbatim_total"]
@@ -587,7 +614,13 @@ def self_test() -> int:
                                   {"pr": 24755, "raison": "`levées 1/1`"}]})
     d_verdict = json.dumps({"ordre": [{"pr": 24442, "raison": "`balle LANE` — doit être levée"},
                                       {"pr": 24755, "raison": "`levées 1/1`"}]})
-    d_cases = [("permutation+verbatim", d_ok, True), ("PR inventée", d_invented, False),
+    d_cross = json.dumps({"ordre": [{"pr": 24442, "raison": "`levées 1/1`"},
+                                    {"pr": 24755, "raison": "`balle LANE`"}]})
+    d_float = json.dumps({"ordre": [{"pr": 24442.0, "raison": "`balle LANE`"},
+                                    {"pr": 24755, "raison": "`levées 1/1`"}]})
+    d_cases = [("permutation+verbatim", d_ok, True), ("citations croisées", d_cross, False),
+               ("identifiant flottant", d_float, False), ("préambule JSON", "Préambule " + d_ok, False),
+               ("PR inventée", d_invented, False),
                ("PR oubliée", d_dropped, False), ("raison non verbatim", d_fab, False),
                ("mot de décision", d_verdict, False)]
     for name, reply, want in d_cases:
@@ -606,11 +639,25 @@ def self_test() -> int:
         Candidate(pr=24442, kind="review:LGTM", comment_id="r:2", auteur="bot", date="2026-11-03T09:00:00Z",
                   body="point"),
     ]
+    for row in m_rows:
+        row.gate = {"schema": True, "verbatim": 5, "verbatim_total": 5}
     order, report = directeur_order(m_rows, {24442: "a", 24755: "b"}, "mock")
     want_order = [24442, 24755]
     verdict = "PASS" if order == want_order else "FAIL"
     rc |= 0 if verdict == "PASS" else 1
     print(f"[{verdict}] directeur mock: ordre={order} (attendu {want_order}) — {report[:60]}")
+    failed = Candidate(pr=24442, kind="comment", comment_id="r:3", auteur="bot",
+                       date="2026-11-03", body="point", gate={"schema": True, "verbatim": 4, "verbatim_total": 5})
+    unverified = Candidate(pr=99, kind="comment", comment_id="r:4", auteur="bot",
+                           date="2026-11-03", body="point")
+    order, _ = directeur_order(m_rows + [failed, unverified], {}, "mock")
+    verdict = "PASS" if order == [24755] else "FAIL"
+    rc |= 0 if verdict == "PASS" else 1
+    print(f"[{verdict}] exclusion PR mixte échouée et fiche non vérifiée: ordre={order}")
+    order, _ = directeur_order([failed, unverified], {}, "mock")
+    verdict = "PASS" if order == [] else "FAIL"
+    rc |= 0 if verdict == "PASS" else 1
+    print(f"[{verdict}] aucune fiche vérifiée: ordre={order}")
     return rc
 
 
@@ -652,18 +699,19 @@ def main() -> int:
                 n_tot += 1
                 if a.no_mini:
                     c.gate = {}
-                    n_ok += 1
                 else:
                     raw, _ = engine(fiche_prompt(c), key)
                     c.gate = gate(c, {"raw": raw})
-                    if c.gate["schema"] and c.gate["verbatim"] == c.gate["verbatim_total"]:
-                        n_ok += 1
-                    else:
+                    if not (c.gate["schema"] and c.gate["verbatim"] == c.gate["verbatim_total"]):
                         skipped.append(f"#{pr} {c.comment_id} portes={c.gate}")
                 v, why, wh, bp = mechanical_verdict(c, a.repo, sha, cache, fbk,
                                                     pull.get("body") or "")
                 c.verdict, c.verdict_reason, c.where_head, c.body_pr = v, why, wh, bp
+                if c.gate.get("schema") and c.gate.get("verbatim_total", 0) > 0 and c.gate.get("verbatim") == c.gate.get("verbatim_total"):
+                    n_ok += 1
             except Exception as e:
+                c.gate = {"schema": False, "verbatim": 0, "verbatim_total": 0,
+                          "missing": ["erreur de traitement"]}
                 c.verdict, c.verdict_reason, c.where_head, c.body_pr = "échec", str(e)[:160], "—", "—"
                 skipped.append(f"#{pr} {c.comment_id} {str(e)[:120]}")
             rows.append(c)
@@ -680,7 +728,7 @@ def main() -> int:
     print(md)
     for s in skipped:
         print(f"[écarté] {s}", file=sys.stderr)
-    return 0 if n_ok == n_tot else 1
+    return 0 if n_ok == n_tot and not skipped else 1
 
 
 if __name__ == "__main__":

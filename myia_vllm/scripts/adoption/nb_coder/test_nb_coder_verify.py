@@ -14,6 +14,7 @@ a normaliser. `test_signed_zero_is_deliberately_not_normalised` exists so nobody
 
 Skipped when `mcp` is not importable (the module imports the MCP client at load).
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -130,3 +131,245 @@ def test_diff_text_is_bounded(tmp_path):
     d = v.cell_diffs(a, b)
     assert all(len(x["src_text"]) <= v.CELL_TEXT_CAP + 1 for x in d)
     assert all(len(x["built_text"]) <= v.CELL_TEXT_CAP + 1 for x in d)
+
+
+def test_verify_output_budget_default_is_32768():
+    """The default verifier (critic = GLM-5.3, thinking on) burns a small output
+    budget entirely on reasoning and returns HTTP 200 with ZERO content — measured
+    16/11 (vllm#446): 4 096 and 16 000 both die as error:unparsable, 32 000 renders
+    the verdict. Re-confirmed 17/11 on the #27104 blank creation pass: the driver
+    passes NO --max-tokens, so the CLI default IS the verify budget. This pin keeps
+    it from sliding back to an unusable value in silence. (Pinned on the source line:
+    argparse 3.13 prints no int defaults in --help, so the CLI surface can't show it.)"""
+    src = (Path(__file__).parent / "nb_coder_verify.py").read_text(encoding="utf-8")
+    line = [l for l in src.splitlines() if '"--max-tokens"' in l]
+    assert len(line) == 1 and "default=32768" in line[0]
+
+
+def test_empty_response_gets_one_retry():
+    """18/11 wave-1c: critic (GLM-5.3) returned 200-empty TWICE (308 s and 609 s) at
+    the 32 768 budget — cloud-side empties, not the token-budget case. The verifier
+    must retry ONCE with the shorter-reasoning note before settling on
+    error:unparsable; a retry that answers replaces the empty envelope."""
+    src = (Path(__file__).parent / "nb_coder_verify.py").read_text(encoding="utf-8")
+    assert "verify_retry" in src, "the retry marker must be recorded for the trace"
+    assert src.count("asyncio.run(call_verifier(") == 2, \
+        "exactly two call sites: first attempt + one empty-response retry"
+    assert "RETRY_NOTE" in src, "the retry re-asks with the shorter-reasoning note"
+
+
+# ------------------------------------------------- scope + binary payloads (pilot 16/11)
+
+
+def test_image_swap_changes_the_digest(tmp_path):
+    """Finding 26858 c.17: a display_data image is part of the output's content. Two
+    notebooks whose text output is identical but whose PNG differs must NOT share a
+    fingerprint — before the fix the image was invisible to every digest."""
+    def png(data):
+        return [{"output_type": "display_data",
+                 "data": {"image/png": data, "text/plain": "<Figure>"}}]
+    a = _nb(tmp_path, [_code(png("AAAA"))], "a.ipynb")
+    b = _nb(tmp_path, [_code(png("BBBB"))], "b.ipynb")
+    da, db = v.outputs_digest(a)[0], v.outputs_digest(b)[0]
+    assert da["sha"] != db["sha"], "a swapped image must move the fingerprint"
+    c = _nb(tmp_path, [_code(png("AAAA"))], "c.ipynb")
+    assert v.outputs_digest(c)[0]["sha"] == da["sha"]
+
+
+def test_a_json_only_output_is_not_the_empty_string(tmp_path):
+    """A dict/table display carries `application/json` and often no text/plain at all.
+    Until 03/12 that mime was skipped, so such a cell contributed NOTHING: both sides
+    hashed sha1("") and a changed value was invisible — the `da39a3ee` class of false
+    negative (measured 02/12 on the serving tree, where `is_nontext_mime` had the same
+    hole). The digest must move when the JSON moves, and never be the empty-string one."""
+    def only_json(value):
+        return [{"output_type": "display_data", "data": {"application/json": value}}]
+    a = _nb(tmp_path, [_code(only_json({"rows": 1, "ok": True}))], "a.ipynb")
+    b = _nb(tmp_path, [_code(only_json({"rows": 2, "ok": True}))], "b.ipynb")
+    da, db = v.outputs_digest(a)[0], v.outputs_digest(b)[0]
+    assert da["sha"] != db["sha"], "a changed JSON-only display must move the fingerprint"
+    empty = hashlib.sha1(b"").hexdigest()[:8]
+    assert da["sha"] != empty and db["sha"] != empty, \
+        "a JSON-only display must not fingerprint as the empty string"
+    assert da["bytes"] > 0
+
+
+def test_an_identical_json_output_does_not_move_the_fingerprint(tmp_path):
+    """The marker is stable: a re-execution that produces the same JSON is not a change."""
+    def only_json(value):
+        return [{"output_type": "display_data", "data": {"application/json": value}}]
+    a = _nb(tmp_path, [_code(only_json({"rows": [1, 2, 3]}))], "a.ipynb")
+    b = _nb(tmp_path, [_code(only_json({"rows": [1, 2, 3]}))], "b.ipynb")
+    assert v.outputs_digest(a)[0]["sha"] == v.outputs_digest(b)[0]["sha"]
+
+
+def test_json_key_order_is_not_a_change(tmp_path):
+    """JSON objects have no order, so the fingerprint must sort keys — otherwise two runs
+    that emit the same data in a different insertion order would read as a content change,
+    exactly the class of false positive #445 removed for stdout buffers."""
+    def only_json(value):
+        return [{"output_type": "display_data", "data": {"application/json": value}}]
+    a = _nb(tmp_path, [_code(only_json({"a": 1, "b": 2}))], "a.ipynb")
+    b = _nb(tmp_path, [_code(only_json({"b": 2, "a": 1}))], "b.ipynb")
+    assert v.outputs_digest(a)[0]["sha"] == v.outputs_digest(b)[0]["sha"]
+
+
+def test_prompt_scopes_the_verdict_to_the_deliverable():
+    """4/4 rejects measured on the pilot grains (16/11) were rejecting on facts the
+    verifier cannot observe: chain procedure (claims, MCP, coordinator approval) and
+    convention defects PRE-EXISTING in the source. The prompt must fence those out, or
+    no honest deliverable can ever pass and the verifier measures nothing."""
+    issue = {"title": "t", "body": "b"}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [])
+    assert "Périmètre" in p
+    assert "ne rejette jamais pour ce motif" in p
+    assert "déjà présent à l'identique dans la SOURCE" in p
+    assert "PAR LE LIVRABLE" in p
+
+
+# ------------------------------------------------- call errors reach the trace (21/11)
+
+
+def _run_main(monkeypatch, tmp_path, envs):
+    """Run v.main() with the GitHub fetch and the sk-agent call faked; `envs` are the
+    successive envelopes call_verifier returns. Returns (rc, trace dict)."""
+    src = _nb(tmp_path, [_code([_stream("a\n")])], "src.ipynb")
+    built = _nb(tmp_path, [_code([_stream("b\n")])], "built.ipynb")
+    monkeypatch.setattr(v.nbcd, "app_token", lambda _p: None)
+    monkeypatch.setattr(v.nbcd, "fetch_issue",
+                        lambda *a, **k: {"title": "t", "body": "b", "comments": ""})
+    calls = iter(envs)
+
+    async def fake_call(args, prompt):
+        return next(calls), 1.0
+
+    monkeypatch.setattr(v, "call_verifier", fake_call)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["nb_coder_verify.py", "--issue", "7", "--source-nb",
+                                      str(src), "--built-nb", str(built), "--out-dir",
+                                      str(out)])
+    rc = v.main()
+    return rc, json.loads((out / "verify-7.json").read_text(encoding="utf-8"))
+
+
+def test_call_error_names_the_verdict_and_is_kept(monkeypatch, tmp_path):
+    """21/11 MGS-25: the critic call died at 610 s with no response and the trace said
+    only `error:unparsable` -- sk-agent's error text was dropped. A failed call must
+    name itself in the verdict and keep its error, never pass for an unreadable answer."""
+    err = "call_agent: APITimeoutError('Request timed out.')"
+    rc, t = _run_main(monkeypatch, tmp_path, [{"error": err}])
+    assert rc == 2
+    assert t["verdict"].startswith("error:call-failed: ") and "APITimeoutError" in t["verdict"]
+    assert t["call_error"] == err
+    assert "verify_retry" not in t, "an error envelope is not the cloud-empty case"
+
+
+def test_cloud_empty_keeps_unparsable_after_its_retry(monkeypatch, tmp_path):
+    """A 200 with zero content and no error is still the 18/11 cloud-empty case: one
+    retry, then error:unparsable, with no invented call_error."""
+    rc, t = _run_main(monkeypatch, tmp_path, [{"response": ""}, {"response": ""}])
+    assert rc == 2 and t["verdict"] == "error:unparsable"
+    assert t["verify_retry"] == "empty-response" and "call_error" not in t
+
+
+def test_answer_without_verdict_stays_unparsable(monkeypatch, tmp_path):
+    """Text came back but carries no verdict: that is unparsable, not a call failure."""
+    rc, t = _run_main(monkeypatch, tmp_path, [{"response": "no json here"}])
+    assert rc == 2 and t["verdict"] == "error:unparsable" and "call_error" not in t
+
+
+# ------------------------------------------------- budget-cut answer gets one retry (21/11)
+
+def _run_main_prompts(monkeypatch, tmp_path, envs):
+    """Like _run_main, but also returns the prompts each call received."""
+    prompts = []
+    calls = iter(envs)
+
+    async def fake_call(args, prompt):
+        prompts.append(prompt)
+        return next(calls), 1.0
+
+    src = _nb(tmp_path, [_code([_stream("a\n")])], "src.ipynb")
+    built = _nb(tmp_path, [_code([_stream("b\n")])], "built.ipynb")
+    monkeypatch.setattr(v.nbcd, "app_token", lambda _p: None)
+    monkeypatch.setattr(v.nbcd, "fetch_issue",
+                        lambda *a, **k: {"title": "t", "body": "b", "comments": ""})
+    monkeypatch.setattr(v, "call_verifier", fake_call)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["nb_coder_verify.py", "--issue", "7", "--source-nb",
+                                      str(src), "--built-nb", str(built), "--out-dir",
+                                      str(out)])
+    rc = v.main()
+    return rc, json.loads((out / "verify-7.json").read_text(encoding="utf-8")), prompts
+
+
+_CUT = {"response": '```json\n{"verdict": "reject", "findings": [{"cell": 9, "detail": "Sor',
+        "usage": {"prompt_tokens": 28795, "completion_tokens": 32768}}
+
+
+def test_budget_cut_answer_is_retried_with_the_short_note(monkeypatch, tmp_path):
+    """21/11 CoursIA#27848: completion_tokens == 32 768 and the JSON stops mid-findings.
+    One retry with the truncation note; a retry that answers is the verdict."""
+    ok = {"response": '```json\n{"verdict": "approve", "findings": []}\n```',
+          "usage": {"prompt_tokens": 28795, "completion_tokens": 9000}}
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [_CUT, ok])
+    assert rc == 0 and t["verdict"] == "approve"
+    assert t["verify_retry"] == "truncated"
+    assert len(prompts) == 2 and prompts[1].endswith(v.TRUNCATED_NOTE)
+    assert v.TRUNCATED_NOTE not in prompts[0]
+
+
+def test_budget_cut_twice_names_the_verdict(monkeypatch, tmp_path):
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [_CUT, _CUT])
+    assert rc == 2 and t["verdict"] == "error:truncated" and len(prompts) == 2
+
+
+def test_full_budget_with_a_readable_verdict_is_not_retried(monkeypatch, tmp_path):
+    """Reaching the budget is not a defect when the verdict came through whole."""
+    full = {"response": '```json\n{"verdict": "reject", "findings": []}\n```',
+            "usage": {"prompt_tokens": 1, "completion_tokens": 32768}}
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [full])
+    assert rc == 1 and t["verdict"] == "reject" and "verify_retry" not in t
+    assert len(prompts) == 1
+
+
+def test_unparsable_under_budget_is_not_a_truncation(monkeypatch, tmp_path):
+    """No usage, or usage below the budget: unreadable text stays error:unparsable."""
+    short = {"response": "no json here", "usage": {"completion_tokens": 120}}
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [short])
+    assert rc == 2 and t["verdict"] == "error:unparsable" and len(prompts) == 1
+
+
+# ------------------------------------- sk-agent's "empty model response" error (22/11)
+
+_EMPTY_ERR = "empty model response — agent.invoke produced no output"
+
+
+def test_empty_model_response_error_at_budget_is_retried_short(monkeypatch, tmp_path):
+    """22/11 CoursIA#27893: sk-agent returns the empty answer as an ERROR envelope with
+    completion_tokens at the budget (the critic thought until the cap). One retry with
+    the truncation note; an answer on the retry is the verdict."""
+    cut = {"error": _EMPTY_ERR, "usage": {"prompt_tokens": 48097, "completion_tokens": 32768}}
+    ok = {"response": '```json\n{"verdict": "approve", "findings": []}\n```',
+          "usage": {"prompt_tokens": 48097, "completion_tokens": 7000}}
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [cut, ok])
+    assert rc == 0 and t["verdict"] == "approve"
+    assert t["verify_retry"] == "truncated"
+    assert len(prompts) == 2 and prompts[1].endswith(v.TRUNCATED_NOTE)
+
+
+def test_empty_model_response_error_without_usage_gets_the_empty_note(monkeypatch, tmp_path):
+    """#27780/#27781: same error, zero usage -- the cloud-empty case, RETRY_NOTE."""
+    empty = {"error": _EMPTY_ERR, "usage": {"prompt_tokens": 0, "completion_tokens": 0}}
+    ok = {"response": '```json\n{"verdict": "reject", "findings": []}\n```'}
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [empty, ok])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["verify_retry"] == "empty-response"
+    assert prompts[1].endswith(v.nbcd.RETRY_NOTE)
+
+
+def test_empty_model_response_twice_still_names_the_call_failure(monkeypatch, tmp_path):
+    empty = {"error": _EMPTY_ERR}
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [empty, empty])
+    assert rc == 2 and len(prompts) == 2
+    assert t["verdict"].startswith("error:call-failed: empty model response")

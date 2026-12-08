@@ -1,0 +1,33 @@
+[launcher v3 2026-11-29T05:53:12Z] slot: depart 2026-11-29T06:19:00Z, fin 2026-11-29T08:44:00Z (preavis 25 min deja donne a CoursIA-2)
+[wait 2026-11-29T06:19:20Z] commit=74 % lean=no
+[launch 2026-11-29T06:19:20Z] host commit 74 %
+0, 00000000:01:00.0, 23047 MiB, 82 %
+1, 00000000:02:00.0, 21404 MiB, 84 %
+2, 00000000:72:00.0, 46 MiB, 0 %
+[07:19:21] run_guarded : plafond processus 6.0 GiB, plancher machine 4.0 GiB, journal D:/vllm/.tmp/inkling_bench/window/guard_20261129.log
+[07:19:22] admission : charge de commit 73 % <= 90 % et projection 75.2 % <= 90 % apres engagement de 5.0 GiB (plafond de commit 383.5 GiB) -- demarrage autorise
+[07:19:39] admission GPU : verdict RELEASED pour myia-ai-01#gpu2 -- demarrage autorise
+[07:19:39] gpu-reservation : held ecrit pour myia-ai-01#gpu2 (debut 2026-11-29T06:19:39.175679Z, observation obs-23e4518361a9d9fc) AVANT le lancement -- la reservation existe avant le premier appel CUDA
+[07:20:19] gpu-reservation : held PUBLIE sur ops/gpu-ledger -- la flotte voit la reservation (ED 1 observation(s) -> gpu-ledger/ops/gpu-ledger : gpu-reservation/myia-ai-01.jsonl
+snapshot (cache) refreshed: C:\Users\MYIA\AppData\Local\CoursIA\debt-ledgers\gpu-reservation\snapshots\snapshot.json)
+[07:20:19] anti-orphelin : pid 19836 place dans le Job Object KILL_ON_JOB_CLOSE -- il mourra avec ce lanceur
+[07:20:19] plafond job : 5.00 GiB de memoire commitee (processus + enfants) -- au-dela, les allocations echouent au lieu de swapper
+[07:20:19] enfant demarre en suspension puis repris apres assignation -- la fenetre d'heritage du plafond est fermee
+[07:25:21] suivi : RSS 0.0 GiB, libre 16.7 GiB, 302 s
+[07:30:24] suivi : RSS 0.0 GiB, libre 16.9 GiB, 605 s
+[07:35:27] suivi : RSS 0.0 GiB, libre 16.1 GiB, 907 s
+[07:40:29] suivi : RSS 0.0 GiB, libre 16.6 GiB, 1210 s
+[07:45:32] suivi : RSS 0.0 GiB, libre 15.1 GiB, 1513 s
+[07:50:35] suivi : RSS 0.0 GiB, libre 16.3 GiB, 1815 s
+[07:55:37] suivi : RSS 0.0 GiB, libre 13.7 GiB, 2118 s
+[08:00:40] suivi : RSS 0.0 GiB, libre 15.3 GiB, 2421 s
+[08:05:42] suivi : RSS 0.0 GiB, libre 15.2 GiB, 2723 s
+[08:10:45] suivi : RSS 0.0 GiB, libre 15.5 GiB, 3026 s
+[08:15:47] suivi : RSS 0.0 GiB, libre 16.3 GiB, 3328 s
+[08:20:50] suivi : RSS 0.0 GiB, libre 15.6 GiB, 3630 s
+[08:22:56] termine rc=0 en 3756 s -- sous les deux plafonds (pic RSS 0.0 GiB / 6.0 GiB, RAM libre minimale 11.3 GiB)
+[08:22:56] gpu-reservation : released ecrit pour myia-ai-01#gpu2 (sortie normale) -- hold du 2026-11-29T06:19:39.175679Z ferme a 2026-11-29T07:22:56.083076Z (observation obs-2c0aa494e0325a69)
+[guard rc=0 2026-11-29T07:23:31Z]
+0, 23004 MiB
+1, 21404 MiB
+2, 46 MiB

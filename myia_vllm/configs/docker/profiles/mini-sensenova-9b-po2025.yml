@@ -1,0 +1,130 @@
+# Docker Compose profile — PRODUCTION : SenseNova-Loop-9B-AWQ (tier mini, po-2025) — jsboige/vllm#70
+# ============================================================================
+# STATUT : profil CANONIQUE de production depuis le 2026-12-03, promu après le
+# verdict pré-enregistré de la règle v2 (figée 03/12 ~01:30Z, AVANT lecture de
+# tout score candidat) :
+#   SenseNova (thinking) 85/87/85/80 sur 91 items à oracle exécutable
+#   FrogNano            81/75/78/74/74/74 (6 passes, moyenne 76,0, amplitude 7)
+#   => gain moyen +8,2 items, test de signe exact poolé +49 / -20, p = 0,00064,
+#      chaque passe candidate >= moyenne de l'incumbent, devant sur les 5
+#      sections, 0 item coupé sur 364. MiMo-V2.6 thinking (78,5 ; p = 0,54) et
+#      Bielik-11B (71) ne passent pas la règle.
+#   Record : mémoire `project-frognano-replacement-bench.md`.
+#
+# ROLLBACK ARMÉ (un pas, retour chaud — même port, même nom de modèle servi) :
+#   docker compose -f mini-sensenova-9b-po2025.yml --env-file myia_vllm/.env down
+#   docker compose -f mini-frognano-4b-po2025.yml --env-file myia_vllm/.env up -d
+# Le conteneur FrogNano et son cache de compilation sont CONSERVÉS (arrêtés).
+#
+# ALIAS DE COMPATIBILITÉ : `mini` et `frognano-4b` restent servis. Les quatre
+# presets flotte `mini-*` (roo-extensions) référencent explicitement
+# `frognano-4b` ; les retirer casserait chaque délégation à la seconde de la
+# bascule. Ce sont des alias historiques, à retirer quand les presets auront
+# été repointés (`sensenova-9b`).
+#
+# THINKING ACTIVÉ PAR DÉFAUT (03/12, 2e mesure — corrige le réglage de 06:20Z) :
+# c'est le défaut du template vendeur (`chat_template.jinja:149` ne code que la
+# branche `false`) ET le seul mode où SenseNova bat FrogNano. Mesuré sur CE
+# moteur, 91 items à oracle exécutable, règle v2 figée avant lecture :
+#   thinking OFF, max_tokens 2048 (le défaut de 06:20Z) : 72 / 74
+#     -> moyenne 73,0, -3,0 items contre FrogNano (76,0), français 0,50 contre
+#        0,76 : AUCUN AVANTAGE. Le mode servi ne rapportait rien à la flotte.
+#   thinking ON,  max_tokens 2048 (budget des presets mini-*) : 84 / 83 / 85 / 82
+#     -> moyenne 83,5, +7,5 items, signe poolé +49/-23, p = 0,0029 : ÉTABLI
+#        (4 passes, effectif engagé avant lancer), devant sur les 5 sections.
+#   thinking ON,  max_tokens 16384 (bras d'adoption) : 85 / 87 / 85 / 80,
+#        p = 0,00064 — le budget 2048 ne coûte presque rien en qualité.
+# Coût du raisonnement (mesuré, 364 items) : médiane 178 tokens par item,
+# latence médiane 5,4 s contre 2,4 s sans thinking ; 1,6 % des items (6/364)
+# partent en raisonnement long et sont coupés à 2048 (`finish_reason=length`,
+# `content` vide, le raisonnement est dans `reasoning`). Un plafond client de
+# 4096 supprime l'essentiel de ces coupes (demandé à roo-extensions pour les
+# presets `mini-*`). Un consommateur qui veut la réponse sans délibération
+# l'obtient PAR REQUÊTE :
+#   "chat_template_kwargs": {"enable_thinking": false}  # champ de PREMIER NIVEAU
+#
+# ÉCHANTILLONNAGE PAR DÉFAUT : les valeurs du bras mesuré `sense` (vendor
+# generation_config). Un client peut les remplacer à chaque requête.
+#
+# IMAGE : `vllm-openai-v0320-sensenova:v1` = release stock v0.32.0 épinglée par
+# digest + 5 modules (architecture SenseNova-Loop + embedding AWQ packé). Le
+# répertoire source est dans le dépôt (`configs/docker/overlay_v0320_sensenova/`)
+# et se rebuild à l'identique : l'image n'est PAS un artefact local
+# irréproducible (leçon Genesis).
+#
+# MESURÉ EN PRODUCTION (ce moteur, :5003, 03/12 — bras thinking ON à 2048) :
+# 43,9 tok/s mono-flux, 282 tok/s agrégés à N=8, TTFT médian 0,87 s, VRAM max
+# 14 819 MiB, GPU max 78 °C, 0 erreur, 0 fuite de balise de raisonnement.
+# KV 150 175 tokens à gpu-util 0,85.
+# ----------------------------------------------------------------------------
+services:
+  mini_sensenova_9b:
+    image: vllm-openai-v0320-sensenova:v1
+    container_name: myia_vllm-mini-sensenova-9b
+    runtime: nvidia
+    labels:
+      - "autoheal=False"
+
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - OMP_NUM_THREADS=4
+      - VLLM_LOGGING_LEVEL=INFO
+      # Auth via env natif vLLM (le flag --api-key exposerait la clé dans
+      # `docker inspect`) — même clé que l'ancien tier mini, donc zéro
+      # changement côté consommateurs.
+      - VLLM_API_KEY=${VLLM_API_KEY_MINI}
+      - VLLM_USE_V2_MODEL_RUNNER=0
+      - VLLM_WSL2_ENABLE_PIN_MEMORY=0
+      - HF_HUB_OFFLINE=1
+
+    volumes:
+      - "C:/Users/jsboi/.cache/myia-checkpoints/sensenova-awq-92509028:/checkpoint:ro"
+      - vllm-compile-cache-sensenova-v0320:/root/.cache/vllm
+
+    ports:
+      - "5003:8000"
+
+    ipc: host
+
+    command: >
+      /checkpoint
+      --served-model-name sensenova-9b mini frognano-4b
+      --host 0.0.0.0
+      --port 8000
+      --max-model-len 65536
+      --max-num-seqs 8
+      --max-num-batched-tokens 4096
+      --gpu-memory-utilization 0.85
+      --reasoning-parser qwen3
+      --enable-auto-tool-choice
+      --tool-call-parser qwen3_coder
+      --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20,"min_p":0.0}'
+      --default-chat-template-kwargs '{"enable_thinking": true}'
+
+    deploy:
+      resources:
+        limits:
+          memory: 14g
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 1800s
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+volumes:
+  vllm-compile-cache-sensenova-v0320:

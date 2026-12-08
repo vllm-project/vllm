@@ -7,7 +7,6 @@ import torch
 from torch.nn import Module
 
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
 )
@@ -38,8 +37,6 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 
 class FBGEMMFp8Config(QuantizationConfig):
@@ -169,9 +166,8 @@ class FBGEMMFp8LinearMethod(LinearMethodBase):
         # The param keeps its checkpoint dims; Humming reads the (K, N) layout.
         layer.processed_weight_dims = (0, 1)
         if self.quant_config.use_marlin:
+            # Activations are not quantized for marlin (input_scale_ub unused).
             prepare_fp8_layer_for_marlin(layer)
-            # Activations not quantized for marlin.
-            del layer.input_scale_ub
 
         self.fp8_linear.process_weights_after_loading(layer)
 

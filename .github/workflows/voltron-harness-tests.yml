@@ -1,0 +1,59 @@
+name: voltron harness tests
+
+# The voltron harness and the :5029 service, without GPU, engine or Docker:
+# the suites load the server module against a simulated engine, on ephemeral
+# ports, behind a guard that forbids Docker. Nothing here exercised them before
+# (jsboige/vllm#625): two `NameError`s turned three contracts into 500s in
+# service and only the first real consumer noticed.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "myia_vllm/scripts/testing/voltron_*"
+      - "myia_vllm/scripts/testing/test_voltron_*"
+      # Imported by the modules under test: voltron_harness_server imports
+      # real_task_bench, voltron_harness imports quality_bench_po2025.
+      - "myia_vllm/scripts/testing/real_task_bench.py"
+      - "myia_vllm/scripts/testing/quality_bench_po2025.py"
+      - "myia_vllm/scripts/testing/bench_*_contracts.py"
+      - ".github/workflows/voltron-harness-tests.yml"
+  pull_request:
+    paths:
+      - "myia_vllm/scripts/testing/voltron_*"
+      - "myia_vllm/scripts/testing/test_voltron_*"
+      - "myia_vllm/scripts/testing/bench_*_contracts.py"
+      - "myia_vllm/scripts/testing/real_task_bench.py"
+      - "myia_vllm/scripts/testing/quality_bench_po2025.py"
+      - ".github/workflows/voltron-harness-tests.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: voltron-harness-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  unit:
+    name: Harness unit tests (no GPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python -m pip install --disable-pip-version-check pytest
+      # Directory collection with python_files: a shell glob as the argument
+      # makes pytest fall back to tests/conftest.py (vLLM's own fixtures, which
+      # need the full package) — measured on a Windows seat, exit 4 — and a
+      # listed file set would silently skip the next suite.
+      # --confcutdir: the harness suites never inherit tests/conftest.py.
+      - name: Run the voltron harness suites
+        run: >
+          python -m pytest myia_vllm/scripts/testing
+          -o python_files=test_voltron_*.py
+          --rootdir=. --confcutdir=myia_vllm/scripts/testing
+          -q -p no:cacheprovider

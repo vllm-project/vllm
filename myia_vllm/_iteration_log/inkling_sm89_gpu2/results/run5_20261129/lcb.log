@@ -1,0 +1,10 @@
+[lcb] 0 done, 80 todo -> D:\vllm\.tmp\inkling_bench\results\inkling\lcb.jsonl
+[lcb] 10/80 ok=9 trunc=0 elapsed=72s
+[lcb] 20/80 ok=15 trunc=0 elapsed=99s
+[lcb] 30/80 ok=20 trunc=0 elapsed=183s
+[lcb] 40/80 ok=22 trunc=5 elapsed=496s
+[lcb] 50/80 ok=23 trunc=10 elapsed=780s
+[lcb] 60/80 ok=25 trunc=17 elapsed=1143s
+[lcb] 70/80 ok=25 trunc=27 elapsed=1480s
+[lcb] 80/80 ok=25 trunc=37 elapsed=1921s
+[lcb] DONE in 1921s -> D:\vllm\.tmp\inkling_bench\results\inkling\lcb.jsonl

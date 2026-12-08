@@ -212,12 +212,13 @@ class TouchOnHitFsTier(FileSystemTierManager):
         if not keep:
             # Every block already on disk. The job still has to *finish* on the
             # pool or the manager never clears its per-job state, so enqueue a
-            # task that does nothing. _store_job_keys is kept: the blocks are
-            # in the tier, and the manager derives its "this key is now
-            # offloaded" event from it.
-            if self.events is not None:
-                self._store_job_keys[job_metadata.job_id] = keys
+            # task that does nothing. The job is registered in the upstream
+            # ``_store_jobs`` map so ``get_finished_jobs()`` runs its normal
+            # finished-store bookkeeping: ``mark_present()`` on these keys
+            # (they are in the tier) and the BlockStored event when events
+            # are on.
             self._job_block_counts[job_metadata.job_id] = 0
+            self._store_jobs[job_metadata.job_id] = job_metadata
             self._pool.enqueue_store(job_metadata.job_id, 1, [_noop_store])
             return
 

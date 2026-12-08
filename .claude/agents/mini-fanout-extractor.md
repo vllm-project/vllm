@@ -1,6 +1,6 @@
 ---
 name: mini-fanout-extractor
-description: Orchestre une horde d'appels FrogNano (mini) pour extraire VERBATIM des lignes d'un corpus selon un motif, avec vérification mécanique par shard (grep + comm) et retry ciblé. Usage — tri de logs, inventaires, extraction de lignes par motif/date/regex sur tout fichier texte volumineux. La sortie est un sous-ensemble exact de l'entrée : vérifiable intégralement, coût de vérification ≪ lecture par le parent. Ne délègue RIEN qui exige un calcul ou un jugement.
+description: Orchestre une horde d'appels FrogNano (mini) pour extraire VERBATIM des lignes d'un corpus selon un motif, avec vérification mécanique par shard (grep + comm) et retry ciblé. Usage — tri de logs, inventaires, extraction de lignes par motif/date/regex sur tout fichier texte volumineux. La sortie est un sous-ensemble exact de l'entrée — vérifiable intégralement, coût de vérification ≪ lecture par le parent. Ne délègue RIEN qui exige un calcul ou un jugement.
 model: sonnet
 ---
 

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 
-use crate::{Result, Tokenizer};
+use crate::{AddedTokens, Result, Tokenizer, parse_checkpoint_json};
 
 /// Default regex pattern used when loading tiktoken from a BPE file. This is
 /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
@@ -143,6 +143,9 @@ struct TokenMetadata {
     /// Reserved-slot placeholders are not in this set (they default to
     /// special and get skipped).
     non_special_added_ids: FxHashSet<u32>,
+    /// Spellings of `non_special_added_ids`, the tokens
+    /// [`AddedTokens::NonSpecial`] still matches.
+    non_special_added_tokens: Vec<String>,
     /// Raw token string by token id. Base BPE tokens are represented with
     /// lossy UTF-8, matching decode behavior for byte sequences that are not
     /// valid UTF-8 on their own.
@@ -288,7 +291,7 @@ impl TiktokenTokenizer {
             config.pattern,
         )
         .map_err(|error| {
-            tokenizer_error!(
+            backend!(
                 "failed to create riptoken tokenizer from {}: {error}",
                 path.display()
             )
@@ -315,7 +318,7 @@ impl TiktokenTokenizer {
             config.pattern,
         )
         .map_err(|error| {
-            tokenizer_error!(
+            backend!(
                 "failed to create tiktoken-rs tokenizer from {}: {error}",
                 path.display()
             )
@@ -342,7 +345,7 @@ struct LoadedTiktokenConfig {
 impl LoadedTiktokenConfig {
     fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path).map_err(|error| {
-            tokenizer_error!(
+            backend!(
                 "failed to read tiktoken file {}: {}",
                 path.display(),
                 error.as_report()
@@ -356,15 +359,14 @@ impl LoadedTiktokenConfig {
             }
             let mut parts = line.split_whitespace();
             let token_b64 =
-                parts.next().ok_or_else(|| tokenizer_error!("missing token in tiktoken file"))?;
-            let rank_str =
-                parts.next().ok_or_else(|| tokenizer_error!("missing rank in tiktoken file"))?;
+                parts.next().ok_or_else(|| backend!("missing token in tiktoken file"))?;
+            let rank_str = parts.next().ok_or_else(|| backend!("missing rank in tiktoken file"))?;
             let token_bytes = base64::engine::general_purpose::STANDARD
                 .decode(token_b64)
-                .map_err(|error| tokenizer_error!("invalid base64 in tiktoken file: {error}"))?;
+                .map_err(|error| backend!("invalid base64 in tiktoken file: {error}"))?;
             let rank: u32 = rank_str
                 .parse()
-                .map_err(|error| tokenizer_error!("invalid rank in tiktoken file: {error}"))?;
+                .map_err(|error| backend!("invalid rank in tiktoken file: {error}"))?;
             encoder.insert(token_bytes, rank);
         }
 
@@ -377,7 +379,7 @@ impl LoadedTiktokenConfig {
             .filter(|p| p.exists())
             .and_then(|config_path| {
                 let content = std::fs::read_to_string(&config_path).ok()?;
-                serde_json::from_str(&content).ok()
+                parse_checkpoint_json(&content).ok()
             })
             .map(|config: TiktokenTokenizerConfig| config.added_tokens_decoder)
             .unwrap_or_default();
@@ -387,7 +389,7 @@ impl LoadedTiktokenConfig {
             .filter(|p| p.exists())
             .and_then(|config_path| {
                 let content = std::fs::read_to_string(&config_path).ok()?;
-                serde_json::from_str(&content).ok()
+                parse_checkpoint_json(&content).ok()
             });
         let vocab_size_from_config = model_config.as_ref().and_then(|c| c.effective_vocab_size());
 
@@ -412,11 +414,13 @@ impl LoadedTiktokenConfig {
                 Default::default(),
             );
         let mut non_special_added_ids: FxHashSet<u32> = FxHashSet::default();
+        let mut non_special_added_tokens = Vec::new();
         for id in num_base_tokens..reserved_end {
             let name = match added_tokens_by_id.get(&id) {
                 Some(token) => {
                     if !token.special {
                         non_special_added_ids.insert(id);
+                        non_special_added_tokens.push(token.content.clone());
                     }
                     token.content.clone()
                 }
@@ -445,6 +449,7 @@ impl LoadedTiktokenConfig {
                 num_base_tokens,
                 vocab_upper_bound: reserved_end,
                 non_special_added_ids,
+                non_special_added_tokens,
                 token_by_id,
             },
             pattern,
@@ -453,19 +458,34 @@ impl LoadedTiktokenConfig {
 }
 
 impl Tokenizer for TiktokenTokenizer {
-    fn encode(&self, text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        text: &str,
+        _add_special_tokens: bool,
+        added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
         // Tiktoken does not have a separate add_special_tokens toggle; both
         // backends recognize registered special tokens in the input.
-        Ok(match &self.backend {
-            Backend::Riptoken(backend) => backend.encode(text),
-            Backend::TiktokenRs(backend) => backend.encode(text),
-        })
-    }
-
-    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(match &self.backend {
-            Backend::Riptoken(backend) => backend.inner.encode_ordinary(text),
-            Backend::TiktokenRs(backend) => backend.inner.encode_ordinary(text),
+        Ok(match added_tokens {
+            AddedTokens::All => match &self.backend {
+                Backend::Riptoken(backend) => backend.encode(text),
+                Backend::TiktokenRs(backend) => backend.encode(text),
+            },
+            AddedTokens::NonSpecial => {
+                // Every added token is registered as a tiktoken special token,
+                // so allow only the ones not flagged `special`.
+                // TODO: avoid collecting `allowed_special` every time this method is called.
+                let allowed_special: HashSet<&str> =
+                    self.metadata.non_special_added_tokens.iter().map(String::as_str).collect();
+                match &self.backend {
+                    Backend::Riptoken(backend) => backend.inner.encode(text, &allowed_special),
+                    Backend::TiktokenRs(backend) => backend.inner.encode(text, &allowed_special).0,
+                }
+            }
+            AddedTokens::None => match &self.backend {
+                Backend::Riptoken(backend) => backend.inner.encode_ordinary(text),
+                Backend::TiktokenRs(backend) => backend.inner.encode_ordinary(text),
+            },
         })
     }
 
@@ -517,7 +537,7 @@ impl Tokenizer for TiktokenTokenizer {
     fn vocab_size(&self) -> usize {
         // Exclusive upper bound on token ids the tokenizer can decode (BPE base
         // tokens plus the registered special/reserved slots), used to range-check
-        // `allowed_token_ids` so tiktoken models are not exempt from validation.
+        // `bad_words` token IDs so tiktoken models are not exempt from validation.
         self.metadata.vocab_upper_bound as usize
     }
 }
@@ -532,7 +552,9 @@ fn detect_bpe_pattern(config: &TiktokenModelConfig) -> &'static str {
     let model_type = config.effective_model_type();
 
     match model_type {
-        Some("kimi" | "kimi_k2" | "kimi_k25" | "kimi_k3" | "deepseek_v3") => KIMI_PATTERN,
+        Some("kimi" | "kimi_k2" | "kimi_k25" | "kimi_k3" | "kimi_k31" | "deepseek_v3") => {
+            KIMI_PATTERN
+        }
         _ => CL100K_BASE_PATTERN,
     }
 }
@@ -549,7 +571,7 @@ mod tests {
         CL100K_BASE_PATTERN, KIMI_PATTERN, TiktokenModelConfig, TiktokenTokenizer,
         TiktokenTokenizerConfig, detect_bpe_pattern,
     };
-    use crate::Tokenizer;
+    use crate::{AddedTokens, Tokenizer};
 
     macro_rules! config_json {
         ($($json:tt)+) => {
@@ -760,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn tiktoken_ordinary_bypasses_every_registered_added_token() {
+    fn tiktoken_added_token_policies_select_registered_tokens() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let bpe_path = write_synthetic_bpe_file(dir.path());
         fs::write(
@@ -789,6 +811,14 @@ mod tests {
                 vec![259]
             );
             assert_eq!(backend.encode_ordinary(input).unwrap(), expected);
+
+            let mut non_special = b"<|im_end|>".map(u32::from).to_vec();
+            non_special.push(258);
+            non_special.extend(b"<|reserved_token_259|>".map(u32::from));
+            assert_eq!(
+                backend.encode_with(input, false, AddedTokens::NonSpecial).unwrap(),
+                non_special
+            );
         }
     }
 
@@ -818,6 +848,7 @@ mod tests {
     fn tiktoken_detects_kimi_pattern_from_model_type() {
         let kimi = config_json!({ "model_type": "kimi_k25" });
         let kimi_k3 = config_json!({ "model_type": "kimi_k3" });
+        let kimi_k31 = config_json!({ "model_type": "kimi_k31" });
         let baseten_kimi = config_json!({ "model_type": "deepseek_v3" });
         let nested_kimi = config_json!({
             "model_type": "composite_wrapper",
@@ -832,6 +863,7 @@ mod tests {
 
         assert_eq!(detect_bpe_pattern(&kimi), KIMI_PATTERN);
         assert_eq!(detect_bpe_pattern(&kimi_k3), KIMI_PATTERN);
+        assert_eq!(detect_bpe_pattern(&kimi_k31), KIMI_PATTERN);
         assert_eq!(detect_bpe_pattern(&baseten_kimi), KIMI_PATTERN);
         assert_eq!(detect_bpe_pattern(&nested_kimi), CL100K_BASE_PATTERN);
         assert_eq!(detect_bpe_pattern(&generic), CL100K_BASE_PATTERN);
