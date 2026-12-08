@@ -34,11 +34,8 @@ _SM100F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
     **{m: (6, 4, 16) for m in range(33, MAX_FUSED_M + 1)},
 }
 
-# Split-K configs tuned on SM120 (RTX PRO 6000 Blackwell) for both Qwen4Exp
-# shapes, (rank, HC, K) = (256, 4, 8192) and (320, 4, 10240): within 5% of the
-# per-shape best at every M, and 27-57% less time than the SM100f table, which
-# is slower than cuBLAS + hc_silu there. Within 6% of the best on SM121 (GB10).
-_SM120_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
+# Split-K configs for SM12x, measured on SM120 and SM121 (K = 8192, 10240).
+_SM120F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
     **{m: (2, 5, 8) for m in range(5, 17)},
     **{m: (2, 4, 16) for m in range(17, MAX_FUSED_M + 1)},
 }
@@ -58,7 +55,7 @@ class HcDownSiluGemm:
         self.k = k
         self._prefetch_pdl_weights = prefetch_pdl_weights
         self._splitk_plans = (
-            _SM120_TUNED_SPLITK
+            _SM120F_TUNED_SPLITK
             if current_platform.is_device_capability_family(120)
             else _SM100F_TUNED_SPLITK
         )
