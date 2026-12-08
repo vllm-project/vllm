@@ -225,6 +225,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
 
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return bool(self._connectors) and all(
+            c.supports_transfer_polling for c in self._connectors
+        )
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
@@ -259,6 +265,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def requires_kv_delivery(self) -> bool:
         return any(c.requires_kv_delivery for c in self._connectors)
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        return any(c.has_unordered_loads for c in self._connectors)
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         children = [
@@ -282,6 +292,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        children = [
+            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).requests_sliding_window_replay(c)
+            for c in children
+        )
+
+    @classmethod
     def _get_connector_classes_and_configs(
         cls, vllm_config: "VllmConfig"
     ) -> list[tuple[type[KVConnectorBaseType], "VllmConfig"]]:
@@ -293,9 +316,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
-            engine_id = ktc.get("engine_id", vllm_config.kv_transfer_config.engine_id)
             temp_config.kv_transfer_config = KVTransferConfig(
-                **ktc, engine_id=engine_id
+                **{"engine_id": vllm_config.kv_transfer_config.engine_id, **ktc}
             )
             ret.append(
                 (

@@ -55,6 +55,7 @@ from ..translation.protocol import (
     TranslationSegment,
     TranslationStreamResponse,
 )
+from .temperature_fallback import generate_with_temperature_fallback
 
 SpeechToTextResponse: TypeAlias = (
     TranscriptionResponse | TranslationResponse | TranscriptionResponseDiarized
@@ -545,6 +546,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
             for idx in range(len(engine_inputs))
         ]
+        # Protocol default is not copied onto duck-typed ASR models.
+        supports_temperature_fallback = getattr(
+            self.model_cls, "supports_temperature_fallback", False
+        )
         list_result_generator = []
         try:
             for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
@@ -569,6 +574,22 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,
+                    )
+                elif (
+                    self.task_type == "transcribe"
+                    and supports_temperature_fallback
+                    and not request.stream
+                    and sampling_params.temperature == 0
+                ):
+                    generator = generate_with_temperature_fallback(
+                        self.engine_client.generate,
+                        engine_input,
+                        sampling_params,
+                        request_id_item,
+                        vocab_size=self.model_config.get_vocab_size(),
+                        long_form=len(engine_inputs) > 1,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
                     )
                 else:
                     generator = self.engine_client.generate(
