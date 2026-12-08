@@ -1701,7 +1701,9 @@ class KnowLineStrategy(ReadStrategy):
                 }
             )
         )
-        return params.chat_template_kwargs | {"chat_template": params.chat_template}
+        return merge_kwargs(
+            params.chat_template_kwargs, {"chat_template": params.chat_template}
+        )
 
     def _as_trained(self, question: Question) -> Question:
         """Use the trained labels and options for OpenAI decisions questions."""

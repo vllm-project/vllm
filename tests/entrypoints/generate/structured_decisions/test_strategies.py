@@ -1955,6 +1955,33 @@ async def test_knowline_refuses_unsupported_inputs(knowline_reader, extra, reaso
 
 
 @pytest.mark.asyncio
+async def test_knowline_trusted_request_template(
+    knowline_reader, knowline_tokenizer, monkeypatch
+):
+    renderer = knowline_reader.context.online_renderer.renderer
+    monkeypatch.setattr(
+        renderer,
+        "chat_template_config",
+        ChatTemplateConfig(trust_request_chat_template=True),
+    )
+    engine = knowline_reader.context.engine_client
+    request = StructuredDecisionRequest(
+        model=engine.model_config.model,
+        state="short",
+        questions={"q": {"type": "noul"}},
+        chat_template_kwargs={
+            "chat_template": "{{ 'MARKER-' ~ (6 * 7) ~ '-EVAL' }}"
+            + knowline_tokenizer.chat_template
+        },
+    )
+    response = await serving(engine, knowline_reader).create_decision(request)
+    assert not isinstance(response, ErrorResponse), response
+    prompt = engine.generate.call_args.args[0]
+    text = knowline_tokenizer.decode(prompt["prompt_token_ids"])
+    assert text.startswith("MARKER-42-EVAL")
+
+
+@pytest.mark.asyncio
 async def test_knowline_rejects_state_and_question_overflow(
     knowline_context, monkeypatch
 ):
