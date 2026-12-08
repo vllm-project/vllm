@@ -36,7 +36,7 @@ CI_ONLY = {"nixl-cu13"}
 # Preinstalled at a version other than the lock's; their compatibility with
 # the locked packages is still checked by `verify`.
 IMAGE_OWNED = {
-    # The vLLM wheel install upgrades it for cuda-core and nccl4py (>= 1.5.4).
+    # The requirements/cuda.txt install upgrades it for cuda-core and nccl4py.
     "cuda-pathfinder",
 }
 # (package, dependency) requirements that are intentionally not met.
