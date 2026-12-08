@@ -1786,6 +1786,9 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                # Recomputing a failed KV load can roll a request back below them.
+                strip_computed_prompt_embeds=self.connector is None
+                or not self.recompute_kv_load_failures,
             )
             for req in scheduled_new_reqs
         ]

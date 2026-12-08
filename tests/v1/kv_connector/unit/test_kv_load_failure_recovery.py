@@ -4,11 +4,16 @@
 from collections.abc import Callable
 
 import pytest
+import torch
 
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
+    EOS_TOKEN_ID,
     create_mock_connector,
     create_model_runner_output,
     create_request,
@@ -67,6 +72,38 @@ def test_failed_receive_completion_honors_failure_policy(policy):
         assert request.num_computed_tokens == 0
         next_output = scheduler.schedule()
         assert request.request_id in next_output.num_scheduled_tokens
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_prompt_embeds_of_loaded_tokens_sent_unless_recomputing(policy):
+    """Workers are sent only the prompt_embeds rows past KV loaded by the
+    connector, unless a failed load can roll the request back below them."""
+    scheduler = create_scheduler(create_vllm_config(kv_load_failure_policy=policy))
+    block_size = scheduler.block_size
+    init_none_hash(sha256)
+    sampling_params = SamplingParams(max_tokens=4)
+    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    request = Request(
+        request_id="pe",
+        prompt_token_ids=None,
+        sampling_params=sampling_params,
+        pooling_params=None,
+        prompt_embeds=torch.randn(3 * block_size, 8),
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    scheduler.add_request(request)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.return_value = (
+        2 * block_size,
+        False,
+    )
+
+    (new_req,) = scheduler.schedule().scheduled_new_reqs
+
+    offset = 2 * block_size if policy == "fail" else 0
+    assert new_req.prompt_embeds_offset == offset
+    assert new_req.prompt_embeds is not None and request.prompt_embeds is not None
+    torch.testing.assert_close(new_req.prompt_embeds, request.prompt_embeds[offset:])
 
 
 @pytest.mark.parametrize(

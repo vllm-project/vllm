@@ -801,6 +801,38 @@ def test_max_num_active_seqs_caps_admission():
     assert scheduler.max_num_running_reqs == 16
 
 
+def test_new_request_sends_only_uncached_prompt_embeds():
+    """A request sends workers only the prompt_embeds rows past its prefix-cache
+    hit: B shares two cached 16-row blocks with A."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    init_none_hash(sha256)
+    block_hasher = get_request_block_hasher(16, sha256)
+    shared = torch.randn(40, 8)
+
+    def request(request_id: str) -> Request:
+        sampling_params = SamplingParams(max_tokens=4)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            prompt_embeds=torch.cat([shared, torch.randn(8, 8)]),
+            block_hasher=block_hasher,
+        )
+
+    scheduler.add_request(request("a"))
+    (new_a,) = scheduler.schedule().scheduled_new_reqs
+    assert new_a.prompt_embeds_offset == 0
+    scheduler.add_request(b := request("b"))
+    (new_b,) = scheduler.schedule().scheduled_new_reqs
+
+    assert new_b.prompt_embeds_offset == 32
+    assert b.prompt_embeds is not None and new_b.prompt_embeds is not None
+    torch.testing.assert_close(new_b.prompt_embeds, b.prompt_embeds[32:])
+    assert new_b.prompt_len == 48
+
+
 def _bind_hisparse_connector(scheduler):
     connector = object.__new__(HiSparseConnector)
     connector.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
