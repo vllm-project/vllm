@@ -1486,6 +1486,12 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
 
             merged_mm_kwargs["images_kwargs"] = image_scoped_kwargs
 
+        if self.info.ctx.model_config.supports_image_temporal_dedup:
+            merged_mm_kwargs["images_kwargs"] = {
+                **merged_mm_kwargs.get("images_kwargs", {}),
+                "temporal_patch_size": 1,
+            }
+
         if "videos_kwargs" in merged_mm_kwargs:
             merged_mm_kwargs["videos_kwargs"] = self.info._get_hf_video_kwargs(
                 merged_mm_kwargs["videos_kwargs"]
@@ -1962,6 +1968,7 @@ class Qwen3VLForConditionalGeneration(
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
+    supports_image_temporal_dedup = True
 
     supported_video_pruning_methods = ("evs", "vidcom2")
 

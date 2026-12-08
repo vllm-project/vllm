@@ -242,6 +242,13 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     `multimodal_config.mm_device_do_normalize`.
     """
 
+    supports_image_temporal_dedup: ClassVar[bool] = False
+    """
+    A flag that indicates whether the processor can send each image as one frame
+    instead of HF's `temporal_patch_size` identical copies, because this model
+    repeats the frame on the device.
+    """
+
     supports_tower_connector_lora: ClassVar[bool] = False
     """
     A flag that indicates whether this model supports

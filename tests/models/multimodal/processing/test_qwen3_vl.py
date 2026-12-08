@@ -129,6 +129,37 @@ def test_processor_partial_scoped_image_size(model_id: str) -> None:
 
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])
+def test_processor_sends_single_frame_images(model_id: str) -> None:
+    """Images are sent as one frame, the first of the identical frames HF
+    makes, which the vision tower repeats. Videos keep all their frames."""
+    ctx = build_model_context(
+        model_id,
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    assert isinstance(processor.info, Qwen3VLProcessingInfo)
+    image = np.random.default_rng(0).integers(0, 256, (128, 160, 3), dtype=np.uint8)
+    mm_items = processor.info.parse_mm_data(
+        {"image": [image], **_build_video_mm_data(num_frames=8)}
+    )
+    outputs = processor._apply_hf_processor_main(mm_items, {})
+
+    image_processor = processor.info.get_image_processor()
+    mm_config = ctx.model_config.get_multimodal_config()
+    hf_outputs = image_processor(
+        images=[image], return_tensors="pt", **mm_config.merge_mm_processor_kwargs({})
+    )
+    hf_pixels = hf_outputs["pixel_values"]
+    frames = hf_pixels.unflatten(-1, (3, image_processor.temporal_patch_size, -1))
+    # HF fills both frames of an image patch with the same pixels.
+    assert frames.shape[2] == 2
+    assert torch.equal(frames[:, :, 0], frames[:, :, 1])
+    assert torch.equal(outputs["pixel_values"], frames[:, :, 0].flatten(1))
+    assert torch.equal(outputs["image_grid_thw"], hf_outputs["image_grid_thw"])
+    assert outputs["pixel_values_videos"].shape[-1] == hf_pixels.shape[-1]
+
+
+@pytest.mark.parametrize("model_id", [MODEL_ID])
 def test_processor_partial_scoped_video_size(model_id: str) -> None:
     """Partial scoped video `size` must be completed and applied before HF."""
     ctx = build_model_context(

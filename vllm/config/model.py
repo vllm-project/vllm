@@ -2270,6 +2270,10 @@ class ModelConfig:
         return self._model_info.supports_multimodal_raw_input_only
 
     @property
+    def supports_image_temporal_dedup(self) -> bool:
+        return self._model_info.supports_image_temporal_dedup
+
+    @property
     def supports_multimodal_inputs(self) -> bool:
         return self._cached_supports_multimodal_inputs()
 
