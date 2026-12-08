@@ -95,6 +95,10 @@ pub enum Error {
         modality: llm_multimodal::Modality,
     },
     #[error(
+        "`{modality}` features without encoder inputs require an engine that consumes encoder outputs from an EC or KV transfer"
+    )]
+    MissingEncoderInput { modality: String },
+    #[error(
         "failed to prepare media after the last preprocessed feature range, ending at offset {offset}"
     )]
     MediaAfterPreprocessed {
@@ -245,6 +249,7 @@ impl Error {
             | Self::MmLimitExceeded { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
+            | Self::MissingEncoderInput { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
             }

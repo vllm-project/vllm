@@ -1031,6 +1031,58 @@ async fn chat_and_responses_reject_non_object_tool_parameters() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn openai_routes_strip_billing_headers_only_from_system_messages() {
+    let header = "x-anthropic-billing-header: cch=123";
+    let system_text = format!("{header}\nInstructions");
+    let system_parts = json!([
+        {"type": "text", "text": system_text},
+        {"type": "text", "text": header},
+    ]);
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_text},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_parts},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "instructions": system_text, "input": header}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "input": [
+                {"type": "message", "role": "system", "content": system_text},
+                {"type": "message", "role": "user", "content": header},
+            ]}),
+        ),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| {
+                let prompt =
+                    token_ids(&format!("system: Instructions\nuser: {header}\nassistant:"));
+                assert_eq!(decode_prompt_token_ids(request).unwrap(), prompt, "{route}");
+            },
+        )
+        .await;
+        let (status, response) = post_json(&mut app, route, body).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {response}");
+        engine_task.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn scale_out_generate_route_follows_api_server_options() {
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-api-server-options",
@@ -3383,6 +3435,118 @@ async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     // the prompt as the chat route would.
     assert_eq!(generate_json["prompt_token_ids"], expected_prompt_token_ids);
     engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_preserves_decode_options_and_stops_on_generate() {
+    let mut render_app = test_render_app();
+
+    let (status, mut chat_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "request_id": "decode-opts-chat",
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 12,
+            "stop": ["END"],
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat_rendered}");
+    assert_eq!(chat_rendered["sampling_params"]["stop"], json!(["END"]));
+    assert_eq!(
+        chat_rendered["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        chat_rendered["sampling_params"]["skip_special_tokens"],
+        json!(false)
+    );
+
+    // Submitting the rendered body to `/inference/v1/generate` enforces the
+    // stop string, keeps it in the decoded text, and preserves special tokens.
+    chat_rendered["output_mode"] = json!("text");
+    let mut first_chunk = vec![FAKE_BOS_TOKEN_ID];
+    first_chunk.extend(bytes_to_token_ids(b"say "));
+    let output_specs = vec![
+        (first_chunk, None),
+        (
+            bytes_to_token_ids(b"ENDmore"),
+            Some(EngineCoreFinishReason::Length),
+        ),
+    ];
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-render-decode-options",
+        move |request_id| engine_outputs_for_request(request_id, output_specs.clone()),
+        |_request| {},
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut generate_app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["render-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let (status, generate_json) =
+        post_json(&mut generate_app, "/inference/v1/generate", chat_rendered).await;
+    assert_eq!(status, StatusCode::OK, "{generate_json}");
+    assert_eq!(generate_json["choices"][0]["text"], "<bos>say END");
+    assert_eq!(generate_json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(generate_json["choices"][0]["stop_reason"], "END");
+    engine_task.finish().await;
+
+    let (status, completion_rendered) = post_json(
+        &mut render_app,
+        "/v1/completions/render",
+        json!({
+            "request_id": "decode-opts-cmpl",
+            "model": "render-model",
+            "prompt": "hello",
+            "max_tokens": 8,
+            "stop": "END",
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completion_rendered}");
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["stop"],
+        json!(["END"])
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["skip_special_tokens"],
+        json!(true)
+    );
+
+    let (status, empty_stop_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 8,
+            "stop": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_stop_rendered}");
+    let sampling_params = empty_stop_rendered["sampling_params"]
+        .as_object()
+        .expect("sampling_params object");
+    assert!(!sampling_params.contains_key("stop"));
+    assert!(!sampling_params.contains_key("include_stop_str_in_output"));
+    assert!(!sampling_params.contains_key("skip_special_tokens"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6605,6 +6769,63 @@ async fn generate_expands_content_parts_after_features() {
     engine_task.finish().await;
 }
 
+/// With the SHM processor cache, an image prepared from raw media carries a
+/// cache address instead of `pixel_values`. It still reaches an engine that
+/// is no EC or KV consumer: only inline features face the encoder-input gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+            .expect("decode render response");
+    let placeholder = &rendered["features"]["mm_placeholders"]["image"][0];
+    let offset = placeholder["offset"].as_u64().unwrap() as usize;
+    let length = placeholder["length"].as_u64().unwrap() as usize;
+    let mut token_ids: Vec<u32> =
+        serde_json::from_value(rendered["token_ids"].clone()).expect("decode token IDs");
+    token_ids.splice(offset..offset + length, [151655]);
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            // Room for the image's 4.8 MB of `pixel_values`.
+            data_buffer_size: 1 << 24,
+            max_object_size: 1 << 23,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-generate-shm-content-parts",
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert!(data.contains_key("address"), "{:?}", data.keys());
+            assert!(!features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat.with_mm_processor_cache(Some(cache))),
+        "/inference/v1/generate",
+        json!({
+            "token_ids": token_ids,
+            "content_parts": [{"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "image-1"}],
+            "sampling_params": {},
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
 /// A `content_parts` placeholder before the last `features` range is left
 /// unexpanded, so its image finds no placeholder: a 400, as in Python.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6739,6 +6960,10 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
     let rendered: serde_json::Value =
         serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
             .expect("decode render response");
+    // The same CPU-only item sent as `kwargs_data` has no encoder input either.
+    let mut as_kwargs = rendered.clone();
+    let features = &mut as_kwargs["features"];
+    features["kwargs_data"] = features["mm_metadata"].take();
     let mut ready = default_ready_response();
     ready.allow_missing_mm_embeddings = true;
     let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
@@ -6754,11 +6979,14 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
     let mut app = multimodal_generate_app(chat);
 
     // Like Python, only a JSON `true` requests remote prefill.
-    for kv_transfer_params in [
-        None,
-        Some(json!({"do_remote_prefill": false})),
-        Some(json!({"do_remote_prefill": "true"})),
-    ] {
+    for (rendered, kv_transfer_params) in [&rendered, &as_kwargs].into_iter().flat_map(|rendered| {
+        [
+            None,
+            Some(json!({"do_remote_prefill": false})),
+            Some(json!({"do_remote_prefill": "true"})),
+        ]
+        .map(|params| (rendered, params))
+    }) {
         let mut request = rendered.clone();
         if let Some(kv_transfer_params) = kv_transfer_params {
             request["kv_transfer_params"] = kv_transfer_params;
@@ -6883,9 +7111,13 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
     let ec_transfer_params = json!({"do_remote_encode": false});
     rendered["ec_transfer_params"] = ec_transfer_params.clone();
     let placeholder = rendered["features"]["mm_placeholders"]["image"][0].clone();
+    // An EC consumer reports that it accepts features without encoder inputs.
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
 
-    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
         b"engine-generate-metadata-only-with-ec",
+        ready,
         |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
         move |request| {
             let features = request.mm_features.as_ref().expect("multimodal features");
@@ -12231,11 +12463,16 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
         2,
     ));
     let cached_replacement = Arc::downgrade(&replacement);
-    let (stored, _) = cache.put_or_inline(
-        "mm-hash-0",
-        (item, replacement),
-        std::num::NonZeroUsize::MIN,
-    );
+    let stored = cache
+        .put_or_inline(
+            "mm-hash-0",
+            vllm_chat::multimodal::MmCacheItem {
+                data: item,
+                replacement,
+            },
+            std::num::NonZeroUsize::MIN,
+        )
+        .data;
     assert!(
         stored.contains_key("address"),
         "item should be stored in shm"
@@ -15061,6 +15298,63 @@ async fn tokenize_chat_continue_final_vs_new_assistant_differs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn tokenize_chat_replays_assistant_refusal_as_its_text() {
+    let (mut app, _engine_task) = test_app().await;
+    let mut tokenize = async |assistant: serde_json::Value| {
+        post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [
+                    {"role": "user", "content": "Can you share private details?"},
+                    assistant,
+                    {"role": "user", "content": "What alternative did you suggest?"},
+                ],
+            }),
+        )
+        .await
+    };
+    let refusal = "I cannot provide private details, but can suggest public sources.";
+    let (status, as_text) = tokenize(json!({"role": "assistant", "content": refusal})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, without_refusal) = tokenize(json!({"role": "assistant", "content": null})).await;
+
+    for (assistant, expected) in [
+        (json!({"role": "assistant", "refusal": refusal}), &as_text),
+        (
+            json!({"role": "assistant", "content": null, "refusal": refusal}),
+            &as_text,
+        ),
+        (
+            json!({"role": "assistant", "content": [], "refusal": refusal}),
+            &as_text,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "refusal": ""}),
+            &without_refusal,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "refusal": null}),
+            &without_refusal,
+        ),
+    ] {
+        let (status, body) = tokenize(assistant.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{assistant}");
+        assert_eq!(&body, expected, "{assistant}");
+    }
+
+    // A non-string refusal is a 400 even beside non-empty content, which Python
+    // accepts and ignores: the field's type is a string.
+    for content in [json!(null), json!("answer")] {
+        let (status, _) =
+            tokenize(json!({"role": "assistant", "content": content, "refusal": 1})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "content: {content}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn world_size_endpoint_is_dev_mode_only() {
     let (mut app, _engine_task) = test_app().await;
     let response = app
@@ -17035,6 +17329,30 @@ async fn request_validation_reports_canonical_param_across_routes() {
             ),
             Some("stop"),
         ),
+        (
+            "/v1/chat/completions",
+            with_patch(
+                chat_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/v1/completions",
+            with_patch(
+                completion_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/inference/v1/generate",
+            with_patch(
+                generate_base.clone(),
+                json!({"sampling_params": {"repetition_detection": {"max_pattern_size": 4}}}),
+            ),
+            Some("repetition_detection"),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body} -> {json}");
@@ -17047,6 +17365,13 @@ async fn request_validation_reports_canonical_param_across_routes() {
             Some(&expected_value),
             "{uri} {body} -> {json}"
         );
+        if expected_param == Some("repetition_detection") {
+            let message = json["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("`min_count` must be at least 2"),
+                "{uri} {body} -> {json}"
+            );
+        }
     }
 
     // Valid values previously rejected by `validator`'s artificial bounds are
@@ -17067,6 +17392,34 @@ async fn request_validation_reports_canonical_param_across_routes() {
     );
     let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+}
+
+/// Like Python, omitted `repetition_detection` fields default to 0, so these
+/// disabled forms are accepted and never reach the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_accept_disabled_repetition_detection() {
+    for repetition_detection in [
+        json!({}),
+        json!({"max_pattern_size": 0}),
+        json!({"min_count": 3}),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            |request| {
+                let sampling_params = request.sampling_params.as_ref().expect("sampling params");
+                assert_eq!(sampling_params.repetition_detection, None);
+            },
+        )
+        .await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "repetition_detection": repetition_detection,
+        });
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+        engine_task.await.expect("mock engine task");
+    }
 }
 
 mod beam_search {
