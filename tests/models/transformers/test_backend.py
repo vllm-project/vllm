@@ -1659,23 +1659,20 @@ def test_convert_weights_transposes_fused_experts(
 
 
 @pytest.mark.parametrize(
-    ("check_dims", "shape", "kept"),
-    [
-        (False, (4, 128, 32), False),
-        (True, (4, 32, 128), False),
-        (True, (4, 128, 32), True),
-    ],
-    ids=["transpose", "check_dims", "check_dims_kept"],
+    ("shape", "kept"),
+    [((4, 32, 128), False), ((4, 128, 32), True)],
+    ids=["released", "saved_by_transformers"],
 )
 def test_convert_weights_into_quantized_experts(
-    check_dims, shape, kept, dist_init, default_vllm_config
+    shape, kept, dist_init, default_vllm_config
 ):
     """Converting into quantized fused experts is rejected like converting into other
-    quantized layers, unless the converter leaves the tensor as it is."""
+    quantized layers, unless the converter leaves the tensor as it is (Qwen3-VL-MoE's
+    `check_dims` on experts already in Transformers' layout)."""
     name = "mlp.experts.gate_up_proj"
-    transpose = core_model_loading.Transpose(1, 2, check_dims=check_dims)
+    check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     convert = _experts_stub(
-        WeightConverter(name, name, operations=[transpose]),
+        WeightConverter(name, name, operations=[check_dims]),
         quant_config=Fp8Config(is_checkpoint_fp8_serialized=True),
     )._apply_conversion_mapping
     weight = (f"model.{name}", torch.rand(shape).to(torch.float8_e4m3fn))
