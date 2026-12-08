@@ -126,6 +126,21 @@ class Qwen35PCPGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
 
 class Qwen35PCPModelState(MambaHybridModelState):
+    def preprocess_state(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+        num_computed_tokens: torch.Tensor,
+    ) -> None:
+        recurrent = input_batch.pcp.recurrent_batch if input_batch.pcp else None
+        if recurrent is not None:
+            input_batch = recurrent.batch
+            block_tables = recurrent.block_tables
+        super().preprocess_state(
+            input_batch, block_tables, kv_cache_config, num_computed_tokens
+        )
+
     def prepare_attn(
         self,
         input_batch: InputBatch,

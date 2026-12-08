@@ -205,7 +205,6 @@ class PCPManager:
                 or model_config.quantization is not None
                 or parallel_config.tensor_parallel_size != 1
                 or parallel_config.decode_context_parallel_size != 1
-                or vllm_config.cache_config.enable_prefix_caching
                 or vllm_config.speculative_config is not None
                 or vllm_config.kv_transfer_config is not None
                 or vllm_config.attention_config.backend
@@ -214,7 +213,7 @@ class PCPManager:
                 raise NotImplementedError(
                     "Qwen3.5 hybrid PCP requires text-only NVIDIA eager execution "
                     "with FlashAttention, unquantized weights, TP=DCP=1, "
-                    "and no APC, speculative decoding, prompt embeds, or KV transfer."
+                    "and no speculative decoding, prompt embeds, or KV transfer."
                 )
             return
 
