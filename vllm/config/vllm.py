@@ -3,6 +3,7 @@
 
 import copy
 import getpass
+import math
 import os
 import tempfile
 import threading
@@ -3229,7 +3230,7 @@ class VllmConfig:
             "pooler_config": model.pooler_config,
             "compilation_config": self.compilation_config,
             "kernel_config": self.kernel_config,
-            "hf_config": model.hf_config.to_dict(),
+            "hf_config": _checkpoint_config(model),
             "draft": self._draft_summary(),
         }
 
@@ -3252,7 +3253,7 @@ class VllmConfig:
             "max_seq_len": draft.max_model_len,
             "quantization": draft.quantization,
             "tensor_parallel_size": spec.draft_parallel_config.tensor_parallel_size,
-            "hf_config": draft.hf_config.to_dict(),
+            "hf_config": _checkpoint_config(draft),
         }
 
     def _resolve_mm_embedding_inputs(self) -> None:
@@ -4180,3 +4181,20 @@ def get_layers_from_vllm_config(
         for layer_name in layer_names
         if isinstance(layer := forward_context.get(layer_name), layer_type)
     }
+
+
+def _checkpoint_config(model_config: ModelConfig) -> dict[str, Any]:
+    """With non-finite floats as strings (e.g. a Mamba `time_step_limit`),
+    since `json.dumps()` would write them as bare `Infinity`, which is not
+    valid JSON."""
+    return _finite_floats(model_config.hf_config.to_dict())
+
+
+def _finite_floats(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _finite_floats(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_floats(v) for v in value]
+    return value

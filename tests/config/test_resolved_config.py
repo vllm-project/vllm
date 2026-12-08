@@ -37,6 +37,16 @@ def test_secrets_are_not_logged():
     assert secret not in str(vllm_config)
 
 
+def test_summary_is_strict_json():
+    """Mamba configs hold `inf` (e.g. `time_step_limit`), which `json.dumps()`
+    writes as `Infinity`, which strict JSON parsers reject."""
+    overrides = {"time_step_limit": [0.0, float("inf")]}
+    args = EngineArgs(model=MODEL, hf_overrides=overrides)
+    summary = args.create_engine_config().resolved_dict_summary()
+    line = json.dumps(summary, default=str, allow_nan=False)
+    assert json.loads(line)["hf_config"]["time_step_limit"] == [0.0, "inf"]
+
+
 def test_unloadable_generation_config_is_named_as_the_reason(tmp_path: Path):
     """A typo in generation_config.json makes vLLM fall back to the model
     config without an error, so the source has to show it."""
