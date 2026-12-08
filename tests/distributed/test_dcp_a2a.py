@@ -9,6 +9,7 @@ Tests cover:
 """
 
 import math
+import os
 
 import multiprocess as mp
 import pytest
@@ -599,6 +600,77 @@ def test_distributed_packed_a2a_with_workspace_matches_reference():
             "USE_WORKSPACE": "1",
         },
     )
+
+
+def _distributed_chunked_a2a_worker(env: dict[str, str]) -> None:
+    update_environment_variables(env)
+    local_rank = int(env["LOCAL_RANK"])
+    torch.accelerator.set_device_index(local_rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=env["DISTRIBUTED_INIT_METHOD"],
+        rank=local_rank,
+        world_size=int(env["WORLD_SIZE"]),
+    )
+    try:
+        from vllm.v1.attention.ops import dcp
+
+        rank, world_size = dist.get_rank(), dist.get_world_size()
+        B, h_per_rank, D = 1501, 2, 128
+        device = f"cuda:{local_rank}"
+        generator = torch.Generator(device=device)
+        generator.manual_seed(1234 + rank)
+        cp_attn_out = torch.randn(
+            B,
+            world_size * h_per_rank,
+            D,
+            device=device,
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        cp_attn_lse = torch.randn(
+            world_size * h_per_rank, B, device=device, generator=generator
+        ).t()
+        # At 1 MiB a chunk is 496 rows. Requests and the padding from row 1490
+        # on cross chunk boundaries, and empty shards change within a chunk.
+        query_start_loc = torch.tensor(
+            [0, 7, 490, 500, 1200, 1490], dtype=torch.int32, device=device
+        )
+        seq_lens = torch.tensor(
+            [3, 0, 9, 5 * (rank % 2), 2], dtype=torch.int32, device=device
+        )
+        group = _FakeCPGroup(world_size, dist.group.WORLD)
+
+        def reduce(return_lse: bool):
+            return dcp.dcp_a2a_lse_reduce(
+                cp_attn_out,
+                cp_attn_lse,
+                group,
+                return_lse=return_lse,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+            )
+
+        def chunk_rows(chunk_mb: str) -> int:
+            os.environ["VLLM_DCP_A2A_CHUNK_MB"] = chunk_mb
+            dcp._dcp_a2a_chunk_rows.cache_clear()
+            return dcp._dcp_a2a_chunk_rows(world_size, h_per_rank, D + 2, 2)
+
+        assert chunk_rows("0") == 0
+        expected = (*reduce(True), reduce(False))
+        assert chunk_rows("1") == 496
+        actual = (*reduce(True), reduce(False))
+        for a, e in zip(actual, expected):
+            torch.testing.assert_close(a, e, rtol=0, atol=0, equal_nan=True)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 4, reason="Need at least 4 GPUs."
+)
+def test_distributed_chunked_a2a_matches_unchunked():
+    _distributed_run(_distributed_chunked_a2a_worker, world_size=4, extra_env={})
 
 
 if __name__ == "__main__":
