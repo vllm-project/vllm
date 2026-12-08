@@ -30,24 +30,25 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.distributed.pp_transport import (
+    AsyncIntermediateTensors,
+    IntermediateTensorSpec,
     PPTransport,
-    RowSpec,
     check_intermediate_tensors,
-    row_specs,
+    intermediate_tensor_specs,
 )
 from vllm.logger import init_logger
+from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.parallel_state import GroupCoordinator
-    from vllm.sequence import IntermediateTensors
 
 logger = init_logger(__name__)
 
@@ -60,8 +61,8 @@ _ALIGN = 256
 _TIMEOUT_S = 600
 
 
-def row_bytes(specs: dict[str, RowSpec]) -> dict[str, int]:
-    return {k: dtype.itemsize * math.prod(shape) for k, (dtype, shape) in specs.items()}
+def row_bytes(specs: Mapping[str, IntermediateTensorSpec]) -> dict[str, int]:
+    return {k: s.dtype.itemsize * math.prod(s.row_shape) for k, s in specs.items()}
 
 
 def pack_offsets(
@@ -76,11 +77,12 @@ def pack_offsets(
     return offsets, end
 
 
-def slot_bytes(persistent: dict[str, torch.Tensor]) -> int:
+def slot_bytes(persistent: IntermediateTensors) -> int:
     """A receive slot's size: the step that fills every persistent
     intermediate tensor."""
     rows = {k: t.shape[0] for k, t in persistent.items()}
-    return pack_offsets(row_bytes(row_specs(persistent)), rows)[1]
+    specs = intermediate_tensor_specs(persistent, frozenset())
+    return pack_offsets(row_bytes(specs), rows)[1]
 
 
 def check_available() -> None:
@@ -184,7 +186,8 @@ class MoriIOTransport(PPTransport):
         self,
         vllm_config: "VllmConfig",
         pp_group: "GroupCoordinator",
-        persistent: dict[str, torch.Tensor] | None,
+        persistent: IntermediateTensors | None,
+        recv_specs: dict[str, IntermediateTensorSpec],
     ) -> None:
         """Collective over PP, TP and PCP. Raises on every rank alike if some
         rank cannot set up."""
@@ -193,7 +196,7 @@ class MoriIOTransport(PPTransport):
         self._transfers: list[Any] = []
         self._closed = False
         try:
-            self._setup(pp_group, persistent)
+            self._setup(pp_group, persistent, recv_specs)
         except Exception:
             self.close()
             raise
@@ -201,7 +204,8 @@ class MoriIOTransport(PPTransport):
     def _setup(
         self,
         pp_group: "GroupCoordinator",
-        persistent: dict[str, torch.Tensor] | None,
+        persistent: IntermediateTensors | None,
+        recv_specs: dict[str, IntermediateTensorSpec],
     ) -> None:
         modules: dict[str, Any] = {}
 
@@ -260,10 +264,9 @@ class MoriIOTransport(PPTransport):
             info: dict[str, Any] = {"engine": self.engine.get_engine_desc().pack()}
             if not first:
                 assert persistent is not None
-                self.persistent = persistent
+                self.persistent = persistent.tensors
                 self.recv_slot_bytes = slot_bytes(persistent)
-                specs = row_specs(persistent)
-                self.recv_row_bytes = row_bytes(specs)
+                self.recv_row_bytes = row_bytes(recv_specs)
                 self.recv_buf = torch.empty(
                     self.num_slots * self.recv_slot_bytes,
                     dtype=torch.uint8,
@@ -273,7 +276,7 @@ class MoriIOTransport(PPTransport):
                 self.meta_pull, info["meta"] = listen()
                 info["recv_md"] = recv_md.pack()
                 info["slot_bytes"] = self.recv_slot_bytes
-                info["specs"] = specs
+                info["specs"] = recv_specs
                 info["row_limits"] = {k: t.shape[0] for k, t in persistent.items()}
             if not last:
                 self.ack_pull, info["ack"] = listen()
@@ -393,11 +396,9 @@ class MoriIOTransport(PPTransport):
                 raise RuntimeError(f"MoRI-IO PP write failed: {status.Message()}")
         self.meta_push.send(meta)
 
-    def recv(self, pp_group: "GroupCoordinator") -> "IntermediateTensors":
+    def recv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
         """This step's tensors, as views of the persistent tensors, copied in
         from the slot when `.tensors` is first read."""
-        from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
-
         while self.acks and self.acks[0].done():
             self.acks.pop(0).result()
         if not self.meta_pull.poll(_TIMEOUT_S * 1000):
