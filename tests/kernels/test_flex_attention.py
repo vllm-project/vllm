@@ -80,14 +80,24 @@ def test_flex_attention_hybrid_block_size_gets_bounded_kernel_tile(
 def test_flex_attention_direct_build_bounds_block_m_on_low_smem(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Direct-build kernel options must still bound BLOCK_M on <144 KiB GPUs."""
+    """Direct-build bounds BLOCK_M only when needed for low-smem GPUs."""
     from vllm.v1.attention.backends import flex_attention as flex_mod
 
+    q_256 = torch.empty(1, 8, 128, 256, dtype=torch.bfloat16)
+    q_128 = torch.empty(1, 8, 128, 128, dtype=torch.bfloat16)
+
     monkeypatch.setattr(flex_mod, "_get_max_shared_memory", lambda: 101376)
-    query = torch.empty(0, dtype=torch.bfloat16)
-    opts = flex_mod.get_kernel_options(query, 128, 64, True)
-    assert opts["BLOCK_M"] == 32
-    assert opts["BLOCK_N"] == 64
+    opts_256 = flex_mod.get_kernel_options(q_256, 128, 64, True)
+    assert opts_256["BLOCK_M"] == 64
+    assert opts_256["BLOCK_N"] == 64
+
+    # Smaller head_dim and sub-16 q_block_size (e.g. rswa_window=1) stay intact.
+    assert flex_mod.get_kernel_options(q_128, 128, 64, True)["BLOCK_M"] == 128
+    assert flex_mod.get_kernel_options(q_256, 1, 64, True)["BLOCK_M"] == 1
+
+    # High-smem GPUs keep explicit block_m=128 even for head_dim=256.
+    monkeypatch.setattr(flex_mod, "_get_max_shared_memory", lambda: 232448)
+    assert flex_mod.get_kernel_options(q_256, 128, 64, True)["BLOCK_M"] == 128
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

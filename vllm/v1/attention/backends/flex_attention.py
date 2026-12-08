@@ -1469,16 +1469,18 @@ def get_kernel_options(
 
     preferred_block = 32 if query.dtype == torch.float32 else 64
     block_lower_bound = 16
+    floor_m = min(block_lower_bound, block_m) if block_m > 0 else block_lower_bound
+    floor_n = min(block_lower_bound, block_n) if block_n > 0 else block_lower_bound
     max_shared_memory = _get_max_shared_memory()
     low_smem = max_shared_memory is not None and max_shared_memory < 144 * 1024
 
     if use_direct_build:
-        block_m_candidate = ensure_divisible(preferred_block, block_m)
-        if low_smem:
-            block_m_candidate = ensure_divisible(
-                max(1, block_m_candidate // 2), block_m
-            )
-        kernel_options["BLOCK_M"] = max(block_m_candidate, block_lower_bound)
+        block_m_candidate = block_m
+        head_dim = query.shape[-1] if query.ndim == 4 else 0
+        if low_smem and (head_dim > 128 or query.dtype == torch.float32):
+            block_m_candidate = ensure_divisible(preferred_block, block_m)
+            block_m_candidate = max(block_m_candidate, floor_m)
+        kernel_options["BLOCK_M"] = block_m_candidate
         kernel_options["BLOCK_N"] = math.gcd(block_n, _MAX_DIRECT_BUILD_BLOCK_N)
         return kernel_options
 
@@ -1489,8 +1491,8 @@ def get_kernel_options(
         block_m_candidate = ensure_divisible(max(1, block_m_candidate // 2), block_m)
         block_n_candidate = ensure_divisible(max(1, block_n_candidate // 2), block_n)
 
-    block_m_candidate = max(block_m_candidate, block_lower_bound)
-    block_n_candidate = max(block_n_candidate, block_lower_bound)
+    block_m_candidate = max(block_m_candidate, floor_m)
+    block_n_candidate = max(block_n_candidate, floor_n)
 
     kernel_options["BLOCK_M"] = block_m_candidate
     kernel_options["BLOCK_N"] = block_n_candidate
