@@ -17,7 +17,7 @@ mod metrics;
 pub(crate) mod openai;
 mod output_log;
 mod pause;
-pub(super) mod profile;
+mod profile;
 pub(super) mod render;
 mod server_info;
 mod sleep;

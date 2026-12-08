@@ -17,7 +17,6 @@ use crate::config::LoraModulePath;
 use crate::lora::{
     LoadLoraError, LoadedLora, LoraDisabledError, LoraPathAccessError, UnloadLoraError,
 };
-use crate::routes::profile::{INVALID_PROFILE_PREFIX, valid_profile_prefix};
 use crate::state::AppState;
 
 pub(crate) type ControlGrpcService = ControlServer<ControlServiceImpl>;
@@ -551,9 +550,6 @@ impl pb::control_server::Control for ControlServiceImpl {
     ) -> Result<Response<pb::StartProfileResponse>, Status> {
         self.require_profiler()?;
         let request = request.into_inner();
-        if (request.profile_prefix.as_deref()).is_some_and(|prefix| !valid_profile_prefix(prefix)) {
-            return Err(Status::invalid_argument(INVALID_PROFILE_PREFIX));
-        }
         let profiler_kwargs = (!request.profiler_kwargs_json.is_empty())
             .then(|| json_object(&request.profiler_kwargs_json, "profiler_kwargs_json"))
             .transpose()?;
@@ -570,6 +566,9 @@ impl pb::control_server::Control for ControlServiceImpl {
                     "a profiling session is already active; call StopProfile before starting \
                      another session",
                 ),
+                EngineCoreClientError::InvalidProfilePrefix => {
+                    Status::invalid_argument(error.to_string())
+                }
                 error => utility_status("start_profile", error),
             })?;
         Ok(Response::new(pb::StartProfileResponse {}))
