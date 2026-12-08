@@ -194,6 +194,30 @@ REGIONS: tuple[str, ...] = tuple(
 # (the architect's branch does): a shared-down task ``up`` does not wait on
 # puts no flag and drains no store
 OPT_SD_NODRAIN = 524288
+
+
+def lean_of(key) -> int:
+    """``RunBuild.lean`` (resolved in ``__post_init__``: -1 follows the option
+    word's ``layer.OPT_LEAN``, the bundle's form of the bit, ``layer.LEAN_ON``)."""
+    return key.lean
+
+
+def waits_of(key) -> int:
+    """``RunBuild.waits`` (-1 follows the option word's ``layer.OPT_WAITS``)."""
+    return key.waits
+
+
+def dbt_of(key) -> int:
+    """Tiles a down batch, ``RunBuild.dbt`` (-1 follows the option word's
+    ``layer.OPT_LEAN``; 0: as ``layer.OPT_DOWN2`` says)."""
+    return key.dbt
+
+
+def wgt_stride(key) -> int:
+    """Pairs a token of a padded WGT region: whole 64 B lines."""
+    return -(-(key.nblocks + 2) // 8) * 8
+
+
 K2_OPT_KNOWN = (1 << 17) - 1  # the bits ``layer.K2Build`` knows
 
 
@@ -412,6 +436,32 @@ class RunBuild:
     gx: int = 1
     # 1: a row's ``skip_k1`` word is read (one LDS read and a branch a layer)
     ent: int = 0
+    # K2's load steps (the architect's ``layer.OPT_LEAN``, m2a.md "Round 2"; the
+    # same words into the same registers and LDS words). Bits: 1 the down
+    # task's scale codes of steps 0 and 1 from one load, 2 INTER and its scale
+    # codes polled two pairs a load, 4 no look-ahead batch after a wave's last
+    # down batch, 8 no look-ahead task after a CTA's last ug task, 16 the long
+    # wait for INTER on one pair a thread of one wave before the full poll.
+    # -1 (default): what ``layer.LEAN_ON`` names when ``opt`` has
+    # ``layer.OPT_LEAN``, else 0, so a run built from the served option word
+    # follows the separate launches; a value is taken as it is
+    lean: int = -1
+    # tiles a wave a down batch (0: 2 with ``layer.OPT_DOWN2``, else 5; 3: the
+    # architect's 3-tile form of bit 27). -1 (default): ``layer.LEAN_ON``'s
+    # under ``opt``'s ``layer.OPT_LEAN``, else 0
+    dbt: int = -1
+    # one-pair flags and small rows that several CTAs store side by side while
+    # many poll them, a 64 B line a writer (the architect's XRDY finding,
+    # m2a.md "Flags of several CTAs in one 64 B line"). Bits: 1 K1's XRDY (a
+    # slice's flag), 2 K2's XRDY, 4 K1's WGT (a token's source weights), 8
+    # K2's WGT. The regions are the run's own (``k1s_layout``); the same words
+    xpad: int = 0
+    # loads issued ahead of the poll or barrier they sat behind (the prober's
+    # ``layer.OPT_WAITS``, statement order only). Bits: 1 the K2 body's (the
+    # mix's in-norm weight, the route bias before the parts' poll, up's SHP
+    # word), 2 the K1 body's mix (its in-norm weight; not shown to pay).
+    # -1 (default): 1 when ``opt`` has ``layer.OPT_WAITS``, else 0
+    waits: int = -1
 
     def __post_init__(self):
         wide = self.tokens > XB_ALL
@@ -419,6 +469,14 @@ class RunBuild:
             object.__setattr__(self, "xbn", 7 if wide else 0)
         if self.inproj < 0:
             object.__setattr__(self, "inproj", 3 if wide else 2)
+        lean_on = bool(self.opt & k2.OPT_LEAN)
+        if self.lean < 0:
+            on = k2.LEAN_ON[1] | (16 if k2.LEAN_ON[0] else 0)
+            object.__setattr__(self, "lean", on if lean_on else 0)
+        if self.dbt < 0:
+            object.__setattr__(self, "dbt", k2.LEAN_ON[2] if lean_on else 0)
+        if self.waits < 0:
+            object.__setattr__(self, "waits", 1 if self.opt & k2.OPT_WAITS else 0)
 
 
 ABI = KernelAbi(
@@ -485,6 +543,22 @@ def k1s_layout(key: RunBuild) -> dict:
         start=(end + 63) // 64 * 64,
     )
     lay.update(more)
+    if key.xpad:
+        # the padded flag regions (``RunBuild.xpad``), 64 B aligned: K1's and
+        # K2's are apart (K1(i + 1) runs while K2(i)'s are still polled)
+        end = max(o + n for o, n in lay.values())
+        lay.update(
+            pair_layout(
+                {
+                    "xr1": NA * 8,
+                    "xr2": NA * 8,
+                    "wg1": s * wgt_stride(key),
+                    "wg2": s * wgt_stride(key),
+                }.items(),
+                align=64,
+                start=(end + 63) // 64 * 64,
+            )
+        )
     return lay
 
 
@@ -773,6 +847,21 @@ def k1_body(c, c2, cp, key, li):
     if const_expr(key.pre >= 2):
         c["args"].pin(PIN_K1)
     if bid < NA:
+        # INVARIANT (the AttnRes worker's jobs megaar_rk1 / rk3 / rk4,
+        # megakernel/attnres.md 12.5 - 12.7): inside one launch a prefix word is
+        # stored and then loaded again by the SAME THREAD of the SAME CTA, in
+        # every layer. K1's slice stage and K2's seam (``k2_body``'s
+        # ``stage_slice_pre`` / ``stage_slice``) use one thread order (e = tid +
+        # THREADS i, row = e // QC, t = row // ns, src = row % ns; the thread
+        # with src == nb folds prefix + delta, stores it, and is the one whose
+        # later load of that word is used). Nothing else orders these accesses:
+        # the stores are plain (XCD-local, not CM_DEV), no store is drained
+        # between a wave's store and another wave's load or store of the same
+        # word, and there is no flag. So a stage that stores the prefix from
+        # another CTA (another XCD) is read stale or not at all by the slices
+        # behind it in the same launch, and one that stores it from another
+        # thread of the right CTA races the seam's load and store. Across
+        # launches there is no such constraint.
         # the slice's loads first: in flight under the hand-off's poll
         sld = k2a.slice_loads(c, bid)
         stamp(on, rtl, tid, 4)
@@ -816,7 +905,7 @@ def k1_body(c, c2, cp, key, li):
             # (``late`` 0), and its spin's loads share the path its own and
             # the other CTAs' in_proj streams come in on
             if tid < NA:
-                nap_wait(c["mb"], c["xrdy"], tid, key.xnap)
+                nap_wait(c["mb"], c["xrdy"], tid * (8 if key.xpad & 1 else 1), key.xnap)
         kda.wait_x(c)
         if const_expr(s <= kda.XT):
             load_x(c, 0, s)
@@ -915,10 +1004,17 @@ def k2_body(c, key):
             stamp(on, tls, tid, 13)
         for rr in range_constexpr((s + NA - 1) // NA):
             if bid + NA * rr < s:
-                if const_expr(rlogp):
+                if const_expr(rlogp and bool(waits_of(key) & 1)):
+                    # (layer.OPT_WAITS) the bias loads before the parts' poll
+                    bias_v = k2b.route_bias(c)
                     k2b.route_parts(c, bid + NA * rr)
                     stamp(on, tls, tid, 19)
-                k2b.stage_route(c, bid + NA * rr)
+                    k2b.stage_route(c, bid + NA * rr, bias_v)
+                else:
+                    if const_expr(rlogp):
+                        k2b.route_parts(c, bid + NA * rr)
+                        stamp(on, tls, tid, 19)
+                    k2b.stage_route(c, bid + NA * rr)
         stamp(on, tls, tid, 10)
     if bid >= NA:
         stamp(on, tls, tid, 2)
@@ -938,16 +1034,34 @@ def k2_body(c, key):
     last = total - 1
     task = BLOCKS - 1 - bid
     ops = k2b.ug_loads(c, fx.min(task, last))
-    while task < total:
-        nxt = task + BLOCKS
-        ops_n = k2b.ug_loads(c, fx.min(nxt, last))
-        k2b.stage_ug(c, task, ops)
-        if const_expr(on):
-            # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
-            if task < 3 * BLOCKS:
-                stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
-        task = nxt
-        ops = ops_n
+    if const_expr(bool(lean_of(key) & 8)):
+        # the CTA's last task issues no task after it (a full clamped set of
+        # loads the wave would retire in front of the next stage's first load)
+        while task + BLOCKS < total:
+            nxt = task + BLOCKS
+            ops_n = k2b.ug_loads(c, nxt)
+            k2b.stage_ug(c, task, ops)
+            if const_expr(on):
+                if task < 3 * BLOCKS:
+                    stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
+            task = nxt
+            ops = ops_n
+        if task < total:
+            k2b.stage_ug(c, task, ops)
+            if const_expr(on):
+                if task < 3 * BLOCKS:
+                    stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
+    else:
+        while task < total:
+            nxt = task + BLOCKS
+            ops_n = k2b.ug_loads(c, fx.min(nxt, last))
+            k2b.stage_ug(c, task, ops)
+            if const_expr(on):
+                # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
+                if task < 3 * BLOCKS:
+                    stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
+            task = nxt
+            ops = ops_n
     tid, bid = rekey(c, key)
     stamp(on, tls, tid, 3)
     if const_expr(h_late):
@@ -1116,6 +1230,10 @@ def build(key: RunBuild):
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
         f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + (f"_en{key.ent}" if key.ent else "")
+        + (f"_ln{lean_of(key)}" if lean_of(key) else "")
+        + (f"_db{dbt_of(key)}" if dbt_of(key) else "")
+        + (f"_xp{key.xpad}" if key.xpad else "")
+        + (f"_wt{waits_of(key)}" if waits_of(key) else "")
         + ("_ns" if key.stream_states else "")
         + ("_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
@@ -1205,6 +1323,13 @@ def build(key: RunBuild):
         }
         for region in kda.REGIONS + ("hrdy",):
             c1[region] = sreg(k1s, lay1[region][0], region)
+        if key.xpad & 1:
+            c1["xrdy"] = sreg(k1s, lay1["xr1"][0], "xr1")
+            c1["xpad"] = 8
+        if key.xpad & 4:
+            c1["wgt"] = sreg(k1s, lay1["wg1"][0], "wg1")
+            c1["wst"] = wgt_stride(key)
+        c1["waits"] = bool(waits_of(key) & 2)
         par = env["par"]
         # the core hand-off (K1's KDA tasks -> K2's o_proj): the run's scratch
         ch = {"put": mb2.put, "put_words": mb2.put_words}
@@ -1302,7 +1427,10 @@ def build(key: RunBuild):
             c["batch"] = bool(key.opt & k2.OPT_BATCH)
             c["pad_lq"] = pad_lq
             c["pad_ip"] = pad_ip
-            c["down_batch"] = 2 if key.opt & k2.OPT_DOWN2 else k2b.DOWN_BATCH
+            c["inter_light"] = 1 if lean_of(key) & 16 else 0
+            c["lean"] = lean_of(key) & 7
+            c["waits"] = bool(waits_of(key) & 1)
+            c["down_batch"] = dbt_of(key) or (2 if key.opt & k2.OPT_DOWN2 else k2b.DOWN_BATCH)
             c["sgu_regs"] = bool(key.opt & k2.OPT_SGU_REGS)
             c["sd_nodrain"] = bool(key.opt & OPT_SD_NODRAIN)
             c["fin_one"] = bool(key.opt & k2.OPT_FIN_ONE) and s <= k2.SENT_ROWS
@@ -1343,6 +1471,12 @@ def build(key: RunBuild):
                 "shrdy",
             ):
                 c[region] = sreg(scratch, lay2[region][0], region)
+            if key.xpad & 2:
+                c["xrdy"] = sreg(k1s, lay1["xr2"][0], "xr2")
+                c["xpad"] = 8
+            if key.xpad & 8:
+                c["wgt"] = sreg(k1s, lay1["wg2"][0], "wg2")
+                c["wst"] = wgt_stride(key)
             c.update(ch)
             return c
 

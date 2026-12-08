@@ -402,6 +402,9 @@ def stage_gate(c, t):
         c["red"],
     )
     nq = ns * 2
+    # WGT pairs a token (``wst`` > ns + 1: a token's weights a 64 B line of
+    # their own; read here, not in a traced branch)
+    wst = c.get("wst", ns + 1)
     if tid < 8 * nq:
         g = tid // nq
         q = tid % nq
@@ -424,9 +427,9 @@ def stage_gate(c, t):
         ex = (lane < ns).select(hw_exp2(logit - m), fx.Float32(0.0))
         den = butterfly(ex, (32, 16, 8, 4, 2, 1))
         if lane < ns:
-            c["put"](c["wgt"], t * (ns + 1) + lane, ex)
+            c["put"](c["wgt"], t * wst + lane, ex)
         if lane == 0:
-            c["put"](c["wgt"], t * (ns + 1) + ns, den)
+            c["put"](c["wgt"], t * wst + ns, den)
     gpu.barrier()
 
 
@@ -459,7 +462,8 @@ def stage_mix(c, task):
     # read here, not in a traced branch (a method call on ``c`` there makes
     # FlyDSL carry ``c`` as branch state)
     tag_x = c.get("tag_x", False)
-    xp = c.get("xpad", 1)  # (KdaPreBuild.xrdy_at) pairs an XRDY slot
+    xp = c.get("xpad", 1)  # (KdaPreBuild.xrdy_at / the run kernel) pairs an XRDY slot
+    wst = c.get("wst", ns + 1)  # WGT pairs a token
     early_w = c.get("waits", False)
     if const_expr(early_w):
         # (layer.OPT_WAITS) the norm weight's load in flight across the
@@ -472,7 +476,10 @@ def stage_mix(c, task):
     for i in range_constexpr((nw + THREADS - 1) // THREADS):
         w = tid + THREADS * i
         if w < nw:
-            v = c["poll"]([(c["wgt"], w, 1)])[0][0]
+            if const_expr(wst != ns + 1):
+                v = c["poll"]([(c["wgt"], (w // (ns + 1)) * wst + w % (ns + 1), 1)])[0][0]
+            else:
+                v = c["poll"]([(c["wgt"], w, 1)])[0][0]
             fx.ptr_store(f32_of(v), red + w)
     gpu.barrier()
     tpr = THREADS // QC  # tokens a round

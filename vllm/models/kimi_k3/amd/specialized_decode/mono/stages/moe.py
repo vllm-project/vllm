@@ -495,6 +495,7 @@ def early_compute(c, kind, i, q, ops):
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     klen, _ = early_shape(kind)
     xrow = klen + gemv.LDS_PAD
+    xp = c.get("xpad", 1)  # pairs an XRDY slot (read here, not in a traced branch)
     # (OPT_TAG_X) The router's and the latent's x rows polled as
     # tagged pairs (the shared gate/up keeps XRDY and the plain rows)
     tagged = tag_x_on(c) and kind < 2
@@ -502,7 +503,7 @@ def early_compute(c, kind, i, q, ops):
         src, cm = None, 0
     elif const_expr(c.get("xflags") is not None):
         if tid < c["xflags"]:
-            c["poll"]([(c["xrdy"], tid, 1)])
+            c["poll"]([(c["xrdy"], tid * xp, 1)])
         gpu.barrier()
         src, cm = c["xbuf"], CM_DEV
     else:
