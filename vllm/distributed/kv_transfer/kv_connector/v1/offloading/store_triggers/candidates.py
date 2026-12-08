@@ -200,6 +200,24 @@ def select_store_candidates(
             new_offload_keys.append(offload_key)
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
+    if len(config.kv_group_configs) > 1:
+        # Interleave the groups by the token position each chunk ends at, so a
+        # manager can admit a prefix and keep every group on the same frontier.
+        group_tokens_per_chunk = [
+            group.tokens_per_chunk for group in config.kv_group_configs
+        ]
+        sort_keys = [
+            (
+                (key_chunk.chunk_idx + 1)
+                * group_tokens_per_chunk[key_chunk.config_group_idx],
+                key_chunk.config_group_idx,
+            )
+            for key_chunk in new_offload_key_chunks
+        ]
+        order = sorted(range(len(sort_keys)), key=sort_keys.__getitem__)
+        new_offload_keys = [new_offload_keys[index] for index in order]
+        new_offload_key_chunks = [new_offload_key_chunks[index] for index in order]
+
     return StoreCandidates(
         num_offloadable_tokens,
         new_offload_keys,
